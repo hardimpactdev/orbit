@@ -1,7 +1,7 @@
 //! UniFFI Swift/iOS bridge over [`conn_orbit`]: Orbit Hub identity, fleet discovery,
 //! primary `agent`-role node selection, auto-pairing into [`ConnCore`], read-only profile &
 //! workspace sync, Orbit project & General thread starts, Tasks board/detail/insights, and
-//! Orbit NATS realtime invalidations.
+//! the Hub's realtime notices.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -46,11 +46,12 @@ use conn_orbit::{
     ProjectIdentityCache, ProjectSyncChanges, ProjectSyncFiling, ProjectSyncProject,
     ProjectSyncSnapshot, PullRequestViewKind, PullRequestViewQuery, PullRequestsListQuery,
     SyncedThread, TasksFollower, TasksInvalidation, TasksLiveStatus, ThemeSlotSource,
-    extract_section, follow_orbit_tasks, orbit_thread_instance_name, parse_profile_appearance,
-    select_primary_agent_node, workspace_matches_project,
+    extract_section, follow_orbit_tasks_with_refusal, orbit_thread_instance_name,
+    parse_profile_appearance, select_primary_agent_node, workspace_matches_project,
 };
 use serde_json::Value;
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, watch};
+use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::core::{ConnCore, CoreListener};
 use crate::theme::FfiAppearance;
@@ -68,10 +69,13 @@ pub trait OrbitListener: Send + Sync {
     /// Fired when Orbit Tasks changed (`task_id` is `None` for a full board refresh or `Some(id)`
     /// for a specific task).
     fn on_tasks_changed(&self, task_id: Option<i64>);
-    /// Fired when the Orbit NATS realtime follower transitions between `Connecting`, `Live`, and
-    /// `Polling`.
+    /// Fired when the realtime follower transitions between `Connecting`, `Live`, and `Polling`.
     fn on_realtime_status(&self, status: FfiTasksLiveStatus);
-    /// Fired when a Node or Instance changed on the Orbit NATS `EVENTS` stream.
+    /// Fired each time the Hub refuses this device: `NotANode` (`peer.identity_unknown`) or
+    /// `AccessRequired` (`node_access.required`). Nothing asks the Hub by timer from then on, until
+    /// [`OrbitCore::retry_after_access_refresh`] or a new start.
+    fn on_refused(&self, reason: FfiOrbitErrorReason);
+    /// Fired when a Node or Instance changed.
     fn on_fleet_changed(&self);
     /// Fired when the bound Orbit profile changed on another device.
     fn on_profile_changed(&self);
@@ -2163,16 +2167,89 @@ pub fn orbit_derive_instance_name(message: String, suffix: String) -> String {
 
 struct RealtimeHandle {
     /// Keeps the follower alive; the feed and the renewal task hold it weakly.
-    _follower: Arc<TasksFollower>,
+    follower: Arc<TasksFollower>,
     forward_task: JoinHandle<()>,
     /// Checks the current profile binding; holds the follower only weakly.
     profile_channel_task: JoinHandle<()>,
+    renewal_read: Arc<RenewalRead>,
+    access: watch::Sender<HubAccess>,
 }
 
+impl RealtimeHandle {
+    /// One new attempt for the follower and the renewal task. Without a refusal it does nothing.
+    fn retry(&self) {
+        let retried = self.access.send_if_modified(|access| {
+            let refused = std::mem::take(&mut access.refused);
+            if refused {
+                access.retries = access.retries.wrapping_add(1);
+            }
+            refused
+        });
+        if retried {
+            self.follower.retry_after_access_refresh();
+        }
+    }
+}
+
+/// Ends the follower with all it started, also the `/me` read it still waits for.
 impl Drop for RealtimeHandle {
     fn drop(&mut self) {
         self.forward_task.abort();
         self.profile_channel_task.abort();
+        self.renewal_read.stop();
+    }
+}
+
+/// Whether the Hub refuses this device. While it does, no timer of the follower asks it.
+#[derive(Debug, Clone, Copy, Default)]
+struct HubAccess {
+    refused: bool,
+    /// Counts the attempts allowed after a refusal.
+    retries: u64,
+}
+
+/// Whether `/me` says what [`OrbitListener::on_refused`] reports.
+fn refuses_device(error: &conn_orbit::ProfileError) -> bool {
+    matches!(
+        error,
+        conn_orbit::ProfileError::Hub { code, status: 401 | 403, .. }
+            if matches!(code.as_str(), "peer.identity_unknown" | "node_access.required")
+    )
+}
+
+/// The `/me` read the renewal task waits for.
+#[derive(Debug, Default)]
+struct RenewalRead(Mutex<RenewalReadState>);
+
+#[derive(Debug, Default)]
+struct RenewalReadState {
+    stopped: bool,
+    read: Option<AbortHandle>,
+}
+
+impl RenewalRead {
+    fn state(&self) -> std::sync::MutexGuard<'_, RenewalReadState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Keeps `read`, or ends it when the follower stopped meanwhile.
+    fn set(&self, read: AbortHandle) {
+        let mut state = self.state();
+        if state.stopped {
+            read.abort();
+        } else {
+            state.read = Some(read);
+        }
+    }
+
+    fn stop(&self) {
+        let mut state = self.state();
+        state.stopped = true;
+        if let Some(read) = state.read.take() {
+            read.abort();
+        }
     }
 }
 
@@ -2197,18 +2274,37 @@ impl ProfileChannelFeed {
     /// may start.
     ///
     /// Cancel-safe once sent: waiting for the gate can be cancelled, but the read itself runs
-    /// in its own task that owns the gate. A caller that is dropped or aborted mid-read (a
-    /// replaced follower's renewal, say) leaves the request to finish and apply its channel
-    /// to the follower attached by then, so no later read overtakes a request the Hub
-    /// may still be serving. The task holds only the client, the feed and the gate, never
-    /// the `OrbitCore`.
+    /// in its own task that owns the gate. A caller that is dropped or aborted mid-read leaves the
+    /// request to finish and apply its channel to the follower attached by then, so no later read
+    /// overtakes a request the Hub may still be serving. Only a follower's own read ends with it
+    /// ([`Self::renew`]). The task holds only the client, the feed and the gate, never the
+    /// `OrbitCore`.
     async fn read_me(
         self: &Arc<Self>,
         client: &OrbitProfileClient,
     ) -> conn_orbit::profile::ProfileResult<OrbitNode> {
+        Self::answer(self.start_read(client).await).await
+    }
+
+    /// [`Self::read_me`] for the renewal task of a follower. The read ends with the follower.
+    async fn renew(
+        self: &Arc<Self>,
+        client: &OrbitProfileClient,
+        renewal: &RenewalRead,
+    ) -> conn_orbit::profile::ProfileResult<OrbitNode> {
+        let read = self.start_read(client).await;
+        renewal.set(read.abort_handle());
+        Self::answer(read).await
+    }
+
+    /// Sends the read once the one before it is done.
+    async fn start_read(
+        self: &Arc<Self>,
+        client: &OrbitProfileClient,
+    ) -> JoinHandle<conn_orbit::profile::ProfileResult<OrbitNode>> {
         let turn = Arc::clone(&self.gate).lock_owned().await;
         let (feed, client) = (Arc::clone(self), client.clone());
-        let read = tokio::spawn(async move {
+        tokio::spawn(async move {
             let _turn = turn;
             let node = client.me().await?;
             let follower = feed.follower.lock().ok().and_then(|weak| weak.upgrade());
@@ -2217,7 +2313,12 @@ impl ProfileChannelFeed {
                 follower.set_profile_id(node.profile.as_ref().map(|profile| profile.id));
             }
             Ok(node)
-        });
+        })
+    }
+
+    async fn answer(
+        read: JoinHandle<conn_orbit::profile::ProfileResult<OrbitNode>>,
+    ) -> conn_orbit::profile::ProfileResult<OrbitNode> {
         read.await.unwrap_or_else(|error| {
             Err(conn_orbit::profile::ProfileError::Unreachable(
                 error.to_string(),
@@ -2234,7 +2335,7 @@ impl ProfileChannelFeed {
     }
 }
 
-/// UniFFI handle to the Orbit Hub client, NATS realtime follower, and shared Tokio runtime handle.
+/// UniFFI handle to the Orbit Hub client, realtime follower, and shared Tokio runtime handle.
 #[derive(uniffi::Object)]
 pub struct OrbitCore {
     runtime_handle: tokio::runtime::Handle,
@@ -2296,7 +2397,17 @@ impl OrbitCore {
         hub: conn_orbit::panels::bridge_guard::HubIdentity,
     ) -> Result<Arc<Self>, FfiError> {
         let runtime_handle = crate::shared_runtime()?.handle().clone();
-        Ok(Arc::new(Self {
+        Ok(Self::on_runtime(runtime_handle, transport, hub))
+    }
+
+    /// [`Self::with_transport_and_hub`] on the given runtime, such as one whose clock stands still.
+    #[cfg(test)]
+    fn on_runtime(
+        runtime_handle: tokio::runtime::Handle,
+        transport: Arc<dyn HubTransport>,
+        hub: conn_orbit::panels::bridge_guard::HubIdentity,
+    ) -> Arc<Self> {
+        Arc::new(Self {
             runtime_handle,
             project_sync: CachedProjectSync::new(
                 Arc::clone(&transport),
@@ -2306,15 +2417,10 @@ impl OrbitCore {
             realtime: Mutex::new(None),
             profile_channels: Arc::default(),
             panel_bridge: Arc::new(PanelBridge::new(hub)),
-        }))
+        })
     }
 
-    // Keep creation, attachment and installation in one path for production and NATS tests.
-    fn start_realtime_with(
-        &self,
-        listener: Arc<dyn OrbitListener>,
-        make_follower: impl FnOnce(&tokio::runtime::Handle, OrbitTasksClient) -> TasksFollower,
-    ) {
+    fn install_follower(&self, listener: Arc<dyn OrbitListener>) {
         // One lifecycle lock across making the follower, attaching it to the profile feed and
         // installing its handle, so two concurrent starts can never leave the feed pointing
         // at a follower whose handle the other start replaced. Nothing here awaits.
@@ -2324,7 +2430,18 @@ impl OrbitCore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tasks_client = self.tasks_client();
         let mut invalidations = tasks_client.subscribe();
-        let follower = Arc::new(make_follower(&self.runtime_handle, tasks_client));
+        let (access, mut access_rx) = watch::channel(HubAccess::default());
+        // The listener hears of a refusal where it hears of all else, never on the follower's task.
+        let (refused, mut refusals) = mpsc::unbounded_channel();
+        let refused_access = access.clone();
+        let follower = Arc::new(follow_orbit_tasks_with_refusal(
+            &self.runtime_handle,
+            tasks_client,
+            move |reason| {
+                refused_access.send_modify(|access| access.refused = true);
+                let _ = refused.send(conn_orbit::OrbitErrorReason::from(reason));
+            },
+        ));
         let mut status_rx = follower.status();
         let mut events_rx = follower.subscribe_events();
 
@@ -2335,16 +2452,39 @@ impl OrbitCore {
         // Attached before the renewal task starts, so its first read reaches this follower.
         feed.attach(&follower);
         let weak_follower = Arc::downgrade(&follower);
+        let renewal_read = Arc::new(RenewalRead::default());
+        let renewal = Arc::clone(&renewal_read);
+        let me_access = access.clone();
         let profile_channel_task = self.runtime_handle.spawn(async move {
             loop {
-                let wait = match feed.read_me(&profile_client).await {
-                    Ok(_) => PROFILE_CHANNEL_RENEWAL,
-                    Err(_) => PROFILE_CHANNEL_RETRY,
-                };
+                let asked = access_rx.borrow_and_update().retries;
+                let answer = feed.renew(&profile_client, &renewal).await;
                 if weak_follower.strong_count() == 0 {
                     return;
                 }
-                tokio::time::sleep(wait).await;
+                let wait = match &answer {
+                    Ok(_) => PROFILE_CHANNEL_RENEWAL,
+                    Err(error) => {
+                        if refuses_device(error) {
+                            // An attempt allowed since this request is still to be made.
+                            me_access.send_modify(|access| {
+                                access.refused |= access.retries == asked;
+                            });
+                        }
+                        PROFILE_CHANNEL_RETRY
+                    }
+                };
+                // A refusal, here or of the follower, ends the timer until one more attempt is allowed.
+                let refused_or_retried = tokio::time::timeout(wait, async {
+                    let _ = access_rx
+                        .wait_for(|access| access.refused || access.retries != asked)
+                        .await;
+                })
+                .await
+                .is_ok();
+                if refused_or_retried {
+                    let _ = access_rx.wait_for(|access| !access.refused).await;
+                }
             }
         });
 
@@ -2368,6 +2508,7 @@ impl OrbitCore {
                         let next = *status_rx.borrow_and_update();
                         listener.on_realtime_status(next.into());
                     },
+                    Some(reason) = refusals.recv() => listener.on_refused(reason.into()),
                     ev = events_rx.recv() => match ev {
                         Ok(OrbitRealtimeEvent::FleetChanged) => listener.on_fleet_changed(),
                         Ok(OrbitRealtimeEvent::ProfileChanged) => listener.on_profile_changed(),
@@ -2388,9 +2529,11 @@ impl OrbitCore {
         });
 
         let handle = RealtimeHandle {
-            _follower: follower,
+            follower,
             forward_task,
             profile_channel_task,
+            renewal_read,
+            access,
         };
         let previous = slot.replace(handle);
         drop(slot);
@@ -3631,18 +3774,35 @@ impl OrbitCore {
         .await
     }
 
-    /// Starts Orbit's realtime follower (`conn_orbit::realtime`: Orbit NATS `EVENTS` +
-    /// `PROFILE_NOTICES`, plus a
-    /// 30 s fallback poll) and forwards task/fleet/profile invalidations to `listener`. Binds
-    /// the private profile channel from `GET /api/v1/conn/me` and renews it every 5 minutes.
+    /// Starts Orbit's realtime follower (`conn_orbit::realtime`) and forwards what it hears to
+    /// `listener`. The follower decides the transport, asks for a full read on each new connection,
+    /// and polls only while it has none. Reads `GET /api/v1/conn/me` now and every 5 minutes.
     /// Replaces any active follower.
     pub fn start_realtime(&self, listener: Arc<dyn OrbitListener>) {
-        self.start_realtime_with(listener, follow_orbit_tasks);
+        self.install_follower(listener);
     }
 
-    /// Stops the active Orbit NATS realtime follower, if any. Safe to call more than once.
+    /// Allows one new attempt after the Hub refused this device ([`OrbitListener::on_refused`]).
+    /// Without a refusal, or without a follower, it does nothing.
+    pub fn retry_after_access_refresh(&self) {
+        let slot = self
+            .realtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(handle) = slot.as_ref() {
+            handle.retry();
+        }
+    }
+
+    /// Stops the active realtime follower, if any, with its connection and every task it started.
+    /// Safe to call more than once.
     pub fn stop_realtime(&self) {
-        let previous = self.realtime.lock().ok().and_then(|mut slot| slot.take());
+        let previous = self
+            .realtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        // The follower and its tasks stop outside the lock.
         drop(previous);
     }
 }
@@ -5784,6 +5944,7 @@ pub(crate) mod tests {
             fn on_realtime_status(&self, status: FfiTasksLiveStatus) {
                 let _ = self.status_tx.send(status);
             }
+            fn on_refused(&self, _reason: FfiOrbitErrorReason) {}
             fn on_fleet_changed(&self) {}
             fn on_profile_changed(&self) {}
             fn on_pull_requests_changed(&self) {}
@@ -5816,6 +5977,338 @@ pub(crate) mod tests {
         );
 
         orbit.stop_realtime();
+        orbit.stop_realtime();
+    }
+
+    /// A case of the monorepo's `contracts/realtime-auth.json`.
+    fn realtime_contract(case: &str) -> (u16, Value) {
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../../contracts/realtime-auth.json"))
+                .expect("the contract");
+        let status = contract[case]["status"].as_u64().expect("a status");
+        (
+            u16::try_from(status).expect("a status"),
+            contract[case]["answer"].clone(),
+        )
+    }
+
+    fn admitted_me() -> (u16, Value) {
+        let me = json!({ "data": {
+            "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9", "profile": null,
+        } });
+        (200, me)
+    }
+
+    type HubAnswer = Arc<dyn Fn(&str) -> Option<(u16, Value)> + Send + Sync>;
+
+    /// A Hub that answers by path, never when the test says `None`, and counts each request.
+    struct RealtimeHub {
+        answer: Mutex<HubAnswer>,
+        asked: Mutex<HashMap<String, usize>>,
+    }
+
+    impl RealtimeHub {
+        fn new(answer: impl Fn(&str) -> Option<(u16, Value)> + Send + Sync + 'static) -> Arc<Self> {
+            Arc::new(Self {
+                answer: Mutex::new(Arc::new(answer)),
+                asked: Mutex::default(),
+            })
+        }
+
+        fn answers(&self, answer: impl Fn(&str) -> Option<(u16, Value)> + Send + Sync + 'static) {
+            *self.answer.lock().expect("answer") = Arc::new(answer);
+        }
+
+        /// How often `/realtime`, `/realtime/auth` and `/me` were asked for.
+        fn asked(&self) -> [usize; 3] {
+            let asked = self.asked.lock().expect("asked");
+            ["/realtime", "/realtime/auth", "/me"]
+                .map(|path| asked.get(path).copied().unwrap_or_default())
+        }
+
+        /// An `OrbitCore` on the test's own runtime, so its timers follow the test's clock.
+        fn core(self: &Arc<Self>) -> Arc<OrbitCore> {
+            OrbitCore::on_runtime(
+                tokio::runtime::Handle::current(),
+                Arc::<Self>::clone(self),
+                conn_orbit::panels::bridge_guard::HubIdentity::fixed(&["https://hub.orbit"], &[]),
+            )
+        }
+    }
+
+    impl HubTransport for RealtimeHub {
+        fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
+            *self
+                .asked
+                .lock()
+                .expect("asked")
+                .entry(request.path.clone())
+                .or_default() += 1;
+            let answer = Arc::clone(&*self.answer.lock().expect("answer"));
+            Box::pin(async move {
+                let Some((status, body)) = answer(&request.path) else {
+                    return std::future::pending().await;
+                };
+                Ok(HubResponse {
+                    status,
+                    body: body.to_string(),
+                })
+            })
+        }
+    }
+
+    /// Keeps what it is told, in words.
+    #[derive(Default)]
+    struct Notices(Mutex<Vec<String>>);
+
+    impl Notices {
+        fn push(&self, notice: String) {
+            self.0.lock().expect("notices").push(notice);
+        }
+
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().expect("notices"))
+        }
+
+        fn refusals(&self) -> Vec<String> {
+            let mut all = self.take();
+            all.retain(|notice| notice.starts_with("refused"));
+            all
+        }
+    }
+
+    impl OrbitListener for Notices {
+        fn on_tasks_changed(&self, task_id: Option<i64>) {
+            self.push(format!("tasks {task_id:?}"));
+        }
+        fn on_realtime_status(&self, status: FfiTasksLiveStatus) {
+            self.push(format!("status {status:?}"));
+        }
+        fn on_refused(&self, reason: FfiOrbitErrorReason) {
+            self.push(format!("refused {reason:?}"));
+        }
+        fn on_fleet_changed(&self) {
+            self.push("fleet".to_owned());
+        }
+        fn on_profile_changed(&self) {
+            self.push("profile".to_owned());
+        }
+        fn on_pull_requests_changed(&self) {
+            self.push("pull requests".to_owned());
+        }
+    }
+
+    /// The clock stands still but for the follower's own waits, so these take no time.
+    const MOMENT: Duration = Duration::from_secs(1);
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_reaches_the_listener_and_ends_every_timer_until_one_retry() {
+        for (case, told) in [
+            ("identity_unknown", "refused NotANode"),
+            ("access_required", "refused AccessRequired"),
+        ] {
+            // The Hub refuses the config or the ticket, and `/me` with it or not.
+            for (refused_path, me_refused) in [
+                ("/realtime", false),
+                ("/realtime", true),
+                ("/realtime/auth", false),
+                ("/realtime/auth", true),
+            ] {
+                let hub = RealtimeHub::new(move |path| {
+                    Some(match path {
+                        path if path == refused_path => realtime_contract(case),
+                        "/me" if me_refused => realtime_contract(case),
+                        "/me" => admitted_me(),
+                        "/realtime" => realtime_contract("bus_show"),
+                        other => panic!("unexpected {other}"),
+                    })
+                });
+                let once = [1, usize::from(refused_path == "/realtime/auth"), 1];
+                let times = |n: usize| once.map(|count| count * n);
+                let orbit = hub.core();
+                let notices = Arc::new(Notices::default());
+                orbit.start_realtime(Arc::<Notices>::clone(&notices));
+
+                tokio::time::sleep(HOUR).await;
+                let heard = notices.take();
+                assert!(heard.contains(&told.to_owned()), "{heard:?}");
+                assert!(heard.contains(&"status Polling".to_owned()), "{heard:?}");
+                assert!(
+                    heard
+                        .iter()
+                        .all(|notice| notice == told || notice.starts_with("status")),
+                    "a poll has the app ask the Hub: {heard:?}"
+                );
+                assert_eq!(hub.asked(), times(1), "{case} {refused_path} {me_refused}");
+
+                // Still refused: one more attempt each time, however often the app asks at once.
+                for attempts in [2, 3] {
+                    orbit.retry_after_access_refresh();
+                    orbit.retry_after_access_refresh();
+                    tokio::time::sleep(HOUR).await;
+                    assert_eq!(notices.refusals(), [told]);
+                    assert_eq!(hub.asked(), times(attempts));
+                }
+
+                // Admitted again: the timers go on.
+                hub.answers(|path| {
+                    Some(match path {
+                        "/me" => admitted_me(),
+                        _ => (503, json!({})),
+                    })
+                });
+                orbit.retry_after_access_refresh();
+                tokio::time::sleep(HOUR).await;
+                let asked = hub.asked();
+                assert!(asked[0] > once[0] * 4 && asked[2] > 4, "{asked:?}");
+                assert_eq!(notices.refusals(), [""; 0]);
+                orbit.stop_realtime();
+            }
+        }
+    }
+
+    /// `/me` can be refused on its own: its loop waits as well, and the follower goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_me_is_asked_again_only_after_a_retry() {
+        let hub = RealtimeHub::new(|path| {
+            Some(match path {
+                "/me" => realtime_contract("identity_unknown"),
+                _ => (503, json!({})),
+            })
+        });
+        let orbit = hub.core();
+        orbit.retry_after_access_refresh();
+        orbit.start_realtime(Arc::new(Notices::default()));
+        tokio::time::sleep(HOUR).await;
+        assert_eq!(hub.asked()[2], 1);
+        assert!(hub.asked()[0] > 1);
+        orbit.retry_after_access_refresh();
+        tokio::time::sleep(HOUR).await;
+        assert_eq!(hub.asked()[2], 2);
+
+        // Without a refusal a retry asks nothing.
+        hub.answers(|path| {
+            Some(match path {
+                "/me" => admitted_me(),
+                _ => (503, json!({})),
+            })
+        });
+        orbit.start_realtime(Arc::new(Notices::default()));
+        tokio::time::sleep(MOMENT).await;
+        let before = hub.asked();
+        orbit.retry_after_access_refresh();
+        tokio::time::sleep(MOMENT).await;
+        assert_eq!(hub.asked(), before);
+    }
+
+    /// Each task of a follower holds the Hub's transport or the listener, so once nothing does, none is left.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_every_task_and_a_second_start_replaces_the_first() {
+        // An answer that never comes, also to `/me`, or one that leads to a bus that never answers.
+        for hangs in [true, false] {
+            let hub = RealtimeHub::new(move |path| {
+                if hangs {
+                    return None;
+                }
+                Some(match path {
+                    "/me" => admitted_me(),
+                    "/realtime" => realtime_contract("bus_show"),
+                    _ => realtime_contract("ticket_grant"),
+                })
+            });
+            let orbit = hub.core();
+            let idle = Arc::strong_count(&hub);
+            let start = || {
+                let notices = Arc::new(Notices::default());
+                let listening = Arc::downgrade(&notices);
+                orbit.start_realtime(notices);
+                listening
+            };
+            let first = start();
+            tokio::time::sleep(MOMENT).await;
+            assert!(first.upgrade().is_some());
+            assert!(Arc::strong_count(&hub) > idle);
+
+            let second = start();
+            tokio::time::sleep(MOMENT).await;
+            assert!(first.upgrade().is_none(), "the first still runs");
+            assert!(second.upgrade().is_some());
+
+            orbit.stop_realtime();
+            tokio::time::sleep(MOMENT).await;
+            assert!(second.upgrade().is_none(), "the second still runs");
+            assert_eq!(Arc::strong_count(&hub), idle, "a task still holds the Hub");
+            let asked = hub.asked();
+            tokio::time::sleep(HOUR).await;
+            assert_eq!(hub.asked(), asked, "a stopped follower asks the Hub");
+            orbit.stop_realtime();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ticket_and_a_token_stay_out_of_logs_and_diagnostics() {
+        struct Log(Mutex<String>);
+        impl log::Log for Log {
+            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                self.0.lock().expect("log").push_str(&format!(
+                    "{} {}\n",
+                    record.target(),
+                    record.args()
+                ));
+            }
+            fn flush(&self) {}
+        }
+        static LOG: Log = Log(Mutex::new(String::new()));
+        log::set_logger(&LOG).expect("the only logger of these tests");
+        log::set_max_level(log::LevelFilter::Trace);
+
+        let (_, grant) = realtime_contract("ticket_grant");
+        let hub = RealtimeHub::new(|path| {
+            Some(match path {
+                "/me" => admitted_me(),
+                "/realtime" => realtime_contract("bus_show"),
+                _ => realtime_contract("ticket_grant"),
+            })
+        });
+        let orbit = hub.core();
+        let notices = Arc::new(Notices::default());
+        orbit.start_realtime(Arc::<Notices>::clone(&notices));
+        tokio::time::sleep(MOMENT).await;
+        assert_eq!(hub.asked()[1], 1, "the ticket was granted");
+        // The offer without its ticket is logged: the log is heard.
+        hub.answers(|path| {
+            Some(match path {
+                "/me" => admitted_me(),
+                "/realtime" => realtime_contract("bus_show"),
+                _ => realtime_contract("grant"),
+            })
+        });
+        orbit.start_realtime(Arc::<Notices>::clone(&notices));
+        tokio::time::sleep(MOMENT).await;
+        // Then the Hub refuses, with a secret in what it says.
+        hub.answers(|_| {
+            Some((
+                403,
+                json!({"error": {
+                    "code": "node_access.required", "message": "fixture-token Zml4dHVyZS10aWNrZXQ",
+                }}),
+            ))
+        });
+        orbit.start_realtime(Arc::<Notices>::clone(&notices));
+        tokio::time::sleep(MOMENT).await;
+
+        let logged = LOG.0.lock().expect("log").clone();
+        assert!(logged.contains("gave no ticket"), "{logged}");
+        let shown = format!("{orbit:?} {:?}", notices.take());
+        assert!(shown.contains("refused AccessRequired"), "{shown}");
+        for secret in ["ticket", "token"] {
+            let secret = grant["data"][secret].as_str().expect("a secret");
+            assert!(!logged.contains(secret) && !shown.contains(secret));
+        }
         orbit.stop_realtime();
     }
 
@@ -5942,6 +6435,7 @@ pub(crate) mod tests {
         impl OrbitListener for Quiet {
             fn on_tasks_changed(&self, _task_id: Option<i64>) {}
             fn on_realtime_status(&self, _status: FfiTasksLiveStatus) {}
+            fn on_refused(&self, _reason: FfiOrbitErrorReason) {}
             fn on_fleet_changed(&self) {}
             fn on_profile_changed(&self) {}
             fn on_pull_requests_changed(&self) {}
@@ -5961,7 +6455,7 @@ pub(crate) mod tests {
                 .lock()
                 .expect("realtime")
                 .as_ref()
-                .map(|handle| Arc::clone(&handle._follower))
+                .map(|handle| Arc::clone(&handle.follower))
                 .expect("a handle");
             let attached = orbit
                 .profile_channels
@@ -5978,8 +6472,8 @@ pub(crate) mod tests {
         orbit.stop_realtime();
     }
 
-    /// Replacing the follower aborts its renewal caller, but the in-flight /me must
-    /// finish and apply its key to the installed follower before its next renewal.
+    /// A caller that is aborted leaves its in-flight /me to finish and apply its key to the
+    /// installed follower before the next read.
     #[test]
     fn an_aborted_feed_read_finishes_before_the_next_read() {
         const KEY_OLD: &str = "private-conn-profile.22222222222222222222222222222222";

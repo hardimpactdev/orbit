@@ -259,9 +259,6 @@ struct PullRequestsTabView: View {
             }
         }
         .background(theme.background)
-        .onReceive(NotificationCenter.default.publisher(for: .orbitPullRequestsChanged)) { _ in
-            Task { await model.load(store: store) }
-        }
         .refreshable { await model.refresh(store: store) }
     }
 
@@ -277,50 +274,23 @@ struct PullRequestsTabView: View {
     }
 }
 
-/// Hub's pull request notices for the page on screen, on the one realtime follower the shared
-/// `OrbitCore` keeps. Each visit owns its subscription: only the newest visit's `stop` ends it.
-@MainActor
-final class PullRequestChangeFollower {
-    private let listen: (@escaping @MainActor () -> Void) -> Void
-    private let stopListening: () -> Void
-    private var owner: UUID?
-
-    /// `listen` replaces any listener already following; `stop` ends it.
-    init(listen: @escaping (@escaping @MainActor () -> Void) -> Void, stop: @escaping () -> Void) {
-        self.listen = listen
-        stopListening = stop
-    }
-
-    func start(_ changed: @escaping @MainActor () -> Void) -> UUID {
-        let token = UUID()
-        owner = token
-        listen(changed)
-        return token
-    }
-
-    func stop(_ token: UUID) {
-        guard owner == token else { return }
-        owner = nil
-        stopListening()
-    }
-}
-
-extension Notification.Name {
-    /// Hub reported a change to its pull requests (`OrbitListener.onPullRequestsChanged`).
-    static let orbitPullRequestsChanged = Notification.Name("orbit.pullRequests.changed")
-}
-
 @MainActor
 @Observable
 final class WorkspacePullRequests {
     var rows: [PullRequestRow] = []
     private var request = UUID()
+    /// The notice waiting to be read, and the visit it came in.
+    @ObservationIgnored private var pendingRead: (visit: UUID, task: Task<Void, Never>)?
+    @ObservationIgnored private let debounce: Duration
     /// Why the last read failed. The rows from the read before stay on screen.
     private(set) var failure: String?
     /// Hub's note about its sync (`sync.notice`).
     private(set) var notice: String?
     var loading = true
     var filter = "All"
+
+    /// - Parameter debounce: how long a burst of notices may last before the list is read again.
+    init(debounce: Duration = .milliseconds(400)) { self.debounce = debounce }
 
     func candidates(query: String) -> [PullRequestRow] {
         rows.filter { row in
@@ -338,25 +308,42 @@ final class WorkspacePullRequests {
         !loading && failure == nil && selected(query: query).isEmpty
     }
 
-    func load(store: CoreStore) async {
-        await load { try await store.hubPullRequestPage(cursor: $0) }
-    }
-
-    /// The page is on screen: reads the list and reloads it on each of Hub's pull request notices,
-    /// until the task is cancelled. The subscription belongs to this visit, so a visit whose read
-    /// finishes after a newer visit began stops nothing of the newer one.
-    func show(following changes: PullRequestChangeFollower,
+    /// The page is on screen: reads the list, and once more after each burst of Hub's pull request
+    /// notices, until the task is cancelled. The subscription belongs to this visit, so a visit whose
+    /// read finishes after a newer visit began ends nothing of the newer one.
+    func show(following realtime: OrbitRealtime,
               page: @escaping @MainActor (_ cursor: String?) async throws -> HubPullRequestPage) async {
-        let owner = changes.start { [weak self] in
-            Task { await self?.load(page: page) }
+        let visit = UUID()
+        realtime.subscribe(visit, .init(
+            topic: .pullRequests,
+            changed: { [weak self] in self?.invalidate(visit, page: page) },
+            refused: { [weak self] in self?.failure = phoneTasksErrorText(reason: $0).title }))
+        defer {
+            realtime.unsubscribe(visit)
+            if pendingRead?.visit == visit {
+                pendingRead?.task.cancel()
+                pendingRead = nil
+            }
         }
-        defer { changes.stop(owner) }
         await load(page: page)
         while !Task.isCancelled { try? await Task.sleep(for: .seconds(3600)) }
     }
 
-    /// Pull to refresh: Hub syncs first, then the list is read.
+    /// Hub says pull requests changed. A burst of notices reads the list once, after it settles.
+    private func invalidate(_ visit: UUID, page: @escaping @MainActor (_ cursor: String?) async throws -> HubPullRequestPage) {
+        pendingRead?.task.cancel()
+        pendingRead = (visit, Task { [weak self, debounce] in
+            try? await Task.sleep(for: debounce)
+            guard !Task.isCancelled, let self else { return }
+            self.pendingRead = nil
+            await self.load(page: page)
+        })
+    }
+
+    /// Pull to refresh: Hub syncs first, then the list is read. It also lets the follower ask again
+    /// after a refusal.
     func refresh(store: CoreStore) async {
+        store.realtime.retryAfterAccessRefresh()
         await refresh(hub: { try await store.hubRefreshPullRequests() },
                       page: { try await store.hubPullRequestPage(cursor: $0) })
     }

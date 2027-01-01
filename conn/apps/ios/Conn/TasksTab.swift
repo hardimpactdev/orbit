@@ -31,12 +31,14 @@ final class TasksModel {
     /// The lane survives leaving the tab, like the other lists' filters.
     var lane: FfiTaskLane = .inProgress
 
-    @ObservationIgnored private var orbit: OrbitCore?
+    @ObservationIgnored private let hub: @MainActor () throws -> OrbitCore
+    @ObservationIgnored private let realtime: OrbitRealtime?
+    /// This tab's subscription to `realtime` while it is on screen.
+    @ObservationIgnored private let subscription = UUID()
     @ObservationIgnored private var request: UInt64 = 0
     /// Moves when the list on screen is cleared or replaced, or the tab leaves.
     @ObservationIgnored private var epoch: UInt64 = 0
     @ObservationIgnored private var visible = false
-    @ObservationIgnored private var listener: TasksListener?
     @ObservationIgnored private var clock: Task<Void, Never>?
     @ObservationIgnored private var profileRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var bindingCheck: Task<Void, Never>?
@@ -61,6 +63,8 @@ final class TasksModel {
     @ObservationIgnored private let detailLoader: (@Sendable (Int64) async throws -> FfiTaskDetail)?
 
     /// - Parameters:
+    ///   - hub: the app's Hub client (`CoreStore.hubClient`), which the loaders use by default.
+    ///   - realtime: the app's follower of Orbit's notices.
     ///   - bindingLoader: which Hub and profile this device is bound to; `OrbitCore.orbitBinding()`
     ///     by default.
     ///   - tasksLoader: the list, with Done read down to the given task when it is not `nil`;
@@ -68,6 +72,8 @@ final class TasksModel {
     ///   - cacheDirectory: where the list is saved; the app's Caches directory by default.
     ///   - debounce: how long a burst of realtime notices may last before the list is read again.
     init(
+        hub: @escaping @MainActor () throws -> OrbitCore = { throw URLError(.cannotConnectToHost) },
+        realtime: OrbitRealtime? = nil,
         bindingLoader: (@Sendable () async throws -> FfiOrbitBinding)? = nil,
         boundProfileLoader: (@Sendable () async throws -> FfiOrbitBoundProfile?)? = nil,
         tasksLoader: (@Sendable (_ oldestDoneId: Int64?) async throws -> FfiPhoneTasks)? = nil,
@@ -76,6 +82,8 @@ final class TasksModel {
         cacheDirectory: URL? = nil,
         debounce: Duration = .milliseconds(400)
     ) {
+        self.hub = hub
+        self.realtime = realtime
         self.bindingLoader = bindingLoader
         self.boundProfileLoader = boundProfileLoader
         self.tasksLoader = tasksLoader
@@ -115,7 +123,7 @@ final class TasksModel {
     }
 
     /// The tab came on screen: show the saved list if nothing is shown, ask `/me` which Hub and
-    /// profile this is, follow Orbit's notices, read the list and tick the row timers.
+    /// profile this is, hear Orbit's notices, read the list and tick the row timers.
     func appear() {
         visible = true
         if list == nil, let kept = saved.load() {
@@ -126,12 +134,11 @@ final class TasksModel {
             _ = await self?.checkBinding()
             self?.bindingCheck = nil
         }
-        if tasksLoader == nil {
-            guard let orbit = orbitCore() else { return }
-            let listener = TasksListener(model: self)
-            self.listener = listener
-            orbit.startRealtime(listener: listener)
-        }
+        realtime?.subscribe(subscription, .init(
+            topic: .tasks,
+            changed: { [weak self] in self?.invalidate() },
+            profileChanged: { [weak self] in self?.refreshProfile() },
+            refused: { [weak self] in self?.fail($0) }))
         read()
         clock?.cancel()
         clock = Task { [weak self] in
@@ -143,11 +150,10 @@ final class TasksModel {
         }
     }
 
-    /// The tab left the screen: stop following Orbit until it comes back.
+    /// The tab left the screen: it hears no notices until it comes back, and reads then.
     func disappear() {
         visible = false
-        orbit?.stopRealtime()
-        listener = nil
+        realtime?.unsubscribe(subscription)
         clock?.cancel()
         clock = nil
         profileRefreshTask?.cancel()
@@ -157,8 +163,10 @@ final class TasksModel {
         trailingRead = false
     }
 
-    /// Pull to refresh: the same single read as a realtime notice, awaited.
+    /// Pull to refresh: the same single read as a realtime notice, awaited. It also lets the follower
+    /// ask again after a refusal.
     func refresh() async {
+        realtime?.retryAfterAccessRefresh()
         read()
         await refreshLoop?.value
     }
@@ -217,8 +225,7 @@ final class TasksModel {
             if let loader = boundProfileLoader {
                 profile = try await loader()
             } else {
-                guard let orbit = orbitCore() else { return }
-                profile = try await orbit.boundProfile()
+                profile = try await hub().boundProfile()
             }
             if !Task.isCancelled {
                 self.boundProfile = profile
@@ -294,8 +301,7 @@ final class TasksModel {
             if let loader = bindingLoader {
                 binding = try await loader()
             } else {
-                guard let orbit = orbitCore() else { throw URLError(.cannotConnectToHost) }
-                binding = try await orbit.orbitBinding()
+                binding = try await hub().orbitBinding()
             }
             answer = .success(Self.scope(binding))
         } catch {
@@ -358,7 +364,7 @@ final class TasksModel {
     private func fetchTasks(_ through: Int64?) async -> Result<FfiPhoneTasks, Error> {
         do {
             if let loader = tasksLoader { return .success(try await loader(through)) }
-            guard let orbit = orbitCore() else { throw URLError(.cannotConnectToHost) }
+            let orbit = try hub()
             if let through { return .success(try await orbit.phoneTasksThroughDone(oldestDoneId: through)) }
             return .success(try await orbit.phoneTasks())
         } catch {
@@ -369,8 +375,7 @@ final class TasksModel {
     private func fetchPage(_ cursor: String) async -> Result<FfiPhoneDonePage, Error> {
         do {
             if let loader = moreDoneLoader { return .success(try await loader(cursor)) }
-            guard let orbit = orbitCore() else { throw URLError(.cannotConnectToHost) }
-            return .success(try await orbit.phoneTasksMoreDone(cursor: cursor))
+            return .success(try await hub().phoneTasksMoreDone(cursor: cursor))
         } catch {
             return .failure(error)
         }
@@ -381,24 +386,11 @@ final class TasksModel {
     func detail(for id: Int64) async throws -> FfiTaskDetail {
         do {
             if let loader = detailLoader { return try await loader(id) }
-            guard let orbit = orbitCore() else { throw URLError(.cannotConnectToHost) }
-            return try await orbit.taskDetail(taskId: id)
+            return try await hub().taskDetail(taskId: id)
         } catch {
             let reason = Self.reason(error)
             if Self.isPermanent(reason) { fail(reason) }
             throw error
-        }
-    }
-
-    private func orbitCore() -> OrbitCore? {
-        if let orbit { return orbit }
-        do {
-            let created = try OrbitCore(hubUrl: CoreStore.taskHub)
-            orbit = created
-            return created
-        } catch {
-            fail(.unreachable)
-            return nil
         }
     }
 }
@@ -439,40 +431,6 @@ struct TasksCache {
 
     static func hash(_ text: String) -> String {
         SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
-    }
-}
-
-/// Orbit's realtime notices, handed to the model on the main actor.
-private final class TasksListener: OrbitListener, @unchecked Sendable {
-    private weak var model: TasksModel?
-
-    @MainActor
-    init(model: TasksModel) {
-        self.model = model
-    }
-
-    func onTasksChanged(taskId: Int64?) {
-        // Any change, to one task or to the list, reads the list again (`onInvalidate`), once per
-        // burst.
-        Task { @MainActor [weak model] in
-            model?.invalidate()
-        }
-    }
-
-    func onRealtimeStatus(status: FfiTasksLiveStatus) {}
-
-    func onFleetChanged() {}
-
-    func onProfileChanged() {
-        Task { @MainActor [weak model] in
-            model?.refreshProfile()
-        }
-    }
-
-    func onPullRequestsChanged() {
-        Task { @MainActor in
-            NotificationCenter.default.post(name: .orbitPullRequestsChanged, object: nil)
-        }
     }
 }
 

@@ -44,8 +44,13 @@ struct WorkspaceRootView: View {
     @State private var environmentFilter: String?
     @State private var settledExpanded = false
     @State private var pullRequests = WorkspacePullRequests()
-    @State private var tasks = TasksModel()
+    @State private var tasks: TasksModel
     @FocusState private var searchFocused: Bool
+
+    init(store: CoreStore) {
+        self.store = store
+        _tasks = State(initialValue: TasksModel(hub: { try store.hubClient() }, realtime: store.realtime))
+    }
 
     /// Conn mobile's `WorkspacePhoneBar`: the navigation bottom toolbar holds the settings button,
     /// the tab switcher and the new-thread button, separated by flexible spacers. UIKit draws all of
@@ -231,6 +236,9 @@ struct WorkspaceRootView: View {
         .onAppear {
             showPendingLink()
         }
+        .onChange(of: scenePhase == .active, initial: true) { _, active in
+            if active { store.followHub() }
+        }
         // Read again when the primary connects; a saved primary that is down still reads the
         // fleet, so the machine chip can offer a Node that is up.
         .task(id: scenePhase == .active ? feedSignature(store.environmentId, store.status == .connected) : nil) {
@@ -277,8 +285,8 @@ struct WorkspaceRootView: View {
         }
         .task(id: selectedTab == .pullRequests && navigationPath.isEmpty ? (store.environmentId ?? "") : nil) {
             guard selectedTab == .pullRequests, navigationPath.isEmpty else { return }
-            // Reads the list and follows Hub's notices until the page leaves the screen.
-            await pullRequests.show(following: store.pullRequestChanges) { [store] cursor in
+            // Reads the list and hears Hub's notices until the page leaves the screen.
+            await pullRequests.show(following: store.realtime) { [store] cursor in
                 try await store.hubPullRequestPage(cursor: cursor)
             }
         }

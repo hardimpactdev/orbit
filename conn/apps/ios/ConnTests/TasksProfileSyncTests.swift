@@ -422,6 +422,323 @@ final class TasksCacheTests: XCTestCase {
     }
 }
 
+/// The app's one follower of Orbit's notices: when the root store starts it anew, and what the
+/// visible screen reads for it.
+@MainActor
+final class OrbitRealtimeTests: XCTestCase {
+    /// The root store with a Tasks tab and a Pull requests page on its follower.
+    @MainActor
+    private final class App {
+        let follower = FakeFollower()
+        let orbit = FakeOrbit(profile: 42)
+        let store = CoreStore(scope: "", session: QuietSession(noHandle: .init()))
+        let tasks: TasksModel
+        let pullRequests = WorkspacePullRequests(debounce: App.debounce)
+        private(set) var pullRequestReads = 0
+        private var page: Task<Void, Never>?
+        private let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbit-realtime-tests-\(UUID().uuidString)", isDirectory: true)
+
+        static let debounce = Duration.milliseconds(40)
+
+        init() {
+            store.realtime = OrbitRealtime(hub: follower.hub, coalescing: .milliseconds(20))
+            let orbit = orbit
+            tasks = TasksModel(
+                realtime: store.realtime,
+                bindingLoader: { try await orbit.me() },
+                boundProfileLoader: { nil },
+                tasksLoader: { try await orbit.board($0) },
+                cacheDirectory: directory,
+                debounce: App.debounce
+            )
+            store.pathChanged(available: true) // The path a monitor reports first is no change.
+        }
+
+        var taskReads: Int { orbit.with { $0.boardCalls } }
+
+        func showPullRequests() {
+            page = Task { [self] in
+                await pullRequests.show(following: store.realtime) { _ in
+                    self.pullRequestReads += 1
+                    return try HubPullRequestPage.decode(#"{"entries":[],"truncated":false}"#)
+                }
+            }
+        }
+
+        func hidePullRequests() async {
+            page?.cancel()
+            await page?.value
+            page = nil
+        }
+
+        /// Longer than a restart and the read after it take, so a read too many shows.
+        func settle() async {
+            try? await Task.sleep(for: .milliseconds(250))
+            await tasks.settle()
+        }
+
+        func finish() async {
+            tasks.disappear()
+            await hidePullRequests()
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
+
+    /// The store's own connection, which these tests leave alone.
+    private final class QuietSession: ConnSession, @unchecked Sendable {
+        override func core() -> ConnCore? { nil }
+        override func state() -> FfiSessionState {
+            FfiSessionState(revision: 1, connectionId: 1, phase: .idle(message: nil), serverUrl: nil, environmentId: nil,
+                            offlineReady: false, showsOffline: false, hasConnected: false, identityEpoch: 1,
+                            failedTries: 0, startRetries: 0, inGrace: false)
+        }
+        override func foreground() {}
+        override func background() {}
+        override func finishBackground() async {}
+        override func linkedNodes(primaryId: String, savedSessions: [FfiSavedSession], disabled: [String],
+                                  demand: [String], instanceOptIn: [String]) async throws -> FfiLinkedDiscovery {
+            throw FfiError.Orbit(message: "synthetic", reason: .unreachable)
+        }
+    }
+
+    func testABurstOfNoticesReadsEachVisibleScreenOnce() async {
+        let app = App()
+        app.store.followHub()
+        app.tasks.appear()
+        app.showPullRequests()
+        await app.settle()
+        XCTAssertEqual(app.taskReads, 1)
+        XCTAssertEqual(app.pullRequestReads, 1)
+        for id in 0..<10 {
+            app.follower.active?.onTasksChanged(taskId: Int64(id))
+            app.follower.active?.onPullRequestsChanged()
+        }
+        await app.settle()
+        XCTAssertEqual(app.taskReads, 2)
+        XCTAssertEqual(app.pullRequestReads, 2)
+        await app.finish()
+    }
+
+    func testReturnFromTheBackgroundRestartsOnceAndReadsOnce() async {
+        for showsTasks in [true, false] {
+            let app = App()
+            app.store.followHub()
+            app.store.followHub()
+            app.follower.connect()
+            if showsTasks { app.tasks.appear() } else { app.showPullRequests() }
+            await app.settle()
+            let reads = { showsTasks ? app.taskReads : app.pullRequestReads }
+            XCTAssertEqual(app.follower.starts, 1)
+            let before = reads()
+
+            // Control Centre or an alert.
+            app.store.handleScenePhase(.inactive)
+            app.store.handleScenePhase(.active)
+            app.store.followHub()
+            await app.settle()
+            XCTAssertEqual(app.follower.starts, 1, "inactive then active does nothing")
+            XCTAssertEqual(app.follower.stops, 0)
+            XCTAssertEqual(reads(), before)
+
+            app.store.handleScenePhase(.inactive)
+            app.store.handleScenePhase(.background)
+            XCTAssertEqual(app.follower.stops, 1)
+            XCTAssertNil(app.follower.active, "nothing follows in the background")
+            app.store.pathChanged(available: true)
+            app.store.followHub()
+            await app.settle()
+            XCTAssertEqual(app.follower.starts, 1, "and nothing starts there")
+
+            // The path often changes while the app comes back.
+            app.store.handleScenePhase(.inactive)
+            app.store.handleScenePhase(.active)
+            app.store.followHub()
+            app.store.pathChanged(available: true)
+            await app.settle()
+            XCTAssertEqual(app.follower.starts, 2, "one restart")
+            XCTAssertEqual(reads(), before, "the follower asks for the read, once it is connected")
+            app.follower.connect()
+            await app.settle()
+            XCTAssertEqual(reads(), before + 1, "one full read")
+            await app.finish()
+        }
+    }
+
+    func testRepeatedPathChangesLeadToOneRestart() async {
+        let app = App()
+        app.store.followHub()
+        app.follower.connect()
+        app.tasks.appear()
+        await app.settle()
+        let before = app.taskReads
+
+        app.store.pathChanged(available: false)
+        await app.settle()
+        XCTAssertEqual(app.follower.starts, 1, "a path that cannot be used restarts nothing")
+
+        for _ in 0..<5 { app.store.pathChanged(available: true) }
+        await app.settle()
+        XCTAssertEqual(app.follower.starts, 2)
+        app.follower.connect()
+        await app.settle()
+        XCTAssertEqual(app.taskReads, before + 1)
+
+        // The background ends a restart that still waits.
+        app.store.pathChanged(available: true)
+        app.store.handleScenePhase(.background)
+        await app.settle()
+        XCTAssertEqual(app.follower.starts, 2)
+        XCTAssertNil(app.follower.active)
+        app.store.handleScenePhase(.active)
+        await app.finish()
+    }
+
+    func testPollingBeforeLiveReadsTheVisibleScreenOnce() async {
+        let app = App()
+        app.store.followHub()
+        app.tasks.appear()
+        app.showPullRequests()
+        await app.settle()
+        app.follower.active?.onRealtimeStatus(status: .polling)
+        await app.settle()
+        XCTAssertEqual(app.taskReads, 1, "at launch the screen has just read")
+
+        app.store.pathChanged(available: true)
+        await app.settle()
+        for status in [FfiTasksLiveStatus.connecting, .polling, .connecting, .polling] {
+            app.follower.active?.onRealtimeStatus(status: status)
+        }
+        await app.settle()
+        XCTAssertEqual(app.taskReads, 2)
+        XCTAssertEqual(app.pullRequestReads, 2)
+
+        app.follower.connect()
+        await app.settle()
+        XCTAssertEqual(app.taskReads, 3, "the new connection asks for its own full read")
+        XCTAssertEqual(app.pullRequestReads, 3)
+
+        // A connection lost later reads everything when it is back, not before.
+        app.follower.active?.onRealtimeStatus(status: .polling)
+        await app.settle()
+        XCTAssertEqual(app.taskReads, 3)
+        XCTAssertEqual(app.pullRequestReads, 3)
+        await app.finish()
+    }
+
+    func testATabChangeNeverStopsTheFollowerAndAHiddenScreenReadsWhenItAppears() async {
+        let app = App()
+        app.store.followHub()
+        app.follower.connect()
+        app.tasks.appear()
+        await app.settle()
+        let before = app.taskReads
+
+        app.tasks.disappear()
+        app.showPullRequests()
+        await app.settle()
+        XCTAssertEqual(app.pullRequestReads, 1)
+        app.follower.connect() // A full read, for the visible screen alone.
+        await app.settle()
+        XCTAssertEqual(app.taskReads, before, "a hidden screen reads nothing")
+        XCTAssertEqual(app.pullRequestReads, 2)
+
+        // A notice that still waits when the page leaves is not read for it.
+        app.follower.active?.onPullRequestsChanged()
+        await app.hidePullRequests()
+        app.tasks.appear()
+        await app.settle()
+        XCTAssertEqual(app.taskReads, before + 1)
+        XCTAssertEqual(app.pullRequestReads, 2)
+        XCTAssertEqual(app.follower.starts, 1)
+        XCTAssertEqual(app.follower.stops, 0)
+        await app.finish()
+    }
+
+    func testAnOlderFollowerIsNotHeardAnyMore() async throws {
+        let app = App()
+        app.store.followHub()
+        app.tasks.appear()
+        await app.settle()
+        let old = try XCTUnwrap(app.follower.active)
+        func say() {
+            old.onTasksChanged(taskId: nil)
+            old.onRealtimeStatus(status: .polling)
+            old.onRefused(reason: .accessRequired)
+        }
+        // Said just before the stop, and heard after it.
+        say()
+        app.store.handleScenePhase(.background)
+        await app.settle()
+        XCTAssertEqual(app.taskReads, 1)
+        app.store.handleScenePhase(.active)
+        await app.settle()
+        XCTAssertEqual(app.follower.starts, 2)
+        say()
+        await app.settle()
+        XCTAssertEqual(app.taskReads, 1)
+        XCTAssertTrue(app.tasks.isLoaded, "its refusal is an old one")
+        await app.finish()
+    }
+
+    func testARefusalShowsAndEachWayToAskAgainAllowsOneAttempt() async {
+        let app = App()
+        app.store.followHub()
+        app.follower.connect()
+        app.tasks.appear()
+        app.showPullRequests()
+        await app.settle()
+        let before = (app.taskReads, app.pullRequestReads)
+
+        app.follower.active?.onRefused(reason: .notANode)
+        await app.settle()
+        guard case let .failed(notice) = app.tasks.state else { return XCTFail("the tab shows the refusal") }
+        XCTAssertEqual(notice.title, "This device is not an Orbit Node")
+        XCTAssertEqual(app.pullRequests.failure, "This device is not an Orbit Node")
+        XCTAssertEqual(app.taskReads, before.0, "nothing asks the Hub for it")
+        XCTAssertEqual(app.pullRequestReads, before.1)
+        XCTAssertEqual(app.follower.retries, 0)
+        XCTAssertEqual(app.follower.starts, 1)
+
+        await app.tasks.refresh()
+        XCTAssertEqual(app.follower.retries, 1, "pull to refresh")
+        app.store.pathChanged(available: true)
+        await app.settle()
+        XCTAssertEqual(app.follower.starts, 2, "another network")
+        app.store.handleScenePhase(.background)
+        app.store.handleScenePhase(.active)
+        await app.settle()
+        XCTAssertEqual(app.follower.starts, 3, "the return from the background")
+        XCTAssertEqual(app.follower.retries, 1)
+        await app.finish()
+    }
+}
+
+/// The follower of one Hub client: a new listener replaces the old one. The test speaks for it.
+@MainActor
+final class FakeFollower {
+    private(set) var active: (any OrbitListener)?
+    private(set) var starts = 0
+    private(set) var stops = 0
+    private(set) var retries = 0
+
+    var hub: OrbitRealtime.Hub {
+        .init(
+            start: { self.active = $0; self.starts += 1 },
+            stop: { self.active = nil; self.stops += 1 },
+            retry: { self.retries += 1 })
+    }
+
+    /// A new connection, which asks for a full read.
+    func connect() {
+        active?.onRealtimeStatus(status: .live)
+        active?.onTasksChanged(taskId: nil)
+        active?.onFleetChanged()
+        active?.onProfileChanged()
+        active?.onPullRequestsChanged()
+    }
+}
+
 /// A Hub for one device: which Hub and profile it is bound to, its lists, and holds on reads.
 /// A held board answers with the list of the profile bound when it was asked.
 private final class FakeOrbit: @unchecked Sendable {
