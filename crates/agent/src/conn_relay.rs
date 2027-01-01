@@ -1,7 +1,8 @@
 //! Follows Conn's sidecar stream and forwards its observations to the Hub.
 //!
 //! [`Relay::follow`] does so over NATS, which stores each observation. [`Relay::follow_bus`] does so over the message bus,
-//! which stores nothing: it tells what is true of each chat now ([`chats`]). No shipped agent calls it yet.
+//! which stores nothing: it tells what is true of each chat now ([`chats`]). The Linux agent does once it is
+//! on the bus.
 
 mod bus;
 #[cfg(test)]

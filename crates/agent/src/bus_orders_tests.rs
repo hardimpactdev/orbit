@@ -689,7 +689,7 @@ async fn a_running_order_is_joined_on_the_bus_that_the_connection_moved_to() {
     let http = Http::start(&fleet, key.public(), &[&one]).await;
     let state = tempfile::tempdir().unwrap();
     let connection = bus::Bus::start(bus::Settings {
-        hub: http.url.clone(),
+        hub: bus::HubOrigin::read(Some(&http.url)),
         address: None,
         node: NODE.into(),
         key,

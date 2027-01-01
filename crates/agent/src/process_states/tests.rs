@@ -346,6 +346,76 @@ async fn the_hub_gets_everything_after_a_reconnect_or_its_own_restart() {
     run.abort();
 }
 
+/// The agent moves from NATS to the bus while it runs. The Hub gets everything there at once, and NATS may go: nothing of this needs
+/// it any more.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_the_hub_gets_everything_over_the_bus_once_the_agent_is_there() {
+    use crate::test_bus::{Line as Bus, NODE};
+    use futures::StreamExt as _;
+    use orbit_agent::transport::{Line, Way};
+
+    let nats = crate::test_nats::Nats::start().await;
+    let hub = async_nats::connect(&nats.url).await.unwrap();
+    let subject = orbit_proto::process_states::subject("orbit", NODE);
+    let mut asks = hub.subscribe(subject).await.unwrap();
+    hub.flush().await.unwrap();
+    let (got, mut reports) = tokio::sync::mpsc::unbounded_channel();
+    let (over_nats, over_bus) = (got.clone(), got);
+    let took = |report: &[u8]| -> Report { serde_json::from_slice(report).unwrap() };
+    tokio::spawn(async move {
+        while let Some(request) = asks.next().await {
+            over_nats.send(("nats", took(&request.payload))).unwrap();
+            let reply = serde_json::to_vec(&Reply { ok: true }).unwrap();
+            hub.publish(request.reply.unwrap(), reply.into())
+                .await
+                .unwrap();
+        }
+    });
+    let mut bus = Bus::start().await;
+    let answer = move |report: &[u8]| {
+        over_bus.send(("bus", took(report))).unwrap();
+        Ok(serde_json::to_vec(&Reply { ok: true }).unwrap())
+    };
+    bus.answer(ask::PROCESS_STATES, answer).await;
+    let mut next = async || {
+        let report = tokio::time::timeout(Duration::from_secs(10), reports.recv()).await;
+        let (over, report) = report.expect("a report").unwrap();
+        (over, report.after, report.changed.len())
+    };
+
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let (_connection, connected) = watch::channel((1, true));
+    let uplink = Uplink::over_nats(client.clone(), "orbit", NODE);
+    let line = Line::new(Way::nats(uplink, connected));
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files {
+        ledger: dir.path().join("process-restarts.json"),
+        shown: dir.path().join("orbit-processes.prom"),
+    };
+    let look = || saw(0, "boot", &[observed(1, State::Running, 0)]);
+    let run = tokio::spawn(run_with(line.uplink(), files, line.reach(), look));
+    assert_eq!(next().await, ("nats", None, 1));
+
+    line.go(Way::bus(&bus.node, NODE, |_| {}));
+    client.drain().await.unwrap();
+    drop(nats);
+    assert_eq!(
+        next().await,
+        ("bus", None, 1),
+        "without waiting for the next look"
+    );
+    bus.cut().await;
+    bus.mend().await;
+    assert_eq!(
+        next().await,
+        ("bus", None, 1),
+        "its connection is the bus's now"
+    );
+    assert!(!run.is_finished());
+    run.abort();
+}
+
 #[test]
 fn restarts_by_themselves_add_up_over_starts_by_orbit_a_reboot_and_a_new_agent() {
     let dir = tempfile::tempdir().unwrap();
@@ -508,4 +578,101 @@ fn a_look_at_the_units_of_this_machine() {
     assert!(back.since.is_some());
     let stopped = |id: u64| none_enabled.seen[&(None, id)].observed.state == State::Stopped;
     assert!((1..=count).all(stopped));
+}
+
+/// The connection goes while the Hub has yet to answer. The agent waits for no answer that cannot come: what it saw goes over the
+/// next connection at once, all of it, as nobody knows whether the Hub took the first one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_lost_with_its_connection_holds_up_no_report_over_the_next_one() {
+    use orbit_bus_proto::{Refusal, fleet};
+
+    let line = crate::test_bus::Line::start().await;
+    let (got, mut reports) = tokio::sync::mpsc::unbounded_channel();
+    let silent = std::sync::atomic::AtomicBool::new(true);
+    let subject = fleet::to_hub(ask::PROCESS_STATES, crate::test_bus::NODE);
+    let _answers = line
+        .hub
+        .serve_calls(&subject, move |request| {
+            let report: Report = serde_json::from_slice(&request.payload).unwrap();
+            got.send((report.seq, report.after, report.changed.len()))
+                .unwrap();
+            let first = silent.swap(false, Ordering::Relaxed);
+            async move {
+                if first {
+                    std::future::pending::<()>().await;
+                }
+                let reply = serde_json::to_vec(&Reply { ok: true }).unwrap();
+                Ok::<_, Refusal>(reply.into())
+            }
+        })
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files {
+        ledger: dir.path().join("process-restarts.json"),
+        shown: dir.path().join("orbit-processes.prom"),
+    };
+    let (connection, connected) = watch::channel((1, true));
+    let look = || saw(0, "boot", &[observed(1, State::Running, 0)]);
+    let run = tokio::spawn(run_with(line.uplink(), files, connected, look));
+    // Less than the agent would wait for an answer.
+    let mut next = async || {
+        let report = tokio::time::timeout(REPLY / 2, reports.recv()).await;
+        report
+            .expect("a report before the lost answer times out")
+            .unwrap()
+    };
+    assert_eq!(next().await, (1, None, 1));
+    connection.send((2, false)).unwrap();
+    connection.send((3, true)).unwrap();
+    assert_eq!(next().await, (2, None, 1));
+    // Gone and not back yet: nothing goes out, and the next connection gets everything again.
+    connection.send((4, false)).unwrap();
+    connection.send((5, true)).unwrap();
+    assert_eq!(next().await, (3, None, 1));
+    run.abort();
+}
+
+/// The Hub is there and does not take the report yet, as while it starts. The same look goes out again soon, not a minute later with
+/// the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_that_the_hub_did_not_take_goes_out_again_before_the_next_look() {
+    use std::sync::atomic::AtomicUsize;
+
+    let mut line = crate::test_bus::Line::start().await;
+    let (got, mut reports) = tokio::sync::mpsc::unbounded_channel();
+    let refuses = AtomicUsize::new(2);
+    let answer = move |report: &[u8]| {
+        let report: Report = serde_json::from_slice(report).unwrap();
+        got.send((report.after, report.changed.len())).unwrap();
+        let refused = refuses.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            left.checked_sub(1)
+        });
+        match refused {
+            Ok(_) => Err(orbit_bus_proto::Refusal::new("hub.not_ready", "synthetic")),
+            Err(_) => Ok(serde_json::to_vec(&Reply { ok: true }).unwrap()),
+        }
+    };
+    line.answer(ask::PROCESS_STATES, answer).await;
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files {
+        ledger: dir.path().join("process-restarts.json"),
+        shown: dir.path().join("orbit-processes.prom"),
+    };
+    let looks = std::sync::Arc::new(AtomicUsize::new(0));
+    let looked = std::sync::Arc::clone(&looks);
+    let look = move || {
+        looked.fetch_add(1, Ordering::SeqCst);
+        saw(0, "boot", &[observed(1, State::Running, 0)])
+    };
+    let run = tokio::spawn(run_with(line.uplink(), files, line.reach(), look));
+    for _ in 0..3 {
+        let report = tokio::time::timeout(Duration::from_secs(10), reports.recv()).await;
+        assert_eq!(report.expect("the report again"), Some((None, 1)));
+    }
+    // It was taken, so nothing more goes out until the next look.
+    let more = tokio::time::timeout(Duration::from_secs(5), reports.recv()).await;
+    assert!(more.is_err(), "{more:?}");
+    assert_eq!(looks.load(Ordering::SeqCst), 1);
+    run.abort();
 }

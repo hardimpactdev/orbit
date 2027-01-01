@@ -236,10 +236,7 @@ mod tests {
         follower.abort();
 
         *current.lock().unwrap() = policy(4, 10);
-        let link = crate::executor::Link {
-            uplink: line.uplink(),
-            runtime: tokio::runtime::Handle::current(),
-        };
+        let link = crate::executor::Link::new(line.uplink());
         let imported = tokio::task::spawn_blocking(move || {
             let missing = import(&link, &path, 11).unwrap_err();
             assert!(missing.contains("missing Instance 11"), "{missing}");

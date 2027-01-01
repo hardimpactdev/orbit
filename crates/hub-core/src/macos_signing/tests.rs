@@ -691,6 +691,8 @@ async fn a_receipt_names_the_mac_as_it_is_where_it_got_the_order(app: Applicatio
     let sent = agent.runs().len();
 
     let bus = LiveBus::serving(&s).await;
+    // The Mac finishes its move before it gets on the bus. There it is its identity, whatever name NATS may still have for it.
+    db::node_wire::test_moved(SIGNING_HOST).await;
     let mac = bus.join(&s, SIGNING_HOST).await;
     db::node_wire::test_legacy(SIGNING_HOST, None).await;
     let hub = db::hub_key::signing_key().await.unwrap().verifying_key();

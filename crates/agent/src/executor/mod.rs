@@ -46,16 +46,28 @@ use crate::orders::finalize;
 pub(crate) use accounts::gid as group_id;
 use orbit_agent::Uplink;
 
-/// The agent's way to the Hub and the runtime that drives it from blocking actions.
+/// The way to the Hub and the runtime that drives it from blocking actions.
 #[derive(Clone)]
 pub struct Link {
+    /// What an order uses until it ends: the connection that brought it. Everything else goes the agent's own way.
     pub uplink: Uplink,
+    /// The agent's own way, for what outlives an order.
+    pub agent: Uplink,
     pub runtime: tokio::runtime::Handle,
 }
 
 impl Link {
+    /// The agent's own way, which `uplink` is. Call it within the runtime.
+    pub fn new(uplink: Uplink) -> Self {
+        Self {
+            agent: uplink.clone(),
+            uplink,
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+
     /// The connection to the broker, for what only that carries.
-    pub fn nats(&self) -> Result<&async_nats::Client, String> {
+    pub fn nats(&self) -> Result<async_nats::Client, String> {
         self.uplink.nats().ok_or_else(no_nats)
     }
 }
@@ -65,6 +77,7 @@ fn no_nats() -> String {
 }
 
 /// What an action may need to know about the agent.
+#[derive(Clone)]
 pub struct Context {
     pub started_at: DateTime<Utc>,
     /// Who the node is on the wire: its identity, or its name while the agent has none ([`crate::identity`]).
@@ -113,12 +126,14 @@ pub struct Context {
     pub lan_peers_trigger: std::sync::Arc<tokio::sync::Notify>,
     /// The Hub's public key this node pinned. The observer reports it.
     pub hub_key: orbit_agent::lane::HubKey,
+    /// The Hub's HTTP origin this node keeps. The observer reports it.
+    pub hub_origin: orbit_agent::bus::HubOrigin,
     /// This node's end of the bulk lane.
     pub lane: Option<std::sync::Arc<orbit_agent::lane::Lane>>,
     /// The Remote Control Terminal. The bus connection's events reach it before anything else.
     pub terminal: std::sync::Arc<terminal::Terminal>,
     /// The task facts of the Hub, while this node runs Metrics.
-    pub task_insights: orbit_agent::task_insights::Store,
+    pub task_insights: std::sync::Arc<orbit_agent::task_insights::Store>,
     /// The public advisories, while this node runs Metrics.
     pub advisories: std::sync::Arc<orbit_agent::advisories::Store>,
 }
@@ -134,11 +149,20 @@ pub(crate) fn advisories(state: &str) -> std::sync::Arc<orbit_agent::advisories:
 }
 
 /// Where [`Context::task_insights`] is in the agent's `state` folder.
-pub(crate) fn task_insights(state: &str) -> orbit_agent::task_insights::Store {
-    orbit_agent::task_insights::Store::at(std::path::Path::new(state).join("task-insights.jsonl"))
+pub(crate) fn task_insights(state: &str) -> std::sync::Arc<orbit_agent::task_insights::Store> {
+    let path = std::path::Path::new(state).join("task-insights.jsonl");
+    std::sync::Arc::new(orbit_agent::task_insights::Store::at(path))
 }
 
 impl Context {
+    /// The context of the orders that `uplink` brings. Everything but the connection is the agent's.
+    pub fn over(&self, uplink: Uplink) -> Self {
+        Self {
+            link: self.link.clone().map(|link| Link { uplink, ..link }),
+            ..self.clone()
+        }
+    }
+
     pub fn link(&self) -> Result<&Link, String> {
         self.link.as_ref().ok_or_else(no_nats)
     }
@@ -544,6 +568,7 @@ pub(crate) mod tests {
             ),
             lan_peers_trigger: std::sync::Arc::new(tokio::sync::Notify::new()),
             hub_key: Default::default(),
+            hub_origin: Default::default(),
             lane: None,
             terminal: terminal::tests::Machine::new().terminal(),
             task_insights: task_insights(&state),

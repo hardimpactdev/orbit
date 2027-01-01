@@ -10,7 +10,7 @@
 //! own: the source's HTTPS listener and the destination's pull, import and activation. A restarted agent resumes them
 //! ([`resume_broker_handoff`]) before it dials any broker.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -61,20 +61,22 @@ const MOVE_BACK_WAIT: Duration = Duration::from_secs(5);
 ///
 /// It begins with `ORBIT_NATS_URL`, before anything can ask. The start settles the saved switch ([`start`]), and from then
 /// on each side of a switch that a [`HubTarget`] applies puts its broker in effect. [`Self::follow`] moves the connection
-/// there afterwards. An agent that reaches its Hub over the message bus may have no such connection.
+/// there afterwards. An agent that reaches its Hub over the message bus has such a connection only until nothing of its is left in
+/// JetStream ([`Self::left`]).
 #[derive(Clone)]
 pub struct Broker(Arc<Line>);
 
 struct Line {
     effect: watch::Sender<(Side, String)>,
-    connection: OnceLock<Connection>,
-    stranded: CancellationToken,
+    connection: watch::Sender<Option<Arc<Connection>>>,
 }
 
 struct Connection {
     client: async_nats::Client,
     /// The broker the client was sent to last. None while a move has not ended.
     dialed: tokio::sync::Mutex<Option<String>>,
+    /// A rollback found that the client cannot go back.
+    stranded: CancellationToken,
 }
 
 impl Broker {
@@ -83,15 +85,30 @@ impl Broker {
     pub fn new(url: &str) -> Self {
         Self(Arc::new(Line {
             effect: watch::Sender::new((Side::Destination, url.to_owned())),
-            connection: OnceLock::new(),
-            stranded: CancellationToken::new(),
+            connection: watch::Sender::new(None),
         }))
     }
 
-    /// Takes the agent's `client`, which dialed the broker in effect. An agent has one.
-    pub fn connected(&self, client: async_nats::Client) {
-        let dialed = tokio::sync::Mutex::new(Some(self.url()));
-        let _ = self.0.connection.set(Connection { client, dialed });
+    /// Takes the agent's `client`, which dialed `url`. An agent has one at a time.
+    pub fn connected(&self, client: async_nats::Client, url: &str) {
+        self.0.connection.send_replace(Some(Arc::new(Connection {
+            client,
+            dialed: tokio::sync::Mutex::new(Some(url.to_owned())),
+            stranded: CancellationToken::new(),
+        })));
+    }
+
+    /// Lets go of the agent's client, which closes. What the broker is stays known.
+    pub fn left(&self) {
+        self.0.connection.send_replace(None);
+    }
+
+    /// How the agent's client stands; none for an agent without one.
+    pub(crate) fn state(&self) -> Option<async_nats::connection::State> {
+        let connection = self.0.connection.borrow();
+        connection
+            .as_ref()
+            .map(|connection| connection.client.connection_state())
     }
 
     /// Puts the broker of `side` in effect.
@@ -112,9 +129,14 @@ impl Broker {
     /// waits for one. A rollback does not: the prior broker is there, so the agent starts again to dial it
     /// ([`Self::stranded`]), as after a rollback at the deadline.
     pub async fn follow(self) {
-        let Some(Connection { client, dialed }) = self.0.connection.get() else {
+        let Some(connection) = self.0.connection.borrow().clone() else {
             return;
         };
+        let Connection {
+            client,
+            dialed,
+            stranded,
+        } = &*connection;
         let mut effect = self.0.effect.subscribe();
         let mut dialed = dialed.lock().await;
         loop {
@@ -134,16 +156,30 @@ impl Broker {
                 // Another step came meanwhile. This holds the sender.
                 _ = effect.changed() => {}
                 () = tokio::time::sleep(MOVE_BACK_WAIT), if side == Side::Prior => {
-                    self.0.stranded.cancel();
+                    stranded.cancel();
                     return;
                 }
             }
         }
     }
 
-    /// Waits until a rollback finds that the broker connection cannot go back without the agent's restart.
+    /// Waits until a rollback finds that the broker connection cannot go back: only a new one can.
     pub async fn stranded(&self) {
-        self.0.stranded.cancelled().await;
+        let mut connection = self.0.connection.subscribe();
+        loop {
+            let now = connection.borrow_and_update().clone();
+            let stranded = async {
+                match &now {
+                    Some(now) => now.stranded.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = stranded => return,
+                // This holds the sender.
+                _ = connection.changed() => {}
+            }
+        }
     }
 }
 

@@ -225,7 +225,7 @@ pub(crate) fn notify(
             power,
             observed_at,
         };
-        tokio::spawn(send_notice(link.uplink.clone(), notice));
+        tokio::spawn(send_notice(link.agent.clone(), notice));
     }
 }
 

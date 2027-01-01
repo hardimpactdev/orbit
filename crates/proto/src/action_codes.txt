@@ -551,6 +551,8 @@ hub_switch.prepare
 hub_switch.rollback
 hub_switch.rolled_back
 hub_switch.step_mismatch
+hub_url.invalid
+hub_url.save_failed
 hw.memsize
 hw.ncpu
 image.builder_foreign

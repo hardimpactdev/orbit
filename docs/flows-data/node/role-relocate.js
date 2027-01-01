@@ -200,7 +200,7 @@
       "        G->>G: Store the destination as the broker, then restart through the Hub unit and resume on it",
       "        Note over G: A Hub that stops before that dials the old broker while it answers, else the destination",
       "        G->>G: Confirm every agent's switch",
-      "        Note over G,T: Each order takes the Node's own connection to the Hub, NATS or the message bus. Only this confirmation, for the same Operation and step, keeps a switch. A connection that comes back does not, and a switch without it goes back to the old broker at the deadline, for which the agent starts again",
+      "        Note over G,T: Each order takes the Node's own connection to the Hub, NATS or the message bus. Only this confirmation, for the same Operation and step, keeps a switch. A connection that comes back does not, and a switch without it goes back to the old broker at the deadline. An agent on NATS starts again for that. One on the message bus goes on, and only the connection that finishes its JetStream orders goes back",
       "        G->>S: Close the handoff port",
       "        G->>G: Converge the Hub node's firewall without nats-agent and nats-ws",
       "        alt fails after the cutover",

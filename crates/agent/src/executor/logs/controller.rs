@@ -1,4 +1,5 @@
-//! Starts and stops log streams to match the Hub's list, and publishes their events on NATS.
+//! Starts and stops log streams to match the Hub's list, and publishes their events on NATS. Over the message bus each log has a
+//! stream of its own ([`Hub::open`]).
 //!
 //! Ported from the old Orbit agent's `apps/agent/src/logs/controller.rs` (ADR 0153): the same reconcile, the same
 //! re-sent end for a stream the list still names, and the same fail-closed stop after 60 seconds without a list. The
@@ -73,11 +74,8 @@ impl Hub {
         }
     }
 
-    /// Starts the controller and the publisher. Each stream's events go to `subject(stream)`.
-    pub fn start(
-        client: async_nats::Client,
-        subject: impl Fn(&str) -> String + Send + 'static,
-    ) -> Self {
+    /// Starts the controller. The events of the streams on its list wait for [`Self::publish`].
+    pub fn start() -> Self {
         let (lists, receiver) = mpsc::unbounded_channel();
         let hub = Self {
             registry: Arc::default(),
@@ -86,8 +84,12 @@ impl Hub {
             lists: Some(lists),
         };
         tokio::spawn(run_controller(hub.clone(), receiver, spawn_stream));
-        tokio::spawn(publish(hub.clone(), client, subject));
         hub
+    }
+
+    /// Publishes each listed stream's events on NATS, to `subject(stream)`, for as long as it is polled.
+    pub async fn publish(self, client: async_nats::Client, subject: impl Fn(&str) -> String) {
+        publish(self, client, subject).await;
     }
 
     /// Locks the registry. Holders only update its maps, so it is never poisoned by a panic while held.

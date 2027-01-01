@@ -2726,6 +2726,14 @@ esac
         expected["orders"] += ["--skip", "bus_orders::tests::"]
         expected |= {
             "calls beside NATS": suite("orbit-agent", library, "hub_calls::tests::live_nats_", limit, "--ignored"),
+            "transport": suite("orbit-agent", library, "transport::tests::", limit),
+            "leaving NATS": suite("orbit-agent", library, "transport::tests::live_nats_", limit, "--ignored"),
+            "agent ways": suite("orbit-agent", binary, "ways::tests::live_nats_",
+                                "process_states::tests::live_nats_", limit, "--ignored"),
+            "agent start": suite("orbit-agent", binary, "ways::tests::the_bus_hears_", "ways::tests::an_agent_under_",
+                                 limit),
+            "agent and Hub": suite("orbit-hub", ["--bin", "orbit-hub"],
+                                   "core_tests::core_agent_transport::live_nats_", limit, "--ignored"),
             "uplink": suite("orbit-ai-forwarder", library, "uplink::tests::", limit),
             "agent calls and logs": suite("orbit-agent", binary, "executor::calls::", "executor::logs::",
                                           "executor::database::", "executor::bus::",
@@ -2734,9 +2742,11 @@ esac
                                     "ai_forwarder::", "github_credentials::", "wake::", limit,
                                     *(part for name in check.AGENT_BUS_PROOF_SUITES["agent settings"].skip
                                       for part in ("--skip", name))),
-            "agent reports": suite("orbit-agent", binary, "observer::state::", "schedule_reports::", limit),
+            "agent reports": suite("orbit-agent", binary, "observer::state::", "schedule_reports::",
+                                   "process_states::", limit),
             "agent firewall": suite("orbit-agent", binary, "executor::firewall::confirm::", limit),
-            "hub state": suite("orbit-hub-core", library, "presence::tests::a_node_", limit)}
+            "hub state": suite("orbit-hub-core", library, "presence::tests::a_node_",
+                               "bus_link::tests::a_node_is_certified_", limit)}
         wide = f"{check.DEFERRED_REASON}: the change is cross-cutting"
         bus = "crates/agent/src/bus.rs"
         for paths, reason in (([bus], check.DEFERRED_REASON), (["Cargo.lock", bus], check.DEFERRED_REASON),
@@ -2779,7 +2789,8 @@ esac
                 self.assertEqual((bool(step.needs), step.kind), (server is None, "tool"))
 
     def test_the_agent_bus_proof_names_tests_that_exist(self):
-        crates = {"orbit-agent": "agent", "orbit-ai-forwarder": "ai-forwarder", "orbit-hub-core": "hub-core"}
+        crates = {"orbit-agent": "agent", "orbit-ai-forwarder": "ai-forwarder", "orbit-hub": "hub",
+                  "orbit-hub-core": "hub-core"}
         for name, suite in check.AGENT_BUS_PROOF_SUITES.items():
             src = check.ROOT / "crates" / crates[suite.package] / "src"
             for module in (m.removesuffix("::tests::") for m in suite.modules if m.endswith("::tests::")):

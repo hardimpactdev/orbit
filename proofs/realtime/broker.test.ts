@@ -225,6 +225,9 @@ test(
 
         const filled = JSON.parse(exec(w, "gateway", ["python3", "-I", "/run/proof-fixtures/nats_observations.py", "fill", "60"]));
         expect(filled).toEqual({ PROOF_HANDOFF: 60, KV_proof_handoff: 61 });
+        // An Agent on the message bus leaves NATS once nothing of its is left there.
+        for (const name of ["node-a", "node-b"] as const)
+          await until(name + " to leave NATS", 90, () => get(w, `/nodes/${name}`).transport === "bus" && get(w, `/nodes/${name}/doctor`).broker.reason === "not_reported");
         const agents = { "node-a": agentPid(w, "node-a"), "node-b": agentPid(w, "node-b") };
         const hub = hubPid();
         const settled = store();
@@ -272,13 +275,15 @@ test(
         broker = w.ips["node-b"];
         expect(listeners("node-b")).toEqual([`${broker}:4222`, `${broker}:8443`]);
 
-        // Both Agents followed without a restart, and will start on the new broker.
+        // Both Agents went on over the message bus without a restart and without a broker, and will finish what JetStream holds on
+        // the new one when they start.
         for (const name of ["node-a", "node-b"] as const) {
           await online(name);
           expect(agentPid(w, name)).toBe(agents[name]);
           const [url, peers] = script(w, name, `grep ^ORBIT_NATS_URL= /etc/orbit/agent.env; ss -Htnp state established '( dport = :4222 )' | grep orbit-agent | awk '{ print $4 }' | sort -u`).split("\n");
-          expect([url, peers]).toEqual([`ORBIT_NATS_URL=nats://${broker}:4222`, `${broker}:4222`]);
-          expect(get(w, `/nodes/${name}/doctor`).broker.status).toBe("ok");
+          expect([url, peers ?? ""]).toEqual([`ORBIT_NATS_URL=nats://${broker}:4222`, ""]);
+          expect(get(w, `/nodes/${name}`).transport).toBe("bus");
+          expect(get(w, `/nodes/${name}/doctor`).broker).toMatchObject({ status: "unknown", reason: "not_reported" });
         }
 
         // Every stream moved whole. What the fleet wrote since only adds to it.

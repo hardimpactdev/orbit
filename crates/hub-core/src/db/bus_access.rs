@@ -121,17 +121,17 @@ pub async fn users(serving: Option<&str>) -> Result<BTreeMap<NodeId, User>> {
         .collect()
 }
 
-/// Notes that `node` gets a certificate for `nats_key`, if that is still its key and it is still at `address`. The
-/// certificate is worth nothing without this: the node changed while it was made.
+/// Notes that `node` gets a certificate for `nats_key`, if that is still its key and it is still at `address`, and nothing is left
+/// of a name that its agent had on NATS ([`super::node_wire`]): the agent finishes its move to the identity first. The certificate
+/// is worth nothing without this: the node changed while it was made.
 pub async fn certified(
     node: &str,
     nats_key: &str,
     address: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<bool> {
-    let noted = sql(
-        "UPDATE nodes SET bus_certified_at = ?4 WHERE name = ?1 AND nats_key = ?2 AND wireguard_ip IS ?3",
-    )?
+    let noted = sql("UPDATE nodes SET bus_certified_at = ?4
+         WHERE name = ?1 AND nats_key = ?2 AND wireguard_ip IS ?3 AND legacy_wire_name IS NULL")?
     .bind(node)
     .bind(nats_key)
     .bind(address)

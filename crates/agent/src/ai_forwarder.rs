@@ -255,15 +255,20 @@ async fn read_activation(
     mut connected: orbit_ai_forwarder::Connection,
     desired: &watch::Sender<Activation>,
 ) -> anyhow::Result<()> {
-    // What the Hub announced before the subscription is in the first answer.
-    connected.wait_for(|(_, online)| *online).await?;
-    let mut updates = uplink
-        .changes(Notice::ModelAccess, |prefix, _| {
-            orbit_ai_forwarder::activation_changed(prefix)
-        })
-        .await?;
+    let mut heard = None;
     loop {
         connected.wait_for(|(_, online)| *online).await?;
+        // What the Hub announced before the subscription is in the first answer. The notices come the way that the agent goes.
+        let bus = uplink.is_bus();
+        if heard.as_ref().is_none_or(|(over, _)| *over != bus) {
+            let changes = uplink.changes(Notice::ModelAccess, |prefix, _| {
+                orbit_ai_forwarder::activation_changed(prefix)
+            });
+            heard = Some((bus, changes.await?));
+        }
+        let Some((_, updates)) = &mut heard else {
+            continue;
+        };
         let activation = if roles::ai_forwarder::has_app_dev(&ctx.roles) {
             tokio::select! {
                 biased;
@@ -373,6 +378,66 @@ mod tests {
         *says.lock().unwrap() = None;
         line.mend().await;
         next(true).await;
+        reader.abort();
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    /// The agent moves to the bus while it runs. What the Hub says there counts from then on, also once NATS is gone.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_model_forwarding_follows_the_agent_to_the_bus() {
+        use crate::test_bus::{Line as Bus, NODE, SOON};
+        use futures::StreamExt as _;
+        use orbit_agent::transport::{Line, Way};
+        use orbit_bus_proto::Refusal;
+        use std::sync::Mutex;
+
+        let nats = crate::test_nats::Nats::start().await;
+        let hub = async_nats::connect(&nats.url).await.unwrap();
+        let subject = orbit_ai_forwarder::activation_subject("orbit", NODE);
+        let mut asks = hub.subscribe(subject).await.unwrap();
+        hub.flush().await.unwrap();
+        tokio::spawn(async move {
+            while let Some(ask) = asks.next().await {
+                hub.publish(ask.reply.unwrap(), "".into()).await.unwrap();
+            }
+        });
+        let mut bus = Bus::start().await;
+        let says = Arc::new(Mutex::new(Some(ask::DENIED)));
+        let said = Arc::clone(&says);
+        let answer = move |_: &[u8]| match *said.lock().unwrap() {
+            None => Ok(Vec::new()),
+            Some(code) => Err(Refusal::new(code, "synthetic")),
+        };
+        bus.answer(ask::MODEL_FORWARDING, answer).await;
+        let client = async_nats::connect(&nats.url).await.unwrap();
+        let over = Uplink::over_nats(client, "orbit", NODE);
+        let (_connection, connected) = watch::channel((1, true));
+        let line = Line::new(Way::nats(over, connected));
+
+        let ctx = crate::executor::tests::ctx();
+        std::fs::create_dir_all(ctx.roles.role_marks()).unwrap();
+        std::fs::write(format!("{}/app-dev", ctx.roles.role_marks()), "").unwrap();
+        let state = ctx.roles.state.clone();
+        let (desired, mut wants) = watch::channel(Activation::Disabled);
+        let (uplink, connected) = (line.uplink(), line.connection());
+        let reader =
+            tokio::spawn(async move { read_activation(&uplink, &ctx, connected, &desired).await });
+        let mut next = async |enabled: bool| {
+            let wanted = wants.wait_for(|now| matches!(now, Activation::Enabled) == enabled);
+            let wanted = tokio::time::timeout(SOON, wanted).await;
+            wanted
+                .unwrap_or_else(|_| panic!("never {enabled}"))
+                .unwrap();
+        };
+        next(true).await;
+        line.go(Way::bus(&bus.node, NODE, |_| {}));
+        next(false).await;
+        drop(nats);
+        *says.lock().unwrap() = None;
+        bus.notify(Notice::ModelAccess).await;
+        next(true).await;
+        assert!(!reader.is_finished());
         reader.abort();
         std::fs::remove_dir_all(state).unwrap();
     }

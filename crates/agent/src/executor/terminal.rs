@@ -275,16 +275,42 @@ pub(crate) mod tests {
         assert_eq!(machine.starts(), 0);
     }
 
-    /// The Hub sends its origin to an agent that announces it. This one cannot keep it yet, so every converge would ask it
-    /// again.
+    /// The Hub sends its origin to an agent that announces that it keeps it. That is the Linux agent's own word: what every agent
+    /// says, a Mac's too, does not hold it, and the reports differ in nothing else for it.
     #[test]
-    fn a_linux_node_does_not_announce_that_it_takes_the_hub_url() {
+    fn a_linux_node_alone_announces_that_it_takes_the_hub_url() {
         let ctx = ctx();
         let state = calls::doctor_report(&ctx, crate::executor::instance::running_since);
-        let known: KnownRoles =
-            serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+        let report = serde_json::to_value(&state).unwrap();
+        let known: KnownRoles = serde_json::from_value(report.clone()).unwrap();
         assert!(known.supports(orbit_proto::HUB_KEY_PIN_CAPABILITY));
-        assert!(!known.supports(orbit_proto::HUB_URL_CAPABILITY));
+        assert!(known.supports(orbit_proto::HUB_URL_CAPABILITY));
+
+        // The report of an agent that adds nothing of its own, as a Mac's without any extra does.
+        let mut shared = state;
+        shared.extra_capabilities.clear();
+        let mut shared = serde_json::to_value(&shared).unwrap();
+        let named = |report: &Value| -> Vec<String> {
+            serde_json::from_value(report["capabilities"].clone()).unwrap()
+        };
+        let all = named(&shared);
+        assert!(
+            !all.iter()
+                .any(|name| name == orbit_proto::HUB_URL_CAPABILITY)
+        );
+        let mut own = named(&report);
+        own.retain(|name| !all.contains(name));
+        own.sort();
+        let mut expected = [
+            orbit_proto::FIREWALL_UFW_RETIRE_CAPABILITY,
+            orbit_proto::HUB_URL_CAPABILITY,
+            orbit_proto::process_states::CAPABILITY,
+            REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY,
+        ];
+        expected.sort_unstable();
+        assert_eq!(own, expected);
+        shared["capabilities"] = report["capabilities"].clone();
+        assert_eq!(shared, report);
     }
 
     #[test]

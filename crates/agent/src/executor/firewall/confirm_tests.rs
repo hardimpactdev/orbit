@@ -972,9 +972,9 @@ async fn a_changed_firewall_is_confirmed_over_a_new_bus_connection_alone() {
         Arc::new(AtomicBool::new(true)),
     );
     let (dial, opened, open) = (line.dial(), Arc::clone(&opens), Arc::clone(&reached));
-    let hub = Hub {
-        node: NODE.into(),
-        dial: Arc::new(move || {
+    let hub = Hub::over_bus(
+        NODE,
+        Arc::new(move || {
             opened.fetch_add(1, Ordering::SeqCst);
             // A table that lets no new connection through. What is open stays open.
             if !open.load(Ordering::SeqCst) {
@@ -982,8 +982,7 @@ async fn a_changed_firewall_is_confirmed_over_a_new_bus_connection_alone() {
             }
             dial()
         }),
-        broker: None,
-    };
+    );
     let ask = |applied, limit| tokio::task::block_in_place(|| hub.ask(applied, limit));
     let (long, short) = (Duration::from_secs(10), Duration::from_secs(1));
     ask(applied, long).unwrap();
@@ -1646,7 +1645,7 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
 fn start(host: &HostFirewall<'_, &TestKernel>, roles: &roles::Settings) -> String {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let restore = |_: &roles::Settings| host.restore(|| panic!("the mode is known")).map(drop);
-    let connect = || async { Err(anyhow::anyhow!("the connection")) };
+    let connect = || async { Err::<(), _>(anyhow::anyhow!("the connection")) };
     let started = runtime.block_on(crate::boot_connect(roles, restore, connect));
     started.unwrap_err().to_string()
 }

@@ -91,11 +91,20 @@ pub fn converge<S: RexService>(
     }
 }
 
-/// Tells the relay when the agent's bus connection comes and goes.
+/// Tells the relay when the agent's connection to its Hub comes and goes, whichever way that is.
+pub fn on_connection<S: RexService>(relay: &Relay<S>, connected: bool) {
+    if connected {
+        relay.bus_connected();
+    } else {
+        relay.bus_disconnected();
+    }
+}
+
+/// [`on_connection`] for an agent whose Hub is on NATS.
 pub fn on_bus_event<S: RexService>(relay: &Relay<S>, event: &async_nats::Event) {
     match event {
-        async_nats::Event::Connected => relay.bus_connected(),
-        async_nats::Event::Disconnected | async_nats::Event::Closed => relay.bus_disconnected(),
+        async_nats::Event::Connected => on_connection(relay, true),
+        async_nats::Event::Disconnected | async_nats::Event::Closed => on_connection(relay, false),
         _ => {}
     }
 }

@@ -7,7 +7,8 @@
 //! then reads the whole setting again ([`Changes`]). It does so too when a connection came back, its own or the Hub's, since
 //! nobody keeps a notice for who was away.
 //!
-//! No shipped agent makes an [`Uplink`] over the bus yet.
+//! An agent that moves from NATS to the bus while it runs gives its followers one [`Uplink::latest`]: it goes over what the agent
+//! uses at that moment.
 
 use std::fmt;
 use std::sync::Arc;
@@ -36,7 +37,14 @@ const TOLD: Duration = Duration::from_secs(5);
 
 /// The agent's connection to its Hub, as the node it is there. Clones share the connection.
 #[derive(Clone)]
-pub struct Uplink(pub(crate) Way);
+pub struct Uplink(Source);
+
+#[derive(Clone)]
+enum Source {
+    Fixed(Way),
+    /// What the agent uses now.
+    Latest(watch::Receiver<Uplink>),
+}
 
 #[derive(Clone)]
 pub(crate) enum Way {
@@ -53,15 +61,27 @@ pub(crate) enum Way {
     },
 }
 
+impl Way {
+    /// The node's subject for `what` on NATS.
+    fn subject(&self, what: &str) -> Result<String, Unanswered> {
+        match self {
+            Way::Nats { prefix, node, .. } => ask::endpoint(what)
+                .map(|endpoint| format!("{prefix}.agent.{node}.{endpoint}"))
+                .ok_or_else(|| Unanswered::Lost(format!("NATS has no subject for {what}"))),
+            Way::Bus { .. } => Err(Unanswered::Lost("the bus has other subjects".into())),
+        }
+    }
+}
+
 /// Opens a connection to the Hub that is new, and answers once it stands. The one that the agent has proves nothing about a new
 /// one.
 pub type Dial = Arc<dyn Fn() -> BoxFuture<'static, Result<Uplink, String>> + Send + Sync>;
 
 impl fmt::Debug for Uplink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (transport, node) = match &self.0 {
-            Way::Nats { node, .. } => ("nats", node),
-            Way::Bus { node, .. } => ("bus", node),
+        let (transport, node) = match &self.way() {
+            Way::Nats { node, .. } => ("nats", node.clone()),
+            Way::Bus { node, .. } => ("bus", node.clone()),
         };
         write!(f, "Uplink({transport}, {node})")
     }
@@ -125,29 +145,64 @@ impl Uplink {
     /// Over the node's own NATS connection, where it is `node` under the subject prefix `prefix`.
     #[must_use]
     pub fn over_nats(client: async_nats::Client, prefix: &str, node: &str) -> Self {
-        Self(Way::Nats {
+        Self(Source::Fixed(Way::Nats {
             client,
             prefix: prefix.to_owned(),
             node: node.to_owned(),
-        })
+        }))
     }
 
     /// Over the node's connection to the message bus, where it is its identity `node`.
     #[must_use]
     pub fn over_bus(client: Client, node: &str) -> Self {
-        Self(Way::Bus {
+        Self(Source::Fixed(Way::Bus {
             client,
             node: node.to_owned(),
-        })
+        }))
+    }
+
+    /// Over whatever `now` holds each time it is used. What began on one way ends there.
+    #[must_use]
+    pub const fn latest(now: watch::Receiver<Self>) -> Self {
+        Self(Source::Latest(now))
+    }
+
+    pub(crate) fn way(&self) -> Way {
+        match &self.0 {
+            Source::Fixed(way) => way.clone(),
+            Source::Latest(now) => now.borrow().way(),
+        }
+    }
+
+    /// The one way that this goes now. It stays that one.
+    #[must_use]
+    pub fn now(&self) -> Self {
+        Self(Source::Fixed(self.way()))
     }
 
     /// The NATS connection, for what only a broker carries: the objects a node writes, and a move to another broker.
     #[must_use]
-    pub const fn nats(&self) -> Option<&async_nats::Client> {
-        match &self.0 {
+    pub fn nats(&self) -> Option<async_nats::Client> {
+        match self.way() {
             Way::Nats { client, .. } => Some(client),
             Way::Bus { .. } => None,
         }
+    }
+
+    /// Whether this goes over the message bus now.
+    #[must_use]
+    pub fn is_bus(&self) -> bool {
+        matches!(self.way(), Way::Bus { .. })
+    }
+
+    /// Waits until this goes over NATS no more, for ever when it never goes another way.
+    pub async fn left_nats(&self) {
+        if let Source::Latest(now) = &self.0
+            && now.clone().wait_for(Self::is_bus).await.is_ok()
+        {
+            return;
+        }
+        std::future::pending::<()>().await;
     }
 
     /// The Hub's answer to `payload`, one of the requests that [`orbit_proto::ask`] names as `what`, within `limit`.
@@ -160,7 +215,8 @@ impl Uplink {
         payload: impl Into<Bytes>,
         limit: Duration,
     ) -> Result<Bytes, Unanswered> {
-        match &self.0 {
+        let way = self.way();
+        match &way {
             Way::Bus { client, node } => {
                 let subject = fleet::to_hub(what, node);
                 Ok(client.call(&subject, payload.into(), limit).await?)
@@ -179,7 +235,7 @@ impl Uplink {
                     );
                     request = request.headers(headers);
                 }
-                let reply = client.send_request(self.subject(what)?, request).await?;
+                let reply = client.send_request(way.subject(what)?, request).await?;
                 let version = reply
                     .headers
                     .as_ref()
@@ -199,27 +255,19 @@ impl Uplink {
     /// # Errors
     /// It did not get there.
     pub async fn tell(&self, what: &str, payload: impl Into<Bytes>) -> Result<(), Unanswered> {
-        match &self.0 {
+        let now = self.now();
+        let way = now.way();
+        match &way {
             Way::Bus { client, .. } => {
                 if *client.hub().borrow() == HubPresence::Offline {
                     return Err(Unanswered::Lost("the Hub is away".into()));
                 }
-                self.ask(what, payload, TOLD).await.map(drop)
+                now.ask(what, payload, TOLD).await.map(drop)
             }
             Way::Nats { client, .. } => client
-                .publish(self.subject(what)?, payload.into())
+                .publish(way.subject(what)?, payload.into())
                 .await
                 .map_err(|error| Unanswered::Lost(error.to_string())),
-        }
-    }
-
-    /// The node's subject for `what` on NATS.
-    fn subject(&self, what: &str) -> Result<String, Unanswered> {
-        match &self.0 {
-            Way::Nats { prefix, node, .. } => ask::endpoint(what)
-                .map(|endpoint| format!("{prefix}.agent.{node}.{endpoint}"))
-                .ok_or_else(|| Unanswered::Lost(format!("NATS has no subject for {what}"))),
-            Way::Bus { .. } => Err(Unanswered::Lost("the bus has other subjects".into())),
         }
     }
 
@@ -230,7 +278,8 @@ impl Uplink {
     /// The Hub did not confirm it. It may have it all the same.
     pub async fn report_state(&self, state: &NodeState) -> Result<(), String> {
         let unreadable = |error: serde_json::Error| format!("write the node state: {error}");
-        match &self.0 {
+        let now = self.now();
+        match &now.way() {
             Way::Nats {
                 client,
                 prefix,
@@ -245,7 +294,7 @@ impl Uplink {
                 let connection = connection.ok_or("the node is not on the message bus")?;
                 let payload =
                     ask::state_report(state, &connection.to_string()).map_err(unreadable)?;
-                let answer = self.ask(ask::STATE, payload, ANSWER).await;
+                let answer = now.ask(ask::STATE, payload, ANSWER).await;
                 answer.map(drop).map_err(|error| error.to_string())
             }
         }
@@ -257,14 +306,15 @@ impl Uplink {
         &self,
         name: &str,
     ) -> impl Stream<Item = Result<Bytes, ReadError>> + Send + use<> {
-        let from = match &self.0 {
+        let now = self.now();
+        let from = match &now.way() {
             Way::Nats {
                 client,
                 prefix,
                 node,
             } => Object::Nats(Reader::new(client.clone(), prefix, node, name)),
             Way::Bus { .. } => Object::Bus {
-                uplink: self.clone(),
+                uplink: now,
                 name: name.to_owned(),
                 after: 0,
             },
@@ -285,7 +335,7 @@ impl Uplink {
         subject: impl FnOnce(&str, &str) -> String,
     ) -> Result<Changes, Unanswered> {
         let lost = |error: &dyn fmt::Display| Unanswered::Lost(error.to_string());
-        Ok(Changes(match &self.0 {
+        Ok(Changes(match &self.way() {
             Way::Nats {
                 client,
                 prefix,
@@ -307,7 +357,7 @@ impl Uplink {
 
     /// Leaves the Hub. The bus learns of it now, and not only when it misses the node.
     pub async fn close(self) {
-        if let Way::Bus { client, .. } = self.0 {
+        if let Way::Bus { client, .. } = self.way() {
             client.close().await;
         }
     }

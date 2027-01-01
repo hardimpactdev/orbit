@@ -56,7 +56,7 @@ sequenceDiagram
   %%> - retries publishing until the action deadline if NATS is briefly unreachable; waits if the node is down until the agent returns or the order expires; after Hub downtime, a resumed job resends the same order ID and the agent answers from its journal
   NATS->>Agent: Pull Order<br/>durable consumer node-{node}
   %%> What it does:
-  %%> - `orbit-agent` pulls one order per free worker slot from its durable consumer, which it names itself: it asks the broker for no consumer or stream information
+  %%> - `orbit-agent` pulls one order per free worker slot from its durable consumer, which it names itself: it asks the broker for no stream information, and for its own consumer's only to learn whether anything is left once it is on the message bus
   %%> - a pull while the Hub has not made the consumer yet is tried again, at most 2 s later
   %%> - refuses expired orders and checks its results journal first (matching both order ID and action kind; a kind mismatch is refused) so a resent order answers without running twice
   Note over Agent: Run whole action<br/>progress acks · journal result
