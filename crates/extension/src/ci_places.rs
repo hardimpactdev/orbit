@@ -23,4 +23,18 @@ pub trait CiPlaces: Send + Sync {
         node: &'a str,
         copy: Uuid,
     ) -> BoxFuture<'a, HostResult<()>>;
+
+    /// The GitHub runners that Tasks registered, each from the node of its place.
+    fn runners<'a>(&'a self, host: &'a dyn Host) -> BoxFuture<'a, HostResult<Vec<PlacedRunner>>>;
+}
+
+/// A GitHub runner that Tasks registered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacedRunner {
+    /// What GitHub calls it.
+    pub name: String,
+    /// `owner/name`.
+    pub repository: String,
+    /// The name of the node it runs on.
+    pub node: String,
 }

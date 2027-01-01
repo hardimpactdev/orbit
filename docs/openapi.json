@@ -12455,6 +12455,1740 @@
         }
       }
     },
+    "/api/v1/insights/ci": {
+      "get": {
+        "operationId": "insights-ci",
+        "summary": "Read the GitHub Actions jobs over time",
+        "tags": [
+          "Insights"
+        ],
+        "description": "Returns the GitHub Actions jobs of the repositories that the caller reaches over one period and the period before it: how many there were, how many failed and how long the longest waited, over time, by workflow and by kind of runner, each with its usual duration, and how much of the time each of your own runners worked. It is answered from the Hub's own records, and GitHub is not asked. What was not observed is null and never zero.",
+        "parameters": [
+          {
+            "name": "period",
+            "in": "query",
+            "required": true,
+            "description": "24 buckets of an hour, 56 of three hours, or 30 UTC days. The last one is the one in progress.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "24h",
+                "7d",
+                "30d"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The jobs over time. What GitHub did not answer is there as a gap.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/InsightsCi"
+                    }
+                  }
+                },
+                "examples": {
+                  "rate_limited": {
+                    "summary": "While GitHub's rate limit applies",
+                    "value": {
+                      "data": {
+                        "period": "24h",
+                        "scope": "fleet",
+                        "start": "2026-12-31T11:00:00Z",
+                        "end": "2027-01-01T10:42:05Z",
+                        "step_seconds": 3600,
+                        "buckets": 24,
+                        "last_partial": true,
+                        "previous": {
+                          "start": "2026-12-30T11:00:00Z",
+                          "end": "2026-12-31T10:42:05Z"
+                        },
+                        "sources": {
+                          "github": {
+                            "status": "partial",
+                            "reason": null,
+                            "observed_at": "2027-01-01T10:05:12Z"
+                          }
+                        },
+                        "repositories": [
+                          {
+                            "repository_id": 9001,
+                            "repository": "acme/shop",
+                            "state": "rate_limited",
+                            "observed_at": "2027-01-01T10:05:12Z",
+                            "refusal_code": "github.rate_limited",
+                            "retry_at": "2027-01-01T11:02:00Z"
+                          }
+                        ],
+                        "series": [
+                          {
+                            "metric": "ci_jobs",
+                            "group": "total",
+                            "estimated": false,
+                            "current": {
+                              "values": [
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                12.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                20.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                12.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                2.0
+                              ],
+                              "value": 246.0,
+                              "coverage": "incomplete",
+                              "reasons": [
+                                "refused"
+                              ],
+                              "incomplete": [
+                                {
+                                  "first": 23,
+                                  "last": 23,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ]
+                                }
+                              ]
+                            },
+                            "previous": {
+                              "values": [
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                12.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0,
+                                10.0
+                              ],
+                              "value": 242.0,
+                              "coverage": "complete",
+                              "reasons": [],
+                              "incomplete": []
+                            },
+                            "change": {
+                              "difference": 9.4408,
+                              "ratio": 0.039
+                            }
+                          },
+                          {
+                            "metric": "ci_jobs",
+                            "group": "failed",
+                            "estimated": false,
+                            "current": {
+                              "values": [
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                3.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                null
+                              ],
+                              "value": 3.0,
+                              "coverage": "incomplete",
+                              "reasons": [
+                                "refused"
+                              ],
+                              "incomplete": [
+                                {
+                                  "first": 23,
+                                  "last": 23,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "refused"
+                                  ]
+                                }
+                              ]
+                            },
+                            "previous": {
+                              "values": [
+                                0.0,
+                                0.0,
+                                0.0,
+                                1.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              "value": 1.0,
+                              "coverage": "complete",
+                              "reasons": [],
+                              "incomplete": []
+                            },
+                            "change": {
+                              "difference": 2.0915,
+                              "ratio": 2.0915
+                            }
+                          },
+                          {
+                            "metric": "ci_jobs",
+                            "group": "cancelled",
+                            "estimated": false,
+                            "current": {
+                              "values": [
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                1.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                null
+                              ],
+                              "value": 1.0,
+                              "coverage": "incomplete",
+                              "reasons": [
+                                "refused"
+                              ],
+                              "incomplete": [
+                                {
+                                  "first": 23,
+                                  "last": 23,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "refused"
+                                  ]
+                                }
+                              ]
+                            },
+                            "previous": {
+                              "values": [
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              "value": 0.0,
+                              "coverage": "complete",
+                              "reasons": [],
+                              "incomplete": []
+                            },
+                            "change": {
+                              "difference": 1.0305,
+                              "ratio": null
+                            }
+                          },
+                          {
+                            "metric": "ci_jobs",
+                            "group": "skipped",
+                            "estimated": false,
+                            "current": {
+                              "values": [
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                null
+                              ],
+                              "value": 23.0,
+                              "coverage": "incomplete",
+                              "reasons": [
+                                "refused"
+                              ],
+                              "incomplete": [
+                                {
+                                  "first": 23,
+                                  "last": 23,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "refused"
+                                  ]
+                                }
+                              ]
+                            },
+                            "previous": {
+                              "values": [
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0,
+                                1.0
+                              ],
+                              "value": 24.0,
+                              "coverage": "complete",
+                              "reasons": [],
+                              "incomplete": []
+                            },
+                            "change": {
+                              "difference": -0.2986,
+                              "ratio": -0.0124
+                            }
+                          },
+                          {
+                            "metric": "ci_job_wait_seconds",
+                            "group": "longest",
+                            "estimated": false,
+                            "current": {
+                              "values": [
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                22.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                1260.0,
+                                640.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                95.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                92.0
+                              ],
+                              "value": 1260.0,
+                              "coverage": "incomplete",
+                              "reasons": [
+                                "refused"
+                              ],
+                              "incomplete": [
+                                {
+                                  "first": 23,
+                                  "last": 23,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ]
+                                }
+                              ]
+                            },
+                            "previous": {
+                              "values": [
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                20.0,
+                                18.0,
+                                18.0,
+                                410.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0,
+                                18.0
+                              ],
+                              "value": 410.0,
+                              "coverage": "complete",
+                              "reasons": [],
+                              "incomplete": []
+                            },
+                            "change": null
+                          }
+                        ],
+                        "workflows": {
+                          "found": [
+                            {
+                              "repository_id": 9001,
+                              "repository": "acme/shop",
+                              "name": "CI",
+                              "jobs": {
+                                "current": {
+                                  "values": [
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    20.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    2.0
+                                  ],
+                                  "value": 242.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ],
+                                  "incomplete": [
+                                    {
+                                      "first": 23,
+                                      "last": 23,
+                                      "coverage": "incomplete",
+                                      "reasons": [
+                                        "refused"
+                                      ]
+                                    }
+                                  ]
+                                },
+                                "previous": {
+                                  "values": [
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0,
+                                    10.0
+                                  ],
+                                  "value": 240.0,
+                                  "coverage": "complete",
+                                  "reasons": [],
+                                  "incomplete": []
+                                },
+                                "change": {
+                                  "difference": 7.3188,
+                                  "ratio": 0.0305
+                                }
+                              },
+                              "failed": {
+                                "current": {
+                                  "values": [
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    3.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    null
+                                  ],
+                                  "value": 3.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ],
+                                  "incomplete": [
+                                    {
+                                      "first": 23,
+                                      "last": 23,
+                                      "coverage": "gap",
+                                      "reasons": [
+                                        "refused"
+                                      ]
+                                    }
+                                  ]
+                                },
+                                "previous": {
+                                  "values": [
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    1.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0
+                                  ],
+                                  "value": 1.0,
+                                  "coverage": "complete",
+                                  "reasons": [],
+                                  "incomplete": []
+                                },
+                                "change": {
+                                  "difference": 2.0915,
+                                  "ratio": 2.0915
+                                }
+                              },
+                              "longest_wait": {
+                                "current": {
+                                  "values": [
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    1260.0,
+                                    640.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    92.0
+                                  ],
+                                  "value": 1260.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ],
+                                  "incomplete": [
+                                    {
+                                      "first": 23,
+                                      "last": 23,
+                                      "coverage": "incomplete",
+                                      "reasons": [
+                                        "refused"
+                                      ]
+                                    }
+                                  ]
+                                },
+                                "previous": {
+                                  "values": [
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    410.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0
+                                  ],
+                                  "value": 410.0,
+                                  "coverage": "complete",
+                                  "reasons": [],
+                                  "incomplete": []
+                                },
+                                "change": null
+                              },
+                              "usual_duration": {
+                                "current": {
+                                  "value": 412.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": 398.5,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": null
+                              }
+                            },
+                            {
+                              "repository_id": 9001,
+                              "repository": "acme/shop",
+                              "name": "Release",
+                              "jobs": {
+                                "current": {
+                                  "values": [
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    2.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    2.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    null
+                                  ],
+                                  "value": 4.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ],
+                                  "incomplete": [
+                                    {
+                                      "first": 23,
+                                      "last": 23,
+                                      "coverage": "gap",
+                                      "reasons": [
+                                        "refused"
+                                      ]
+                                    }
+                                  ]
+                                },
+                                "previous": {
+                                  "values": [
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    2.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0
+                                  ],
+                                  "value": 2.0,
+                                  "coverage": "complete",
+                                  "reasons": [],
+                                  "incomplete": []
+                                },
+                                "change": {
+                                  "difference": 2.122,
+                                  "ratio": 1.061
+                                }
+                              },
+                              "failed": {
+                                "current": {
+                                  "values": [
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    null
+                                  ],
+                                  "value": 0.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ],
+                                  "incomplete": [
+                                    {
+                                      "first": 23,
+                                      "last": 23,
+                                      "coverage": "gap",
+                                      "reasons": [
+                                        "refused"
+                                      ]
+                                    }
+                                  ]
+                                },
+                                "previous": {
+                                  "values": [
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0
+                                  ],
+                                  "value": 0.0,
+                                  "coverage": "complete",
+                                  "reasons": [],
+                                  "incomplete": []
+                                },
+                                "change": {
+                                  "difference": 0.0,
+                                  "ratio": null
+                                }
+                              },
+                              "longest_wait": {
+                                "current": {
+                                  "values": [
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    22.0,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    95.0,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null
+                                  ],
+                                  "value": 95.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ],
+                                  "incomplete": [
+                                    {
+                                      "first": 0,
+                                      "last": 4,
+                                      "coverage": "gap",
+                                      "reasons": [
+                                        "no_events"
+                                      ]
+                                    },
+                                    {
+                                      "first": 6,
+                                      "last": 16,
+                                      "coverage": "gap",
+                                      "reasons": [
+                                        "no_events"
+                                      ]
+                                    },
+                                    {
+                                      "first": 18,
+                                      "last": 22,
+                                      "coverage": "gap",
+                                      "reasons": [
+                                        "no_events"
+                                      ]
+                                    },
+                                    {
+                                      "first": 23,
+                                      "last": 23,
+                                      "coverage": "gap",
+                                      "reasons": [
+                                        "refused"
+                                      ]
+                                    }
+                                  ]
+                                },
+                                "previous": {
+                                  "values": [
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    20.0,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                    null
+                                  ],
+                                  "value": 20.0,
+                                  "coverage": "complete",
+                                  "reasons": [],
+                                  "incomplete": [
+                                    {
+                                      "first": 0,
+                                      "last": 4,
+                                      "coverage": "gap",
+                                      "reasons": [
+                                        "no_events"
+                                      ]
+                                    },
+                                    {
+                                      "first": 6,
+                                      "last": 23,
+                                      "coverage": "gap",
+                                      "reasons": [
+                                        "no_events"
+                                      ]
+                                    }
+                                  ]
+                                },
+                                "change": null
+                              },
+                              "usual_duration": {
+                                "current": {
+                                  "value": 1105.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": 1090.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": null
+                              }
+                            }
+                          ],
+                          "more": false,
+                          "reasons": []
+                        },
+                        "runner_kinds": {
+                          "found": [
+                            {
+                              "name": "ubuntu-24.04",
+                              "labels": [
+                                "ubuntu-24.04"
+                              ],
+                              "hosted": true,
+                              "jobs": {
+                                "current": {
+                                  "values": [
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    12.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    1.0
+                                  ],
+                                  "value": 145.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ],
+                                  "incomplete": [
+                                    {
+                                      "first": 23,
+                                      "last": 23,
+                                      "coverage": "incomplete",
+                                      "reasons": [
+                                        "refused"
+                                      ]
+                                    }
+                                  ]
+                                },
+                                "previous": {
+                                  "values": [
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0,
+                                    6.0
+                                  ],
+                                  "value": 144.0,
+                                  "coverage": "complete",
+                                  "reasons": [],
+                                  "incomplete": []
+                                },
+                                "change": {
+                                  "difference": 4.3913,
+                                  "ratio": 0.0305
+                                }
+                              },
+                              "failed": {
+                                "current": {
+                                  "values": [
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    2.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    null
+                                  ],
+                                  "value": 2.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ],
+                                  "incomplete": [
+                                    {
+                                      "first": 23,
+                                      "last": 23,
+                                      "coverage": "gap",
+                                      "reasons": [
+                                        "refused"
+                                      ]
+                                    }
+                                  ]
+                                },
+                                "previous": {
+                                  "values": [
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    1.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0
+                                  ],
+                                  "value": 1.0,
+                                  "coverage": "complete",
+                                  "reasons": [],
+                                  "incomplete": []
+                                },
+                                "change": {
+                                  "difference": 1.061,
+                                  "ratio": 1.061
+                                }
+                              },
+                              "longest_wait": {
+                                "current": {
+                                  "values": [
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    34.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0
+                                  ],
+                                  "value": 34.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ],
+                                  "incomplete": [
+                                    {
+                                      "first": 23,
+                                      "last": 23,
+                                      "coverage": "incomplete",
+                                      "reasons": [
+                                        "refused"
+                                      ]
+                                    }
+                                  ]
+                                },
+                                "previous": {
+                                  "values": [
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0,
+                                    9.0
+                                  ],
+                                  "value": 9.0,
+                                  "coverage": "complete",
+                                  "reasons": [],
+                                  "incomplete": []
+                                },
+                                "change": null
+                              },
+                              "usual_duration": {
+                                "current": {
+                                  "value": 275.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": 270.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": null
+                              }
+                            },
+                            {
+                              "name": "orbit-linux",
+                              "labels": [
+                                "orbit-linux"
+                              ],
+                              "hosted": false,
+                              "jobs": {
+                                "current": {
+                                  "values": [
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    6.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    8.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    6.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    1.0
+                                  ],
+                                  "value": 101.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ],
+                                  "incomplete": [
+                                    {
+                                      "first": 23,
+                                      "last": 23,
+                                      "coverage": "incomplete",
+                                      "reasons": [
+                                        "refused"
+                                      ]
+                                    }
+                                  ]
+                                },
+                                "previous": {
+                                  "values": [
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    6.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0,
+                                    4.0
+                                  ],
+                                  "value": 98.0,
+                                  "coverage": "complete",
+                                  "reasons": [],
+                                  "incomplete": []
+                                },
+                                "change": {
+                                  "difference": 5.0495,
+                                  "ratio": 0.0515
+                                }
+                              },
+                              "failed": {
+                                "current": {
+                                  "values": [
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    1.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    null
+                                  ],
+                                  "value": 1.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ],
+                                  "incomplete": [
+                                    {
+                                      "first": 23,
+                                      "last": 23,
+                                      "coverage": "gap",
+                                      "reasons": [
+                                        "refused"
+                                      ]
+                                    }
+                                  ]
+                                },
+                                "previous": {
+                                  "values": [
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0
+                                  ],
+                                  "value": 0.0,
+                                  "coverage": "complete",
+                                  "reasons": [],
+                                  "incomplete": []
+                                },
+                                "change": {
+                                  "difference": 1.0305,
+                                  "ratio": null
+                                }
+                              },
+                              "longest_wait": {
+                                "current": {
+                                  "values": [
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    22.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    1260.0,
+                                    640.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    95.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    92.0
+                                  ],
+                                  "value": 1260.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ],
+                                  "incomplete": [
+                                    {
+                                      "first": 23,
+                                      "last": 23,
+                                      "coverage": "incomplete",
+                                      "reasons": [
+                                        "refused"
+                                      ]
+                                    }
+                                  ]
+                                },
+                                "previous": {
+                                  "values": [
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    20.0,
+                                    18.0,
+                                    18.0,
+                                    410.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0,
+                                    18.0
+                                  ],
+                                  "value": 410.0,
+                                  "coverage": "complete",
+                                  "reasons": [],
+                                  "incomplete": []
+                                },
+                                "change": null
+                              },
+                              "usual_duration": {
+                                "current": {
+                                  "value": 640.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": 655.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": null
+                              }
+                            }
+                          ],
+                          "more": false,
+                          "reasons": []
+                        },
+                        "runners": {
+                          "found": [
+                            {
+                              "runner_id": 31,
+                              "name": "orbit-linux-beast-1",
+                              "registered": true,
+                              "jobs": {
+                                "current": {
+                                  "value": 61.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": 50.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 12.8602,
+                                  "ratio": 0.2572
+                                }
+                              },
+                              "work": {
+                                "current": {
+                                  "value": 0.4415,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": 0.3602,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 0.0813,
+                                  "ratio": 0.2257
+                                }
+                              }
+                            },
+                            {
+                              "runner_id": 24,
+                              "name": "sabre",
+                              "registered": true,
+                              "jobs": {
+                                "current": {
+                                  "value": 39.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": 48.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": -7.8107,
+                                  "ratio": -0.1627
+                                }
+                              },
+                              "work": {
+                                "current": {
+                                  "value": 0.2876,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": 0.3391,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": -0.0515,
+                                  "ratio": -0.1519
+                                }
+                              }
+                            },
+                            {
+                              "runner_id": 40,
+                              "name": "orbit-linux-beast-2",
+                              "registered": true,
+                              "jobs": {
+                                "current": {
+                                  "value": 0.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": 0.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 0,
+                                  "ratio": null
+                                }
+                              },
+                              "work": {
+                                "current": {
+                                  "value": 0.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": 0.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 0.0,
+                                  "ratio": null
+                                }
+                              }
+                            }
+                          ],
+                          "more": false,
+                          "reasons": []
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/operations": {
       "get": {
         "operationId": "operation-list",
@@ -26381,7 +28115,7 @@
         "tags": [
           "GitHub"
         ],
-        "description": "Returns the self-hosted runners GitHub lists for each organization installation of the Hub's GitHub App and for each observed Actions repository, the Scale Set records that are not cleaned, and the observed Actions sources and jobs. Each GitHub listing uses a fresh read-only installation token (`organization_self_hosted_runners: read` or `administration: read`) that is never stored or returned, is kept for 20 seconds, and fails on its own without failing the read. Listings run four at a time; one still unfinished after 12 seconds is reported `unavailable`, and the rest of the read is answered. Answered with `Cache-Control: no-store`. This read starts no Operation and changes nothing; the runner places Tasks manages are `ci:runners`.",
+        "description": "Returns the self-hosted runners GitHub lists for each organization installation of the Hub's GitHub App and for each observed Actions repository, since when each is online or offline and on which node it is, the Scale Set records that are not cleaned, and the observed Actions sources and jobs. Each GitHub listing uses a fresh read-only installation token (`organization_self_hosted_runners: read` or `administration: read`) that is never stored or returned, is kept for 20 seconds, and fails on its own without failing the read. Listings run four at a time; one still unfinished after 12 seconds is reported `unavailable`, and the rest of the read is answered. Answered with `Cache-Control: no-store`. This read starts no Operation. It keeps only when it first saw each runner online or offline, and when each listing was last answered; the runner places Tasks manages are `ci:runners`.",
         "responses": {
           "200": {
             "description": "The inventory. It never holds a token, a key, a session or a runner configuration.",
@@ -26421,6 +28155,7 @@
                               "installation_id",
                               "status",
                               "error_code",
+                              "observed_at",
                               "runners"
                             ],
                             "properties": {
@@ -26456,12 +28191,20 @@
                                 ],
                                 "description": "Why the listing failed: `github.permission_missing` for a missing grant or an installation that does not cover the target (GitHub `403`, `404` or `422`), `github.rate_limited` for GitHub's rate limits, `github.unavailable` for any other failure. `null` when `ok` or `suspended`."
                               },
+                              "observed_at": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "format": "date-time",
+                                "description": "When GitHub last answered this listing: the time of the last good read, also when this one failed. Null when it never did."
+                              },
                               "runners": {
                                 "type": "array",
                                 "items": {
                                   "$ref": "#/components/schemas/CiInventoryRunner"
                                 },
-                                "description": "The organization's runners, up to 500; empty unless `ok`."
+                                "description": "The organization's runners, up to 500. Empty unless `ok`, and then the empty list says nothing about them."
                               }
                             }
                           },
@@ -26477,6 +28220,7 @@
                               "installation_id",
                               "status",
                               "error_code",
+                              "observed_at",
                               "runners"
                             ],
                             "properties": {
@@ -26516,12 +28260,20 @@
                                 ],
                                 "description": "Why the listing failed: `github.permission_missing` for a missing grant or an installation that does not cover the target (GitHub `403`, `404` or `422`), `github.rate_limited` for GitHub's rate limits, `github.unavailable` for any other failure. `null` when `ok` or `suspended`."
                               },
+                              "observed_at": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "format": "date-time",
+                                "description": "When GitHub last answered this listing: the time of the last good read, also when this one failed. Null when it never did."
+                              },
                               "runners": {
                                 "type": "array",
                                 "items": {
                                   "$ref": "#/components/schemas/CiInventoryRunner"
                                 },
-                                "description": "The repository's runners, up to 500; empty unless `ok`."
+                                "description": "The repository's runners, up to 500. Empty unless `ok`, and then the empty list says nothing about them."
                               }
                             }
                           },
@@ -26816,125 +28568,138 @@
                             "jobs": {
                               "type": "array",
                               "items": {
-                                "type": "object",
-                                "required": [
-                                  "repository_id",
-                                  "repository",
-                                  "run_id",
-                                  "run_attempt",
-                                  "job_id",
-                                  "workflow",
-                                  "head_sha",
-                                  "event",
-                                  "pull_request",
-                                  "labels",
-                                  "status",
-                                  "conclusion",
-                                  "runner_id",
-                                  "runner_name",
-                                  "created_at",
-                                  "started_at",
-                                  "completed_at",
-                                  "read_at"
-                                ],
-                                "properties": {
-                                  "repository_id": {
-                                    "type": "integer",
-                                    "minimum": 1
-                                  },
-                                  "repository": {
-                                    "type": [
-                                      "string",
-                                      "null"
-                                    ],
-                                    "description": "`owner/name` when the Hub knows it."
-                                  },
-                                  "run_id": {
-                                    "type": "integer"
-                                  },
-                                  "run_attempt": {
-                                    "type": "integer",
-                                    "minimum": 1
-                                  },
-                                  "job_id": {
-                                    "type": "integer",
-                                    "minimum": 1
-                                  },
-                                  "workflow": {
-                                    "type": "string"
-                                  },
-                                  "head_sha": {
-                                    "type": "string"
-                                  },
-                                  "event": {
-                                    "type": "string"
-                                  },
-                                  "pull_request": {
-                                    "type": [
-                                      "integer",
-                                      "null"
-                                    ]
-                                  },
-                                  "labels": {
-                                    "type": "array",
-                                    "items": {
-                                      "type": "string"
-                                    }
-                                  },
-                                  "status": {
-                                    "type": "string",
-                                    "enum": [
-                                      "queued",
-                                      "in_progress",
-                                      "completed"
-                                    ]
-                                  },
-                                  "conclusion": {
-                                    "type": [
-                                      "string",
-                                      "null"
-                                    ]
-                                  },
-                                  "runner_id": {
-                                    "type": [
-                                      "integer",
-                                      "null"
-                                    ]
-                                  },
-                                  "runner_name": {
-                                    "type": [
-                                      "string",
-                                      "null"
-                                    ]
-                                  },
-                                  "created_at": {
-                                    "type": "string",
-                                    "format": "date-time"
-                                  },
-                                  "started_at": {
-                                    "type": [
-                                      "string",
-                                      "null"
-                                    ],
-                                    "format": "date-time"
-                                  },
-                                  "completed_at": {
-                                    "type": [
-                                      "string",
-                                      "null"
-                                    ],
-                                    "format": "date-time"
-                                  },
-                                  "read_at": {
-                                    "type": "string",
-                                    "format": "date-time",
-                                    "description": "When the Hub read the job from GitHub."
-                                  }
-                                }
+                                "$ref": "#/components/schemas/CiJob"
                               },
                               "description": "Jobs GitHub has not reported `completed`, however old, and jobs completed within `window_hours`; active jobs first, then by latest activity, newest first; at most 200."
                             }
                           }
+                        }
+                      }
+                    }
+                  }
+                },
+                "examples": {
+                  "rate_limited": {
+                    "summary": "While GitHub's rate limit applies",
+                    "value": {
+                      "data": {
+                        "generated_at": "2027-01-01T10:42:05Z",
+                        "github_app_configured": true,
+                        "organizations": [
+                          {
+                            "account": "acme",
+                            "installation_id": 77,
+                            "status": "rate_limited",
+                            "error_code": "github.rate_limited",
+                            "observed_at": "2027-01-01T10:05:12Z",
+                            "runners": []
+                          }
+                        ],
+                        "repositories": [
+                          {
+                            "repository": "acme/shop",
+                            "repository_id": 9001,
+                            "installation_id": 77,
+                            "status": "ok",
+                            "error_code": null,
+                            "observed_at": "2027-01-01T10:42:04Z",
+                            "runners": [
+                              {
+                                "os": "linux",
+                                "status": "online",
+                                "busy": true,
+                                "ephemeral": false,
+                                "runner_group_id": 1,
+                                "id": 31,
+                                "name": "orbit-linux-beast-1",
+                                "labels": [
+                                  "self-hosted",
+                                  "Linux",
+                                  "X64",
+                                  "orbit-linux"
+                                ],
+                                "since": "2026-12-29T07:15:30Z",
+                                "node": "beast"
+                              },
+                              {
+                                "os": "linux",
+                                "status": "offline",
+                                "busy": false,
+                                "ephemeral": false,
+                                "runner_group_id": 1,
+                                "id": 24,
+                                "name": "sabre",
+                                "labels": [
+                                  "self-hosted",
+                                  "Linux",
+                                  "X64",
+                                  "orbit-linux"
+                                ],
+                                "since": "2027-01-01T08:02:11Z",
+                                "node": "sabre"
+                              },
+                              {
+                                "os": "linux",
+                                "status": "online",
+                                "busy": false,
+                                "ephemeral": false,
+                                "runner_group_id": 1,
+                                "id": 40,
+                                "name": "builder",
+                                "labels": [
+                                  "self-hosted",
+                                  "Linux",
+                                  "X64"
+                                ],
+                                "since": "2027-01-01T09:30:00Z",
+                                "node": null
+                              }
+                            ]
+                          }
+                        ],
+                        "scalesets": {
+                          "linux_proofs": [],
+                          "macos_sets": [],
+                          "macos_assignments": []
+                        },
+                        "actions": {
+                          "window_hours": 24,
+                          "sources": [
+                            {
+                              "repository_id": 9001,
+                              "installation_id": 77,
+                              "repository": "acme/shop",
+                              "state": "rate_limited",
+                              "last_reconciled_at": "2027-01-01T10:05:12Z",
+                              "active_attempts": 1,
+                              "last_refusal_code": "github.rate_limited"
+                            }
+                          ],
+                          "jobs": [
+                            {
+                              "repository_id": 9001,
+                              "repository": "acme/shop",
+                              "run_id": 7001,
+                              "run_attempt": 1,
+                              "job_id": 90412,
+                              "name": "rust (hub)",
+                              "workflow": "CI",
+                              "head_sha": "0123456789abcdef0123456789abcdef01234567",
+                              "event": "pull_request",
+                              "pull_request": 264,
+                              "labels": [
+                                "orbit-linux"
+                              ],
+                              "status": "queued",
+                              "conclusion": null,
+                              "runner_id": null,
+                              "runner_name": null,
+                              "created_at": "2027-01-01T10:03:40Z",
+                              "started_at": null,
+                              "completed_at": null,
+                              "read_at": "2027-01-01T10:05:12Z"
+                            }
+                          ]
                         }
                       }
                     }
@@ -26945,6 +28710,295 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/v1/ci/jobs": {
+      "get": {
+        "operationId": "ci-jobs",
+        "summary": "List the GitHub Actions jobs of the last 30 days",
+        "tags": [
+          "GitHub"
+        ],
+        "description": "Lists the GitHub Actions jobs that the Hub observed in the repositories the caller reaches, newest first by creation, from the Hub's own records. A job that was run again is one job with its latest attempt. `meta.repositories` says for each repository when the Hub last read all of it, so an empty list never has to stand for a refusal. GitHub is not asked.",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "How many jobs to answer.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "`meta.next_cursor` of the page before, with the same filters.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "description": "Only jobs with this `status`.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "queued",
+                "in_progress",
+                "completed"
+              ]
+            }
+          },
+          {
+            "name": "result",
+            "in": "query",
+            "required": false,
+            "description": "Only jobs with this `conclusion`.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "success",
+                "failure",
+                "neutral",
+                "cancelled",
+                "skipped",
+                "timed_out",
+                "action_required",
+                "startup_failure",
+                "stale",
+                "unknown"
+              ]
+            }
+          },
+          {
+            "name": "repository",
+            "in": "query",
+            "required": false,
+            "description": "Only jobs of this repository, as `owner/name`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "workflow",
+            "in": "query",
+            "required": false,
+            "description": "Only jobs of the workflow with this name.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "runner",
+            "in": "query",
+            "required": false,
+            "description": "Only jobs that the runner with this name took.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "created_from",
+            "in": "query",
+            "required": false,
+            "description": "Only jobs created at or after this time. The default is 30 days back, and an earlier time finds no more.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "created_before",
+            "in": "query",
+            "required": false,
+            "description": "Only jobs created before this time.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of jobs.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "maxItems": 50,
+                      "items": {
+                        "$ref": "#/components/schemas/CiJob"
+                      }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": [
+                        "next_cursor",
+                        "more",
+                        "repositories"
+                      ],
+                      "properties": {
+                        "next_cursor": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "Where the next page begins. Null on the last one."
+                        },
+                        "more": {
+                          "type": "boolean",
+                          "description": "Whether older jobs match too."
+                        },
+                        "repositories": {
+                          "type": "array",
+                          "description": "The repositories this list is about, also those without a job in it.",
+                          "items": {
+                            "$ref": "#/components/schemas/CiRepository"
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "examples": {
+                  "rate_limited": {
+                    "summary": "While GitHub's rate limit applies",
+                    "value": {
+                      "data": [
+                        {
+                          "repository_id": 9001,
+                          "repository": "acme/shop",
+                          "run_id": 7001,
+                          "run_attempt": 1,
+                          "job_id": 90412,
+                          "name": "rust (hub)",
+                          "workflow": "CI",
+                          "head_sha": "0123456789abcdef0123456789abcdef01234567",
+                          "event": "pull_request",
+                          "pull_request": 264,
+                          "labels": [
+                            "orbit-linux"
+                          ],
+                          "status": "queued",
+                          "conclusion": null,
+                          "runner_id": null,
+                          "runner_name": null,
+                          "created_at": "2027-01-01T10:03:40Z",
+                          "started_at": null,
+                          "completed_at": null,
+                          "read_at": "2027-01-01T10:05:12Z"
+                        },
+                        {
+                          "repository_id": 9001,
+                          "repository": "acme/shop",
+                          "run_id": 7001,
+                          "run_attempt": 1,
+                          "job_id": 90411,
+                          "name": "docs",
+                          "workflow": "CI",
+                          "head_sha": "0123456789abcdef0123456789abcdef01234567",
+                          "event": "pull_request",
+                          "pull_request": 264,
+                          "labels": [
+                            "ubuntu-24.04"
+                          ],
+                          "status": "in_progress",
+                          "conclusion": null,
+                          "runner_id": 1204,
+                          "runner_name": "GitHub Actions 1204",
+                          "created_at": "2027-01-01T10:03:39Z",
+                          "started_at": "2027-01-01T10:03:48Z",
+                          "completed_at": null,
+                          "read_at": "2027-01-01T10:05:12Z"
+                        },
+                        {
+                          "repository_id": 9001,
+                          "repository": "acme/shop",
+                          "run_id": 6990,
+                          "run_attempt": 2,
+                          "job_id": 90377,
+                          "name": "rust (agent)",
+                          "workflow": "CI",
+                          "head_sha": "0123456789abcdef0123456789abcdef01234567",
+                          "event": "pull_request",
+                          "pull_request": 264,
+                          "labels": [
+                            "orbit-linux"
+                          ],
+                          "status": "completed",
+                          "conclusion": "failure",
+                          "runner_id": 31,
+                          "runner_name": "orbit-linux-beast-1",
+                          "created_at": "2027-01-01T09:12:02Z",
+                          "started_at": "2027-01-01T09:12:20Z",
+                          "completed_at": "2027-01-01T09:23:31Z",
+                          "read_at": "2027-01-01T09:25:10Z"
+                        },
+                        {
+                          "repository_id": 9001,
+                          "repository": "acme/shop",
+                          "run_id": 6101,
+                          "run_attempt": 1,
+                          "job_id": 71020,
+                          "name": null,
+                          "workflow": "CI",
+                          "head_sha": "0123456789abcdef0123456789abcdef01234567",
+                          "event": "push",
+                          "pull_request": null,
+                          "labels": [
+                            "orbit-linux"
+                          ],
+                          "status": "completed",
+                          "conclusion": "success",
+                          "runner_id": 24,
+                          "runner_name": "sabre",
+                          "created_at": "2026-12-30T16:40:00Z",
+                          "started_at": "2026-12-30T16:40:21Z",
+                          "completed_at": "2026-12-30T16:52:07Z",
+                          "read_at": "2026-12-30T16:55:03Z"
+                        }
+                      ],
+                      "meta": {
+                        "next_cursor": null,
+                        "more": false,
+                        "repositories": [
+                          {
+                            "repository_id": 9001,
+                            "repository": "acme/shop",
+                            "state": "rate_limited",
+                            "observed_at": "2027-01-01T10:05:12Z",
+                            "refusal_code": "github.rate_limited",
+                            "retry_at": "2027-01-01T11:02:00Z"
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
@@ -48000,7 +50054,9 @@
           "busy",
           "ephemeral",
           "runner_group_id",
-          "labels"
+          "labels",
+          "since",
+          "node"
         ],
         "properties": {
           "id": {
@@ -48039,6 +50095,21 @@
               "type": "string"
             },
             "description": "The runner's label names."
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the Hub first saw the runner in its present `status`. It looks when somebody reads the inventory, so GitHub may have known it earlier. A renamed runner keeps it, and one that was registered anew begins again."
+          },
+          "node": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name of the node that the runner is on. Null unless the Hub's own record of the registration, or the runner's name, says so for exactly one node."
           }
         },
         "description": "One self-hosted runner as GitHub lists it."
@@ -51648,7 +53719,7 @@
               "string",
               "null"
             ],
-            "description": "How new what it says is. The newest scrape of the counters or of a machine for `metrics`, the collection for `ai_limits`, and `end` for what the Hub or Plausible counted in this read. Null when that is not known.",
+            "description": "How new what it says is. The newest scrape of the counters or of a machine for `metrics`, the collection for `ai_limits`, and `end` for what the Hub or Plausible counted in this read. For `github`, the last good read. Null when that is not known.",
             "format": "date-time"
           }
         }
@@ -51912,7 +53983,7 @@
       },
       "InsightsReason": {
         "type": "string",
-        "description": "Why a span is not completely observed. `missed_scrapes`: Prometheus lacks scrapes. `absent`: the scrapes lack the series. `unknown_start` and `reset`: a counter began above zero or went back, and that balance is in no value. `moved`: a machine's exporter went to another port. `restored`: the counters started again after a restore. `pending`: the span has only begun. `no_events`: nothing finished, so nothing took any time. `timed_out`, `too_large` and `unavailable`: the read failed. `fleet_access_required`: it is known about the whole fleet only, which the caller does not reach.",
+        "description": "Why a span is not completely observed. `missed_scrapes`: Prometheus lacks scrapes. `absent`: the scrapes lack the series. `unknown_start` and `reset`: a counter began above zero or went back, and that balance is in no value. `moved`: a machine's exporter went to another port. `restored`: the counters started again after a restore. `pending`: the span has only begun. `no_events`: nothing finished, so nothing took any time. `timed_out`, `too_large` and `unavailable`: the read failed. `fleet_access_required`: it is known about the whole fleet only, which the caller does not reach. `refused`: GitHub refused the Hub or limited it. `unread`: the Hub did not read GitHub for that time, or no longer keeps it.",
         "enum": [
           "missed_scrapes",
           "absent",
@@ -51925,7 +53996,9 @@
           "timed_out",
           "too_large",
           "unavailable",
-          "fleet_access_required"
+          "fleet_access_required",
+          "refused",
+          "unread"
         ]
       },
       "InsightsCount": {
@@ -52068,7 +54141,7 @@
         "properties": {
           "metric": {
             "type": "string",
-            "description": "Tokens are counted when their task ends. `operation_seconds` is the time from an Operation's creation to its end. `delivered_merges` are the merges matched to their first production deploy, which are no number of deploys, and `merge_to_production_seconds` is the time from the merge to the finish of that deploy. `cpu` and `memory` are shares from 0 to 1. `requests` are those to Routes, which only `GET /api/v1/insights/routes` has. `commands` and `command_seconds` are the recorded commands and how long they took, which only `GET /api/v1/insights/activity` has. `schedule_runs` and `schedule_run_seconds` are the ended runs of schedules and the longest of them, which only `GET /api/v1/insights/schedules` has.",
+            "description": "Tokens are counted when their task ends. `operation_seconds` is the time from an Operation's creation to its end. `delivered_merges` are the merges matched to their first production deploy, which are no number of deploys, and `merge_to_production_seconds` is the time from the merge to the finish of that deploy. `cpu` and `memory` are shares from 0 to 1. `requests` are those to Routes, which only `GET /api/v1/insights/routes` has. `commands` and `command_seconds` are the recorded commands and how long they took, which only `GET /api/v1/insights/activity` has. `schedule_runs` and `schedule_run_seconds` are the ended runs of schedules and the longest of them, which only `GET /api/v1/insights/schedules` has. `ci_jobs` and `ci_job_wait_seconds` are the GitHub Actions jobs and the longest wait for a runner, which only `GET /api/v1/insights/ci` has.",
             "enum": [
               "production_deploys",
               "delivered_merges",
@@ -52084,15 +54157,18 @@
               "commands",
               "command_seconds",
               "schedule_runs",
-              "schedule_run_seconds"
+              "schedule_run_seconds",
+              "ci_jobs",
+              "ci_job_wait_seconds"
             ]
           },
           "group": {
             "type": "string",
-            "description": "The result, status, quantile (`p50`, `p95`), token type, or `matched`, `busy` and `used`. `requests` have `total`, and `failed` for the answers with a code from 500. `commands` and `schedule_runs` have `total` and `failed`, and `schedule_run_seconds` has `longest`."
+            "description": "The result, status, quantile (`p50`, `p95`), token type, or `matched`, `busy` and `used`. `requests` have `total`, and `failed` for the answers with a code from 500. `commands` and `schedule_runs` have `total` and `failed`, and `schedule_run_seconds` has `longest`. `ci_jobs` have `total`, `failed`, `cancelled` and `skipped`, and `ci_job_wait_seconds` has `longest`."
           },
           "estimated": {
-            "const": true
+            "type": "boolean",
+            "description": "Whether the numbers are estimates between scrapes. Only `GET /api/v1/insights/ci` has exact ones."
           },
           "current": {
             "$ref": "#/components/schemas/InsightsSpan"
@@ -53845,6 +55921,563 @@
               "$ref": "#/components/schemas/InstalledPackage"
             },
             "description": "One entry for each installed architecture and version. Empty when a complete scan no longer found the package."
+          }
+        }
+      },
+      "CiRepository": {
+        "type": "object",
+        "description": "A repository whose Actions jobs the Hub observes, and how well it can read them. While GitHub refuses, what is stored stays as last read: an absent job is then not known to be absent.",
+        "additionalProperties": false,
+        "required": [
+          "repository_id",
+          "repository",
+          "state",
+          "observed_at",
+          "refusal_code",
+          "retry_at"
+        ],
+        "properties": {
+          "repository_id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "repository": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`owner/name` when the Hub knows it."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "current",
+              "unknown",
+              "rate_limited"
+            ],
+            "description": "`current`: the last read was answered. `rate_limited`: GitHub's rate limit applies. `unknown`: GitHub refused the Hub, or it was never read."
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the Hub last read all there was: the time of the last good read. Null before the first one."
+          },
+          "refusal_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why GitHub does not answer now, such as `github.rate_limited`. Null while the state is `current`, and before the first read."
+          },
+          "retry_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the Hub asks again after a rate limit."
+          }
+        }
+      },
+      "CiJob": {
+        "type": "object",
+        "description": "One GitHub Actions job as the Hub last read it. It never holds steps or logs.",
+        "required": [
+          "repository_id",
+          "repository",
+          "run_id",
+          "run_attempt",
+          "job_id",
+          "name",
+          "workflow",
+          "head_sha",
+          "event",
+          "pull_request",
+          "labels",
+          "status",
+          "conclusion",
+          "runner_id",
+          "runner_name",
+          "created_at",
+          "started_at",
+          "completed_at",
+          "read_at"
+        ],
+        "properties": {
+          "repository_id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "repository": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`owner/name` when the Hub knows it."
+          },
+          "run_id": {
+            "type": "integer"
+          },
+          "run_attempt": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "A job that was run again has the number of its latest attempt."
+          },
+          "job_id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The job's name as GitHub shows it. Null for a job that the Hub read before it kept names."
+          },
+          "workflow": {
+            "type": "string"
+          },
+          "head_sha": {
+            "type": "string"
+          },
+          "event": {
+            "type": "string"
+          },
+          "pull_request": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the job asks of a runner. Empty when GitHub names nothing."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "in_progress",
+              "completed"
+            ]
+          },
+          "conclusion": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How the job ended. Null until then."
+          },
+          "runner_id": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "runner_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "completed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "read_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the Hub read the job from GitHub."
+          }
+        }
+      },
+      "InsightsTimeline": {
+        "type": "object",
+        "description": "What was counted or measured in both windows, over time. It has all of `InsightsCompared`, and the buckets.",
+        "additionalProperties": false,
+        "required": [
+          "current",
+          "previous",
+          "change"
+        ],
+        "properties": {
+          "current": {
+            "$ref": "#/components/schemas/InsightsSpan"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/InsightsSpan"
+          },
+          "change": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InsightsChange"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "InsightsCiWorkflow": {
+        "type": "object",
+        "description": "The jobs of one workflow. A job counts when it was created.",
+        "additionalProperties": false,
+        "required": [
+          "repository_id",
+          "repository",
+          "name",
+          "jobs",
+          "failed",
+          "longest_wait",
+          "usual_duration"
+        ],
+        "properties": {
+          "repository_id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "repository": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`owner/name` when the Hub knows it."
+          },
+          "name": {
+            "type": "string",
+            "description": "The workflow's name, which `GET /api/v1/ci/jobs` takes as `workflow`."
+          },
+          "jobs": {
+            "$ref": "#/components/schemas/InsightsTimeline",
+            "description": "The jobs that were created, with those that were cancelled or skipped."
+          },
+          "failed": {
+            "$ref": "#/components/schemas/InsightsTimeline",
+            "description": "Those that ended in `failure`, `timed_out` or `startup_failure`."
+          },
+          "longest_wait": {
+            "$ref": "#/components/schemas/InsightsTimeline",
+            "description": "The seconds that the job which waited longest took from its creation to its start, or has waited so far."
+          },
+          "usual_duration": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "The median of the seconds that one job took from its start to its end, of those that succeeded."
+          }
+        }
+      },
+      "InsightsCiRunnerKind": {
+        "type": "object",
+        "description": "The jobs that ask for one kind of runner. A job counts when it was created.",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "labels",
+          "hosted",
+          "jobs",
+          "failed",
+          "longest_wait",
+          "usual_duration"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The labels, separated by a comma and a space."
+          },
+          "labels": {
+            "type": "array",
+            "description": "What these jobs ask of a runner.",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          },
+          "hosted": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether GitHub hosts these runners. `false` for your own. Null when the jobs do not tell."
+          },
+          "jobs": {
+            "$ref": "#/components/schemas/InsightsTimeline",
+            "description": "The jobs that were created, with those that were cancelled or skipped."
+          },
+          "failed": {
+            "$ref": "#/components/schemas/InsightsTimeline",
+            "description": "Those that ended in `failure`, `timed_out` or `startup_failure`."
+          },
+          "longest_wait": {
+            "$ref": "#/components/schemas/InsightsTimeline",
+            "description": "The seconds that the job which waited longest took from its creation to its start, or has waited so far."
+          },
+          "usual_duration": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "The median of the seconds that one job took from its start to its end, of those that succeeded."
+          }
+        }
+      },
+      "InsightsCiRunner": {
+        "type": "object",
+        "description": "How much one of your own runners worked.",
+        "additionalProperties": false,
+        "required": [
+          "runner_id",
+          "name",
+          "registered",
+          "jobs",
+          "work"
+        ],
+        "properties": {
+          "runner_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "GitHub's ID of the runner, as `id` in `GET /api/v1/ci/inventory`, which has its state and its node."
+          },
+          "name": {
+            "type": "string",
+            "description": "What it was last called."
+          },
+          "registered": {
+            "type": "boolean",
+            "description": "Whether GitHub listed it in the last good read of the inventory."
+          },
+          "jobs": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "The jobs it took, by their creation. Every attempt counts."
+          },
+          "work": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "The share of the observed time in which it ran a job, from 0 to 1. What it ran in a repository that the Hub does not observe, or the caller does not reach, is not in it."
+          }
+        }
+      },
+      "InsightsCi": {
+        "type": "object",
+        "description": "The GitHub Actions jobs created in one period and in the one before it, from the Hub's own records.",
+        "additionalProperties": false,
+        "required": [
+          "period",
+          "scope",
+          "start",
+          "end",
+          "step_seconds",
+          "buckets",
+          "last_partial",
+          "previous",
+          "sources",
+          "repositories",
+          "series",
+          "workflows",
+          "runner_kinds",
+          "runners"
+        ],
+        "properties": {
+          "period": {
+            "type": "string",
+            "enum": [
+              "24h",
+              "7d",
+              "30d"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "fleet",
+              "granted"
+            ],
+            "description": "`fleet` with Hub access. `granted` is the repositories of the Projects that the caller reaches."
+          },
+          "start": {
+            "type": "string",
+            "description": "Where the current window starts. Included, and a multiple of `step_seconds` in UTC.",
+            "format": "date-time"
+          },
+          "end": {
+            "type": "string",
+            "description": "The one time that everything here is about. Not included. The window ends here, also when its last bucket does not.",
+            "format": "date-time"
+          },
+          "step_seconds": {
+            "type": "integer",
+            "description": "The length of a bucket.",
+            "enum": [
+              3600,
+              10800,
+              86400
+            ]
+          },
+          "buckets": {
+            "type": "integer",
+            "description": "How many numbers each series has in each window.",
+            "enum": [
+              24,
+              56,
+              30
+            ]
+          },
+          "last_partial": {
+            "type": "boolean",
+            "description": "Whether the last bucket of both windows is shorter."
+          },
+          "previous": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "start",
+              "end"
+            ],
+            "properties": {
+              "start": {
+                "type": "string",
+                "description": "Included.",
+                "format": "date-time"
+              },
+              "end": {
+                "type": "string",
+                "description": "Not included.",
+                "format": "date-time"
+              }
+            },
+            "description": "The same window one period earlier, as far into its last bucket."
+          },
+          "sources": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "github"
+            ],
+            "properties": {
+              "github": {
+                "$ref": "#/components/schemas/InsightsSource",
+                "description": "What the Hub read from GitHub. `observed_at` is the oldest last good read of `repositories`."
+              }
+            }
+          },
+          "repositories": {
+            "type": "array",
+            "description": "The repositories that everything here is about.",
+            "items": {
+              "$ref": "#/components/schemas/CiRepository"
+            }
+          },
+          "series": {
+            "type": "array",
+            "description": "`ci_jobs` in the groups `total`, `failed`, `cancelled` and `skipped`, then `ci_job_wait_seconds` in `longest`. Empty when the caller reaches no observed repository.",
+            "items": {
+              "$ref": "#/components/schemas/InsightsSeries"
+            }
+          },
+          "workflows": {
+            "type": "object",
+            "description": "The workflows with a job in either window: those with most failures in the current window first, of these the one with the longest wait, then the one with most jobs.",
+            "additionalProperties": false,
+            "required": [
+              "found",
+              "more",
+              "reasons"
+            ],
+            "properties": {
+              "found": {
+                "type": "array",
+                "maxItems": 50,
+                "items": {
+                  "$ref": "#/components/schemas/InsightsCiWorkflow"
+                }
+              },
+              "more": {
+                "type": "boolean",
+                "description": "Whether there are others that the caller reaches."
+              },
+              "reasons": {
+                "type": "array",
+                "description": "Why the list may lack some.",
+                "items": {
+                  "$ref": "#/components/schemas/InsightsReason"
+                }
+              }
+            }
+          },
+          "runner_kinds": {
+            "type": "object",
+            "description": "The kinds of runner that a job in either window asks for, in the same order. A job without labels is in none.",
+            "additionalProperties": false,
+            "required": [
+              "found",
+              "more",
+              "reasons"
+            ],
+            "properties": {
+              "found": {
+                "type": "array",
+                "maxItems": 50,
+                "items": {
+                  "$ref": "#/components/schemas/InsightsCiRunnerKind"
+                }
+              },
+              "more": {
+                "type": "boolean",
+                "description": "Whether there are others that the caller reaches."
+              },
+              "reasons": {
+                "type": "array",
+                "description": "Why the list may lack some.",
+                "items": {
+                  "$ref": "#/components/schemas/InsightsReason"
+                }
+              }
+            }
+          },
+          "runners": {
+            "type": "object",
+            "description": "Your own runners: those that are registered first, of these the one that worked most.",
+            "additionalProperties": false,
+            "required": [
+              "found",
+              "more",
+              "reasons"
+            ],
+            "properties": {
+              "found": {
+                "type": "array",
+                "maxItems": 50,
+                "items": {
+                  "$ref": "#/components/schemas/InsightsCiRunner"
+                }
+              },
+              "more": {
+                "type": "boolean",
+                "description": "Whether there are others that the caller reaches."
+              },
+              "reasons": {
+                "type": "array",
+                "description": "Why the list may lack some.",
+                "items": {
+                  "$ref": "#/components/schemas/InsightsReason"
+                }
+              }
+            }
           }
         }
       }

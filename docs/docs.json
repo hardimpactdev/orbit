@@ -437,6 +437,7 @@
               "api/insights/routes",
               "api/insights/activity",
               "api/insights/schedules",
+              "api/insights/ci",
               "api/deployment/list"
             ]
           },
@@ -620,7 +621,8 @@
               "api/github/app-destroy",
               "api/github/webhook",
               "api/github/token",
-              "api/github/ci-inventory"
+              "api/github/ci-inventory",
+              "api/github/ci-jobs"
             ]
           }
         ]

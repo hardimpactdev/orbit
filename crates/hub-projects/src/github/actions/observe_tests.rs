@@ -328,6 +328,7 @@ fn stored_job(
 ) -> store::Job {
     store::Job {
         job_id: id,
+        name: Some(format!("job {id}")),
         labels: vec!["self-hosted".into(), "linux".into()],
         status,
         created_at: time("2026-12-16T10:00:10Z"),
@@ -973,7 +974,8 @@ async fn stored_rows_hold_no_payload_or_credential_material() {
             "runner_id",
             "runner_name",
             "conclusion",
-            "read_at"
+            "read_at",
+            "name"
         ]
     );
     let mut text = String::new();
@@ -1172,6 +1174,40 @@ async fn lost_authorization_marks_the_source_unknown_until_access_returns() {
         store::attempt(REPOSITORY, 95, 1).await.unwrap(),
         Some(stored_attempt(95, 1, store::Status::Completed, back))
     );
+}
+
+#[laravel::test(app = testing)]
+async fn an_outage_longer_than_discovery_leaves_a_gap_and_a_shorter_one_none() {
+    let h = Harness::new(Limits::default()).await;
+    let first = h.now();
+    h.reconcile().await;
+    let source = h.source().await;
+    assert_eq!(source.observed_from, Some(first - super::WINDOW));
+
+    let refuse = || {
+        h.world()
+            .fault("actions/runs", client::response().status(404));
+    };
+    refuse();
+    h.advance_to(first + TimeDelta::hours(1));
+    h.reconcile().await;
+    assert_eq!(h.source().await.state, SourceState::Unknown);
+    h.advance_to(first + TimeDelta::hours(20));
+    let second = h.now();
+    h.reconcile().await;
+    assert_eq!(store::gaps().await.unwrap(), []);
+
+    refuse();
+    h.advance_to(second + TimeDelta::hours(1));
+    h.reconcile().await;
+    h.advance_to(second + TimeDelta::hours(30));
+    h.reconcile().await;
+    let [gap] = &*store::gaps().await.unwrap() else {
+        panic!("one gap")
+    };
+    assert_eq!(gap.started_at, second);
+    assert_eq!(gap.ended_at, second + TimeDelta::hours(6));
+    assert_eq!(gap.refusal_code.as_deref(), Some("github.not_found"));
 }
 
 #[laravel::test(app = testing)]

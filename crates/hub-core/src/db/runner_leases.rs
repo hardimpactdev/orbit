@@ -578,6 +578,7 @@ mod tests {
         let obs_jobs = vec![
             Job {
                 job_id: 1,
+                name: None,
                 labels: vec!["orbit-linux".to_owned()],
                 status: Status::Completed,
                 created_at: now,
@@ -590,6 +591,7 @@ mod tests {
             },
             Job {
                 job_id: 2,
+                name: None,
                 labels: vec!["orbit-linux".to_owned()],
                 status: Status::Completed,
                 created_at: now,
@@ -602,6 +604,7 @@ mod tests {
             },
             Job {
                 job_id: 3,
+                name: None,
                 labels: vec!["orbit-linux".to_owned()],
                 status: Status::InProgress,
                 created_at: now,
@@ -640,6 +643,7 @@ mod tests {
         };
         let unleased_jobs = vec![Job {
             job_id: 99,
+            name: None,
             labels: vec!["orbit-linux".to_owned()],
             status: Status::InProgress,
             created_at: now,
@@ -722,6 +726,7 @@ mod tests {
         };
         let stale_job = Job {
             job_id: 301,
+            name: None,
             labels: vec!["orbit-linux".to_owned()],
             status: Status::InProgress,
             created_at: now,

@@ -1,0 +1,513 @@
+---
+title: "insights:ci"
+sidebarTitle: "insights:ci"
+openapi: "/openapi.json GET /api/v1/insights/ci"
+description: "Read GitHub Actions jobs, failures and waits over time, by workflow and by kind of runner, and how much each of your runners worked."
+---
+
+Reads how many GitHub Actions jobs were created in a period, how many of them failed and how long the longest waited for a runner, next to the period before. Below that it says the same of each workflow and each kind of runner, with the usual duration of a job, and how much of the time each of your own runners worked.
+
+```bash
+curl -s "$HUB/api/v1/insights/ci?period=24h"
+```
+
+Here GitHub's rate limit has applied since shortly after 10:05, so the last hour is only partly known.
+
+```json
+{
+  "data": {
+    "period": "24h",
+    "scope": "fleet",
+    "start": "2026-12-31T11:00:00Z",
+    "end": "2027-01-01T10:42:05Z",
+    "step_seconds": 3600,
+    "buckets": 24,
+    "last_partial": true,
+    "previous": {"start": "2026-12-30T11:00:00Z", "end": "2026-12-31T10:42:05Z"},
+    "sources": {
+      "github": {"status": "partial", "reason": null, "observed_at": "2027-01-01T10:05:12Z"}
+    },
+    "repositories": [
+      {
+        "repository_id": 9001,
+        "repository": "acme/shop",
+        "state": "rate_limited",
+        "observed_at": "2027-01-01T10:05:12Z",
+        "refusal_code": "github.rate_limited",
+        "retry_at": "2027-01-01T11:02:00Z"
+      }
+    ],
+    "series": [
+      {
+        "metric": "ci_jobs",
+        "group": "total",
+        "estimated": false,
+        "current": {
+          "values": [10.0, 10.0, 10.0, 10.0, 10.0, 12.0, 10.0, 10.0, 10.0, 20.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 12.0, 10.0, 10.0, 10.0, 10.0, 10.0, 2.0],
+          "value": 246.0,
+          "coverage": "incomplete",
+          "reasons": ["refused"],
+          "incomplete": [{"first": 23, "last": 23, "coverage": "incomplete", "reasons": ["refused"]}]
+        },
+        "previous": {
+          "values": [10.0, 10.0, 10.0, 10.0, 10.0, 12.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+          "value": 242.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 9.4408, "ratio": 0.039}
+      },
+      {
+        "metric": "ci_jobs",
+        "group": "failed",
+        "estimated": false,
+        "current": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, null],
+          "value": 3.0,
+          "coverage": "incomplete",
+          "reasons": ["refused"],
+          "incomplete": [{"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}]
+        },
+        "previous": {
+          "values": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 1.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 2.0915, "ratio": 2.0915}
+      },
+      {
+        "metric": "ci_jobs",
+        "group": "cancelled",
+        "estimated": false,
+        "current": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, null],
+          "value": 1.0,
+          "coverage": "incomplete",
+          "reasons": ["refused"],
+          "incomplete": [{"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}]
+        },
+        "previous": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 0.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 1.0305, "ratio": null}
+      },
+      {
+        "metric": "ci_jobs",
+        "group": "skipped",
+        "estimated": false,
+        "current": {
+          "values": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, null],
+          "value": 23.0,
+          "coverage": "incomplete",
+          "reasons": ["refused"],
+          "incomplete": [{"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}]
+        },
+        "previous": {
+          "values": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+          "value": 24.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": -0.2986, "ratio": -0.0124}
+      },
+      {
+        "metric": "ci_job_wait_seconds",
+        "group": "longest",
+        "estimated": false,
+        "current": {
+          "values": [18.0, 18.0, 18.0, 18.0, 18.0, 22.0, 18.0, 18.0, 18.0, 1260.0, 640.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 95.0, 18.0, 18.0, 18.0, 18.0, 18.0, 92.0],
+          "value": 1260.0,
+          "coverage": "incomplete",
+          "reasons": ["refused"],
+          "incomplete": [{"first": 23, "last": 23, "coverage": "incomplete", "reasons": ["refused"]}]
+        },
+        "previous": {
+          "values": [18.0, 18.0, 18.0, 18.0, 18.0, 20.0, 18.0, 18.0, 410.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0],
+          "value": 410.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": null
+      }
+    ],
+    "workflows": {
+      "found": [
+        {
+          "repository_id": 9001,
+          "repository": "acme/shop",
+          "name": "CI",
+          "jobs": {
+            "current": {
+              "values": [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 20.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 2.0],
+              "value": 242.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "incomplete", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+              "value": 240.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 7.3188, "ratio": 0.0305}
+          },
+          "failed": {
+            "current": {
+              "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, null],
+              "value": 3.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+              "value": 1.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 2.0915, "ratio": 2.0915}
+          },
+          "longest_wait": {
+            "current": {
+              "values": [18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 1260.0, 640.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 92.0],
+              "value": 1260.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "incomplete", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 410.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0],
+              "value": 410.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": null
+          },
+          "usual_duration": {
+            "current": {"value": 412.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 398.5, "coverage": "complete", "reasons": []},
+            "change": null
+          }
+        },
+        {
+          "repository_id": 9001,
+          "repository": "acme/shop",
+          "name": "Release",
+          "jobs": {
+            "current": {
+              "values": [0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, null],
+              "value": 4.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+              "value": 2.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 2.122, "ratio": 1.061}
+          },
+          "failed": {
+            "current": {
+              "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, null],
+              "value": 0.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+              "value": 0.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 0.0, "ratio": null}
+          },
+          "longest_wait": {
+            "current": {
+              "values": [null, null, null, null, null, 22.0, null, null, null, null, null, null, null, null, null, null, null, 95.0, null, null, null, null, null, null],
+              "value": 95.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [
+                {"first": 0, "last": 4, "coverage": "gap", "reasons": ["no_events"]},
+                {"first": 6, "last": 16, "coverage": "gap", "reasons": ["no_events"]},
+                {"first": 18, "last": 22, "coverage": "gap", "reasons": ["no_events"]},
+                {"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}
+              ]
+            },
+            "previous": {
+              "values": [null, null, null, null, null, 20.0, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null],
+              "value": 20.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": [
+                {"first": 0, "last": 4, "coverage": "gap", "reasons": ["no_events"]},
+                {"first": 6, "last": 23, "coverage": "gap", "reasons": ["no_events"]}
+              ]
+            },
+            "change": null
+          },
+          "usual_duration": {
+            "current": {"value": 1105.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 1090.0, "coverage": "complete", "reasons": []},
+            "change": null
+          }
+        }
+      ],
+      "more": false,
+      "reasons": []
+    },
+    "runner_kinds": {
+      "found": [
+        {
+          "name": "ubuntu-24.04",
+          "labels": ["ubuntu-24.04"],
+          "hosted": true,
+          "jobs": {
+            "current": {
+              "values": [6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 12.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 1.0],
+              "value": 145.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "incomplete", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0],
+              "value": 144.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 4.3913, "ratio": 0.0305}
+          },
+          "failed": {
+            "current": {
+              "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, null],
+              "value": 2.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+              "value": 1.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 1.061, "ratio": 1.061}
+          },
+          "longest_wait": {
+            "current": {
+              "values": [9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 34.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0],
+              "value": 34.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "incomplete", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0],
+              "value": 9.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": null
+          },
+          "usual_duration": {
+            "current": {"value": 275.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 270.0, "coverage": "complete", "reasons": []},
+            "change": null
+          }
+        },
+        {
+          "name": "orbit-linux",
+          "labels": ["orbit-linux"],
+          "hosted": false,
+          "jobs": {
+            "current": {
+              "values": [4.0, 4.0, 4.0, 4.0, 4.0, 6.0, 4.0, 4.0, 4.0, 8.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 6.0, 4.0, 4.0, 4.0, 4.0, 4.0, 1.0],
+              "value": 101.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "incomplete", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [4.0, 4.0, 4.0, 4.0, 4.0, 6.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
+              "value": 98.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 5.0495, "ratio": 0.0515}
+          },
+          "failed": {
+            "current": {
+              "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, null],
+              "value": 1.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+              "value": 0.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 1.0305, "ratio": null}
+          },
+          "longest_wait": {
+            "current": {
+              "values": [18.0, 18.0, 18.0, 18.0, 18.0, 22.0, 18.0, 18.0, 18.0, 1260.0, 640.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 95.0, 18.0, 18.0, 18.0, 18.0, 18.0, 92.0],
+              "value": 1260.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "incomplete", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [18.0, 18.0, 18.0, 18.0, 18.0, 20.0, 18.0, 18.0, 410.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0],
+              "value": 410.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": null
+          },
+          "usual_duration": {
+            "current": {"value": 640.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 655.0, "coverage": "complete", "reasons": []},
+            "change": null
+          }
+        }
+      ],
+      "more": false,
+      "reasons": []
+    },
+    "runners": {
+      "found": [
+        {
+          "runner_id": 31,
+          "name": "orbit-linux-beast-1",
+          "registered": true,
+          "jobs": {
+            "current": {"value": 61.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 50.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 12.8602, "ratio": 0.2572}
+          },
+          "work": {
+            "current": {"value": 0.4415, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 0.3602, "coverage": "complete", "reasons": []},
+            "change": {"difference": 0.0813, "ratio": 0.2257}
+          }
+        },
+        {
+          "runner_id": 24,
+          "name": "sabre",
+          "registered": true,
+          "jobs": {
+            "current": {"value": 39.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 48.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": -7.8107, "ratio": -0.1627}
+          },
+          "work": {
+            "current": {"value": 0.2876, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 0.3391, "coverage": "complete", "reasons": []},
+            "change": {"difference": -0.0515, "ratio": -0.1519}
+          }
+        },
+        {
+          "runner_id": 40,
+          "name": "orbit-linux-beast-2",
+          "registered": true,
+          "jobs": {
+            "current": {"value": 0.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 0, "ratio": null}
+          },
+          "work": {
+            "current": {"value": 0.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 0.0, "ratio": null}
+          }
+        }
+      ],
+      "more": false,
+      "reasons": []
+    }
+  }
+}
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)). A caller without access to any node gets `403`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `insights-ci`.
+- **Scope**: With Hub access it is the `fleet`, with every repository the Hub [observes](/concepts/github-app#actions-observation). For any other caller it is `granted`: the repositories of the Projects on its own node and on the nodes it has a grant to. The Hub decides this before anything is counted, so every sum, list and `more` speaks of these repositories only.
+- **Time**: `start`, `end`, `previous` and the buckets are those of [`insights:dashboard`](/api/insights/dashboard#behavior). A job counts when it was created, so the jobs of a bucket are those that [`ci:jobs`](/api/github/ci-jobs) lists between the same two times.
+- **Execution**: Reads only. The Hub answers from its own records in one query for the jobs, and asks neither GitHub nor the Metrics node.
+
+## Numbers
+
+| Field | Meaning |
+| --- | --- |
+| `series` | `ci_jobs` in the groups `total`, `failed`, `cancelled` and `skipped`, and `ci_job_wait_seconds` with the `longest` wait. They are exact, so `estimated` is `false`. A caller that reaches no observed repository gets none. |
+| `workflows.found` | At most 50 workflows with a job in either window: those with most failures in the current one first, of these the one with the longest wait, then the one with most jobs. |
+| `runner_kinds.found` | At most 50 kinds of runner in the same order. A kind is the set of labels a job asks for. A job without labels is in none. `hosted` is `true` for runners that GitHub hosts, `false` for your own, and `null` when the jobs do not tell. |
+| `jobs`, `failed`, `longest_wait` | For one workflow or kind, over time like `series`: `values` has one number for each bucket, and `value` the whole window. |
+| `failed` | Jobs that ended in `failure`, `timed_out` or `startup_failure`. A cancelled or skipped job counts in `jobs` and is no failure. |
+| `longest_wait` | Seconds from the creation of a job to its start. A job that still waits has waited until `end`, or until the Hub last read it while GitHub does not answer. A job that was skipped, or cancelled before a runner took it, has no wait. |
+| `usual_duration` | The median of the seconds one job took from start to end, of the jobs that succeeded. |
+| `runners.found` | At most 50 of your own runners: those registered now first, of these the one that worked most. `runner_id` is the `id` in [`ci:inventory`](/api/github/ci-inventory), which has the state and the node. |
+| `work` | The share of the observed time in which the runner ran a job, from `0` to `1`. Every attempt counts. Jobs in repositories that the Hub does not observe, or the caller does not reach, are not in it. |
+| `change` | Counts compare when at least 95% of the time of both windows is complete, by the average of the complete buckets. `work` needs 95% of both windows observed. Waits and durations compare only between two complete windows. |
+
+A job that was run again is one job with its latest attempt. The Hub recognizes it by its name within the run. For a job that it read before it kept names, any later attempt of the run replaces it.
+
+## What is not known
+
+What was not observed is `null`, never `0`. `coverage` says how much of a span a number covers, `reasons` why it is not all, and `incomplete` in which buckets.
+
+| Reason | Meaning |
+| --- | --- |
+| `refused` | GitHub refused the Hub, or its rate limit applied. |
+| `unread` | The Hub did not read GitHub for that time: it did not run, did not observe the repository yet, or no longer keeps the jobs. |
+| `too_large` | The windows have more than 100,000 jobs, and this is the time before the newest of them. |
+| `no_events` | No job waited or succeeded, so nothing took any time. |
+
+A bucket that was only partly observed keeps the jobs the Hub knows and is `incomplete`. When it knows none there, the number is `null`.
+
+`repositories` has the state of each repository. `observed_at` is the time of the last good read, `refusal_code` says why GitHub does not answer now, and `retry_at` when the Hub asks again after a rate limit. `sources.github` sums them up, with the oldest `observed_at`. Once GitHub answers again, the Hub reads what it missed in the last 24 hours, and the gap closes. A longer one stays for the part before that.
+
+The Hub keeps a finished run for 30 days. So `30d` has no previous window to compare with.
+
+## Flow
+
+<div className="flow-at" data-chart="insights/ci"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or no access to any node. |
+| `422` | `validation.failed` | `period` is missing or is not `24h`, `7d` or `30d`, or there is another parameter. |
+| `500` | `internal` | Internal database error. |

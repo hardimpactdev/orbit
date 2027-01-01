@@ -1,0 +1,442 @@
+{
+  "data": {
+    "period": "24h",
+    "scope": "fleet",
+    "start": "2026-12-31T11:00:00Z",
+    "end": "2027-01-01T10:42:05Z",
+    "step_seconds": 3600,
+    "buckets": 24,
+    "last_partial": true,
+    "previous": {"start": "2026-12-30T11:00:00Z", "end": "2026-12-31T10:42:05Z"},
+    "sources": {
+      "github": {"status": "partial", "reason": null, "observed_at": "2027-01-01T10:05:12Z"}
+    },
+    "repositories": [
+      {
+        "repository_id": 9001,
+        "repository": "acme/shop",
+        "state": "rate_limited",
+        "observed_at": "2027-01-01T10:05:12Z",
+        "refusal_code": "github.rate_limited",
+        "retry_at": "2027-01-01T11:02:00Z"
+      }
+    ],
+    "series": [
+      {
+        "metric": "ci_jobs",
+        "group": "total",
+        "estimated": false,
+        "current": {
+          "values": [10.0, 10.0, 10.0, 10.0, 10.0, 12.0, 10.0, 10.0, 10.0, 20.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 12.0, 10.0, 10.0, 10.0, 10.0, 10.0, 2.0],
+          "value": 246.0,
+          "coverage": "incomplete",
+          "reasons": ["refused"],
+          "incomplete": [{"first": 23, "last": 23, "coverage": "incomplete", "reasons": ["refused"]}]
+        },
+        "previous": {
+          "values": [10.0, 10.0, 10.0, 10.0, 10.0, 12.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+          "value": 242.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 9.4408, "ratio": 0.039}
+      },
+      {
+        "metric": "ci_jobs",
+        "group": "failed",
+        "estimated": false,
+        "current": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, null],
+          "value": 3.0,
+          "coverage": "incomplete",
+          "reasons": ["refused"],
+          "incomplete": [{"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}]
+        },
+        "previous": {
+          "values": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 1.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 2.0915, "ratio": 2.0915}
+      },
+      {
+        "metric": "ci_jobs",
+        "group": "cancelled",
+        "estimated": false,
+        "current": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, null],
+          "value": 1.0,
+          "coverage": "incomplete",
+          "reasons": ["refused"],
+          "incomplete": [{"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}]
+        },
+        "previous": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 0.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 1.0305, "ratio": null}
+      },
+      {
+        "metric": "ci_jobs",
+        "group": "skipped",
+        "estimated": false,
+        "current": {
+          "values": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, null],
+          "value": 23.0,
+          "coverage": "incomplete",
+          "reasons": ["refused"],
+          "incomplete": [{"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}]
+        },
+        "previous": {
+          "values": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+          "value": 24.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": -0.2986, "ratio": -0.0124}
+      },
+      {
+        "metric": "ci_job_wait_seconds",
+        "group": "longest",
+        "estimated": false,
+        "current": {
+          "values": [18.0, 18.0, 18.0, 18.0, 18.0, 22.0, 18.0, 18.0, 18.0, 1260.0, 640.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 95.0, 18.0, 18.0, 18.0, 18.0, 18.0, 92.0],
+          "value": 1260.0,
+          "coverage": "incomplete",
+          "reasons": ["refused"],
+          "incomplete": [{"first": 23, "last": 23, "coverage": "incomplete", "reasons": ["refused"]}]
+        },
+        "previous": {
+          "values": [18.0, 18.0, 18.0, 18.0, 18.0, 20.0, 18.0, 18.0, 410.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0],
+          "value": 410.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": null
+      }
+    ],
+    "workflows": {
+      "found": [
+        {
+          "repository_id": 9001,
+          "repository": "acme/shop",
+          "name": "CI",
+          "jobs": {
+            "current": {
+              "values": [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 20.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 2.0],
+              "value": 242.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "incomplete", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+              "value": 240.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 7.3188, "ratio": 0.0305}
+          },
+          "failed": {
+            "current": {
+              "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, null],
+              "value": 3.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+              "value": 1.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 2.0915, "ratio": 2.0915}
+          },
+          "longest_wait": {
+            "current": {
+              "values": [18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 1260.0, 640.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 92.0],
+              "value": 1260.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "incomplete", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 410.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0],
+              "value": 410.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": null
+          },
+          "usual_duration": {
+            "current": {"value": 412.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 398.5, "coverage": "complete", "reasons": []},
+            "change": null
+          }
+        },
+        {
+          "repository_id": 9001,
+          "repository": "acme/shop",
+          "name": "Release",
+          "jobs": {
+            "current": {
+              "values": [0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, null],
+              "value": 4.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+              "value": 2.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 2.122, "ratio": 1.061}
+          },
+          "failed": {
+            "current": {
+              "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, null],
+              "value": 0.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+              "value": 0.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 0.0, "ratio": null}
+          },
+          "longest_wait": {
+            "current": {
+              "values": [null, null, null, null, null, 22.0, null, null, null, null, null, null, null, null, null, null, null, 95.0, null, null, null, null, null, null],
+              "value": 95.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [
+                {"first": 0, "last": 4, "coverage": "gap", "reasons": ["no_events"]},
+                {"first": 6, "last": 16, "coverage": "gap", "reasons": ["no_events"]},
+                {"first": 18, "last": 22, "coverage": "gap", "reasons": ["no_events"]},
+                {"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}
+              ]
+            },
+            "previous": {
+              "values": [null, null, null, null, null, 20.0, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null],
+              "value": 20.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": [
+                {"first": 0, "last": 4, "coverage": "gap", "reasons": ["no_events"]},
+                {"first": 6, "last": 23, "coverage": "gap", "reasons": ["no_events"]}
+              ]
+            },
+            "change": null
+          },
+          "usual_duration": {
+            "current": {"value": 1105.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 1090.0, "coverage": "complete", "reasons": []},
+            "change": null
+          }
+        }
+      ],
+      "more": false,
+      "reasons": []
+    },
+    "runner_kinds": {
+      "found": [
+        {
+          "name": "ubuntu-24.04",
+          "labels": ["ubuntu-24.04"],
+          "hosted": true,
+          "jobs": {
+            "current": {
+              "values": [6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 12.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 1.0],
+              "value": 145.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "incomplete", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0],
+              "value": 144.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 4.3913, "ratio": 0.0305}
+          },
+          "failed": {
+            "current": {
+              "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, null],
+              "value": 2.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+              "value": 1.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 1.061, "ratio": 1.061}
+          },
+          "longest_wait": {
+            "current": {
+              "values": [9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 34.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0],
+              "value": 34.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "incomplete", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0],
+              "value": 9.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": null
+          },
+          "usual_duration": {
+            "current": {"value": 275.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 270.0, "coverage": "complete", "reasons": []},
+            "change": null
+          }
+        },
+        {
+          "name": "orbit-linux",
+          "labels": ["orbit-linux"],
+          "hosted": false,
+          "jobs": {
+            "current": {
+              "values": [4.0, 4.0, 4.0, 4.0, 4.0, 6.0, 4.0, 4.0, 4.0, 8.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 6.0, 4.0, 4.0, 4.0, 4.0, 4.0, 1.0],
+              "value": 101.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "incomplete", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [4.0, 4.0, 4.0, 4.0, 4.0, 6.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
+              "value": 98.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 5.0495, "ratio": 0.0515}
+          },
+          "failed": {
+            "current": {
+              "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, null],
+              "value": 1.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "gap", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+              "value": 0.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 1.0305, "ratio": null}
+          },
+          "longest_wait": {
+            "current": {
+              "values": [18.0, 18.0, 18.0, 18.0, 18.0, 22.0, 18.0, 18.0, 18.0, 1260.0, 640.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 95.0, 18.0, 18.0, 18.0, 18.0, 18.0, 92.0],
+              "value": 1260.0,
+              "coverage": "incomplete",
+              "reasons": ["refused"],
+              "incomplete": [{"first": 23, "last": 23, "coverage": "incomplete", "reasons": ["refused"]}]
+            },
+            "previous": {
+              "values": [18.0, 18.0, 18.0, 18.0, 18.0, 20.0, 18.0, 18.0, 410.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0],
+              "value": 410.0,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": null
+          },
+          "usual_duration": {
+            "current": {"value": 640.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 655.0, "coverage": "complete", "reasons": []},
+            "change": null
+          }
+        }
+      ],
+      "more": false,
+      "reasons": []
+    },
+    "runners": {
+      "found": [
+        {
+          "runner_id": 31,
+          "name": "orbit-linux-beast-1",
+          "registered": true,
+          "jobs": {
+            "current": {"value": 61.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 50.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 12.8602, "ratio": 0.2572}
+          },
+          "work": {
+            "current": {"value": 0.4415, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 0.3602, "coverage": "complete", "reasons": []},
+            "change": {"difference": 0.0813, "ratio": 0.2257}
+          }
+        },
+        {
+          "runner_id": 24,
+          "name": "sabre",
+          "registered": true,
+          "jobs": {
+            "current": {"value": 39.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 48.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": -7.8107, "ratio": -0.1627}
+          },
+          "work": {
+            "current": {"value": 0.2876, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 0.3391, "coverage": "complete", "reasons": []},
+            "change": {"difference": -0.0515, "ratio": -0.1519}
+          }
+        },
+        {
+          "runner_id": 40,
+          "name": "orbit-linux-beast-2",
+          "registered": true,
+          "jobs": {
+            "current": {"value": 0.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 0, "ratio": null}
+          },
+          "work": {
+            "current": {"value": 0.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 0.0, "ratio": null}
+          }
+        }
+      ],
+      "more": false,
+      "reasons": []
+    }
+  }
+}

@@ -1,0 +1,161 @@
+---
+title: "ci:jobs"
+sidebarTitle: "ci:jobs"
+openapi: "/openapi.json GET /api/v1/ci/jobs"
+description: "List the GitHub Actions jobs of the last 30 days by name, newest first."
+---
+
+Lists the GitHub Actions jobs in the repositories that the Hub [observes](/concepts/github-app#actions-observation), by name and newest first. Use it to find what waits, what failed, or what one runner did.
+
+```bash
+curl -s "$HUB/api/v1/ci/jobs"
+curl -s "$HUB/api/v1/ci/jobs?state=completed&result=failure&workflow=CI"
+curl -s "$HUB/api/v1/ci/jobs?runner=sabre&created_from=2026-12-31T00:00:00Z&created_before=2027-01-01T00:00:00Z"
+```
+
+```json
+{
+  "data": [
+    {
+      "repository_id": 9001,
+      "repository": "acme/shop",
+      "run_id": 7001,
+      "run_attempt": 1,
+      "job_id": 90412,
+      "name": "rust (hub)",
+      "workflow": "CI",
+      "head_sha": "0123456789abcdef0123456789abcdef01234567",
+      "event": "pull_request",
+      "pull_request": 264,
+      "labels": ["orbit-linux"],
+      "status": "queued",
+      "conclusion": null,
+      "runner_id": null,
+      "runner_name": null,
+      "created_at": "2027-01-01T10:03:40Z",
+      "started_at": null,
+      "completed_at": null,
+      "read_at": "2027-01-01T10:05:12Z"
+    },
+    {
+      "repository_id": 9001,
+      "repository": "acme/shop",
+      "run_id": 7001,
+      "run_attempt": 1,
+      "job_id": 90411,
+      "name": "docs",
+      "workflow": "CI",
+      "head_sha": "0123456789abcdef0123456789abcdef01234567",
+      "event": "pull_request",
+      "pull_request": 264,
+      "labels": ["ubuntu-24.04"],
+      "status": "in_progress",
+      "conclusion": null,
+      "runner_id": 1204,
+      "runner_name": "GitHub Actions 1204",
+      "created_at": "2027-01-01T10:03:39Z",
+      "started_at": "2027-01-01T10:03:48Z",
+      "completed_at": null,
+      "read_at": "2027-01-01T10:05:12Z"
+    },
+    {
+      "repository_id": 9001,
+      "repository": "acme/shop",
+      "run_id": 6990,
+      "run_attempt": 2,
+      "job_id": 90377,
+      "name": "rust (agent)",
+      "workflow": "CI",
+      "head_sha": "0123456789abcdef0123456789abcdef01234567",
+      "event": "pull_request",
+      "pull_request": 264,
+      "labels": ["orbit-linux"],
+      "status": "completed",
+      "conclusion": "failure",
+      "runner_id": 31,
+      "runner_name": "orbit-linux-beast-1",
+      "created_at": "2027-01-01T09:12:02Z",
+      "started_at": "2027-01-01T09:12:20Z",
+      "completed_at": "2027-01-01T09:23:31Z",
+      "read_at": "2027-01-01T09:25:10Z"
+    },
+    {
+      "repository_id": 9001,
+      "repository": "acme/shop",
+      "run_id": 6101,
+      "run_attempt": 1,
+      "job_id": 71020,
+      "name": null,
+      "workflow": "CI",
+      "head_sha": "0123456789abcdef0123456789abcdef01234567",
+      "event": "push",
+      "pull_request": null,
+      "labels": ["orbit-linux"],
+      "status": "completed",
+      "conclusion": "success",
+      "runner_id": 24,
+      "runner_name": "sabre",
+      "created_at": "2026-12-30T16:40:00Z",
+      "started_at": "2026-12-30T16:40:21Z",
+      "completed_at": "2026-12-30T16:52:07Z",
+      "read_at": "2026-12-30T16:55:03Z"
+    }
+  ],
+  "meta": {
+    "next_cursor": null,
+    "more": false,
+    "repositories": [
+      {
+        "repository_id": 9001,
+        "repository": "acme/shop",
+        "state": "rate_limited",
+        "observed_at": "2027-01-01T10:05:12Z",
+        "refusal_code": "github.rate_limited",
+        "retry_at": "2027-01-01T11:02:00Z"
+      }
+    ]
+  }
+}
+```
+
+## Query parameters
+
+Every parameter is optional, and filters combine.
+
+| Parameter | Meaning |
+| --- | --- |
+| `limit` | How many jobs to answer, from 1 to 50. The default is 50. |
+| `cursor` | `meta.next_cursor` of the page before. Keep the filters the same. |
+| `state` | `queued`, `in_progress` or `completed`. A job that waits is `queued`. |
+| `result` | How the job ended: `success`, `failure`, `neutral`, `cancelled`, `skipped`, `timed_out`, `action_required`, `startup_failure`, `stale` or `unknown`. |
+| `repository` | The `owner/name` of one of `meta.repositories`. |
+| `workflow` | The exact name of a workflow. |
+| `runner` | The exact name of the runner that took the job. |
+| `created_from` | Jobs created at or after this RFC 3339 time. The default is 30 days back, and an earlier time finds no more. |
+| `created_before` | Jobs created before this RFC 3339 time. |
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)). A caller without access to any node gets `403`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ci-jobs`.
+- **Scope**: With Hub access it lists the jobs of every observed repository. Any other caller gets the repositories of the Projects on its own node and on the nodes it has a grant to.
+- **Order and pages**: Newest first by `created_at`. `meta.more` says whether older jobs match, and `meta.next_cursor` leads to them. Jobs that arrive while you page neither repeat nor hide one.
+- **Attempts**: A job that was run again is one job with its latest attempt, and `run_attempt` says which. The Hub recognizes it by its name within the run. For a job that it read before it kept names, any later attempt of the run replaces it.
+- **Names**: `name` is the job's name as GitHub shows it. It is `null` for a job that the Hub read before it kept names.
+- **Execution**: Reads the Hub's own records only. GitHub is not asked.
+
+## When GitHub does not answer
+
+`meta.repositories` names every repository the list is about, also one without a job in it. `observed_at` is the time of the last good read. While `state` is `rate_limited` or `unknown`, jobs that changed since then are not in the list or are shown as they were: `refusal_code` says why, `retry_at` when the Hub asks again after a rate limit, and `read_at` when it last read a job.
+
+## Flow
+
+<div className="flow-at" data-chart="ci/jobs"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or no access to any node. |
+| `422` | `validation.failed` | A parameter has another name or value, `cursor` is not one of this list, or `repository` is not observed or not one that the caller reaches. |
+| `500` | `internal` | Internal database error. |

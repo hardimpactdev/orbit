@@ -1181,6 +1181,7 @@ mod tests {
         };
         let progress = Progress {
             reconciled_at: None,
+            discovered_from: None,
             discovery: Discovery::At(cursor),
         };
         store::record(ORBIT.repository_id, &[], &progress, now)

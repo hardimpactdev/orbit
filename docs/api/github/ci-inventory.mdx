@@ -11,19 +11,128 @@ Show every self-hosted runner GitHub lists for the Hub's GitHub App installation
 curl -s "$HUB/api/v1/ci/inventory"
 ```
 
+Here GitHub answers for the repository, and its rate limit applies to the organization.
+
+```json
+{
+  "data": {
+    "generated_at": "2027-01-01T10:42:05Z",
+    "github_app_configured": true,
+    "organizations": [
+      {
+        "account": "acme",
+        "installation_id": 77,
+        "status": "rate_limited",
+        "error_code": "github.rate_limited",
+        "observed_at": "2027-01-01T10:05:12Z",
+        "runners": []
+      }
+    ],
+    "repositories": [
+      {
+        "repository": "acme/shop",
+        "repository_id": 9001,
+        "installation_id": 77,
+        "status": "ok",
+        "error_code": null,
+        "observed_at": "2027-01-01T10:42:04Z",
+        "runners": [
+          {
+            "os": "linux",
+            "status": "online",
+            "busy": true,
+            "ephemeral": false,
+            "runner_group_id": 1,
+            "id": 31,
+            "name": "orbit-linux-beast-1",
+            "labels": ["self-hosted", "Linux", "X64", "orbit-linux"],
+            "since": "2026-12-29T07:15:30Z",
+            "node": "beast"
+          },
+          {
+            "os": "linux",
+            "status": "offline",
+            "busy": false,
+            "ephemeral": false,
+            "runner_group_id": 1,
+            "id": 24,
+            "name": "sabre",
+            "labels": ["self-hosted", "Linux", "X64", "orbit-linux"],
+            "since": "2027-01-01T08:02:11Z",
+            "node": "sabre"
+          },
+          {
+            "os": "linux",
+            "status": "online",
+            "busy": false,
+            "ephemeral": false,
+            "runner_group_id": 1,
+            "id": 40,
+            "name": "builder",
+            "labels": ["self-hosted", "Linux", "X64"],
+            "since": "2027-01-01T09:30:00Z",
+            "node": null
+          }
+        ]
+      }
+    ],
+    "scalesets": {"linux_proofs": [], "macos_sets": [], "macos_assignments": []},
+    "actions": {
+      "window_hours": 24,
+      "sources": [
+        {
+          "repository_id": 9001,
+          "installation_id": 77,
+          "repository": "acme/shop",
+          "state": "rate_limited",
+          "last_reconciled_at": "2027-01-01T10:05:12Z",
+          "active_attempts": 1,
+          "last_refusal_code": "github.rate_limited"
+        }
+      ],
+      "jobs": [
+        {
+          "repository_id": 9001,
+          "repository": "acme/shop",
+          "run_id": 7001,
+          "run_attempt": 1,
+          "job_id": 90412,
+          "name": "rust (hub)",
+          "workflow": "CI",
+          "head_sha": "0123456789abcdef0123456789abcdef01234567",
+          "event": "pull_request",
+          "pull_request": 264,
+          "labels": ["orbit-linux"],
+          "status": "queued",
+          "conclusion": null,
+          "runner_id": null,
+          "runner_name": null,
+          "created_at": "2027-01-01T10:03:40Z",
+          "started_at": null,
+          "completed_at": null,
+          "read_at": "2027-01-01T10:05:12Z"
+        }
+      ]
+    }
+  }
+}
+```
+
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ci-inventory`.
-- **Read only**: Starts no Operation, writes nothing, and answers with `Cache-Control: no-store`. It is separate from [`ci:runners`](/api/task/ci-runners), which lists the runner places the Tasks extension manages.
+- **Read only**: Starts no Operation, changes nothing outside the Hub, and answers with `Cache-Control: no-store`. It is separate from [`ci:runners`](/api/task/ci-runners), which lists the runner places the Tasks extension manages.
 - **Organizations**: One entry per organization installation of the App, as last observed by [`github:app:sync`](/api/github/app-sync) or an installation webhook. User installations are left out. A suspended installation is listed as `suspended` without a GitHub call. For any other installation the Hub mints an installation token that asks only for `organization_self_hosted_runners: read` and lists `/orgs/{account}/actions/runners`.
 - **Repositories**: One entry per observed [Actions source](/concepts/github-app#actions-observation) whose `owner/name` the Hub knows. The Hub mints a token for that one repository ID that asks only for `administration: read` and lists `/repos/{owner}/{name}/actions/runners`. When the source's installation is suspended, the repository is listed as `suspended` without a GitHub call or a cached listing.
 - **Tokens**: The Hub accepts a minted token only when GitHub grants exactly the read permission it asked for (plus GitHub's implicit `metadata: read`) for at most one hour. A repository token must also be `selected` for exactly that one repository; a token for all repositories or several is refused. The token is used for that listing only. It is never stored, logged, or returned.
 - **Paging and cache**: Each listing reads up to 5 pages of 100 runners. The Hub keeps each listing for 20 seconds per GitHub API, App, and installation, so a client that polls does not read GitHub on every request. Concurrent requests for the same listing share one read. Up to four listings run at once, and all of them share a 12-second deadline, well inside the request's 30-second limit. A listing still unfinished then is reported `unavailable` and caches nothing. Every finished listing and the stored inventory are still answered.
-- **Failures**: Each organization and repository carries its own `status` and `error_code`. One failed listing never fails the request.
+- **Failures**: Each organization and repository carries its own `status` and `error_code`. One failed listing never fails the request. `observed_at` is the time of the last good read, also when this one failed, and `null` when there was none. An empty `runners` without `ok` says nothing about the runners.
+- **Since**: `since` is when the Hub first saw a runner in its present `status`. The Hub looks when somebody reads the inventory, so GitHub can have known it earlier. A renamed runner keeps its time. One that was removed and registered anew has a new `id` and begins again. A failed listing changes no time.
+- **Node**: `node` names the node a runner is on when that is certain: a Scale Set record or a [runner place of Tasks](/api/task/ci-runners) names the runner, or the runner's own name is a node's name. One of the runner's labels may precede it and a number may follow, so `orbit-linux-beast-1` with the label `orbit-linux` is on `beast`. It is `null` when no node fits, when two do, such as `beast` and `beast-1`, or when the operating system is another.
 - **Without a GitHub App**: `github_app_configured` is `false`, and `organizations` and `repositories` are empty. `scalesets` and `actions` are still returned.
 - **Scale Sets**: Linux Scale Set proofs, native macOS Scale Sets, and native macOS assignments that are not `cleaned` (in progress or quarantined), most recently updated first. Sessions, orders, and runner configurations are never returned. In `quarantine_reason`, credentials and identifiers (any word holding a UUID, a run of 20 or more hexadecimal digits, or a dotted ID of 20 or more characters such as an order ID or a JWT) are replaced by `[REDACTED]`, and the text is cut after 500 characters.
-- **Actions**: The observed sources, as in [`github:app:show`](/api/github/app-show), and their jobs: every job GitHub has not reported `completed`, however old, and every job completed within `window_hours` (24). Active jobs come first, then the rest by latest activity, newest first, at most 200.
+- **Actions**: The observed sources, as in [`github:app:show`](/api/github/app-show), and their jobs: every job GitHub has not reported `completed`, however old, and every job completed within `window_hours` (24). Active jobs come first, then the rest by latest activity, newest first, at most 200. Each attempt is listed by itself. [`ci:jobs`](/api/github/ci-jobs) lists 30 days, and [`insights:ci`](/api/insights/ci) sums them up.
 
 | Listing `status` | `error_code` | Meaning |
 | --- | --- | --- |
