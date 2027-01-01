@@ -25,7 +25,7 @@ pub(super) fn evaluate(
         let own = within(samples, t, range).iter().map(|(_, value)| *value);
         own.reduce(f64::min)
     };
-    let sums = |selector: &str, of: &dyn Fn(&[(i64, f64)]) -> Option<f64>| {
+    let sums = |selector: &str, of: &Reading| {
         let mut sums: BTreeMap<String, f64> = BTreeMap::new();
         for (series, samples) in world.select(selector) {
             let (_, id) = series.split_once("route=\"").unwrap();

@@ -96,19 +96,16 @@ impl Ledger {
 
     fn render(&self, now: i64) -> String {
         let mut out = String::new();
-        let values: [(&str, fn(Answers) -> u64); 2] = [
-            ("requests", |all| all.requests),
-            ("failures", |all| all.failures),
-        ];
-        for (name, value) in values {
-            if !self.routes.is_empty() {
-                writeln!(out, "# TYPE orbit_route_{name}_total counter").expect("write to string");
-            }
+        if self.routes.is_empty() {
+            return out;
+        }
+        for name in ["requests", "failures"] {
+            writeln!(out, "# TYPE orbit_route_{name}_total counter").expect("write to string");
             for (id, tally) in &self.routes {
-                let shown = if now - tally.since < BEGIN {
-                    0
-                } else {
-                    value(tally.total)
+                let shown = match name {
+                    _ if now - tally.since < BEGIN => 0,
+                    "requests" => tally.total.requests,
+                    _ => tally.total.failures,
                 };
                 writeln!(out, "orbit_route_{name}_total{{route=\"{id}\"}} {shown}")
                     .expect("write to string");

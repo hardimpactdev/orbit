@@ -114,8 +114,9 @@ impl Ask {
     }
 }
 
-/// What was found, by Route and the end of the hour in milliseconds.
-type Found = HashMap<(Ask, i64, i64), f64>;
+/// What was asked, about which Route, and the end of the hour in milliseconds.
+type Place = (Ask, i64, i64);
+type Found = HashMap<Place, f64>;
 
 async fn read(
     prometheus: &Prometheus<'_>,
@@ -158,7 +159,7 @@ async fn read(
     ))
 }
 
-fn found(ask: Ask, line: &Line) -> Result<Vec<((Ask, i64, i64), f64)>, Reason> {
+fn found(ask: Ask, line: &Line) -> Result<Vec<(Place, f64)>, Reason> {
     let id = line.group(&["route"])?.parse();
     let id = id.map_err(|_| Reason::Unavailable)?;
     let values = line.values.iter().map(|(at, value)| {
