@@ -113,6 +113,20 @@ impl Plan {
         journal(&self.root, self.operation).join("target-upgrade.json")
     }
 
+    fn previous_batch_path(&self) -> PathBuf {
+        journal(&self.root, self.operation).join("previous-batch.json")
+    }
+
+    /// The last batch of migrations that the previous Hub ran itself, which a target records before it upgrades.
+    pub(super) fn previous_batch(&self) -> Result<i64> {
+        install::read_json(&self.previous_batch_path())?
+            .context("the release does not say what it upgraded from")
+    }
+
+    pub(super) fn record_previous_batch(&self, batch: i64) -> Result<()> {
+        install::write_json(&self.previous_batch_path(), &batch)
+    }
+
     pub(super) fn upgrade(&self) -> Result<Option<Upgrade>> {
         install::read_json(&self.upgrade_path())
     }

@@ -50,8 +50,11 @@ sequenceDiagram
       %%> - nobody outside is asked: that would tell something of what is installed
       %%> - the observation keeps the last one, which confirms nothing any more
     end
-    opt No default Instance, its node is offline, it is on another branch than the default one, or nobody has its commit
-      %%> That is known before a lockfile is read
+    opt No default Instance, its node is offline, it is on another branch than the default one, nobody has its commit,<br/>or it is not at the commit that GitHub told last
+      %%> - for a Project of the GitHub App, the Hub knows where the default branch is: a signed `push` webhook and each sync of its pull requests tell it (`pull-request/observe`). Nobody is asked for this read
+      %%> - after a push the checkout is behind until someone updates it. After a push that takes the branch back, the earlier commit counts. The order of the commits proves nothing
+      %%> - a Project without the App has no such news, and no maintenance round
+      %%> - all but the last is known before a lockfile is read, also that GitHub did not tell yet
       opt The last webhook did not say that the repository is private
         H->>H: Ask GitHub for the repositories of the App on the account
         %%> The requests are the same whichever of them is meant. A webhook that said `public` proves nothing: no other one may have come since

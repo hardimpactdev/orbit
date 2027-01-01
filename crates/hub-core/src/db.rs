@@ -20,6 +20,7 @@ pub mod activities;
 pub mod address_waits;
 pub mod annotation_assets;
 pub mod annotations;
+pub mod branch_heads;
 pub mod broker;
 pub mod bus_access;
 pub mod capacity;

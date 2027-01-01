@@ -204,15 +204,31 @@ async fn tell_visibility(s: &TestState, private: bool) {
             "id": 5, "full_name": "acme/probe-project", "private": private,
             "updated_at": db::ts(Utc::now()),
         },
-    })
-    .to_string();
+    });
+    deliver(s, "repository", &body).await;
+}
+
+/// GitHub tells in a signed webhook that `commit` is the head of the default branch since the push `number`.
+async fn tell_head(s: &TestState, commit: &str, number: i64) {
+    let body = json!({
+        "ref": "refs/heads/main", "after": commit, "deleted": false,
+        "repository": {
+            "id": 5, "full_name": "Acme/Probe-Project", "default_branch": "main",
+            "pushed_at": 1_800_000_000 + number,
+        },
+    });
+    deliver(s, "push", &body).await;
+}
+
+async fn deliver(s: &TestState, event: &str, body: &Value) {
+    let body = body.to_string();
     let mut mac = Hmac::<Sha256>::new_from_slice(WEBHOOK_SECRET.as_bytes()).unwrap();
     mac.update(body.as_bytes());
     let signature = data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes());
     let answer = s
         .app
         .request(Method::POST, "/api/v1/github/webhook")
-        .header("x-github-event", "repository")
+        .header("x-github-event", event)
         .header("x-hub-signature-256", format!("sha256={signature}"))
         .header("content-type", "application/json")
         .body(body)
@@ -576,6 +592,10 @@ async fn tasks_dependencies_of_a_protected_source_come_from_the_checkout_in_the_
         let mut edit = scanned(COMMIT, "main");
         edit["packages"] = json!([{"ecosystem":"cargo","name":"collides","version":"1.0.0"}]);
         let instance = checkout(&app, project, Arc::clone(&committed), Arc::new(Mutex::new(edit))).await;
+        // Until GitHub told where the branch is, the checkout proves nothing about it.
+        refused("dependencies.checkout_unusable").await;
+        unnamed("nobody told where the branch is");
+        tell_head(&s, COMMIT, 1).await;
         let read = async |commit: &str| {
             let (status, http) = call(&s, Method::GET, PROJECT_PATH, None).await;
             assert_eq!(status, StatusCode::OK, "{http}");
@@ -622,6 +642,7 @@ async fn tasks_dependencies_of_a_protected_source_come_from_the_checkout_in_the_
         let mut next = scanned(NEXT_COMMIT, "main");
         next["packages"] = json!([{"ecosystem":"cargo","name":"itoa","version":"1.0.16"}]);
         *committed.lock().unwrap() = next;
+        tell_head(&s, NEXT_COMMIT, 2).await;
         observe().await;
         assert_eq!(observed().await, Some(format!("acme/probe-project main {NEXT_COMMIT} []")));
         assert!(asked().is_empty());
@@ -629,6 +650,7 @@ async fn tasks_dependencies_of_a_protected_source_come_from_the_checkout_in_the_
         // Also a Project without maintenance is observed, and as privately.
         assert_eq!(patch_project(&s, json!({"maintenance":"off"})).await.0, StatusCode::OK);
         *committed.lock().unwrap() = scanned(COMMIT, "main");
+        tell_head(&s, COMMIT, 3).await;
         observe().await;
         assert_eq!(observed().await, good);
         assert!(asked().is_empty());
@@ -655,6 +677,7 @@ async fn tasks_dependencies_refused_in_the_checkout_are_not_looked_up_at_github(
         metrics.follow(&feeds).await;
         let good = Arc::new(Mutex::new(scanned(COMMIT, "main")));
         checkout(&app, project, Arc::clone(&good), good).await;
+        tell_head(&s, COMMIT, 1).await;
         let work = crate::extensions::registry().find("tasks").unwrap().scheduled_work();
         let observe = async || crate::extensions::schedule::tick("tasks", &work[3]).await.unwrap();
         let confirmed = async || {
@@ -718,6 +741,7 @@ async fn tasks_dependencies_refused_in_the_checkout_are_not_looked_up_at_github(
             assert!(fixtures.requests.lock().unwrap().is_empty(), "{expected}: GitHub was asked");
         }
         answers(workspace(""));
+        tell_head(&s, NEXT_COMMIT, 2).await;
         let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["data"]["packages"].as_array().unwrap().len(), 8_000);
@@ -801,6 +825,7 @@ async fn tasks_maintenance_follows_the_commit_of_a_checkout_and_not_its_local_ed
         let committed = Arc::new(Mutex::new(clean(COMMIT)));
         let edited = Arc::new(Mutex::new(scanned(COMMIT, "main")));
         checkout(&app, project, Arc::clone(&committed), Arc::clone(&edited)).await;
+        tell_head(&s, COMMIT, 1).await;
         hour().await;
         assert_eq!(findings(project).await, (json!([]), json!([])));
         assert_eq!(rounds().await, 0);
@@ -808,6 +833,7 @@ async fn tasks_maintenance_follows_the_commit_of_a_checkout_and_not_its_local_ed
         // Once that is committed it counts, and removing it in the workspace alone does not end it.
         *committed.lock().unwrap() = scanned(NEXT_COMMIT, "main");
         *edited.lock().unwrap() = clean(NEXT_COMMIT);
+        tell_head(&s, NEXT_COMMIT, 2).await;
         hour().await;
         let (updates, advisories) = findings(project).await;
         assert_eq!(
@@ -823,6 +849,90 @@ async fn tasks_maintenance_follows_the_commit_of_a_checkout_and_not_its_local_ed
                 .contains(NEXT_COMMIT)
         );
         assert!(fixtures.requests.lock().unwrap().is_empty());
+    })
+    .await;
+    server.abort();
+}
+
+/// Between a push and the update of the checkout, its lockfiles are not those of the default branch any more.
+#[tokio::test]
+async fn tasks_maintenance_waits_for_a_checkout_that_is_behind_the_default_branch() {
+    let fixtures = Arc::new(Sources {
+        listed_private: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let (api, server) = mock_sources(Arc::clone(&fixtures)).await;
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub(&api));
+    app.scope(async || {
+        let s = state(&app).await;
+        enable_tasks(&s).await;
+        let project = create_project(&s).await;
+        store_app(&s, true).await;
+        assert_eq!(
+            patch_project(&s, json!({"maintenance":"on"})).await.0,
+            StatusCode::OK
+        );
+        let metrics = MetricsNode::place(&app, &s).await;
+        metrics.follow(&feeds).await;
+        let work = crate::extensions::registry()
+            .find("tasks")
+            .unwrap()
+            .scheduled_work();
+        let tick = async |work| {
+            crate::extensions::schedule::tick("tasks", work)
+                .await
+                .unwrap();
+            crate::extensions::settle_background().await;
+        };
+        let count = async |query: &'static str| {
+            let count = db::sql(query).unwrap().scalar::<i64>();
+            count.await.unwrap().unwrap()
+        };
+        let rounds = || count("SELECT count(*) FROM task_maintenance_rounds");
+        let scan = || count("SELECT scan_seq FROM task_project_observations");
+        let committed = Arc::new(Mutex::new(scanned(COMMIT, "main")));
+        checkout(&app, project, Arc::clone(&committed), Arc::default()).await;
+        tell_head(&s, COMMIT, 1).await;
+        tick(&work[3]).await;
+        assert_eq!(observed_at(project).await, (Some(COMMIT.into()), true));
+        let good = (findings(project).await, scan().await);
+
+        // The branch goes on, and the checkout does not. Also an older delivery that comes late does not prove it.
+        tell_head(&s, NEXT_COMMIT, 2).await;
+        tell_head(&s, COMMIT, 1).await;
+        tick(&work[3]).await;
+        tick(&work[4]).await;
+        assert_eq!(observed_at(project).await, (Some(COMMIT.into()), false));
+        assert_eq!(findings(project).await, good.0);
+        let behind = scan().await;
+        assert!(behind > good.1, "the scan that failed is a newer one");
+        assert_eq!(rounds().await, 0, "nothing starts from stale lockfiles");
+        let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "dependencies.checkout_unusable")
+        );
+        *committed.lock().unwrap() = scanned(NEXT_COMMIT, "main");
+        tick(&work[3]).await;
+        assert_eq!(observed_at(project).await, (Some(NEXT_COMMIT.into()), true));
+
+        // Someone takes the branch back to the earlier commit, which counts once the checkout is there too.
+        tell_head(&s, COMMIT, 3).await;
+        tick(&work[3]).await;
+        assert_eq!(
+            observed_at(project).await,
+            (Some(NEXT_COMMIT.into()), false)
+        );
+        *committed.lock().unwrap() = scanned(COMMIT, "main");
+        tick(&work[3]).await;
+        assert_eq!(observed_at(project).await, (Some(COMMIT.into()), true));
+        assert!(scan().await > behind);
+        tick(&work[4]).await;
+        assert_eq!(rounds().await, 1);
+        let asked = fixtures.requests.lock().unwrap().len();
+        assert_eq!(asked, 0, "nobody outside is asked where the branch is");
     })
     .await;
     server.abort();

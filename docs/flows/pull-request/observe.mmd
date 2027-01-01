@@ -70,6 +70,8 @@ sequenceDiagram
   else authorized
     G->>GH: Viewer-free GraphQL read<br/>OrbitInstallationPrSummary · OrbitInstallationPrListPage
     GH-->>G: Authoritative PR summaries, check rollups & counts by state, merge queue status & position
+    %%> Default branch:
+    %%> - each list page also tells the head of the default branch and when the repository was last pushed to. The Hub records it unless a `push` webhook told of a later push
     %%> Checks:
     %%> - `passed` counts success, neutral and skipped; `total` counts every check run and commit status
     %%> - an empty rollup means no checks and clears the stored ones

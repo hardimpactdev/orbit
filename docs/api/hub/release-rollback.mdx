@@ -7,7 +7,7 @@ description: "Roll back the Hub to a previous recorded release."
 
 Roll back the native Rust Hub binary to a previous release record.
 
-By default a rollback changes only the binary and keeps the current database. Send `restore_database: true` to also put back the database that was backed up when the previous release was replaced; the release history, automation settings and fleet rollout stay current, and the [event counters](/concepts/metrics#event-counters) start again at zero in another epoch. A release from before the last rename of the Hub's records cannot read its database or a backup of it, so a rollback to one answers `409 hub.release_not_prepared`, also with `restore_database`.
+By default a rollback changes only the binary and keeps the current database. Send `restore_database: true` to also put back the database that was backed up when the previous release was replaced; the release history, automation settings and fleet rollout stay current, and the [event counters](/concepts/metrics#event-counters) start again at zero in another epoch. A release from before the last rename of the Hub's records cannot read its database or a backup of it, so a rollback to one answers `409 hub.release_not_prepared`, also with `restore_database`. A release from before the Project dependency observations were rebuilt cannot read the current database, but can use its own backup: a rollback to it needs `restore_database: true`, and answers `409 hub.release_not_prepared` without it.
 
 To recover the Hub's data on a new host, [restore a Hub backup](/guides/restore-a-hub) instead.
 

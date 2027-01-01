@@ -1161,6 +1161,21 @@ impl<S: Resources> Host for HubHost<S> {
         self.resources.project_by_id(id)
     }
 
+    fn github_branch_head<'a>(
+        &'a self,
+        project: &'a ProjectFacts,
+        branch: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<String>>> {
+        Box::pin(async move {
+            let Some(repository) = &project.github_repository else {
+                return Ok(None);
+            };
+            db::branch_heads::known(repository, branch)
+                .await
+                .map_err(db_error)
+        })
+    }
+
     fn database_credentials(&self) -> BoxFuture<'_, HostResult<Vec<DatabaseCredential>>> {
         Box::pin(async {
             let rows = db::sql(

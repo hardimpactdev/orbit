@@ -769,6 +769,17 @@ impl Host for Fake {
         })
     }
 
+    /// Each default Instance is up to date.
+    fn github_branch_head<'a>(
+        &'a self,
+        project: &'a ProjectFacts,
+        _branch: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<String>>> {
+        let committed = self.sources.lock().unwrap()[&project.id].clone();
+        let head = committed.and_then(|inventory| inventory.head);
+        Box::pin(async move { Ok(Some(head.map_or_else(String::new, |head| head.commit))) })
+    }
+
     fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>> {
         unreachable!("github_queue_access")
     }

@@ -15,7 +15,7 @@ curl -s "$HUB/api/v1/projects/acme/dependencies"
 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the [`tasks`](/concepts/tasks) extension to be enabled (`409 extension.disabled` when off).
-- **Checkout first**: The lockfiles that are committed in the Project's `default` Instance, while it is on the default branch. Local edits there do not count. Nobody outside the fleet is asked.
+- **Checkout first**: The lockfiles that are committed in the Project's `default` Instance, while it is on the default branch. Local edits there do not count. Nobody outside the fleet is asked. For a Project of the GitHub App, the checkout also has to be at the commit that GitHub last told Orbit the branch is at. Pull in the `default` Instance after a push.
 - **GitHub for a public source**: Without such a checkout, Orbit asks GitHub which repositories the App has, without naming one. It reads the head of the default branch only if GitHub lists the repository as public. For any other source the read is refused, and no request names the Project.
 - **Refused lockfiles**: When the checkout can be used but a lockfile in it is invalid, too large or unreadable, the read is refused with that reason. GitHub is not asked, also for a public source.
 - **Commit**: `source.commit` is the commit that every lockfile was read from.
@@ -32,7 +32,7 @@ curl -s "$HUB/api/v1/projects/acme/dependencies"
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `source.github_app_required` | The Project has no GitHub App source and no `default` Instance. |
 | `409` | `dependencies.checkout_required` | The repository is not public, and the Project has no `default` Instance. |
-| `409` | `dependencies.checkout_unusable` | The repository is not public, and the node of the `default` Instance is offline, the Instance is not on the default branch, or nobody has its commit. Wake it if its commit never came through Orbit. |
+| `409` | `dependencies.checkout_unusable` | The repository is not public, and the node of the `default` Instance is offline, the Instance is not on the default branch or not at its latest commit, GitHub has not told Orbit that commit yet, or nobody has the Instance's commit. Wake it if its commit never came through Orbit. |
 | `409` | `instance.workspace_unavailable` | The repository is not public, and the `default` Instance has no readable workspace. |
 | `422` | `validation.failed` | Invalid identifier. |
 | `502` | `github.unavailable` | GitHub could not complete the read. |

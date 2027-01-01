@@ -771,6 +771,9 @@ async fn webhook(state: Inject<AppState>, headers: HeaderMap, body: Bytes) -> Ap
     // First, so that nothing that follows still takes a source for public that is not. GitHub's record of a failure is where an
     // operator sends it again.
     crate::db::source_visibility::learn(&body).await?;
+    if event == "push" {
+        crate::db::branch_heads::learn_push(&body).await?;
+    }
     let response = handle_delivery(&state, &event, &body).await?;
     if let Some(guid) = guid {
         gdb::record_delivery(guid, None, &event, Utc::now()).await?;

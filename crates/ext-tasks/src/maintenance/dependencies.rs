@@ -123,7 +123,8 @@ pub(super) async fn default_branch(
     }
 }
 
-/// What is committed in the checkout of the default Instance. It counts only while that is on the default branch.
+/// What is committed in the checkout of the default Instance. It counts only while that is on the default branch, and at the commit
+/// that GitHub told the Hub last for a Project of the App: after a push the checkout is behind until someone updates it.
 async fn in_fleet(
     host: &dyn Host,
     project: &ProjectFacts,
@@ -148,6 +149,13 @@ async fn in_fleet(
             "The node of the Project's default Instance is offline.",
         ));
     }
+    // Also found out before a lockfile is read, so that none decides whether GitHub is asked.
+    let told = project.github_repository.is_some();
+    if told && host.github_branch_head(project, wanted).await?.is_none() {
+        return Err(unusable(
+            "GitHub has not told Orbit yet which commit the default branch is at.",
+        ));
+    }
     let mut inventory = host.committed_dependencies(&checkout, wanted).await?;
     let head = inventory.head.take();
     let head = head.and_then(|head| Some((head.branch?, head.commit)));
@@ -156,6 +164,12 @@ async fn in_fleet(
             "The Project's default Instance is not on the default branch, or its agent does not tell where it is.",
         )
     })?;
+    // A push may have come in meanwhile.
+    if told && host.github_branch_head(project, &branch).await?.as_ref() != Some(&commit) {
+        return Err(unusable(
+            "The Project's default Instance is not at the commit of the default branch.",
+        ));
+    }
     Ok((ProjectSource { branch, commit }, inventory))
 }
 

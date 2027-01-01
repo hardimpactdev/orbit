@@ -308,19 +308,29 @@ async fn admit(
         }
     }
 
-    if let Request::Rollback(id, _) = &request {
+    if let Request::Rollback(id, body) = &request {
         guard().await?;
         let (settings, id) = (service.settings.clone(), id.clone());
         let reads = tokio::task::spawn_blocking(move || {
-            settings.reads_database(&settings.version(&id)?.commit)
+            let commit = settings.version(&id)?.commit;
+            let read = |restore| settings.reads_database(&commit, restore);
+            anyhow::Ok((read(false)?, read(true)?))
         })
         .await;
         // A release that cannot be read is refused below, as any that is not kept.
-        if matches!(reads, Ok(Ok(false))) {
-            return Err(ApiError::conflict(
-                "hub.release_not_prepared",
-                "The previous release is from before the Hub's records were renamed and cannot read its database.",
-            ));
+        if let Ok(Ok((live, backup))) = reads {
+            let refusal = match (live, backup) {
+                (_, false) => {
+                    "The previous release is from before the Hub's records were renamed and cannot read its database."
+                }
+                (false, true) if !body.restore_database => {
+                    "The previous release cannot read the Hub's current database. Use restore_database to put back the backup it left."
+                }
+                _ => "",
+            };
+            if !refusal.is_empty() {
+                return Err(ApiError::conflict("hub.release_not_prepared", refusal));
+            }
         }
     }
 
@@ -679,6 +689,7 @@ mod tests {
     async fn rollback_admits_the_previous_release_with_or_without_its_backup(
         app: laravel::Application,
     ) {
+        use orbit_ext_tasks::project_observations;
         use orbit_hub_core::db::hub_names::MIGRATION;
 
         record_serving().await;
@@ -702,7 +713,8 @@ mod tests {
         let id = release_id(PREVIOUS);
 
         let dir = tempfile::tempdir().unwrap();
-        let current = retained(dir.path(), &format!("hub {MIGRATION}")).await;
+        let present = format!("hub {MIGRATION} {}", project_observations::MIGRATION);
+        let current = retained(dir.path(), &present).await;
         // No verified release says what this Hub replaced.
         let error = refused(&current, id, false).await;
         assert_eq!(error.code, "hub.release_not_prepared");
@@ -729,6 +741,17 @@ mod tests {
                 error.message
             );
         }
+        // One from before the observations were rebuilt cannot read those either, so it needs the backup it left.
+        let flat_dir = tempfile::tempdir().unwrap();
+        let flat = retained(flat_dir.path(), &format!("hub {MIGRATION}")).await;
+        let error = refused(&flat, id, false).await;
+        assert_eq!(error.code, "hub.release_not_prepared");
+        assert!(
+            error.message.contains("restore_database"),
+            "{}",
+            error.message
+        );
+        assert!(flat.settings.reads_database(PREVIOUS, true).unwrap());
         assert_eq!(records::list().await.unwrap().len(), 1);
 
         for restore_database in [false, true] {
@@ -739,10 +762,12 @@ mod tests {
             })
             .await;
         }
-        for restore_from in [None, Some(snapshot)] {
-            let (mut op, record) = rollback(&current, id, restore_from.is_some())
-                .await
-                .unwrap();
+        for (service, restore_from) in [
+            (&current, None),
+            (&current, Some(snapshot.clone())),
+            (&flat, Some(snapshot)),
+        ] {
+            let (mut op, record) = rollback(service, id, restore_from.is_some()).await.unwrap();
             assert_eq!(op.kind, release::KIND);
             assert_eq!(op.node, SERVING_NODE);
             assert_eq!(
@@ -771,6 +796,45 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    /// A deploy can name an earlier release too. One that cannot read the database ends before anything is switched.
+    #[laravel::test(app = crate::app::testing)]
+    async fn preparation_refuses_a_release_that_cannot_read_the_database(
+        app: laravel::Application,
+    ) {
+        use orbit_ext_tasks::project_observations;
+        use orbit_hub_core::db::hub_names::MIGRATION;
+
+        record_serving().await;
+        let state = crate::api::tests::state(&app).await;
+        let mut refusals = Vec::new();
+        for binary in [
+            format!("hub {MIGRATION}"),
+            format!("hub {MIGRATION} {}", project_observations::MIGRATION),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut service = (*release::service().await.unwrap()).clone();
+            service.settings = service.settings.with_releases_in(dir.path());
+            service.settings.retain_release(PREVIOUS, binary.as_bytes());
+            let request = Request::Deploy(PREVIOUS.into());
+            let (mut op, record) = admit(&state, &service, request, serving_version)
+                .await
+                .unwrap();
+            refusals.push(release::unprepared(&service, &state.github_api, &record).await);
+            let failure =
+                release::ResultRecord::failed("hub.release_prepare_failed", "test".into());
+            release::finish_hub_release(&mut op, Ok(json!(failure)))
+                .await
+                .unwrap();
+        }
+        let cannot_read = |refusal: &Option<String>| {
+            let refusal = refusal.as_ref();
+            refusal.is_some_and(|refusal| refusal.contains("cannot read"))
+        };
+        assert!(cannot_read(&refusals[0]), "{refusals:?}");
+        // The other one gets as far as the backup, which the test has no keys for.
+        assert!(!cannot_read(&refusals[1]), "{refusals:?}");
     }
 
     /// A retained release needs no download, so its deploy is admitted without asking GitHub.

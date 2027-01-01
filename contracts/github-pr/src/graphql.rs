@@ -32,6 +32,8 @@ pub mod installation {
   repository(owner: $owner, name: $name) {
     databaseId
     nameWithOwner
+    pushedAt
+    defaultBranchRef { name target { oid } }
     pullRequests(
       states: $states
       first: $first

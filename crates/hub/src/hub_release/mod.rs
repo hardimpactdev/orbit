@@ -116,9 +116,9 @@ impl Settings {
         install::read_version(self.layout, id)
     }
 
-    /// Whether the retained release `commit` can serve from this Hub's database, or a backup of it.
-    pub fn reads_database(&self, commit: &str) -> Result<bool> {
-        candidate::reads_database(&install::binary(self.layout, commit))
+    /// Whether the retained release `commit` can serve from this Hub's database, or with `restore` from the backup it left.
+    pub fn reads_database(&self, commit: &str, restore: bool) -> Result<bool> {
+        candidate::reads_database(&install::binary(self.layout, commit), restore)
     }
 
     pub(crate) fn database_path(&self) -> &std::path::Path {
@@ -254,10 +254,13 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
         }
     }
 
-    let binary = install::binary(layout, &rec.sha);
+    let (binary, restore) = (
+        install::binary(layout, &rec.sha),
+        rec.restore_from.is_some(),
+    );
     ensure!(
-        tokio::task::spawn_blocking(move || candidate::reads_database(&binary)).await??,
-        "release {} is from before the Hub's records were renamed and cannot read its database",
+        tokio::task::spawn_blocking(move || candidate::reads_database(&binary, restore)).await??,
+        "release {} is from before the Hub's present records and cannot read its database",
         release_id(&rec.sha)
     );
 
@@ -292,6 +295,17 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
         .create(swap::journal(&plan.root, rec.operation_id))?;
     install::write_json(&swap::plan_path(&plan.root, rec.operation_id), &plan)?;
     Ok(plan)
+}
+
+/// Why `rec` cannot be prepared.
+#[cfg(test)]
+pub(crate) async fn unprepared(
+    service: &Service,
+    api: &str,
+    rec: &records::Record,
+) -> Option<String> {
+    let prepared = prepare(service, api, rec).await;
+    prepared.err().map(|err| format!("{err:#}"))
 }
 
 /// A download that broke off says nothing about the build, unlike a wrong checksum or any other preparation failure.
