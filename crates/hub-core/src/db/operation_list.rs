@@ -149,12 +149,20 @@ pub enum Order {
     /// The last one to finish first, and by ID when several finished at once. For a [`Filter::window`].
     Finished(Option<FinishedPlace>),
     /// The longest first, and by ID when several took equally long. Before them comes what had no recorded end when the first page
-    /// was read, the newest first, so that one which ends while somebody reads on stays where it was. `recorded` is the last end
-    /// that was recorded then, in the order of `end_recorded`: the time that an end gives is from before it is recorded.
+    /// was read, the newest first, so that one which ends while somebody reads on stays where it was. `last_end` is the last one
+    /// that was recorded then, if there was any: the time that an end gives is from before it is recorded.
     Longest {
-        recorded: i64,
+        last_end: Option<RecordedEnd>,
         after: Option<LongestPlace>,
     },
+}
+
+/// An Operation, and the place of its end in the order in which the ends on all nodes were recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedEnd {
+    id: String,
+    /// It tells how many ended on other nodes, so it stays here: a cursor names the Operation.
+    place: i64,
 }
 
 /// A place in [`Order::Longest`].
@@ -165,17 +173,19 @@ pub enum LongestPlace {
 }
 
 impl Order {
-    /// The start of [`Order::Longest`] for the Operations on `nodes`. It tells nothing of ends on others.
+    /// The start of [`Order::Longest`] for the Operations on `nodes`.
     pub async fn longest(nodes: Option<&[String]>) -> Result<Self> {
         let last = match nodes {
-            None => sql("SELECT MAX(end_recorded) FROM operations INDEXED BY operations_end_recorded")?,
-            Some(nodes) => sql("SELECT MAX((SELECT MAX(end_recorded) FROM operations INDEXED BY operations_node_end_recorded
-                     WHERE node = n.value)) FROM json_each(?1) n")?
+            None => sql("SELECT id, end_recorded FROM operations INDEXED BY operations_end_recorded WHERE end_recorded =
+                     (SELECT MAX(end_recorded) FROM operations INDEXED BY operations_end_recorded)")?,
+            Some(nodes) => sql("SELECT id, end_recorded FROM operations INDEXED BY operations_end_recorded WHERE end_recorded =
+                     (SELECT MAX((SELECT MAX(end_recorded) FROM operations INDEXED BY operations_node_end_recorded
+                         WHERE node = n.value)) FROM json_each(?1) n)")?
                 .bind(json_list(nodes)?),
         };
-        let recorded = last.scalar::<Option<i64>>().await?.flatten().unwrap_or(0);
+        let last_end = last.select().await?.first().map(recorded_end).transpose()?;
         Ok(Self::Longest {
-            recorded,
+            last_end,
             after: None,
         })
     }
@@ -185,12 +195,17 @@ impl Order {
         match self {
             Self::Newest(_) => row.operation.id.to_string(),
             Self::Finished(_) => row.finished_place().position(),
-            Self::Longest { recorded, .. } => match row.duration_ms {
-                Some(ms) if row.end_recorded.is_none_or(|end| end <= *recorded) => {
-                    format!("longest|{recorded}|{ms}|{}", row.operation.id)
+            Self::Longest { last_end, .. } => {
+                let (last, place) = last_end
+                    .as_ref()
+                    .map_or(("", 0), |end| (&end.id, end.place));
+                match row.duration_ms {
+                    Some(ms) if row.end_recorded.is_none_or(|end| end <= place) => {
+                        format!("longest|{last}|{ms}|{}", row.operation.id)
+                    }
+                    _ => format!("longest|{last}|{}", row.operation.id),
                 }
-                _ => format!("longest|{recorded}|{}", row.operation.id),
-            },
+            }
         }
     }
 
@@ -200,14 +215,22 @@ impl Order {
         Ok(rowid.map(|rowid| Self::Newest(Some(rowid))))
     }
 
-    /// [`Order::Longest`] after the `position` of a cursor, if that is one of it and names an Operation on `nodes`.
+    /// [`Order::Longest`] after the `position` of a cursor, if that is one of it and names Operations on `nodes`.
     pub async fn longest_after(position: &str, nodes: Option<&[String]>) -> Result<Option<Self>> {
         let held = position
             .strip_prefix("longest|")
-            .and_then(|held| held.split_once('|'))
-            .and_then(|(recorded, place)| Some((recorded.parse().ok()?, place)));
-        let Some((recorded, place)) = held else {
+            .and_then(|held| held.split_once('|'));
+        let Some((last, place)) = held else {
             return Ok(None);
+        };
+        let last_end = if last.is_empty() {
+            None
+        } else {
+            let end = ended(last, nodes).await?;
+            if end.is_none() {
+                return Ok(None);
+            }
+            end
         };
         let after = match place.split_once('|') {
             None => accepted(place, nodes)
@@ -224,7 +247,7 @@ impl Order {
             }
         };
         Ok(after.map(|after| Self::Longest {
-            recorded,
+            last_end,
             after: Some(after),
         }))
     }
@@ -238,6 +261,24 @@ async fn accepted(id: &str, nodes: Option<&[String]>) -> Result<Option<i64>> {
     .bind(nodes.map(json_list).transpose()?)
     .scalar::<i64>()
     .await
+}
+
+/// The recorded end of Operation `id`, if it has one and is on `nodes`.
+async fn ended(id: &str, nodes: Option<&[String]>) -> Result<Option<RecordedEnd>> {
+    let found = sql("SELECT id, end_recorded FROM operations
+         WHERE id = ?1 AND end_recorded IS NOT NULL AND (?2 IS NULL OR node IN (SELECT value FROM json_each(?2)))")?
+    .bind(id)
+    .bind(nodes.map(json_list).transpose()?)
+    .select()
+    .await?;
+    found.first().map(recorded_end).transpose()
+}
+
+fn recorded_end(row: &Row) -> Result<RecordedEnd> {
+    Ok(RecordedEnd {
+        id: row.try_get(0)?,
+        place: row.try_get(1)?,
+    })
 }
 
 impl Listed {
@@ -450,15 +491,16 @@ pub async fn list(f: &Filter<'_>, order: &Order, limit: usize) -> Result<Vec<Lis
             }
             search.rows(index, &lanes, ENDED, limit).await
         }
-        Order::Longest { recorded, after } => {
+        Order::Longest { last_end, after } => {
+            let last_end = last_end.as_ref().map_or(0, |end| end.place);
             let mut rows = Vec::new();
             if !matches!(after, Some(LongestPlace::Ended { .. })) {
                 let mut open = Search::matching(f, false);
                 open.on(nodes)?;
-                let recorded = open.number(*recorded);
+                let last_end = open.number(last_end);
                 open.conditions.push(format!(
                     "rowid IN (SELECT rowid FROM operations INDEXED BY operations_duration WHERE duration_ms IS NULL
-                     UNION ALL SELECT rowid FROM operations INDEXED BY operations_end_recorded WHERE end_recorded > {recorded})"
+                     UNION ALL SELECT rowid FROM operations INDEXED BY operations_end_recorded WHERE end_recorded > {last_end})"
                 ));
                 if let Some(LongestPlace::Open { rowid }) = after {
                     let rowid = open.number(*rowid);
@@ -469,10 +511,10 @@ pub async fn list(f: &Filter<'_>, order: &Order, limit: usize) -> Result<Vec<Lis
             if rows.len() < limit {
                 let mut ended = Search::matching(f, false);
                 ended.on(nodes)?;
-                let recorded = ended.number(*recorded);
+                let last_end = ended.number(last_end);
                 ended.conditions.push(format!(
                     "duration_ms IS NOT NULL AND rowid NOT IN
-                     (SELECT rowid FROM operations INDEXED BY operations_end_recorded WHERE end_recorded > {recorded})"
+                     (SELECT rowid FROM operations INDEXED BY operations_end_recorded WHERE end_recorded > {last_end})"
                 ));
                 if let Some(LongestPlace::Ended { duration_ms, id }) = after {
                     let (ms, id) = (ended.number(*duration_ms), ended.text(id));

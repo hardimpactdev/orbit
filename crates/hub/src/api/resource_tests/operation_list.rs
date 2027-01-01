@@ -33,6 +33,14 @@ async fn read(app: &Application, peer: Ipv4Addr, query: &str) -> Value {
     body
 }
 
+/// What `cursor` holds.
+fn held(cursor: &str) -> String {
+    let bytes = (0..cursor.len()).step_by(2);
+    bytes
+        .map(|at| char::from(u8::from_str_radix(&cursor[at..at + 2], 16).unwrap()))
+        .collect()
+}
+
 fn ids(body: &Value) -> Vec<Uuid> {
     let rows = body["data"].as_array().unwrap().iter();
     rows.map(|row| row["id"].as_str().unwrap().parse().unwrap())
@@ -622,7 +630,10 @@ async fn pages_by_duration_stay_while_operations_come_and_go(app: Application) {
 #[laravel::test(app = crate::app::testing)]
 async fn pages_by_duration_show_an_operation_once_when_its_end_is_recorded_late(app: Application) {
     fleet(&app).await;
-    for limit in 1..=5 {
+    for (reader, limit) in [SERVING_IP, MINI]
+        .into_iter()
+        .flat_map(|reader| (1..=5).map(move |limit| (reader, limit)))
+    {
         db::sql("DELETE FROM operations")
             .unwrap()
             .delete()
@@ -655,8 +666,10 @@ async fn pages_by_duration_show_an_operation_once_when_its_end_is_recorded_late(
         let mut cursor = String::new();
         loop {
             let uri = format!("?sort=-duration&limit={limit}{cursor}");
-            let body = read(&app, SERVING_IP, &uri).await;
+            let body = read(&app, reader, &uri).await;
             found.extend(ids(&body));
+            // Others end on another node meanwhile.
+            past("shark", "node.action", "succeeded", 9000, Some(55_000)).await;
             // One for each page, so that some are recorded while those that ended are read.
             if let Some(at) = ending.iter().position(|op| found.contains(&op.id)) {
                 db::finish_operation(&ending.remove(at)).await.unwrap();
@@ -666,7 +679,7 @@ async fn pages_by_duration_show_an_operation_once_when_its_end_is_recorded_late(
             };
             cursor = format!("&cursor={next}");
         }
-        assert_eq!(found, all, "limit {limit}");
+        assert_eq!(found, all, "{reader}, limit {limit}");
     }
 }
 
@@ -1063,6 +1076,66 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
     }
 }
 
+/// Ends are recorded in one order for all nodes. However many on others come before one that a limited reader finds, in the same
+/// tick of the clock too, its cursors hold only what it can read.
+#[laravel::test(app = crate::app::testing)]
+async fn a_cursor_tells_nothing_of_how_many_ended_on_other_nodes(app: Application) {
+    fleet(&app).await;
+    for (hidden, visible) in [(2, 1), (0, 1), (1, 1), (7, 1), (2, 2), (3, 0)] {
+        let case = format!("{hidden} hidden ends, {visible} visible");
+        db::sql("DELETE FROM operations")
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        let mut running = Vec::new();
+        for _ in 0..2 {
+            running.push(past("sabre", "node.action", "running", 10, None).await);
+        }
+        // SQLite keeps one time for a statement. The hidden ends come first.
+        db::sql(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1 + ?2)
+             INSERT INTO operations (id, node, kind, params, status, created_at, finished_at)
+             SELECT printf('%08x-0000-4000-8000-000000000000', i),
+                 (SELECT id FROM nodes WHERE name = iif(i <= ?1, 'shark', 'sabre')), 'node.action', '{}', 'succeeded',
+                 '2026-12-01 00:00:00.000+00:00', '2026-12-01 00:00:01.500+00:00' FROM n",
+        )
+        .unwrap()
+        .bind(hidden)
+        .bind(visible)
+        .statement()
+        .await
+        .unwrap();
+        let spread = "SELECT MAX(end_recorded) - MIN(end_recorded) FROM operations";
+        let spread = db::sql(spread).unwrap().scalar::<i64>().await.unwrap();
+        assert_eq!(spread, Some(hidden + visible - 1), "{case}: one tick");
+
+        let ended: Vec<Uuid> = (hidden + 1..=hidden + visible)
+            .map(|at| Uuid::from_u128(((at as u128) << 96) | 0x4000_8000_0000_0000_0000))
+            .collect();
+        let last = ended.last().map(Uuid::to_string).unwrap_or_default();
+        let (mut found, mut cursor) = (Vec::new(), String::new());
+        loop {
+            let body = read(&app, MINI, &format!("?limit=1&sort=-duration{cursor}")).await;
+            found.extend(ids(&body));
+            let Some(next) = body["meta"]["next_cursor"].as_str() else {
+                break;
+            };
+            let shown = found.last().unwrap().to_string();
+            let mut holds = vec!["longest", &last];
+            if found.len() > running.len() {
+                holds.push("1500");
+            }
+            holds.push(&shown);
+            assert_eq!(held(next), holds.join("|"), "{case}");
+            cursor = format!("&cursor={next}");
+        }
+        let all: Vec<Uuid> = running.iter().chain(&ended).rev().copied().collect();
+        let (ended, running) = all.split_at(ended.len());
+        assert_eq!(found, [running, ended].concat(), "{case}");
+    }
+}
+
 /// Between the Operations that a limited reader finds are others. Its cursors name what it was shown, and never how many came
 /// between.
 #[laravel::test(app = crate::app::testing)]
@@ -1077,12 +1150,6 @@ async fn a_cursor_tells_nothing_of_hidden_operations(app: Application) {
         own.push(past("sabre", "node.action", "running", 10, None).await);
     }
     own.reverse();
-    let text = |cursor: &str| -> String {
-        let bytes = (0..cursor.len()).step_by(2);
-        bytes
-            .map(|at| char::from(u8::from_str_radix(&cursor[at..at + 2], 16).unwrap()))
-            .collect()
-    };
     for sort in ["", "&sort=-duration"] {
         let (mut found, mut cursor) = (Vec::new(), String::new());
         loop {
@@ -1092,7 +1159,7 @@ async fn a_cursor_tells_nothing_of_hidden_operations(app: Application) {
             let Some(next) = body["meta"]["next_cursor"].as_str() else {
                 break;
             };
-            let held = text(next);
+            let held = held(next);
             let held: Vec<&str> = held.split('|').collect();
             let last = found.last().unwrap().to_string();
             match held[..] {
@@ -1114,10 +1181,20 @@ async fn a_cursor_tells_nothing_of_hidden_operations(app: Application) {
     assert_eq!(cursors[0], cursors[1]);
     assert_ne!(cursors[1], cursors[2]);
     // One that it was not shown is no place in its list, and neither is a cursor from before.
-    for place in [hidden.to_string(), Uuid::new_v4().to_string(), "3".into()] {
+    let hidden_end = past("shark", "node.action", "succeeded", 10, Some(1500)).await;
+    for place in [hidden, hidden_end, Uuid::new_v4()]
+        .map(|id| id.to_string())
+        .into_iter()
+        .chain(["3".into()])
+    {
         for (sort, place) in [
             ("", place.clone()),
-            ("&sort=-duration", format!("longest|1|{place}")),
+            ("&sort=-duration", format!("longest||{place}")),
+            ("&sort=-duration", format!("longest|{place}|{}", own[0])),
+            (
+                "&sort=-duration",
+                format!("longest|{place}|1500|{}", own[0]),
+            ),
         ] {
             let cursor: String = place.bytes().map(|byte| format!("{byte:02x}")).collect();
             let uri = format!("/api/v1/operations?limit=1{sort}&cursor={cursor}");
