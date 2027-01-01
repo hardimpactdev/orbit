@@ -15,6 +15,7 @@ use orbit_agent::bus::{Bus, Settings};
 use orbit_agent::bus_orders::{self, BusOrders, BusReceipts};
 use orbit_agent::hub_calls;
 use orbit_agent::transport::{self, Line, NatsOrders, Session, Way};
+use orbit_ai_forwarder::Dial;
 use orbit_bus_client::{Client, Error, client};
 use orbit_proto::node_key::NodeKey;
 use orbit_proto::{rpc, subject};
@@ -30,15 +31,28 @@ const AGAIN: Duration = Duration::from_secs(5);
 /// How long an agent on the bus tries to reach NATS at a time.
 const DIAL: Duration = Duration::from_secs(10);
 
-/// Starts to get on the bus. None for an agent that cannot be there: one that has yet to move to its node's identity, or whose
-/// own key cannot be read.
+fn node_key(config: &Config) -> anyhow::Result<NodeKey> {
+    let seed = zeroize::Zeroizing::new(credentials::nats_seed(&config.nats_credentials)?);
+    NodeKey::from_seed(&seed).context("the node's seed is no key")
+}
+
+/// Asks the Hub about a firewall that changes before the agent is anywhere, over the bus with the certificate of an earlier run. It
+/// does nothing by itself. None as for [`start_bus`].
+pub fn dial_kept(config: &Config, hub_key: &orbit_agent::lane::HubKey) -> Option<Dial> {
+    let key = node_key(config).ok().filter(|_| !config.named)?;
+    let state = std::path::Path::new(&config.roles.state);
+    let (node, hub_key) = (&config.node, hub_key.clone());
+    Some(orbit_agent::bus::dial_kept(state, node, key, hub_key))
+}
+
+/// Starts to get on the bus, which asks the Hub and connects from now on. None for an agent that cannot be there: one that has yet
+/// to move to its node's identity, or whose own key cannot be read.
 pub fn start_bus(config: &Config, hub_key: &orbit_agent::lane::HubKey) -> Option<Bus> {
     if config.named {
         return None;
     }
     let started = || {
-        let seed = zeroize::Zeroizing::new(credentials::nats_seed(&config.nats_credentials)?);
-        let key = NodeKey::from_seed(&seed).context("the node's seed is no key")?;
+        let key = node_key(config)?;
         Bus::start(Settings {
             hub: config.hub_origin.clone(),
             address: None,

@@ -24,7 +24,7 @@ pub(crate) struct Hub {
     /// Who the node is there.
     node: String,
     /// The message bus; none for a node that cannot be on it.
-    bus: Option<Dial>,
+    bus: Mutex<Option<Dial>>,
     /// None for a node that is on nothing but the bus.
     broker: Option<Broker>,
     on: Mutex<On>,
@@ -51,9 +51,16 @@ pub(in crate::executor) struct Broker {
 static HUB: OnceLock<Hub> = OnceLock::new();
 
 /// Names the Hub that confirms this process's firewall changes, before the first one. Until [`goes`] says which way the agent goes,
-/// either does: the message bus through `bus`, or the broker in effect.
+/// either does: the message bus through `bus`, which the agent's own connection there replaces ([`bus_is`]), or the broker in effect.
 pub(crate) fn through(config: &crate::Config, active: &hub_switch::Broker, bus: Option<Dial>) {
     HUB.get_or_init(|| Hub::of(config, active, bus));
+}
+
+/// What opens a new connection to the message bus now that the agent has one.
+pub(crate) fn bus_is(dial: Dial) {
+    if let Some(hub) = HUB.get() {
+        *hub.bus.lock().unwrap_or_else(PoisonError::into_inner) = Some(dial);
+    }
 }
 
 /// The agent goes over the message bus from now on, or over NATS. A node asks the other way no more.
@@ -101,7 +108,7 @@ impl Hub {
     fn of(config: &crate::Config, active: &hub_switch::Broker, bus: Option<Dial>) -> Self {
         Self {
             on: Mutex::new(if bus.is_some() { On::Either } else { On::Nats }),
-            bus,
+            bus: Mutex::new(bus),
             ..Self::over(Broker {
                 active: active.clone(),
                 credentials: config.nats_credentials.clone(),
@@ -123,7 +130,8 @@ impl Hub {
     /// What opens a new connection now, in the order to try.
     fn dials(&self) -> Vec<Dial> {
         let on = self.on();
-        let bus = self.bus.clone().filter(|_| on != On::Nats);
+        let bus = self.bus.lock().unwrap_or_else(PoisonError::into_inner);
+        let bus = bus.clone().filter(|_| on != On::Nats);
         let broker = self.broker.clone().filter(|_| on != On::Bus);
         bus.into_iter().chain(broker.map(Broker::dial)).collect()
     }
@@ -141,7 +149,7 @@ impl Hub {
     pub(in crate::executor) fn over(broker: Broker) -> Self {
         Self {
             node: broker.node.clone(),
-            bus: None,
+            bus: Mutex::default(),
             broker: Some(broker),
             on: Mutex::new(On::Nats),
         }
@@ -152,7 +160,7 @@ impl Hub {
     pub(in crate::executor) fn over_bus(node: &str, dial: Dial) -> Self {
         Self {
             node: node.to_owned(),
-            bus: Some(dial),
+            bus: Mutex::new(Some(dial)),
             broker: None,
             on: Mutex::new(On::Bus),
         }

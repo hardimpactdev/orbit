@@ -768,8 +768,8 @@ async fn away_for(state: &AppState, limit: Duration) -> bool {
 /// Why a node got no certificate.
 #[derive(Debug)]
 pub enum CertifyError {
-    /// The request is not one the node signed just now, or did not come from the node's address. The answer does not say
-    /// which.
+    /// The request is not one the node signed just now, or did not come from the node's address, or the node's agent has yet to
+    /// finish its move to the node's identity. The answer does not say which.
     Refused,
     /// The public key cannot be certified.
     KeyInvalid(String),
@@ -843,7 +843,7 @@ pub async fn certify(
         signature: String::new(),
     }
     .sign(&key, request);
-    // Last, so that a node whose key or address changed meanwhile gets nothing.
+    // Last, so that a node whose key or address changed meanwhile gets nothing, nor one that still has a name on NATS.
     if !db::bus_access::certified(&node.name, &nats_key, address, now).await? {
         return Err(CertifyError::Refused);
     }

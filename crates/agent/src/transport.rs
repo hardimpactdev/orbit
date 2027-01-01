@@ -7,8 +7,10 @@
 //!
 //! The Hub sends a node its orders over the bus as soon as the node is there, so JetStream holds only what came before.
 //! [`NatsOrders::serve`] finishes that. It leaves NATS once the node's own consumer has nothing to deliver and waits for no
-//! acknowledgement, nothing that came from it still runs here, and every receipt is stored. A pull that brought nothing proves none
-//! of that: an order that a former process took comes again only after its acknowledgement wait. While NATS cannot be reached, the
+//! acknowledgement, nothing that came from it still runs here, and every receipt is stored. Only that consumer's own report says so.
+//! The Hub makes it when it lets the node in, so a node that never had an order gets one too, and one that is not there yet says
+//! nothing. A pull that brought nothing proves none of that: an order that a former process took comes again only after its
+//! acknowledgement wait. While NATS cannot be reached, the
 //! agent works over the bus and the rest waits.
 //!
 //! The orders of both ways share one journal and the claims of one handler, so none runs twice. An order of JetStream keeps the NATS
@@ -53,8 +55,6 @@ const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2000 }
 const AGAIN_MAX: Duration = Duration::from_secs(60);
 /// How long each step of closing the NATS connection may take.
 const CLOSE: Duration = Duration::from_secs(2);
-/// JetStream's code for a consumer that does not exist. The Hub makes it before it sends a node its first order over NATS.
-const CONSUMER_NOT_FOUND: u64 = 10014;
 
 /// One way to the Hub, and what the agent knows of its connection there.
 #[derive(Clone, Debug)]
@@ -544,17 +544,12 @@ impl NatsOrders {
 }
 
 /// Whether the consumer that `info` asks for says that it has nothing to deliver and waits for no acknowledgement. Anything else
-/// than its word is no.
+/// than its word is no, also that there is no such consumer.
 async fn nothing_waits(client: &async_nats::Client, info: &str) -> bool {
     #[derive(Deserialize)]
     struct Info {
         num_pending: Option<u64>,
         num_ack_pending: Option<u64>,
-        error: Option<Refused>,
-    }
-    #[derive(Deserialize)]
-    struct Refused {
-        err_code: Option<u64>,
     }
     let asked = timeout(ANSWER, client.request(info.to_owned(), Default::default())).await;
     let answer = match asked {
@@ -565,15 +560,9 @@ async fn nothing_waits(client: &async_nats::Client, info: &str) -> bool {
         }
         Err(_) => return false,
     };
-    match serde_json::from_slice(&answer.payload) {
-        // No consumer, no order: the Hub never sent this node one over NATS.
-        Ok(Info {
-            error: Some(Refused { err_code }),
-            ..
-        }) => err_code == Some(CONSUMER_NOT_FOUND),
-        Ok(info) => info.num_pending == Some(0) && info.num_ack_pending == Some(0),
-        Err(_) => false,
-    }
+    // An error has neither number.
+    serde_json::from_slice::<Info>(&answer.payload)
+        .is_ok_and(|info| info.num_pending == Some(0) && info.num_ack_pending == Some(0))
 }
 
 #[cfg(test)]

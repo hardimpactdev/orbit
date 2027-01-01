@@ -451,10 +451,28 @@ async fn live_nats_an_agent_on_nats_keeps_its_connection_until_it_leaves() {
     assert_eq!(ended.unwrap_err().to_string(), "the prior broker");
 }
 
+/// The node's consumer is not there, so nobody says what is left. The agent stays until there is one that reports its zeros.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_missing_consumer_keeps_nats_until_there_is_one_that_has_nothing_left() {
+    let world = World::new().await;
+    let agent = world.agent(&Platform::new(1000));
+    eventually("it is on NATS", || {
+        !agent.clients.lock().unwrap().is_empty()
+    })
+    .await;
+    agent.stays("nobody reported that nothing is left").await;
+    let client = agent.clients.lock().unwrap()[0].clone();
+    client.flush().await.unwrap();
+    world.consumer().await;
+    agent.left().await;
+    assert_eq!(world.left().await, (0, 0));
+}
+
 /// Only the consumer's own word counts.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_a_node_without_a_consumer_has_no_orders_and_an_error_is_no_answer() {
+async fn live_nats_only_a_consumer_that_reports_its_zeros_has_nothing_left() {
     let world = World::new().await;
     let info = |stream: &str| {
         format!(
@@ -462,6 +480,8 @@ async fn live_nats_a_node_without_a_consumer_has_no_orders_and_an_error_is_no_an
             stream::node_consumer(NODE)
         )
     };
+    assert!(!nothing_waits(&world.hub, &info(&stream::orders(PREFIX))).await);
+    world.consumer().await;
     assert!(nothing_waits(&world.hub, &info(&stream::orders(PREFIX))).await);
     assert!(!nothing_waits(&world.hub, &info("NO_STREAM")).await);
     assert!(!nothing_waits(&world.hub, "nobody.answers").await);

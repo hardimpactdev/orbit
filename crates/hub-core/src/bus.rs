@@ -302,6 +302,11 @@ impl Bus {
         if self.consumers.lock().expect("consumers").contains(node) {
             return Ok(());
         }
+        self.provide_node(node).await
+    }
+
+    /// [`Self::ensure_node`], whatever this Hub did before: the broker may have lost it since.
+    pub async fn provide_node(&self, node: &str) -> Result<(), String> {
         let orders = self
             .js
             .get_stream(stream::orders(&self.prefix))

@@ -475,17 +475,36 @@ where
     connect().await
 }
 
+/// Restores the firewall with `restore`, and only then looks for the Hub: over the message bus, or else over what `nats` connects
+/// to. Before that the node asks for no certificate and connects to nothing.
+#[cfg(target_os = "linux")]
+async fn reach_hub(
+    config: &Config,
+    hub_key: &orbit_agent::lane::HubKey,
+    restore: impl FnOnce(&executor::roles::Settings) -> Result<(), String>,
+    nats: impl Future<Output = anyhow::Result<async_nats::Client>>,
+) -> anyhow::Result<(Option<orbit_agent::bus::Bus>, Start<async_nats::Client>)> {
+    boot_connect(&config.roles, restore, || async {
+        let bus = ways::start_bus(config, hub_key);
+        if let Some(bus) = &bus {
+            executor::firewall::confirm::bus_is(bus.dial());
+        }
+        let began = transport::start(bus.as_ref(), nats).await?;
+        Ok((bus, began))
+    })
+    .await
+}
+
 #[cfg(target_os = "linux")]
 async fn serve() -> anyhow::Result<()> {
     let mut config = Config::from_env()?;
     config.validate()?;
     // What the agent dials and reports as its broker from here on, whoever asks and whatever a hub switch does.
     let broker = executor::hub_switch::Broker::new(&config.nats_url);
-    // Before the switch and the firewall: either may ask the Hub, and NATS may be away.
+    // The switch that settles next may change the firewall and then has to ask the Hub, and NATS may be away.
     let hub_key = orbit_agent::lane::HubKey::new(config.hub_public_key);
-    let bus = ways::start_bus(&config, &hub_key);
-    let dial = bus.as_ref().map(orbit_agent::bus::Bus::dial);
-    executor::firewall::confirm::through(&config, &broker, dial);
+    let kept = ways::dial_kept(&config, &hub_key);
+    executor::firewall::confirm::through(&config, &broker, kept);
     // An active staged hub switch decides the broker over ORBIT_NATS_URL until it is confirmed or rolled back.
     let switch_store = hub_switch::Store::in_state_dir(&config.roles.state);
     // A staged broker handoff keeps serving or pulling across restarts, with or without a broker to dial.
@@ -544,19 +563,21 @@ async fn serve() -> anyhow::Result<()> {
         }
     };
     tokio::pin!(shutdown);
-    let began = tokio::select! {
+    let (bus, began) = tokio::select! {
         _ = &mut shutdown => return Ok(()),
-        result = boot_connect(&config.roles, executor::firewall::restore, || {
-            let nats = connect_nats(
+        result = reach_hub(
+            &config,
+            &hub_key,
+            executor::firewall::restore,
+            connect_nats(
                 &config,
                 &config.nats_url,
                 connection,
                 terminal_link.clone(),
                 Duration::from_secs(10),
-            );
-            transport::start(bus.as_ref(), nats)
-        }) => match result {
-            Ok(began) => began,
+            ),
+        ) => match result {
+            Ok(reached) => reached,
             Err(err) => {
                 // Neither the bus nor the switched broker can be reached: roll back locally (broker and WireGuard
                 // tunnel), so the restart uses the prior one.

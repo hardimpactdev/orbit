@@ -242,6 +242,27 @@ impl Bus {
     }
 }
 
+/// Opens a connection with the answer that an earlier run kept in the agent's folder `state`, for a question that comes before the
+/// agent has its own connection ([`Bus`]). It asks the Hub for no certificate, and does nothing until someone dials.
+#[must_use]
+pub fn dial_kept(state: &Path, node: &str, key: NodeKey, hub_key: HubKey) -> Dial {
+    let (folder, node, key) = (state.join(FOLDER), node.to_owned(), Arc::new(key));
+    Arc::new(move || {
+        let config = (|| {
+            let hub = hub_key.get().ok_or(UNPINNED)?;
+            let held = load(&folder).map_err(|error| format!("{error:#}"))?;
+            let held = held.ok_or("the node kept no certificate for the message bus")?;
+            held.check(&hub, &node, &key, now())
+        })();
+        let node = node.clone();
+        Box::pin(async move {
+            let client = Client::start(config?)?;
+            client.connected().await;
+            Ok(Uplink::over_bus(client, &node))
+        })
+    })
+}
+
 /// An answer of the Hub with the question it answers and the key it certifies.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

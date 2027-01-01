@@ -191,6 +191,42 @@ async fn a_dialed_connection_is_a_new_one_beside_the_agents_own() {
     assert_eq!(client.status().borrow().connected, Some(own));
 }
 
+/// Before the agent has a connection of its own, a question can go over one that the kept certificate opens. That asks the Hub's HTTP
+/// for nothing, and nothing happens until someone dials.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_certificate_opens_a_connection_for_a_question_alone() {
+    let fleet = Fleet::new();
+    let server = fleet.any_bus("one").await;
+    let hub = fleet.hub(&server).await;
+    let _asks = hub
+        .serve_calls(&fleet::from_nodes("echo"), async |request| {
+            Ok(request.payload)
+        })
+        .await
+        .unwrap();
+    let node = Node::new();
+    let http = Http::start(&fleet, node.key().public(), &[&server]).await;
+    let hub_key = || HubKey::new(Some(public(&fleet.hub_key)));
+    let dial = dial_kept(node.state.path(), NODE, node.key(), hub_key());
+    let refused = dial().await.unwrap_err();
+    assert!(refused.contains("kept no certificate"), "{refused}");
+
+    let bus = Bus::start(node.settings(&http.url, hub_key().get())).unwrap();
+    let (client, _) = connected(&bus).await;
+    eventually("it is kept", || node.kept().exists()).await;
+    drop(bus);
+    client.close().await;
+    let asked = http.desk.asked();
+    let uplink = tokio::time::timeout(SOON, dial()).await.unwrap().unwrap();
+    assert_eq!(uplink.ask("echo", "hi", SOON).await.unwrap(), "hi");
+    uplink.close().await;
+    assert_eq!(http.desk.asked(), asked);
+    // The pin decides here too.
+    let other = HubKey::new(Some([8; 32]));
+    let other = dial_kept(node.state.path(), NODE, node.key(), other);
+    assert!(other().await.is_err());
+}
+
 /// The first certificate has ended when the bus restarts, and nobody gives another one: only the renewed one gets in.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_certificate_is_renewed_before_it_ends_and_the_connection_stays() {
