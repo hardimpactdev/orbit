@@ -2965,6 +2965,19 @@ async fn run(
     queue::removing(worker, id, end).await
 }
 
+/// Resolve the same Instance for removal and for a retry when its node returns.
+/// A Hub restart can interrupt a clone before its ID is recorded.
+pub(crate) async fn cleanup_instance(
+    host: &dyn Host,
+    project: i64,
+    binding: &store::TaskInstance,
+) -> HostResult<Option<i64>> {
+    match binding.instance_id {
+        Some(id) => Ok(Some(id)),
+        None => host.restricted_instance(project, &binding.name).await,
+    }
+}
+
 /// [`run`], while the Linux start worker passes the task over.
 async fn end_held(
     worker: &Arc<dyn Host>,
@@ -3007,14 +3020,9 @@ async fn end_held(
         .filter(|binding| binding.slot_held)
         .and_then(|binding| binding.host.clone());
     let instance = match &binding {
-        Some(binding) => match binding.instance_id {
-            Some(instance) => Some((binding, instance)),
-            // Recover a clone created just before a Hub restart, even if its ID was never recorded here.
-            None => worker
-                .restricted_instance(task.project_id, &binding.name)
-                .await?
-                .map(|instance| (binding, instance)),
-        },
+        Some(binding) => cleanup_instance(&**worker, task.project_id, binding)
+            .await?
+            .map(|instance| (binding, instance)),
         None => None,
     };
     let guard = async |task: &Row| match instance {
@@ -3042,7 +3050,8 @@ async fn end_held(
         if let Err(error) = removed {
             // A merge recorded while a cancel ran wins: its cleanup is retried as a completion.
             if merged || merged_now(id).await? {
-                cleanup_failed(id, &error).await?;
+                let node = cleanup_node(&**worker, instance).await;
+                cleanup_failed(id, &error, node.as_deref()).await?;
             }
             return Err(error);
         }
@@ -3219,13 +3228,39 @@ async fn merged_now(id: i64) -> HostResult<bool> {
         .is_some_and(|row| row.merged_at.is_some()))
 }
 
-/// Flags a merged task whose Instance could not be removed; `task:complete`, the end of a park or wake that held the
-/// Instance, and the automatic retry ([`crate::retries`]), with its backoff and budget, retry it. Nothing else does.
-async fn cleanup_failed(id: i64, error: &Refusal) -> HostResult<()> {
-    let message = format!(
-        "The pull request merged, but the task Instance could not be removed: {} Use task:complete to retry.",
-        error.message.trim_end()
-    );
+/// A metadata failure must never hide the removal failure or prevent other tasks from retrying.
+pub(crate) async fn cleanup_node(host: &dyn Host, instance: i64) -> Option<String> {
+    match host.instance(instance).await {
+        Ok(facts) => facts.map(|facts| facts.node),
+        Err(error) => {
+            tracing::warn!(
+                instance,
+                code = error.code,
+                "Could not read the task Instance's node for cleanup"
+            );
+            None
+        }
+    }
+}
+
+fn cleanup_message(error: &str) -> String {
+    let mut message =
+        String::from("The pull request merged, but the task Instance could not be removed");
+    let detail = error.trim_end();
+    if !detail.is_empty() {
+        message.push_str(": ");
+        message.push_str(detail);
+    }
+    if !detail.ends_with(['.', '!', '?']) {
+        message.push('.');
+    }
+    message.push_str(" Use task:complete to retry.");
+    message
+}
+
+/// Flags a merged task whose Instance could not be removed and records its automatic retry.
+async fn cleanup_failed(id: i64, error: &Refusal, node: Option<&str>) -> HostResult<()> {
+    let message = cleanup_message(&error.message);
     tasks::transaction(async {
         store::flag(
             id,
@@ -3234,7 +3269,7 @@ async fn cleanup_failed(id: i64, error: &Refusal) -> HostResult<()> {
             Utc::now(),
         )
         .await?;
-        crate::retries::record(id, crate::retries::RetryKind::Cleanup, &error.message, None)
+        crate::retries::record(id, crate::retries::RetryKind::Cleanup, &error.message, node)
             .await?;
         workflow::changed(id).await
     })
@@ -3300,6 +3335,24 @@ mod base_recheck;
 #[cfg(test)]
 mod tests {
     use super::{Start, Trigger, should_rewake_linux_capacity};
+
+    #[test]
+    fn cleanup_message_ends_the_failure_sentence_once() {
+        for (detail, ending) in [
+            ("  ", "."),
+            ("Offline", ": Offline."),
+            ("Offline.  ", ": Offline."),
+            ("Offline!", ": Offline!"),
+            ("Offline?", ": Offline?"),
+        ] {
+            assert_eq!(
+                super::cleanup_message(detail),
+                format!(
+                    "The pull request merged, but the task Instance could not be removed{ending} Use task:complete to retry."
+                )
+            );
+        }
+    }
 
     #[test]
     fn a_start_names_no_node_core_places_every_linux_copy() {

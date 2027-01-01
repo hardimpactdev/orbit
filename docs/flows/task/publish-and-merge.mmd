@@ -354,7 +354,7 @@ sequenceDiagram
       I--xG: Operation failed
       G->>D: Keep merged_at and the status<br/>needs_attention cleanup_failed · keep any held slot
       %%> What it does:
-      %%> - Retry with task:complete. Automatic retries use backoff and a limited budget.
+      %%> - Retry with task:complete. Automatic retries use backoff and a limited budget. When the Instance's node returns, the Hub retries cleanup immediately, even once the budget is spent (see `task/turn-failure`).
       %%> - `task:show` shows the flag with the message "The pull request merged, but the task Instance could not be removed: …. Use task:complete to retry." and offers only `complete`
     end
     G-)G: Follow merge_commit_sha into the live release<br/>after the end · the task Instance is not kept for it

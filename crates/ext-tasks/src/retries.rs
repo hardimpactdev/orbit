@@ -4,8 +4,8 @@
 //! task while the row waits, so a reader still sees why the task stopped. One scheduler [`tick`] runs every due row
 //! under its [`Policy`]: it re-reads the task under its lock, drops a row whose task ended, changed or holds for a
 //! person, and either retries the step or, once the budget is spent, leaves the flag for `task:start` (the single
-//! manual resume verb; `task:complete` for a failed cleanup). The agent of a node that comes back pulls that node's
-//! rows forward ([`tick_for_node`]).
+//! manual resume verb; `task:complete` for a failed cleanup). When a node's agent returns, [`tick_for_node`] brings
+//! forward start, wake and cleanup retries and gives exhausted cleanups on that node one more attempt.
 //!
 //! A failed Conn run ([`RetryKind::TurnFailure`]) differs in two ways. Its row is the count of consecutive failures, so
 //! only a turn that ends well drops it, and nothing flags the task while a retry waits. The run is confirmed against
@@ -21,7 +21,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use orbit_extension::{Host, HostResult};
 
 use crate::{
-    SLUG,
+    SLUG, lifecycle,
     model::{AttentionReason, TaskStatus},
     store::{self, Row},
     tasks, workflow,
@@ -521,8 +521,8 @@ async fn tick_due(host: &Arc<dyn Host>, now: DateTime<Utc>, kinds: Kinds) -> Hos
     Ok(())
 }
 
-/// Node `node`'s agent is back: its start and wake rows are due now, as are those of tasks without a node when `node`
-/// takes Linux task instances. Then every due row but the probes runs: the node's return already probed its turns.
+/// Bring forward the returning node's start, wake and cleanup retries. An eligible Linux node also takes unassigned
+/// starts and wakes. Run every due row except probes, since the node's return already probed its turns.
 pub(crate) async fn tick_for_node(host: &Arc<dyn Host>, node: &str) -> HostResult<()> {
     if !host.extension_enabled(SLUG).await? {
         return Ok(());
@@ -539,7 +539,60 @@ pub(crate) async fn tick_for_node(host: &Arc<dyn Host>, node: &str) -> HostResul
     .statement()
     .await
     .map_err(crate::database_error)?;
+    retry_cleanups_on_node(&**host, node, now).await?;
     tick_due(host, now, Kinds::ExceptProbes).await
+}
+
+/// The flag outlives the retry row. Resolve the current host even when no node was recorded.
+/// Keep any remaining budget, allow one attempt after exhaustion and leave claimed rows alone.
+async fn retry_cleanups_on_node(host: &dyn Host, node: &str, now: DateTime<Utc>) -> HostResult<()> {
+    let tasks = store::sql(
+        "SELECT id, project_id FROM tasks
+         WHERE parent_id IS NULL AND ended_at IS NULL AND merged_at IS NOT NULL
+           AND attention_reason = 'cleanup_failed' ORDER BY id",
+    )?
+    .select()
+    .await
+    .map_err(crate::database_error)?;
+    for task in tasks {
+        let id = task.try_get(0).map_err(crate::database_error)?;
+        let project = task.try_get(1).map_err(crate::database_error)?;
+        let Some(binding) = store::task_instance(id).await? else {
+            continue;
+        };
+        let instance = match lifecycle::cleanup_instance(host, project, &binding).await {
+            Ok(Some(instance)) => instance,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    task = id,
+                    code = error.code,
+                    "Could not resolve the task Instance for cleanup"
+                );
+                continue;
+            }
+        };
+        if lifecycle::cleanup_node(host, instance).await.as_deref() != Some(node) {
+            continue;
+        }
+        store::sql(
+            "INSERT INTO task_retries (task_id, kind, attempts, next_at, last_error, node)
+             VALUES (?1, 'cleanup', ?2, ?3, 'node_returned', (SELECT id FROM nodes WHERE name = ?4))
+             ON CONFLICT (task_id, kind) DO UPDATE SET
+                 next_at = CASE WHEN task_retries.next_at > excluded.next_at THEN excluded.next_at ELSE task_retries.next_at END,
+                 attempts = MIN(task_retries.attempts, excluded.attempts),
+                 node = COALESCE(excluded.node, task_retries.node)
+             WHERE task_retries.last_error IS NOT NULL",
+        )?
+        .bind(id)
+        .bind(i64::from(RetryKind::Cleanup.policy().max_attempts - 1))
+        .bind(store::ts(now))
+        .bind(node)
+        .statement()
+        .await
+        .map_err(crate::database_error)?;
+    }
+    Ok(())
 }
 
 /// What the tick does with one due row, read under the task lock.
