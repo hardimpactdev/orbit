@@ -150,15 +150,16 @@ pub const CANCELLED: &str = "operation.cancelled";
 
 /// Reads the root lockfiles in an Instance's workspace (the live release for production), or those of the commit that a development
 /// checkout is at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependencyScan {
     pub instance_id: u64,
     pub production: bool,
-    /// Whether to read the commit, which local edits do not change. The answer then names it ([`Inventory::head`]).
+    /// The branch whose commit to read, which local edits do not change. The checkout has to be on it, and the answer names the
+    /// commit ([`Inventory::head`]). Without one the files of the workspace are read.
     ///
     /// [`Inventory::head`]: crate::dependencies::Inventory::head
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub committed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 impl Call for DependencyScan {

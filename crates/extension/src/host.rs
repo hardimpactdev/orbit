@@ -1082,11 +1082,13 @@ pub trait Host: Transactions {
         &'a self,
         instance: &'a InstanceFacts,
     ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>>;
-    /// Reads the lockfiles of the commit that a development Instance's checkout is at, which its local edits do not change. The
-    /// answer names the commit. Refuses with `dependencies.checkout_unusable` when its node cannot read that commit.
+    /// Reads the lockfiles of the commit that a development Instance's checkout is at on `branch`, which its local edits do not
+    /// change. The answer names the commit. Refuses with `dependencies.checkout_unusable` when it is not on that branch or its node
+    /// does not have the commit, whatever the lockfiles have.
     fn committed_dependencies<'a>(
         &'a self,
         instance: &'a InstanceFacts,
+        branch: &'a str,
     ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>>;
     /// Current relay environment on an online Node. Never starts an Instance or acquires a session.
     fn task_environment(&self, id: i64) -> BoxFuture<'_, HostResult<Option<String>>>;

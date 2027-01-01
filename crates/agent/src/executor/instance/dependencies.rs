@@ -32,7 +32,7 @@ pub(in crate::executor) fn scan(ctx: &Context, call: DependencyScan) -> Result<I
     {
         return Err("instance.workspace_unavailable: the Instance workspace is missing".into());
     }
-    if call.committed {
+    if let Some(branch) = &call.branch {
         let head = orbit_agent::dependencies::head(|path| {
             let path = format!("{WORKSPACE}/.git/{path}");
             let path = FilePath::new(&project, &name, &path).ok()?;
@@ -45,7 +45,7 @@ pub(in crate::executor) fn scan(ctx: &Context, call: DependencyScan) -> Result<I
         let mirror = mirror(&ctx.roles, call.instance_id);
         let guest = git_at(&project, &name)?;
         let repositories = [(mirror.as_str(), None), (WORKSPACE, Some(&guest))];
-        return orbit_agent::dependencies::committed(&repositories, head, deadline);
+        return orbit_agent::dependencies::committed(&repositories, head, branch, deadline);
     }
     orbit_agent::dependencies::scan(|file| {
         let path = format!("{WORKSPACE}/{}", file.name());

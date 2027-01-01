@@ -765,7 +765,7 @@ pub async fn is_public(
         .ok_or(GitHubError::Unavailable)?;
     let name = format!("{}/{}", repository.owner, repository.name);
     let mut public = false;
-    for page in 1..=PAGES {
+    for page in 1_usize.. {
         let response = send(
             request(
                 client::reqwest::Method::GET,

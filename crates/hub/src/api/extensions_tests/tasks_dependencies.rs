@@ -238,7 +238,7 @@ async fn checkout(
         .unwrap();
     agent.answers_for(NODE, move |kind, params| {
         (kind == <rpc::DependencyScan as rpc::Call>::KIND).then(|| {
-            let read = if params["committed"] == true {
+            let read = if params["branch"] == "main" {
                 &committed
             } else {
                 &edited
@@ -631,6 +631,120 @@ async fn tasks_dependencies_of_a_protected_source_come_from_the_checkout_in_the_
         let scans = agent_scans(&app).await;
         observe().await;
         assert_eq!(agent_scans(&app).await, scans);
+    }).await;
+    server.abort();
+}
+
+/// What the lockfiles of a readable checkout have decides the answer, and never whether somebody outside is asked.
+#[tokio::test]
+async fn tasks_dependencies_refused_in_the_checkout_are_not_looked_up_at_github() {
+    let fixtures = Arc::<Sources>::default();
+    let (api, server) = mock_sources(Arc::clone(&fixtures)).await;
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub(&api));
+    app.scope(async || {
+        let s = state(&app).await;
+        enable_tasks(&s).await;
+        let project = create_project(&s).await;
+        // No webhook told whether it is public, and GitHub would say that it is.
+        store_app_with_secret(TEST_KEY, Some(WEBHOOK_SECRET)).await;
+        assert_eq!(patch_project(&s, json!({"maintenance":"on"})).await.0, StatusCode::OK);
+        let metrics = MetricsNode::place(&app, &s).await;
+        metrics.follow(&feeds).await;
+        let good = Arc::new(Mutex::new(scanned(COMMIT, "main")));
+        checkout(&app, project, Arc::clone(&good), good).await;
+        let work = crate::extensions::registry().find("tasks").unwrap().scheduled_work();
+        let observe = async || crate::extensions::schedule::tick("tasks", &work[3]).await.unwrap();
+        let confirmed = async || {
+            let count = db::sql("SELECT count(*) FROM task_project_observations WHERE evidence IS NOT NULL").unwrap();
+            count.scalar::<i64>().await.unwrap() == Some(1)
+        };
+        observe().await;
+        let found = findings(project).await;
+        assert_eq!(found.1[0]["name"], "itoa");
+        assert!(confirmed().await);
+
+        // Both lockfiles are under the limit for a file, and only the second inventory is over the one for a reply.
+        let workspace = |padding: &str| {
+            let mut lockfile = "lockfileVersion: '9.0'\npackages:\n".to_owned();
+            for index in 0..8_000 {
+                lockfile.push_str(&format!("  '@example/{padding}module-{index:04}@1.0.0':\n    resolution: {{integrity: sha512-fixture}}\n"));
+            }
+            assert!(lockfile.len() < orbit_proto::dependencies::MAX_LOCKFILE_BYTES);
+            lockfile
+        };
+        let agent = Arc::clone(crate::api::tests::state(&app).await.bus.agent().unwrap());
+        let answers = |lockfile: String| {
+            let scan = orbit_agent::dependencies::scan(|file| {
+                Ok((file == Lockfile::Pnpm).then(|| lockfile.clone().into_bytes()))
+            });
+            let answer = scan.map(|mut inventory| {
+                inventory.head = Some(orbit_proto::dependencies::Head { commit: NEXT_COMMIT.into(), branch: Some("main".into()) });
+                serde_json::to_value(inventory).unwrap()
+            });
+            agent.answers_for(NODE, move |kind, _| {
+                (kind == <rpc::DependencyScan as rpc::Call>::KIND).then(|| answer.clone().map_err(Into::into))
+            });
+        };
+        let refusals = [
+            (workspace(&"x".repeat(30)), StatusCode::UNPROCESSABLE_ENTITY, "dependencies.inventory_too_large"),
+            ("lockfileVersion: '99.0'\n".to_owned(), StatusCode::UNPROCESSABLE_ENTITY, "dependencies.lockfile_invalid"),
+        ];
+        for (lockfile, status, expected) in refusals {
+            answers(lockfile);
+            let http = call(&s, Method::GET, PROJECT_PATH, None).await;
+            assert_eq!((http.0, code(&http.1)), (status, expected));
+            let (body, is_error) = tool(&s, PROJECT_TOOL, json!({"project":"probe-project"})).await;
+            assert!(is_error);
+            assert_eq!(code(&body), expected);
+            observe().await;
+            assert_eq!(findings(project).await, found);
+            assert!(!confirmed().await, "{expected}");
+            assert!(fixtures.requests.lock().unwrap().is_empty(), "{expected}: GitHub was asked");
+        }
+        // A file that the node cannot read, and a node that gives no answer in time, can be for what is in it too.
+        for (error, expected) in [
+            ("dependencies.lockfile_unreadable: could not read pnpm-lock.yaml", "dependencies.lockfile_unreadable"),
+            ("rpc.failed: synthetic", "dependencies.agent_unavailable"),
+        ] {
+            agent.answers_for(NODE, move |kind, _| {
+                (kind == <rpc::DependencyScan as rpc::Call>::KIND).then(|| Err(error.to_owned().into()))
+            });
+            let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
+            assert_eq!((status, code(&body)), (StatusCode::BAD_GATEWAY, expected));
+            observe().await;
+            assert!(fixtures.requests.lock().unwrap().is_empty(), "{expected}: GitHub was asked");
+        }
+        answers(workspace(""));
+        let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["packages"].as_array().unwrap().len(), 8_000);
+        observe().await;
+        assert!(confirmed().await);
+        assert!(fixtures.requests.lock().unwrap().is_empty());
+
+        // A checkout that cannot be used, whatever it has, leaves the public source to GitHub.
+        for error in [
+            "dependencies.checkout_unusable: synthetic",
+            "instance.workspace_unavailable: synthetic",
+        ] {
+            agent.answers_for(NODE, move |kind, _| {
+                (kind == <rpc::DependencyScan as rpc::Call>::KIND).then(|| Err(error.to_owned().into()))
+            });
+            let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["data"]["source"]["commit"], COMMIT);
+            assert!(!std::mem::take(&mut *fixtures.requests.lock().unwrap()).is_empty());
+        }
+        // So does a node that is away, which is known before anything is read.
+        answers(workspace(&"x".repeat(30)));
+        let scans = agent_scans(&app).await;
+        crate::presence::test_go_offline(&*crate::api::tests::state(&app).await, NODE, Utc::now()).await;
+        let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(agent_scans(&app).await, scans);
+        assert!(!fixtures.requests.lock().unwrap().is_empty());
     }).await;
     server.abort();
 }

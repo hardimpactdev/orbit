@@ -41,11 +41,18 @@ pub fn head(read: impl Fn(&str) -> Option<Vec<u8>>) -> Option<Head> {
 
 /// Reads the lockfiles of the commit `head` from the first of `repositories` that has it: a path on the node, or a work tree in a
 /// guest. Edits that are not committed do not count, whether they change a lockfile, add one or remove one.
+///
+/// Whether the checkout can be used (`dependencies.checkout_unusable`) is decided before any lockfile is read, and never by what one
+/// has: the Hub may look elsewhere then.
 pub fn committed(
     repositories: &[(&str, Option<&At>)],
     head: Head,
+    branch: &str,
     deadline: Instant,
 ) -> Result<Inventory, String> {
+    if head.branch.as_deref() != Some(branch) {
+        return Err("dependencies.checkout_unusable: the checkout is not on the branch".into());
+    }
     let system = NodeSystem::new().until(deadline);
     let names = Lockfile::ALL.map(Lockfile::name);
     let read = |(path, guest): &(&str, Option<&At>)| {
@@ -71,6 +78,10 @@ pub fn committed(
             )),
             Some(Committed::Other) => Err(format!(
                 "dependencies.lockfile_invalid: {} is not a regular file",
+                file.name()
+            )),
+            Some(Committed::Unreadable) => Err(format!(
+                "dependencies.lockfile_unreadable: could not read {}",
                 file.name()
             )),
         }
@@ -206,7 +217,7 @@ mod tests {
             let repositories: Vec<_> = repositories.iter().map(|path| (*path, None)).collect();
             let head = head(|path| std::fs::read(tree.join(".git").join(path)).ok()).unwrap();
             let deadline = Instant::now() + std::time::Duration::from_secs(20);
-            committed(&repositories, head, deadline)
+            committed(&repositories, head, "main", deadline)
         };
         let names = |inventory: &Inventory| {
             let packages = inventory.packages.iter();
@@ -245,6 +256,34 @@ mod tests {
             unusable.starts_with("dependencies.checkout_unusable: "),
             "{unusable}"
         );
+
+        // The repository has the commit, so a file that cannot be read is no reason to look for the commit elsewhere.
+        let blob = git(&tree, &["rev-parse", "HEAD:Cargo.lock"]);
+        let object = tree.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+        let aside = folder.join("aside");
+        std::fs::rename(&object, &aside).unwrap();
+        let unreadable = read(&both).unwrap_err();
+        assert!(
+            unreadable.starts_with("dependencies.lockfile_unreadable: "),
+            "{unreadable}"
+        );
+        std::fs::rename(&aside, &object).unwrap();
+
+        // On another branch it does not matter what the lockfiles have, or whether anybody could read them.
+        std::fs::write(tree.join("Cargo.lock"), "no lockfile").unwrap();
+        git(&tree, &["commit", "-qam", "invalid"]);
+        let invalid = read(&both).unwrap_err();
+        assert!(
+            invalid.starts_with("dependencies.lockfile_invalid: "),
+            "{invalid}"
+        );
+        git(&tree, &["checkout", "-q", "-b", "feature"]);
+        let elsewhere = read(&both).unwrap_err();
+        assert!(
+            elsewhere.starts_with("dependencies.checkout_unusable: "),
+            "{elsewhere}"
+        );
+        git(&tree, &["checkout", "-q", "main"]);
 
         // A link is no lockfile, wherever it leads.
         std::fs::remove_file(tree.join("Cargo.lock")).unwrap();

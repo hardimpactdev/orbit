@@ -526,14 +526,14 @@ async fn metrics_answer<C: Call>(
 async fn scan_dependencies(
     state: &AppState,
     instance: &InstanceFacts,
-    committed: bool,
+    branch: Option<&str>,
 ) -> HostResult<orbit_proto::dependencies::Inventory> {
     outside_transaction()?;
     let request = orbit_proto::rpc::DependencyScan {
         instance_id: u64::try_from(instance.id)
             .map_err(|_| Refusal::new(500, "internal", "Invalid Instance ID."))?,
         production: instance.production,
-        committed,
+        branch: branch.map(str::to_owned),
     };
     crate::operations::call(state, &instance.node, &request)
         .await
@@ -1257,14 +1257,15 @@ impl<S: Resources> Host for HubHost<S> {
         &'a self,
         instance: &'a InstanceFacts,
     ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
-        Box::pin(scan_dependencies(&self.state, instance, false))
+        Box::pin(scan_dependencies(&self.state, instance, None))
     }
 
     fn committed_dependencies<'a>(
         &'a self,
         instance: &'a InstanceFacts,
+        branch: &'a str,
     ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
-        Box::pin(scan_dependencies(&self.state, instance, true))
+        Box::pin(scan_dependencies(&self.state, instance, Some(branch)))
     }
 
     fn task_environment(&self, id: i64) -> BoxFuture<'_, HostResult<Option<String>>> {

@@ -157,6 +157,12 @@ async fn a_range_affects_the_versions_that_osv_says() {
             ["1.0.0", "1.0.1", "1.0.2", "9.0.0"],
             [None, yes, None, None],
         ),
+        (
+            json!([{"type": "GIT", "repo": "https://git.example/r"}]),
+            json!(["1.0.1"]),
+            ["1.0.0", "1.0.1", "1.0.2", "9.0.0"],
+            [None, yes, None, None],
+        ),
         // Nothing here can be compared, so nobody may call it clean.
         (
             semver(&json!([{"introduced": "0"}, {"fixed": "the next one"}])),
@@ -456,6 +462,40 @@ async fn an_archive_with_an_unreadable_record_is_no_copy() {
     let expected = [FeedState::Current, FeedState::Missing, FeedState::Current];
     assert_eq!(states(&store, now), expected);
     assert_eq!(found(&store, &[npm("example", "1.0.0")], now), [None]);
+}
+
+/// Nothing is in a range without a beginning, so a record that lost it would call every version clean.
+#[tokio::test]
+async fn a_record_without_the_events_of_an_ordered_range_keeps_the_last_good_copy() {
+    let fixed = json!([{"introduced": "0"}, {"fixed": "1.2.0"}]);
+    let good = advisory("GHSA-1", Ecosystem::Npm, "example", &fixed);
+    for range in [
+        json!({"type": "SEMVER"}),
+        json!({"type": "ECOSYSTEM"}),
+        json!({"type": "SEMVER", "events": null}),
+        json!({"type": "SEMVER", "events": []}),
+        json!({"type": "SEMVER", "events": [{"fixed": "2.0.0"}]}),
+    ] {
+        let feeds = Feeds::start().await;
+        feeds.publish(Ecosystem::Npm, std::slice::from_ref(&good));
+        let folder = tempfile::tempdir().unwrap();
+        let store = feeds.store(folder.path());
+        let now = Utc::now();
+        store.refresh(now).await;
+        let before = store.feeds(now)[1].clone();
+        let packages = ["1.0.0", "1.5.0"].map(|version| npm("example", version));
+        assert_eq!(found(&store, &packages, now), [ids(["GHSA-1"]), ids([])]);
+
+        let mut odd = advisory("GHSA-2", Ecosystem::Npm, "example", &json!([]));
+        odd["affected"] = example(&json!([range]), &json!(["1.0.0"]));
+        feeds.publish(Ecosystem::Npm, &[good.clone(), odd]);
+        let later = now + TimeDelta::hours(25);
+        store.refresh(later).await;
+        let after = store.feeds(later)[1].clone();
+        assert_eq!(after.state, FeedState::Stale, "{range}");
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(found(&store, &packages, later), [ids(["GHSA-1"]), None]);
+    }
 }
 
 #[tokio::test]

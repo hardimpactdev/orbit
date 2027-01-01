@@ -14,6 +14,13 @@ use crate::github::{Error, RepositoryClient};
 /// The Instance that holds a Project's own checkout.
 const DEFAULT_INSTANCE: &str = "default";
 const CHECKOUT_REQUIRED: &str = "dependencies.checkout_required";
+const CHECKOUT_UNUSABLE: &str = "dependencies.checkout_unusable";
+/// Why there is no checkout to read. None of it depends on what a lockfile has.
+const UNUSABLE: [&str; 3] = [
+    CHECKOUT_REQUIRED,
+    CHECKOUT_UNUSABLE,
+    "instance.workspace_unavailable",
+];
 
 #[derive(Serialize)]
 pub(super) struct Response {
@@ -94,15 +101,16 @@ pub(super) async fn instance(
 
 /// The lockfiles that are committed on the default branch of `project`, and the commit.
 ///
-/// The Project's own checkout in the fleet comes first, and nobody outside is asked then. Without a usable one, GitHub is, but only
-/// if it says that the repository is public. Of any other source it never hears.
+/// The Project's own checkout in the fleet comes first, and nobody outside is asked then, also when its lockfiles are refused: a
+/// request would tell something of what they have. Without a usable checkout, GitHub is asked, but only if it says that the
+/// repository is public. Of any other source it never hears.
 pub(super) async fn default_branch(
     host: &dyn Host,
     project: &ProjectFacts,
 ) -> HostResult<(ProjectSource, Inventory)> {
     let unusable = match in_fleet(host, project).await {
-        Ok(read) => return Ok(read),
-        Err(refusal) => refusal,
+        Err(refusal) if UNUSABLE.contains(&refusal.code) => refusal,
+        decided => return decided,
     };
     match host.github_contents_access(project.id).await {
         Ok(access) => at_github(host, project, access).await,
@@ -129,18 +137,25 @@ async fn in_fleet(
                 "The Project's repository is not public. Create its default Instance, so that Orbit can read the lockfiles in the fleet.",
             )
         })?;
-    let mut inventory = host.committed_dependencies(&checkout).await?;
+    let unusable = |message| Refusal::conflict(CHECKOUT_UNUSABLE, message);
     let wanted = project.default_branch.as_ref().or(checkout.branch.as_ref());
+    let wanted = wanted
+        .ok_or_else(|| unusable("The branch of the Project's default Instance is not known."))?;
+    // A call that fails on its own can do so for the size of a lockfile, so a node that is away is found out before.
+    let node = host.node(&checkout.node).await?;
+    if !node.is_some_and(|node| node.online) {
+        return Err(unusable(
+            "The node of the Project's default Instance is offline.",
+        ));
+    }
+    let mut inventory = host.committed_dependencies(&checkout, wanted).await?;
     let head = inventory.head.take();
     let head = head.and_then(|head| Some((head.branch?, head.commit)));
-    let (branch, commit) = head
-        .filter(|(branch, _)| wanted.is_none_or(|wanted| wanted == branch))
-        .ok_or_else(|| {
-            Refusal::conflict(
-                "dependencies.checkout_unusable",
-                "The Project's default Instance is not on the default branch, or its agent does not tell where it is.",
-            )
-        })?;
+    let (branch, commit) = head.filter(|(branch, _)| branch == wanted).ok_or_else(|| {
+        unusable(
+            "The Project's default Instance is not on the default branch, or its agent does not tell where it is.",
+        )
+    })?;
     Ok((ProjectSource { branch, commit }, inventory))
 }
 

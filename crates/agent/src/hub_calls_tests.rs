@@ -677,7 +677,7 @@ fn valid_calls() -> Vec<Case> {
         ),
         valid(
             &rpc::DependencyScan {
-                committed: true,
+                branch: Some("main".into()),
                 instance_id: 41,
                 production: false,
             },

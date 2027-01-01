@@ -58,7 +58,7 @@ pub fn source_files(
                         format!("{name} is larger than {MAX_BLOB} bytes"),
                     ));
                 }
-                Some(Committed::Other) | None => None,
+                Some(Committed::Other | Committed::Unreadable) | None => None,
             };
             let entry = entry.map(|entry| SourceEntry {
                 mode: entry.mode,
@@ -83,6 +83,8 @@ pub enum Committed {
     TooLarge,
     /// A link, a folder or a submodule.
     Other,
+    /// Git has the commit and could not read the entry.
+    Unreadable,
 }
 
 /// Reads the entries `names` of the commit `revision` from a repository on the node, or from a work tree inside `guest`, with up
@@ -124,11 +126,11 @@ pub fn committed_files(
     if held.code != Some(0) {
         return Ok(None);
     }
-    let read = |name: &&str| {
-        let entry = read_entry(&system, &repository, revision, name, limit)?;
-        Ok(entry.map(|entry| entry.content))
+    let read = |name: &&str| match read_entry(&system, &repository, revision, name, limit) {
+        Ok(entry) => entry.map(|entry| entry.content),
+        Err(_) => Some(Committed::Unreadable),
     };
-    names.iter().map(read).collect::<Result<_, _>>().map(Some)
+    Ok(Some(names.iter().map(read).collect()))
 }
 
 struct Entry {

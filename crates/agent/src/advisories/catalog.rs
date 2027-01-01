@@ -91,8 +91,31 @@ struct Identity {
 #[derive(Deserialize)]
 struct Range {
     r#type: String,
-    #[serde(default)]
-    events: Vec<serde_json::Value>,
+    /// Another type than one of versions can have them in any form, or none.
+    events: Option<Vec<serde_json::Value>>,
+}
+
+impl Range {
+    /// The events of a range of versions, and `None` for any other range.
+    ///
+    /// The format has every range of versions begin somewhere. Without that nothing would be in it, and every version look clean, so
+    /// the record is not complete.
+    fn ordered(self) -> io::Result<Option<Vec<Event>>> {
+        if !matches!(self.r#type.as_str(), "SEMVER" | "ECOSYSTEM") {
+            return Ok(None);
+        }
+        let events = self.events.unwrap_or_default().into_iter();
+        let events: Vec<Event> = events
+            .map(serde_json::from_value)
+            .collect::<Result<_, _>>()?;
+        if !events
+            .iter()
+            .any(|event| matches!(event, Event::Introduced(_)))
+        {
+            return Err(io::Error::other("a range of versions has no beginning"));
+        }
+        Ok(Some(events))
+    }
 }
 
 /// The name of the ecosystem in the feed.
@@ -199,12 +222,8 @@ pub(super) fn import(ecosystem: Ecosystem, archive: File, origin: Origin) -> io:
             let ranges = affected
                 .ranges
                 .into_iter()
-                .map(|range| {
-                    let ordered = matches!(range.r#type.as_str(), "SEMVER" | "ECOSYSTEM");
-                    let events = range.events.into_iter().map(serde_json::from_value);
-                    ordered.then(|| events.collect()).transpose()
-                })
-                .collect::<Result<_, _>>()?;
+                .map(Range::ordered)
+                .collect::<io::Result<_>>()?;
             databases.insert(database(&advisory.id));
             packages
                 .entry(key(ecosystem, &package.name)?)

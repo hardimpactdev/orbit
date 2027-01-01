@@ -930,6 +930,7 @@ impl Host for Fake {
     fn committed_dependencies<'a>(
         &'a self,
         instance: &'a InstanceFacts,
+        branch: &'a str,
     ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
         unreachable!("committed_dependencies")
     }

@@ -355,3 +355,53 @@ async fn newly_signed_app_jwts_observe_the_same_mint_backoff() {
     ));
     http.assert_sent_count(2);
 }
+
+/// An account can have more repositories than any number of pages that someone thought of.
+#[laravel::test(app = crate::app::testing)]
+async fn a_repository_is_public_wherever_the_listing_has_it() {
+    use laravel::http::client;
+    let credentials = Credentials::new(42, TEST_KEY.to_owned());
+    let row = |name: &str, private: bool| json!({"full_name": name, "private": private});
+    let listed = async |wanted: &str, last: Value| {
+        let mut pages = client::sequence();
+        for page in 1..=10 {
+            let rows: Vec<_> = (0..100)
+                .map(|index| row(&format!("acme/r-{page}-{index}"), false))
+                .collect();
+            pages = pages.push(json!({"total_count": 1001, "repositories": rows}));
+        }
+        let http = client::fake()
+            .with(
+                "*/app/installations?*",
+                json!([{
+                    "id": 5, "app_id": 42, "account": {"login": "acme", "type": "Organization"},
+                    "repository_selection": "all", "suspended_at": null,
+                }]),
+            )
+            .with("*/access_tokens", mint(json!({"metadata": "read"}), 3500))
+            .with(
+                "*/installation/repositories?*",
+                pages.push(json!({"total_count": 1001, "repositories": [last]})),
+            )
+            .prevent_stray_requests();
+        let wanted = Repository::parse(wanted).unwrap();
+        let public = is_public(DEFAULT_API, &credentials, &wanted).await.unwrap();
+        let sent: Vec<_> = http
+            .sent()
+            .iter()
+            .map(|request| request.url().to_string())
+            .collect();
+        assert_eq!(sent.len(), 13);
+        (public, sent)
+    };
+    let (public, sent) = listed("acme/shop", row("acme/shop", false)).await;
+    assert!(public);
+    let (private, same) = listed("acme/shop", row("acme/shop", true)).await;
+    assert!(!private);
+    assert_eq!(sent, same);
+    // All of the pages are read also for one of the first, so their number tells nothing.
+    let (first, same) = listed("acme/r-1-0", row("acme/shop", true)).await;
+    assert!(first);
+    assert_eq!(sent, same);
+    assert!(!listed("acme/absent", row("acme/shop", false)).await.0);
+}
