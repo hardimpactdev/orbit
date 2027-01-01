@@ -1173,16 +1173,19 @@ fn route_body(node: &str, domain: &str) -> Value {
 }
 
 async fn private_route(s: &TestState, node: &str, domain: &str) {
-    let op = router_operation(
-        s,
-        Method::POST,
-        "/api/v1/routes",
-        Some(route_body(node, domain)),
-        "route.create",
-    )
-    .await;
+    let route = created_route(s, route_body(node, domain)).await;
+    assert_eq!(route["publication"], "private");
+}
+
+/// Creates a Route, and waits for the VPN converge that its commit queues: the orders of that one are not those of what the test
+/// does next. It is recorded after the commit that also ends the Route's Operation, so an idle Hub can still be about to get it.
+async fn created_route(s: &TestState, body: Value) -> Value {
+    let known = vpn_converges().await;
+    let path = "/api/v1/routes";
+    let op = router_operation(s, Method::POST, path, Some(body), "route.create").await;
     assert_eq!(op["status"], "succeeded", "{op}");
-    assert_eq!(op["result"]["route"]["publication"], "private");
+    vpn_settled_after(known).await;
+    op["result"]["route"].clone()
 }
 
 fn membership_steps(s: &TestState, before: usize) -> Vec<crate::bus::fake::Run> {
@@ -4149,17 +4152,34 @@ async fn macos(node: &str, key: u8) {
         .unwrap();
 }
 
+/// How many VPN converges the Hub recorded.
+async fn vpn_converges() -> i64 {
+    db::sql("SELECT COUNT(*) FROM operations WHERE kind = 'vpn.converge'")
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
 /// Waits until no queued VPN converge is left.
 async fn vpn_settled() {
+    vpn_settled_after(-1).await;
+}
+
+/// Waits until the Hub recorded more VPN converges than the `known` ones, and all of them ended.
+async fn vpn_settled_after(known: i64) {
     for _ in 0..200 {
-        let busy = db::sql(
-            "SELECT 1 FROM operations WHERE kind = 'vpn.converge' AND status IN ('queued', 'running') LIMIT 1",
+        let settled = db::sql(
+            "SELECT COUNT(*) > ?1 AND COALESCE(SUM(status IN ('queued', 'running')), 0) = 0
+             FROM operations WHERE kind = 'vpn.converge'",
         )
         .unwrap()
-        .scalar::<i64>()
+        .bind(known)
+        .scalar::<bool>()
         .await
         .unwrap();
-        if busy.is_none() {
+        if settled == Some(true) {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -5419,8 +5439,6 @@ async fn the_router_keeps_its_lan_address_while_an_owner_has_no_wireguard_fallba
     let s = state(&app).await;
     router_lan_cluster(&s).await;
     db::vpn::set_wireguard_ip("joining", None).await.unwrap();
-    // The VPN converge that the fixture queued may still be sending; its orders are not those of the change.
-    vpn_settled().await;
     let before = s.bus.agent().unwrap().runs().len();
     let (status, reply) = patch_node(&s, "router", json!({"lan_ip": null})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
@@ -5819,10 +5837,7 @@ async fn front(s: &TestState, node: &str, domain: &str) -> i64 {
 async fn public_site(s: &TestState, node: &str, domain: &str, upstream: &str) -> i64 {
     let body = json!({"node": node, "domain": domain, "publication": "public",
         "upstream": upstream});
-    let path = "/api/v1/routes";
-    let op = router_operation(s, Method::POST, path, Some(body), "route.create").await;
-    assert_eq!(op["status"], "succeeded", "{op}");
-    op["result"]["route"]["id"].as_i64().unwrap()
+    created_route(s, body).await["id"].as_i64().unwrap()
 }
 
 async fn route_id(domain: &str) -> i64 {
