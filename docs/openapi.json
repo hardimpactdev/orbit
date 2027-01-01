@@ -11891,6 +11891,444 @@
         }
       }
     },
+    "/api/v1/insights/routes": {
+      "get": {
+        "operationId": "insights-routes",
+        "summary": "Read the requests to Routes",
+        "tags": [
+          "Insights"
+        ],
+        "description": "Returns the requests to all Routes that the caller reaches, and those with a failed answer, over one period and the period before it, with the numbers of at most 50 domains. An answer is failed when its code is 500 or more. Each machine counts the requests that reach it first, by Route, so each counts once. What was not measured is null and never zero.",
+        "parameters": [
+          {
+            "name": "period",
+            "in": "query",
+            "required": true,
+            "description": "24 buckets of an hour, 56 of three hours, or 30 UTC days. The last one is the one in progress.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "24h",
+                "7d",
+                "30d"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The requests. What could not be read is there as a gap.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/InsightsRoutes"
+                    }
+                  }
+                },
+                "examples": {
+                  "granted": {
+                    "summary": "A day for a caller with a grant to the nodes of three Routes, one of them on a Mac",
+                    "value": {
+                      "data": {
+                        "period": "24h",
+                        "scope": "granted",
+                        "start": "2026-12-29T11:00:00Z",
+                        "end": "2026-12-30T10:42:05Z",
+                        "step_seconds": 3600,
+                        "buckets": 24,
+                        "last_partial": true,
+                        "previous": {
+                          "start": "2026-12-28T11:00:00Z",
+                          "end": "2026-12-29T10:42:05Z"
+                        },
+                        "sources": {
+                          "metrics": {
+                            "status": "partial",
+                            "reason": null,
+                            "observed_at": "2026-12-30T10:41:48Z"
+                          }
+                        },
+                        "series": [
+                          {
+                            "metric": "requests",
+                            "group": "total",
+                            "estimated": true,
+                            "current": {
+                              "values": [
+                                31.0,
+                                0.0,
+                                14.0,
+                                0.0,
+                                0.0,
+                                40.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                20.0,
+                                0.0,
+                                0.0,
+                                52.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                6.0,
+                                18.0,
+                                0.0
+                              ],
+                              "value": 181.0,
+                              "coverage": "incomplete",
+                              "reasons": [
+                                "absent",
+                                "unknown_start"
+                              ],
+                              "incomplete": [
+                                {
+                                  "first": 0,
+                                  "last": 13,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                },
+                                {
+                                  "first": 14,
+                                  "last": 14,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "absent",
+                                    "unknown_start"
+                                  ]
+                                },
+                                {
+                                  "first": 15,
+                                  "last": 23,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                }
+                              ]
+                            },
+                            "previous": {
+                              "values": [
+                                0.0,
+                                30.0,
+                                0.0,
+                                12.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                45.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                6.0,
+                                25.0,
+                                0.0,
+                                0.0
+                              ],
+                              "value": 118.0,
+                              "coverage": "incomplete",
+                              "reasons": [
+                                "absent"
+                              ],
+                              "incomplete": [
+                                {
+                                  "first": 0,
+                                  "last": 23,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                }
+                              ]
+                            },
+                            "change": {
+                              "difference": 70.9731,
+                              "ratio": 0.6015
+                            }
+                          },
+                          {
+                            "metric": "requests",
+                            "group": "failed",
+                            "estimated": true,
+                            "current": {
+                              "values": [
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                3.0,
+                                0.0,
+                                0.0,
+                                1.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              "value": 4.0,
+                              "coverage": "incomplete",
+                              "reasons": [
+                                "absent",
+                                "unknown_start"
+                              ],
+                              "incomplete": [
+                                {
+                                  "first": 0,
+                                  "last": 13,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                },
+                                {
+                                  "first": 14,
+                                  "last": 14,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "absent",
+                                    "unknown_start"
+                                  ]
+                                },
+                                {
+                                  "first": 15,
+                                  "last": 23,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                }
+                              ]
+                            },
+                            "previous": {
+                              "values": [
+                                0.0,
+                                0.0,
+                                0.0,
+                                1.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              "value": 1.0,
+                              "coverage": "incomplete",
+                              "reasons": [
+                                "absent"
+                              ],
+                              "incomplete": [
+                                {
+                                  "first": 0,
+                                  "last": 23,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                }
+                              ]
+                            },
+                            "change": {
+                              "difference": 3.1762,
+                              "ratio": 3.1762
+                            }
+                          }
+                        ],
+                        "domains": {
+                          "found": [
+                            {
+                              "ref": {
+                                "type": "route",
+                                "id": 31
+                              },
+                              "name": "feature-a.shop.test",
+                              "requests": {
+                                "current": {
+                                  "value": 40.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "absent",
+                                    "unknown_start"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": 18.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 23.762,
+                                  "ratio": 1.3201
+                                }
+                              },
+                              "failed": {
+                                "current": {
+                                  "value": 3.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "absent",
+                                    "unknown_start"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": 1.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 2.1322,
+                                  "ratio": 2.1322
+                                }
+                              }
+                            },
+                            {
+                              "ref": {
+                                "type": "route",
+                                "id": 12
+                              },
+                              "name": "shop.example",
+                              "requests": {
+                                "current": {
+                                  "value": 141.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "previous": {
+                                  "value": 100.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 41.0,
+                                  "ratio": 0.41
+                                }
+                              },
+                              "failed": {
+                                "current": {
+                                  "value": 1.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "previous": {
+                                  "value": 0.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 1.0,
+                                  "ratio": null
+                                }
+                              }
+                            },
+                            {
+                              "ref": {
+                                "type": "route",
+                                "id": 40
+                              },
+                              "name": "preview.shop.test",
+                              "requests": {
+                                "current": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                },
+                                "change": null
+                              },
+                              "failed": {
+                                "current": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                },
+                                "change": null
+                              }
+                            }
+                          ],
+                          "more": false,
+                          "reasons": []
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/operations": {
       "get": {
         "operationId": "operation-list",
@@ -50975,6 +51413,22 @@
                 "type": "string"
               }
             }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "id"
+            ],
+            "properties": {
+              "type": {
+                "const": "route"
+              },
+              "id": {
+                "type": "integer"
+              }
+            }
           }
         ],
         "description": "The record that something is about, by the ID that its own read takes. A node is read by its name, and keeps this ID under any name."
@@ -51225,7 +51679,7 @@
         "properties": {
           "metric": {
             "type": "string",
-            "description": "Tokens are counted when their task ends. `operation_seconds` is the time from an Operation's creation to its end. `delivered_merges` are the merges matched to their first production deploy, which are no number of deploys, and `merge_to_production_seconds` is the time from the merge to the finish of that deploy. `cpu` and `memory` are shares from 0 to 1.",
+            "description": "Tokens are counted when their task ends. `operation_seconds` is the time from an Operation's creation to its end. `delivered_merges` are the merges matched to their first production deploy, which are no number of deploys, and `merge_to_production_seconds` is the time from the merge to the finish of that deploy. `cpu` and `memory` are shares from 0 to 1. `requests` are those to Routes, which only `GET /api/v1/insights/routes` has.",
             "enum": [
               "production_deploys",
               "delivered_merges",
@@ -51236,12 +51690,13 @@
               "tokens",
               "unattributed_tokens",
               "cpu",
-              "memory"
+              "memory",
+              "requests"
             ]
           },
           "group": {
             "type": "string",
-            "description": "The result, status, quantile (`p50`, `p95`), token type, or `matched`, `busy` and `used`."
+            "description": "The result, status, quantile (`p50`, `p95`), token type, or `matched`, `busy` and `used`. `requests` have `total`, and `failed` for the answers with a code from 500."
           },
           "estimated": {
             "const": true
@@ -51691,7 +52146,7 @@
           },
           "p50": {
             "$ref": "#/components/schemas/InsightsCompared",
-            "description": "The median of its seconds from creation to end. Null for a window that is not `complete`, and without access to the whole fleet."
+            "description": "The median of its seconds from creation to end. Of what was measured, when the window is `incomplete`. Null when nothing was, while the first scrape of an hour is all that is missing (`pending`), and without access to the whole fleet."
           },
           "p95": {
             "$ref": "#/components/schemas/InsightsCompared",
@@ -52134,6 +52589,175 @@
                 "type": "array",
                 "items": {
                   "$ref": "#/components/schemas/InsightsDisk"
+                }
+              }
+            }
+          }
+        }
+      },
+      "InsightsRoute": {
+        "type": "object",
+        "description": "The requests to one Route. The numbers are of the whole windows.",
+        "additionalProperties": false,
+        "required": [
+          "ref",
+          "name",
+          "requests",
+          "failed"
+        ],
+        "properties": {
+          "ref": {
+            "$ref": "#/components/schemas/InsightsReference",
+            "description": "The Route."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its domain now."
+          },
+          "requests": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "All requests."
+          },
+          "failed": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "Those with a failed answer."
+          }
+        }
+      },
+      "InsightsRoutes": {
+        "type": "object",
+        "description": "The requests to Routes in one period and in the one before it.",
+        "additionalProperties": false,
+        "required": [
+          "period",
+          "scope",
+          "start",
+          "end",
+          "step_seconds",
+          "buckets",
+          "last_partial",
+          "previous",
+          "sources",
+          "series",
+          "domains"
+        ],
+        "properties": {
+          "period": {
+            "type": "string",
+            "enum": [
+              "24h",
+              "7d",
+              "30d"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "description": "`fleet` with Hub access. `granted` is the Routes of the Instances that the caller can read, and the other Routes on its own node and on the nodes it has a grant to.",
+            "enum": [
+              "fleet",
+              "granted"
+            ]
+          },
+          "start": {
+            "type": "string",
+            "description": "Where the current window starts. Included, and a multiple of `step_seconds` in UTC.",
+            "format": "date-time"
+          },
+          "end": {
+            "type": "string",
+            "description": "The one time that everything here is about. Not included. The window ends here, also when its last bucket does not.",
+            "format": "date-time"
+          },
+          "step_seconds": {
+            "type": "integer",
+            "description": "The length of a bucket.",
+            "enum": [
+              3600,
+              10800,
+              86400
+            ]
+          },
+          "buckets": {
+            "type": "integer",
+            "description": "How many numbers each series has in each window.",
+            "enum": [
+              24,
+              56,
+              30
+            ]
+          },
+          "last_partial": {
+            "type": "boolean",
+            "description": "Whether the last bucket of both windows is shorter."
+          },
+          "previous": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "start",
+              "end"
+            ],
+            "properties": {
+              "start": {
+                "type": "string",
+                "description": "Included.",
+                "format": "date-time"
+              },
+              "end": {
+                "type": "string",
+                "description": "Not included.",
+                "format": "date-time"
+              }
+            },
+            "description": "The same window one period earlier, as far into its last bucket."
+          },
+          "sources": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "metrics"
+            ],
+            "properties": {
+              "metrics": {
+                "$ref": "#/components/schemas/InsightsSource"
+              }
+            }
+          },
+          "series": {
+            "type": "array",
+            "description": "The metric `requests` in its groups `total` and `failed`, over all Routes that the caller reaches. Empty when it reaches none.",
+            "items": {
+              "$ref": "#/components/schemas/InsightsSeries"
+            },
+            "maxItems": 2
+          },
+          "domains": {
+            "type": "object",
+            "description": "The Routes behind them.",
+            "additionalProperties": false,
+            "required": [
+              "found",
+              "more",
+              "reasons"
+            ],
+            "properties": {
+              "found": {
+                "type": "array",
+                "description": "Those with most failures in the current window first, then those with most requests, then the older ones. One that was not measured comes last.",
+                "items": {
+                  "$ref": "#/components/schemas/InsightsRoute"
+                },
+                "maxItems": 50
+              },
+              "more": {
+                "type": "boolean",
+                "description": "Whether the caller reaches more Routes."
+              },
+              "reasons": {
+                "type": "array",
+                "description": "Why the requests, the failures or both could not be read. Empty when they were, also when the caller reaches no Route.",
+                "items": {
+                  "$ref": "#/components/schemas/InsightsReason"
                 }
               }
             }

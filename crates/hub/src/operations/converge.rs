@@ -31,7 +31,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
-use orbit_hub_core::development_mail;
+use orbit_hub_core::{development_mail, operations::cluster_routes::RouteChanges};
 use orbit_proto::{
     action,
     firewall::PolicyMode,
@@ -917,6 +917,7 @@ async fn apply(
     settle_tools(&target.node, &work.met_tools).await?;
     if work.is_empty() && !websocket && rebind.is_empty() && mailpit.is_none() && !retired {
         if state.presence.is_online(&target.node) {
+            refresh_router(state, &target.node).await;
             out["vpn"] = crate::vpn::converge_node(state, &target.node, vpn_mode).await?;
         }
         out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
@@ -1044,9 +1045,31 @@ async fn apply(
         log_phase(action::TOOL_CONVERGE, start, &result);
         out["tools"] = result?;
     }
+    refresh_router(state, &target.node).await;
     out["vpn"] = crate::vpn::converge_node(state, &target.node, vpn_mode).await?;
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(out)
+}
+
+/// Sends `node` what a Router has to know of the Routes that it forwards, as a change of one of them does. After a release its agent can
+/// keep more of that than the one before did, and is the new one by now. A failure is on record for the next converge or Route change,
+/// and holds up nothing here.
+async fn refresh_router(state: &AppState, node: &str) {
+    let refreshed = async {
+        let cluster = db::clusters::for_member(node).await.map_err(db_err)?;
+        if cluster
+            .as_ref()
+            .and_then(db::clusters::Cluster::active_router)
+            != Some(node)
+        {
+            return Ok(());
+        }
+        RouteChanges::lock(state, [node]).await?.refresh().await
+    };
+    if let Err(error) = Box::pin(refreshed).await {
+        let error: JobError = error;
+        tracing::warn!(%node, %error, "the Cluster Router keeps its configuration for now");
+    }
 }
 
 /// The identity a Mac serves viewers under, for `service`.

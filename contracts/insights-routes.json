@@ -1,0 +1,111 @@
+{
+  "data": {
+    "period": "24h",
+    "scope": "granted",
+    "start": "2026-12-29T11:00:00Z",
+    "end": "2026-12-30T10:42:05Z",
+    "step_seconds": 3600,
+    "buckets": 24,
+    "last_partial": true,
+    "previous": {"start": "2026-12-28T11:00:00Z", "end": "2026-12-29T10:42:05Z"},
+    "sources": {"metrics": {"status": "partial", "reason": null, "observed_at": "2026-12-30T10:41:48Z"}},
+    "series": [
+      {
+        "metric": "requests",
+        "group": "total",
+        "estimated": true,
+        "current": {
+          "values": [31.0, 0.0, 14.0, 0.0, 0.0, 40.0, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0, 52.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 18.0, 0.0],
+          "value": 181.0,
+          "coverage": "incomplete",
+          "reasons": ["absent", "unknown_start"],
+          "incomplete": [
+            {"first": 0, "last": 13, "coverage": "incomplete", "reasons": ["absent"]},
+            {"first": 14, "last": 14, "coverage": "incomplete", "reasons": ["absent", "unknown_start"]},
+            {"first": 15, "last": 23, "coverage": "incomplete", "reasons": ["absent"]}
+          ]
+        },
+        "previous": {
+          "values": [0.0, 30.0, 0.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 45.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 25.0, 0.0, 0.0],
+          "value": 118.0,
+          "coverage": "incomplete",
+          "reasons": ["absent"],
+          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["absent"]}]
+        },
+        "change": {"difference": 70.9731, "ratio": 0.6015}
+      },
+      {
+        "metric": "requests",
+        "group": "failed",
+        "estimated": true,
+        "current": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 4.0,
+          "coverage": "incomplete",
+          "reasons": ["absent", "unknown_start"],
+          "incomplete": [
+            {"first": 0, "last": 13, "coverage": "incomplete", "reasons": ["absent"]},
+            {"first": 14, "last": 14, "coverage": "incomplete", "reasons": ["absent", "unknown_start"]},
+            {"first": 15, "last": 23, "coverage": "incomplete", "reasons": ["absent"]}
+          ]
+        },
+        "previous": {
+          "values": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 1.0,
+          "coverage": "incomplete",
+          "reasons": ["absent"],
+          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["absent"]}]
+        },
+        "change": {"difference": 3.1762, "ratio": 3.1762}
+      }
+    ],
+    "domains": {
+      "found": [
+        {
+          "ref": {"type": "route", "id": 31},
+          "name": "feature-a.shop.test",
+          "requests": {
+            "current": {"value": 40.0, "coverage": "incomplete", "reasons": ["absent", "unknown_start"]},
+            "previous": {"value": 18.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 23.762, "ratio": 1.3201}
+          },
+          "failed": {
+            "current": {"value": 3.0, "coverage": "incomplete", "reasons": ["absent", "unknown_start"]},
+            "previous": {"value": 1.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 2.1322, "ratio": 2.1322}
+          }
+        },
+        {
+          "ref": {"type": "route", "id": 12},
+          "name": "shop.example",
+          "requests": {
+            "current": {"value": 141.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 100.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 41.0, "ratio": 0.41}
+          },
+          "failed": {
+            "current": {"value": 1.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 1.0, "ratio": null}
+          }
+        },
+        {
+          "ref": {"type": "route", "id": 40},
+          "name": "preview.shop.test",
+          "requests": {
+            "current": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          },
+          "failed": {
+            "current": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          }
+        }
+      ],
+      "more": false,
+      "reasons": []
+    }
+  }
+}

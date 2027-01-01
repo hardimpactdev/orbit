@@ -402,6 +402,51 @@ async fn an_override_publishes_a_rejected_commit_with_its_reason_recorded(_app: 
     );
 }
 
+#[laravel::test(app = app)]
+async fn overriding_a_ci_repair_replaces_the_published_body(_app: Application) {
+    let task = manual().await;
+    published(&tasks::find(task).await.unwrap()).await;
+    let fake = fake("awake").await;
+    record_feedback(task, red_ci(&commit(HEAD))).await.unwrap();
+    step(&fake, task, json!({"action": "implement"}))
+        .await
+        .unwrap();
+    answer(task, &delivery_of(&sha(2))).await;
+    assert!(run_check(task).await.is_none());
+    step(&fake, task, json!({"action": "review"}))
+        .await
+        .unwrap();
+    answer(task, &changes_on(&sha(2), "Rename the helper.")).await;
+    assert!(
+        store::workflow(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .preserve_pr_body
+    );
+    step(
+        &fake,
+        task,
+        json!({"action": "publish", "override_reason": "The name is correct."}),
+    )
+    .await
+    .unwrap();
+    published_now(&fake, task, &sha(2)).await;
+    assert!(
+        fake.pull_text
+            .lock()
+            .unwrap()
+            .contains("published this commit over the findings")
+    );
+    assert!(
+        !store::workflow(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .preserve_pr_body
+    );
+}
+
 /// A missing Project command alone closes no gate. The outcome and the public text of an override carry the warning.
 #[laravel::test(app = app)]
 async fn an_unconfigured_check_opens_the_gates_with_its_warning(_app: Application) {
@@ -1129,6 +1174,7 @@ async fn a_published_task_wakes_and_pauses_for_red_ci_and_then_repairs_on_a_step
         .await
         .unwrap();
     assert!(fake.prompts.lock().unwrap()[0].contains("job `test` failed"));
+    *fake.pull_text.lock().unwrap() = "Edited on GitHub".into();
     // Feedback that arrives during the round waits until the repair is published, then opens the next gate.
     feedback_round(&host, &row).await;
     answer(task, &delivery_of(&sha(2))).await;
@@ -1142,6 +1188,14 @@ async fn a_published_task_wakes_and_pauses_for_red_ci_and_then_repairs_on_a_step
         .await
         .unwrap();
     published_now(&fake, task, &sha(2)).await;
+    assert_eq!(*fake.pull_text.lock().unwrap(), "Edited on GitHub");
+    assert!(
+        !store::workflow(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .preserve_pr_body
+    );
     let shown = tasks::show(task).await.unwrap();
     assert_eq!(shown["manual_gate"], "post_publish_attention");
     assert!(
@@ -1736,6 +1790,8 @@ async fn a_green_rerun_restores_a_commit_published_over_its_review(_app: Applica
     record_feedback(task, red_ci(&sha(1))).await.unwrap();
     assert_eq!(gate_of(task).await, "post_publish_attention");
     assert!(recovers(task, &sha(1)).await);
+    let restored = store::workflow(task).await.unwrap().unwrap();
+    assert!(!restored.preserve_pr_body);
     assert_eq!(gate_of(task).await, Value::Null);
     assert!(repair_allows_merge(task, &sha(1)).await.unwrap());
     assert_eq!(

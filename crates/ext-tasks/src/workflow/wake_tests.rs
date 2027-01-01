@@ -1394,7 +1394,9 @@ impl Host for Fake {
             if let Some(refusal) = self.publish_refusal.lock().unwrap().clone() {
                 return Err(refusal);
             }
-            *self.pull_text.lock().unwrap() = review.body;
+            if review.pull_request.is_none() || !review.preserve_body {
+                *self.pull_text.lock().unwrap() = review.body;
+            }
             Ok(PublishedPullRequest {
                 pull_request: TaskPullRequest {
                     number: 7,
@@ -1744,6 +1746,14 @@ impl Host for Fake {
         query: &'a orbit_extension::dashboard::Query,
     ) -> BoxFuture<'a, HostResult<orbit_extension::dashboard::Reply>> {
         unreachable!("metrics_dashboard")
+    }
+
+    fn metrics_routes<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_extension::dashboard::routes::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::dashboard::routes::Reply>> {
+        unreachable!("metrics_routes")
     }
 
     fn metrics_task_facts<'a>(

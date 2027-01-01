@@ -20,7 +20,9 @@ use orbit_extension::{
     live::PendingEvent,
     task_groups::TaskEnd,
 };
-use orbit_proto::dashboard::{Access, Query, Reach, Reason, Reply, Scope};
+use orbit_proto::dashboard::{
+    Access, Query, Reach, Reason, Reply, Scope, routes as routes_insight,
+};
 use orbit_proto::instance::AgentHomeFile;
 use orbit_proto::instance_check::{Check, Checked, Commit};
 use orbit_proto::rpc::{Answer, Call, CallError};
@@ -476,12 +478,12 @@ async fn node_called(id: &str) -> HostResult<Option<String>> {
 
 /// The answer of the node with the identity `node_id` to one call about the Tasks report.
 async fn task_insights<C: Call>(state: &AppState, node_id: &str, call: &C) -> HostResult<C::Reply> {
-    metrics_answer(state, node_id, call, || Unavailable::Node.refusal()).await
+    metrics_answer_or(state, node_id, call, || Unavailable::Node.refusal()).await
 }
 
 /// The answer of that node to one call about the public advisories.
 async fn advisories<C: Call>(state: &AppState, node_id: &str, call: &C) -> HostResult<C::Reply> {
-    metrics_answer(state, node_id, call, || {
+    metrics_answer_or(state, node_id, call, || {
         Refusal::new(
             502,
             "dependencies.advisories_unavailable",
@@ -493,7 +495,7 @@ async fn advisories<C: Call>(state: &AppState, node_id: &str, call: &C) -> HostR
 
 /// The answer of the node with the identity `node_id` that runs Metrics to `call`, or `refusal`. The log names the code of a
 /// failure and nothing else that the node said.
-async fn metrics_answer<C: Call>(
+async fn metrics_answer_or<C: Call>(
     state: &AppState,
     node_id: &str,
     call: &C,
@@ -555,6 +557,40 @@ async fn scan_dependencies(
             };
             Refusal::new(status, code, detail.to_owned())
         })
+}
+
+/// The answer of the node with the identity `node_id` to one question that its Metrics answers, unless `fault` finds that it is none,
+/// or why there is none. An agent that does not know the question yet refuses it, which is no answer either.
+async fn metrics_answer<C: Call>(
+    state: &AppState,
+    node_id: &str,
+    query: &C,
+    fault: fn(&C::Reply, &C) -> Option<Reason>,
+) -> HostResult<Result<C::Reply, Reason>> {
+    outside_transaction()?;
+    let gap = |reason| {
+        tracing::warn!(kind = C::KIND, ?reason, "the Metrics node gave no answer");
+        Ok(Err(reason))
+    };
+    let Some(node) = node_called(node_id).await? else {
+        return gap(Reason::Unavailable);
+    };
+    let callee = Callee::find(state, &node).await.map_err(db_error)?;
+    let Some(callee) = callee else {
+        return gap(Reason::Unavailable);
+    };
+    let retry = crate::operations::call_retry_window(state, &node)
+        .await
+        .map_err(db_error)?;
+    let wait = crate::operations::call_timeout(C::KIND);
+    match callee.answer(state, query, wait, retry).await {
+        Ok(Answer::Ok(reply)) => match fault(&reply, query) {
+            None => Ok(Ok(reply)),
+            Some(reason) => gap(reason),
+        },
+        Err(CallError::TimedOut) => gap(Reason::TimedOut),
+        Ok(Answer::Error(_)) | Err(_) => gap(Reason::Unavailable),
+    }
 }
 
 pub fn outside_transaction() -> HostResult<()> {
@@ -1936,30 +1972,20 @@ impl<S: Resources> Host for HubHost<S> {
         query: &'a Query,
     ) -> BoxFuture<'a, HostResult<Reply>> {
         Box::pin(async move {
-            outside_transaction()?;
-            let gap = |reason| {
-                tracing::warn!(?reason, "the Dashboard question got no answer");
-                Ok(Reply::gap(query, reason))
-            };
-            let Some(node) = node_called(node_id).await? else {
-                return gap(Reason::Unavailable);
-            };
-            let callee = Callee::find(&self.state, &node).await.map_err(db_error)?;
-            let Some(callee) = callee else {
-                return gap(Reason::Unavailable);
-            };
-            let retry = crate::operations::call_retry_window(&self.state, &node)
-                .await
-                .map_err(db_error)?;
-            let wait = crate::operations::call_timeout(<Query as Call>::KIND);
-            match callee.answer(&self.state, query, wait, retry).await {
-                Ok(Answer::Ok(reply)) => match reply.fault(query) {
-                    None => Ok(reply),
-                    Some(reason) => gap(reason),
-                },
-                Err(CallError::TimedOut) => gap(Reason::TimedOut),
-                Ok(Answer::Error(_)) | Err(_) => gap(Reason::Unavailable),
-            }
+            let answer = metrics_answer(&self.state, node_id, query, Reply::fault).await?;
+            Ok(answer.unwrap_or_else(|reason| Reply::gap(query, reason)))
+        })
+    }
+
+    fn metrics_routes<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a routes_insight::Query,
+    ) -> BoxFuture<'a, HostResult<routes_insight::Reply>> {
+        Box::pin(async move {
+            let fault = routes_insight::Reply::fault;
+            let answer = metrics_answer(&self.state, node_id, query, fault).await?;
+            Ok(answer.unwrap_or_else(|reason| routes_insight::Reply::gap(query, reason)))
         })
     }
 

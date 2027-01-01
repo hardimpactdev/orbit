@@ -375,10 +375,13 @@ async fn conflicted_draft_wake_rechecks_a_retried_publication_without_an_event(_
     assert_eq!((round.head, round.base), (head, next.base_tip));
 }
 
-/// The push of a round's checked commit landed, but GitHub failed the edit of the pull request's text. Resolve conflicts
-/// gives the pull request the text of that delivery before it counts as published and the review starts, also while the
-/// task sleeps.
-async fn recovered_text(assumptions: &[&str]) -> String {
+enum StoredRound {
+    Legacy,
+    Current,
+}
+
+/// The push landed but publication failed. Retry the pull request step while the task sleeps.
+async fn recovered_text(assumptions: &[&str], stored: StoredRound) -> String {
     use crate::workflow::{review_guard_tests as reviews, tests};
 
     let task = published_for_a_round().await.id;
@@ -386,6 +389,17 @@ async fn recovered_text(assumptions: &[&str]) -> String {
     let queue = github(Vec::new(), live(Some(false), BASE)).await;
     assert_eq!(event(&fake, task).await, ConflictCheck::Started);
     fake.settle(fake.operation_inputs()[0].0).await.unwrap();
+    if matches!(stored, StoredRound::Legacy) {
+        // A round stored before publication tracked body preservation still updates the description.
+        let mut state = json!(store::workflow(task).await.unwrap().unwrap());
+        assert_eq!(
+            state.as_object_mut().unwrap().remove("preserve_pr_body"),
+            Some(json!(true))
+        );
+        store::save(task, &serde_json::from_value(state).unwrap())
+            .await
+            .unwrap();
+    }
     let old = "Reversible assumptions of this delivery:\n\n    Sorted by name.";
     *fake.pull_text.lock().unwrap() = old.into();
 
@@ -409,7 +423,7 @@ async fn recovered_text(assumptions: &[&str]) -> String {
     *queue.live.lock().unwrap() = Some(pushed);
     *fake.power.lock().unwrap() = "asleep";
 
-    // While GitHub still fails the edit, nothing counts as published and no review starts.
+    // While GitHub still refuses publication, nothing counts as published and no review starts.
     conflict::request(fake.host(), task).await.unwrap();
     let retry = fake.operation_inputs().last().unwrap().0;
     assert_eq!(
@@ -445,8 +459,25 @@ async fn recovered_text(assumptions: &[&str]) -> String {
 }
 
 #[laravel::test(app = app)]
-async fn a_recovered_push_replaces_the_assumptions_on_the_pull_request(_app: Application) {
-    let text = Box::pin(recovered_text(&["Kept the order of main."])).await;
+async fn a_recovered_conflict_push_preserves_the_approved_description(_app: Application) {
+    let text = Box::pin(recovered_text(
+        &["Kept the order of main."],
+        StoredRound::Current,
+    ))
+    .await;
+    assert_eq!(
+        text,
+        "Reversible assumptions of this delivery:\n\n    Sorted by name."
+    );
+}
+
+#[laravel::test(app = app)]
+async fn a_recovered_legacy_push_replaces_the_assumptions_on_the_pull_request(_app: Application) {
+    let text = Box::pin(recovered_text(
+        &["Kept the order of main."],
+        StoredRound::Legacy,
+    ))
+    .await;
     assert!(text.contains(sha_text().as_str()), "{text}");
     assert!(
         text.ends_with("Reversible assumptions of this delivery:\n\n    Kept the order of main."),
@@ -456,8 +487,8 @@ async fn a_recovered_push_replaces_the_assumptions_on_the_pull_request(_app: App
 }
 
 #[laravel::test(app = app)]
-async fn a_recovered_push_without_assumptions_removes_the_section(_app: Application) {
-    let text = Box::pin(recovered_text(&[])).await;
+async fn a_recovered_legacy_push_without_assumptions_removes_the_section(_app: Application) {
+    let text = Box::pin(recovered_text(&[], StoredRound::Legacy)).await;
     assert!(text.contains(sha_text().as_str()), "{text}");
     assert!(!text.contains("assumptions"), "{text}");
 }
@@ -685,6 +716,7 @@ async fn conflict_on_approved_draft_awaiting_ci_preserves_prior_approved_scope(_
     .unwrap();
     let in_conflict = store::workflow(task).await.unwrap().unwrap();
     assert!(in_conflict.conflict_prior_approved);
+    assert!(!in_conflict.preserve_pr_body);
     assert_eq!(
         in_conflict.conflict_scope(),
         context::ConflictScope::PriorApproved
@@ -692,8 +724,10 @@ async fn conflict_on_approved_draft_awaiting_ci_preserves_prior_approved_scope(_
     assert_eq!(in_conflict.reviewed_endpoint(), Some(&head));
 
     // After the merge commit passes checks, the reviewer receives `repair = Some(head)` and narrow repair guidance.
+    // Because the draft was never promoted to Ready, its pending body still updates to the new commit.
     reviews::deliver(task, "deliver-merge", &merged).await;
     assert!(reviews::run_check(task).await.is_none());
+    assert!(!publication(task).await.unwrap().unwrap().preserve_body);
     tasks::transaction(crate::workflow::published(task, &merged))
         .await
         .unwrap();
@@ -784,6 +818,7 @@ async fn conflict_on_approved_draft_awaiting_ci_preserves_prior_approved_scope(_
     .unwrap();
     let after_carried = store::workflow(task).await.unwrap().unwrap();
     assert!(after_carried.conflict_prior_approved);
+    assert!(!after_carried.preserve_pr_body);
     assert_eq!(
         after_carried.conflict_scope(),
         context::ConflictScope::PriorApproved
@@ -838,6 +873,7 @@ async fn conflict_on_approved_draft_awaiting_ci_preserves_prior_approved_scope(_
     .unwrap();
     let after_rejected = store::workflow(task).await.unwrap().unwrap();
     assert!(!after_rejected.conflict_prior_approved);
+    assert!(!after_rejected.preserve_pr_body);
     assert_eq!(
         after_rejected.conflict_scope(),
         context::ConflictScope::Draft
@@ -904,6 +940,7 @@ async fn post_merge_repairs_omit_conflict_instruction_while_pre_merge_and_ancest
     .unwrap();
     let initial_wf = store::workflow(task).await.unwrap().unwrap();
     assert!(!initial_wf.conflict_merged);
+    assert!(initial_wf.preserve_pr_body);
     assert!(
         reviews::implementer_prompt(task)
             .await
@@ -965,6 +1002,8 @@ async fn post_merge_repairs_omit_conflict_instruction_while_pre_merge_and_ancest
     let wf = store::workflow(task).await.unwrap().unwrap();
     assert_round_pinned(&wf);
     assert!(wf.conflict_merged);
+    assert!(!wf.conflict_prior_approved);
+    assert!(wf.preserve_pr_body);
     let repair_prompt = reviews::implementer_prompt(task).await;
     assert!(
         !repair_prompt.contains("GitHub confirmed a merge conflict"),
@@ -1039,13 +1078,15 @@ async fn post_merge_repairs_omit_conflict_instruction_while_pre_merge_and_ancest
     assert!(settle_output(final_merge.clone(), 0, "ok").await.is_none());
     let approved = reviews::approve_resolved(&final_merge, &["F1"]);
     reviews::review(task, "review-final-merge", &approved).await;
-    tasks::transaction(finish_merge_round(task, &final_merge))
+    assert!(publication(task).await.unwrap().unwrap().preserve_body);
+    tasks::transaction(crate::workflow::published(task, &final_merge))
         .await
         .unwrap();
     let finished = store::workflow(task).await.unwrap().unwrap();
     assert!(finished.merge_round.is_none());
     assert!(!finished.conflict_prior_approved);
     assert!(!finished.conflict_merged);
+    assert!(!finished.preserve_pr_body);
 }
 
 /// Starts a `PriorApproved` conflict round on `HEAD` against `BASE` and renames the fixture's initial approval
@@ -1142,6 +1183,7 @@ async fn interactive_feedback_fixup_during_prior_approved_conflict_round_clears_
     let after_fixup = store::workflow(task).await.unwrap().unwrap();
     assert!(after_fixup.merge_round.is_some());
     assert!(!after_fixup.conflict_prior_approved);
+    assert!(!after_fixup.preserve_pr_body);
     assert!(after_fixup.conflict_merged);
     assert_eq!(after_fixup.conflict_scope(), context::ConflictScope::Draft);
     assert_eq!(after_fixup.reviewed_endpoint(), None);
@@ -1361,6 +1403,7 @@ async fn post_merge_ci_repair_on_approved_conflict_merge_scopes_review_to_approv
     assert!(after_join.merge_round.is_some());
     assert!(after_join.conflict_merged);
     assert!(!after_join.conflict_prior_approved);
+    assert!(after_join.preserve_pr_body);
     assert_eq!(after_join.conflict_scope(), context::ConflictScope::Draft);
     assert_eq!(after_join.reviewed_endpoint(), Some(&merged));
     let impl_prompt = reviews::implementer_prompt(task).await;
@@ -1373,10 +1416,12 @@ async fn post_merge_ci_repair_on_approved_conflict_merge_scopes_review_to_approv
         "{impl_prompt}"
     );
 
-    // CI repair commit passes checks and publishes -> reviewer gets `repair = Some(merged)` and CI-fix scope.
+    // CI repair commit passes checks and publishes -> reviewer gets `repair = Some(merged)` and CI-fix scope,
+    // and keeps preserving the already-published pull request body on the draft push.
     let ci_fix = reviews::sha(3);
     reviews::deliver(task, "deliver-ci-fix", &ci_fix).await;
     assert!(reviews::run_check(task).await.is_none());
+    assert!(publication(task).await.unwrap().unwrap().preserve_body);
     let (reviewer, _, initial_prompt) = reviews::reviewer_turn(task).await;
     reviews::publish(task, &ci_fix).await;
     resume(&host, task).await.unwrap();
@@ -1438,4 +1483,121 @@ async fn post_merge_ci_repair_on_approved_conflict_merge_scopes_review_to_approv
     resume(&host, task).await.unwrap();
     let rebuilt_scopes = fake.review_scopes.lock().unwrap().last().unwrap().clone();
     assert_eq!(rebuilt_scopes, scopes);
+}
+
+/// A pull request that already reached Ready preserves its description across conflict and CI maintenance,
+/// including `join` (exhausted-budget branch) and `assign_ci`.
+#[laravel::test(app = app)]
+async fn ready_pr_maintenance_preserves_body_across_exhausted_join_and_assign_ci(
+    _app: Application,
+) {
+    use crate::workflow::review_guard_tests as reviews;
+
+    let (task, _fake, host) =
+        start_prior_approved_conflict_round(crate::model::TaskMode::Autopilot).await;
+    let ready_conflict = store::workflow(task).await.unwrap().unwrap();
+    assert!(ready_conflict.preserve_pr_body);
+
+    let merged = reviews::sha(2);
+    reviews::deliver(task, "deliver-ready-merge", &merged).await;
+    assert!(reviews::run_check(task).await.is_none());
+    assert!(publication(task).await.unwrap().unwrap().preserve_body);
+    reviews::publish(task, &merged).await;
+    resume(&host, task).await.unwrap();
+    reviews::answer(task, &reviews::approval_of(&merged)).await;
+
+    // Exhaust the automated CI repair budget so `join` takes the held branch.
+    for prior in [reviews::sha(0xe1), reviews::sha(0xe2)] {
+        let source = FeedbackSource::Checks(prior).key();
+        feedback::append(task, &source, "prior failure")
+            .await
+            .unwrap();
+        feedback::complete(task, &source).await.unwrap();
+        feedback::charge(task, &source, feedback::CiCharge::Draft)
+            .await
+            .unwrap();
+    }
+    observe_ci(task, &merged, CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        !tasks::transaction(join(task, &merged, Some("exhausted ci failure")))
+            .await
+            .unwrap()
+    );
+    let after_exhausted = store::workflow(task).await.unwrap().unwrap();
+    assert!(after_exhausted.review.held);
+    assert!(after_exhausted.preserve_pr_body);
+
+    // `assign_ci` on a draft inside a Ready-PR maintenance round also preserves `preserve_pr_body`.
+    let assigned = reviews::sha(3);
+    assert!(reviews::start(task).await);
+    reviews::deliver(task, "deliver-assigned", &assigned).await;
+    assert!(reviews::run_check(task).await.is_none());
+    reviews::publish(task, &assigned).await;
+    resume(&host, task).await.unwrap();
+    reviews::answer(task, &reviews::approval_of(&assigned)).await;
+    let group = tasks::find(task).await.unwrap();
+    let mut wf = store::workflow(task).await.unwrap().unwrap();
+    assert!(wf.preserve_pr_body);
+    assign_ci(&group, &mut wf, assigned, None).await.unwrap();
+    assert!(wf.preserve_pr_body);
+}
+
+/// An unpromoted autopilot draft (never Ready) keeps `preserve_pr_body = false` across `join` and `assign_ci`
+/// so its pending draft text updates to each new commit.
+#[laravel::test(app = app)]
+async fn unpromoted_draft_ci_repairs_keep_updating_pending_body(_app: Application) {
+    use crate::workflow::review_guard_tests as reviews;
+
+    let draft_group = task_with_instance().await;
+    let draft_task = draft_group.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let initial = queue(&draft_group, Role::Implementer, None, "Implement.")
+        .await
+        .unwrap();
+    store::save(draft_task, &initial).await.unwrap();
+    let first = reviews::sha(11);
+    reviews::deliver(draft_task, "deliver-draft-1", &first).await;
+    assert!(reviews::run_check(draft_task).await.is_none());
+    reviews::publish(draft_task, &first).await;
+    resume(&host, draft_task).await.unwrap();
+    reviews::answer(draft_task, &reviews::approval_of(&first)).await;
+    observe_ci(draft_task, &first, CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        tasks::transaction(join(draft_task, &first, Some("draft ci red")))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store::workflow(draft_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .preserve_pr_body
+    );
+
+    let second = reviews::sha(12);
+    reviews::deliver(draft_task, "deliver-draft-2", &second).await;
+    assert!(reviews::run_check(draft_task).await.is_none());
+    assert!(
+        !publication(draft_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .preserve_body
+    );
+    reviews::publish(draft_task, &second).await;
+    resume(&host, draft_task).await.unwrap();
+    reviews::answer(draft_task, &reviews::approval_of(&second)).await;
+    let draft_group = tasks::find(draft_task).await.unwrap();
+    let mut draft_wf = store::workflow(draft_task).await.unwrap().unwrap();
+    assert!(!draft_wf.preserve_pr_body);
+    assign_ci(&draft_group, &mut draft_wf, second, None)
+        .await
+        .unwrap();
+    assert!(!draft_wf.preserve_pr_body);
 }

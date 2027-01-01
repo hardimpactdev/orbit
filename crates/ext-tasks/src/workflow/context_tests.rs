@@ -83,6 +83,87 @@ async fn instance(task: i64) {
         .unwrap();
 }
 
+#[test]
+fn latest_blocking_evidence_reaches_only_the_implementer_and_redacted_stop_message() {
+    let first: Review = serde_json::from_value(blocked(
+        &sha(1),
+        &[],
+        &[
+            blocker("F1", "Totals are wrong."),
+            blocker("F2", "Empty carts crash."),
+        ],
+    ))
+    .unwrap();
+    let mut history = History::default();
+    history.record(1, &first);
+    let legacy = json!(history);
+    assert!(legacy["rounds"][0].get("still_blocking").is_none());
+    assert!(!findings_prompt(&sha(1), history.open(&first), &history).contains("Latest review"));
+    history = serde_json::from_value(legacy).unwrap();
+
+    let mut repair = blocked(
+        &sha(2),
+        &[("F1", "resolved"), ("F2", "still_blocking")],
+        &[guard::regression("F3", "Coupons are ignored.")],
+    );
+    let evidence = "Cart::load still panics at src/cart.rs:57. Bearer synthetic-value";
+    repair["finding_outcomes"][1]["evidence"] = json!(evidence);
+    let repair: Review = serde_json::from_value(repair).unwrap();
+    history.reconcile(2, &repair);
+    let saved = json!(history);
+    assert_eq!(
+        saved["rounds"][1]["still_blocking"],
+        json!({"F2": evidence})
+    );
+    history = serde_json::from_value(saved).unwrap();
+    let prompt = findings_prompt(&sha(2), history.open(&repair), &history);
+    assert!(!prompt.contains("Totals are wrong."));
+    assert_eq!(prompt.matches("Latest review").count(), 1);
+    assert!(
+        prompt.contains(
+            "  Resolved when: Empty carts crash. no longer happens.\n  Latest review (still_blocking): Cart::load still panics at src/cart.rs:57."
+        ),
+        "{prompt}"
+    );
+    assert!(prompt.contains("[REDACTED]\n- F3 [regression]"), "{prompt}");
+    assert!(!prompt.contains("synthetic-value"), "{prompt}");
+    let reviewer = unresolved_of(&history);
+    assert!(reviewer.contains("Empty carts crash.") && reviewer.contains("Coupons are ignored."));
+    assert!(!reviewer.contains("Cart::load"));
+    for stop in [history::Stop::Limit, history::Stop::NotConverging] {
+        let message = stopped_message(&history, stop);
+        assert!(
+            message.contains("Latest review (still_blocking): Cart::load"),
+            "{message}"
+        );
+        assert!(!message.contains("synthetic-value"));
+    }
+    history.begin_loop();
+    let restarted = findings_prompt(&sha(2), history.open(&repair), &history);
+    assert!(
+        restarted
+            .contains("Latest review (still_blocking): Cart::load still panics at src/cart.rs:57."),
+        "{restarted}"
+    );
+    assert!(!restarted.contains("synthetic-value"), "{restarted}");
+
+    let mut latest = blocked(
+        &sha(3),
+        &[("F2", "still_blocking"), ("F3", "still_blocking")],
+        &[],
+    );
+    latest["finding_outcomes"][0]["evidence"] = json!("Cart::parse now panics.");
+    latest["finding_outcomes"][1]["evidence"] = json!("The early return remains.");
+    let latest: Review = serde_json::from_value(latest).unwrap();
+    history.record(3, &latest.settle(&history.inventory()).unwrap());
+    let updated = stopped_message(&history, history::Stop::NotConverging);
+    assert!(!updated.contains("Cart::load"));
+    assert!(updated.contains("Cart::parse now panics."));
+    assert!(updated.contains(
+        "Failure: Coupons are ignored.\n  Latest review (still_blocking): The early return remains."
+    ));
+}
+
 /// The history after one blocking review of [`REJECTED`].
 fn reviewed_once(description: &str) -> History {
     let review: Review = serde_json::from_value(json!({
@@ -770,7 +851,7 @@ fn policy(prompt: &str) -> &str {
     assert_eq!(prompt.matches("Project policy v1").count(), 1);
     let (digest, rules) = block.split_once(")\n").unwrap();
     assert_eq!(digest, format!("{:x}", Sha256::digest(rules.as_bytes())));
-    assert!(prompt.len() - prompt.find("Project policy").unwrap() <= 4096);
+    assert!(prompt.len() - prompt.find("Project policy").unwrap() < 4096);
     for rule in [
         "checked-out task branch",
         "Never create, rename or switch branches and never push",
@@ -1516,6 +1597,47 @@ async fn an_incomplete_inventory_needs_attention_without_a_review(_app: Applicat
 const ORBIT_PROOF: &str =
     "- Acceptance proof: the brief's Proof section and each objective's verify_note define it.";
 
+#[laravel::test(app = app)]
+async fn narrow_reviews_ask_for_whole_task_pull_request_text(_app: Application) {
+    project().await;
+    let group = task(None, "Fix checkout", None).await;
+    let round = MergeRound {
+        head: commit(FIRST),
+        base: commit(BASE),
+        base_branch: "main".into(),
+    };
+    let rejected = commit(REJECTED);
+    for (merge, scope, reviewed, prior) in [
+        (None, context::ConflictScope::Draft, Some(&rejected), None),
+        (None, context::ConflictScope::Draft, None, Some(&round.head)),
+        (
+            Some(&round),
+            context::ConflictScope::PriorApproved,
+            None,
+            None,
+        ),
+        (Some(&round), context::ConflictScope::Draft, None, None),
+    ] {
+        let instruction = review_instruction(
+            group.id,
+            &commit(CANDIDATE),
+            merge,
+            scope,
+            reviewed,
+            prior,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            instruction
+                .contains("write the receipt's title and body for the whole task's pull request"),
+            "{instruction}"
+        );
+        assert!(instruction.contains("read scope task if needed"));
+    }
+}
+
 /// The reviewer's facts for each scope a review can have, with the longest rules that scope combines.
 fn review_scopes() -> Vec<(&'static str, Facts)> {
     let facts = || Facts {
@@ -1533,6 +1655,14 @@ fn review_scopes() -> Vec<(&'static str, Facts)> {
     };
     vec![
         ("- First review:", facts()),
+        (
+            "- Repair review:",
+            Facts {
+                reviewed: Some(commit(REJECTED)),
+                unresolved: String::new(),
+                ..facts()
+            },
+        ),
         (
             "- Repair review:",
             Facts {
@@ -1597,6 +1727,8 @@ fn acceptance_proof_decides_what_blocks_an_orbit_review_in_every_scope() {
                     "Inspect all pages of the diff",
                     "No shell, writes or delegation",
                     "for the exact reviewed commit and handoff",
+                    "On approved, title and body become the pull request title and description for the whole task.",
+                    "Never limit them to repairs, resolved findings, CI fixes or conflicts. Read scope task if needed.",
                     "a security hole",
                     "or a regression against the base commit",
                     "optional test variants, or style",
@@ -1616,6 +1748,7 @@ fn acceptance_proof_decides_what_blocks_an_orbit_review_in_every_scope() {
                 ] {
                     assert_eq!(rules.contains(proof), orbit, "{scope}: {proof}\n{rules}");
                 }
+                assert_eq!(rules.trim_end().ends_with(UNRELATED_DEFECTS), orbit);
                 // The general exemption of missing tests must not contradict the proof rule.
                 assert_eq!(
                     rules.contains("a missing test for correct code"),
@@ -1713,6 +1846,25 @@ fn acceptance_proof_in_the_installed_skill_defers_to_the_prompt_policy() {
     ] {
         assert!(section.contains(expected), "{expected}\n{section}");
     }
+}
+
+#[test]
+fn the_installed_skill_requires_whole_task_text_for_narrow_approvals() {
+    let files = crate::lifecycle::receipt_files();
+    let skill = files
+        .iter()
+        .find(|file| file.path == ".orbit/receipt/SKILL.md")
+        .unwrap();
+    let text = skill
+        .content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("Both must describe the full task change across the whole pull request.")
+    );
+    assert!(text.contains("On repair reviews, conflict reviews and CI fixes after approval, never narrow either field to the repair, resolved finding IDs, conflict resolution or latest commit."));
+    assert!(text.contains("Read the full diff with `scope: task` if needed."));
 }
 
 /// The skill keeps a report beside the verdict apart from what the change caused.

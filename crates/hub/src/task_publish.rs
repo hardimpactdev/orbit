@@ -505,6 +505,7 @@ pub(crate) async fn publish_run(
         }
         let review = ReviewedPullRequest {
             draft: false,
+            preserve_body: false,
             commit: head.clone(),
             title: run.title.clone(),
             body: run.body.clone(),

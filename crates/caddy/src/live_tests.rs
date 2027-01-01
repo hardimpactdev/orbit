@@ -1051,10 +1051,12 @@ async fn cluster_router_proxies_only_its_member_names_under_the_imported_root() 
                 Proxy {
                     domain: "shop.prod".into(),
                     upstream: format!("127.0.0.1:{}", old.caddy.base().https_port),
+                    route: None,
                 },
                 Proxy {
                     domain: "local.orbit".into(),
                     upstream: format!("127.0.0.1:{}", old.caddy.base().https_port),
+                    route: None,
                 },
             ],
             direct_clients: vec![],
@@ -1322,6 +1324,7 @@ async fn public_production_proxy_preserves_public_forwarded_host_through_member(
                 proxies: vec![Proxy {
                     domain: "shop-alt.prod".into(),
                     upstream: format!("127.0.0.1:{}", member.caddy.base().https_port),
+                    route: None,
                 }],
                 direct_clients: vec![],
             }),
@@ -1516,6 +1519,7 @@ async fn a_router_brings_a_site_only_visitors_from_its_own_networks() {
     let proxy = |domain: &str| Proxy {
         domain: domain.into(),
         upstream: format!("{lan}:{}", holder.caddy.base().https_port),
+        route: None,
     };
     router
         .caddy
