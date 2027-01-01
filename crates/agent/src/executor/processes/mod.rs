@@ -28,7 +28,11 @@ pub mod unit;
 
 use orbit_proto::ActionError;
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Mutex, PoisonError},
+};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -46,7 +50,7 @@ use unit::{
 };
 
 /// Where systemd reads units the agent writes, on the node and in a container.
-const UNITS: &str = "/etc/systemd/system";
+pub const UNITS: &str = "/etc/systemd/system";
 
 /// The most lines and bytes one `process.logs` read returns.
 pub const MAX_LOG_LINES: u32 = 1000;
@@ -886,32 +890,69 @@ fn install_definitions<P: Programs, F: Files>(
     Ok(json!({"installed": installed, "removed": removed}))
 }
 
+/// The Process that `name` is the unit (without `.service`) or the container of, `<prefix>-process-<id>-<name>`.
+pub fn process_of(prefix: &str, name: &str) -> Option<u64> {
+    let rest = name.strip_prefix(prefix)?.strip_prefix("-process-")?;
+    let (id, name) = rest.split_once('-')?;
+    let id = id.parse().ok().filter(|id| *id > 0)?;
+    orbit_proto::is_process_name(name).then_some(id)
+}
+
+/// The Processes that a `process.*` order changes now.
+static CHANGING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Holds a Process in [`changing`] while an order changes it.
+pub struct Change(u64);
+
+impl Change {
+    /// The Process that an order of `kind` with `params` changes, if it changes one.
+    pub fn of(kind: &str, params: &Value) -> Option<Self> {
+        let id = params["process_id"].as_u64()?;
+        kind.starts_with("process.").then(|| {
+            CHANGING
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(id);
+            Self(id)
+        })
+    }
+}
+
+impl Drop for Change {
+    fn drop(&mut self) {
+        let mut held = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = held.iter().position(|id| *id == self.0) {
+            held.swap_remove(at);
+        }
+    }
+}
+
+/// The Processes that an order changes now: one that is down just then did not end by itself.
+pub fn changing() -> Vec<u64> {
+    CHANGING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 /// The Process units the system holds, with the id their marker names. A unit without a marker
 /// that matches its name is not Orbit's and stays.
 fn installed_units<P: Programs, F: Files>(
     node: &mut Node<P, F>,
 ) -> Result<Vec<(u64, String)>, ProcessError> {
     let units = node.units.clone();
-    let prefix = format!("{}-process-", node.prefix);
     let names = node
         .files
         .list(&units)
         .map_err(|e| converge_failed("list-units".into(), Output::io(&e)))?;
     let mut found = Vec::new();
     for name in names {
-        let Some((id, process_name)) = name
-            .strip_prefix(&prefix)
-            .and_then(|rest| rest.strip_suffix(".service"))
-            .and_then(|rest| rest.split_once('-'))
+        let Some(id) = name
+            .strip_suffix(".service")
+            .and_then(|name| process_of(&node.prefix, name))
         else {
             continue;
         };
-        let Some(id) = id.parse::<u64>().ok().filter(|id| *id > 0) else {
-            continue;
-        };
-        if !orbit_proto::is_process_name(process_name) {
-            continue;
-        }
         let text = node
             .files
             .read(&units.join(&name))

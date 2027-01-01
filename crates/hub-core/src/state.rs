@@ -502,6 +502,8 @@ pub struct AppState {
     pub nats_keys: Arc<nats_auth::Keys>,
     /// Each node's live presence (from NATS connection advisories and the message bus) and admitted agent facts (from `NodeState.agent`).
     pub presence: presence::Presence,
+    /// What each node saw of its Processes.
+    pub process_states: crate::process_states::ProcessStates,
     /// Who each node is on NATS, as far as the Hub holds it in memory.
     pub wires: Arc<crate::node_wire::Wires>,
     pub catalog_ready: crate::conn_relay::catalog::Readiness,
@@ -658,6 +660,7 @@ impl AppState {
             operation_runs: Arc::default(),
             bootstrap: Arc::new(ssh),
             presence: presence::Presence::default(),
+            process_states: Default::default(),
             catalog_ready: Default::default(),
             wires: Default::default(),
             nats_connection,
@@ -738,6 +741,7 @@ impl AppState {
                     .expect("a valid test seed"),
             ),
             presence: presence::Presence::default(),
+            process_states: Default::default(),
             catalog_ready: Default::default(),
             wires: Default::default(),
             nats_connection: Arc::new(tokio::sync::watch::Sender::new((0_u64, false))),

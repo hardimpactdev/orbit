@@ -1,0 +1,442 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+
+use orbit_docker::ContainerRun;
+use serde_json::json;
+
+use super::*;
+use crate::executor::roles::{instances, runtime::Flavor, tests::settings};
+
+const NOW: i64 = 1_798_600_000;
+
+fn at(seconds: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(NOW + seconds, 0).unwrap()
+}
+
+/// What systemd says of a unit: its states, restarts, and how its main process ended (`ExecMainCode`, `ExecMainStatus`).
+fn unit(id: u64, (active, sub): (&str, &str), restarts: u64, (code, status): (u8, u8)) -> String {
+    format!(
+        "\nId=orbit-process-{id}-web.service\nLoadState=loaded\nActiveState={active}\nSubState={sub}\nStateChangeTimestamp=@{}\n\
+         ActiveEnterTimestamp=@{}\nNRestarts={restarts}\nExecMainCode={code}\nExecMainStatus={status}\n",
+        NOW + 5,
+        NOW + 2,
+    )
+}
+
+fn observed(process: u64, state: State, restarts: u64) -> Observed {
+    Observed {
+        process,
+        instance: None,
+        state,
+        since: None,
+        restarts,
+        exit_code: None,
+    }
+}
+
+fn saw(seconds: i64, life: &str, seen: &[Observed]) -> Look {
+    let seen = seen.iter().map(|one| {
+        let life = life.to_owned();
+        let observed = one.clone();
+        (one.key(), Seen { observed, life })
+    });
+    Look {
+        at: at(seconds),
+        seen: seen.collect(),
+    }
+}
+
+#[test]
+fn a_unit_runs_crashed_restarts_in_a_loop_or_was_stopped_by_orbit() {
+    let text = [
+        "Enabled=orbit-process-1-web.service\nEnabled=orbit-process-2-web.service\nEnabled=orbit-process-3-web.service\n\
+         Enabled=orbit-process-5-web.service\nEnabled=orbit-process-6-web.service\nEnabled=orbit-process-7-web.service\n",
+        &unit(1, ("active", "running"), 2, (0, 0)),
+        &unit(2, ("failed", "failed"), 0, (2, 9)),
+        &unit(3, ("activating", "auto-restart"), 41, (1, 3)),
+        // Orbit stopped it, and it ended with an error.
+        &unit(4, ("failed", "failed"), 0, (1, 1)),
+        &unit(5, ("activating", "start"), 0, (0, 0)),
+        // `process:restart` waits for its end.
+        &unit(6, ("deactivating", "stop-sigterm"), 0, (0, 0)),
+        &unit(7, ("inactive", "dead"), 0, (1, 0)),
+        &unit(8, ("maintenance", "x"), 0, (0, 0)),
+        // No Process of this Orbit, one that is not there, and what is no answer.
+        "\nId=other-process-9-web.service\nLoadState=loaded\nActiveState=active\nNRestarts=0\n",
+        "\nId=orbit-process-10-web.service\nLoadState=not-found\nActiveState=inactive\nNRestarts=0\n",
+        "\nId=orbit-process-11-web.service\nLoadState=loaded\nActiveState=active\nNRestarts=x\n",
+        "\n\n\n=\n",
+    ]
+    .concat();
+    let read: Vec<_> = units::read("orbit", Some(7), "boot", &text)
+        .map(|seen| {
+            let one = seen.observed;
+            assert_eq!((one.instance, seen.life.as_str()), (Some(7), "boot"));
+            let since = one.since.unwrap().timestamp() - NOW;
+            (one.process, one.state, since, one.restarts, one.exit_code)
+        })
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (1, State::Running, 2, 2, None),
+            (2, State::Failed, 5, 0, Some(137)),
+            (3, State::Restarting, 5, 41, Some(3)),
+            (4, State::Stopped, 5, 0, Some(1)),
+            (5, State::Starting, 5, 0, None),
+            (6, State::Restarting, 5, 0, None),
+            (7, State::Stopped, 5, 0, Some(0)),
+        ]
+    );
+    assert_eq!(units::read("orbit", None, "boot", "").count(), 0);
+}
+
+#[test]
+fn a_container_runs_crashed_restarts_or_is_changed_by_orbit() {
+    let run = |status: &str, exit_code: i64| ContainerRun {
+        id: "c0".into(),
+        name: "orbit-process-12-cache".into(),
+        status: status.into(),
+        started_at: "2026-12-31T10:00:00.5Z".into(),
+        finished_at: "2026-12-31T11:00:00Z".into(),
+        exit_code,
+        restarts: 3,
+    };
+    let of = |run: &ContainerRun, changing: &[u64]| {
+        let seen = container("orbit", run, changing)?;
+        assert_eq!((seen.life.as_str(), seen.observed.restarts), ("c0", 3));
+        let since = seen.observed.since.map(|at| at.format("%H").to_string());
+        Some((seen.observed.state, since, seen.observed.exit_code))
+    };
+    let (began, ended) = (Some("10".to_owned()), Some("11".to_owned()));
+    for (status, code, changing, expected) in [
+        ("running", 0, &[][..], (State::Running, began, None)),
+        ("exited", 1, &[], (State::Failed, ended.clone(), Some(1))),
+        ("exited", 0, &[], (State::Stopped, ended.clone(), Some(0))),
+        // Between the two halves of `process:restart`.
+        (
+            "exited",
+            137,
+            &[12],
+            (State::Stopped, ended.clone(), Some(137)),
+        ),
+        ("restarting", 1, &[], (State::Restarting, ended, Some(1))),
+    ] {
+        assert_eq!(of(&run(status, code), changing), Some(expected), "{status}");
+    }
+    assert_eq!(of(&run("paused", 0), &[]), None);
+    let never = ContainerRun {
+        finished_at: "0001-01-01T00:00:00Z".into(),
+        ..run("created", 0)
+    };
+    assert_eq!(of(&never, &[]), Some((State::Stopped, None, None)));
+    // A container that an update parked beside its successor is not the Process.
+    let parked = ContainerRun {
+        name: "orbit-process-12-cache.previous".into(),
+        ..run("exited", 1)
+    };
+    assert_eq!(of(&parked, &[]), None);
+}
+
+#[test]
+fn an_order_marks_the_process_it_changes_while_it_runs() {
+    let held = processes::Change::of("process.restart", &json!({"process_id": 900_001}));
+    assert!(processes::changing().contains(&900_001));
+    drop(held);
+    assert!(!processes::changing().contains(&900_001));
+    assert!(processes::Change::of("process.install", &json!({})).is_none());
+    assert!(processes::Change::of("tool.update", &json!({"process_id": 1})).is_none());
+}
+
+/// The look asks only the guests that this finds, so one that sleeps is never touched.
+#[test]
+fn an_instance_that_sleeps_is_left_alone() {
+    let s = settings("orbit");
+    let cgroups = tempfile::tempdir().unwrap();
+    let (dev, prod) = (
+        instances::project(&s, Flavor::Development),
+        instances::project(&s, Flavor::Production),
+    );
+    for (name, freeze, events) in [
+        (format!("lxc.payload.{dev}_instance-1"), "0", "frozen 0"),
+        (format!("lxc.payload.{dev}_instance-2"), "1", "frozen 1"),
+        // Frozen with a group above it.
+        (format!("lxc.payload.{dev}_instance-3"), "0", "frozen 1"),
+        (
+            format!("lxc.payload.{prod}_instance-4-abcdef012345"),
+            "0",
+            "frozen 0",
+        ),
+        (
+            format!("lxc.payload.{prod}_prepare-instance-5"),
+            "0",
+            "frozen 0",
+        ),
+        ("lxc.payload.someone_else".into(), "0", "frozen 0"),
+        ("system.slice".into(), "0", "frozen 0"),
+    ] {
+        let group = cgroups.path().join(name);
+        fs::create_dir(&group).unwrap();
+        fs::write(group.join("cgroup.freeze"), format!("{freeze}\n")).unwrap();
+        fs::write(
+            group.join("cgroup.events"),
+            format!("populated 1\n{events}\n"),
+        )
+        .unwrap();
+    }
+    let mut found = awake(&s, cgroups.path(), "boot");
+    found.sort_by_key(|guest| guest.caller.instance_id);
+    let ids: Vec<_> = found.iter().map(|guest| guest.caller.instance_id).collect();
+    assert_eq!(ids, [1, 4]);
+    assert_eq!(found[0].caller.container, "instance-1");
+    assert!(found[0].life.starts_with("boot/") && found[0].life != found[1].life);
+    assert!(awake(&s, &cgroups.path().join("none"), "boot").is_empty());
+}
+
+#[test]
+fn the_release_that_is_up_counts_while_two_hold_the_process() {
+    let of = |state, life: &str| Seen {
+        observed: observed(1, state, 0),
+        life: life.into(),
+    };
+    for order in [["old", "new"], ["new", "old"]] {
+        let mut seen = BTreeMap::new();
+        for life in order {
+            let state = if life == "new" {
+                State::Running
+            } else {
+                State::Stopped
+            };
+            add(&mut seen, [of(state, life)]);
+        }
+        assert_eq!(seen[&(None, 1)].life, "new");
+    }
+}
+
+#[test]
+fn a_report_has_what_changed_and_everything_when_the_hub_does_not_follow() {
+    let mut told = Told::new();
+    let (one, two) = (
+        observed(1, State::Running, 0),
+        observed(2, State::Running, 0),
+    );
+    let first = saw(0, "boot", &[one.clone(), two.clone()]);
+    let report = told.report(&first);
+    assert_eq!((report.after, report.changed.len()), (None, 2));
+    told.answered(&first, true);
+
+    let crashed = observed(2, State::Failed, 0);
+    let second = saw(60, "boot", &[one.clone(), crashed.clone()]);
+    let report = told.report(&second);
+    assert_eq!((report.seq, report.after), (2, Some(1)));
+    assert_eq!(report.changed, std::slice::from_ref(&crashed));
+    // Its answer got lost: the next report still continues the one that the Hub took for sure.
+    let third = saw(120, "boot", &[crashed]);
+    let report = told.report(&third);
+    assert_eq!((report.seq, report.after), (3, Some(1)));
+    assert_eq!((report.changed.len(), report.gone), (1, vec![(None, 1)]));
+    told.answered(&third, false);
+    let report = told.report(&third);
+    assert_eq!((report.after, report.changed.len()), (None, 1));
+    told.answered(&third, true);
+    let quiet = told.report(&saw(180, "boot", &[observed(2, State::Failed, 0)]));
+    assert!(quiet.changed.is_empty() && quiet.gone.is_empty());
+}
+
+/// A connection that came back gets everything at once, and so does a Hub that started anew and holds nothing.
+#[tokio::test]
+async fn the_hub_gets_everything_after_a_reconnect_or_its_own_restart() {
+    let mut line = crate::test_bus::Line::start().await;
+    let (got, reports) = tokio::sync::mpsc::unbounded_channel();
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let answer = move |report: &[u8]| {
+        let report: Report = serde_json::from_slice(report).unwrap();
+        got.send((report.after, report.changed.len())).unwrap();
+        // This Hub wants the first one again.
+        let ok = !first.swap(false, Ordering::Relaxed);
+        Ok(serde_json::to_vec(&Reply { ok }).unwrap())
+    };
+    line.answer(ask::PROCESS_STATES, answer).await;
+    let mut reports = reports;
+    let mut next = async || {
+        let report = tokio::time::timeout(Duration::from_secs(10), reports.recv()).await;
+        report.expect("a report").unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files {
+        ledger: dir.path().join("process-restarts.json"),
+        shown: dir.path().join("orbit-processes.prom"),
+    };
+    let shown = files.shown.clone();
+    let (connection, connected) = watch::channel((1, true));
+    let look = || saw(0, "boot", &[observed(1, State::Running, 0)]);
+    let run = tokio::spawn(run_with(line.uplink(), files, connected, look));
+    assert_eq!(next().await, (None, 1));
+    assert_eq!(next().await, (None, 1));
+    assert!(shown.exists());
+    connection.send((1, false)).unwrap();
+    connection.send((2, true)).unwrap();
+    assert_eq!(next().await, (None, 1), "without waiting for the next look");
+    run.abort();
+}
+
+#[test]
+fn restarts_by_themselves_add_up_over_starts_by_orbit_a_reboot_and_a_new_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files {
+        ledger: dir.path().join("process-restarts.json"),
+        shown: dir.path().join("orbit-processes.prom"),
+    };
+    let record = |seconds: i64, life: &str, seen: &[Observed]| {
+        // Each time as an agent that just started.
+        let mut ledger = Ledger::stored(&files.ledger);
+        let look = saw(seconds, life, seen);
+        files.record(&mut ledger, &look).unwrap();
+        fs::read_to_string(&files.shown).unwrap_or_default()
+    };
+    let shows = |text: &str, process: u64, up: u8, restarts: u64| {
+        let line = format!("orbit_process_up{{process=\"{process}\"}} {up}\n");
+        assert!(text.contains(&line), "{text}");
+        let line = format!("orbit_process_restarts_total{{process=\"{process}\"}} {restarts}\n");
+        assert!(text.contains(&line), "{text}");
+    };
+    let (up, down) = (State::Running, State::Failed);
+    // Nobody knows when the seven before the first look were.
+    let text = record(0, "a", &[observed(1, up, 7), observed(2, up, 0)]);
+    assert_eq!(text.matches("# TYPE").count(), 2);
+    shows(&text, 1, 1, 0);
+    let text = record(
+        180,
+        "a",
+        &[observed(1, State::Restarting, 9), observed(2, down, 0)],
+    );
+    shows(&text, 1, 0, 2);
+    shows(&text, 2, 0, 0);
+    // `process:restart` begins the count of systemd anew.
+    shows(&record(240, "a", &[observed(1, up, 0)]), 1, 1, 2);
+    shows(&record(300, "a", &[observed(1, up, 1)]), 1, 1, 3);
+    // Another boot, where it crashed twice before the first look.
+    let text = record(360, "b", &[observed(1, up, 2)]);
+    shows(&text, 1, 1, 5);
+    assert!(!text.contains("process=\"2\""), "a removed Process is gone");
+    // A new Process begins at zero, so that Prometheus sees its first restarts.
+    shows(&record(420, "b", &[observed(3, up, 4)]), 3, 1, 0);
+    let text = record(600, "b", &[observed(1, up, 2), observed(3, up, 4)]);
+    shows(&text, 3, 1, 4);
+    // Back after its Instance slept.
+    shows(&text, 1, 1, 5);
+    let mode = fs::metadata(&files.shown).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o644, "the exporter reads it");
+
+    assert_eq!(record(660, "b", &[]), "");
+    assert!(!files.shown.exists());
+    shows(&record(720, "b", &[observed(1, up, 3)]), 1, 1, 6);
+    // Without an exporter it counts on and shows nothing.
+    let hidden = Files {
+        shown: dir.path().join("none/orbit-processes.prom"),
+        ..files.clone()
+    };
+    let mut ledger = Ledger::stored(&files.ledger);
+    let look = saw(780, "b", &[observed(1, up, 4)]);
+    hidden.record(&mut ledger, &look).unwrap();
+    assert!(!dir.path().join("none").exists());
+    shows(&record(840, "b", &[observed(1, up, 4)]), 1, 1, 7);
+}
+
+/// Two series with the same labels make the exporter refuse the whole file.
+#[test]
+fn an_instance_cannot_speak_for_a_process_that_is_not_its_own() {
+    let mut ledger = Ledger::default();
+    let own = observed(1, State::Running, 0);
+    let foreign = Observed {
+        instance: Some(7),
+        ..observed(1, State::Failed, 99)
+    };
+    ledger.count(&saw(0, "a", std::slice::from_ref(&own)), NOW);
+    let both = saw(200, "a", &[foreign, own]);
+    ledger.count(&both, NOW + 200);
+    assert_eq!(
+        ledger.render(&both, NOW + 200),
+        "# TYPE orbit_process_up gauge\norbit_process_up{process=\"1\"} 1\n\
+         # TYPE orbit_process_restarts_total counter\norbit_process_restarts_total{process=\"1\"} 0\n"
+    );
+}
+
+/// Against the systemd of this machine, as root: `ORBIT_TEST_PROCESS_LOOK=<units>`. Prints what the look costs, and what it
+/// sees of Docker Processes `orbit-looktest-process-<id>-<name>` beside them.
+#[test]
+#[ignore = "makes units on this machine"]
+fn a_look_at_the_units_of_this_machine() {
+    let Some(count) = std::env::var("ORBIT_TEST_PROCESS_LOOK").ok() else {
+        return;
+    };
+    let count: u64 = count.parse().unwrap();
+    let s = settings("orbit-looktest");
+    let name = |id: u64| format!("orbit-looktest-process-{id}-web.service");
+    let path = |id: u64| Path::new(processes::UNITS).join(name(id));
+    let systemctl = |args: &[&str]| {
+        let done = std::process::Command::new("systemctl").args(args).status();
+        done.unwrap().success()
+    };
+    let (crashed, loops, stopped, killed) = (1, 2, 3, 4);
+    for id in 1..=count {
+        let (command, restart) = match id {
+            1 => ("/bin/sh -c 'exit 3'", "no"),
+            2 => ("/bin/sh -c 'exit 4'", "always"),
+            3 => (
+                "/bin/sh -c 'trap \"exit 5\" TERM; while :; do sleep 0.1; done'",
+                "always",
+            ),
+            _ => ("/bin/sleep infinity", "always"),
+        };
+        let unit = format!(
+            "[Service]\nExecStart={command}\nRestart={restart}\nRestartSec=2\n[Install]\nWantedBy=multi-user.target\n"
+        );
+        fs::write(path(id), unit).unwrap();
+    }
+    let all: Vec<String> = (1..=count).map(name).collect();
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    systemctl(&["daemon-reload"]);
+    systemctl(&[&["enable", "--now"][..], &all].concat());
+    std::thread::sleep(Duration::from_secs(1));
+    systemctl(&["kill", "--signal=KILL", &name(killed)]);
+    systemctl(&["disable", "--now", &name(stopped)]);
+    std::thread::sleep(Duration::from_secs(4));
+
+    let usage = || {
+        // SAFETY: getrusage fills the zeroed struct that it gets.
+        let used = unsafe {
+            let mut used: libc::rusage = std::mem::zeroed();
+            libc::getrusage(libc::RUSAGE_CHILDREN, &raw mut used);
+            used
+        };
+        let micros = |time: libc::timeval| time.tv_sec * 1_000_000 + time.tv_usec;
+        micros(used.ru_utime) + micros(used.ru_stime)
+    };
+    let (began, used) = (Instant::now(), usage());
+    let found = look(&s);
+    let (took, used) = (began.elapsed(), usage() - used);
+    systemctl(&[&["disable", "--now"][..], &all].concat());
+    for id in 1..=count {
+        fs::remove_file(path(id)).unwrap();
+    }
+    systemctl(&["daemon-reload"]);
+    systemctl(&["reset-failed"]);
+
+    println!("one look at {count} units: {took:?}, {used} us of processor time in children");
+    for (_, seen) in found.seen.iter().filter(|((_, id), _)| *id > count) {
+        println!("{:?}", seen.observed);
+    }
+    let one = |id: u64| {
+        let seen = &found.seen[&(None, id)].observed;
+        (seen.state, seen.exit_code)
+    };
+    assert!((1..=count).all(|id| found.seen.contains_key(&(None, id))));
+    assert_eq!(one(crashed), (State::Failed, Some(3)));
+    assert!(found.seen[&(None, loops)].observed.restarts >= 1);
+    assert_ne!(one(loops).0, State::Failed);
+    assert_eq!(one(stopped), (State::Stopped, Some(5)));
+    let back = &found.seen[&(None, killed)].observed;
+    assert_eq!((back.state, back.restarts), (State::Running, 1));
+    assert!(back.since.is_some());
+}

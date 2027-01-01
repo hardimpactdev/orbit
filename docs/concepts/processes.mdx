@@ -212,13 +212,30 @@ Updating a `docker` Process pulls the new pinned image, creates the replacement 
 
 ### Desired state and live status
 
-Orbit tracks three separate state fields for every Process:
+Orbit tracks four separate state fields for every Process:
 
 - **`desired_state`** (`running` or `stopped`): What Orbit intends for the Process.
 - **`status`** (`creating`, `active`, `removing`, or `failed`): Lifecycle status of the Process record in the Hub.
 - **`runtime_status`**: The live unit or container state `orbit-agent` reported after the last action (for example `active`, `inactive`, `running`, or `failed`).
+- **`observed`**: What the Process does now, as its node saw it in the last minute, and how often it started again by itself. [`process:list`](/api/process/list#whether-a-process-runs) describes its fields.
 
 Keeping intent separate from observation makes it clear when a Process crashed versus when it was intentionally stopped.
+
+### Observed states
+
+Once a minute each Linux node asks systemd and Docker about all of its Processes, and systemd in each awake Instance about the ones there. A look changes nothing: it starts no Process and wakes no Instance.
+
+| `observed.state` | systemd | Docker |
+| --- | --- | --- |
+| `running` | The unit is active. | The container is running, whatever its health check says. |
+| `starting` | The unit is being started. | Not used: a container runs as soon as it starts. |
+| `restarting` | The unit ended by itself and waits for its next start, or Orbit restarts it and waits for it to end. | The container ended and waits for its restart policy. |
+| `failed` | The unit ended with an error or a signal and is not started again. | The container exited with a code other than `0` and is not started again. |
+| `stopped` | Orbit stopped the unit, or it ended without an error. | Orbit stopped the container, or it exited with `0`. |
+
+A Process that Orbit stops is `stopped` whatever code it ends with. One that ends without an error by itself is `stopped` as well, so compare `state` with `desired_state` to find every Process that is down and should run. systemd counts an end by `SIGTERM` as one without an error.
+
+A crash and a restart between two looks show only as a higher `restarts`. Orbit runs no Processes on macOS nodes, so launchd has none to report. [Metrics](/concepts/metrics#processes) keeps states and restarts over time.
 
 ## Why it works this way
 

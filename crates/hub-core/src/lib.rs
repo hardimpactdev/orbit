@@ -67,6 +67,7 @@ pub mod pki;
 pub mod power_notices;
 pub mod presence;
 pub mod presets;
+pub mod process_states;
 pub mod ready;
 pub mod realtime;
 pub mod redact;

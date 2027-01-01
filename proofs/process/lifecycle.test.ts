@@ -17,6 +17,8 @@ test(
       const { ok, refuse, run, quiet, online } = lifecycle(w, observations);
       const invalid = (method: string, path: string, body?: object) => [422, "validation.failed", method, path, body] as Refused;
       const show = (id: number) => ok("GET", "/processes/" + id).data;
+      // All but what the Node sees of it, which is new every minute.
+      const kept = (id: number) => ({ ...show(id), observed: null });
       const text = (path: string) => request(w, path).text;
       const secret = () => {
         const value = "proof-" + crypto.randomUUID();
@@ -117,7 +119,7 @@ test(
         const logs = () => JSON.stringify(ok("GET", `/processes/${id}/logs?lines=50`).data.logs);
         expect(logs()).toContain("worker 36001 key=" + REDACTED);
         hidden();
-        refuse([[409, "process.name_taken", "POST", "/processes", { ...wanted, command: ["/bin/sleep", "60"] }]], () => show(id));
+        refuse([[409, "process.name_taken", "POST", "/processes", { ...wanted, command: ["/bin/sleep", "60"] }]], () => kept(id));
 
         await step(id, "stop", node);
         expect(at()).toMatchObject({ active: "inactive", enabled: "disabled", pid: 0 });
@@ -143,15 +145,24 @@ test(
             invalid("PATCH", "/processes/" + id, { egress: [] }),
             [422, "process.target_unsupported", "PATCH", "/processes/" + id, { runtime: "docker", image: `127.0.0.1:5000/proof/web@sha256:${"0".repeat(64)}` }],
           ],
-          () => show(id),
+          () => kept(id),
         );
+        // The Node looks once a minute. A crash between two looks is a restart of its own, and the one above by Orbit is none.
+        await until("the Node to see the worker", 130, () => show(id).observed.state === "running");
+        expect(show(id).observed).toMatchObject({ restarts: 0, exit_code: null, unknown: null });
+        exec(w, node, ["kill", "-KILL", String(restarted.pid)]);
+        await until("the Node to see the crash", 130, () => show(id).observed.restarts === 1);
+        expect(show(id)).toMatchObject({ desired_state: "running", runtime_status: "active", observed: { state: "running", unknown: null } });
+        const revived = at();
+        expect(revived.pid).not.toBe(restarted.pid);
+
         const change = (body: object, more: object = {}) => run("PATCH", "/processes/" + id, body, { kind: "process.update", node, seconds: 60, ...more });
         const updated = await change({ command: ["/opt/proof-worker", "36002"], environment: { PROOF_SECRET: second } });
         // The Operation names what changed and not to what.
         expect(text("/operations/" + updated.id)).not.toContain("36002");
         const next = at();
         expect(next.active).toBe("active");
-        expect(next.pid).not.toBe(restarted.pid);
+        expect(next.pid).not.toBe(revived.pid);
         expect(arguments_(next.pid)).toEqual(["sleep", "36002"]);
         expect(environment(next.pid)).toContain("PROOF_SECRET=" + second);
         expect(show(id)).toMatchObject({ desired_state: "running", runtime_config: { command: ["/opt/proof-worker", "36002"], environment: { PROOF_SECRET: REDACTED } } });
@@ -161,8 +172,8 @@ test(
         hidden();
 
         // A command that cannot be one is refused before anything moves.
-        const before = { shown: { ...show(id), updated_at: null }, at: at() };
-        const same = () => expect({ shown: { ...show(id), updated_at: null }, at: at() }).toEqual(before);
+        const before = { shown: { ...kept(id), updated_at: null }, at: at() };
+        const same = () => expect({ shown: { ...kept(id), updated_at: null }, at: at() }).toEqual(before);
         await change({ command: ["/opt/no-such-program"] }, { status: "failed", code: "process.candidate_invalid" });
         same();
         // One that fails only when it starts, here because a folder it needs does not mount,

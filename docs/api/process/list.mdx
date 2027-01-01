@@ -5,9 +5,11 @@ openapi: "/openapi.json GET /api/v1/processes"
 description: "List the Processes of a node or Instance."
 ---
 
-Use `process:list` to see an owner's Processes with what Orbit intends for each and what the agent last reported. It reads only the Hub's records: it contacts no node and starts no Operation.
+Use `process:list` to see an owner's Processes with what Orbit intends for each and whether it runs. It reads only what the Hub holds: it contacts no node and starts no Operation.
 
 ## Query parameters
+
+A caller with Hub access sees every Process. Any other caller sees only the Processes of its own node, of the nodes it has a [grant](/api/node/access-add) to, and of the Instances it may read.
 
 Pass `target_type` and `target_id` together to list one owner's Processes, or omit both to list Processes across the whole fleet (optionally filtered by `node`).
 
@@ -31,8 +33,35 @@ Processes come ordered by ID, with `meta.next_cursor` (`null` on the last page).
 | `desired_state` | `running` or `stopped`. |
 | `status` | `creating`, `active`, `removing`, or `failed`. |
 | `runtime_status` | The unit state from the last action, such as `active` or `inactive`, or `null`. |
+| `observed` | What the node saw of the Process at its last look: see [Whether a Process runs](#whether-a-process-runs). |
 | `runtime_config` | The stored configuration of a `systemd` Process (`command`, `working_directory`, `environment`, `environment_file`, `restart_policy`, `required_mount_paths`, `user`) or a `docker` Process (`image`, `command`, `environment`, `ports`, `volumes`, `egress`, `restart_policy`). `command` is shown as stored, and a Docker Process that runs its image's own `CMD` has none. Environment values are always `[REDACTED]`. |
 | `created_at`, `updated_at` | Timestamps for the Process record. |
+
+## Whether a Process runs
+
+`desired_state` and `runtime_status` say what Orbit wants and what its last action left behind. `observed` says what the Process does now. Each Linux node looks at its Processes once a minute, including those inside Instances, so a change shows up to a minute late.
+
+```json
+{"state": "failed", "since": "2027-01-01T10:02:11Z", "restarts": 0, "exit_code": 137, "observed_at": "2027-01-01T10:02:40Z", "unknown": null}
+```
+
+| Field | Description |
+| --- | --- |
+| `state` | `running`, `starting`, `stopped`, `failed` or `restarting`, or `null` when it is not known. [Process states](/concepts/processes#observed-states) says what each means for systemd and Docker. |
+| `since` | When the Process entered this state, or `null`. |
+| `restarts` | How often systemd or Docker started it again by itself since Orbit started it last. It begins at zero when the node, the Instance or the container starts anew. |
+| `exit_code` | How it ended last, while it does not run. A signal counts as 128 plus its number, so `137` is `SIGKILL`. |
+| `observed_at` | When the node saw the Process last, or `null`. |
+| `unknown` | Why the state is not known, or `null` when it is. |
+
+A state that was not seen in the last two and a half minutes is not known, and `state`, `since`, `restarts` and `exit_code` are then `null`:
+
+| `unknown` | Meaning |
+| --- | --- |
+| `node_offline` | The node is offline. |
+| `agent_outdated` | The node's `orbit-agent` does not look at Processes yet. Update it. |
+| `instance_asleep` | The Instance that the Process is in sleeps. Looking never wakes it. |
+| `not_seen` | The last look did not find the Process or could not look where it is, or the Hub started less than a minute ago. |
 
 ## Flow
 
