@@ -12,24 +12,25 @@ sequenceDiagram
   participant D as Database<br/>task records
   participant I as Task Instance<br/>Conn Server · agents · check
   participant GH as GitHub<br/>pull request
-  Note over G,I: A manual task runs autopilot's own steps<br/>and pauses at a gate after each one
+  Note over G,I: A manual task runs autopilot's own steps<br/>and pauses at a gate only on exceptions
   %%> What it does:
-  %%> - the first implementer turn starts by itself once the task instance is ready. The prompts, receipts, Project check, reviewer, publication and merge queue are the ones of an `autopilot` task
-  %%> - at a gate the workflow already holds the turn or publication autopilot would go on with. Nothing sends it before a step: no event, retry, wake or Hub restart, and `task:start` is refused with `409 tasks.manual_gate`
+  %%> - the first implementer turn starts by itself once the task instance is ready. When the local check passes, Hub opens or updates the managed draft pull request and starts the independent reviewer alongside hosted CI without pausing. When the reviewer approves and hosted CI is green, Hub promotes the pull request to Ready without pausing
+  %%> - manual pauses at a gate only on exceptions: a failed or `unconfigured` local check (`implement_finished`), a `changes_requested` review (`review_finished`), or red hosted CI, a merge conflict or review feedback on the pull request (`post_publish_attention`)
+  %%> - at a gate the workflow already holds the turn or publication it would go on with. Nothing sends it before a step: no event, retry, wake or Hub restart, and `task:start` is refused with `409 tasks.manual_gate`
   %%> - a failure outside a gate, such as a failed turn, an unusable handoff or a check that could not run, keeps its automatic retries and its attention flag, and `task:start` resumes it
   %%> - a task an annotation batch created has no gates: it edits in turns of its own until `task:finish` (see `task/turn`)
   %%> - a manual task is saved so that the previous Hub reads an idle interactive task. After a release switches back, that Hub sends, checks and publishes nothing of it by itself, and the next upgrade finds the task where it was. If someone went on with it there, it waits as the next item says
-  %%> - when the Hub starts, an interactive task of the previous Hub that no annotation batch created moves to the gates. What is under way goes on and ends at its gate, a delivery that waited for `task:finish` is checked, and a task that waits without one pauses at `implement_finished` with the next implementer turn held. A follow-up turn that Conn never acknowledged is settled with `task:turn` first, and the check of its delivery starts as it settles
-  alt the check of an implementer turn settled, passed, unconfigured or failed
+  %%> - when the Hub starts, an interactive task of the previous Hub that no annotation batch created moves to the gates. What is under way goes on, a delivery that waited for `task:finish` is checked, and a task that waits without one pauses at `implement_finished` with the next implementer turn held. A follow-up turn that Conn never acknowledged is settled with `task:turn` first, and the check of its delivery starts as it settles
+  alt the check of an implementer turn failed or is unconfigured
     G->>D: Pause at implement_finished<br/>commit · line diff · check outcome · held turn
-    %%> - a passed or `unconfigured` check holds the reviewer's turn, and the outcome shows the warning of the latter. A failed one holds the repair, however often it failed before: no repair budget applies
-  else the reviewer decided
-    G->>D: Pause at review_finished<br/>verdict · findings · held repair or publication
-    %%> - no review limit applies. The step after a loop that would have stopped begins the next loop
-  else red CI, a merge conflict or requested changes reach the published pull request
+    %%> - an `unconfigured` check holds the reviewer's turn and shows its warning. A failed check holds the repair, however often it failed before: no repair budget applies. A passing check opens the managed draft pull request and starts the reviewer immediately without pausing
+  else the reviewer requested changes
+    G->>D: Pause at review_finished<br/>verdict · findings · held repair
+    %%> - no review limit applies. The step after a loop that would have stopped begins the next loop. An approval advances without pausing
+  else red CI, a merge conflict or requested changes reach the pull request
     G->>D: Pause at post_publish_attention<br/>failure, conflict or request · held repair
     G->>I: Wake the task instance first<br/>see task/park-and-wake
-    %%> - what arrives while a round runs waits until that round is published, and then opens the next gate. A green rerun of the same commit ends the gate and restores its approval, the reviewer's or the caller's override, and then opens the gate of what waited meanwhile
+    %%> - applies to both an approved or overridden draft pull request and a ready pull request. What arrives while a round runs waits until that round is approved, and then opens the next gate. A green rerun of the same commit ends the gate and restores its approval, the reviewer's or the caller's override, and then opens the gate of what waited meanwhile
     %%> - a conflict round the caller asked for with `task:resolve-conflicts` does not pause
   end
   C->>G: task:step<br/>POST /api/v1/tasks/{task}/step
@@ -60,8 +61,8 @@ sequenceDiagram
     else review
       G->>I: Send the held review of the checked commit<br/>see task/review
     else publish
-      %%> - an override makes the commit the task's approved one. It holds for that commit, that review and those objectives only, and the merge queue accepts it as the approval. The pull request says that the caller published over the findings, without the reason
-      G->>GH: Export, push and open or update the pull request<br/>see task/publish-and-merge
+      %%> - an override makes the commit the task's approved one. It holds for that commit, that review and those objectives only, and the merge queue accepts it as the approval. The pull request says that the caller published over the findings, without the reason. When a managed draft pull request already carries that commit, Hub updates its body in place and promotes it to Ready once hosted CI is green
+      G->>GH: Open or update the pull request<br/>see task/publish-and-merge
       G->>I: Park the task instance<br/>slot freed · see task/park-and-wake
     end
   end

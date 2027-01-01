@@ -1206,7 +1206,7 @@ async fn candidate(
     let lock = host.lock(TASKS, &task.to_string()).await?;
     let Some(draft) = crate::workflow::draft(task)
         .await?
-        .filter(|d| d.head == *head && !d.ready)
+        .filter(|d| d.head == *head && !d.ready && !d.update_body)
     else {
         return Ok(None);
     };
