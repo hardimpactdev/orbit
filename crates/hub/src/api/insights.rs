@@ -41,6 +41,7 @@ use crate::{
     db::{self, FinishedFilter, Status, deployments::ProductionFilter},
 };
 
+pub(crate) mod ci;
 pub(crate) mod routes;
 pub(crate) mod runs;
 
@@ -52,6 +53,7 @@ pub(crate) fn routes(route: &mut Api<'_>) {
     route.get("insights:routes", "/insights/routes", routes::show);
     route.get("insights:activity", "/insights/activity", runs::activity);
     route.get("insights:schedules", "/insights/schedules", runs::schedules);
+    route.get("insights:ci", "/insights/ci", ci::show);
 }
 
 #[derive(Deserialize)]

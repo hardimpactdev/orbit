@@ -573,6 +573,8 @@ pub fn serve(
                 laravel::task::spawn(orbit_hub_core::node_wire::resume((*state).clone()));
                 // Node intermediates renew before they run out, converge or not; a lost timer loses only renewals.
                 laravel::task::spawn(crate::pki::renewal::run((*state).clone()));
+                // So do the public certificates of private Routes, which also follow the node that answers clients.
+                laravel::task::spawn(crate::api::routes::certificate::run((*state).clone()));
                 let progress = (*state).clone();
                 laravel::task::spawn(async move {
                     // Phase reports only add detail; a lost listener loses no Operation.
@@ -1185,6 +1187,7 @@ mod tests {
         };
         let progress = Progress {
             reconciled_at: None,
+            discovered_from: None,
             discovery: Discovery::At(cursor),
         };
         store::record(ORBIT.repository_id, &[], &progress, now)

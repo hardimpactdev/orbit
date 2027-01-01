@@ -33,6 +33,9 @@ pub struct Site {
     /// Varnish HTTP edge caching in front of a public proxy Route on an ingress node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_cache: Option<orbit_proto::ingress::EdgeCache>,
+    /// What a private proxy presents to clients in place of a certificate from the node's own authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<orbit_proto::pki::PublicCertificate>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +216,15 @@ impl Site {
         {
             return Err(format!("site {domain}: invalid client networks"));
         }
+        if self.certificate.is_some()
+            && (self.publication != Publication::Private
+                || self.instance().is_some()
+                || domain.starts_with("*."))
+        {
+            return Err(format!(
+                "site {domain}: only a private proxy of one name presents a public certificate"
+            ));
+        }
         if let Some(policy) = &self.restricted_proxy
             && (self.instance().is_some()
                 || self
@@ -338,6 +350,12 @@ mod tests {
         }))
         .unwrap();
         assert!(cached.edge_cache.is_some());
+        let trusted = site(json!({
+            "id": 11, "domain": "tool.example.com", "publication": "private",
+            "upstream": "http://127.0.0.1:1", "certificate": {"chain": "C", "key": "K"}
+        }))
+        .unwrap();
+        assert!(trusted.certificate.is_some());
         for bad in [
             json!({"id": 1, "domain": "a.orbit", "publication": "open", "upstream": "http://x"}),
             json!({"id": 1, "domain": "A.orbit", "publication": "private", "upstream": "http://x"}),
@@ -361,6 +379,12 @@ mod tests {
                 "edge_cache": {"purge_token": "short"}}),
             json!({"id": 1, "domain": "shop.example", "publication": "public", "upstream": "https://x",
                 "edge_cache": {"purge_token": "0123456789abcdef*"}}),
+            json!({"id": 1, "domain": "shop.example", "publication": "public", "upstream": "http://x",
+                "certificate": {"chain": "C", "key": "K"}}),
+            json!({"id": 1, "domain": "*.shop.example", "publication": "private", "upstream": "http://x",
+                "certificate": {"chain": "C", "key": "K"}}),
+            json!({"id": 1, "domain": "shop.example", "publication": "private", "release": 5,
+                "certificate": {"chain": "C", "key": "K"}}),
         ] {
             assert!(site(bad.clone()).is_err(), "{bad}");
         }

@@ -323,12 +323,23 @@ async fn recovered_linux_copy_needs_an_owner_and_wakes_it_only_when_ready(_app: 
         "PPP-1",
         "task:show",
         "conn_thread_read",
-        "schedule_task",
-        "bindToCurrentThread: true",
-        "900000",
-        "idle or done",
+        "Hub push deliveries",
+        "never use provider-native timers",
+        "override_reason",
+        "sccache",
+        "Backlog task",
+        "thread:mcp:00a20e45-02a5-4909-b4cc-fdbfb09d5d5b:c2d57744-2377-4e96-8ac8-f060cdcebf51:0",
+        "--no-fail-fast",
     ] {
         assert!(summary.contains(part), "{summary}");
+    }
+    for forbidden in [
+        "schedule_task",
+        "bindToCurrentThread",
+        "900000",
+        "15-minute",
+    ] {
+        assert!(!summary.contains(forbidden), "{summary}");
     }
 }
 

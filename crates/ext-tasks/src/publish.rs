@@ -128,11 +128,21 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     if group.objectives.is_none() {
         return Ok(());
     }
-    let Some(review) = workflow::publication(task).await? else {
+    let Some(mut review) = workflow::publication(task).await? else {
         return Ok(());
     };
-    if already_published(task, &review.commit).await? {
+    let previous = pull_request(task).await?;
+    let update_draft_body = previous
+        .as_ref()
+        .is_some_and(|pr| pr.commit == review.commit);
+    if update_draft_body && !review.draft {
         return Ok(());
+    }
+    if update_draft_body {
+        review.pull_request = previous.map(|pull| pull.number);
+        tasks::transaction(async { mark_release_started(task, Utc::now()).await }).await?;
+        let result = ready(host, task, review).await;
+        return conclude(host, task, ReadyUpdate::Draft, result).await;
     }
     // A release starts only on an awake task instance; nothing counts as published meanwhile. The end of the wake
     // starts a publication that should publish.

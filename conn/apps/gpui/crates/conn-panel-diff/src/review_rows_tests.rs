@@ -284,6 +284,12 @@ fn a_gutter_click_drafts_on_unified_and_split_lines(cx: &mut TestAppContext) {
             "{verdict}"
         );
     }
+    cx.update_window(f.window, |_, window, _| {
+        for id in ["panel.diff.draft.1", "panel-diff-review"] {
+            crate::thread_rows::tests::assert_card_corners(window, id);
+        }
+    })
+    .expect("renders");
     // Typing lands in the draft.
     f.panel.update(cx, |panel, cx| {
         panel.set_review_draft_body(1, "Rename this", cx)

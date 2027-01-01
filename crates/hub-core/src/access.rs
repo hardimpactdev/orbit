@@ -654,6 +654,10 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         "insights/routes" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
         // And the read of the runs of schedules, which holds only the schedules that the caller reaches.
         "insights/schedules" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
+        // And the two reads of CI jobs, which hold only the repositories of the Projects that the caller reaches.
+        "ci/jobs" | "insights/ci" if matches!(*method, Method::GET | Method::HEAD) => {
+            Scope::Collection
+        }
         // Nobody else may list all commands (`activity:list`), and a part of their counts would tell of the rest.
         "insights/activity" => Scope::Hub,
         // A host name names no Instance before the lookup: admission needs any access, then the handler checks the

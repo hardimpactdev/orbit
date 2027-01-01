@@ -1,6 +1,9 @@
 use futures::future::BoxFuture;
 use laravel::db::Connection;
-use orbit_extension::{Host, HostResult, Refusal, StartProcess, ci_places::CiPlaces};
+use orbit_extension::{
+    Host, HostResult, Refusal, StartProcess,
+    ci_places::{CiPlaces, PlacedRunner},
+};
 use uuid::Uuid;
 
 use super::{
@@ -76,6 +79,22 @@ impl CiPlaces for Pool {
                 schedule_reconcile();
             }
             Ok(())
+        })
+    }
+
+    fn runners<'a>(&'a self, host: &'a dyn Host) -> BoxFuture<'a, HostResult<Vec<PlacedRunner>>> {
+        Box::pin(async move {
+            let places = store::list(&host.database()?, None).await?.into_iter();
+            Ok(places
+                .filter_map(|place| {
+                    let runner = place.runner?;
+                    Some(PlacedRunner {
+                        name: runner.name,
+                        repository: runner.repository,
+                        node: place.node,
+                    })
+                })
+                .collect())
         })
     }
 }

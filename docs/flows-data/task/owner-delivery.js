@@ -25,7 +25,7 @@
       "    %%> What it does:",
       "    %%> - Retries reuse the UUID across restarts. A different host environment or an archived thread needs a new UUID. Only registered host Conn Servers qualify.",
       "    %%> - Recheck the attempt and owner together. An explicit task:update wins and waits on tasks.owner_busy if needed. Never overwrite it.",
-      "    %%> - The manual instance_ready wake asks the owner to read task:show, inspect the task instance via conn_thread_read and use Conn schedule_task every 15 minutes until idle or done.",
+      "    %%> - The manual instance_ready wake asks the owner to read task:show, inspect the task instance via conn_thread_read, rely on Hub push deliveries instead of polling monitors or provider-native timers, and apply the owner triage rules.",
       "  end",
       "  G->>D: Change a task and record what its owner is told<br/>one transaction",
       "  %%> What it does:",

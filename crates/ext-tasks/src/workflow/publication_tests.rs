@@ -438,7 +438,7 @@ async fn failed_project_or_objective_check_never_exports_or_starts_review(_app: 
     }
 }
 
-async fn manual_conflict(task: i64) {
+async fn conflict_round(task: i64) -> Workflow {
     let round = MergeRound {
         head: commit(HEAD),
         base: commit(BASE),
@@ -454,8 +454,7 @@ async fn manual_conflict(task: i64) {
     ))
     .await
     .unwrap();
-    let next = store::workflow(task).await.unwrap().unwrap();
-    assert!(next.review.draft.is_none() && next.review.restore.is_none());
+    store::workflow(task).await.unwrap().unwrap()
 }
 
 #[laravel::test(app = app)]
@@ -489,24 +488,37 @@ async fn manual_green_rerun_respects_a_redraft_and_keeps_a_ready_pull_ready(_app
     );
     let saved = store::workflow(task).await.unwrap().unwrap();
     assert!(matches!(saved.step, Step::Approved(commit) if commit == head));
-    assert!(saved.gate.is_none() && saved.review.draft.is_none());
+    assert!(saved.gate.is_none());
+    assert!(
+        saved
+            .review
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.head == head && draft.ready)
+    );
     assert!(tasks::find(task).await.unwrap().attention.is_none());
 
-    manual_conflict(task).await;
+    let next = conflict_round(task).await;
+    assert!(next.review.draft.is_none() && next.review.restore == Some(head.clone()));
     dispatch_with_host(&fake.host(), task).await.unwrap();
     assert!(turn_accepted(
         &store::workflow(task).await.unwrap().unwrap()
     ));
-    assert!(merge_queue().await.restores.lock().unwrap().is_empty());
+    assert_eq!(*merge_queue().await.restores.lock().unwrap(), [head]);
 }
 
 #[laravel::test(app = app)]
-async fn manual_repairs_discard_stale_managed_draft_markers(_app: Application) {
+async fn interactive_repairs_discard_stale_managed_draft_markers(_app: Application) {
     let task = gate_tests::manual().await;
     let group = tasks::find(task).await.unwrap();
     let fake = fake("awake").await;
     published(&group).await;
     let mut stale = store::workflow(task).await.unwrap().unwrap();
+    stale.interactive = Some(InteractiveWorkflow {
+        turns: 1,
+        finished_commit: Some(commit(HEAD)),
+        ..InteractiveWorkflow::default()
+    });
     stale.review.draft = Some(Draft {
         head: commit(HEAD),
         needs_evidence: false,
@@ -514,6 +526,7 @@ async fn manual_repairs_discard_stale_managed_draft_markers(_app: Application) {
         reviewed: true,
         rejection: None,
         ready: true,
+        update_body: false,
     });
     store::save(task, &stale).await.unwrap();
     let repair = feedback::Repair {
@@ -525,8 +538,9 @@ async fn manual_repairs_discard_stale_managed_draft_markers(_app: Application) {
         .unwrap();
     assert!(stale.review.draft.is_none() && stale.review.restore.is_none());
 
-    manual_conflict(task).await;
-    let mut pending = store::workflow(task).await.unwrap().unwrap();
+    let next = conflict_round(task).await;
+    assert!(next.review.draft.is_none() && next.review.restore.is_none());
+    let mut pending = next;
     pending.review.restore = Some(commit(HEAD));
     store::save(task, &pending).await.unwrap();
     dispatch_with_host(&fake.host(), task).await.unwrap();
@@ -536,12 +550,19 @@ async fn manual_repairs_discard_stale_managed_draft_markers(_app: Application) {
 }
 
 #[laravel::test(app = app)]
-async fn manual_persisted_unready_draft_is_discarded_before_reconciliation(_app: Application) {
+async fn interactive_persisted_unready_draft_is_discarded_before_reconciliation(_app: Application) {
     let task = gate_tests::manual().await;
     let group = tasks::find(task).await.unwrap();
     let head = commit(HEAD);
     approve(&group, HEAD, "review").await;
     published(&group).await;
+    let mut wf = store::workflow(task).await.unwrap().unwrap();
+    wf.interactive = Some(InteractiveWorkflow {
+        turns: 1,
+        finished_commit: Some(head.clone()),
+        ..InteractiveWorkflow::default()
+    });
+    store::save(task, &wf).await.unwrap();
 
     let stale_draft = serde_json::to_string(&Draft {
         head: head.clone(),
@@ -550,6 +571,7 @@ async fn manual_persisted_unready_draft_is_discarded_before_reconciliation(_app:
         reviewed: true,
         rejection: None,
         ready: false,
+        update_body: false,
     })
     .unwrap();
     tasks_store::sql(
@@ -716,6 +738,7 @@ async fn conflict_draft_reviewer_and_repair_retry_their_own_pending_turn(_app: A
                 ci: None,
                 reviewed: false,
                 rejection: None,
+                update_body: false,
             });
         } else {
             next.review.rejected = Some(commit(HEAD));

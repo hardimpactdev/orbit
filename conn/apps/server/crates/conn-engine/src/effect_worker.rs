@@ -66,6 +66,12 @@ pub(crate) struct TestHooks {
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
+    /// The pump took the active run off a live session at its terminal and has not stored the
+    /// run's end: sends, then waits.
+    pub(crate) terminal_pause: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     /// A row of this effect type was claimed (its status is `running`) and is about to run:
     /// sends.
     pub(crate) claimed: Option<(&'static str, tokio::sync::oneshot::Sender<()>)>,
