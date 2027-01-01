@@ -11,7 +11,7 @@ use std::{
 };
 
 use chrono::{DateTime, TimeDelta, Utc};
-use futures::{future::try_join_all, try_join};
+use futures::{future::try_join_all, join, try_join};
 use orbit_proto::{
     dashboard::{
         Change, Compared, Count, Reason, Window,
@@ -28,7 +28,7 @@ const FAILURES: &str = "orbit_route_failures_total";
 const MAX_SERIES: usize = 3000;
 /// The most bytes of one answer of Prometheus: a number for each hour of a month and each Route.
 const MAX_BODY: usize = 8 * 1024 * 1024;
-/// How many scrapes in a row may be missing, in minutes. The counters go on meanwhile, so nothing is lost by that.
+/// How many scrapes of an hour may be missing. The counters go on meanwhile, so the hour is taken for complete.
 const MISSING: i64 = 5;
 
 /// Answers `query` from the Prometheus at `url` within `budget`.
@@ -40,9 +40,25 @@ pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
     let Some(prometheus) = prometheus.filter(|_| !query.routes.is_empty()) else {
         return Reply::gap(query, Reason::Unavailable);
     };
-    match prometheus.part("Routes", read(&prometheus, query)).await {
-        Ok((found, newest)) => reply(query, &found, newest),
-        Err(reason) => Reply::gap(query, reason),
+    // Without the scrapes nobody knows what was measured. The requests and the failures each stand without the other.
+    let (newest, seen, requests, failures) = join!(
+        prometheus.part("the scrapes of Routes", newest(&prometheus, query)),
+        prometheus.part("the scrapes of Routes", read(&prometheus, query, &SEEN)),
+        prometheus.part(
+            "requests to Routes",
+            read(&prometheus, query, &[Ask::Requests])
+        ),
+        prometheus.part(
+            "failures of Routes",
+            read(&prometheus, query, &[Ask::Failures])
+        ),
+    );
+    match (newest, seen) {
+        (Ok(newest), Ok(mut found)) => {
+            let unread = [requests, failures].map(|read| read.map(|own| found.extend(own)).err());
+            reply(query, &Read { found, unread }, newest)
+        }
+        (Err(reason), _) | (_, Err(reason)) => Reply::gap(query, reason),
     }
 }
 
@@ -63,14 +79,8 @@ enum Ask {
     Resets,
 }
 
-const ASKS: [Ask; 6] = [
-    Ask::Requests,
-    Ask::Failures,
-    Ask::Seen,
-    Ask::Began,
-    Ask::UnknownStart,
-    Ask::Resets,
-];
+/// What says how much was measured, of the requests and the failures alike: they are scraped together.
+const SEEN: [Ask; 4] = [Ask::Seen, Ask::Began, Ask::UnknownStart, Ask::Resets];
 
 impl Ask {
     /// The query for hours that are `length` milliseconds long.
@@ -118,23 +128,45 @@ impl Ask {
 type Place = (Ask, i64, i64);
 type Found = HashMap<Place, f64>;
 
-async fn read(
+/// What was read, and why the requests or the failures were not.
+struct Read {
+    found: Found,
+    unread: [Option<Reason>; 2],
+}
+
+fn ids(query: &Query) -> Vec<String> {
+    query.routes.iter().map(|one| one.id.to_string()).collect()
+}
+
+/// When one of the Routes was last scraped, unless they have too many series.
+async fn newest(
     prometheus: &Prometheus<'_>,
     query: &Query,
-) -> Result<(Found, Option<DateTime<Utc>>), Reason> {
-    let ids: Vec<_> = query.routes.iter().map(|one| one.id.to_string()).collect();
+) -> Result<Option<DateTime<Utc>>, Reason> {
     let series = format!(
         "{REQUESTS}{{job=\"{NODE_EXPORTER_JOB}\",{}}}",
-        one_of("route", &ids)
+        one_of("route", &ids(query))
     );
     let both = Window {
         start: query.previous().start,
         end: query.current().end,
     };
-    prometheus.check_size(&series, MAX_SERIES, both).await?;
+    let newest = format!("max(timestamp({series}))");
+    let now = Run::moment(query.current().end);
+    let ((), newest) = try_join!(
+        prometheus.check_size(&series, MAX_SERIES, both),
+        prometheus.range(newest, now, Load::Light)
+    )?;
+    let newest = newest.first().and_then(|line| line.values.first());
+    let newest = newest.map(|(_, at)| number(at)).transpose()?;
+    Ok(newest.and_then(|at| DateTime::from_timestamp_millis((at * 1000.0) as i64)))
+}
+
+async fn read(prometheus: &Prometheus<'_>, query: &Query, asks: &[Ask]) -> Result<Found, Reason> {
+    let ids = ids(query);
     let windows = [query.current(), query.previous()].into_iter();
     let runs = windows.flat_map(|window| runs(window, HOUR));
-    let asks = runs.flat_map(|run| ASKS.map(|ask| (ask, run)));
+    let asks = runs.flat_map(|run| asks.iter().map(move |&ask| (ask, run)));
     let lines = asks.map(async |(ask, run)| {
         let load = if ask == Ask::Seen {
             Load::Heavy
@@ -145,18 +177,8 @@ async fn read(
         let lines = lines.await?.into_iter().map(|line| found(ask, &line));
         lines.collect::<Result<Vec<_>, _>>()
     });
-    let newest = format!("max(timestamp({series}))");
-    let now = Run::moment(query.current().end);
-    let (lines, newest) = try_join!(
-        try_join_all(lines),
-        prometheus.range(newest, now, Load::Light)
-    )?;
-    let newest = newest.first().and_then(|line| line.values.first());
-    let newest = newest.map(|(_, at)| number(at)).transpose()?;
-    Ok((
-        lines.into_iter().flatten().flatten().collect(),
-        newest.and_then(|at| DateTime::from_timestamp_millis((at * 1000.0) as i64)),
-    ))
+    let lines = try_join_all(lines).await?;
+    Ok(lines.into_iter().flatten().flatten().collect())
 }
 
 fn found(ask: Ask, line: &Line) -> Result<Vec<(Place, f64)>, Reason> {
@@ -173,27 +195,32 @@ fn found(ask: Ask, line: &Line) -> Result<Vec<(Place, f64)>, Reason> {
 type Hour = (Window, [Count; 2]);
 
 /// What the Route `id`, which is there since `since`, had in `hour`.
-fn count(found: &Found, id: i64, since: DateTime<Utc>, hour: Window) -> [Count; 2] {
-    let get = |ask| found.get(&(ask, id, hour.end.timestamp_millis())).copied();
+fn count(read: &Read, id: i64, since: DateTime<Utc>, hour: Window) -> [Count; 2] {
+    let get = |ask| {
+        read.found
+            .get(&(ask, id, hour.end.timestamp_millis()))
+            .copied()
+    };
     let any = |ask| get(ask).is_some_and(|number| number > 0.0);
     let there = hour.end - hour.start.max(since);
     let due = there.num_milliseconds().max(0) / SCRAPE;
     let short = get(Ask::Seen).unwrap_or(0.0) < (due - MISSING) as f64;
     let grown = get(Ask::Requests);
+    let known = match read.unread[0] {
+        None => grown.is_some(),
+        Some(_) => any(Ask::Seen) && !any(Ask::Resets),
+    };
     let reasons = [
         (any(Ask::Resets), Reason::Reset),
         (any(Ask::UnknownStart), Reason::UnknownStart),
         (short && any(Ask::Began), Reason::Absent),
-        (
-            short && grown.is_some() && !any(Ask::Began),
-            Reason::MissedScrapes,
-        ),
+        (short && known && !any(Ask::Began), Reason::MissedScrapes),
     ];
     let reasons = reasons.into_iter();
     let mut reasons: BTreeSet<_> = reasons
         .filter_map(|(found, reason)| found.then_some(reason))
         .collect();
-    if grown.is_none() && reasons.is_empty() {
+    if !known && reasons.is_empty() {
         // Right after it came, or after the hour began, no scrape can be there yet.
         let begun = (1..=MISSING).contains(&due) || (due == 0 && there > TimeDelta::zero());
         reasons.insert(if begun {
@@ -202,11 +229,12 @@ fn count(found: &Found, id: i64, since: DateTime<Utc>, hour: Window) -> [Count; 
             Reason::Absent
         });
     }
-    [
-        Count::new(grown, reasons.clone()),
-        // One without a failure is left out of the answer.
-        Count::new(grown.map(|_| get(Ask::Failures).unwrap_or(0.0)), reasons),
-    ]
+    // A Route without a failure is left out of the answer.
+    let failed = known.then(|| get(Ask::Failures).unwrap_or(0.0));
+    [(grown, read.unread[0]), (failed, read.unread[1])].map(|(value, unread)| match unread {
+        None => Count::new(value, reasons.clone()),
+        Some(reason) => Count::new(None, BTreeSet::from([reason])),
+    })
 }
 
 fn total(hours: &[Hour], group: usize) -> Count {
@@ -224,7 +252,7 @@ fn change(previous: &[Hour], current: &[Hour], group: usize) -> Option<Change> {
     Change::between_totals(&own(previous), &own(current))
 }
 
-fn reply(query: &Query, found: &Found, newest: Option<DateTime<Utc>>) -> Reply {
+fn reply(query: &Query, read: &Read, newest: Option<DateTime<Utc>>) -> Reply {
     let windows = [query.previous(), query.current()].map(|window| window.split(HOUR));
     let all: Vec<_> = query
         .routes
@@ -232,7 +260,7 @@ fn reply(query: &Query, found: &Found, newest: Option<DateTime<Utc>>) -> Reply {
         .map(|route| {
             let hours = windows.each_ref().map(|hours| {
                 let hours = hours.iter();
-                let hours = hours.map(|hour| (*hour, count(found, route.id, route.since, *hour)));
+                let hours = hours.map(|hour| (*hour, count(read, route.id, route.since, *hour)));
                 hours.collect::<Vec<Hour>>()
             });
             (route, hours)
@@ -258,7 +286,8 @@ fn reply(query: &Query, found: &Found, newest: Option<DateTime<Utc>>) -> Reply {
             let own = all.iter().filter(|(route, hours)| {
                 let mut counts = hours.iter().flatten();
                 route.since < hour.end
-                    && (!measured || counts.any(|(_, [all, _])| all.value.is_some()))
+                    && (!measured
+                        || counts.any(|(_, both)| both.iter().any(|one| one.value.is_some())))
             });
             let own: Vec<_> = own.map(|(_, hours)| &hours[window][at].1).collect();
             let sum = |group: usize| match &own[..] {
@@ -270,7 +299,9 @@ fn reply(query: &Query, found: &Found, newest: Option<DateTime<Utc>>) -> Reply {
         hours.collect::<Vec<Hour>>()
     };
     let (previous, current) = (sums(0, false), sums(1, false));
-    let mut reply = Reply::build(query, newest, ranked(domains.collect()), |group, window| {
+    let mut domains = ranked(domains.collect());
+    domains.reasons = read.unread.into_iter().flatten().collect();
+    let mut reply = Reply::build(query, newest, domains, |group, window| {
         let hours = previous.iter().chain(&current);
         let own = hours.filter(|(hour, _)| hour.start >= window.start && hour.end <= window.end);
         total(

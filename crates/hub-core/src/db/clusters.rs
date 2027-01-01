@@ -352,18 +352,14 @@ pub async fn private_routes(id: i64) -> Result<Vec<(String, String)>> {
     .collect()
 }
 
-/// The ID of each of [`private_routes`], by its domain.
-pub async fn private_route_ids(id: i64) -> Result<std::collections::BTreeMap<String, i64>> {
-    sql(
-        "SELECT r.domain, r.id FROM routes r JOIN cluster_nodes m ON m.node = r.node
-         WHERE m.cluster_id = ?1 AND r.status = 'active' AND r.publication = 'private'",
-    )?
-    .bind(id)
-    .select()
-    .await?
-    .iter()
-    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
-    .collect()
+/// The ID of every private Route by its domain, also of those on a node that is about to join a Cluster.
+pub async fn private_route_ids() -> Result<std::collections::BTreeMap<String, i64>> {
+    sql("SELECT domain, id FROM routes WHERE publication = 'private'")?
+        .select()
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+        .collect()
 }
 
 /// Records that `node` holds, or is about to get, a configuration of Cluster `id` it is no member of, as the holder of the fleet

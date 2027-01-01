@@ -39,8 +39,11 @@ sequenceDiagram
       A->>A: Add up by Route what its counters grew in each hour
       %%> - what each series has at the end of the hour less what it had at the start, over all machines. So a Route that moved within the hour has both parts
       %%> - the queries name the Routes of the question, and are as many for any number of them. At most 3000 series, 8 MiB for an answer and 10 seconds for everything
+      opt The requests or the failures cannot be read
+        Note over A: Only these are gaps with the reason. The others and the Routes stay
+      end
       A->>A: Add the hours up to buckets and windows, and compare them
-      %%> - up to five missing scrapes in an hour lose nothing, as the counters go on meanwhile. After more the hour is incomplete: `missed_scrapes`, or `absent` when the counter began in it
+      %%> - an hour with up to five missing scrapes is complete, as the counters go on meanwhile. With more it is incomplete: `missed_scrapes`, or `absent` when the counter began in it
       %%> - an hour without the counter is a gap with `absent`, and never zero. A counter that stands still is zero
       %%> - a counter that is first seen above zero, such as after an outage, has `unknown_start`, and one that lost its ledger `reset`
       %%> - the change compares complete hours by the rules of the Dashboard (`metrics/dashboard`). A Route that was not there yet had no requests in the sums, and one that was never counted in either window is left out of their comparison

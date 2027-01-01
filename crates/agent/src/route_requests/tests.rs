@@ -130,13 +130,18 @@ fn only_what_visitors_reach_here_first_is_counted() {
             assert!(!shown.contains(host), "{shown}");
         }
     }
-    // A Router from before the Hub named the Routes counts nothing for them.
+    // A Router from before the Hub named the Routes counts nothing for them. Once it does, they count from then on, though that is no
+    // change of Caddy's own configuration.
     let unnamed = json!({"member_sources": [], "router_sources": [],
         "proxies": [{"domain": "tool.test", "upstream": "10.44.0.4:443"}]});
     let state = serving(&[], unnamed);
     let mut ledger = looked(&state);
     ledger.count(&state, &counted, NOW + 300);
     assert_eq!(totals(&ledger), []);
+    let named = serving(&[], router(&[("tool.test", 2)]));
+    ledger.count(&named, &counted, NOW + 360);
+    ledger.count(&named, &caddy("1", &[("tool.test", 5, 1)]), NOW + 420);
+    assert_eq!(totals(&ledger), [(2, 2, 1)]);
 }
 
 /// A Route that another one forwards to has its own visitors and those of the other (F2). On a Router they go to the member without

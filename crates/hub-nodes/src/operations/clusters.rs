@@ -99,7 +99,7 @@ struct Plan {
     cluster: Cluster,
     nodes: BTreeMap<String, Node>,
     routes: Vec<(String, String)>,
-    /// The ID of each of them, by its domain.
+    /// The ID of each of them, by its domain, and of the private Routes on other nodes.
     ids: BTreeMap<String, i64>,
     /// Earlier LAN addresses of members whose LAN change the Cluster has not converged on yet, by member. Only a live
     /// change of an active Router ([`Plan::load_live`]) keeps admitting them until that member's refresh succeeds; a
@@ -147,7 +147,7 @@ impl Plan {
             cluster,
             nodes,
             routes,
-            ids: clusters::private_route_ids(id).await.map_err(db_error)?,
+            ids: clusters::private_route_ids().await.map_err(db_error)?,
             obsolete: BTreeMap::new(),
             applied: BTreeMap::new(),
             router_obsolete: Vec::new(),

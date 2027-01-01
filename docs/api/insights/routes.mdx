@@ -149,14 +149,10 @@ The numbers are estimates:
 
 - Caddy starts to count again whenever its configuration changes, which is with every change of a Route on the machine. The requests since the last look are lost, at most those of one minute, with the connections that were still open.
 - A request can appear up to two minutes late, and up to four for a Route that is new on a machine.
-- While a Cluster gets its first Router or loses it, both machines count what goes through the Router, until private DNS answers have expired. That takes about half a minute.
+- A few requests can be lost or counted twice when a Route moves back to a machine within the hour, in the half minute in which a Cluster changes its Router, and when scrapes are missed at the turn of an hour.
 - After the Hub's database was restored from a backup, a new Route can get an ID that was used since that backup, with the numbers of that time.
 
 Nothing is counted for a request that never reached Caddy, on a Mac, and on a node without the [Caddy listener for Metrics](/concepts/metrics#scrape-paths).
-
-<Note>
-  A Router counts the Routes of other nodes once the Hub sent it their IDs, which takes an `orbit-agent` on the Router that has this read. The Hub sends them whenever a private Route in the Cluster is created, renamed, moved or removed. Until then these Routes are `null`.
-</Note>
 
 ## Numbers
 
@@ -165,12 +161,12 @@ Nothing is counted for a request that never reached Caddy, on a Mac, and on a no
 | `series` | The metric `requests` in two groups over all Routes of the scope: `total`, and `failed` for answers with a code from 500. |
 | `domains.found` | At most 50 Routes: those with most failures in the current window first, then those with most requests, then the older ones. `name` is the domain now and `ref` the Route, which [`route:show`](/api/route/show) reads. A Route without requests is there with `0`, and one that was not counted is last with `null`. |
 | `domains.more` | Whether the caller reaches more Routes. The sums in `series` have those too. |
-| `domains.reasons` | Why the Routes could not be read. |
+| `domains.reasons` | Why the requests, the failures or both could not be read. When only one of them could not, the Routes are there with the other. |
 | `change` | Compares as on the [Dashboard](/api/insights/dashboard#numbers), by the average per complete hour. In `series`, a Route that did not exist yet had no requests, and one that was never counted in either window does not prevent a comparison. |
 
 ## What is not known
 
-What was not measured is `null`, never `0`. `coverage` says how much of a span a number covers, `reasons` why it is not all, and `incomplete` in which buckets. Up to five missing scrapes in an hour lose nothing, because the counters go on meanwhile.
+What was not measured is `null`, never `0`. `coverage` says how much of a span a number covers, `reasons` why it is not all, and `incomplete` in which buckets. An hour with up to five missing scrapes still counts as complete, because the counters go on meanwhile.
 
 | Reason | Meaning |
 | --- | --- |
@@ -179,7 +175,7 @@ What was not measured is `null`, never `0`. `coverage` says how much of a span a
 | `unknown_start` | The counter already stood above zero when it was first seen, such as after an outage. What it had then is in no number. |
 | `reset` | The machine lost its counts and began at zero. |
 | `pending` | The hour began, or the Route was added, less than five minutes ago. |
-| `timed_out`, `too_large`, `unavailable` | The read failed, or the caller reaches more than 1000 Routes. |
+| `timed_out`, `too_large`, `unavailable` | The requests, the failures or both could not be read, or the caller reaches more than 1000 Routes. |
 
 `sources.metrics` has the state of the whole answer, as on the [Dashboard](/api/insights/dashboard#what-is-not-known). It is `unavailable` with a reason when Metrics is off, not set up or does not answer. That includes a Metrics node whose `orbit-agent` is older than this read: update the agent there.
 

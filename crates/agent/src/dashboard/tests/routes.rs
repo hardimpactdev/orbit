@@ -501,6 +501,58 @@ async fn a_failing_prometheus_leaves_the_requests_to_routes_as_gaps() {
     assert_eq!((reply.series.len(), reply.counts().count()), (0, 0));
 }
 
+/// When only the failures cannot be read, the requests and the Routes stay, and the other way round.
+#[tokio::test]
+async fn one_query_that_fails_takes_only_its_own_row() {
+    async fn refuse(
+        Params(p): Parameters,
+        State((url, name)): State<(String, &'static str)>,
+    ) -> Result<String, StatusCode> {
+        let grown = format!("sum by (route) ((last_over_time({name}");
+        if p.get("query").is_some_and(|asked| asked.contains(&grown)) {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        let path = if p.contains_key("query") {
+            "query_range"
+        } else {
+            "series"
+        };
+        let client = hardened_client(PATIENCE, PATIENCE).build().unwrap();
+        let request = client.get(format!("{url}/api/v1/{path}")).query(&p);
+        Ok(request.send().await.unwrap().text().await.unwrap())
+    }
+    let tallies = Tallies::default()
+        .on("app", 1, LONG_AGO)
+        .on("app", 2, LONG_AGO)
+        .counts("app", 2, "2026-12-30T08:10:30Z", 3, 2);
+    let (url, _) = stand_in(tallies.world(START)).await;
+    for (name, all, broken) in [(FAILURES, Some(3.0), None), (REQUESTS, None, Some(2.0))] {
+        let router = Router::new()
+            .route("/api/v1/{*path}", get(refuse))
+            .with_state((url.clone(), name));
+        let source = Source {
+            url: serve(router).await,
+            _server: None,
+        };
+        let reply = asked(&source, &ask(Period::Day, [route(1), route(2)])).await;
+        for (series, value) in rows(&reply).into_iter().zip([all, broken]) {
+            assert_eq!(series.current.value, value);
+            assert_eq!(series.change.is_some(), value.is_some());
+            let missing: &[_] = if value.is_some() {
+                &[]
+            } else {
+                &[Reason::Unavailable]
+            };
+            assert_eq!(reasons(&series.current), missing);
+        }
+        let order: Vec<_> = reply.domains.found.iter().map(|one| one.id).collect();
+        assert_eq!(order, [2, 1]);
+        let windows = |value: Option<f64>| [value.map(|_| 0.0), value];
+        assert_eq!(values(&reply, 2), [windows(all), windows(broken)]);
+        assert_eq!(reply.domains.reasons, BTreeSet::from([Reason::Unavailable]));
+    }
+}
+
 /// A month of 90 Routes on a real Prometheus: every request is found once in every period, and well within the time that an answer may
 /// take.
 #[tokio::test]
