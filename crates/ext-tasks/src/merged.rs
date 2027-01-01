@@ -566,6 +566,9 @@ enum MergedHead {
     Unknown,
     /// The end a failed Instance removal cut off: it was authorized, so a task still flagged `cleanup_failed` ends.
     Cleanup,
+    /// One node-return attempt after the automatic cleanup budget was spent: runs only while still flagged
+    /// `cleanup_failed` with no active `cleanup` retry row, and leaves `task_retries` empty if it fails again.
+    CleanupOnce,
     /// As [`Self::Unknown`], once a park or a wake that held the Instance ended: a cleanup the hold refused runs again.
     Hold,
 }
@@ -579,6 +582,11 @@ pub(crate) async fn schedule(task: i64) {
 /// while the task is still flagged `cleanup_failed`, even for a task still at work.
 pub(crate) async fn retry_cleanup(task: i64) {
     spawn(task, MergedHead::Cleanup).await;
+}
+
+/// One node-return cleanup attempt for a merged task whose automatic cleanup budget already ran out (`crate::retries`).
+pub(crate) async fn retry_cleanup_once(task: i64) {
+    spawn(task, MergedHead::CleanupOnce).await;
 }
 
 /// [`schedule`], ending a task still at work too when its recorded publication merged into the default branch.
@@ -626,11 +634,24 @@ async fn run(task: i64, merged: MergedHead) -> HostResult<()> {
     if cleanup_failed && matches!(merged, MergedHead::Published | MergedHead::Unknown) {
         return Ok(());
     }
+    // A manual `task:complete` that ran in the handoff window creates its own retry row if it fails; bow out to it.
+    if merged == MergedHead::CleanupOnce
+        && (!cleanup_failed
+            || crate::retries::get(task, crate::retries::RetryKind::Cleanup)
+                .await?
+                .is_some())
+    {
+        return Ok(());
+    }
     let status = tasks::status_of(&row)?;
     let held = held(task).await?;
     // A task that only waits ends, also one whose merge was held while its agents finished their round. A task still at
     // work ends too when its reviewed publication is what merged into the default branch.
-    let cleanup = cleanup_failed && matches!(merged, MergedHead::Cleanup | MergedHead::Hold);
+    let cleanup = cleanup_failed
+        && matches!(
+            merged,
+            MergedHead::Cleanup | MergedHead::CleanupOnce | MergedHead::Hold
+        );
     let pending = store::teardown(task).await?.is_some();
     let parked = pending && crate::teardown::queued_parked_completion(&*host, task).await?;
     if status == TaskStatus::WaitingForReview
@@ -646,8 +667,13 @@ async fn run(task: i64, merged: MergedHead) -> HostResult<()> {
             crate::operation_input(task),
             lock,
             Box::pin(async move {
-                lifecycle::close(&worker, task, End::Complete, crate::teardown::Check::Work)
-                    .await?;
+                if merged == MergedHead::CleanupOnce {
+                    lifecycle::close_exhausted_cleanup(&worker, task, crate::teardown::Check::Work)
+                        .await?;
+                } else {
+                    lifecycle::close(&worker, task, End::Complete, crate::teardown::Check::Work)
+                        .await?;
+                }
                 if let Some(owner) = &row.owner {
                     crate::owner::merged(&worker, owner).await?;
                 }

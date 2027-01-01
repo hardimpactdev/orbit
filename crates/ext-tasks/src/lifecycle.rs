@@ -2933,6 +2933,9 @@ enum Asked {
     Request,
     /// The Hub itself: a merge, a closed pull request, or a safety wake that resumes an end.
     Hub,
+    /// A node-return retry of a merged task whose automatic cleanup budget is already spent: runs once without
+    /// creating a new retry row if removal fails again.
+    ExhaustedCleanup,
 }
 
 /// Ends task `id` while the caller's Operation holds the task lock: `task:cancel`, `task:complete`, the end of a merged
@@ -2950,6 +2953,16 @@ pub(crate) async fn close(
     check: teardown::Check,
 ) -> HostResult<()> {
     run(worker, id, end, check, Asked::Hub).await
+}
+
+/// One cleanup attempt for a merged task whose automatic cleanup budget already ran out, triggered when its hosting
+/// node returned. Leaves `task_retries` empty if removal fails again.
+pub(crate) async fn close_exhausted_cleanup(
+    worker: &Arc<dyn Host>,
+    id: i64,
+    check: teardown::Check,
+) -> HostResult<()> {
+    run(worker, id, End::Complete, check, Asked::ExhaustedCleanup).await
 }
 
 /// [`close`], for whoever `asked`. A queued start of the task is passed over from here on, and looked at again if the
@@ -3050,8 +3063,12 @@ async fn end_held(
         if let Err(error) = removed {
             // A merge recorded while a cancel ran wins: its cleanup is retried as a completion.
             if merged || merged_now(id).await? {
-                let node = cleanup_node(&**worker, instance).await;
-                cleanup_failed(id, &error, node.as_deref()).await?;
+                if asked == Asked::ExhaustedCleanup {
+                    cleanup_failed_exhausted(id, &error).await?;
+                } else {
+                    let node = cleanup_node(&**worker, instance).await;
+                    cleanup_failed(id, &error, node.as_deref()).await?;
+                }
             }
             return Err(error);
         }
@@ -3271,6 +3288,27 @@ async fn cleanup_failed(id: i64, error: &Refusal, node: Option<&str>) -> HostRes
         .await?;
         crate::retries::record(id, crate::retries::RetryKind::Cleanup, &error.message, node)
             .await?;
+        workflow::changed(id).await
+    })
+    .await
+}
+
+/// Keeps `cleanup_failed` flagged with the exhausted notice after a node-return attempt fails, without inserting a
+/// retry row that would re-arm backoff or flicker owner failure notifications.
+async fn cleanup_failed_exhausted(id: i64, error: &Refusal) -> HostResult<()> {
+    let message = format!(
+        "{} {}",
+        cleanup_message(&error.message),
+        crate::retries::EXHAUSTED
+    );
+    tasks::transaction(async {
+        store::flag(
+            id,
+            AttentionReason::CleanupFailed,
+            Some(&message),
+            Utc::now(),
+        )
+        .await?;
         workflow::changed(id).await
     })
     .await
