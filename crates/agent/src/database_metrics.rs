@@ -37,9 +37,6 @@ use crate::executor::roles;
 const EVERY: Duration = Duration::from_secs(60);
 /// How long the Hub may take to say what runs here.
 const ANSWER: Duration = Duration::from_secs(10);
-/// For how many seconds a server does not tell slow queries by database after one for which it did not say where it was. The numbers of the
-/// databases could be too low then.
-const UNPLACED: i64 = 24 * 3600;
 /// After how many seconds the size of a database is read again. The rounds are not exactly a minute apart.
 const SIZE_EVERY: i64 = 3600 - 30;
 /// What is counted for no database that the Hub knows. No record has this ID.
@@ -53,18 +50,11 @@ struct Tally {
     since: i64,
 }
 
-impl Counted {
-    /// Whether the server tells at `now` in which database its slow queries were.
-    fn places(&self, now: i64) -> bool {
-        self.unplaced.is_none_or(|last| now - last >= UNPLACED)
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Counted {
     databases: BTreeMap<i64, Tally>,
     seen: Option<Seen>,
-    /// When the last slow query came for which the server did not say where it was, in seconds.
+    /// When the last slow query came for which the server did not say in which database it was, in seconds.
     unplaced: Option<i64>,
 }
 
@@ -158,8 +148,6 @@ impl Ledger {
             if slow.unplaced {
                 counted.unplaced = Some(seconds);
             }
-            // While no database shows its own, they are the server's alone, which has all of them in any case.
-            let places = slow.by_database && counted.places(seconds);
             let named = server.databases.iter().filter(|_| slow.by_database);
             for id in named.map(|one| one.id).chain([NONE]) {
                 counted.databases.entry(id).or_insert(Tally {
@@ -169,7 +157,7 @@ impl Ledger {
             }
             for (name, new) in &slow.new {
                 let own = server.databases.iter().find(|one| one.name == *name);
-                let id = own.filter(|_| places).map_or(NONE, |one| one.id);
+                let id = own.map_or(NONE, |one| one.id);
                 if let Some(tally) = counted.databases.get_mut(&id) {
                     tally.total += new;
                 }
@@ -196,9 +184,10 @@ impl Ledger {
     }
 
     /// What the exporter shows of the servers that were `measured` in this round, and of no other.
-    fn render(&self, measured: &[Measured<'_>], now: i64) -> String {
+    fn render(&self, measured: &[Measured<'_>]) -> String {
         let (mut connections, mut limits) = (String::new(), String::new());
         let (mut queries, mut starts, mut sizes) = (String::new(), String::new(), String::new());
+        let mut unplaced = String::new();
         for Measured { server, look } in measured {
             let id = server.id;
             let labels = |database: i64| match database {
@@ -215,10 +204,17 @@ impl Ledger {
             // Without all that happened since the last look the number would say too little.
             let told = look.slow.as_ref().is_some_and(|slow| !slow.lost);
             let counted = self.servers.get(&id).filter(|_| told);
-            // The one that counts what is in no database first: it says whether the server tells slow queries at all.
-            let places = counted.is_some_and(|counted| counted.places(now));
-            let tallies = counted.iter().flat_map(|counted| &counted.databases);
-            for (database, tally) in tallies.filter(|(id, _)| places || **id == NONE) {
+            // The databases have all that is known to be theirs. What is not known can have been in any of them.
+            if let Some(last) = counted.and_then(|counted| counted.unplaced) {
+                let last = u64::try_from(last).unwrap_or(0);
+                line(
+                    &mut unplaced,
+                    "slow_queries_unplaced_timestamp_seconds",
+                    &labels(NONE),
+                    last,
+                );
+            }
+            for (database, tally) in counted.iter().flat_map(|counted| &counted.databases) {
                 let labels = labels(*database);
                 line(&mut queries, "slow_queries_total", &labels, tally.total);
                 // What a counter has when it is first scraped came since then.
@@ -242,6 +238,7 @@ impl Ledger {
             ("connections_max gauge", limits),
             ("slow_queries_total counter", queries),
             ("slow_queries_start_timestamp_seconds gauge", starts),
+            ("slow_queries_unplaced_timestamp_seconds gauge", unplaced),
             ("size_bytes gauge", sizes),
         ];
         let families = families.into_iter().filter(|(_, lines)| !lines.is_empty());
@@ -373,7 +370,7 @@ impl Rounds {
         for one in &measured {
             ledger.add(one, now);
         }
-        let text = ledger.render(&measured, now.timestamp());
+        let text = ledger.render(&measured);
         drop(measured);
         let changed = ledger.facts() != before || !self.ledger_file.exists();
         (self.ledger, self.faults) = (ledger, faults);

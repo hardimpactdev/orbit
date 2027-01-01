@@ -205,7 +205,9 @@ pub fn action_timeout(kind: &str) -> Duration {
         action::INSTANCE_CONNECTION_ENVIRONMENT
         | action::INSTANCE_SYNC_ENVIRONMENT
         | action::INSTANCE_MAILPIT_SETUP => ATTACH_ACTION_TIMEOUT,
-        action::DATABASE_SERVER_CREATE => DATABASE_SERVER_ACTION_TIMEOUT,
+        action::DATABASE_SERVER_CREATE | action::DATABASE_SERVER_RESTART => {
+            DATABASE_SERVER_ACTION_TIMEOUT
+        }
         action::DATABASE_WRITE => DATABASE_SQL_ACTION_TIMEOUT,
         action::DATABASE_IMPORT => DATABASE_IMPORT_ACTION_TIMEOUT,
         action::DATABASE_USER_CREATE => DATABASE_USER_ACTION_TIMEOUT,
@@ -2079,6 +2081,7 @@ pub(crate) mod tests {
             action::INSTANCE_DESTROY,
             action::PROCESS_CREATE,
             action::DATABASE_SERVER_CREATE,
+            action::DATABASE_SERVER_RESTART,
             action::DATABASE_SERVER_DESTROY,
         ] {
             assert!(budget(kind) >= confirm::TURN + ACTION_TIMEOUT, "{kind}");

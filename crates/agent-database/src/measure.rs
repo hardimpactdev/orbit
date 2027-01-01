@@ -453,7 +453,7 @@ const MY_CONNECTIONS: &str = "SELECT (SELECT CAST(VARIABLE_VALUE AS SIGNED) FROM
 
 /// How many statements of each schema took a second or longer, and of all. The histograms have a step at exactly that. The one by digest is
 /// read only for the digests that were ever slow: it has 450 steps for each. MySQL makes no digest of a prepared statement that a client
-/// executes, so only the first row has these. It comes first: a statement that ends meanwhile is then missing there, and not counted twice.
+/// executes, and puts one that it has no more room for in a row of no schema. So only the first row has these. It comes first: a statement that ends meanwhile is then missing there, and not counted twice.
 fn my_statements() -> String {
     let slow = u64::from(SLOW_SECONDS) * 1_000_000_000_000;
     format!(
@@ -463,7 +463,7 @@ fn my_statements() -> String {
             FROM performance_schema.events_statements_summary_by_digest s \
             STRAIGHT_JOIN performance_schema.events_statements_histogram_by_digest h \
                 ON h.SCHEMA_NAME <=> s.SCHEMA_NAME AND h.DIGEST <=> s.DIGEST \
-            WHERE s.MAX_TIMER_WAIT >= {slow} AND h.BUCKET_TIMER_LOW >= {slow} GROUP BY 1"
+            WHERE s.DIGEST IS NOT NULL AND s.MAX_TIMER_WAIT >= {slow} AND h.BUCKET_TIMER_LOW >= {slow} GROUP BY 1"
     )
 }
 

@@ -9676,7 +9676,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Starts a `database_server.restart` Operation by which a person restarts a server: the node makes its container anew on the same data volume, with the command that servers have now, and checks the login. A PostgreSQL server from before Orbit counted slow queries does so from then on. All connections to the server end. When the new container does not answer, the one from before runs again and the Operation fails. Orbit restarts no server by itself.",
+        "description": "Starts a `database_server.restart` Operation by which a person restarts a server: the node makes its container anew on the same data volume, with the command that servers have now, and checks the login. A PostgreSQL server from before Orbit counted slow queries does so from then on. All connections to the server end. When the new container does not answer, the one from before runs again and the Operation fails. An agent from before this operation leaves the server as it is, and the Operation fails with `database.agent_upgrade_required`. Orbit restarts no server by itself.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseServerSlug"

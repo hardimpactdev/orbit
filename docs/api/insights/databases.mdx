@@ -188,13 +188,13 @@ Once a minute the `orbit-agent` of each machine asks the managed database server
 | Server | Connections | Slow queries |
 | --- | --- | --- |
 | PostgreSQL | Client connections, of `max_connections`. It is full when only the slots kept for administrators are left. | By database, from the extension `pg_stat_statements`. Only a server that has it loaded tells them. |
-| MySQL | `Threads_connected`, of `max_connections`. | From the statement histograms of the Performance Schema, also of queries that failed. By database unless they are prepared statements. |
+| MySQL | `Threads_connected`, of `max_connections`. | From the statement histograms of the Performance Schema, also of queries that failed. By database, except for prepared statements. |
 | Valkey | `connected_clients`, of `maxclients`. | For the server only, from its slow log. |
 
 The agent's own connection is not counted. A query is slow when it took `slow_seconds` or longer.
 
 - PostgreSQL keeps sums for each statement, and no list of its runs. A statement that ran once or twice within the minute is counted exactly. When it ran more often, the smallest number of slow runs counts that the sums allow: it is never too high, and can be too low when slow runs are among many quick ones of the same statement. A query that failed or was cancelled is in no sum.
-- MySQL does not say in which database a client executed a prepared statement, as Laravel and others do. The server has these queries. From the first one until a day after the last one its databases are `not_told`, as their numbers would be too low.
+- MySQL does not say in which database a client executed a prepared statement, as Laravel and others do. The server has these queries, and every database keeps those that are known to be its own. In an hour with such a prepared statement the databases of that server are `not_told`: one with slow queries of its own keeps its number, which can be too low, and one without any has no number for that hour. Other hours are not affected.
 - A Valkey slow log that is off, or that only takes commands above one second, tells nothing. Neither does one that overflowed within the minute.
 - A query counts when it ended, and appears up to two minutes later.
 
@@ -227,7 +227,7 @@ What was not measured is `null`, never `0`. `coverage` says how much of a span a
 | --- | --- |
 | `absent` | The machine was scraped, and has no measurement: the server was stopped, full or too slow, or it was not there yet. |
 | `missed_scrapes` | Prometheus lacks scrapes of the machine. |
-| `not_told` | The server was measured and does not tell this: PostgreSQL without `pg_stat_statements`, Valkey by database, and MySQL by database while it gets prepared statements. |
+| `not_told` | The server was measured and does not tell this: PostgreSQL without `pg_stat_statements`, Valkey by database, and MySQL by database in an hour with a slow prepared statement. |
 | `unknown_start` | The counter already stood above zero when it was first seen, such as after an outage of more than an hour. What it had then is in no number. |
 | `reset` | The machine lost its counts and began at zero. |
 | `pending` | The hour began, or the server or database was added, less than five minutes ago. |

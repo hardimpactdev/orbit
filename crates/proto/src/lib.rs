@@ -600,8 +600,12 @@ pub mod action {
     /// Checks the candidate's and the members' HTTPS listeners under the Fleet Root CA.
     pub const CLUSTER_ROUTER_PROBE: &str = "cluster.router_probe";
     /// Params `{"driver", "slug", "tag", "port", "address", "password", ...}`. Runs a managed PostgreSQL, MySQL or Valkey server. One that
-    /// runs is left as it is, unless its addresses change or `restart` says that a person restarts it.
+    /// runs is left as it is, unless its addresses change.
     pub const DATABASE_SERVER_CREATE: &str = "database_server.create";
+    /// Params: [`DATABASE_SERVER_CREATE`]'s. A person restarts the server: its container is made anew on the same volume, with the command
+    /// that servers have now. Answers as [`DATABASE_SERVER_CREATE`] and `{"restarted": true}`, which only a new container has. It is no
+    /// option of the create: an older agent would leave that out, and answer that all is well.
+    pub const DATABASE_SERVER_RESTART: &str = "database_server.restart";
     /// Params `{"driver", "slug", ...}`. Creates a database and its owner (SQL) or ACL user (Valkey).
     pub const DATABASE_CREATE: &str = "database.create";
     /// Params `{"driver", "address", "port", "root_password", "database", "username", "password"}`.
@@ -1015,6 +1019,7 @@ pub mod action {
         ROUTE_INGRESS_WATCH,
         ROUTE_CACHE_PURGE,
         DATABASE_SERVER_CREATE,
+        DATABASE_SERVER_RESTART,
         DATABASE_CREATE,
         DATABASE_REGISTER,
         DATABASE_TEST_CLEAN,

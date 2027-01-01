@@ -18,8 +18,12 @@ sequenceDiagram
   else Request is accepted
     Note over G: Claim the server
     G-->>C: 202 Accepted · Operation ID
-    G->>A: Sealed database_server.create order with restart
-    alt There is no container of Orbit for the server
+    G->>A: Sealed database_server.restart order
+    alt The agent is from before this order
+      A--xG: action.unknown
+      Note over G: The Operation fails with database.agent_upgrade_required
+      %%> The server runs on as it was. The order is no option of `database_server.create`, which an older agent would leave out and answer with success
+    else There is no container of Orbit for the server
       A--xG: database.server_container_missing
       %%> A new container would begin with an empty volume
     else There is one
@@ -33,7 +37,8 @@ sequenceDiagram
       end
       alt The new container answers
         A->>D: Remove the one from before
-        A-->>G: Journaled result
+        A-->>G: Journaled result with restarted
+        %%> Without it the Operation fails too. A container that stayed is no restart
       else It does not
         A->>D: Remove it, and run the one from before again
         A--xG: Error

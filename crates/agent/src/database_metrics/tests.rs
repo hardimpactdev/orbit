@@ -77,7 +77,7 @@ fn a_server_shows_what_was_measured_by_the_ids_of_the_hub() {
             look,
         }];
         ledger.add(&measured[0], at(seconds));
-        ledger.render(&measured, at(seconds).timestamp())
+        ledger.render(&measured)
     };
     let first = round(
         0,
@@ -137,30 +137,57 @@ fn a_server_shows_what_was_measured_by_the_ids_of_the_hub() {
         assert!(!text.contains("slow_queries"), "{text}");
         assert!(text.contains("connections{server=\"3\"} 5"), "{text}");
     }
-    // One of which it does not say where it was: no database has a number until a day after the last one.
-    let mut unplaced = look(5, &[("", 1)], &[]);
-    unplaced.slow.as_mut().unwrap().unplaced = true;
-    let (none, one) = (
-        "_total{server=\"3\"} ",
-        "_total{server=\"3\",database=\"12\"} ",
+}
+
+/// MySQL does not say in which database a prepared statement was. Those that it does say count in theirs all the same, in the same round
+/// and later that day. Each is once in the server's and once in its own, and the exporter says when the last unknown one came.
+#[test]
+fn a_query_without_a_database_leaves_the_others_theirs() {
+    let (mut ledger, server) = (
+        Ledger::default(),
+        known(3, Driver::Mysql, &[(12, "shop"), (15, "blog")]),
     );
-    for (seconds, look, told) in [
-        (200, unplaced, false),
-        (200 + UNPLACED - 1, look(5, &[("shop", 2)], &[]), false),
-        (200 + UNPLACED, look(5, &[], &[]), true),
+    let mut round = |seconds, new: &[(&str, u64)]| {
+        let mut look = look(5, new, &[]);
+        look.slow.as_mut().unwrap().unplaced = new.iter().any(|(name, _)| name.is_empty());
+        let measured = [Measured {
+            server: &server,
+            look,
+        }];
+        ledger.add(&measured[0], at(seconds));
+        // As after a restart of the agent.
+        ledger = serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        let text = ledger.render(&measured);
+        let value = |labels: &str| {
+            let mut all = text.lines();
+            all.find_map(|line| {
+                let value =
+                    line.strip_prefix(&format!("orbit_database_slow_queries_{labels}}} "))?;
+                Some(value.parse::<i64>().unwrap())
+            })
+        };
+        [
+            value("total{server=\"3\""),
+            value("total{server=\"3\",database=\"12\""),
+            value("total{server=\"3\",database=\"15\""),
+            value("unplaced_timestamp_seconds{server=\"3\"").map(|at| at - 1_798_600_000),
+        ]
+    };
+    for (seconds, new, shown) in [
+        (0, &[][..], [Some(0), Some(0), Some(0), None]),
+        (60, &[("shop", 1)], [Some(0), Some(1), Some(0), None]),
+        // One that was prepared, alone and beside one of the shop.
+        (120, &[("", 1)], [Some(1), Some(1), Some(0), Some(120)]),
+        (3600, &[("shop", 1)], [Some(1), Some(2), Some(0), Some(120)]),
+        (
+            7200,
+            &[("", 2), ("shop", 1), ("blog", 1)],
+            [Some(3), Some(3), Some(1), Some(7200)],
+        ),
+        (90_000, &[], [Some(3), Some(3), Some(1), Some(7200)]),
     ] {
-        // Meanwhile the server has those of the databases too.
-        let all = if told || seconds > 200 { 7 } else { 5 };
-        let text = round(seconds, look);
-        assert!(text.contains(&format!("{none}{all}")), "{text}");
-        assert_eq!(text.contains(one), told, "{text}");
+        assert_eq!(round(seconds, new), shown, "{seconds}");
     }
-    // What was still in the log counts.
-    let text = round(300 + UNPLACED, look(5, &[], &[]));
-    assert!(
-        text.contains("slow_queries_total{server=\"3\",database=\"12\"} 4"),
-        "{text}"
-    );
 }
 
 /// A size is read at once for a new database and then every hour, the one that waited longest first. What a server said before stays
@@ -410,7 +437,7 @@ fn shows(id: i64, start: i64, after: i64, came: bool) -> Vec<String> {
         }];
         let now = at(start + seconds);
         ledger.add(&measured[0], now);
-        ledger.render(&measured, now.timestamp())
+        ledger.render(&measured)
     });
     rounds.collect()
 }
@@ -458,6 +485,12 @@ async fn a_slow_query_is_read_once_within_two_minutes() {
         .flat_map(|start| moments().map(move |(after, offset, came)| (start, after, offset, came)))
         .zip(1..)
         .collect();
+    // Two of three machines got another exporter, before the third round or the fourth. It reads the same file.
+    let port = |id: i64, round: usize| match id % 3 {
+        0 => 9100,
+        later if round as i64 > later => 19100,
+        _ => 9100,
+    };
     let mut families: BTreeMap<String, String> = BTreeMap::new();
     for ((start, after, offset, came), id) in &cases {
         for (round, text) in shows(*id, *start, *after, *came).iter().enumerate() {
@@ -469,7 +502,8 @@ async fn a_slow_query_is_read_once_within_two_minutes() {
                 let samples = families.entry(name.to_owned()).or_default();
                 writeln!(
                     samples,
-                    "{name}{{job=\"node_exporter\",node=\"database-{id}\",{labels}}} {value} {time}"
+                    "{name}{{job=\"node_exporter\",instance=\"database-{id}:{}\",node=\"database-{id}\",{labels}}} {value} {time}",
+                    port(*id, round)
                 )
                 .unwrap();
             }

@@ -959,13 +959,29 @@ async fn server_restart(state: Inject<AppState>, Path(slug): Path<String>) -> Ap
     Ok(accepted(op))
 }
 
-/// The server stays active whatever happens: when the new container does not answer, the node has the one from before run again.
+/// The server stays active whatever happens: when the new container does not answer, the node has the one from before run again. Only an
+/// answer that says so is a restart. An agent that does not know the action has left the server as it was.
 async fn server_restart_job(state: &AppState, server: &Server) -> JobResult {
     let (server, address, password) = server_admin(server.id).await?;
-    let mut params = server_create_params(&server, &address, password.as_str()).await?;
-    params["restart"] = json!(true);
-    let out = operations::send_action(state, &server.node, action::DATABASE_SERVER_CREATE, params)
-        .await?;
+    let params = server_create_params(&server, &address, password.as_str()).await?;
+    let outdated = || {
+        operations::JobError::coded(
+            "database.agent_upgrade_required",
+            format!(
+                "Orbit Agent on {} is too old to restart a database server, so {} was not restarted. Update the node's orbit-agent Tool first.",
+                server.node, server.slug
+            ),
+        )
+    };
+    let out = operations::send_action(state, &server.node, action::DATABASE_SERVER_RESTART, params)
+        .await
+        .map_err(|error| match error.code() {
+            "action.unknown" => outdated(),
+            _ => error,
+        })?;
+    if out["restarted"] != true {
+        return Err(outdated());
+    }
     let bound = out["addresses"][0].as_str().unwrap_or(&address);
     let (bridge, lan) = (out["bridge_address"].as_str(), out["lan_address"].as_str());
     ddb::set_server_bindings(server.id, bound, bridge, lan, Utc::now())

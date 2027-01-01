@@ -4,10 +4,15 @@
 //! that have a number say how much of it is known, and the scrapes of the exporter itself say why the others have none.
 //!
 //! The counters of slow queries go on while nobody measures. Each hour is what the last sample of them stands at, less what the last one
-//! before the hour did, also when that is up to an hour older. Every sample counts, wherever in the hour it is. Each counter says when it
-//! began at zero. So what it has when it is first seen is new, unless it began long before. An hour without a slow query is left out of an
-//! answer, so a month of every database fits into one. Each query has all servers, and how many are made does not depend on how many there
-//! are. One that cannot be read takes only its own numbers along.
+//! before the hour did, also when that is up to an hour older. Every sample counts, wherever in the hour it is. An hour without a slow
+//! query is left out of an answer, so a month of every database fits into one.
+//!
+//! A counter is one that the agent of a machine began at some time, which it says. Every exporter that the machine had reads the same one,
+//! so the series of these are one counter and count once. A server that moves has one on each machine, and both count. So does one that the
+//! agent began again after it lost its counts. What a counter has when it is first seen is new, unless it began long before.
+//!
+//! Each query has all servers, and how many are made does not depend on how many there are. One that cannot be read takes only its own
+//! numbers along.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -25,13 +30,17 @@ use orbit_proto::{
     metrics::NODE_EXPORTER_JOB,
 };
 
-use super::{HOUR, Line, Load, Prometheus, Run, SCRAPE, number, one_of, runs};
+use super::{HOUR, Line, Load, PART, Prometheus, Run, SCRAPE, number, one_of, runs};
 
 const CONNECTIONS: &str = "orbit_database_connections";
 const LIMIT: &str = "orbit_database_connections_max";
 const SLOW: &str = "orbit_database_slow_queries_total";
 /// When each of these counters began, in seconds.
 const START: &str = "orbit_database_slow_queries_start_timestamp_seconds";
+/// When the last slow query came for which a server did not say in which database it was, in seconds.
+const UNPLACED: &str = "orbit_database_slow_queries_unplaced_timestamp_seconds";
+/// The labels that the series of one place for a counter share: each exporter of the machine has its own there.
+const PLACE: &str = "node, server, database";
 /// The most series of slow queries. A server has one for each database on each machine that it was on.
 const MAX_SERIES: usize = 3000;
 /// The most bytes of one answer of Prometheus: a number for each hour of two months and each server.
@@ -40,8 +49,10 @@ const MAX_BODY: usize = 12 * 1024 * 1024;
 const MISSING: i64 = 5;
 /// How long before an hour the last number of a counter may be from, in milliseconds.
 const BEFORE: i64 = HOUR.num_milliseconds();
-/// The most spans of hours in which counters began. With more, all hours from the first of these to the last are read.
-const MAX_BEGINNINGS: usize = 12;
+/// The most spans of hours with new counters that are read each by itself. With more, those that are nearest to each other are read as one.
+const MAX_SPANS: usize = 100;
+/// How long before the end of a window the limit of a server is taken from any of its series, in milliseconds.
+const LATELY: i64 = 5 * SCRAPE;
 
 /// Answers `query` from the Prometheus at `url` within `budget`.
 pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
@@ -115,15 +126,6 @@ enum Ask {
     Measured,
     /// In how many minutes the exporter of each machine was scraped.
     Scraped,
-    /// By how many slow queries the counters grew, by server and database, where they changed. A counter that went back has a negative
-    /// number. One that began in the hour has none.
-    Slow,
-    /// The same of those that no sample of the hour before has: what they have since they began, or since they were first seen.
-    Began,
-    /// How many of these stood above zero when they were first seen.
-    UnknownStart,
-    /// In which hours a counter of each server has no sample of the hour before.
-    Fresh,
     /// In how many minutes each server told its slow queries.
     Told,
     /// In how many of these it told them by database.
@@ -133,17 +135,23 @@ enum Ask {
 /// The series `name` of the servers of `query`.
 fn selector(name: &str, query: &Query) -> String {
     let ids: Vec<_> = query.servers.iter().map(|one| one.id.to_string()).collect();
-    format!(
-        "{name}{{job=\"{NODE_EXPORTER_JOB}\",{}}}",
-        one_of("server", &ids)
-    )
+    series(name, &ids)
+}
+
+/// The series `name` of the servers `ids`.
+fn series(name: &str, ids: &[String]) -> String {
+    let own = one_of("server", ids);
+    format!("{name}{{job=\"{NODE_EXPORTER_JOB}\",{own}}}")
+}
+
+/// Those of `series` that count what is in no database. Every server that tells slow queries has one.
+fn without_database(series: &str) -> String {
+    format!("{},database=\"\"}}", series.trim_end_matches('}'))
 }
 
 /// The share of its connections that each server uses at a moment.
 fn share(ids: &[String]) -> String {
-    let own = one_of("server", ids);
-    let of = |name| format!("{name}{{job=\"{NODE_EXPORTER_JOB}\",{own}}}");
-    format!("{} / {}", of(CONNECTIONS), of(LIMIT))
+    format!("{} / {}", series(CONNECTIONS, ids), series(LIMIT, ids))
 }
 
 impl Ask {
@@ -151,14 +159,13 @@ impl Ask {
     const fn labels(self) -> &'static [&'static str] {
         match self {
             Self::Scraped => &["node"],
-            Self::Slow | Self::Began => &["server", "database"],
             _ => &["server"],
         }
     }
 
     const fn load(self) -> Load {
         match self {
-            Self::Peak | Self::Slow | Self::Placed => Load::Heavy,
+            Self::Peak | Self::Placed => Load::Heavy,
             _ => Load::Light,
         }
     }
@@ -167,15 +174,7 @@ impl Ask {
     fn expression(self, query: &Query, length: i64) -> String {
         let by = self.labels().join(", ");
         let slow = selector(SLOW, query);
-        let before = |slow: &str| format!("last_over_time({slow}[{BEFORE}ms] offset {length}ms)");
-        // The counters of what is in no database. Every server that tells slow queries has one.
-        let own = format!("{},database=\"\"}}", slow.trim_end_matches('}'));
-        // When a counter began, where that is so long ago that it could have been seen before.
-        let long_ago = format!(
-            "last_over_time({}[{length}ms]) < {{bool}}(time() - {})",
-            selector(START, query),
-            (length + BEFORE) as f64 / 1000.0
-        );
+        let own = without_database(&slow);
         match self {
             Self::Share => {
                 let sum = |name| {
@@ -203,28 +202,13 @@ impl Ask {
                     nodes.join("|")
                 )
             }
-            Self::Slow => format!(
-                "sum by ({by}) (last_over_time({slow}[{length}ms]) - {}) != 0",
-                before(&slow)
-            ),
-            Self::Began => format!(
-                "sum by ({by}) (last_over_time({slow}[{length}ms]) - min_over_time({slow}[{length}ms]) * ({}) unless {}) > 0",
-                long_ago.replace("{bool}", "bool "),
-                before(&slow)
-            ),
-            Self::UnknownStart => format!(
-                "count by ({by}) (min_over_time({slow}[{length}ms]) > 0 and {} unless {})",
-                long_ago.replace("{bool}", ""),
-                before(&slow)
-            ),
-            Self::Fresh => format!(
-                "count by ({by}) (last_over_time({own}[{length}ms]) unless {})",
-                before(&own)
-            ),
-            Self::Told => format!("max by ({by}) (count_over_time({own}[{length}ms]))"),
+            // Each exporter and each machine that had it has some of the minutes.
+            Self::Told => format!("sum by ({by}) (count_over_time({own}[{length}ms]))"),
             Self::Placed => {
                 let named = format!("{},database!=\"\"}}", slow.trim_end_matches('}'));
-                format!("max by ({by}) (count_over_time({named}[{length}ms]))")
+                format!(
+                    "max by ({by}) (sum by (server, database) (count_over_time({named}[{length}ms])))"
+                )
             }
         }
     }
@@ -262,18 +246,8 @@ fn nodes(query: &Query) -> Vec<&str> {
 async fn hours(prometheus: &Prometheus<'_>, query: &Query, ask: Ask) -> Result<Found, Reason> {
     let previous = (ask != Ask::Peak).then(|| query.previous());
     let windows = previous.into_iter().chain([query.current()]);
-    let runs = windows.flat_map(|window| runs(window, HOUR)).collect();
-    read(prometheus, query, ask, runs).await
-}
-
-/// What `ask` finds in the hours of `runs`.
-async fn read(
-    prometheus: &Prometheus<'_>,
-    query: &Query,
-    ask: Ask,
-    runs: Vec<Run>,
-) -> Result<Found, Reason> {
-    let lines = runs.into_iter().map(|run| {
+    let runs = windows.flat_map(|window| runs(window, HOUR));
+    let lines = runs.map(|run| {
         let expression = ask.expression(query, run.length);
         prometheus.range(expression, run, ask.load())
     });
@@ -287,101 +261,327 @@ async fn read(
     Ok(found)
 }
 
+/// The place of a counter: its machine, and the server and the database that it is about.
+type Place = (String, i64, i64);
+/// A counter's place and the end of an hour in milliseconds.
+type Spot = (Place, i64);
+
+/// What one series has at the end of an hour.
+struct Sample {
+    spot: Spot,
+    /// The exporter that it is from.
+    instance: String,
+    /// The name of a [`Detail`], where more is read at once.
+    detail: String,
+    value: f64,
+}
+
+/// What each series that `expression` finds has in the hours of `run`.
+async fn samples(
+    prometheus: &Prometheus<'_>,
+    expression: String,
+    run: Run,
+    load: Load,
+) -> Result<Vec<Sample>, Reason> {
+    let mut all = Vec::new();
+    for line in prometheus.range(expression, run, load).await? {
+        let text = |name| line.metric.get(name).cloned().unwrap_or_default();
+        let id = |name| match &*text(name) {
+            "" => Ok(NONE),
+            id => id.parse().map_err(|_| Reason::Unavailable),
+        };
+        let place = (text("node"), id("server")?, id("database")?);
+        for (at, value) in &line.values {
+            all.push(Sample {
+                spot: (place.clone(), millis(*at)),
+                instance: text("instance"),
+                detail: text(PART),
+                value: number(value)?,
+            });
+        }
+    }
+    Ok(all)
+}
+
+/// The last sample of each of `series` in the hour, and in the one before it.
+fn last_and_before(series: &str, length: i64) -> (String, String) {
+    (
+        format!("last_over_time({series}[{length}ms])"),
+        format!("last_over_time({series}[{BEFORE}ms] offset {length}ms)"),
+    )
+}
+
+/// When the counters in `series` began that have no sample in the hour before, or had another beginning there.
+fn fresh(series: &str, length: i64) -> String {
+    let (last, before) = last_and_before(series, length);
+    format!("{last} unless {last} == {before}")
+}
+
+/// By how many slow queries the counters grew that go on from the hour before. Where one is new, as in an hour of [`new_hours`], that says
+/// nothing.
+fn grown(query: &Query, length: i64) -> String {
+    let (last, before) = last_and_before(&selector(SLOW, query), length);
+    format!("max by ({PLACE}) ({last}) - max by ({PLACE}) ({before}) > 0")
+}
+
+/// What is read of each series of a server in an hour in which one of its counters can be [`fresh`].
+#[derive(Clone, Copy)]
+enum Detail {
+    Last,
+    First,
+    Start,
+    Before,
+    StartBefore,
+}
+
+/// What one series has by [`Detail`].
+type Details = [Option<f64>; 5];
+
+impl Detail {
+    const ALL: [(Self, &str); 5] = [
+        (Self::Last, "last"),
+        (Self::First, "first"),
+        (Self::Start, "start"),
+        (Self::Before, "before"),
+        (Self::StartBefore, "start_before"),
+    ];
+
+    /// The query for all of them of the servers `ids`.
+    fn expression(ids: &[String], length: i64) -> String {
+        let slow = series(SLOW, ids);
+        let (last, before) = last_and_before(&slow, length);
+        let (start, start_before) = last_and_before(&series(START, ids), length);
+        let all = Self::ALL.map(|(detail, name)| {
+            let own = match detail {
+                Self::Last => &last,
+                Self::First => &format!("min_over_time({slow}[{length}ms])"),
+                Self::Start => &start,
+                Self::Before => &before,
+                Self::StartBefore => &start_before,
+            };
+            format!("label_replace({own}, \"{}\", \"{name}\", \"\", \"\")", PART)
+        });
+        all.join(" or ")
+    }
+}
+
+/// What the series of one counter have together in an hour.
+#[derive(Default)]
+struct Counter {
+    last: Option<f64>,
+    first: Option<f64>,
+    before: Option<f64>,
+}
+
+/// What came of a place in an hour.
+#[derive(Debug, Default, PartialEq)]
+struct Growth {
+    new: f64,
+    /// A counter ended, and another began. What the former had at last is not known.
+    reset: bool,
+    /// A counter that began long ago stood above zero when it was first seen.
+    unknown: bool,
+}
+
+/// What `of` makes of both, or the one that is there.
+fn either(one: Option<f64>, other: Option<f64>, of: fn(f64, f64) -> f64) -> Option<f64> {
+    one.zip(other)
+        .map(|(one, other)| of(one, other))
+        .or(one)
+        .or(other)
+}
+
+/// Brings together what `series` have of one place in an hour, each by [`Detail`]. Those that began at the same time are one counter.
+/// What one has is new if it began after `long_ago`, in seconds.
+fn growth<'a>(series: impl IntoIterator<Item = &'a Details>, long_ago: f64) -> Growth {
+    let mut counters: BTreeMap<i64, Counter> = BTreeMap::new();
+    for [last, first, start, before, start_before] in series {
+        if let Some(start) = start {
+            let own = counters.entry(millis(*start)).or_default();
+            own.last = either(own.last, *last, f64::max);
+            own.first = either(own.first, *first, f64::min);
+        }
+        if let Some(start) = start_before {
+            let own = counters.entry(millis(*start)).or_default();
+            own.before = either(own.before, *before, f64::max);
+        }
+    }
+    let mut all = counters.values();
+    let began = all.any(|one| one.last.is_some() && one.before.is_none());
+    let mut growth = Growth::default();
+    for (start, counter) in counters {
+        let Some(last) = counter.last else {
+            growth.reset |= began;
+            continue;
+        };
+        let base = match counter.before {
+            Some(before) => before,
+            None if start as f64 / 1000.0 >= long_ago => 0.0,
+            None => {
+                let first = counter.first.unwrap_or(last);
+                growth.unknown |= first > 0.0;
+                first
+            }
+        };
+        growth.new += (last - base).max(0.0);
+    }
+    growth
+}
+
+/// By how much each place [`grown`] in every hour.
+async fn grown_hours(
+    prometheus: &Prometheus<'_>,
+    query: &Query,
+) -> Result<HashMap<Spot, f64>, Reason> {
+    let windows = [query.previous(), query.current()].into_iter();
+    let runs = windows.flat_map(|window| runs(window, HOUR));
+    let found = runs.map(|run| samples(prometheus, grown(query, run.length), run, Load::Heavy));
+    let found = try_join_all(found).await?.into_iter().flatten();
+    Ok(found.map(|one| (one.spot, one.value)).collect())
+}
+
+/// The ends of the hours in which a counter can be [`fresh`], and the servers of these. The exporter has the counters of a server together.
+/// So they are where the one of no database is, or where one began lately.
+async fn new_hours(
+    prometheus: &Prometheus<'_>,
+    query: &Query,
+) -> Result<BTreeMap<i64, BTreeSet<i64>>, Reason> {
+    let windows = [query.previous(), query.current()].into_iter();
+    let runs = windows.flat_map(|window| runs(window, HOUR));
+    let found = runs.map(async |run| {
+        let series = selector(START, query);
+        let own = fresh(&without_database(&series), run.length);
+        let newest = format!(
+            "max by (server) (last_over_time({series}[{}ms]))",
+            run.length
+        );
+        let (own, newest) = try_join!(
+            samples(prometheus, own, run, Load::Light),
+            samples(prometheus, newest, run, Load::Heavy)
+        )?;
+        let lately = newest
+            .into_iter()
+            .filter(move |one| millis(one.value) >= one.spot.1 - run.length - BEFORE);
+        Ok::<_, Reason>(own.into_iter().chain(lately).map(|one| one.spot))
+    });
+    let mut all: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+    for ((_, server, _), at) in try_join_all(found).await?.into_iter().flatten() {
+        all.entry(at).or_default().insert(server);
+    }
+    Ok(all)
+}
+
 /// What can be read about the slow queries.
 async fn slow(prometheus: &Prometheus<'_>, query: &Query) -> Result<Slow, Reason> {
     prometheus
         .check_size(&selector(SLOW, query), MAX_SERIES, both(query))
         .await?;
-    let (mut new, told, placed, fresh, started) = try_join!(
-        hours(prometheus, query, Ask::Slow),
+    let (grown, new, told, placed, unplaced, started) = try_join!(
+        grown_hours(prometheus, query),
+        new_hours(prometheus, query),
         hours(prometheus, query, Ask::Told),
         hours(prometheus, query, Ask::Placed),
-        hours(prometheus, query, Ask::Fresh),
+        unplaced(prometheus, query),
         started(prometheus, query),
     )?;
-    let back = new.extract_if(|_, grown| *grown < 0.0);
-    let back = back.map(|((server, _, at), _)| (server, at)).collect();
-    let began = beginnings(query, &told, &placed, &fresh, &started);
-    let (began, unknown) = try_join!(
-        read(prometheus, query, Ask::Began, began.clone()),
-        read(prometheus, query, Ask::UnknownStart, began),
-    )?;
-    new.extend(began);
-    let mut all = HashMap::new();
-    for ((server, _, at), count) in &new {
-        *all.entry((*server, *at)).or_default() += count;
+    let spans = spans([query.previous(), query.current()], &new);
+    let mut new = grown;
+    let details = spans.iter().map(async |(run, servers)| {
+        let ids: Vec<_> = servers.iter().map(i64::to_string).collect();
+        let expression = Detail::expression(&ids, run.length);
+        let found = samples(prometheus, expression, *run, Load::Light).await?;
+        Ok::<_, Reason>((run.length, found))
+    });
+    let mut places: HashMap<(Spot, i64), HashMap<String, Details>> = HashMap::new();
+    for (length, found) in try_join_all(details).await? {
+        for one in found {
+            let detail = Detail::ALL.iter().find(|(_, name)| *name == one.detail);
+            let (detail, _) = detail.ok_or(Reason::Unavailable)?;
+            let own = places.entry((one.spot, length)).or_default();
+            own.entry(one.instance).or_default()[*detail as usize] = Some(one.value);
+        }
+    }
+    let (mut back, mut unknown) = (HashSet::new(), HashSet::new());
+    for ((spot, length), series) in places {
+        let long_ago = (spot.1 - length - BEFORE) as f64 / 1000.0;
+        let growth = growth(series.values(), long_ago);
+        let ((_, server, database), at) = spot;
+        back.extend(growth.reset.then_some((server, database, at)));
+        unknown.extend(growth.unknown.then_some((server, database, at)));
+        new.insert(spot, growth.new);
+    }
+    let (mut own, mut all) = (Found::new(), HashMap::new());
+    for (((_, server, database), at), count) in new {
+        *own.entry((server, database, at)).or_default() += count;
+        *all.entry((server, at)).or_default() += count;
     }
     Ok(Slow {
-        new,
+        new: own,
         all,
         back,
-        unknown: unknown.into_keys().map(|(id, _, at)| (id, at)).collect(),
+        unknown,
         told,
         placed,
+        unplaced,
         started,
     })
 }
 
-/// The hours in which a counter can be new: no counter of a server has a sample of the hour before, or a server tells by database what it
-/// did not in that hour, or one of a database began. That one is first seen in the same hour, or in the next one in which the server told
-/// anything.
-fn beginnings(
+/// In which hours each server had a slow query for which it did not say in which database it was.
+async fn unplaced(
+    prometheus: &Prometheus<'_>,
     query: &Query,
-    told: &Found,
-    placed: &Found,
-    fresh: &Found,
-    started: &HashMap<(i64, i64), i64>,
-) -> Vec<Run> {
-    let fresh: HashSet<i64> = fresh.keys().map(|(_, _, end)| *end).collect();
-    let told: HashSet<(i64, i64)> = told.keys().map(|(id, _, end)| (*id, *end)).collect();
-    let hours = [query.previous(), query.current()].map(|window| window.split(HOUR));
-    let mut new = fresh;
-    for window in &hours {
-        // Nothing is known of the hour before a window.
-        let mut before: HashSet<i64> = HashSet::new();
-        for hour in window {
-            let end = hour.end.timestamp_millis();
-            let own = query.servers.iter().map(|one| one.id);
-            let own: HashSet<i64> = own
-                .filter(|id| placed.contains_key(&(*id, NONE, end)))
-                .collect();
-            if !own.is_subset(&before) {
-                new.insert(end);
+) -> Result<HashSet<(i64, i64)>, Reason> {
+    let windows = [query.previous(), query.current()].into_iter();
+    let found = windows
+        .flat_map(|window| runs(window, HOUR))
+        .map(async |run| {
+            let (last, before) = last_and_before(&selector(UNPLACED, query), run.length);
+            let [last, before] = [last, before].map(|one| format!("max by (server) ({one})"));
+            let expression = format!("{last} unless {last} == {before}");
+            let found = samples(prometheus, expression, run, Load::Light).await?;
+            // One that is first seen long after it came was in an hour that has no number.
+            let new = found
+                .into_iter()
+                .filter(move |one| millis(one.value) >= one.spot.1 - run.length - BEFORE);
+            Ok::<_, Reason>(new.map(|one| (one.spot.0.1, one.spot.1)))
+        });
+    Ok(try_join_all(found).await?.into_iter().flatten().collect())
+}
+
+/// The hours of `windows` that end when `new` says, with the servers that it has for them. Those that follow each other are one, and these are
+/// at most [`MAX_SPANS`] and the hours that are shorter.
+fn spans(windows: [Window; 2], new: &BTreeMap<i64, BTreeSet<i64>>) -> Vec<(Run, BTreeSet<i64>)> {
+    let mut spans: Vec<(Run, BTreeSet<i64>)> = Vec::new();
+    for hour in windows.into_iter().flat_map(|window| window.split(HOUR)) {
+        let Some(servers) = new.get(&hour.end.timestamp_millis()) else {
+            continue;
+        };
+        let run = Run::whole(hour);
+        match spans.last_mut() {
+            Some((last, all)) if last.length == run.length && last.last + HOUR == run.last => {
+                last.last = run.last;
+                all.extend(servers);
             }
-            before = own;
-        }
-    }
-    for ((server, _), start) in started {
-        let ends = hours
-            .iter()
-            .flatten()
-            .map(|hour| hour.end.timestamp_millis());
-        let mut later = ends.filter(|end| end >= start && told.contains(&(*server, *end)));
-        new.extend(later.by_ref().take(2));
-    }
-    let mut began: Vec<Run> = Vec::new();
-    for window in hours {
-        let own = window.into_iter();
-        let own = own.filter(|hour| new.contains(&hour.end.timestamp_millis()));
-        // Hours that follow each other are read at once.
-        for hour in own {
-            let run = Run::whole(hour);
-            match began.last_mut() {
-                Some(last) if last.length == run.length && last.last + HOUR == run.last => {
-                    last.last = run.last;
-                }
-                _ => began.push(Run {
+            _ => spans.push((
+                Run {
                     step: HOUR.num_seconds(),
                     ..run
-                }),
-            }
+                },
+                servers.clone(),
+            )),
         }
     }
-    if began.len() > MAX_BEGINNINGS {
-        let windows = [query.previous(), query.current()].into_iter();
-        began = windows.flat_map(|window| runs(window, HOUR)).collect();
+    while spans.len() > MAX_SPANS {
+        let near = spans.windows(2).enumerate();
+        let near = near.filter(|(_, two)| two[0].0.length == two[1].0.length);
+        let nearest = near.min_by_key(|(_, two)| two[1].0.first - two[0].0.last);
+        let Some((at, _)) = nearest else { break };
+        let (run, servers) = spans.remove(at + 1);
+        spans[at].0.last = run.last;
+        spans[at].1.extend(servers);
     }
-    began
+    spans
 }
 
 fn millis(at: f64) -> i64 {
@@ -421,10 +621,12 @@ async fn limits(
 ) -> Result<HashMap<(i64, i64), f64>, Reason> {
     let window = query.current();
     let length = (window.end - window.start).num_milliseconds();
-    let limit = format!(
-        "max by (server) (last_over_time({}[{length}ms]))",
-        selector(LIMIT, query)
-    );
+    // The series of a machine that it was on before, or of another exporter, can have another one.
+    let [lately, ever] = [LATELY, length].map(|range| {
+        let series = selector(LIMIT, query);
+        format!("max by (server) (last_over_time({series}[{range}ms]))")
+    });
+    let limit = format!("{lately} or {ever}");
     at_end(prometheus, query, limit).await
 }
 
@@ -515,12 +717,14 @@ struct Slow {
     new: Found,
     /// The same of each server, also in databases that the Hub does not have, or no longer has.
     all: HashMap<(i64, i64), f64>,
-    /// The servers of which a counter went back in an hour.
-    back: HashSet<(i64, i64)>,
-    /// Those of which one stood above zero when it was first seen.
-    unknown: HashSet<(i64, i64)>,
+    /// Where a counter began again in an hour, by server and database.
+    back: HashSet<(i64, i64, i64)>,
+    /// Where one stood above zero when it was first seen, although it began long before.
+    unknown: HashSet<(i64, i64, i64)>,
     told: Found,
     placed: Found,
+    /// The hours in which a server did not say of every slow query in which database it was.
+    unplaced: HashSet<(i64, i64)>,
     started: HashMap<(i64, i64), i64>,
 }
 
@@ -638,17 +842,25 @@ impl Read<'_> {
             }
             reasons.extend((placed < told - MISSING).then_some(Reason::NotTold));
         }
-        let place = (server.id, at);
-        reasons.extend(slow.back.contains(&place).then_some(Reason::Reset));
-        reasons.extend(
-            slow.unknown
-                .contains(&place)
-                .then_some(Reason::UnknownStart),
-        );
+        let found = |places: &HashSet<(i64, i64, i64)>| match database {
+            Some(database) => places.contains(&(server.id, database.id, at)),
+            None => places
+                .iter()
+                .any(|(id, _, end)| (*id, *end) == (server.id, at)),
+        };
+        reasons.extend(found(&slow.back).then_some(Reason::Reset));
+        reasons.extend(found(&slow.unknown).then_some(Reason::UnknownStart));
         let value = match database {
             Some(database) => slow.new.get(&(server.id, database.id, at)).copied(),
-            None => slow.all.get(&place).copied(),
+            None => slow.all.get(&(server.id, at)).copied(),
         };
+        if database.is_some() && slow.unplaced.contains(&(server.id, at)) {
+            reasons.insert(Reason::NotTold);
+            // It can have been in this one, which then had more than none.
+            if value.is_none_or(|value| value == 0.0) {
+                return Count::new(None, reasons);
+            }
+        }
         Count::new(Some(value.unwrap_or(0.0)), reasons)
     }
 

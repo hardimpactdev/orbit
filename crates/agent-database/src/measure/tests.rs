@@ -542,26 +542,28 @@ fn a_real_postgresql_from_before_is_left_as_it_is_until_a_person_restarts_it() {
         state: real.state.path().to_str().unwrap(),
         ..crate::test_settings()
     };
-    let order = |more: serde_json::Value| {
-        let mut params = json!({
-            "driver": "pgsql", "slug": server.slug, "tag": "18", "port": server.port, "address": address,
-            "password": *real.target.password,
-        });
-        params
-            .as_object_mut()
-            .unwrap()
-            .extend(more.as_object().unwrap().clone());
-        crate::server_create(&settings, &params, || Ok(None), |_, _| Ok(None))
-    };
-    order(json!({"rebind": true})).unwrap();
+    let mut params = json!({
+        "driver": "pgsql", "slug": server.slug, "tag": "18", "port": server.port, "address": address,
+        "password": *real.target.password,
+    });
+    let restart = params.clone();
+    // A create restarts no server, whatever else it says.
+    params["restart"] = json!(true);
+    params["rebind"] = json!(true);
+    let order = || crate::server_create(&settings, &params, || Ok(None), |_, _| Ok(None));
+    assert_eq!(order().unwrap()["restarted"], serde_json::Value::Null);
     unchanged(&container, &inspect(server));
     run("CREATE TABLE kept (id int); INSERT INTO kept VALUES (7)");
-    let done = order(json!({"restart": true})).unwrap();
-    assert_eq!(done["changed"], true);
+    let done = crate::server_restart(&settings, &restart, || Ok(None), |_, _| Ok(None)).unwrap();
+    assert_eq!(
+        (&done["changed"], &done["restarted"]),
+        (&json!(true), &json!(true))
+    );
+    assert_ne!(inspect(server).id, container.id);
     assert_eq!(inspect(server).status, "running");
     // What Orbit does by itself afterwards leaves it as it is again.
     let restarted = inspect(server);
-    order(json!({"rebind": true})).unwrap();
+    order().unwrap();
     unchanged(&restarted, &inspect(server));
     run("INSERT INTO kept SELECT 1 / (count(*) = 1)::int FROM kept WHERE id = 7");
     let mut seen = real.look(None, &[]).unwrap().slow.unwrap().seen;
@@ -674,6 +676,33 @@ fn a_real_mysql_tells_its_connections_slow_queries_and_sizes() {
         assert_eq!((after.0 - before.0, after.1), (2, before.1));
     })
     .unwrap();
+
+    // Named and prepared ones together: the database keeps its own, and the other is told apart.
+    let mut seen = real.look(None, &[]).unwrap().slow.unwrap().seen;
+    session::block_on(async {
+        let mut connection = session::my_connect(&owner).await.unwrap();
+        let prepared = sqlx::query("SELECT SLEEP(?)").bind(1.2);
+        prepared.execute(&mut connection).await.unwrap();
+        connection.close().await.unwrap();
+    })
+    .unwrap();
+    run(&["SELECT SLEEP(1.5)"]);
+    let both = real.look(Some(&seen), &[]).unwrap().slow.unwrap();
+    let one = |name: &str| (name.to_owned(), 1);
+    assert_eq!(both.new, BTreeMap::from([one(""), one("shop")]));
+    assert!(both.unplaced);
+    seen = both.seen;
+    run(&["SELECT SLEEP(1.5)"]);
+    let later = real.look(Some(&seen), &[]).unwrap().slow.unwrap();
+    assert_eq!((later.new, later.unplaced), (shop(1), false));
+    seen = later.seen;
+    // MySQL has room for so many statements. What comes after these is in no schema.
+    let many: String = (0..11_000)
+        .map(|at| format!("SELECT 1 AS a{at};"))
+        .collect();
+    run(&[&many, "SELECT SLEEP(1.1) AS unheard"]);
+    let full = real.look(Some(&seen), &[]).unwrap().slow.unwrap();
+    assert_eq!((full.new, full.unplaced), (BTreeMap::from([one("")]), true));
     real.stopped();
 }
 

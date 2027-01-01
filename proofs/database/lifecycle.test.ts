@@ -372,7 +372,8 @@ test(
         const others = () => ["proof-my", "proof-vk"].map(runs);
         refuse([[404, "not_found", "POST", servers + "/none/restart"]], others);
         const [before, kept] = [runs("proof-pg"), others()];
-        await run("POST", servers + "/proof-pg/restart", undefined, { kind: "database_server.restart", node, seconds: 180 });
+        const done = await run("POST", servers + "/proof-pg/restart", undefined, { kind: "database_server.restart", node, seconds: 180 });
+        expect(done.result).toMatchObject({ restarted: true, changed: true });
         expect(runs("proof-pg")).not.toBe(before);
         expect(others()).toEqual(kept);
         expect(server("proof-pg")).toMatchObject({ status: "active" });

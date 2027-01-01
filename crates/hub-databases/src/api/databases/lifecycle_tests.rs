@@ -48,7 +48,7 @@ fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError>
             _ => {}
         }
     }
-    Ok(json!({}))
+    Ok(json!({"restarted": kind == action::DATABASE_SERVER_RESTART}))
 }
 
 fn scripted_app() -> Application {
@@ -372,11 +372,9 @@ async fn only_a_person_restarts_a_server(app: Application) {
     let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
     assert!(!done.to_string().contains("pg-admin-secret"));
-    let params = last(&s, action::DATABASE_SERVER_CREATE);
-    assert_eq!(
-        (&params["restart"], &params["slug"]),
-        (&json!(true), &json!("pg"))
-    );
+    // It is an order of its own. An agent that does not know it could take an option of the create for none.
+    let params = last(&s, action::DATABASE_SERVER_RESTART);
+    assert_eq!(params["slug"], "pg");
     assert_eq!(
         (&params["address"], &params["tag"]),
         (&json!("10.0.0.5"), &json!("18"))
@@ -385,12 +383,10 @@ async fn only_a_person_restarts_a_server(app: Application) {
     assert_eq!(now().await.status, "active");
 
     // What Orbit does by itself when the bridge of the node changes is no restart.
+    let before = agent.runs().len();
     super::rebind_server(&s, &now().await).await.unwrap();
-    let params = last(&s, action::DATABASE_SERVER_CREATE);
-    assert_eq!(
-        (&params["rebind"], &params["restart"]),
-        (&json!(true), &Value::Null)
-    );
+    let asked: Vec<_> = agent.runs().drain(before..).map(|run| run.kind).collect();
+    assert_eq!(asked, [action::DATABASE_SERVER_CREATE]);
 
     let orders = agent.runs().len();
     for (status, code) in [
@@ -468,4 +464,74 @@ async fn a_restart_that_fails_leaves_the_server_active(app: Application) {
         (&*server.status, server.address.as_deref()),
         ("active", Some("10.0.0.5"))
     );
+}
+
+/// What an agent answers that ran the server as it is, which is a success for a create.
+fn nothing_changed() -> Value {
+    json!({
+        "container": "orbit-pg", "port": 5432, "version": "18.1", "changed": false,
+        "addresses": ["10.0.0.5"], "bridge_address": null, "lan_address": null,
+    })
+}
+
+/// An agent of an earlier release. It takes every create, also one of a server that runs, and leaves that as it is.
+fn an_older_agent() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new(|kind, _| match kind {
+            "database_server.restart" => Err(orbit_proto::ActionError::coded(
+                "action.unknown",
+                format!("unknown action kind: {kind}"),
+            )),
+            _ => Ok(nothing_changed()),
+        });
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// One that answers a restart as it does a create.
+fn an_agent_that_does_not_say_so() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(nothing_changed()));
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+async fn a_restart_needs_a_newer_agent(app: &Application) {
+    let s = state(app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    orbit_hub_test_support::databases::active_agent_pg_server(&agent).await;
+    let orders = agent.runs().len();
+    let path = "/api/v1/database-servers/pg/restart";
+    let (status, res) = call(&s, Method::POST, path, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(
+        (&done["status"], &done["error_code"]),
+        (&json!("failed"), &json!("database.agent_upgrade_required")),
+        "{done}"
+    );
+    assert!(!done.to_string().contains("pg-admin-secret"));
+    // It is asked for nothing but the restart, and the server goes on as it was.
+    let asked: Vec<_> = agent.runs().drain(orders..).map(|run| run.kind).collect();
+    assert_eq!(asked, ["database_server.restart"]);
+    let server = ddb::get_server("pg").await.unwrap().unwrap();
+    assert_eq!(
+        (&*server.status, server.address.as_deref()),
+        ("active", Some("10.0.0.5"))
+    );
+}
+
+/// The Hub can be newer than the agent of a node. That one cannot restart a server, and its answer is no success.
+#[laravel::test(app = an_older_agent)]
+async fn an_older_agent_completes_no_restart(app: Application) {
+    a_restart_needs_a_newer_agent(&app).await;
+}
+
+#[laravel::test(app = an_agent_that_does_not_say_so)]
+async fn a_restart_without_an_acknowledgement_is_no_success(app: Application) {
+    a_restart_needs_a_newer_agent(&app).await;
 }

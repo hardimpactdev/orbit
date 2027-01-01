@@ -38,6 +38,7 @@ Each Linux node measures its managed [database servers](/concepts/databases#meas
 | `orbit_database_connections_max` | `server` | How many connections the server takes. |
 | `orbit_database_slow_queries_total` | `server`, `database` | Queries that took a second or longer. The series without `database` has those of which the server does not say where they were or that Orbit does not record, and all of a Valkey server. Add up both for a whole server. |
 | `orbit_database_slow_queries_start_timestamp_seconds` | `server`, `database` | When that counter began at zero. What it has when it is first scraped came since then. |
+| `orbit_database_slow_queries_unplaced_timestamp_seconds` | `server` | When the last slow query came of which the server did not say in which database it was. It is there once there was one. |
 | `orbit_database_size_bytes` | `server`, `database` | The size on disk, read once an hour. |
 
 A server has no series in a minute in which it was not measured. The native exporter and the one that Orbit runs in Docker both show them. An existing Docker exporter gets the folder for it when its node converges, or with [`metrics:exporter:enable`](/api/metrics/exporter-enable). An `external` exporter shows them when it reads `/var/lib/prometheus/node-exporter` with its textfile collector. [`insights:databases`](/api/insights/databases) reads them over time.

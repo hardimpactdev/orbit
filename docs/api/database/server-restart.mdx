@@ -26,6 +26,7 @@ curl -s -X POST "$HUB/api/v1/database-servers/app-postgres/restart"
   1. Claims the server and starts a `database_server.restart` Operation (`202 Accepted`).
   2. The node makes a new container on the same data volume, with the command and the image that servers have now. It stops the one from before, starts the new one and checks the admin login.
   3. PostgreSQL gets the extension `pg_stat_statements`.
+  4. The node says that it restarted the server. Without that the Operation does not succeed.
 - **Failure**: When the new container does not answer, the node runs the one from before again, and the Operation fails. The server stays `active`.
 - **Recovery**: If `orbit-hub` stops meanwhile, the Operation ends `failed` with `operation.interrupted`. The node still finishes what it began, and a repeat is safe.
 
@@ -44,4 +45,6 @@ curl -s -X POST "$HUB/api/v1/database-servers/app-postgres/restart"
 | `409` | `database.node_role_missing`, `database.node_offline` | The node has no active `database` role, or is offline. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another request. |
 | `422` | `validation.failed` | `Idempotency-Key` is invalid. |
+| Operation | `database.agent_upgrade_required` | The `orbit-agent` of the node is from before this operation. It left the server as it was. Update the agent, and ask again. |
+| Operation | `database.server_not_restarted` | The node kept the container that it had. |
 | Operation | `database.server_container_missing` | The node has no container of Orbit for this server, so there is nothing to restart. |
