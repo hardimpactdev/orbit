@@ -323,6 +323,15 @@ impl HostProxy {
         })
     }
 
+    /// This connection, whose requests wait at most `timeout` for a reply.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_reply_timeout(mut self, timeout: Duration) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.timeout = timeout;
+        }
+        self
+    }
+
     /// Creates a page; this client becomes its controller.
     ///
     /// # Errors
@@ -820,6 +829,8 @@ struct InputGate {
     next_seq: u64,
     /// Frozen for a handover: input, edit commands and CDP are refused.
     frozen: bool,
+    /// The focus the page was given while frozen ([`PageClient::set_focus`]).
+    focus: Option<bool>,
 }
 
 impl Default for InputGate {
@@ -827,6 +838,7 @@ impl Default for InputGate {
         Self {
             next_seq: 1,
             frozen: false,
+            focus: None,
         }
     }
 }
@@ -1067,6 +1079,12 @@ impl PageClient {
         })
     }
 
+    /// Whether the host still has the page, as far as this client heard, and is there itself.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        lock(&self.inner.state).closed.is_none() && self.with_state(|page| page.is_some())
+    }
+
     /// Seals the page's input at `through` (at most the last acknowledged input) and waits up to
     /// `timeout` for the host's barrier. Holds the gate while it sends.
     ///
@@ -1174,8 +1192,10 @@ impl PageClient {
     /// [`ProxyError::Rejected`] when the host refuses the attach, or a transport error; the gate
     /// stays frozen then.
     pub fn reclaim_controller_and_unfreeze(&self) -> Result<ControllerEpoch, ProxyError> {
-        let mut gate = lock(&self.gate);
+        // The gate is not held while the host answers, however long that takes: an input that comes
+        // now is refused, and waits for nothing.
         let epoch = self.attach_controller()?;
+        let mut gate = lock(&self.gate);
         // Everything sent under the old epoch is settled or moot now.
         let sent = gate.last_sent();
         if let Some(page) = lock(&self.inner.state).pages.get_mut(&self.page) {
@@ -1276,6 +1296,33 @@ impl PageClient {
                 replay_id: None,
             })
         })
+    }
+
+    /// Gives the page keyboard focus, or takes it. While the gate is frozen it is only kept
+    /// ([`Self::send_kept_focus`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::input`].
+    pub fn set_focus(&self, focused: bool) -> Result<(), ProxyError> {
+        {
+            let mut gate = lock(&self.gate);
+            if gate.frozen {
+                gate.focus = Some(focused);
+                return Ok(());
+            }
+        }
+        self.input(InputEvent::Focus { focused }).map(drop)
+    }
+
+    /// Sends the focus the page was given last while it was frozen, if any.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::input`].
+    pub fn send_kept_focus(&self) -> Result<(), ProxyError> {
+        let kept = lock(&self.gate).focus.take();
+        kept.map_or(Ok(()), |focused| self.set_focus(focused))
     }
 
     /// Replays one input event another controller sent during a handover: the host applies

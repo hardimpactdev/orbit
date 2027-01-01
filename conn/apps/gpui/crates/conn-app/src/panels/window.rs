@@ -5,7 +5,12 @@
 //! panels. Nothing here knows which thread the main window shows, so no page can borrow it: a page
 //! has no thread, project, folder or environment, and gets the General scopes.
 //!
-//! What only the app can do for a page goes out as a [`PanelWindowEvent`].
+//! What only the app can do for a page goes out as a [`PanelWindowEvent`]. What an update carries
+//! over is in [`handover`].
+
+mod handover;
+
+pub(crate) use self::handover::WindowBusy;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -47,7 +52,7 @@ use super::web_panel::{
 };
 #[cfg(feature = "panel-web-toolbar")]
 use super::web_toolbar::WebToolbarEvent;
-use super::{chrome, is_page_key_of, pages, profile_key};
+use super::{chrome, is_page_key_of, pages, profile_key, scope_of_key};
 use crate::a11y::ConnA11yExt as _;
 use crate::app::{FocusBrowserAddress, NewRightPanelSurface};
 use crate::shell::{CardClip, outer_shell_fill, window_drag_area};
@@ -241,6 +246,16 @@ struct ParkedProfile {
     addons: Option<Arc<[PanelAddon]>>,
 }
 
+/// What a page is made from: a profile, and where its panel is there.
+struct Making {
+    /// What the page's key carries ([`WindowLinks::scope`]).
+    scope: Option<i64>,
+    addons: Arc<[PanelAddon]>,
+    place: Option<Destination>,
+    /// The address of a tab the user opened here.
+    opened: Option<String>,
+}
+
 /// The window of one group.
 pub(crate) struct PanelWindow {
     id: WindowGroupId,
@@ -262,6 +277,8 @@ pub(crate) struct PanelWindow {
     menu_place: MenuPlace,
     focus: FocusHandle,
     retry_focus: FocusHandle,
+    /// In the new copy of an update: the pages of the outgoing app its panels take over.
+    carried: Option<handover::Carried>,
     _subscriptions: [gpui_kit::Subscription; 4],
 }
 
@@ -320,6 +337,7 @@ impl PanelWindow {
             menu_place: MenuPlace::default(),
             focus,
             retry_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            carried: None,
             _subscriptions: subscriptions,
         };
         if this.group(cx).is_some_and(WindowGroup::bar_hidden) {
@@ -628,7 +646,8 @@ impl PanelWindow {
         DatabasePanel::forget_general_panels(|key| is_page_key_of(key, id.as_str()), cx);
     }
 
-    /// Makes the page of `panel` when it shows for the first time.
+    /// Makes the page of `panel` when it shows for the first time, or takes over the one an update
+    /// carried here for it.
     fn ensure_page(
         &mut self,
         panel: &WindowPanel,
@@ -636,31 +655,50 @@ impl PanelWindow {
         cx: &mut Context<'_, Self>,
     ) {
         let id = panel.id();
-        if self.pages.contains_key(id) {
+        if self.pages.contains_key(id) || !self.may_make(panel.kind()) {
             return;
         }
-        let page = match panel.kind() {
-            RightPanelTab::Browser => self.make_browser(panel, window, cx),
-            #[cfg(feature = "panel-database")]
-            RightPanelTab::Database => {
-                let tokens = self.links.tokens.clone();
-                let key = self.page_key(id);
-                Page::Database(cx.new(|cx| DatabasePanel::general(key, tokens, window, cx)))
-            }
-            RightPanelTab::Device => self.make_device(window, cx),
-            RightPanelTab::Addon(addon) => match self.make_web_page(panel, addon, window, cx) {
-                Some(page) => page,
-                None => return,
-            },
-            _ => return,
+        let making = Making {
+            scope: self.links.scope,
+            addons: Arc::clone(&self.links.addons),
+            place: panel.destination().cloned(),
+            opened: self.opened.get(id).cloned(),
         };
+        let Some(page) = self.make_page(panel, &making, window, cx) else {
+            return;
+        };
+        self.opened.remove(id);
         self.pages.insert(id.clone(), page);
         self.sync_visibility(cx);
     }
 
-    fn make_browser(
-        &mut self,
+    /// The page of `panel` in the profile of `making`, new or taken over from the outgoing app.
+    /// `None` when no registration says what it is.
+    fn make_page(
+        &self,
         panel: &WindowPanel,
+        making: &Making,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<Page> {
+        Some(match panel.kind() {
+            RightPanelTab::Browser => self.make_browser(panel, making, window, cx),
+            #[cfg(feature = "panel-database")]
+            RightPanelTab::Database => {
+                let tokens = self.links.tokens.clone();
+                let key = page_key(panel.id(), making.scope);
+                Page::Database(cx.new(|cx| DatabasePanel::general(key, tokens, window, cx)))
+            }
+            RightPanelTab::Device => self.make_device(window, cx),
+            RightPanelTab::Addon(addon) => self.make_web_page(panel, addon, making, window, cx)?,
+            _ => return None,
+        })
+    }
+
+    fn make_browser(
+        &self,
+        panel: &WindowPanel,
+        making: &Making,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Page {
@@ -705,8 +743,10 @@ impl PanelWindow {
             )
             .detach();
         }
-        let first = match (self.opened.remove(&id), panel.destination()) {
-            (Some(url), _) => Some((url, Navigation::User)),
+        let left = self.left_page(&id, making.scope);
+        let first = match (&making.opened, &making.place) {
+            _ if left.is_some() => None,
+            (Some(url), _) => Some((url.clone(), Navigation::User)),
             (None, Some(Destination::Url { url })) => {
                 Some((url.as_str().to_owned(), Navigation::Restore))
             }
@@ -717,6 +757,15 @@ impl PanelWindow {
             ..pages::BrowserStart::default()
         };
         pages::start_browser(&browser, start, cx);
+        if let Some(left) = left {
+            let url = match &making.place {
+                Some(Destination::Url { url }) => Some(url.as_str().to_owned()),
+                _ => None,
+            };
+            browser.update(cx, |browser, cx| {
+                browser.take_over(left.host, left.page, url, left.focused, cx);
+            });
+        }
         Page::Browser(browser)
     }
 
@@ -737,17 +786,12 @@ impl PanelWindow {
         Page::Device(device)
     }
 
-    /// What panel `id`'s page and what it saves are known by, in the bound profile.
-    fn page_key(&self, id: &WindowPanelId) -> String {
-        profile_key(id.as_str().to_owned(), self.links.scope)
-    }
-
     /// What the page of web panel `addon` is told: nothing of any thread.
-    fn web_context(&self, id: &WindowPanelId, addon: &PanelAddon) -> WebPanelContext {
+    fn web_context(owner_key: String, addon: &PanelAddon) -> WebPanelContext {
         WebPanelContext {
             #[cfg(feature = "panel-api")]
             requests_scope: Some(conn_api_client::store::ApiProjectScope::general()),
-            owner_key: self.page_key(id),
+            owner_key,
             settings: addon.manifest.settings.clone(),
             ..WebPanelContext::default()
         }
@@ -757,12 +801,12 @@ impl PanelWindow {
         &self,
         panel: &WindowPanel,
         addon_id: &str,
+        making: &Making,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Option<Page> {
         let id = panel.id().clone();
-        let addon = self
-            .links
+        let addon = making
             .addons
             .iter()
             .find(|addon| addon.manifest.id == addon_id && addon.placeholder.is_none())
@@ -770,7 +814,7 @@ impl PanelWindow {
         let host = pages::web_page(
             addon,
             self.links.tokens.clone(),
-            self.web_context(&id, addon),
+            Self::web_context(page_key(&id, making.scope), addon),
             self.links.connection.clone(),
             Arc::clone(&self.links.orbit_tasks),
             self.card_clip.clone(),
@@ -783,7 +827,7 @@ impl PanelWindow {
             #[cfg(feature = "panel-mcp")]
             host.bind_mcp_editor(&super::McpEditorScope::General, false, None, cx);
         });
-        let scope = self.links.scope;
+        let scope = making.scope;
         cx.subscribe_in(
             &host,
             window,
@@ -795,8 +839,11 @@ impl PanelWindow {
             },
         )
         .detach();
-        if let Some(Destination::Route { route }) = panel.destination() {
+        if let Some(Destination::Route { route }) = &making.place {
             host.update(cx, |host, cx| host.follow_route(route.as_str(), cx));
+        }
+        if let Some(left) = self.left_page(panel.id(), scope) {
+            host.update(cx, |host, cx| host.take_over(left.host, left.page, cx));
         }
         Some(Page::Web {
             host,
@@ -1205,6 +1252,19 @@ impl PanelWindow {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         self.ensure_page(panel, window, cx);
+        let page = self.render_page(panel, cx);
+        match self.stand_in(panel, cx) {
+            Some(stand_in) => div()
+                .relative()
+                .size_full()
+                .child(page)
+                .child(stand_in)
+                .into_any_element(),
+            None => page,
+        }
+    }
+
+    fn render_page(&self, panel: &WindowPanel, cx: &mut Context<'_, Self>) -> AnyElement {
         let id = panel.id();
         match self.pages.get(id) {
             Some(Page::Browser(page)) => page.clone().into_any_element(),
@@ -1218,6 +1278,8 @@ impl PanelWindow {
                 .children(self.render_failure(id, pull_request, cx))
                 .child(div().flex_1().min_h_0().w_full().child(host.clone()))
                 .into_any_element(),
+            // It waits for the outgoing app of an update.
+            None if !self.may_make(panel.kind()) => div().size_full().into_any_element(),
             None => self.render_missing(panel, cx),
         }
     }
@@ -1472,6 +1534,11 @@ impl Render for PanelWindow {
             // Work in this window is activity too: the idle auto-reload waits for it.
             .child(crate::app::input_activity_probe())
     }
+}
+
+/// What panel `id`'s page and what it saves are known by, in the profile of `scope`.
+fn page_key(id: &WindowPanelId, scope: Option<i64>) -> String {
+    profile_key(id.as_str().to_owned(), scope)
 }
 
 /// The panel window that `handle` is, if it is one.

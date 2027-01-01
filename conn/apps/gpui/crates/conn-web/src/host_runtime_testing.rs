@@ -342,6 +342,17 @@ impl ScriptedHost {
         }
     }
 
+    /// Everything the views sent up to their next script, which is left out.
+    pub fn sent_before_next_script(&mut self) -> Vec<ClientToHost> {
+        let mut sent = Vec::new();
+        loop {
+            match must(self.sent.recv_timeout(STEP), "host recv") {
+                ClientToHost::ExecuteJs(_) => return sent,
+                message => sent.push(message),
+            }
+        }
+    }
+
     /// The next script a view sends.
     pub fn next_script(&mut self) -> SentScript {
         loop {
