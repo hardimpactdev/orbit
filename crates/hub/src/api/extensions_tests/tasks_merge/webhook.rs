@@ -758,6 +758,15 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
     app.scope(async || {
         let s = state(&app).await;
         let (task, instance) = conflict_task(&s, &github, Some(SECRET)).await;
+        // `conflict_task` sets up a three-task `group()`, leaving PRs 62 and 63 open and ready.
+        // Remove those unrelated publications so switching this project to `auto_merge: off` and
+        // delivering a project-wide `push` exercises only `task`'s conflict round.
+        db::sql("DELETE FROM task_publications WHERE task_id != ?1")
+            .unwrap()
+            .bind(task)
+            .statement()
+            .await
+            .unwrap();
         db::sql("UPDATE tasks SET objectives=json_set(objectives,'$[0].requires_hosted_ci',json('true')) WHERE id=?1")
             .unwrap().bind(task).statement().await.unwrap();
         let instances_before = db::sql("SELECT COUNT(*) FROM instances")
@@ -1386,24 +1395,18 @@ async fn task_webhook_reactions_run_once_with_auto_merge_off() {
             StatusCode::OK
         );
         let reads = github.lock().unwrap().ci_reads;
-        let project: i64 = db::sql("SELECT project_id FROM tasks WHERE id = ?1")
-            .unwrap()
-            .bind(task)
-            .scalar()
-            .await
-            .unwrap()
-            .unwrap();
-        let (ready_task, _) = super::task(project, &format!("{BRANCH}-64"), BUILD_NODE).await;
-        publication(ready_task, 64, HEAD).await;
-        github
-            .lock()
-            .unwrap()
-            .pulls
-            .insert(64, pull_json(64, &format!("{BRANCH}-64")));
+        let ready_task: i64 = db::sql(
+            "SELECT task_id FROM task_publications WHERE json_extract(pull_request, '$.number') = 62",
+        )
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
         accepted(
             &s,
             "check_suite",
-            &completed_check("check_suite", 64, HEAD),
+            &completed_check("check_suite", 62, HEAD),
             "scheduled",
         )
         .await;
