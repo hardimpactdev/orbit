@@ -14440,7 +14440,7 @@
         "tags": [
           "Tools"
         ],
-        "description": "Asks the node's agent for each Tool Manager's installed packages. Registers nothing and starts no Operation.",
+        "description": "Asks the node's agent for each Tool Manager's installed packages and keeps the evidence. Makes nothing a Tool and starts no Operation.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeQuery"
@@ -14461,7 +14461,8 @@
                       "type": "object",
                       "required": [
                         "node",
-                        "managers"
+                        "managers",
+                        "observed_at"
                       ],
                       "properties": {
                         "node": {
@@ -14496,8 +14497,10 @@
                                 "type": "string",
                                 "enum": [
                                   "complete",
-                                  "not_observed"
-                                ]
+                                  "not_observed",
+                                  "incomplete"
+                                ],
+                                "description": "`incomplete` when the manager is on the node and its packages could not be read or sent whole. It then lists none."
                               },
                               "scope": {
                                 "type": "string"
@@ -14505,12 +14508,29 @@
                               "packages": {
                                 "type": "array",
                                 "items": {
-                                  "type": "object"
+                                  "type": "object",
+                                  "properties": {
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "installed": {
+                                      "type": "array",
+                                      "items": {
+                                        "$ref": "#/components/schemas/InstalledPackage"
+                                      }
+                                    }
+                                  },
+                                  "additionalProperties": true
                                 }
                               }
                             },
                             "additionalProperties": true
                           }
+                        },
+                        "observed_at": {
+                          "type": "string",
+                          "format": "date-time",
+                          "description": "When the node was asked."
                         }
                       }
                     }
@@ -15169,10 +15189,29 @@
         "tags": [
           "Tools"
         ],
-        "description": "Lists the Tools recorded for a node, ordered by ID, including the agent Tool. Reads only Hub records.",
+        "description": "Lists the Tools recorded for a node, ordered by ID, including the agent Tool. With `observed=true` it also lists the packages that were only observed. Reads only Hub records.",
         "parameters": [
           {
-            "$ref": "#/components/parameters/NodeQuery"
+            "name": "node",
+            "in": "query",
+            "required": true,
+            "description": "Node name.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63
+            },
+            "example": "web-1"
+          },
+          {
+            "name": "observed",
+            "in": "query",
+            "required": false,
+            "description": "Also list the packages that were only observed on the node (`managed: false`). Needs Hub authority, as `tool-scan` does.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
           }
         ],
         "responses": {
@@ -15672,7 +15711,7 @@
         "tags": [
           "Tools"
         ],
-        "description": "Shows one Tool with the IDs of the Processes that run it.",
+        "description": "Shows one Tool with the IDs of the Processes that run it. Also shows a package that was only observed (`managed: false`).",
         "parameters": [
           {
             "$ref": "#/components/parameters/ToolId"
@@ -40475,9 +40514,10 @@
               "installed",
               "updating",
               "removing",
-              "failed"
+              "failed",
+              "observed"
             ],
-            "description": "Record lifecycle."
+            "description": "Record lifecycle. `observed` for a package that is not a Tool."
           },
           "installed_version": {
             "type": [
@@ -40503,7 +40543,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "UTC timestamp when the node last checked upstream update availability for this Tool, or null."
+            "description": "UTC timestamp when the node last checked what `available_version` says, or null when that is unknown."
           },
           "failed_operation": {
             "type": [
@@ -40572,6 +40612,22 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "managed": {
+            "type": "boolean",
+            "default": true,
+            "description": "False for a package that was only observed. Orbit acts on it only once it is installed or adopted."
+          },
+          "observation": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PackageObservation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the node last said of the package, or null before the first scan. In a Tool list, absent for a caller without Hub authority."
           }
         }
       },
@@ -40721,6 +40777,64 @@
                 }
               }
             }
+          },
+          "changes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "What a package scan after the pass found different from one before it, whoever manages the package. Null when a scan did not answer or the run was interrupted. Earlier receipts omit it.",
+            "items": {
+              "type": "object",
+              "required": [
+                "manager",
+                "package",
+                "architecture",
+                "old_version",
+                "new_version"
+              ],
+              "properties": {
+                "manager": {
+                  "type": "string"
+                },
+                "package": {
+                  "type": "string"
+                },
+                "architecture": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "old_version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "new_version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          },
+          "changes_observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the scan after the pass began."
+          },
+          "changes_unverified": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The managers that one of both scans did not read whole. No change of them is in `changes`. Earlier receipts omit it."
           }
         }
       },
@@ -52842,6 +52956,121 @@
             "type": "string",
             "description": "When it finished.",
             "format": "date-time"
+          }
+        }
+      },
+      "PackageOrigin": {
+        "type": "object",
+        "required": [
+          "origin"
+        ],
+        "properties": {
+          "origin": {
+            "type": "string",
+            "description": "Archive URL, tap or repository, without a login."
+          },
+          "channel": {
+            "type": "string",
+            "description": "The part of it, such as `resolute-security/main` or `bottle`."
+          }
+        }
+      },
+      "InstalledPackage": {
+        "type": "object",
+        "description": "One installed version of a package. An absent field is unknown.",
+        "required": [
+          "version"
+        ],
+        "properties": {
+          "version": {
+            "type": "string"
+          },
+          "architecture": {
+            "type": "string",
+            "description": "In the manager's words, such as `amd64` or `arm64`."
+          },
+          "held": {
+            "type": "boolean",
+            "description": "True when the manager holds this version. Absent otherwise."
+          },
+          "source": {
+            "type": "object",
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "description": "The source package."
+          },
+          "release": {
+            "type": "string",
+            "description": "The platform release, such as `Ubuntu 26.04`."
+          },
+          "provenance": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PackageOrigin"
+            },
+            "description": "Where the manager offers exactly this version."
+          },
+          "candidate": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "version"
+            ],
+            "properties": {
+              "version": {
+                "type": "string",
+                "description": "The version the manager would install now under its own pins. Equals the installed version when nothing is newer."
+              },
+              "checked_at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "When the manager last had fresh data for it. A failed check keeps the older time."
+              },
+              "provenance": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/PackageOrigin"
+                },
+                "description": "Present when it is another version than the installed one."
+              }
+            },
+            "description": "What the last successful check said of this package. Null when the manager was asked and offers no version. Absent when no check covered it."
+          },
+          "inactive": {
+            "type": "boolean",
+            "description": "True for a version the manager keeps beside the one it uses, such as an older Homebrew keg. Absent otherwise."
+          }
+        }
+      },
+      "PackageObservation": {
+        "type": "object",
+        "required": [
+          "observed_at",
+          "installed"
+        ],
+        "properties": {
+          "observed_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the node was asked."
+          },
+          "installed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InstalledPackage"
+            },
+            "description": "One entry for each installed architecture and version. Empty when a complete scan no longer found the package."
           }
         }
       }

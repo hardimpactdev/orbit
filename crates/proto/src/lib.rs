@@ -62,6 +62,7 @@ pub mod nats;
 pub mod nested_fleet;
 pub mod node_key;
 pub mod object;
+pub mod packages;
 pub mod phases;
 pub mod pki;
 pub mod production;

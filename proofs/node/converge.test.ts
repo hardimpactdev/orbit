@@ -350,6 +350,7 @@ incus project list --format csv --columns n | sed 's/ (current)//' | grep '^orbi
         expect(closed).toMatchObject({ id: lost, node_id: "node-b", status: "failed" });
         expect(Date.parse(closed.completed_at)).toBeFinite();
         expect(closed.errors).toContainEqual({ phase: "interrupted", code: "operation.interrupted" });
+        expect(closed.changes).toBeNull();
 
         const ran = await settle(
           ["node-a", "node-b"].map(async (name) => {
@@ -359,6 +360,9 @@ incus project list --format csv --columns n | sed 's/ (current)//' | grep '^orbi
             expect(receipt).toMatchObject({ id: op.id, node_id: name, status: "succeeded", os_status: "succeeded", doctor_status: "succeeded", errors: [] });
             expect(Date.parse(receipt.completed_at)).toBeGreaterThanOrEqual(Date.parse(receipt.started_at));
             expect(receipt.reboot_required).toBeBoolean();
+            // Both scans answered, so the receipt names what changed between them, even if that is nothing.
+            expect(receipt.changes).toBeArray();
+            expect(Date.parse(receipt.changes_observed_at)).toBeGreaterThanOrEqual(Date.parse(receipt.started_at));
             expect(receipt.kernel.running_release).toBe(exec(w, name as Guest, ["uname", "-r"]));
             return receipt.id;
           }),

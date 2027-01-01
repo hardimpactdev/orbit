@@ -1,6 +1,6 @@
 //! macOS Homebrew & `brew services` observers, resource metrics, and maintenance executors.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt as _;
@@ -13,6 +13,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use orbit_agent::package_evidence::{self, Brew, Versions};
 use orbit_agent_tools::agent_install;
 use orbit_proto::state::ToolUpdateState;
 use serde::{Deserialize, Serialize};
@@ -31,10 +32,13 @@ pub struct FullToolScan {
     pub items: Vec<ToolItem>,
     /// Managers whose installed package list was observed successfully.
     pub observed_managers: Vec<String>,
+    /// Every installed version of each package of an observed manager, the one in use first. `items` holds what a Tool can
+    /// be; this also has Homebrew's dependencies and older kegs.
+    pub packages: BTreeMap<String, Versions>,
     /// Managers whose upstream outdated check succeeded (`manager -> package -> ToolUpdateState`).
     ///
-    /// An empty inner map means the manager was checked and had zero outdated packages; a manager
-    /// absent from this map was either not checked (`LocalOnly`) or failed its check.
+    /// Each package the check covered has an entry. A manager absent from this map was either not checked
+    /// (`LocalOnly`) or failed its check.
     pub tool_updates: BTreeMap<String, BTreeMap<String, ToolUpdateState>>,
 }
 
@@ -890,10 +894,14 @@ struct BrewOutdatedEntry {
 }
 
 /// Outcome of scanning one package manager's installed packages and optional upstream updates.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct ManagerScanOutcome {
     items: Vec<ToolItem>,
     outdated_checked: bool,
+    /// The packages that a successful check did not look at, such as a crate installed from a folder.
+    unchecked: BTreeSet<String>,
+    /// Homebrew's whole inventory and what its check said of it.
+    brew: Brew,
 }
 
 fn scan_brew_outcome(
@@ -909,12 +917,18 @@ fn scan_brew_outcome(
             brew_read_command(primary_user, &["outdated", "--greedy", "--json=v2"])?,
             SCAN_OUTDATED_TIMEOUT,
         )
-        .and_then(|outdated_json| parse_brew_tools(&installed_json, &outdated_json))
-        {
-            Ok(items) => {
+        .and_then(|outdated_json| {
+            Ok((
+                parse_brew_tools(&installed_json, &outdated_json)?,
+                package_evidence::brew(&installed_json, Some(&outdated_json))?,
+            ))
+        }) {
+            Ok((items, brew)) => {
                 return Ok(ManagerScanOutcome {
                     items,
                     outdated_checked: true,
+                    brew,
+                    ..Default::default()
                 });
             }
             Err(err) => {
@@ -929,7 +943,8 @@ fn scan_brew_outcome(
     let items = parse_brew_tools(&installed_json, r#"{"formulae":[],"casks":[]}"#)?;
     Ok(ManagerScanOutcome {
         items,
-        outdated_checked: false,
+        brew: package_evidence::brew(&installed_json, None)?,
+        ..Default::default()
     })
 }
 
@@ -971,6 +986,7 @@ fn scan_mas_outcome(
     Ok(Some(ManagerScanOutcome {
         items: parse_mas_tools(&list_out, &outdated_out),
         outdated_checked,
+        ..Default::default()
     }))
 }
 
@@ -1007,7 +1023,17 @@ fn scan_composer_outcome(
             SCAN_OUTDATED_TIMEOUT,
             None,
         ) {
-            Ok(out) => (String::from_utf8_lossy(&out.stdout).into_owned(), true),
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+                let answered = package_evidence::json_check_answered(out.status.success(), &stdout);
+                if !answered {
+                    tracing::warn!(
+                        manager = "composer",
+                        "composer outdated check failed; keeping local inventory"
+                    );
+                }
+                (stdout, answered)
+            }
             Err(err) => {
                 tracing::warn!(
                     %err,
@@ -1022,6 +1048,7 @@ fn scan_composer_outcome(
     Ok(Some(ManagerScanOutcome {
         items: parse_composer_tools(&show_json, &outdated_json)?,
         outdated_checked,
+        ..Default::default()
     }))
 }
 
@@ -1060,8 +1087,7 @@ fn scan_bun_with_list(
             .any(|line| line.trim_ascii() == b"error: missing lockfile, nothing to list")
     {
         return Ok(Some(ManagerScanOutcome {
-            items: vec![],
-            outdated_checked: false,
+            ..Default::default()
         }));
     }
     let list_out = format_output_result(output)?;
@@ -1071,7 +1097,10 @@ fn scan_bun_with_list(
             SCAN_OUTDATED_TIMEOUT,
             None,
         ) {
-            Ok(out) => (String::from_utf8_lossy(&out.stdout).into_owned(), true),
+            Ok(out) => (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                out.status.success(),
+            ),
             Err(err) => {
                 tracing::warn!(
                     %err,
@@ -1083,9 +1112,13 @@ fn scan_bun_with_list(
         },
         ScanMode::LocalOnly => (String::new(), false),
     };
+    let items = parse_bun_tools(&list_out, &outdated_out);
+    // A table of updates is an answer whatever the exit code. An error leaves none.
+    let outdated_checked = outdated_checked || items.iter().any(|item| item.outdated);
     Ok(Some(ManagerScanOutcome {
-        items: parse_bun_tools(&list_out, &outdated_out),
+        items,
         outdated_checked,
+        ..Default::default()
     }))
 }
 
@@ -1114,7 +1147,10 @@ fn scan_vp_outcome(
             SCAN_OUTDATED_TIMEOUT,
             None,
         ) {
-            Ok(out) => (String::from_utf8_lossy(&out.stdout).into_owned(), true),
+            Ok(out) => (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                out.status.success(),
+            ),
             Err(err) => {
                 tracing::warn!(
                     %err,
@@ -1126,9 +1162,13 @@ fn scan_vp_outcome(
         },
         ScanMode::LocalOnly => (String::new(), false),
     };
+    let items = parse_vp_tools(&list_out, &outdated_out);
+    // A table of updates is an answer whatever the exit code. An error leaves none.
+    let outdated_checked = outdated_checked || items.iter().any(|item| item.outdated);
     Ok(Some(ManagerScanOutcome {
-        items: parse_vp_tools(&list_out, &outdated_out),
+        items,
         outdated_checked,
+        ..Default::default()
     }))
 }
 
@@ -1153,6 +1193,7 @@ fn scan_uv_outcome(
     )?;
     let entries = parse_uv_tool_entries(&list_out);
     let mut latest_by_norm: BTreeMap<String, String> = BTreeMap::new();
+    let mut unchecked: BTreeSet<String> = entries.iter().map(|entry| entry.name.clone()).collect();
     let mut outdated_checked = mode == ScanMode::WithOutdated;
     if mode == ScanMode::WithOutdated {
         let deadline = Instant::now() + SCAN_OUTDATED_TIMEOUT;
@@ -1186,6 +1227,11 @@ fn scan_uv_outcome(
             ) {
                 Ok(out) => {
                     let outdated_json = String::from_utf8_lossy(&out.stdout);
+                    if out.status.success()
+                        && serde_json::from_str::<serde_json::Value>(&outdated_json).is_ok()
+                    {
+                        unchecked.remove(&entry.name);
+                    }
                     if let Some(latest) = parse_uv_outdated_latest(&entry.name, &outdated_json) {
                         latest_by_norm.insert(normalize_pep503(&entry.name), latest);
                     }
@@ -1208,6 +1254,8 @@ fn scan_uv_outcome(
     Ok(Some(ManagerScanOutcome {
         items: build_uv_tools(entries, &latest_by_norm),
         outdated_checked,
+        unchecked,
+        ..Default::default()
     }))
 }
 
@@ -1269,9 +1317,16 @@ fn scan_cargo_outcome(
             }
         }
     }
+    let unchecked = entries
+        .iter()
+        .filter(|entry| !latest_by_crate.contains_key(&entry.name))
+        .map(|entry| entry.name.clone())
+        .collect();
     Ok(Some(ManagerScanOutcome {
         items: build_cargo_tools(entries, &latest_by_crate),
         outdated_checked,
+        unchecked,
+        ..Default::default()
     }))
 }
 
@@ -1304,7 +1359,17 @@ fn scan_pnpm_outcome(
             SCAN_OUTDATED_TIMEOUT,
             None,
         ) {
-            Ok(out) => (String::from_utf8_lossy(&out.stdout).into_owned(), true),
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+                let answered = package_evidence::json_check_answered(out.status.success(), &stdout);
+                if !answered {
+                    tracing::warn!(
+                        manager = "pnpm",
+                        "pnpm outdated check failed; keeping local inventory"
+                    );
+                }
+                (stdout, answered)
+            }
             Err(err) => {
                 tracing::warn!(
                     %err,
@@ -1319,6 +1384,8 @@ fn scan_pnpm_outcome(
     Ok(Some(ManagerScanOutcome {
         items: parse_pnpm_tools(&list_json, &outdated_json)?,
         outdated_checked,
+        unchecked: package_evidence::npm_unchecked(&list_json),
+        ..Default::default()
     }))
 }
 
@@ -1355,8 +1422,8 @@ fn scan_npm_outcome(
     )?)?;
     if list_json.trim().is_empty() {
         return Ok(Some(ManagerScanOutcome {
-            items: Vec::new(),
             outdated_checked: mode == ScanMode::WithOutdated,
+            ..Default::default()
         }));
     }
     let (outdated_json, outdated_checked) = match mode {
@@ -1365,7 +1432,17 @@ fn scan_npm_outcome(
             SCAN_OUTDATED_TIMEOUT,
             None,
         ) {
-            Ok(out) => (String::from_utf8_lossy(&out.stdout).into_owned(), true),
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+                let answered = package_evidence::json_check_answered(out.status.success(), &stdout);
+                if !answered {
+                    tracing::warn!(
+                        manager = "npm",
+                        "npm outdated check failed; keeping local inventory"
+                    );
+                }
+                (stdout, answered)
+            }
             Err(err) => {
                 tracing::warn!(
                     %err,
@@ -1380,6 +1457,8 @@ fn scan_npm_outcome(
     Ok(Some(ManagerScanOutcome {
         items: parse_npm_tools(&list_json, &outdated_json)?,
         outdated_checked,
+        unchecked: package_evidence::npm_unchecked(&list_json),
+        ..Default::default()
     }))
 }
 
@@ -1403,10 +1482,8 @@ fn assemble_tool_scan<const N: usize>(
         Ok(outcome) => {
             scan.observed_managers.push("brew".into());
             scan.observed_managers.push("brew-cask".into());
-            if mode == ScanMode::WithOutdated && outcome.outdated_checked {
-                record_manager_updates(&mut scan.tool_updates, "brew", &outcome.items);
-                record_manager_updates(&mut scan.tool_updates, "brew-cask", &outcome.items);
-            }
+            scan.packages.extend(outcome.brew.packages);
+            scan.tool_updates.extend(outcome.brew.updates);
             scan.items.extend(outcome.items);
         }
         Err(err) => {
@@ -1421,8 +1498,18 @@ fn assemble_tool_scan<const N: usize>(
         match result {
             Ok(Some(outcome)) => {
                 scan.observed_managers.push(manager.into());
+                let versions = outcome
+                    .items
+                    .iter()
+                    .map(|item| (item.package_key().to_owned(), vec![item.current.clone()]));
+                scan.packages.insert(manager.into(), versions.collect());
                 if mode == ScanMode::WithOutdated && outcome.outdated_checked {
-                    record_manager_updates(&mut scan.tool_updates, manager, &outcome.items);
+                    record_manager_updates(
+                        &mut scan.tool_updates,
+                        manager,
+                        &outcome.items,
+                        &outcome.unchecked,
+                    );
                 }
                 scan.items.extend(outcome.items);
             }
@@ -1470,17 +1557,20 @@ fn record_manager_updates(
     out: &mut BTreeMap<String, BTreeMap<String, ToolUpdateState>>,
     manager: &str,
     items: &[ToolItem],
+    unchecked: &BTreeSet<String>,
 ) {
     let entry = out.entry(manager.to_owned()).or_default();
-    for item in items
-        .iter()
-        .filter(|i| i.manager() == manager && i.outdated)
-    {
+    for item in items.iter().filter(|item| {
+        item.manager() == manager
+            && !unchecked.contains(item.package_key())
+            && (manager == "mas" || package_evidence::registry_version(&item.current))
+    }) {
         entry.insert(
             item.package_key().to_owned(),
             ToolUpdateState {
-                available_version: Some(item.latest.clone()),
+                available_version: item.outdated.then(|| item.latest.clone()),
                 needs_quit: item.needs_quit,
+                checked_version: Some(item.current.clone()),
             },
         );
     }
@@ -3489,6 +3579,7 @@ mod tests {
         .map(|_| ManagerScanOutcome {
             items: Vec::new(),
             outdated_checked: false,
+            ..Default::default()
         });
         assert!(
             brew_err
@@ -3527,6 +3618,7 @@ mod tests {
                     Ok(Some(ManagerScanOutcome {
                         items: vec![mas_item.clone()],
                         outdated_checked: true,
+                        ..Default::default()
                     })),
                 ),
                 ("composer", Err("timed out after 20s".into())),
@@ -3535,6 +3627,7 @@ mod tests {
                     Ok(Some(ManagerScanOutcome {
                         items: vec![bun_item.clone()],
                         outdated_checked: true,
+                        ..Default::default()
                     })),
                 ),
                 ("uv", Ok(None)),
@@ -3584,12 +3677,14 @@ mod tests {
             Ok(ManagerScanOutcome {
                 items: vec![brew_item.clone()],
                 outdated_checked: false,
+                ..Default::default()
             }),
             [(
                 "npm",
                 Ok(Some(ManagerScanOutcome {
                     items: vec![npm_item.clone()],
                     outdated_checked: true,
+                    ..Default::default()
                 })),
             )],
         );

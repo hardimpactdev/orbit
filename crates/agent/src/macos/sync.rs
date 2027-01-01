@@ -41,6 +41,8 @@ pub type ToolUpdatesMap = BTreeMap<String, BTreeMap<String, ToolUpdateState>>;
 struct CachedUpdates {
     tool_updates: ToolUpdatesMap,
     checked_at: Option<DateTime<Utc>>,
+    /// When each manager's own check last succeeded.
+    managers_checked_at: BTreeMap<String, DateTime<Utc>>,
 }
 
 /// Shared state connecting the macOS observer, the watcher of the Hub's policy, the Hub's orders, and
@@ -109,10 +111,29 @@ impl MacSync {
             .clone()
     }
 
-    /// Returns the cached upstream update map and timestamp for 30 s `NodeState` heartbeats.
+    /// The updates of the latest check and its time, for 30 s `NodeState` heartbeats. A manager whose part of that check
+    /// failed, or looked at no package, is left out: the Hub then keeps its last answer with its own, older time.
     pub fn cached_updates(&self) -> (ToolUpdatesMap, Option<DateTime<Utc>>) {
         let guard = self.cached_updates.read().expect("cached updates lock");
-        (guard.tool_updates.clone(), guard.checked_at)
+        let updates = guard
+            .tool_updates
+            .iter()
+            .filter(|(manager, updates)| {
+                !updates.is_empty()
+                    && guard.managers_checked_at.get(*manager).copied() == guard.checked_at
+            })
+            .map(|(manager, updates)| (manager.clone(), updates.clone()))
+            .collect();
+        (updates, guard.checked_at)
+    }
+
+    /// Every manager's last successful check, each with its own time.
+    pub fn manager_checks(&self) -> (ToolUpdatesMap, BTreeMap<String, DateTime<Utc>>) {
+        let guard = self.cached_updates.read().expect("cached updates lock");
+        (
+            guard.tool_updates.clone(),
+            guard.managers_checked_at.clone(),
+        )
     }
 
     /// Replaces the active managed policy inventory, persists `managed-cache.json`, re-filters the
@@ -161,6 +182,7 @@ impl MacSync {
             let mut cache = self.cached_updates.write().expect("cached updates lock");
             if mode == host::ScanMode::WithOutdated && !scan.tool_updates.is_empty() {
                 for (mgr, updates) in scan.tool_updates {
+                    cache.managers_checked_at.insert(mgr.clone(), now);
                     cache.tool_updates.insert(mgr, updates);
                 }
                 cache.checked_at = Some(now);
@@ -284,10 +306,12 @@ mod tests {
                         ToolUpdateState {
                             available_version: Some("1.4.0".into()),
                             needs_quit: true,
+                            ..Default::default()
                         },
                     )]),
                 ),
             ]),
+            ..Default::default()
         };
         let snap = sync.apply_scan(scan, vec![], host::ScanMode::WithOutdated, now);
         assert_eq!(snap.tools.len(), 2);
@@ -305,6 +329,7 @@ mod tests {
             ],
             observed_managers: vec!["brew".into(), "brew-cask".into()],
             tool_updates: BTreeMap::new(),
+            ..Default::default()
         };
         let snap = sync.apply_scan(local, vec![], host::ScanMode::LocalOnly, now);
         assert!(
@@ -312,6 +337,35 @@ mod tests {
                 .iter()
                 .any(|t| t.name == "ghostty" && t.outdated && t.latest == "1.4.0")
         );
+
+        // Only brew answers the next check: brew-cask keeps its last answer with its own time, and the heartbeat does not
+        // pass it off as checked now.
+        let later = now + chrono::Duration::minutes(30);
+        let partial = host::FullToolScan {
+            items: vec![
+                tool("ripgrep", "formula", "14.1.0"),
+                tool("ghostty", "cask", "1.3.0"),
+            ],
+            observed_managers: vec!["brew".into(), "brew-cask".into()],
+            tool_updates: BTreeMap::from([(
+                "brew".into(),
+                BTreeMap::from([(
+                    "ripgrep".into(),
+                    ToolUpdateState {
+                        checked_version: Some("14.1.0".into()),
+                        ..Default::default()
+                    },
+                )]),
+            )]),
+            ..Default::default()
+        };
+        sync.apply_scan(partial, vec![], host::ScanMode::WithOutdated, later);
+        let (reported, checked_at) = sync.cached_updates();
+        assert_eq!(checked_at, Some(later));
+        assert_eq!(reported.keys().collect::<Vec<_>>(), ["brew"]);
+        let (updates, times) = sync.manager_checks();
+        assert!(updates["brew-cask"].contains_key("ghostty"));
+        assert_eq!((times["brew"], times["brew-cask"]), (later, now));
 
         // Removing ghostty on Hub drops it immediately from the pushed snapshot.
         sync.set_managed(managed::Inventory {

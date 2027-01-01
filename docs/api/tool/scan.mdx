@@ -2,10 +2,10 @@
 title: "tool:scan"
 sidebarTitle: "tool:scan"
 openapi: "/openapi.json GET /api/v1/tool-inventory"
-description: "List every package each Tool Manager has installed on a node, without registering anything."
+description: "List every package each Tool Manager has installed on a node, without making anything a Tool."
 ---
 
-Use `tool:scan` to see what is installed on a node before you install or [adopt](/api/tool/adopt) a Tool. The Hub asks the node's agent directly and answers with what it reports. A scan registers nothing and starts no Operation, so its packages do not become Tools.
+Use `tool:scan` to see what is installed on a node before you install or [adopt](/api/tool/adopt) a Tool. The Hub asks the node's agent directly and answers with what it reports. A scan starts no Operation, and its packages do not become Tools. The Hub keeps the evidence on one record for each node, manager and package, which [`tool:list`](/api/tool/list) and [`tool:show`](/api/tool/show) return.
 
 ```sh
 curl "https://hub.example/api/v1/tool-inventory?node=web-1"
@@ -19,19 +19,36 @@ curl "https://hub.example/api/v1/tool-inventory?node=web-1"
 
 ## Response
 
-`data.node` is the node name. `data.managers` holds one entry per Tool Manager, in the order `apt`, `composer`, `vp`, `brew`:
+`data.node` is the node name and `data.observed_at` is when the node was asked. `data.managers` holds one entry per Tool Manager, in the order `apt`, `composer`, `vp`, `brew`:
 
 | Field | Description |
 | --- | --- |
 | `manager` | The Tool Manager. |
-| `scan_state` | `complete`, or `not_observed` when the manager's folder is not on the node. A `not_observed` entry has no other fields. |
+| `scan_state` | `complete`, `not_observed` when the manager's folder is not on the node, or `incomplete` when it is there and could not be read or sent whole. Only a `complete` entry lists packages and says what is not installed. |
 | `scope` | The folder the agent read, such as `/opt/<prefix>/composer`. |
 | `packages` | The installed packages with their versions. |
 | `sources`, `keys` | apt only: the configured sources and keyrings. |
 | `roots` | Composer only: the packages required directly. |
-| `formulae`, `casks` | Homebrew only, in place of `packages`. |
+| `formulae`, `casks` | Homebrew on Linux only, in place of `packages`. |
 
-The agent reads each manager's own state files: dpkg's status database, Composer's `installed.json`, Vite+ `bins/`, and Homebrew's Cellar and Caskroom. It never runs a package manager. Release Tools and the agent are not in the scan; [`node:show`](/api/node/show) reports them in its drift record.
+Each package has `installed`, one entry for each installed architecture and version. A field the manager does not supply, or that cannot be verified, is left out and means unknown.
+
+| Field | Description |
+| --- | --- |
+| `version` | The installed version. |
+| `architecture` | In the manager's words, such as `amd64` or `arm64`. |
+| `held` | `true` when the manager holds this version, as `apt-mark hold` does. |
+| `source` | The source package: `name` and `version`. |
+| `inactive` | `true` for a version that the manager keeps beside the one it uses, such as an older Homebrew keg. |
+| `release` | The platform release, such as `Ubuntu 26.04`. For Homebrew, the one its receipt names. |
+| `provenance` | The archives or taps that offer exactly this version, each with `origin` and `channel`, without a login. An archive that moved on to a newer version no longer shows here. |
+| `candidate` | What the last successful check said: the `version` the manager would install now under its own pins, `checked_at`, and its `provenance` when it is another version. `null` when the manager was asked and offers no version. Absent when no check covered the package. |
+
+`checked_at` is when the manager last had fresh data. A failed check keeps the last candidate with its older time. For apt it is when apt last replaced the index of exactly that suite, so a suite that rarely changes can look older than the last `apt-get update`, and it is absent when that index is not found. On macOS a package that was installed after the last check, or that no registry serves, has no candidate. Homebrew on Linux, Composer and Vite+ on Linux report no candidate.
+
+The agent sends the evidence compressed. A manager whose list still does not fit in one answer is `incomplete`, and the Hub keeps what it had.
+
+The agent reads each manager's own state files: dpkg's status database, Composer's `installed.json`, Vite+ `bins/`, and Homebrew's Cellar and Caskroom. For apt it also runs the read-only `apt-cache policy`, which fetches nothing. On macOS it asks each manager for its installed packages and reads Homebrew's install receipts. Homebrew lists dependencies and older kegs too. Release Tools and the agent are not in the scan; [`node:show`](/api/node/show) reports them in its drift record.
 
 ## Flow
 

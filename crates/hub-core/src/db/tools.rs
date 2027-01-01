@@ -3,13 +3,17 @@
 
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
-use orbit_proto::state::ToolUpdateState;
+use orbit_proto::packages::Observation;
+use orbit_proto::state::{ToolUpdateState, covers};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::realtime::{self, Record};
 
 use super::{Encrypted, Result, encrypt, json, opt_time, sql, time, ts};
+
+mod observed;
+pub use observed::{Change, Packages, record_scan};
 
 /// The unified Orbit-managed Tool Manager (`orbit-agent` core tool and Orbit-delivered apps).
 pub const ORBIT_MANAGER: &str = "orbit";
@@ -60,6 +64,11 @@ pub struct ReleaseManifest {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tool {
     pub id: i64,
+    /// Orbit has this Tool. False for a package the node's manager reported and nobody installed or adopted through
+    /// Orbit: only [`get_any`] and [`list_all`] return those.
+    pub managed: bool,
+    /// What the node last said of the package, whoever manages it.
+    pub observation: Option<Observation>,
     /// Whether nightly maintenance skips this Tool.
     pub pinned: bool,
     pub node: String,
@@ -190,7 +199,7 @@ macro_rules! tool_select {
                 t.previous_version, t.installed_at, t.delivery_attempts,
                 t.for_devices = 1 AND NOT EXISTS (SELECT 1 FROM nodes d
                     WHERE d.id = t.node AND json_extract(d.settings, '$.devices') = 1),
-                t.for_devices
+                t.for_devices, t.managed, t.observed_at, t.observation
              FROM tools t LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id ",
             $rest
         )
@@ -200,8 +209,18 @@ macro_rules! tool_select {
 fn tool_row(r: &Row) -> Result<Tool> {
     let release: Option<String> = r.try_get(7)?;
     let confirmed_intent: Option<String> = r.try_get(16)?;
+    let managed = r.try_get::<i64>(27)? != 0;
+    let observation = match opt_time(r, 28)? {
+        Some(observed_at) => Some(Observation {
+            observed_at,
+            installed: json(r, 29)?,
+        }),
+        None => None,
+    };
     Ok(Tool {
         id: r.try_get(0)?,
+        managed,
+        observation,
         pinned: r.try_get::<i64>(17)? != 0,
         node: r.try_get(1)?,
         manager: r.try_get(2)?,
@@ -223,7 +242,8 @@ fn tool_row(r: &Row) -> Result<Tool> {
         available_version: r.try_get(19)?,
         needs_quit: r.try_get::<i64>(20)? != 0,
         updates_checked_at: opt_time(r, 21)?,
-        failed_operation: r.try_get(10)?,
+        // On a package that was only seen it is a mark for the previous release of the Hub, and nothing failed.
+        failed_operation: r.try_get::<Option<String>>(10)?.filter(|_| managed),
         error_code: r.try_get(11)?,
         owned: r.try_get::<i64>(12)? != 0,
         resting: r.try_get::<i64>(25)? != 0,
@@ -238,6 +258,11 @@ fn tool_row(r: &Row) -> Result<Tool> {
 }
 
 pub async fn get(id: i64) -> Result<Option<Tool>> {
+    Ok(get_any(id).await?.filter(|tool| tool.managed))
+}
+
+/// The Tool or the observed package `id`. For reads only: nothing may act on a package because it was seen.
+pub async fn get_any(id: i64) -> Result<Option<Tool>> {
     sql(tool_select!("WHERE t.id = ?1"))?
         .bind(id)
         .select_one()
@@ -249,7 +274,8 @@ pub async fn get(id: i64) -> Result<Option<Tool>> {
 
 pub async fn find(node: &str, manager: &str, package: &str) -> Result<Option<Tool>> {
     sql(tool_select!(
-        "WHERE t.node = (SELECT id FROM nodes WHERE name = ?1) AND t.manager = ?2 AND t.package = ?3"
+        "WHERE t.node = (SELECT id FROM nodes WHERE name = ?1) AND t.manager = ?2 AND t.package = ?3
+           AND t.managed = 1"
     ))?
     .bind(node)
     .bind(manager)
@@ -263,6 +289,19 @@ pub async fn find(node: &str, manager: &str, package: &str) -> Result<Option<Too
 
 /// The node's Tools ordered by id.
 pub async fn list(node: &str) -> Result<Vec<Tool>> {
+    sql(tool_select!(
+        "WHERE t.node = (SELECT id FROM nodes WHERE name = ?1) AND t.managed = 1 ORDER BY t.id"
+    ))?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(tool_row)
+    .collect()
+}
+
+/// The node's Tools and the packages that were only observed on it, ordered by id. For reads only, as [`get_any`].
+pub async fn list_all(node: &str) -> Result<Vec<Tool>> {
     sql(tool_select!(
         "WHERE t.node = (SELECT id FROM nodes WHERE name = ?1) ORDER BY t.id"
     ))?
@@ -710,6 +749,7 @@ fn intent_text(intent: Option<&Intent>) -> Option<String> {
     intent.map(|i| serde_json::to_string(i).expect("an intent serializes"))
 }
 
+/// Records a new Tool. A package that was only observed until now becomes this Tool, with its evidence.
 pub async fn insert(t: &NewTool<'_>, now: DateTime<Utc>) -> Result<Tool> {
     let confirmed = (t.status == "installed" && t.owned).then(|| Intent {
         desired_version: t.desired_version.map(str::to_owned),
@@ -722,7 +762,15 @@ pub async fn insert(t: &NewTool<'_>, now: DateTime<Utc>) -> Result<Tool> {
     let id = sql(
         "INSERT INTO tools (node, manager, package, desired_version, apt_repository_id, release, status,
              installed_version, owned, created_at, updated_at, version_constraint, confirmed_intent)
-         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12) RETURNING id",
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12)
+         ON CONFLICT (node, manager, package) DO UPDATE SET managed = 1, desired_version = excluded.desired_version,
+             apt_repository_id = excluded.apt_repository_id, release = excluded.release, status = excluded.status,
+             installed_version = excluded.installed_version, owned = excluded.owned, failed_operation = NULL,
+             display_name = NULL, available_version = NULL, updates_checked_at = NULL,
+             created_at = excluded.created_at, updated_at = excluded.updated_at,
+             version_constraint = excluded.version_constraint, confirmed_intent = excluded.confirmed_intent
+         WHERE managed = 0
+         RETURNING id",
     )?
     .bind(t.node)
     .bind(t.manager)
@@ -816,13 +864,20 @@ pub const MACOS_MANAGERS: &[&str] = &[
 /// After a failed update, only a successful manager check refreshes `available_version` and
 /// `updates_checked_at`. All other fields retain their values from the failed operation.
 ///
-/// Unadopted packages are never inserted and existing rows are never deleted; adoption and removal
-/// remain explicit operations. Emits `tool.updated` (without echoing `managed.changed` back to the
+/// A Tool that the manager's check did not cover keeps what the last one said, with its time, while its version is the one
+/// that check was about. A version that no check looked at or offered has neither an offer nor a time.
+///
+/// Every installed package, in `observed_packages`, also keeps its evidence ([`observed`]), without becoming a Tool:
+/// adoption and removal remain explicit operations. Emits `tool.updated` (without echoing `managed.changed` back to the
 /// node) only when a visible field or the first-ever `updates_checked_at` changes. Returns `true`
 /// when any visible field changed.
 pub async fn refresh_macos_observed(
     node: &str,
     observed_tools: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    observed_packages: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, Vec<String>>,
+    >,
     observed_names: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     observed_updates: &std::collections::BTreeMap<
         String,
@@ -838,6 +893,20 @@ pub async fn refresh_macos_observed(
         return Ok(false);
     }
     super::transaction(async |_| {
+        for (manager, versions) in observed_packages
+            .iter()
+            .filter(|(manager, _)| MACOS_MANAGERS.contains(&manager.as_str()))
+        {
+            observed::record_versions(
+                node,
+                manager,
+                versions,
+                observed_names.get(manager),
+                observed_updates.get(manager).zip(updates_checked_at),
+                now,
+            )
+            .await?;
+        }
         let existing = list(node).await?;
         let mut changed = false;
 
@@ -862,7 +931,10 @@ pub async fn refresh_macos_observed(
                 .and_then(|m| m.get(&t.package))
                 .map(String::as_str);
             let (available_version, needs_quit, next_checked_at) =
-                if let Some(mgr_updates) = observed_updates.get(&t.manager) {
+                if let Some(mgr_updates) = observed_updates
+                    .get(&t.manager)
+                    .filter(|updates| covers(updates, &t.package, version))
+                {
                     let pending = mgr_updates.get(&t.package).filter(|u| {
                         u.available_version
                             .as_deref()
@@ -877,6 +949,9 @@ pub async fn refresh_macos_observed(
                     continue;
                 } else if t.available_version.as_deref() == Some(version.as_str()) {
                     (None, false, t.updates_checked_at)
+                } else if t.installed_version.as_deref() != Some(version.as_str()) {
+                    // No check looked at this version or offered it, so the last one says nothing of it.
+                    (None, false, None)
                 } else {
                     (
                         t.available_version.as_deref(),
@@ -1047,7 +1122,7 @@ pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()>
 }
 
 /// Records a write the agent finished: installed at `version`, owned, nothing failed, and keeps
-/// this confirmed intent for future rollbacks.
+/// this confirmed intent for future rollbacks. What the last check said stays only while it is about `version`.
 pub async fn set_installed(
     id: i64,
     version: Option<&str>,
@@ -1069,6 +1144,9 @@ pub async fn set_installed(
              needs_quit = CASE
                  WHEN ?2 IS NOT NULL AND (available_version = ?2 OR installed_version IS NOT ?2) THEN 0
                  ELSE needs_quit END,
+             updates_checked_at = CASE
+                 WHEN ?2 IS NOT NULL AND installed_version IS NOT ?2 AND available_version IS NOT ?2 THEN NULL
+                 ELSE updates_checked_at END,
              failed_operation = NULL, error_code = NULL, confirmed_intent = ?3, updated_at = ?4 WHERE id = ?1")?
     .bind(id)
     .bind(version)
@@ -1146,7 +1224,7 @@ pub async fn set_failed(id: i64, operation: &str, code: &str, now: DateTime<Utc>
     Ok(())
 }
 
-/// Records an adoption: installed at `version` and owned.
+/// Records an adoption: installed at `version` and owned. What the last check said stays only while it is about `version`.
 pub async fn adopt(
     id: i64,
     desired_version: Option<&str>,
@@ -1163,7 +1241,11 @@ pub async fn adopt(
         binary_sha256: None,
     };
     sql("UPDATE tools SET status = 'installed', desired_version = ?2, apt_repository_id = ?3, installed_version = ?4,
-             owned = 1, failed_operation = NULL, error_code = NULL, confirmed_intent = ?5, updated_at = ?6 WHERE id = ?1")?
+             owned = 1, failed_operation = NULL, error_code = NULL, confirmed_intent = ?5, updated_at = ?6,
+             available_version = iif(installed_version IS ?4, available_version, NULL),
+             needs_quit = iif(installed_version IS ?4, needs_quit, 0),
+             updates_checked_at = iif(installed_version IS ?4 OR available_version IS ?4, updates_checked_at, NULL)
+         WHERE id = ?1")?
     .bind(id)
     .bind(desired_version)
     .bind(apt_repository_id)
