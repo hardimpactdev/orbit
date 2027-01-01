@@ -599,6 +599,13 @@ pub(crate) fn hold_lock(dir: &Path, name: &str) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// Lets go of `held` at once, as when the process that holds it exits. Closing it is not enough in
+/// a test: a child that another test spawns meanwhile shares the lock until it runs its program.
+#[cfg(test)]
+pub(crate) fn release_lock(held: std::fs::File) {
+    held.unlock().expect("unlocked");
+}
+
 /// Takes the lock `name` if no process holds it.
 pub(crate) fn try_hold_lock(dir: &Path, name: &str) -> io::Result<Option<std::fs::File>> {
     let file = lock_file(dir, name)?;
@@ -2358,11 +2365,14 @@ mod tests {
             "another open file sees it held"
         );
         assert!(matches!(try_hold_lock(&dir, OUTGOING_LOCK), Ok(None)));
-        drop(held);
+        // As a child holds it that another test spawns right now.
+        let shared = held.try_clone().expect("a second descriptor");
+        release_lock(held);
         assert!(
             lock_free(&dir, OUTGOING_LOCK),
-            "closing it (or exiting) lets go"
+            "its holder let go, whoever shares the open file"
         );
+        drop(shared);
         // An error other than a missing file (here `EACCES`) never reads as a free lock.
         use std::os::unix::fs::PermissionsExt as _;
         let locked = dir.join(INCOMING_LOCK);
