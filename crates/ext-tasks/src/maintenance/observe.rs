@@ -362,7 +362,16 @@ impl Observation {
                 (updates, advisories, Some(evidence), None)
             }
             kept => match matched(host, &snapshot.inventory).await {
-                Ok((updates, advisories, evidence)) => (updates, advisories, Some(evidence), None),
+                Ok(mut found) => {
+                    let proven = found.updates.len() + found.advisories.len();
+                    if let Some((updates, advisories, _)) = kept {
+                        found.keep(updates, advisories);
+                    }
+                    // Where no pending work is proven, nothing is confirmed.
+                    let waits = found.updates.len() + found.advisories.len() > 0 && proven == 0;
+                    let evidence = (!waits).then_some(found.evidence);
+                    (found.updates, found.advisories, evidence, None)
+                }
                 // What nobody knows would end a finding that still holds, so the last ones stay. Those of a package that is gone end.
                 Err(error) => {
                     let (mut updates, mut advisories, _) = kept.unwrap_or_default();
@@ -449,7 +458,41 @@ impl Observation {
     }
 }
 
-type Matched = (BTreeSet<Update>, BTreeSet<Advisory>, Revisions);
+/// What the feeds say about the packages of an inventory.
+struct Matched {
+    updates: BTreeSet<Update>,
+    advisories: BTreeSet<Advisory>,
+    evidence: Revisions,
+    /// The packages that may have an advisory that nobody knows of.
+    unknown: Vec<Package>,
+}
+
+impl Matched {
+    /// Keeps the `updates` and `advisories` of before whose package is still there and not known any more: that does not say that they
+    /// are done. They are marked as unverified, and no maintenance starts for them.
+    fn keep(&mut self, updates: BTreeSet<Update>, advisories: BTreeSet<Advisory>) {
+        let unknown: BTreeSet<_> = self.unknown.iter().map(identity).collect();
+        let found: BTreeSet<_> = self
+            .updates
+            .iter()
+            .map(|update| update.package.clone())
+            .collect();
+        let found: BTreeSet<_> = found.iter().map(identity).collect();
+        for mut update in updates {
+            let of = identity(&update.package);
+            if unknown.contains(&of) && !found.contains(&of) {
+                update.package.unverified = true;
+                self.updates.insert(update);
+            }
+        }
+        for mut advisory in advisories {
+            if unknown.contains(&identity(&advisory.package)) {
+                advisory.package.unverified = true;
+                self.advisories.insert(advisory);
+            }
+        }
+    }
+}
 
 /// What the feeds say about the packages of `inventory`. They go to the Metrics node only.
 async fn matched(host: &dyn Host, inventory: &Inventory) -> HostResult<Matched> {
@@ -465,6 +508,11 @@ async fn matched(host: &dyn Host, inventory: &Inventory) -> HostResult<Matched> 
         )
     })?;
     let updates = updates::known(&inventory.packages, &matches.packages);
+    let unknown = inventory.packages.iter().zip(&matches.packages);
+    let unknown = unknown
+        .filter(|(_, known)| known.advisory_ids.is_none())
+        .map(|(package, _)| package.clone())
+        .collect();
     let advisories = inventory
         .packages
         .iter()
@@ -480,7 +528,12 @@ async fn matched(host: &dyn Host, inventory: &Inventory) -> HostResult<Matched> 
                 })
         })
         .collect();
-    Ok((updates, advisories, evidence))
+    Ok(Matched {
+        updates,
+        advisories,
+        evidence,
+        unknown,
+    })
 }
 
 fn identity(package: &Package) -> (orbit_proto::dependencies::Ecosystem, &str, &str) {

@@ -242,3 +242,51 @@ async fn an_inventory_that_cannot_be_verified_ends_nothing(app: Application) {
     observe_all(&fake).await;
     assert_eq!(recorded().await, [(sha('b'), false)]);
 }
+
+#[test]
+fn findings_wait_while_their_package_is_not_known() {
+    let package = |name: &str| Package {
+        ecosystem: orbit_proto::dependencies::Ecosystem::Cargo,
+        name: name.into(),
+        version: "1.0.0".into(),
+        unverified: false,
+    };
+    let update = |name, latest: &str| Update {
+        package: package(name),
+        latest: latest.into(),
+    };
+    let advisory = |name| Advisory {
+        package: package(name),
+        id: "GHSA-1".into(),
+    };
+    let mut matched = Matched {
+        updates: BTreeSet::from([update("fixed", "3.0.0")]),
+        advisories: BTreeSet::new(),
+        evidence: Revisions::new(),
+        unknown: vec![package("fixed"), package("unknown")],
+    };
+    let names = ["fixed", "unknown", "known"];
+    matched.keep(
+        names.map(|name| update(name, "2.0.0")).into(),
+        names.map(advisory).into(),
+    );
+    let updates = matched.updates.iter();
+    let updates: Vec<_> = updates
+        .map(|update| {
+            (
+                &*update.package.name,
+                &*update.latest,
+                update.package.unverified,
+            )
+        })
+        .collect();
+    assert_eq!(
+        updates,
+        [("fixed", "3.0.0", false), ("unknown", "2.0.0", true)]
+    );
+    let advisories = matched.advisories.iter();
+    let advisories: Vec<_> = advisories
+        .map(|advisory| (&*advisory.package.name, advisory.package.unverified))
+        .collect();
+    assert_eq!(advisories, [("fixed", true), ("unknown", true)]);
+}

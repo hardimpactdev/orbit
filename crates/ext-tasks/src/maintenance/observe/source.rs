@@ -1,8 +1,11 @@
 //! What is known of the source behind a Project's observation (`task_project_sources`): when it was last read, what that confirmed, and
 //! which commits its branch left behind.
 
+use std::collections::BTreeMap;
+
 use orbit_extension::{HostResult, ProjectFacts};
 use orbit_proto::instance_check::Commit;
+use serde::{Deserialize, Serialize};
 
 use super::{ProjectSource, database_error, decode, encode, sql};
 
@@ -23,46 +26,40 @@ pub(crate) struct Push<'a> {
 }
 
 /// Where a branch is, as far as anything told.
-#[derive(Clone, Default)]
-pub(super) struct Branch {
-    name: Option<String>,
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Branch {
     head: Option<String>,
     pushed_at: Option<i64>,
     /// The commits that it left last, the newest at the end.
     left: Vec<String>,
 }
 
-impl Branch {
-    async fn of(project: i64) -> HostResult<Self> {
-        let row = sql(
-            "SELECT branch, pushed_commit, pushed_at, superseded FROM task_project_sources WHERE project_id = ?1",
-        )?
+/// Each branch that something told of. The default Instance can follow another one than GitHub is asked for while it is away.
+type Branches = BTreeMap<String, Branch>;
+
+async fn branches(project: i64) -> HostResult<Branches> {
+    let branches = sql("SELECT branches FROM task_project_sources WHERE project_id = ?1")?
         .bind(project)
-        .select_one()
+        .scalar::<String>()
         .await
         .map_err(database_error)?;
-        let Some(row) = row else {
-            return Ok(Self::default());
-        };
-        Ok(Self {
-            name: row.try_get(0).map_err(database_error)?,
-            head: row.try_get(1).map_err(database_error)?,
-            pushed_at: row.try_get(2).map_err(database_error)?,
-            left: decode(&row.try_get::<String>(3).map_err(database_error)?)?,
-        })
-    }
+    branches.map_or_else(|| Ok(Branches::new()), |branches| decode(&branches))
+}
 
-    /// What is known of the branch `name`, which is nothing when this is another one.
-    fn named(self, name: &str) -> Self {
-        if self.name.as_deref() == Some(name) {
-            return self;
-        }
-        Self {
-            name: Some(name.to_owned()),
-            ..Self::default()
-        }
-    }
+async fn save(project: i64, branches: &Branches) -> HostResult<()> {
+    sql(
+        "INSERT INTO task_project_sources (project_id, branches) VALUES (?1, ?2)
+         ON CONFLICT (project_id) DO UPDATE SET branches = excluded.branches",
+    )?
+    .bind(project)
+    .bind(encode(branches)?)
+    .statement()
+    .await
+    .map_err(database_error)?;
+    Ok(())
+}
 
+impl Branch {
     /// Whether `commit` can be where the branch is, or later. A full list has forgotten some, so then only the head can.
     fn allows(&self, commit: &str) -> bool {
         match self.head.as_deref() {
@@ -92,26 +89,6 @@ impl Branch {
     fn go_to(&mut self, head: &str) {
         let before = self.head.replace(head.to_owned());
         self.leave(before);
-    }
-
-    async fn save(&self, project: i64) -> HostResult<()> {
-        sql(
-            "INSERT INTO task_project_sources (project_id, branch, pushed_commit, pushed_at, superseded) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (project_id) DO UPDATE SET
-                branch = excluded.branch,
-                pushed_commit = excluded.pushed_commit,
-                pushed_at = excluded.pushed_at,
-                superseded = excluded.superseded",
-        )?
-        .bind(project)
-        .bind(&self.name)
-        .bind(&self.head)
-        .bind(self.pushed_at)
-        .bind(encode(&self.left)?)
-        .statement()
-        .await
-        .map_err(database_error)?;
-        Ok(())
     }
 }
 
@@ -166,9 +143,9 @@ pub(super) async fn is_due(project: i64, source: &str, hours: i64) -> HostResult
 pub(super) struct Read {
     /// Which source it is ([`configured`]).
     source: String,
-    /// The commit that the last read found at the public repository, and recorded the inventory of.
+    /// The commit that the last read confirmed at the public repository, and recorded the inventory of.
     pub(super) public_commit: Option<String>,
-    branch: Branch,
+    branches: Branches,
 }
 
 impl Read {
@@ -181,7 +158,7 @@ impl Read {
                 .await
                 .map_err(database_error)?
                 .flatten();
-        let branch = Branch::of(project).await?;
+        let branches = branches(project).await?;
         sql("INSERT INTO task_project_sources (project_id) VALUES (?1)
              ON CONFLICT (project_id) DO UPDATE SET attempted_at = NULL, public_commit = NULL")?
         .bind(project)
@@ -192,7 +169,7 @@ impl Read {
         Ok(Self {
             source: source.to_owned(),
             public_commit,
-            branch,
+            branches,
         })
     }
 
@@ -213,36 +190,42 @@ impl Read {
 
     /// Ends the read with what it `found`. Answers whether the inventory of that is to be recorded.
     ///
-    /// A checkout stays where it is when the branch goes on, so a commit that the branch left does not count there. The public
-    /// repository tells where the branch is. It is believed against what a push told, once that had the time to get through. When a
-    /// push came in during the read, only the commit that it went to counts.
+    /// A checkout stays where it is when the branch goes on, so a commit that the branch left confirms nothing there. The public
+    /// repository tells where the branch is, except right after a push, when it can still be behind. That does not depend on what is
+    /// recorded, which can be of a checkout: GitHub must not see from its next requests what that had. When a push came in during the
+    /// read, only the commit that it went to counts.
     pub(super) async fn found(&self, project: i64, found: &ProjectSource) -> HostResult<bool> {
         let (name, commit, public) = (&*found.branch, &*found.commit, found.public);
-        let mut branch = Branch::of(project).await?.named(name);
-        let asked = self.branch.clone().named(name);
-        let counts = if (asked.head, asked.pushed_at) == (branch.head.clone(), branch.pushed_at) {
-            branch.allows(commit) || (public && !branch.settles())
-        } else {
+        let mut branches = branches(project).await?;
+        let branch = branches.entry(name.to_owned()).or_default();
+        let asked = self.branches.get(name).cloned().unwrap_or_default();
+        let moved = (&asked.head, asked.pushed_at) != (&branch.head, branch.pushed_at);
+        let confirms = if moved || (public && branch.settles()) {
             branch.head.as_deref() == Some(commit)
+        } else {
+            public || branch.allows(commit)
         };
-        if public && counts {
+        // What is recorded of another commit is worth more than one that the branch left, or that a push overtook. Any other commit of a
+        // checkout is recorded, also if nobody knows whether the branch left it.
+        let outdated =
+            !confirms && (public || moved || branch.left.iter().any(|left| left == commit));
+        if public && confirms {
             branch.go_to(commit);
-            branch.save(project).await?;
+            save(project, &branches).await?;
         }
         // GitHub did not get that far yet, so the next tick asks again.
-        if counts || !public {
+        if confirms || !public {
             self.end(project).await?;
         }
-        // What is recorded of a later commit is worth more than one that the branch left.
-        if !counts && has_other(project, name, commit).await? {
+        if outdated && has_other(project, name, commit).await? {
             return Ok(false);
         }
         sql(
             "UPDATE task_project_sources SET read_commit = ?2, public_commit = ?3 WHERE project_id = ?1",
         )?
         .bind(project)
-        .bind(counts.then_some(commit))
-        .bind(public.then_some(commit))
+        .bind(confirms.then_some(commit))
+        .bind((public && confirms).then_some(commit))
         .statement()
         .await
         .map_err(database_error)?;
@@ -291,7 +274,8 @@ async fn has_other(project: i64, branch: &str, commit: &str) -> HostResult<bool>
 
 /// Records where `push` moved the branch, in the caller's transaction. Answers whether the source has to be read for it.
 pub(super) async fn push(project: i64, push: &Push<'_>) -> HostResult<bool> {
-    let mut branch = Branch::of(project).await?.named(push.branch);
+    let mut branches = branches(project).await?;
+    let branch = branches.entry(push.branch.to_owned()).or_default();
     let observed = sql(
         "SELECT commit_sha FROM task_project_observations WHERE project_id = ?1 AND branch = ?2",
     )?
@@ -316,8 +300,9 @@ pub(super) async fn push(project: i64, push: &Push<'_>) -> HostResult<bool> {
         branch.go_to(push.head.as_str());
         branch.pushed_at = push.pushed_at.or(branch.pushed_at);
     }
-    branch.save(project).await?;
-    if observed.is_some_and(|commit| !branch.allows(&commit)) {
+    let left = observed.is_some_and(|commit| !branch.allows(&commit));
+    save(project, &branches).await?;
+    if left {
         lose(project).await?;
     }
     // A delivery that comes late or twice moves nothing.

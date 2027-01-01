@@ -99,8 +99,11 @@ async fn admit(
 
     let week: String = row.try_get(0).map_err(database_error)?;
     let commit: String = row.try_get(1).map_err(database_error)?;
-    let updates = decode(&row.try_get::<String>(2).map_err(database_error)?)?;
-    let advisories = decode(&row.try_get::<String>(3).map_err(database_error)?)?;
+    let mut updates: Vec<Update> = decode(&row.try_get::<String>(2).map_err(database_error)?)?;
+    let mut advisories: Vec<Advisory> = decode(&row.try_get::<String>(3).map_err(database_error)?)?;
+    // Nobody knows whether these still hold.
+    updates.retain(|update| !update.package.unverified);
+    advisories.retain(|advisory| !advisory.package.unverified);
     let evidence: Revisions = decode(&row.try_get::<String>(4).map_err(database_error)?)?;
     if !evidence
         .iter()
