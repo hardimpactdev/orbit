@@ -432,8 +432,12 @@ async fn store_attempt(incoming: &Attempt, jobs: &[Job]) -> Result<()> {
 /// Marks the jobs of a run that a later attempt ran again, by all that is stored of the run now.
 async fn mark_replaced(repository_id: i64, run_id: i64) -> Result<()> {
     let rows = sql(
-        "SELECT run_attempt, job_id, name, labels, conclusion, runner_id, started_at, completed_at, replaced
-         FROM ci_actions_jobs WHERE repository_id = ?1 AND run_id = ?2 ORDER BY run_attempt, job_id",
+        "SELECT j.run_attempt, j.job_id, j.name, j.conclusion, j.runner_id, j.started_at, j.completed_at,
+            a.status = 'completed', j.replaced
+         FROM ci_actions_jobs j
+         JOIN ci_actions_attempts a ON a.repository_id = j.repository_id AND a.run_id = j.run_id
+            AND a.run_attempt = j.run_attempt
+         WHERE j.repository_id = ?1 AND j.run_id = ?2 ORDER BY j.run_attempt, j.job_id",
     )?
     .bind(repository_id)
     .bind(run_id)
@@ -465,11 +469,11 @@ pub(crate) fn decode_ran(r: &Row) -> Result<job_reruns::Ran> {
         attempt: r.try_get(0)?,
         job_id: r.try_get(1)?,
         name: r.try_get(2)?,
-        labels: r.try_get(3)?,
-        conclusion: r.try_get(4)?,
-        runner_id: r.try_get(5)?,
-        started_at: r.try_get(6)?,
-        completed_at: r.try_get(7)?,
+        conclusion: r.try_get(3)?,
+        runner_id: r.try_get(4)?,
+        started_at: r.try_get(5)?,
+        completed_at: r.try_get(6)?,
+        ended: r.try_get(7)?,
     })
 }
 
@@ -1852,22 +1856,26 @@ mod tests {
         assert_eq!(all.iter().filter(|job| job.active).count(), 1);
     }
 
-    type Told = (i64, Option<&'static str>, &'static str, i64);
+    /// A job by its ID, name, label, result and the minute it began.
+    type Told = (i64, Option<&'static str>, &'static str, &'static str, i64);
 
-    /// What is left of run 7 after `attempts`, each of jobs by ID, name, result and the minute they began. The list and what is
-    /// summed up agree, and every attempt stays for the work of its runner.
+    /// What is left of run 7 after `attempts`. The list and what is summed up agree, and every attempt stays for the work of its
+    /// runner.
     async fn left_of(attempts: &[&[Told]]) -> Vec<i64> {
         sources().await;
         let mut all = 0;
         for (number, jobs) in (1..).zip(attempts) {
-            let jobs = jobs.iter().map(|(id, name, conclusion, minute)| Job {
-                name: name.map(Into::into),
-                conclusion: Some((*conclusion).into()),
-                created_at: at(*minute),
-                started_at: Some(at(*minute)),
-                completed_at: Some(at(minute + 1)),
-                ..completed(*id, 5, 50)
-            });
+            let jobs = jobs
+                .iter()
+                .map(|(id, name, label, conclusion, minute)| Job {
+                    name: name.map(Into::into),
+                    labels: vec![(*label).into()],
+                    conclusion: Some((*conclusion).into()),
+                    created_at: at(*minute),
+                    started_at: Some(at(*minute)),
+                    completed_at: Some(at(minute + 1)),
+                    ..completed(*id, 5, 50)
+                });
             let jobs: Vec<Job> = jobs.collect();
             all += jobs.len();
             store(run(ORBIT, 7, number, Status::Completed, 50), jobs).await;
@@ -1882,65 +1890,120 @@ mod tests {
         left
     }
 
-    #[laravel::test(app = crate::testing::testing)]
-    async fn a_retry_of_one_of_two_jobs_with_the_same_name_keeps_the_other() {
-        let build = Some("build");
-        let left = left_of(&[
-            &[(1, build, "success", 1), (2, build, "failure", 1)],
-            &[(11, build, "success", 5)],
-        ])
-        .await;
-        assert_eq!(left, [1, 11]);
-        // So do the filters: the failure was run again, and the success was not.
-        let of = async |conclusion| {
-            let filter = JobFilter {
-                conclusion: Some(conclusion),
-                ..every(&[ORBIT])
-            };
-            listed(&filter, 50).await
+    /// The jobs left that ended so.
+    async fn left_with(conclusion: &str) -> Vec<i64> {
+        let filter = JobFilter {
+            conclusion: Some(conclusion),
+            ..every(&[ORBIT])
         };
-        assert_eq!(of("success").await, [11, 1]);
-        assert!(of("failure").await.is_empty());
+        let mut left = listed(&filter, 50).await;
+        left.sort_unstable();
+        left
     }
 
+    /// The build was retried, and the package that needs it followed. The test on the Mac failed by itself and was not.
     #[laravel::test(app = crate::testing::testing)]
-    async fn a_retry_of_one_job_of_a_run_without_names_keeps_the_others() {
+    async fn a_retry_with_a_dependent_hides_no_other_failure() {
         let left = left_of(&[
             &[
-                (1, None, "success", 1),
-                (2, None, "failure", 1),
-                (3, None, "success", 1),
+                (1, None, "linux", "failure", 1),
+                (2, None, "mac", "failure", 1),
+                (3, None, "linux", "skipped", 2),
             ],
-            &[(11, Some("rust"), "failure", 5)],
-            &[(21, Some("rust"), "success", 9)],
+            &[
+                (11, Some("build"), "linux", "success", 5),
+                (13, Some("package"), "linux", "success", 7),
+            ],
         ])
         .await;
-        assert_eq!(left, [1, 3, 21]);
+        // Without names nothing tells which two these were, so all are told.
+        assert_eq!(left, [1, 2, 3, 11, 13]);
+        assert_eq!(left_with("failure").await, [1, 2]);
     }
 
     #[laravel::test(app = crate::testing::testing)]
-    async fn when_nothing_tells_which_job_was_run_again_all_stay() {
+    async fn a_retry_with_a_dependent_is_told_once_by_its_names() {
         let left = left_of(&[
-            &[(1, None, "failure", 1), (2, None, "failure", 1)],
-            &[(11, Some("rust"), "success", 5)],
+            &[
+                (1, Some("build"), "linux", "failure", 1),
+                (2, Some("test"), "mac", "failure", 1),
+                (3, Some("package"), "linux", "skipped", 2),
+            ],
+            // The pool was full, so the build went to another kind of runner.
+            &[
+                (11, Some("build"), "ubuntu-24.04", "success", 5),
+                (13, Some("package"), "linux", "success", 7),
+            ],
+        ])
+        .await;
+        assert_eq!(left, [2, 11, 13]);
+        assert_eq!(left_with("failure").await, [2]);
+    }
+
+    /// GitHub lets anybody retry the job that passed. Then the failed one of the same name was not run again.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_retry_of_either_of_two_jobs_with_the_same_name_keeps_both() {
+        let build = Some("build");
+        let left = left_of(&[
+            &[
+                (1, build, "linux", "success", 1),
+                (2, build, "linux", "failure", 1),
+            ],
+            &[(11, build, "linux", "success", 5)],
         ])
         .await;
         assert_eq!(left, [1, 2, 11]);
+        assert_eq!(left_with("failure").await, [2]);
+        assert_eq!(left_with("success").await, [1, 11]);
     }
 
-    /// GitHub can list a job that was not run again in the new attempt too, with the times it had.
+    /// That as many jobs of a name came again does not tell that they are the same: one can be new.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn as_many_jobs_as_before_do_not_replace_those_that_were_there() {
+        let test = Some("test");
+        let left = left_of(&[
+            &[
+                (1, test, "linux", "success", 1),
+                (2, test, "mac", "failure", 1),
+            ],
+            &[
+                (11, test, "linux", "success", 5),
+                (12, test, "linux", "success", 6),
+            ],
+        ])
+        .await;
+        assert_eq!(left, [1, 2, 11, 12]);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_retry_in_a_run_without_names_keeps_every_job_of_it() {
+        let left = left_of(&[
+            &[
+                (1, None, "linux", "success", 1),
+                (2, None, "linux", "failure", 1),
+            ],
+            &[(11, Some("rust"), "linux", "failure", 5)],
+            // It can be the one before, or one without a name that is called the same.
+            &[(21, Some("rust"), "linux", "success", 9)],
+        ])
+        .await;
+        assert_eq!(left, [1, 2, 11, 21]);
+    }
+
+    /// GitHub can list a job that was not run again in the new attempt too, with the times it had. Those are known, and so is the
+    /// one job that is left.
     #[laravel::test(app = crate::testing::testing)]
     async fn a_job_that_an_attempt_carries_over_is_one_job() {
         let left = left_of(&[
             &[
-                (1, Some("a"), "success", 1),
-                (2, Some("b"), "failure", 2),
-                (3, Some("b"), "success", 3),
+                (1, Some("a"), "linux", "success", 1),
+                (2, Some("b"), "linux", "failure", 2),
+                (3, Some("b"), "linux", "success", 3),
             ],
             &[
-                (11, Some("a"), "success", 1),
-                (12, Some("b"), "success", 5),
-                (13, Some("b"), "success", 3),
+                (11, Some("a"), "linux", "success", 1),
+                (12, Some("b"), "linux", "success", 5),
+                (13, Some("b"), "linux", "success", 3),
             ],
         ])
         .await;
@@ -1948,10 +2011,16 @@ mod tests {
     }
 
     #[laravel::test(app = crate::testing::testing)]
-    async fn a_run_without_names_that_was_run_again_as_a_whole_is_told_once() {
+    async fn a_run_without_names_that_an_attempt_carries_over_is_told_once() {
         let left = left_of(&[
-            &[(1, None, "success", 1), (2, None, "failure", 1)],
-            &[(11, Some("a"), "success", 5), (12, Some("b"), "success", 5)],
+            &[
+                (1, None, "linux", "success", 1),
+                (2, None, "linux", "failure", 2),
+            ],
+            &[
+                (11, Some("a"), "linux", "success", 1),
+                (12, Some("b"), "linux", "success", 5),
+            ],
         ])
         .await;
         assert_eq!(left, [11, 12]);
@@ -2005,11 +2074,14 @@ mod tests {
             vec![completed(11, 5, 6)],
         )
         .await;
-        store(
-            run(ORBIT, 8, 1, Status::Completed, 6),
-            vec![completed(21, 5, 6)],
-        )
-        .await;
+        // The only job of its run.
+        for (attempt, job) in [(1, 21), (2, 22)] {
+            store(
+                run(ORBIT, 8, attempt, Status::Completed, 6),
+                vec![completed(job, 5, 5 + attempt)],
+            )
+            .await;
+        }
         mark_unknown(ORBIT, "github.forbidden", at(9))
             .await
             .unwrap();
@@ -2029,7 +2101,11 @@ mod tests {
         crate::app::migrate().await.unwrap();
         let mut left = listed(&every(&[ORBIT]), 50).await;
         left.sort_unstable();
-        assert_eq!(left, [1, 11, 21]);
+        assert_eq!(
+            left,
+            [1, 2, 11, 22],
+            "which of the two was retried is not known"
+        );
         let refused = source(ORBIT).await.unwrap().unwrap().last_refused_at;
         assert_eq!(refused, Some(at(9)));
         assert_eq!(source(OTHER).await.unwrap().unwrap().last_refused_at, None);

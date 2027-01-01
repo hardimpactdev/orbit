@@ -140,7 +140,7 @@ Every parameter is optional, and filters combine.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ci-jobs`.
 - **Scope**: With Hub access it lists the jobs of every observed repository. Any other caller gets the repositories of the Projects on its own node and on the nodes it has a grant to.
 - **Order and pages**: Newest first by `created_at`. `meta.more` says whether older jobs match, and `meta.next_cursor` leads to them. Jobs that arrive while you page neither repeat nor hide one.
-- **Attempts**: A job that was run again is one job with its latest attempt, and `run_attempt` says which. GitHub does not say which job an attempt ran again, so the Hub takes the facts of both: the name within the run, whether the job was only listed again with the times it had, and which jobs had failed or were skipped after a failure. Each job of an attempt stands for one earlier job at most. When the facts do not tell which, as when two jobs of one name failed and one was retried, all of them stay.
+- **Attempts**: A job that was run again is one job with its latest attempt, and `run_attempt` says which. GitHub does not say which job an attempt ran again, so the Hub replaces an earlier job only when that is certain: no other job of the run has its name, the attempt only lists it again with the times it had, or it is the only job that is left. Otherwise the earlier jobs stay beside the new ones. So both jobs of one name stay when one of them is retried, and so do the jobs of a run from before the Hub kept names.
 - **Names**: `name` is the job's name as GitHub shows it. It is `null` for a job that the Hub read before it kept names.
 - **Execution**: Reads the Hub's own records only. GitHub is not asked.
 

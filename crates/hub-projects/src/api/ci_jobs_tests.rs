@@ -166,7 +166,7 @@ async fn each_filter_narrows_the_list_and_another_is_refused(app: Application) {
         ORBIT,
         1,
         "CI",
-        // Two jobs with the same name, of which only the one that failed is run again below.
+        // Two jobs with the same name, of which one is run again below. Which one that was is not known.
         vec![
             ended(named(1, 50), "success", 7),
             ended(named(2, 40), "failure", 5),
@@ -183,7 +183,10 @@ async fn each_filter_narrows_the_list_and_another_is_refused(app: Application) {
     )
     .await;
     store(SHOP, 3, "CI", vec![named(4, 20)]).await;
-    // Run again: one job, with its latest attempt.
+    // The only one of its name is run again: one job, with its latest attempt.
+    let lint = |id, minutes| job(id, Some("lint"), minutes_ago(minutes));
+    store(ORBIT, 4, "CI", vec![ended(lint(6, 70), "failure", 8)]).await;
+    attempt(ORBIT, 4, 2, "CI", vec![ended(lint(7, 60), "success", 8)]).await;
     attempt(ORBIT, 1, 2, "CI", vec![ended(named(5, 10), "success", 5)]).await;
 
     let time = |minutes| {
@@ -192,24 +195,25 @@ async fn each_filter_narrows_the_list_and_another_is_refused(app: Application) {
             .to_string()
     };
     for (query, expected) in [
-        (String::new(), vec![5, 4, 3, 1]),
+        (String::new(), vec![5, 4, 3, 2, 1, 7]),
         ("?state=queued".into(), vec![4]),
-        ("?state=completed&result=success".into(), vec![5, 3, 1]),
-        ("?result=failure".into(), vec![]),
+        ("?state=completed&result=success".into(), vec![5, 3, 1, 7]),
+        ("?result=failure".into(), vec![2]),
         ("?repository=Acme/Shop".into(), vec![4]),
         ("?workflow=Deploy%20to%20prod".into(), vec![3]),
-        ("?runner=runner-5".into(), vec![5]),
+        ("?runner=runner-5".into(), vec![5, 2]),
+        ("?runner=runner-8".into(), vec![7]),
         (format!("?created_from={}", time(25)), vec![5, 4]),
-        (format!("?created_before={}", time(25)), vec![3, 1]),
+        (format!("?created_before={}", time(25)), vec![3, 2, 1, 7]),
         (
             "?created_from=2020-01-01T00:00:00Z".into(),
-            vec![5, 4, 3, 1],
+            vec![5, 4, 3, 2, 1, 7],
         ),
     ] {
         assert_eq!(ids(&page(&app, &query).await), expected, "{query}");
     }
     assert_eq!(
-        page(&app, "?runner=runner-5").await["data"][0]["run_attempt"],
+        page(&app, "?runner=runner-8").await["data"][0]["run_attempt"],
         2
     );
     for query in [

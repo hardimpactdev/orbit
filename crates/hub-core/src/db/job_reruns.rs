@@ -1,55 +1,46 @@
 //! Which jobs of a run a later attempt ran again.
 //!
-//! GitHub gives every attempt its own job IDs and no link back, and a retry can be of one job, of the failed ones or of the whole
-//! run. So each job of a later attempt stands for at most one earlier job, its own, as far as the facts of both tell which that
-//! is. When they do not tell, the earlier jobs stay: one job told twice can be seen, and one that is gone cannot.
+//! GitHub gives every attempt its own job IDs and no link back. A retry can be of the whole run, of what failed or of any one job,
+//! also one that passed, and the jobs that need it follow. An attempt can also list the jobs that it left alone. So neither how
+//! many jobs came again nor how they ended before tells which they were, and neither do their labels, which a full pool changes
+//! from one attempt to the next.
+//!
+//! A job is therefore replaced only when what is stored leaves no other way. Otherwise it stays beside the later ones: a job told
+//! twice can be seen, and one that is gone cannot.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// What is known of one job of one attempt. Times and labels are as they are stored, as they are only compared.
+/// What is known of one job of one attempt. Times are as they are stored, as they are only compared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ran {
     pub attempt: i64,
     pub job_id: i64,
     /// `None` for a job stored before names were kept.
     pub name: Option<String>,
-    pub labels: String,
     pub conclusion: Option<String>,
     pub runner_id: Option<i64>,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
+    /// Whether its attempt ended, so that all of its jobs are stored.
+    pub ended: bool,
 }
+
+/// When and where a job ran and how it ended. An attempt that lists it again without having run it keeps all of that, and no job
+/// that it did run has the times of one before.
+type Past<'a> = (&'a str, &'a str, Option<i64>, Option<&'a str>);
 
 impl Ran {
-    /// Whether `later` is this very job, listed with the new attempt without having run again.
-    fn carried_over(&self, later: &Self) -> bool {
-        self.job_id == later.job_id
-            || self.started_at.is_some()
-                && self.completed_at.is_some()
-                && self.started_at == later.started_at
-                && self.completed_at == later.completed_at
-                && self.runner_id == later.runner_id
-                && self.conclusion == later.conclusion
-    }
-
-    /// How likely a retry of a part of the run is of this job: a failed one is what people and the Hub retry, and a skipped one
-    /// follows when it waited for that. `None` for one that succeeded or never ended.
-    fn retried(&self) -> Option<Retried> {
-        match self.conclusion.as_deref()? {
-            "success" | "neutral" => None,
-            "skipped" => Some(Retried::After),
-            _ => Some(Retried::First),
-        }
+    fn past(&self) -> Option<Past<'_>> {
+        Some((
+            self.started_at.as_deref()?,
+            self.completed_at.as_deref()?,
+            self.runner_id,
+            self.conclusion.as_deref(),
+        ))
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Retried {
-    First,
-    After,
-}
-
-/// The attempt and ID of each job of one run that a later attempt ran again.
+/// The attempt and ID of each job of one run that a later attempt is known to stand for.
 pub fn replaced(jobs: &[Ran]) -> BTreeSet<(i64, i64)> {
     let mut attempts: BTreeMap<i64, Vec<&Ran>> = BTreeMap::new();
     for job in jobs {
@@ -57,160 +48,105 @@ pub fn replaced(jobs: &[Ran]) -> BTreeSet<(i64, i64)> {
     }
     let mut replaced = BTreeSet::new();
     let mut latest: Vec<&Ran> = Vec::new();
-    for later in attempts.into_values() {
-        let gone = Match::of(&latest, &later);
-        let mut gone = gone.into_iter();
+    // Whether `latest` has every job of the run: no attempt before is missing or was only partly read.
+    let mut whole = true;
+    for (before, (attempt, later)) in (1..).zip(attempts) {
+        whole &= attempt == before;
+        let gone = gone(&latest, &later, whole);
         latest.retain(|job| {
-            let gone = gone.next().unwrap_or(false);
+            let key = (job.attempt, job.job_id);
+            let gone = gone.contains(&key);
             if gone {
-                replaced.insert((job.attempt, job.job_id));
+                replaced.insert(key);
             }
             !gone
         });
+        whole &= later.iter().all(|job| job.ended);
         latest.extend(later);
     }
     replaced
 }
 
-/// The jobs before an attempt and those of it, and which of both are matched.
-struct Match<'a> {
-    earlier: &'a [&'a Ran],
-    later: &'a [&'a Ran],
-    gone: Vec<bool>,
-    used: Vec<bool>,
-}
-
-impl<'a> Match<'a> {
-    /// Which of `earlier` the jobs of `later` stand for.
-    fn of(earlier: &'a [&'a Ran], later: &'a [&'a Ran]) -> Vec<bool> {
-        let mut own = Self {
-            earlier,
-            later,
-            gone: vec![false; earlier.len()],
-            used: vec![false; later.len()],
-        };
-        if let [only] = earlier
-            && only.name.is_none()
-            && !later.is_empty()
-        {
-            // There was nothing else to run again.
-            return vec![true];
+/// Which of `earlier`, which are all jobs of the run when `whole`, those of the next attempt stand for.
+fn gone(earlier: &[&Ran], later: &[&Ran], whole: bool) -> BTreeSet<(i64, i64)> {
+    let mut gone = BTreeSet::new();
+    let mut left: Vec<&Ran> = earlier.to_vec();
+    let mut again: Vec<&Ran> = Vec::new();
+    let mut carried: BTreeMap<Past<'_>, Vec<&Ran>> = BTreeMap::new();
+    for job in later {
+        let past = job.past();
+        match past.filter(|_| earlier.iter().any(|one| one.past() == past)) {
+            Some(past) => carried.entry(past).or_default().push(job),
+            None => again.push(job),
         }
-        own.carried_over();
-        let names: BTreeSet<&str> = earlier
+    }
+    let key = |job: &Ran| (job.attempt, job.job_id);
+
+    // A job that is listed again is one of those with its past. They are all listed when there are as many, and else the one that
+    // has its name, when no other can have it.
+    for (past, listed) in carried {
+        let same: Vec<&Ran> = left
             .iter()
-            .filter_map(|job| job.name.as_deref())
+            .copied()
+            .filter(|one| one.past() == Some(past))
             .collect();
-        for name in names {
-            own.settle(Some(name));
-        }
-        own.settle(None);
-        own.gone
-    }
-
-    fn take(&mut self, earlier: usize, later: usize) {
-        self.gone[earlier] = true;
-        self.used[later] = true;
-    }
-
-    fn carried_over(&mut self) {
-        // By its name first, so that a job without one is left for a job that nothing else stands for.
-        for named in [true, false] {
-            for (at, later) in self.later.iter().enumerate() {
-                let own = self.earlier.iter().enumerate().position(|(before, job)| {
-                    let same = if named {
-                        job.name.is_some() && job.name == later.name
-                    } else {
-                        job.name.is_none()
-                    };
-                    !self.gone[before] && same && job.carried_over(later)
-                });
-                if let Some(own) = own.filter(|_| !self.used[at]) {
-                    self.take(own, at);
-                }
+        for one in &same {
+            let named = |job: &&&Ran| job.name.is_some() && job.name == one.name;
+            let only = same.iter().all(|other| other.name.is_some())
+                && same.iter().filter(named).count() == 1
+                && listed.iter().filter(named).count() > 0;
+            if listed.len() >= same.len() || only {
+                gone.insert(key(one));
             }
         }
     }
+    left.retain(|one| !gone.contains(&key(one)));
 
-    /// Matches what is left of the jobs called `name`, or of those without a name, which any job can be.
-    fn settle(&mut self, name: Option<&str>) {
-        let open = |all: &[&Ran], matched: &[bool], any: bool| -> Vec<usize> {
-            let jobs = all.iter().enumerate();
-            jobs.filter(|(at, job)| !matched[*at] && (any || job.name.as_deref() == name))
-                .map(|(at, _)| at)
-                .collect()
-        };
-        let before = open(self.earlier, &self.gone, false);
-        let mut after = open(self.later, &self.used, name.is_none());
-        if before.is_empty() || after.is_empty() {
-            return;
-        }
-        // Each has its own, by name, or the whole run was run again as it was.
-        if name.is_some() && before.len() <= after.len()
-            || name.is_none() && self.labels(&before, false) == self.labels(&after, true)
-        {
-            for (before, after) in before.into_iter().zip(after) {
-                self.take(before, after);
-            }
-            return;
-        }
-        for kind in [Retried::First, Retried::After] {
-            let retried = before.iter().copied();
-            let retried = retried.filter(|at| self.earlier[*at].retried() == Some(kind));
-            let retried: Vec<usize> = retried.collect();
-            if retried.len() > after.len() {
-                self.settle_by_labels(&retried, &after);
-                return;
-            }
-            let taken = after.drain(..retried.len()).collect::<Vec<_>>();
-            for (before, after) in retried.into_iter().zip(taken) {
-                self.take(before, after);
-            }
+    // The attempt ran something that had been there, and everything else was left alone.
+    if let [only] = *left
+        && whole
+        && !again.is_empty()
+    {
+        gone.insert(key(only));
+        return gone;
+    }
+    // A name tells which job it is, unless two have it. One without a name can have any.
+    if left.iter().any(|one| one.name.is_none()) {
+        return gone;
+    }
+    for one in &left {
+        let same = |job: &&&Ran| job.name == one.name;
+        if left.iter().filter(same).count() == 1 && again.iter().filter(same).count() > 0 {
+            gone.insert(key(one));
         }
     }
-
-    /// More failed than were run again. Where as many ask for the same runner as before, those are the ones.
-    fn settle_by_labels(&mut self, before: &[usize], after: &[usize]) {
-        for labels in self
-            .labels(before, false)
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-        {
-            let of = |all: &[&Ran], some: &[usize]| -> Vec<usize> {
-                let some = some.iter().copied();
-                some.filter(|at| all[*at].labels == labels).collect()
-            };
-            let (before, after) = (of(self.earlier, before), of(self.later, after));
-            if before.len() <= after.len() {
-                for (before, after) in before.into_iter().zip(after) {
-                    self.take(before, after);
-                }
-            }
-        }
-    }
-
-    fn labels(&self, some: &[usize], later: bool) -> Vec<&'a str> {
-        let all = if later { self.later } else { self.earlier };
-        let mut labels: Vec<&str> = some.iter().map(|at| &*all[*at].labels).collect();
-        labels.sort_unstable();
-        labels
-    }
+    gone
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn ran(attempt: i64, job_id: i64, name: Option<&str>, label: &str, conclusion: &str) -> Ran {
+    fn ran(attempt: i64, job_id: i64, name: Option<&str>, conclusion: &str) -> Ran {
         Ran {
             attempt,
             job_id,
             name: name.map(Into::into),
-            labels: label.into(),
             conclusion: Some(conclusion.into()),
             runner_id: Some(5),
             started_at: Some(format!("start {job_id}")),
             completed_at: Some(format!("end {job_id}")),
+            ended: true,
+        }
+    }
+
+    /// `job` as a later attempt lists it that did not run it.
+    fn listed_again(job: &Ran, attempt: i64, job_id: i64, name: Option<&str>) -> Ran {
+        Ran {
+            attempt,
+            job_id,
+            name: name.map(Into::into),
+            ..job.clone()
         }
     }
 
@@ -218,52 +154,70 @@ mod tests {
         replaced(jobs).into_iter().map(|(_, job)| job).collect()
     }
 
+    const NONE: [i64; 0] = [];
+
     #[test]
-    fn labels_tell_which_of_several_failures_was_run_again() {
-        let jobs = [
-            ran(1, 1, None, "linux", "failure"),
-            ran(1, 2, None, "mac", "failure"),
-            ran(1, 3, None, "linux", "success"),
-            ran(2, 11, Some("app"), "mac", "success"),
+    fn a_name_tells_until_two_can_have_it() {
+        let a = ran(1, 1, Some("a"), "failure");
+        let b = ran(1, 2, Some("b"), "success");
+        let again = [
+            ran(2, 11, Some("a"), "success"),
+            ran(2, 12, Some("c"), "success"),
         ];
-        assert_eq!(gone(&jobs), [2]);
+        let run = |more: &[Ran]| [&[a.clone(), b.clone()], more, &again].concat();
+        assert_eq!(gone(&run(&[])), [1]);
+        assert_eq!(gone(&run(&[ran(1, 3, Some("a"), "success")])), NONE);
+        assert_eq!(gone(&run(&[ran(1, 3, None, "success")])), NONE);
+        assert_eq!(gone(&[a, b]), NONE);
     }
 
     #[test]
-    fn what_was_skipped_after_a_failure_goes_with_it() {
-        let jobs = [
-            ran(1, 1, None, "linux", "success"),
-            ran(1, 2, None, "linux", "failure"),
-            ran(1, 3, None, "linux", "skipped"),
-            ran(2, 12, Some("test"), "linux", "success"),
-            ran(2, 13, Some("deploy"), "linux", "success"),
-        ];
-        assert_eq!(gone(&jobs), [2, 3]);
-        // While only the first of them is listed yet.
-        assert_eq!(gone(&jobs[..4]), [2]);
+    fn the_only_job_that_is_left_was_run_again() {
+        let (one, other) = (ran(1, 1, None, "success"), ran(1, 2, None, "failure"));
+        let again = ran(2, 12, Some("b"), "success");
+        assert_eq!(gone(&[one.clone(), again.clone()]), [1]);
+        assert_eq!(gone(&[one.clone(), other.clone(), again.clone()]), NONE);
+        let listed = listed_again(&one, 2, 11, Some("a"));
+        assert_eq!(
+            gone(&[one.clone(), other.clone(), listed.clone(), again.clone()]),
+            [1, 2]
+        );
+        // Nothing was run again yet, so the other one can come or be left alone.
+        assert_eq!(gone(&[one.clone(), other, listed]), [1]);
+
+        // Jobs that the Hub did not read can be the ones.
+        let partly = Ran {
+            ended: false,
+            ..one
+        };
+        assert_eq!(gone(&[partly, again.clone()]), NONE);
+        let second = ran(3, 21, Some("c"), "success");
+        assert_eq!(gone(&[again, second]), NONE, "the first attempt is missing");
     }
 
+    /// Jobs that were skipped together have the same past. As many of them listed are all of them, and fewer can be any.
     #[test]
-    fn another_name_and_a_new_job_replace_nothing() {
-        let jobs = [
-            ran(1, 1, Some("a"), "linux", "failure"),
-            ran(1, 2, Some("b"), "linux", "success"),
-            ran(2, 11, Some("a"), "linux", "success"),
-            ran(2, 12, Some("c"), "linux", "success"),
-        ];
-        assert_eq!(gone(&jobs), [1]);
-        assert_eq!(gone(&jobs[..2]), [0; 0]);
-    }
-
-    #[test]
-    fn a_success_that_one_of_several_retries_could_be_of_stays() {
-        let jobs = [
-            ran(1, 1, None, "linux", "success"),
-            ran(1, 2, None, "linux", "success"),
-            ran(2, 11, Some("a"), "linux", "success"),
-        ];
-        assert_eq!(gone(&jobs), [0; 0]);
-        // The only job of its run is the one.
-        assert_eq!(gone(&[jobs[0].clone(), jobs[2].clone()]), [1]);
+    fn jobs_with_the_same_past_go_together_or_by_their_name() {
+        let skipped = |id, name| Ran {
+            runner_id: None,
+            started_at: Some("noon".into()),
+            completed_at: Some("noon".into()),
+            ..ran(1, id, name, "skipped")
+        };
+        let again = ran(2, 19, Some("z"), "success");
+        let (one, other) = (skipped(1, None), skipped(2, None));
+        let third = ran(1, 3, Some("y"), "success");
+        let first = listed_again(&one, 2, 11, Some("a"));
+        let second = listed_again(&one, 2, 12, Some("b"));
+        let run = [one, other, third, again];
+        let with = |more: &[Ran]| gone(&[&run[..], more].concat());
+        assert_eq!(with(std::slice::from_ref(&first)), NONE);
+        assert_eq!(
+            with(&[first.clone(), second]),
+            [1, 2, 3],
+            "and then the third is the only one left"
+        );
+        let named = [skipped(1, Some("a")), skipped(2, Some("b")), first];
+        assert_eq!(gone(&named), [1]);
     }
 }

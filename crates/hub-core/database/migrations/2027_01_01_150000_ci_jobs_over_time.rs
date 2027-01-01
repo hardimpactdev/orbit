@@ -57,8 +57,12 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 async fn mark_replaced(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let rows = tx
         .query(
-            "SELECT run_attempt, job_id, name, labels, conclusion, runner_id, started_at, completed_at, repository_id, run_id
-             FROM ci_actions_jobs WHERE (repository_id, run_id) IN (
+            "SELECT j.run_attempt, j.job_id, j.name, j.conclusion, j.runner_id, j.started_at, j.completed_at,
+                a.status = 'completed', j.repository_id, j.run_id
+             FROM ci_actions_jobs j
+             JOIN ci_actions_attempts a ON a.repository_id = j.repository_id AND a.run_id = j.run_id
+                AND a.run_attempt = j.run_attempt
+             WHERE (j.repository_id, j.run_id) IN (
                 SELECT repository_id, run_id FROM ci_actions_attempts WHERE run_attempt > 1)",
         )
         .select()

@@ -654,12 +654,85 @@ async fn a_retry_of_one_job_keeps_the_others_in_the_sums(app: Application) {
     }
     runners(&[31]).await;
     let all = shown(&app, Period::Day).await;
-    assert_eq!(series(&all, "total")["current"]["value"], 4.0);
-    assert_eq!(series(&all, "failed")["current"]["value"], 0.0);
+    // Which of the two was run again is not known, so neither goes: the passed one can be retried too.
+    assert_eq!(series(&all, "total")["current"]["value"], 6.0);
+    assert_eq!(series(&all, "failed")["current"]["value"], 2.0);
     let ci = named(&all["workflows"], "CI");
-    assert_eq!(ci["jobs"]["current"]["value"], 4.0);
+    assert_eq!(ci["jobs"]["current"]["value"], 6.0);
     let kind = named(&all["runner_kinds"], "orbit-linux");
-    assert_eq!(kind["jobs"]["current"]["value"], 4.0);
+    assert_eq!(kind["jobs"]["current"]["value"], 6.0);
+    let beast = named(&all["runners"], BEAST.1);
+    assert_eq!(
+        beast["jobs"]["current"]["value"], 6.0,
+        "it ran each of them"
+    );
+}
+
+/// The build was retried and its package followed, both on Linux. The test on the Mac failed by itself.
+#[laravel::test(app = crate::app::testing)]
+async fn a_retry_with_a_dependent_leaves_the_other_failure_in_the_sums(app: Application) {
+    observed(&app).await;
+    reconciled(50 * DAY, 60).await;
+    for (run_id, workflow, total, failed) in [(1, "Before", 5.0, 2.0), (2, "Since", 3.0, 1.0)] {
+        // The first run is from before names were kept.
+        let stored = |job| if run_id == 1 { unnamed(job) } else { job };
+        let job =
+            |place: i64, name, label, ago| queued(run_id * 10 + place, name, label, ago - run_id);
+        let skipped = adb::Job {
+            runner_id: None,
+            runner_name: None,
+            ..ran(
+                job(3, "package", "orbit-linux", 9 * HOUR),
+                0,
+                0,
+                (0, ""),
+                "skipped",
+            )
+        };
+        let first = vec![
+            stored(ran(
+                job(1, "build", "orbit-linux", 9 * HOUR),
+                0,
+                60,
+                BEAST,
+                "failure",
+            )),
+            stored(ran(
+                job(2, "test", "orbit-mac", 9 * HOUR),
+                0,
+                60,
+                (41, "mac"),
+                "failure",
+            )),
+            stored(skipped),
+        ];
+        store((run_id, 1), workflow, false, first).await;
+        let retried = vec![
+            ran(
+                job(4, "build", "orbit-linux", 8 * HOUR),
+                0,
+                60,
+                BEAST,
+                "success",
+            ),
+            ran(
+                job(5, "package", "orbit-linux", 7 * HOUR),
+                0,
+                60,
+                BEAST,
+                "success",
+            ),
+        ];
+        store((run_id, 2), workflow, false, retried).await;
+        let all = shown(&app, Period::Day).await;
+        let told = named(&all["workflows"], workflow);
+        assert_eq!(told["jobs"]["current"]["value"], total, "{workflow}");
+        assert_eq!(told["failed"]["current"]["value"], failed, "{workflow}");
+    }
+    runners(&[31]).await;
+    let all = shown(&app, Period::Day).await;
+    let mac = named(&all["runner_kinds"], "orbit-mac");
+    assert_eq!(mac["failed"]["current"]["value"], 2.0, "one of each run");
     let beast = named(&all["runners"], BEAST.1);
     assert_eq!(
         beast["jobs"]["current"]["value"], 6.0,

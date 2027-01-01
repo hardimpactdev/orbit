@@ -481,7 +481,7 @@ Here GitHub's rate limit has applied since shortly after 10:05, so the last hour
 | `work` | The share of the observed time in which the runner ran a job, from `0` to `1`. Every attempt counts, and a job that an attempt only lists again counts once. Jobs in repositories that the Hub does not observe, or the caller does not reach, are not in it. |
 | `change` | Counts compare when at least 95% of the time of both windows is complete, by the average of the complete buckets. `work` needs 95% of both windows observed. Waits and durations compare only between two complete windows. |
 
-A job that was run again is one job with its latest attempt. GitHub does not say which job an attempt ran again, so the Hub takes the facts of both: the name within the run, whether the job was only listed again with the times it had, and which jobs had failed or were skipped after a failure. Each job of an attempt stands for one earlier job at most. When the facts do not tell which, as when two jobs of one name failed and one was retried, all of them stay.
+A job that was run again is one job with its latest attempt. GitHub does not say which job an attempt ran again, so the Hub replaces an earlier job only when that is certain: no other job of the run has its name, the attempt only lists it again with the times it had, or it is the only job that is left. Otherwise the earlier jobs stay beside the new ones. So both jobs of one name stay when one of them is retried, and so do the jobs of a run from before the Hub kept names.
 
 ## What is not known
 
