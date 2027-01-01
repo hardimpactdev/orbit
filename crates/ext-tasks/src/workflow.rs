@@ -368,6 +368,10 @@ struct ReviewRounds {
     /// If CI reruns green on this exact head before any new work lands, Orbit restores its approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     red_ci_approved: Option<Commit>,
+    /// An approved Ready pull request without a managed draft sent into a red-CI repair round.
+    /// Orbit did not move it back to draft, so any observed draft on this head came from a human redraft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    red_ci_ready: Option<Commit>,
     /// The draft whose red CI the queued implementer turn repairs. It counts as a CI repair once that turn is sent, so
     /// one that is held or gives way to a conflict round costs nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2723,18 +2727,18 @@ async fn queue_fixup(
     let mut next = queue(group, Role::Implementer, None, &instruction).await?;
     let uses_draft = workflow.uses_managed_draft(group);
     let draft = workflow.review.draft.take().filter(|_| uses_draft);
+    let non_draft_ready = draft.is_none();
     next.review.restore = match draft {
-        Some(draft) if !draft.ready => None,
-        Some(draft) => Some(draft.head),
-        None if uses_draft && publish::already_published(group.id, &published).await? => {
-            Some(published.clone())
-        }
-        None => None,
+        Some(draft) if draft.ready => Some(draft.head),
+        _ => None,
     };
     let checks_fix = source == FeedbackSource::Checks(base.clone()).key();
     next.preserve_pr_body = checks_fix;
     if checks_fix {
         next.review.red_ci_approved = Some(base.clone());
+        if non_draft_ready {
+            next.review.red_ci_ready = Some(base.clone());
+        }
     }
     next.feedback_base = Some(base);
     next.feedback_source = Some(source);
@@ -4358,6 +4362,7 @@ async fn apply_review(
             review.migrated = None;
             review.rejected = Some(commit);
             review.red_ci_approved = None;
+            review.red_ci_ready = None;
             if !stepped {
                 hold_stopped(task, review).await?;
             }
@@ -4688,6 +4693,7 @@ pub(crate) async fn published(task: i64, head: &Commit) -> HostResult<()> {
         workflow.review.delivery = None;
         workflow.review.restore = None;
         workflow.review.red_ci_approved = None;
+        workflow.review.red_ci_ready = None;
         workflow.review.draft = Some(Draft {
             head: head.clone(),
             needs_evidence: crate::objective::needs_hosted_ci(items),
@@ -4940,6 +4946,7 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
             workflow.conflict_prior_approved = false;
             workflow.review.rejected = Some(head.clone());
             workflow.review.red_ci_approved = None;
+            workflow.review.red_ci_ready = None;
             workflow.review_approval_id = None;
             queue_repair(&group, &mut workflow, brief).await?;
             workflow.gate =
@@ -4961,6 +4968,7 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
             workflow.conflict_prior_approved = false;
             workflow.review.rejected = Some(head.clone());
             workflow.review.red_ci_approved = approved.then(|| head.clone());
+            workflow.review.red_ci_ready = None;
             workflow.review_approval_id = None;
             workflow.review.held = true;
             queue_repair(&group, &mut workflow, brief.clone()).await?;
@@ -5003,6 +5011,7 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
         workflow.conflict_prior_approved = false;
         workflow.review.rejected = Some(head.clone());
         workflow.review.red_ci_approved = approved.then(|| head.clone());
+        workflow.review.red_ci_ready = None;
         workflow.review_approval_id = None;
         queue_repair(&group, &mut workflow, brief.clone()).await?;
         if stepped {
@@ -5107,8 +5116,9 @@ pub(crate) async fn red_ci_recovery(task: i64) -> HostResult<Option<RedCiRecover
     {
         return Ok(None);
     }
-    let allows_draft =
-        workflow.uses_managed_draft(&group) && workflow.review.restore.as_ref() != Some(&head);
+    let allows_draft = workflow.uses_managed_draft(&group)
+        && workflow.review.restore.as_ref() != Some(&head)
+        && workflow.review.red_ci_ready.as_ref() != Some(&head);
     let recoverable = red_ci_idle_for_recovery(&workflow, &head).await?
         && publish::pull_request(task)
             .await?
@@ -5143,7 +5153,9 @@ pub(crate) async fn recover_green_rerun(
     }
     let group = tasks::find(task).await?;
     if draft_state == PullDraftState::Draft
-        && (!workflow.uses_managed_draft(&group) || workflow.review.restore.as_ref() == Some(head))
+        && (!workflow.uses_managed_draft(&group)
+            || workflow.review.restore.as_ref() == Some(head)
+            || workflow.review.red_ci_ready.as_ref() == Some(head))
     {
         return Ok(false);
     }
@@ -5180,6 +5192,7 @@ pub(crate) async fn recover_green_rerun(
         workflow.preserve_pr_body = false;
     }
     workflow.review.restore = None;
+    workflow.review.red_ci_ready = None;
     workflow.review.draft = workflow.uses_managed_draft(&group).then(|| Draft {
         head: head.clone(),
         needs_evidence: false,
@@ -5350,6 +5363,7 @@ async fn assign_ci(
             workflow.conflict_prior_approved = false;
             workflow.review.rejected = Some(head.clone());
             workflow.review.red_ci_approved = approved.then_some(head);
+            workflow.review.red_ci_ready = None;
         }
         workflow.review_approval_id = None;
         return queue_repair(group, workflow, brief).await;
