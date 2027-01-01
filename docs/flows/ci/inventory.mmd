@@ -53,10 +53,19 @@ sequenceDiagram
     %%> Result:
     %%> - listings run four at a time; one still unfinished after 12 seconds is dropped, caches nothing and is reported `unavailable` (`github.unavailable`)
     %%> - every finished listing and the stored inventory are still answered, inside the route's 30-second limit
+    G->>D: Keep since when each runner is in its state<br/>ci_runner_listings · ci_runners
+    %%> What it does:
+    %%> - only from a listing that GitHub answered, and each listing once: one that is no newer than the last one kept changes nothing
+    %%> - `since` is the time of the read in which the Hub first saw the runner `online` or `offline` after the other state. A new name changes nothing. A runner that a whole listing lacks was removed: registered anew it has another ID and begins again, and so does the same ID when it comes back
+    %%> - a refused, limited, suspended or unfinished listing changes no runner and keeps the time of the last good read, which the answer has as `observed_at`
+    Note over G: Find the node of each runner<br/>null unless exactly one is certain
+    %%> How:
+    %%> - a Scale Set record or a runner place of Tasks that names the runner also names its node
+    %%> - otherwise the runner's name must be a node's name, which one of the runner's own labels may precede and a number may follow: `orbit-linux-beast-1` with the label `orbit-linux` is on `beast`. When two nodes fit, such as `beast` and `beast-1`, or the operating system is another, it is null
   else no GitHub App
     Note over G: Empty organizations & repositories<br/>github_app_configured: false
   end
   G-->>C: 200 Inventory (Cache-Control: no-store)<br/>organizations · repositories · scalesets · actions
   %%> Result:
   %%> - one failed organization or repository never fails the read
-  %%> - starts no Operation and writes nothing; no token, JWT, session or JIT configuration is returned
+  %%> - starts no Operation and makes no request to GitHub beyond the listings; no token, JWT, session or JIT configuration is returned

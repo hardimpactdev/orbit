@@ -103,17 +103,22 @@ pub fn configure_cluster(ctx: &Context, p: &Value) -> Result<Value, String> {
     Ok(json!({"applied": applied}))
 }
 
-/// Verifies each listener using only the installed Fleet Root CA and the requested SNI, and each probe's HTTP
-/// direct-client [`Access`](orbit_proto::cluster::Access) decision. The answer carries the
-/// `direct_client_policy` capability, which older Orbit Agents lack.
+/// Verifies each listener using only the authorities the probe trusts ([`Trust`](orbit_proto::cluster::Trust), the installed
+/// Fleet Root CA unless it says otherwise) and the requested SNI, and each probe's HTTP direct-client
+/// [`Access`](orbit_proto::cluster::Access) decision. The answer carries the `direct_client_policy` and
+/// `public_certificates` capabilities, which older Orbit Agents lack. Without a probe it is the answer to what the agent can, also of
+/// a node that has no CA yet.
 pub fn probe_cluster(ctx: &Context, p: &Value) -> Result<Value, ActionError> {
     let orbit_proto::cluster::Probes { probes } = params(p)?;
+    if probes.is_empty() {
+        return serde_json::to_value(probe::report(0)).map_err(|e| e.to_string().into());
+    }
     let settings = ctx.roles.effective();
     let pki = settings
         .pki
         .ok_or_else(|| ActionError::coded("pki.no_caddy", "no Fleet Root CA on the Router"))?;
-    let client = probe::connector(&pki.root)?;
-    let report = caddy::block_on(probe::all(probes, &client, Duration::from_secs(8)))??;
+    let clients = probe::Clients::new(&pki.root, webpki_roots::TLS_SERVER_ROOTS)?;
+    let report = caddy::block_on(probe::all(probes, &clients, Duration::from_secs(8)))??;
     serde_json::to_value(report).map_err(|e| e.to_string().into())
 }
 
@@ -124,24 +129,54 @@ mod probe {
     use futures::StreamExt as _;
     use orbit_proto::ActionError;
     use orbit_proto::cluster::{
-        Access, DIRECT_ACCESS_DENIED, DIRECT_ACCESS_HEADER, Probe, ProbeReport,
+        Access, DIRECT_ACCESS_DENIED, DIRECT_ACCESS_HEADER, Probe, ProbeReport, Trust,
     };
-    use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+    use rustls::pki_types::{CertificateDer, ServerName, TrustAnchor, pem::PemObject};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio_rustls::TlsConnector;
 
     /// The largest response head the access check reads.
     const HEAD_LIMIT: usize = 16 * 1024;
 
-    /// A TLS client that trusts only the Fleet Root CA `root`.
-    pub(super) fn connector(root: &str) -> Result<TlsConnector, ActionError> {
-        let invalid = |what| ActionError::coded("pki.certificate_invalid", what);
-        let root = CertificateDer::from_pem_slice(root.as_bytes())
-            .map_err(|_| invalid("invalid Fleet Root CA"))?;
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(root)
-            .map_err(|_| invalid("invalid Fleet Root CA"))?;
+    /// A TLS client for each [`Trust`]. The public authorities are the ones of browsers, never the node's trust store: that
+    /// holds the Fleet Root CA too.
+    pub(super) struct Clients {
+        fleet: TlsConnector,
+        public: TlsConnector,
+    }
+
+    impl Clients {
+        /// The clients for the Fleet Root CA `root` (PEM) and the `public` authorities.
+        pub(super) fn new(
+            root: &str,
+            public: &[TrustAnchor<'static>],
+        ) -> Result<Self, ActionError> {
+            let root = CertificateDer::from_pem_slice(root.as_bytes())
+                .map_err(|_| invalid("invalid Fleet Root CA"))?;
+            let mut fleet = rustls::RootCertStore::empty();
+            fleet
+                .add(root)
+                .map_err(|_| invalid("invalid Fleet Root CA"))?;
+            let public = rustls::RootCertStore::from_iter(public.iter().cloned());
+            Ok(Self {
+                fleet: connector(fleet)?,
+                public: connector(public)?,
+            })
+        }
+
+        fn trusting(&self, trust: Trust) -> &TlsConnector {
+            match trust {
+                Trust::Fleet => &self.fleet,
+                Trust::Public => &self.public,
+            }
+        }
+    }
+
+    fn invalid(what: &str) -> ActionError {
+        ActionError::coded("pki.certificate_invalid", what)
+    }
+
+    fn connector(roots: rustls::RootCertStore) -> Result<TlsConnector, ActionError> {
         #[expect(
             deprecated,
             reason = "Use the same ring provider as the agent's database clients"
@@ -158,21 +193,30 @@ mod probe {
     /// Runs every probe, 16 at a time, each within `limit`.
     pub(super) async fn all(
         probes: Vec<Probe>,
-        client: &TlsConnector,
+        clients: &Clients,
         limit: Duration,
     ) -> Result<ProbeReport, ActionError> {
         let probed = probes.len();
         let checks = futures::stream::iter(probes)
-            .map(|probe| one(probe, client, limit))
+            .map(|probe| {
+                let client = clients.trusting(probe.trust);
+                one(probe, client, limit)
+            })
             .buffer_unordered(16);
         tokio::pin!(checks);
         while let Some(result) = checks.next().await {
             result?;
         }
-        Ok(ProbeReport {
+        Ok(report(probed))
+    }
+
+    /// The report of `probed` passed probes, with what this agent can.
+    pub(super) fn report(probed: usize) -> ProbeReport {
+        ProbeReport {
             probed,
             direct_client_policy: true,
-        })
+            public_certificates: true,
+        }
     }
 
     async fn one(probe: Probe, client: &TlsConnector, limit: Duration) -> Result<(), ActionError> {
@@ -194,10 +238,12 @@ mod probe {
                         "the Router uses {source}, which is outside its recorded LAN and WireGuard addresses"
                     )));
                 }
-                match client.connect(name.clone(), stream).await {
+                let connected = client.connect(name.clone(), stream).await;
+                match connected.and_then(|tls| presents(tls, probe.leaf_sha256.as_deref())) {
                     Ok(tls) => return Ok::<_, std::io::Error>(tls),
                     // Caddy obtains a newly served name's certificate just after the load, never during a
-                    // handshake: try again until it holds one.
+                    // handshake, and the servers of its earlier configuration can still answer: try again until it
+                    // holds the one that is asked for.
                     Err(error) => {
                         refused = Some(error);
                         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -233,6 +279,24 @@ mod probe {
                 name_of(decided),
                 name_of(expected)
             )))
+        }
+    }
+
+    /// `tls`, unless the site has to present another leaf than it did.
+    fn presents<S>(
+        tls: tokio_rustls::client::TlsStream<S>,
+        leaf_sha256: Option<&str>,
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<S>> {
+        let Some(expected) = leaf_sha256 else {
+            return Ok(tls);
+        };
+        let leaf = tls.get_ref().1.peer_certificates().and_then(<[_]>::first);
+        if leaf.is_some_and(|leaf| orbit_proto::pki::sha256_hex(leaf) == expected) {
+            Ok(tls)
+        } else {
+            Err(std::io::Error::other(
+                "the site presents another certificate",
+            ))
         }
     }
 

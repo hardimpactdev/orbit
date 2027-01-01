@@ -158,6 +158,7 @@ async fn drafted(group: &Row, verdict: Value) {
         reviewed: true,
         rejection: matches!(review, Review::ChangesRequested { .. }).then_some(handoff),
         ready: false,
+        update_body: false,
     });
     workflow.only_work = Some(commit(HEAD));
     store::save(group.id, &workflow).await.unwrap();

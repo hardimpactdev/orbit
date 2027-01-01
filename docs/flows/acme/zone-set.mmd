@@ -1,0 +1,43 @@
+sequenceDiagram
+  %% command: acme:zone:set
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=hub pill=intent tone=blue
+  %% lane D icon=cloud pill=DNS tone=purple
+  participant C as HTTP<br/>API only
+  participant GW as Hub<br/>orbit-hub
+  participant D as Public DNS zone<br/>Cloudflare API
+  C->>GW: acme:zone:set, acme:zone:list or acme:zone:remove<br/>/api/v1/acme/zones
+  %%> Request:
+  %%> - `PUT /api/v1/acme/zones/{zone}` with `provider` (`cloudflare`) and `token`
+  %%> - `GET /api/v1/acme/zones` and `DELETE /api/v1/acme/zones/{zone}`
+  %%> - setting a zone has no MCP tool, so its token stays out of MCP transcripts
+  alt No Hub access
+    GW--xC: 403
+  else Invalid zone, provider, token or another field
+    GW--xC: 422 validation.failed
+    %%> The answer never repeats the token
+  else Set a zone
+    GW->>D: List the zones that the token reaches
+    alt It reaches another zone, or not this one
+      D-->>GW: Other zones
+      GW--xC: 409 acme.token_scope
+      %%> Stores nothing. An earlier token stays
+    else Cloudflare refuses the token or does not answer
+      D--xGW: Error
+      GW--xC: 502 acme.provider_failed
+    else It reaches exactly this zone
+      D-->>GW: The zone
+      Note over GW: Encrypt and store the token
+      GW-->>C: 200 without the token
+    end
+  else List the zones
+    GW-->>C: 200 without a token
+  else Remove a zone that a Route's public certificate needs
+    GW--xC: 409 acme.zone_in_use
+  else Remove a zone that is not stored
+    GW--xC: 404 not_found
+  else Remove a zone
+    Note over GW: Delete the zone and its token
+    GW-->>C: 204
+  end

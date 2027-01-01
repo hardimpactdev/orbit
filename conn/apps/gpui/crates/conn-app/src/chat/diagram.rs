@@ -54,6 +54,8 @@ pub(crate) struct DiagramHost {
     /// The scroll of a document that lays out whole (the Files preview): a block holds its page
     /// only near its view. `None` when the host unmounts offscreen blocks itself (the chat).
     pub(crate) scroll: Option<ScrollHandle>,
+    /// The corners of the card's body, which the page fills.
+    pub(crate) corner_radius_px: f32,
     pub(crate) on_toggle_source: ToggleHook,
     pub(crate) on_page_message: MessageHook,
     pub(crate) on_open: OpenHook,
@@ -163,6 +165,7 @@ fn inline_surface(
             window,
             cx,
         )
+        .with_corner_radius(host.corner_radius_px)
     });
     let key = block.key.clone();
     let on_message = host.on_page_message.clone();
@@ -272,6 +275,7 @@ impl RenderOnce for DiagramMount {
             .relative()
             .w_full()
             .h(px(height))
+            .rounded(px(self.host.corner_radius_px))
             .bg(hsla(self.host.tokens.code_background))
             .children(placement)
             .child(match surface {
@@ -353,6 +357,7 @@ impl ChatView {
             ),
             tokens: self.tokens.clone(),
             scroll: None,
+            corner_radius_px: super::card_face::CARD_BODY_RADIUS_PX,
             on_toggle_source: Rc::new(move |key, cx| {
                 let _ = toggle_view.update(cx, |view, cx| view.toggle_diagram_source(key, cx));
             }),

@@ -197,6 +197,7 @@ async fn conflicted_draft_rechecks_the_publication_and_keeps_feedback_through_re
         rejection: None,
         ci: None,
         ready: false,
+        update_body: false,
     });
     let source = "issue_comment:5";
     feedback::append(task, source, "Preserve the requested change")
@@ -521,6 +522,7 @@ async fn a_refused_conflict_round_is_a_problem_until_a_round_starts(_app: Applic
         rejection: None,
         ci: None,
         ready: false,
+        update_body: false,
     });
     let run = async |statement: &'static str| {
         tasks_store::sql(statement)
@@ -799,6 +801,7 @@ async fn conflict_on_approved_draft_awaiting_ci_preserves_prior_approved_scope(_
         reviewed: true,
         rejection: None,
         ready: false,
+        update_body: false,
     });
     store::save(task, &carried_wf).await.unwrap();
     let carried_round = MergeRound {
@@ -854,6 +857,7 @@ async fn conflict_on_approved_draft_awaiting_ci_preserves_prior_approved_scope(_
         reviewed: true,
         rejection: Some(rejection_id),
         ready: false,
+        update_body: false,
     });
     store::save(task, &rejected_wf).await.unwrap();
     let rejected_round = MergeRound {

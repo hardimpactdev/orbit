@@ -502,6 +502,8 @@ pub struct AppState {
     pub nats_keys: Arc<nats_auth::Keys>,
     /// Each node's live presence (from NATS connection advisories and the message bus) and admitted agent facts (from `NodeState.agent`).
     pub presence: presence::Presence,
+    /// What each node saw of its Processes.
+    pub process_states: crate::process_states::ProcessStates,
     /// Who each node is on NATS, as far as the Hub holds it in memory.
     pub wires: Arc<crate::node_wire::Wires>,
     pub catalog_ready: crate::conn_relay::catalog::Readiness,
@@ -518,6 +520,8 @@ pub struct AppState {
     pub log_streams: logs::Streams,
     /// GitHub's REST API (`ORBIT_GITHUB_API_URL`).
     pub github_api: Arc<str>,
+    /// Where the Hub orders public certificates for private Routes.
+    pub acme: Arc<crate::acme::Endpoints>,
     #[cfg(any(test, feature = "test-fixtures"))]
     pub task_git_remote: Option<std::path::PathBuf>,
     pub release_alert_webhook: Option<release_alerts::WebhookConfig>,
@@ -658,6 +662,7 @@ impl AppState {
             operation_runs: Arc::default(),
             bootstrap: Arc::new(ssh),
             presence: presence::Presence::default(),
+            process_states: Default::default(),
             catalog_ready: Default::default(),
             wires: Default::default(),
             nats_connection,
@@ -666,6 +671,7 @@ impl AppState {
             hub_url: config.hub_url.as_deref().map(Into::into),
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
+            acme: Arc::default(),
             #[cfg(any(test, feature = "test-fixtures"))]
             task_git_remote: None,
             release_alert_webhook: config.release_alert_webhook.clone(),
@@ -738,6 +744,7 @@ impl AppState {
                     .expect("a valid test seed"),
             ),
             presence: presence::Presence::default(),
+            process_states: Default::default(),
             catalog_ready: Default::default(),
             wires: Default::default(),
             nats_connection: Arc::new(tokio::sync::watch::Sender::new((0_u64, false))),
@@ -746,6 +753,12 @@ impl AppState {
             hub_url: None,
             log_streams: logs::Streams::default(),
             github_api: DEFAULT_GITHUB_API.into(),
+            acme: Arc::new(crate::acme::Endpoints {
+                directory: "http://127.0.0.1:1/directory".into(),
+                cloudflare: "http://127.0.0.1:1".into(),
+                propagation: std::time::Duration::ZERO,
+                poll: std::time::Duration::from_millis(20),
+            }),
             task_git_remote: None,
             release_alert_webhook: None,
             events: realtime::Outbox::default(),

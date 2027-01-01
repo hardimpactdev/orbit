@@ -4,7 +4,7 @@ sidebarTitle: "task:step"
 description: "Take the next step of a manual task from the gate it is paused at."
 ---
 
-Use `POST /api/v1/tasks/{task}/step` when [`task:show`](/api/task/show) names a `manual_gate`. Orbit runs the same implementer, reviewer and publication as on `autopilot`; you choose when. See [Manual and autopilot](/concepts/tasks#manual-and-autopilot).
+Use `POST /api/v1/tasks/{task}/step` when [`task:show`](/api/task/show) names a `manual_gate`. Clean `manual` steps advance automatically through the managed draft pull request, hosted checks and independent review; Orbit pauses at a gate on exceptions so you choose how to proceed. See [Manual and autopilot](/concepts/tasks#manual-and-autopilot).
 
 ```bash
 curl -s -X POST "$HUB/api/v1/tasks/1/step" \

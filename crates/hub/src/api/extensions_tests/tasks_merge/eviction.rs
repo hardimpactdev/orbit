@@ -1113,3 +1113,120 @@ async fn other_repositories_keep_their_answer_to_a_conflict_eviction() {
     })
     .await;
 }
+
+/// An earlier head left once for CI failure and a second time by hand (with no commit named by GitHub),
+/// before a new head moved in. Both a fresh sweep and a Hub database that had already recorded the
+/// unnamed removal on the new head place the removal onto the earlier head and admit the new one.
+#[tokio::test]
+async fn orbit_admits_new_head_after_earlier_head_left_twice_for_different_reasons() {
+    for entry in [Entry::Sweep, Entry::Trusted] {
+        let github = MockGitHub::default();
+        let app = merge_app(Arc::clone(&github));
+        app.scope(async || {
+            let orbit = Orbit::new(&app, &github, entry).await;
+            orbit.admit().await;
+            assert_eq!(orbit.count(), 1, "{entry:?}");
+
+            // First eviction on HEAD: failed_checks on a destroyed merge group.
+            orbit.evict(Some("failed_checks"), Some(GROUP));
+            orbit.group_destroyed("dequeued").await;
+            orbit.dequeued(HEAD, "CI_FAILURE").await;
+
+            // Second cycle on HEAD: manually re-queued and removed with no commit named,
+            // then converted to draft and updated to MOVED before reconcile observes the removal.
+            orbit.queued_unseen();
+            orbit.evict(Some("manual"), None);
+            let manual_event_id = github.lock().unwrap().timeline[&orbit.number]
+                .last()
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            github.lock().unwrap().pulls.get_mut(&orbit.number).unwrap()["draft"] = json!(true);
+            orbit.push(MOVED).await;
+            orbit.dequeued(HEAD, "MANUAL").await;
+            assert_eq!(orbit.count(), 1, "{entry:?}");
+
+            // Simulate a Hub database where an earlier release already recorded the unnamed removal
+            // on MOVED (`head_sha = NULL`, `first_head_sha = MOVED`) and left the task stuck on
+            // `tasks.pr_merge.dequeue_pending`.
+            db::sql(
+                "INSERT INTO task_queue_removals
+                    (project_id, pull_request, event_id, head_sha, first_head_sha, delivered)
+                 SELECT id, ?1, ?2, NULL, ?3, 0 FROM projects WHERE slug = 'probe-project'
+                 ON CONFLICT (project_id, pull_request, event_id) DO UPDATE SET
+                    head_sha = NULL, first_head_sha = excluded.first_head_sha, delivered = 0",
+            )
+            .unwrap()
+            .bind(i64::try_from(orbit.number).unwrap())
+            .bind(manual_event_id.as_str())
+            .bind(MOVED)
+            .statement()
+            .await
+            .unwrap();
+            db::sql(
+                "UPDATE task_queue_dequeues SET placed = 0
+                 WHERE pull_request = ?1 AND head_sha = ?2",
+            )
+            .unwrap()
+            .bind(i64::try_from(orbit.number).unwrap())
+            .bind(HEAD)
+            .statement()
+            .await
+            .unwrap();
+
+            // Mark ready again: the very next sweep must place the manual removal on HEAD and enqueue MOVED.
+            github.lock().unwrap().pulls.get_mut(&orbit.number).unwrap()["draft"] = json!(false);
+            orbit.admit().await;
+            assert_eq!(orbit.count(), 2, "{entry:?}");
+            if let Some(task) = orbit.task {
+                assert_eq!(admission_refusal(&orbit.s, task).await, Value::Null);
+            }
+            let placed_head = db::sql(
+                "SELECT head_sha FROM task_queue_removals WHERE pull_request = ?1 AND event_id = ?2",
+            )
+            .unwrap()
+            .bind(i64::try_from(orbit.number).unwrap())
+            .bind(manual_event_id.as_str())
+            .scalar::<Option<String>>()
+            .await
+            .unwrap()
+            .flatten();
+            assert_eq!(placed_head.as_deref(), Some(HEAD), "{entry:?}");
+        })
+        .await;
+    }
+}
+
+/// While a head is held out of the queue, checking whether it re-entered also records any new
+/// unnamed removals seen on that head so a later head is admitted even if the repeat removal had
+/// the same reason or its dequeue webhook never arrived.
+#[tokio::test]
+async fn orbit_records_unseen_removals_while_held_head_is_live() {
+    for entry in [Entry::Sweep, Entry::Trusted] {
+        let github = MockGitHub::default();
+        let app = merge_app(Arc::clone(&github));
+        app.scope(async || {
+            let orbit = Orbit::new(&app, &github, entry).await;
+            orbit.admit().await;
+            orbit.evict(Some("MANUAL"), Some(HEAD));
+            orbit.dequeued(HEAD, "MANUAL").await;
+            orbit.held(MANUAL).await;
+
+            // A second manual cycle on HEAD with an unnamed removal and NO dequeue webhook.
+            orbit.queued_unseen();
+            orbit.evict(Some("MANUAL"), None);
+
+            // Reconcile while HEAD is still live: re-entry check observes the new removal on HEAD.
+            orbit.held(MANUAL).await;
+
+            // Pushing a new head admits immediately rather than sticking on dequeue_pending.
+            orbit.head_moves(MOVED).await;
+            assert_eq!(orbit.count(), 2, "{entry:?}");
+            if let Some(task) = orbit.task {
+                assert_eq!(admission_refusal(&orbit.s, task).await, Value::Null);
+            }
+        })
+        .await;
+    }
+}

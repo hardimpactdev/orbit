@@ -408,8 +408,8 @@ impl ChatView {
             VirtualItem::LoadEarlier { loading } => self.render_load_earlier_row(*loading, cx),
             VirtualItem::User {
                 row_idx,
-                grouped_with_previous,
                 grouped_with_next,
+                ..
             } => {
                 if let TimelineEntry::User {
                     id,
@@ -435,7 +435,6 @@ impl ChatView {
                                 review_comments,
                                 is_steer: *is_steer,
                                 created_at: created_at.as_deref(),
-                                grouped_with_previous: *grouped_with_previous,
                                 grouped_with_next: *grouped_with_next,
                             },
                             window,

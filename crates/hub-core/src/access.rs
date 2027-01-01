@@ -581,6 +581,7 @@ const COLLECTIONS: &[&str] = &[
     "projects",
     "egress",
     "operations",
+    // Its handler limits it to the Processes that the caller may read.
     "processes",
     "routes",
     "schedules",
@@ -653,6 +654,10 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         "insights/routes" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
         // And the read of the runs of schedules, which holds only the schedules that the caller reaches.
         "insights/schedules" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
+        // And the two reads of CI jobs, which hold only the repositories of the Projects that the caller reaches.
+        "ci/jobs" | "insights/ci" if matches!(*method, Method::GET | Method::HEAD) => {
+            Scope::Collection
+        }
         // Nobody else may list all commands (`activity:list`), and a part of their counts would tell of the rest.
         "insights/activity" => Scope::Hub,
         // A host name names no Instance before the lookup: admission needs any access, then the handler checks the
@@ -888,6 +893,12 @@ pub async fn reached_nodes(
     }
     let reach = adb::reach(caller.node_id, false).await?;
     Ok(Some(reach.machines.iter().map(|one| one.id).collect()))
+}
+
+/// Whose Processes a list for `caller` is limited to ([`db::processes::list_readable`]): `None` has every one.
+pub async fn process_reader(state: &AppState, caller: &Caller) -> db::Result<Option<NodeId>> {
+    let fleet = admit(state, caller, &Scope::Hub).await?.is_ok();
+    Ok((!fleet).then_some(caller.node_id))
 }
 
 /// The Routes whose requests `caller` may read, and whether that is all of them ([`adb::routes`]).

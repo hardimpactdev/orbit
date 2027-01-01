@@ -368,6 +368,10 @@ struct ReviewRounds {
     /// If CI reruns green on this exact head before any new work lands, Orbit restores its approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     red_ci_approved: Option<Commit>,
+    /// An approved Ready pull request without a managed draft sent into a red-CI repair round.
+    /// Orbit did not move it back to draft, so any observed draft on this head came from a human redraft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    red_ci_ready: Option<Commit>,
     /// The draft whose red CI the queued implementer turn repairs. It counts as a CI repair once that turn is sent, so
     /// one that is held or gives way to a conflict round costs nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,6 +391,10 @@ pub(crate) enum CiOutcome {
     Red,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "persisted draft workflow flags keep their JSON schema"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Draft {
     pub head: Commit,
@@ -401,6 +409,9 @@ pub(crate) struct Draft {
     /// Once Ready, a human converting the PR back to draft is an explicit hold.
     #[serde(default)]
     pub ready: bool,
+    /// The draft pull request's body still needs updating (for example after a manual review override).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_body: bool,
 }
 
 impl Draft {
@@ -417,7 +428,7 @@ impl Draft {
     /// Whether the head has its verdict, no change request and no CI result yet. Red CI starts a repair, also when it was
     /// recorded before every check ended.
     fn awaits_ci(&self) -> bool {
-        self.reviewed && !self.ready && !self.rejected() && self.ci.is_none()
+        self.reviewed && !self.ready && !self.rejected() && !self.update_body && self.ci.is_none()
     }
 }
 
@@ -2225,13 +2236,11 @@ pub(crate) async fn begin_merge_round(
         .await?
         .ok_or_else(|| store::invalid_record("missing approved task workflow"))?;
     let mut instruction = instruction.to_owned();
+    let uses_draft = current.uses_managed_draft(&group);
     let mut history = current.review.history;
     let mut draft_rejected = false;
     let mut draft_approved = false;
-    let draft = current
-        .review
-        .draft
-        .filter(|_| group.mode == crate::model::TaskMode::Autopilot);
+    let draft = current.review.draft.filter(|_| uses_draft);
     if let Some(draft) = draft
         .as_ref()
         .filter(|d| d.reviewed && d.head == round.head)
@@ -2716,16 +2725,20 @@ async fn queue_fixup(
     );
     let published = base.clone();
     let mut next = queue(group, Role::Implementer, None, &instruction).await?;
-    next.review.restore = workflow
-        .review
-        .draft
-        .take()
-        .filter(|_| group.mode == crate::model::TaskMode::Autopilot)
-        .map(|draft| draft.head);
+    let uses_draft = workflow.uses_managed_draft(group);
+    let draft = workflow.review.draft.take().filter(|_| uses_draft);
+    let non_draft_ready = draft.is_none();
+    next.review.restore = match draft {
+        Some(draft) if draft.ready => Some(draft.head),
+        _ => None,
+    };
     let checks_fix = source == FeedbackSource::Checks(base.clone()).key();
     next.preserve_pr_body = checks_fix;
     if checks_fix {
         next.review.red_ci_approved = Some(base.clone());
+        if non_draft_ready {
+            next.review.red_ci_ready = Some(base.clone());
+        }
     }
     next.feedback_base = Some(base);
     next.feedback_source = Some(source);
@@ -2931,9 +2944,7 @@ fn dispatch_inner<'a>(
                                 if active.candidate.is_none()
                                     && let Some(head) = restore
                                 {
-                                    if work.merged_at.is_none()
-                                        && work.mode == crate::model::TaskMode::Autopilot
-                                    {
+                                    if workflow.uses_managed_draft(&work) {
                                         restoring = true;
                                         let pr = publish::pull_request(task)
                                             .await?
@@ -3917,9 +3928,10 @@ async fn advance(
                 workflow.review.delivery = None;
                 let commit = receipt.commit().clone();
                 let group = tasks::find(task).await?;
+                let rejected = matches!(receipt, Review::ChangesRequested { .. });
                 let verdict = gate::Verdict::of(handoff, &receipt, group.objectives.as_deref())?;
                 Box::pin(apply_review(task, &mut workflow, receipt, None)).await?;
-                if workflow.stepped(&group) {
+                if workflow.stepped(&group) && rejected {
                     workflow.gate = Some(Gate::reviewed(task, commit, verdict).await?);
                 }
             }
@@ -4350,6 +4362,7 @@ async fn apply_review(
             review.migrated = None;
             review.rejected = Some(commit);
             review.red_ci_approved = None;
+            review.red_ci_ready = None;
             if !stepped {
                 hold_stopped(task, review).await?;
             }
@@ -4530,8 +4543,8 @@ impl Workflow {
             && matches!(&self.step, Step::Agent(active) if active.candidate.is_none())
     }
 
-    /// Checked autopilot deliveries publish before review. A manual task publishes its approved commit, once its gate let
-    /// it go.
+    /// Checked deliveries publish a draft PR before review unless paused at a gate.
+    /// Approved commits publish once, or update an existing draft's body after a manual review override.
     fn publication_candidate(&self) -> Option<&Commit> {
         if self.gate.is_some() {
             return None;
@@ -4542,17 +4555,26 @@ impl Workflow {
             _ => None,
         }
     }
+
+    /// Whether an already-published unready managed draft for `commit` still needs its PR body updated.
+    pub(super) fn draft_needs_body_update(&self, commit: &Commit) -> bool {
+        self.review
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.head == *commit && !draft.ready && draft.update_body)
+    }
 }
 
 /// Whether the task's approval still needs publication: every final approval publishes once, and an approval
-/// its pull request already carries is not published again.
+/// its pull request already carries is not published again unless its managed draft body still needs updating.
 pub(crate) async fn should_publish(task: i64) -> HostResult<bool> {
     let Some(workflow) = store::workflow(task).await? else {
         return Ok(false);
     };
     match workflow.publication_candidate() {
         Some(commit) => Ok(tasks::find(task).await?.objectives.is_some()
-            && !publish::already_published(task, commit).await?),
+            && (!publish::already_published(task, commit).await?
+                || workflow.draft_needs_body_update(commit))),
         None => Ok(false),
     }
 }
@@ -4607,7 +4629,7 @@ fn assumptions_text(lines: &[String]) -> String {
     text
 }
 
-/// Only a check of the pending delivery that [admits](task_checks::Observation::admits) it may open an autopilot draft.
+/// Only a check of the pending delivery that [admits](task_checks::Observation::admits) it may open a managed draft.
 pub(crate) async fn publication(task: i64) -> HostResult<Option<ReviewedPullRequest>> {
     let Some(workflow) = store::workflow(task).await? else {
         return Ok(None);
@@ -4616,6 +4638,7 @@ pub(crate) async fn publication(task: i64) -> HostResult<Option<ReviewedPullRequ
         let Some(mut review) = approved_review(task).await? else {
             return Ok(None);
         };
+        review.draft = workflow.draft_needs_body_update(&review.commit);
         review.preserve_body = workflow.preserve_pr_body;
         if let Some(check) = task_checks::observation(task, task, &review.commit).await? {
             // The text of a commit published over its review states the check already.
@@ -4629,7 +4652,7 @@ pub(crate) async fn publication(task: i64) -> HostResult<Option<ReviewedPullRequ
     };
     let commit = workflow.publication_candidate().ok_or_else(stale_check)?;
     let group = tasks::find(task).await?;
-    if group.mode != crate::model::TaskMode::Autopilot
+    if !workflow.uses_managed_draft(&group)
         || group.ended_at.is_some()
         || group
             .hold()
@@ -4670,6 +4693,7 @@ pub(crate) async fn published(task: i64, head: &Commit) -> HostResult<()> {
         workflow.review.delivery = None;
         workflow.review.restore = None;
         workflow.review.red_ci_approved = None;
+        workflow.review.red_ci_ready = None;
         workflow.review.draft = Some(Draft {
             head: head.clone(),
             needs_evidence: crate::objective::needs_hosted_ci(items),
@@ -4677,7 +4701,16 @@ pub(crate) async fn published(task: i64, head: &Commit) -> HostResult<()> {
             reviewed: false,
             rejection: None,
             ready: false,
+            update_body: false,
         });
+    } else if let Some(draft) = workflow
+        .review
+        .draft
+        .as_mut()
+        .filter(|d| d.head == *head && !d.ready && d.update_body)
+    {
+        draft.update_body = false;
+        workflow.preserve_pr_body = false;
     } else if (workflow.merge_round.is_some() || workflow.preserve_pr_body)
         && matches!(&workflow.step, Step::Approved(commit) if commit == head)
     {
@@ -4723,17 +4756,24 @@ pub(crate) async fn return_findings(
     else {
         return Ok(false);
     };
-    let verdict = store::review_at(task, head, draft.rejection).await?;
+    let (handoff, verdict) = store::verdict_at(task, head, draft.rejection).await?;
     if !matches!(&verdict, Review::ChangesRequested { commit, .. } if commit == head) {
         return Err(stale_check());
     }
-    if let Some(handoff) = draft.rejection {
-        workflow.review.history.reconcile(handoff, &verdict);
+    if let Some(rejection) = draft.rejection {
+        workflow.review.history.reconcile(rejection, &verdict);
     }
+    let group = tasks::find(task).await?;
+    let handoff = handoff.ok_or_else(store::missing_review)?;
+    let gate_verdict = gate::Verdict::of(handoff, &verdict, group.objectives.as_deref())?;
     apply_review(task, &mut workflow, verdict, extra_ci).await?;
+    if workflow.stepped(&group) {
+        workflow.gate =
+            Some(Gate::reviewed_with_detail(task, head.clone(), gate_verdict, extra_ci).await?);
+    }
     store::save(task, &workflow).await?;
     changed(task).await?;
-    Ok(!workflow.review.held)
+    Ok(!workflow.review.held && workflow.gate.is_none())
 }
 
 /// Record Ready only after GitHub confirms the exact approved head.
@@ -4750,7 +4790,9 @@ pub(crate) async fn ready(task: i64, head: &Commit) -> HostResult<()> {
         return Err(stale_check());
     };
     draft.ready = true;
+    draft.update_body = false;
     workflow.preserve_pr_body = false;
+    complete_merge_round(task, &mut workflow, head).await?;
     store::save(task, &workflow).await
 }
 
@@ -4845,29 +4887,52 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
     {
         return Ok(false);
     }
+    let objectives = crate::objective::require(group.objectives.as_deref())?;
     let (handoff, verdict) = store::verdict_at(task, head, draft.rejection).await?;
-    if verdict.commit() != head
-        || verdict
-            .validate_objectives(crate::objective::require(group.objectives.as_deref())?)
-            .is_err()
-    {
+    if verdict.commit() != head || verdict.validate_objectives(objectives).is_err() {
         return Err(stale_check());
     }
-    if red.is_none() && verdict.findings().is_empty() {
+    let stepped = workflow.stepped(&group);
+    let overridden = stepped
+        && !verdict.findings().is_empty()
+        && matches!(&workflow.step, Step::Approved(commit) if commit == head)
+        && crate::interventions::overrides_review(task, head, &carry::digest(objectives)?).await?;
+    if red.is_none() && (overridden || verdict.findings().is_empty()) {
         if matches!(workflow.step, Step::Approved(_)) {
+            if stepped
+                && matches!(&workflow.step, Step::Approved(commit) if commit == head)
+                && let Some(pending) = feedback::next(task).await?
+            {
+                complete_merge_round(task, &mut workflow, head).await?;
+                workflow.review.draft = Some(draft);
+                Box::pin(queue_fixup(&group, head.clone(), pending, &mut workflow)).await?;
+                store::save(task, &workflow).await?;
+                changed(task).await?;
+                return Ok(true);
+            }
             return Ok(false);
         }
         complete_merge_round(task, &mut workflow, head).await?;
         workflow.review.draft = Some(draft);
         apply_review(task, &mut workflow, verdict, None).await?;
+        if stepped
+            && matches!(&workflow.step, Step::Approved(commit) if commit == head)
+            && let Some(pending) = feedback::next(task).await?
+        {
+            Box::pin(queue_fixup(&group, head.clone(), pending, &mut workflow)).await?;
+        }
     } else {
+        let rejected = !overridden && !verdict.findings().is_empty();
+        let approved = overridden || verdict.findings().is_empty();
         let source = FeedbackSource::Checks(head.clone());
-        if feedback::completed(task, &source).await?.is_some() {
+        if !(stepped && rejected) && feedback::completed(task, &source).await?.is_some() {
             return Ok(false);
         }
-        close_or_reconcile(&mut workflow.review.history, handoff, &verdict);
+        if !overridden {
+            close_or_reconcile(&mut workflow.review.history, handoff, &verdict);
+        }
         let mut brief = red.unwrap_or_default().to_owned();
-        if !verdict.findings().is_empty() {
+        if rejected {
             brief.push('\n');
             brief.push_str(&orbit_redact::redact_credentials(&findings_prompt(
                 head,
@@ -4875,10 +4940,25 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
                 &workflow.review.history,
             )));
         }
+        if stepped && rejected {
+            let handoff = handoff.ok_or_else(store::missing_review)?;
+            let gate_verdict = gate::Verdict::of(handoff, &verdict, group.objectives.as_deref())?;
+            workflow.conflict_prior_approved = false;
+            workflow.review.rejected = Some(head.clone());
+            workflow.review.red_ci_approved = None;
+            workflow.review.red_ci_ready = None;
+            workflow.review_approval_id = None;
+            queue_repair(&group, &mut workflow, brief).await?;
+            workflow.gate =
+                Some(Gate::reviewed_with_detail(task, head.clone(), gate_verdict, red).await?);
+            store::save(task, &workflow).await?;
+            changed(task).await?;
+            return Ok(false);
+        }
         // Each budget stops the repair on its own: neither spends or extends the other. The recorded source only keeps this
         // head from a second repair. The repair counts once its turn is sent ([`charge_ci_repair`]).
-        let stop = workflow.review.history.stop();
-        let exhausted = feedback::red_rounds(task).await? >= POST_PUBLISH_LIMIT;
+        let stop = (!stepped).then(|| workflow.review.history.stop()).flatten();
+        let exhausted = !stepped && feedback::red_rounds(task).await? >= POST_PUBLISH_LIMIT;
         feedback::append(task, &source.key(), &brief).await?;
         // This turn carries the combined brief directly, preserving any
         // correction or conflict already in progress.
@@ -4887,7 +4967,8 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
         if exhausted || stop.is_some() {
             workflow.conflict_prior_approved = false;
             workflow.review.rejected = Some(head.clone());
-            workflow.review.red_ci_approved = verdict.findings().is_empty().then(|| head.clone());
+            workflow.review.red_ci_approved = approved.then(|| head.clone());
+            workflow.review.red_ci_ready = None;
             workflow.review_approval_id = None;
             workflow.review.held = true;
             queue_repair(&group, &mut workflow, brief.clone()).await?;
@@ -4929,9 +5010,17 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
         }
         workflow.conflict_prior_approved = false;
         workflow.review.rejected = Some(head.clone());
-        workflow.review.red_ci_approved = verdict.findings().is_empty().then(|| head.clone());
+        workflow.review.red_ci_approved = approved.then(|| head.clone());
+        workflow.review.red_ci_ready = None;
         workflow.review_approval_id = None;
-        queue_repair(&group, &mut workflow, brief).await?;
+        queue_repair(&group, &mut workflow, brief.clone()).await?;
+        if stepped {
+            let detail = format!(
+                "Make CI pass on the task pull request.\n\n**Red CI**\n- Head: {}\n\n**Requested change**\n{brief}",
+                head.as_str(),
+            );
+            workflow.gate = Some(Gate::published(task, head.clone(), detail).await?);
+        }
     }
     store::save(task, &workflow).await?;
     changed(task).await?;
@@ -5027,8 +5116,9 @@ pub(crate) async fn red_ci_recovery(task: i64) -> HostResult<Option<RedCiRecover
     {
         return Ok(None);
     }
-    let allows_draft = group.mode == crate::model::TaskMode::Autopilot
-        && workflow.review.restore.as_ref() != Some(&head);
+    let allows_draft = workflow.uses_managed_draft(&group)
+        && workflow.review.restore.as_ref() != Some(&head)
+        && workflow.review.red_ci_ready.as_ref() != Some(&head);
     let recoverable = red_ci_idle_for_recovery(&workflow, &head).await?
         && publish::pull_request(task)
             .await?
@@ -5063,8 +5153,9 @@ pub(crate) async fn recover_green_rerun(
     }
     let group = tasks::find(task).await?;
     if draft_state == PullDraftState::Draft
-        && (group.mode != crate::model::TaskMode::Autopilot
-            || workflow.review.restore.as_ref() == Some(head))
+        && (!workflow.uses_managed_draft(&group)
+            || workflow.review.restore.as_ref() == Some(head)
+            || workflow.review.red_ci_ready.as_ref() == Some(head))
     {
         return Ok(false);
     }
@@ -5101,13 +5192,15 @@ pub(crate) async fn recover_green_rerun(
         workflow.preserve_pr_body = false;
     }
     workflow.review.restore = None;
-    workflow.review.draft = (group.mode == crate::model::TaskMode::Autopilot).then(|| Draft {
+    workflow.review.red_ci_ready = None;
+    workflow.review.draft = workflow.uses_managed_draft(&group).then(|| Draft {
         head: head.clone(),
         needs_evidence: false,
         ci: Some(CiOutcome::Green),
         reviewed: true,
         rejection: None,
         ready: draft_state == PullDraftState::Ready,
+        update_body: false,
     });
     // The approval the merge queue admits: the reviewer's, or the caller's over the reviewer's findings.
     Box::pin(accept(&group, &mut workflow, head.clone())).await?;
@@ -5149,7 +5242,9 @@ pub(crate) async fn waits_on_pull_request(task: i64) -> HostResult<bool> {
     if workflow.publish_operation.is_some() || workflow.is_interactive_editing() {
         return Ok(false);
     }
-    Ok(publish::already_published(task, commit).await? && !feedback::pending(task).await?)
+    Ok(publish::already_published(task, commit).await?
+        && !workflow.draft_needs_body_update(commit)
+        && !feedback::pending(task).await?)
 }
 
 /// Whether nothing of task `task` runs while its published head waits for hosted CI: it is approved, or its draft has its
@@ -5268,6 +5363,7 @@ async fn assign_ci(
             workflow.conflict_prior_approved = false;
             workflow.review.rejected = Some(head.clone());
             workflow.review.red_ci_approved = approved.then_some(head);
+            workflow.review.red_ci_ready = None;
         }
         workflow.review_approval_id = None;
         return queue_repair(group, workflow, brief).await;
@@ -5581,7 +5677,9 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
             Recovery::None
         });
     }
-    if workflow.review.waiting() {
+    if workflow.review.waiting()
+        && !matches!(&workflow.step, Step::Approved(commit) if workflow.draft_needs_body_update(commit))
+    {
         return Ok(Recovery::None);
     }
     let (operation, reason, message) = match &workflow.step {
@@ -5628,7 +5726,9 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
             "The Project check did not finish. Use task:start to retry it.",
         ),
         Step::Approved(commit)
-            if group.merged_at.is_none() && !publish::already_published(task, commit).await? =>
+            if group.merged_at.is_none()
+                && (!publish::already_published(task, commit).await?
+                    || workflow.draft_needs_body_update(commit)) =>
         {
             (
                 workflow.publish_operation,
@@ -7561,6 +7661,8 @@ async fn checked_delivery(
         workflow.feedback_source.as_deref(),
     )
     .await?;
+    let stepped = workflow.stepped(&group);
+    let uses_draft = workflow.uses_managed_draft(&group);
     let mut review = workflow.review;
     review.needs_parent_check = false;
     let fixup = workflow.feedback_base.is_some();
@@ -7571,7 +7673,9 @@ async fn checked_delivery(
     };
     // A merge held during an active turn ends on approval. Its closed PR
     // cannot receive another push or produce CI for this delivery.
-    if group.mode == crate::model::TaskMode::Autopilot && group.merged_at.is_none() {
+    // An unconfigured manual check pauses at implement_finished instead of opening a draft PR.
+    let pause_unconfigured = stepped && check.status == task_checks::UNCONFIGURED;
+    if uses_draft && !pause_unconfigured {
         review.delivery = Some(check.handoff);
     }
     // Each checked candidate is reviewed independently, in a conversation of its own. Only a retry of the same review
@@ -7615,7 +7719,7 @@ async fn checked_delivery(
     next.interactive = workflow.interactive;
     next.review = review;
     next.only_work = workflow.only_work;
-    if next.stepped(&group)
+    if pause_unconfigured
         && let Step::Agent(ActiveAgent {
             candidate: Some(commit),
             ..

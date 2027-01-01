@@ -342,6 +342,8 @@ impl Render for EmbeddedVideoCard {
         let muted = hsla(self.tokens.muted_foreground);
         let foreground = hsla(self.tokens.foreground);
         let id = self.facts.attachment_id.clone();
+        // GPUI clips to rectangles, so each fill has the round corners of the card's body.
+        let corner = px(conn_ui::chrome::CARD_BODY_RADIUS_PX);
 
         let overlay = match &self.state {
             VideoState::Ready => None,
@@ -366,6 +368,7 @@ impl Render for EmbeddedVideoCard {
                     .gap(px(10.0))
                     .items_center()
                     .justify_center()
+                    .rounded(corner)
                     .bg(hsla(Rgba::new(0.0, 0.0, 0.0, 1.0)))
                     .child(
                         div()
@@ -414,6 +417,7 @@ impl Render for EmbeddedVideoCard {
             .relative()
             .size_full()
             .overflow_hidden()
+            .rounded(corner)
             .bg(hsla(Rgba::new(0.0, 0.0, 0.0, 1.0)))
             .child(player)
             .children(overlay)
