@@ -423,8 +423,7 @@ impl Counted {
             own.machines.iter().map(String::as_str).collect()
         } else {
             // Nobody asked for the Route. That is known when the machine that had it was scraped: the next one that served it, and
-            // the last one before too, as it can have moved in between. After the last request it is
-            // where the Route is now.
+            // the last one before too, as it can have moved in between. After the last request it is the one it is on now.
             let next = serving.range(start..).next();
             let last = serving.range(..start).next_back();
             let last = last.filter(|_| next.is_some());
