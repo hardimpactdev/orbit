@@ -52,13 +52,6 @@ struct Line {
 /// The lines of each Process, or of each job.
 type Lines = HashMap<String, Vec<Line>>;
 
-/// What was read of CPU or memory.
-struct Levels {
-    highest: Lines,
-    /// How many scrapes had it.
-    scrapes: Lines,
-}
-
 /// What was counted in the hours that have a scrape of the counter, and why that is not all.
 type Grown = HashMap<(i64, i64), (Option<f64>, Option<Reason>)>;
 
@@ -71,8 +64,11 @@ struct Read<'a> {
     /// How many scrapes had a Process that its agent saw.
     seen: Result<Lines, Reason>,
     restarts: Result<Grown, Reason>,
-    cpu: Result<Levels, Reason>,
-    memory: Result<Levels, Reason>,
+    /// How many scrapes of cAdvisor had it. Each has the CPU and the memory of a container, so this is read once for both.
+    measured: Result<Lines, Reason>,
+    /// The highest of each hour.
+    cpu: Result<Lines, Reason>,
+    memory: Result<Lines, Reason>,
 }
 
 /// Answers `query` from the Prometheus at `url` within `budget`.
@@ -84,7 +80,7 @@ pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
     let Some(prometheus) = &prometheus.filter(|_| !query.processes.is_empty()) else {
         return Reply::gap(query, Reason::Unavailable);
     };
-    let (newest, scraped, seen, restarts, cpu, memory) = join!(
+    let (newest, scraped, seen, restarts, measured, cpu, memory) = join!(
         prometheus.part("the newest scrape of Processes", newest(prometheus, query)),
         prometheus.part(
             "the scrapes of machines",
@@ -98,12 +94,16 @@ pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
         ),
         prometheus.part("the restarts of Processes", restarts(prometheus, query)),
         prometheus.part(
+            "the scrapes of Processes",
+            levels(prometheus, query, PROCESS_MEMORY, measured)
+        ),
+        prometheus.part(
             "the CPU of Processes",
-            levels(prometheus, query, PROCESS_CPU)
+            levels(prometheus, query, PROCESS_CPU, busiest)
         ),
         prometheus.part(
             "the memory of Processes",
-            levels(prometheus, query, PROCESS_MEMORY)
+            levels(prometheus, query, PROCESS_MEMORY, largest)
         ),
     );
     let read = Read {
@@ -112,6 +112,7 @@ pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
         scraped,
         seen,
         restarts,
+        measured,
         cpu,
         memory,
     };
@@ -309,36 +310,50 @@ async fn restarts(prometheus: &Prometheus<'_>, query: &Query) -> Result<Grown, R
     Ok(grown)
 }
 
-async fn levels(prometheus: &Prometheus<'_>, query: &Query, name: &str) -> Result<Levels, Reason> {
+/// The highest mean CPU in `length` milliseconds.
+fn busiest(query: &Query, length: i64) -> String {
+    // One scrape more than the span has minutes: so each span begins with the scrape that the one before it ended with.
+    let range = MEAN + SCRAPE;
+    by_process(query, PROCESS_CPU, |series| {
+        format!("max_over_time(rate({series}[{range}ms])[{length}ms:{MEAN}ms])")
+    })
+}
+
+/// The most memory in `length` milliseconds.
+fn largest(query: &Query, length: i64) -> String {
+    by_process(query, PROCESS_MEMORY, |series| {
+        format!("max_over_time({series}[{length}ms])")
+    })
+}
+
+/// How many scrapes of cAdvisor had a Process in `length` milliseconds.
+///
+/// It can have had several containers, one after the other or for a while at once. So the scrapes of each short span are those of the
+/// one that has most, and the spans add up.
+fn measured(query: &Query, length: i64) -> String {
+    let span = by_process(query, PROCESS_MEMORY, |series| {
+        format!("count_over_time({series}[{COUNTED}ms])")
+    });
+    format!("sum_over_time(({span})[{length}ms:{COUNTED}ms])")
+}
+
+/// What `expression` finds in each hour of the series `name`, unless there are too many of them.
+async fn levels(
+    prometheus: &Prometheus<'_>,
+    query: &Query,
+    name: &str,
+    expression: fn(&Query, i64) -> String,
+) -> Result<Lines, Reason> {
     let sizes = selectors(query, name).into_iter().map(async |(_, series)| {
         prometheus
             .check_size(&series, MAX_SERIES, both(query))
             .await
     });
     try_join_all(sizes).await?;
-    let highest = |length: i64| {
-        by_process(query, name, |series| {
-            if name == PROCESS_MEMORY {
-                return format!("max_over_time({series}[{length}ms])");
-            }
-            // One scrape more than the span has minutes: so each span begins with the scrape that the one before it ended with.
-            let range = MEAN + SCRAPE;
-            format!("max_over_time(rate({series}[{range}ms])[{length}ms:{MEAN}ms])")
-        })
-    };
-    // A Process can have had several containers, one after the other or for a while at once. So the scrapes of each short span are
-    // those of the one that has most, and the spans add up.
-    let scrapes = |length: i64| {
-        let span = by_process(query, name, |series| {
-            format!("count_over_time({series}[{COUNTED}ms])")
-        });
-        format!("sum_over_time(({span})[{length}ms:{COUNTED}ms])")
-    };
-    let (highest, scrapes) = try_join!(
-        hourly(prometheus, query, "process", highest),
-        hourly(prometheus, query, "process", scrapes),
-    )?;
-    Ok(Levels { highest, scrapes })
+    hourly(prometheus, query, "process", |length| {
+        expression(query, length)
+    })
+    .await
 }
 
 /// The sum of what every machine of `lines` has at `at`.
@@ -398,9 +413,9 @@ struct Own<'a> {
     /// When it was added, in milliseconds.
     since: i64,
     seen: Result<&'a [Line], Reason>,
-    /// The highest of each hour and the scrapes that had it.
-    cpu: Result<[&'a [Line]; 2], Reason>,
-    memory: Result<[&'a [Line]; 2], Reason>,
+    measured: Result<&'a [Line], Reason>,
+    cpu: Result<&'a [Line], Reason>,
+    memory: Result<&'a [Line], Reason>,
 }
 
 impl Own<'_> {
@@ -422,17 +437,17 @@ impl Own<'_> {
 impl Read<'_> {
     fn own<'a>(&'a self, process: &'a Process) -> Own<'a> {
         let id = process.id.to_string();
-        let of = |lines: &'a Lines| lines.get(&id).map_or(&[][..], Vec::as_slice);
-        let levels = |read: &'a Result<Levels, Reason>| {
-            let read = read.as_ref().map_err(|reason| *reason)?;
-            Ok([of(&read.highest), of(&read.scrapes)])
+        let of = |read: &'a Result<Lines, Reason>| {
+            let lines = read.as_ref().map_err(|reason| *reason)?;
+            Ok(lines.get(&id).map_or(&[][..], Vec::as_slice))
         };
         Own {
             process,
             since: process.since.timestamp_millis(),
-            seen: self.seen.as_ref().map(of).map_err(|reason| *reason),
-            cpu: levels(&self.cpu),
-            memory: levels(&self.memory),
+            seen: of(&self.seen),
+            measured: of(&self.measured),
+            cpu: of(&self.cpu),
+            memory: of(&self.memory),
         }
     }
 
@@ -477,13 +492,13 @@ impl Read<'_> {
         if hour.end <= own.since {
             return gap(Reason::Absent);
         }
-        let levels = match metric {
+        let highest = match metric {
             Metric::ProcessRestarts => return self.restarts(own, hour),
             Metric::ProcessCpu => own.cpu,
             _ => own.memory,
         };
-        let [highest, scrapes] = match levels {
-            Ok(levels) => levels,
+        let highest = match highest {
+            Ok(highest) => highest,
             Err(reason) => return gap(reason),
         };
         let mut reasons = BTreeSet::new();
@@ -495,8 +510,14 @@ impl Read<'_> {
             reasons.extend(reason);
         }
         let (at, due) = (hour.end, own.due(hour));
-        if short(sum(scrapes, at), due) {
-            reasons.insert(self.lacks(CADVISOR_JOB, scrapes, hour, due));
+        match own.measured {
+            Ok(scrapes) if short(sum(scrapes, at), due) => {
+                reasons.insert(self.lacks(CADVISOR_JOB, scrapes, hour, due));
+            }
+            Ok(_) => {}
+            Err(reason) => {
+                reasons.insert(reason);
+            }
         }
         let value = highest.iter().filter_map(|line| line.values.get(&at));
         let value = value.copied().reduce(f64::max);
@@ -583,6 +604,7 @@ impl Read<'_> {
             self.scraped.as_ref().err(),
             self.seen.as_ref().err(),
             self.restarts.as_ref().err(),
+            self.measured.as_ref().err(),
             self.cpu.as_ref().err(),
             self.memory.as_ref().err(),
         ];

@@ -43,7 +43,7 @@
       "      %%> - from cAdvisor, which has the ID of the Process in the name of its container or of its unit inside its own Instance. So a Process goes on after a restart and in another container, and a removed one with the same name adds nothing",
       "      %%> - the ID is the first one in that name, also when the name of the Process looks like the start of another one",
       "      %%> - CPU is the highest mean of five minutes, as a share of one core. Each container has its own, so it can be too low while one takes over",
-      "      %%> - the scrapes of successive containers add up, and one that had several counts once",
+      "      %%> - the scrapes of successive containers add up, and one that had several counts once. Each has the CPU and the memory, so they are counted once for both. When that fails, the numbers stay and their coverage is not known",
       "      %%> - at most 4000 series each, 8 MiB for an answer and 10 seconds for everything. The number of queries is the same for any number of Processes",
       "      opt One of them cannot be read",
       "        Note over A: Only its own numbers are gaps with the reason. The others stay",

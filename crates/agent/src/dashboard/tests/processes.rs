@@ -787,6 +787,8 @@ async fn one_query_about_processes_that_fails_takes_only_its_own_numbers() {
             [true, false, false],
             [true, true, true],
         ),
+        // Without the scrapes of cAdvisor the numbers stay, and nobody knows whether they are of all the time.
+        ("count_over_time(container", [true; 3], [true; 3]),
         ("(up{", [true; 3], [true; 3]),
     ] {
         let source = broken(fleet.world.clone(), fails).await;
@@ -795,6 +797,13 @@ async fn one_query_about_processes_that_fails_takes_only_its_own_numbers() {
         for (id, known) in [(1, queue), (2, cache)] {
             let found = values(&reply, id).map(|both| both[1].is_some());
             assert_eq!(found, known, "{fails} {id}");
+            if fails == "count_over_time(container" {
+                let one = one(&reply, id);
+                for level in [&one.cpu.compared, &one.memory.compared] {
+                    assert_eq!(why(&level.current), [Reason::Unavailable], "{id}");
+                    assert_eq!(level.change, None, "{id}");
+                }
+            }
         }
         assert_eq!(reply.series[0].current.value.is_some(), queue[0], "{fails}");
         assert_eq!(reply.processes.reasons, unread, "{fails}");

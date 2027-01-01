@@ -161,7 +161,7 @@ What was not measured is `null`, never `0`. `coverage` says how much of a span a
 | `missed_scrapes` | Prometheus lacks scrapes of the node. Restarts go on meanwhile and count in the next hour that has a scrape. |
 | `unknown_start`, `reset` | The restarts already stood above zero when they were first seen, or went back. That balance is in no number. |
 | `pending` | The hour has just begun. CPU takes up to five minutes. |
-| `timed_out`, `too_large`, `unavailable` | These numbers could not be read. The others stay. `processes.reasons` has the reason too. |
+| `timed_out`, `too_large`, `unavailable` | These numbers could not be read. The others stay. Beside a number, only how much it covers could not be read. `processes.reasons` has the reason too. |
 
 `sources.metrics` has the state of the whole answer, as on the [Dashboard](/api/insights/dashboard#what-is-not-known). It is `partial` while a Process is not measured, and `unavailable` with a reason when Metrics is off, not set up or does not answer. That includes a Metrics node whose `orbit-agent` is older than this read: update the agent there.
 
