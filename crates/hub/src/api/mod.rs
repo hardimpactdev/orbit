@@ -18,6 +18,7 @@ mod hub_releases;
 mod release_pipelines;
 mod release_storage;
 pub use orbit_hub_projects::api::ci_inventory;
+pub use orbit_hub_projects::api::ci_jobs;
 pub use orbit_hub_projects::api::github;
 pub use orbit_hub_projects::api::github_oauth;
 pub use orbit_hub_projects::api::github_token;
@@ -162,6 +163,7 @@ pub fn routes(route: &mut Router) {
             github::routes(route);
             github_oauth::routes(route);
             ci_inventory::routes(route);
+            ci_jobs::routes(route);
             github_token::routes(route);
             pull_requests::routes(route);
             scaleset::routes(route);

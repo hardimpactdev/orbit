@@ -355,6 +355,7 @@ fn job(
     let done = completed_at.is_some();
     adb::Job {
         job_id,
+        name: Some(format!("job {job_id}")),
         labels: vec!["orbit-linux".into()],
         status: if done {
             adb::Status::Completed
@@ -620,17 +621,21 @@ async fn organizations_and_repositories_list_runners_with_isolated_failures(app:
 
     let ok = by_account["acme-ok"];
     assert_eq!(ok["installation_id"], 11);
-    let runners = ok["runners"].as_array().unwrap();
+    let mut runners = ok["runners"].as_array().unwrap().clone();
+    for runner in &mut runners {
+        let since = runner.as_object_mut().unwrap().remove("since").unwrap();
+        assert_eq!(since, ok["observed_at"], "first seen in this read");
+    }
     assert_eq!(runners.len(), 101, "both pages are read");
     assert_eq!(
         runners[1],
         json!({"id": 2, "name": "ci-sabre-2", "os": "linux", "status": "online", "busy": true,
-            "ephemeral": false, "runner_group_id": 1, "labels": ["self-hosted", "orbit-linux"]})
+            "ephemeral": false, "runner_group_id": 1, "labels": ["self-hosted", "orbit-linux"], "node": null})
     );
     assert_eq!(
         runners[100],
         json!({"id": 101, "name": "ci-ephemeral", "os": "macOS", "status": "offline", "busy": false,
-            "ephemeral": false, "runner_group_id": null, "labels": ["orbit-macos"]})
+            "ephemeral": false, "runner_group_id": null, "labels": ["orbit-macos"], "node": null})
     );
 
     let repositories = data["repositories"].as_array().unwrap();
@@ -691,6 +696,82 @@ async fn organizations_and_repositories_list_runners_with_isolated_failures(app:
         "{:?}",
         &received(&s.github_api)[calls.len()..]
     );
+}
+
+/// What the Hub knew before stays: since when a runner is in its state, and when a listing was last good.
+#[laravel::test(app = with_github)]
+async fn a_runner_says_since_when_and_where_and_a_refusal_when_it_was_last_read(app: Application) {
+    use db::ci_runners::{self, Listed, Seen};
+
+    let s = state(&app).await;
+    store_app(TEST_KEY).await;
+    store_installations().await;
+    seed_sqlite().await;
+    let seen = |id: i64, status: &str| Seen {
+        id,
+        name: format!("before-{id}"),
+        labels: vec![],
+        status: status.into(),
+    };
+    let earlier = Utc::now() - TimeDelta::hours(5);
+    let before = [seen(1, "online"), seen(2, "offline"), seen(500, "online")];
+    for installation in [11, 14, 13] {
+        ci_runners::record(Listed::Organization(installation), &before, true, earlier)
+            .await
+            .unwrap();
+    }
+    // The Scale Set registered this runner for its node.
+    db::sql("UPDATE ci_scaleset_proofs SET runner_name = 'ci-sabre-7' WHERE phase = 'quarantined'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+
+    let body = inventory(&s).await;
+    let organizations = body["data"]["organizations"].as_array().unwrap();
+    let of = |account: &str| {
+        let mut all = organizations.iter();
+        all.find(|one| one["account"] == account).unwrap()
+    };
+    let ok = of("acme-ok");
+    let runners = ok["runners"].as_array().unwrap();
+    assert_eq!(runners[0]["name"], "ci-sabre-1", "renamed");
+    assert_eq!(runners[0]["since"], json!(earlier));
+    assert_eq!(runners[1]["since"], ok["observed_at"], "online again");
+    assert_eq!(runners[100]["status"], "offline");
+    let known = ci_runners::known().await.unwrap();
+    let gone = known
+        .iter()
+        .find(|one| one.listed == Listed::Organization(11) && one.id == 500);
+    assert!(!gone.unwrap().registered);
+
+    // Refused or not asked: no runner is told, and none is offline or gone.
+    for (account, status) in [
+        ("acme-limited", "rate_limited"),
+        ("acme-suspended", "suspended"),
+    ] {
+        let one = of(account);
+        assert_eq!(one["status"], status);
+        assert_eq!(one["observed_at"], json!(earlier), "{account}");
+        assert_eq!(one["runners"], json!([]));
+    }
+    assert_eq!(of("acme-forbidden")["observed_at"], Value::Null);
+    let kept = known
+        .iter()
+        .filter(|one| one.listed == Listed::Organization(14));
+    assert!(
+        kept.clone()
+            .all(|one| one.registered && one.since == earlier)
+    );
+    assert_eq!(kept.count(), 3);
+
+    let listed = &body["data"]["repositories"][0]["runners"][0];
+    assert_eq!(listed["name"], "ci-sabre-7");
+    assert_eq!(listed["node"], "sabre");
+    assert_eq!(runners[6]["name"], "ci-sabre-7");
+    assert_eq!(runners[6]["node"], Value::Null, "another organization's");
+    let jobs = body["data"]["actions"]["jobs"].as_array().unwrap();
+    assert!(jobs.iter().all(|job| job["name"].is_string()));
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -836,6 +917,7 @@ async fn a_suspended_installation_s_repositories_are_not_read(app: Application) 
     let body = inventory(&s).await;
     let repository = &body["data"]["repositories"][0];
     assert_eq!(repository["status"], "ok");
+    assert!(repository["observed_at"].is_string());
     let asked = received(&s.github_api).len();
     assert!(asked > 0);
 
@@ -846,7 +928,7 @@ async fn a_suspended_installation_s_repositories_are_not_read(app: Application) 
         data["repositories"],
         json!([{
             "repository": "hardimpactdev/orbit", "repository_id": ORBIT, "installation_id": REPO_INSTALLATION,
-            "status": "suspended", "error_code": null, "runners": [],
+            "status": "suspended", "error_code": null, "observed_at": repository["observed_at"], "runners": [],
         }]),
         "neither GitHub nor the cached listing is used"
     );

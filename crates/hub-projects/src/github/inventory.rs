@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt};
 use laravel::http::client::reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -92,13 +92,19 @@ pub struct Runner {
 pub struct RunnerRead {
     pub status: ReadStatus,
     pub runners: Vec<Runner>,
+    /// Whether these are all there are. A target with more than [`PAGES`] pages has others.
+    pub whole: bool,
+    /// When GitHub answered.
+    pub read_at: DateTime<Utc>,
 }
 
 impl RunnerRead {
-    fn failed(status: ReadStatus) -> Self {
+    pub(crate) fn failed(status: ReadStatus) -> Self {
         Self {
             status,
             runners: Vec::new(),
+            whole: false,
+            read_at: Utc::now(),
         }
     }
 }
@@ -184,9 +190,11 @@ impl Cache {
             return read.clone();
         }
         let read = match list(api, credentials, target).await {
-            Ok(runners) => RunnerRead {
+            Ok((runners, whole)) => RunnerRead {
                 status: ReadStatus::Ok,
                 runners,
+                whole,
+                read_at: Utc::now(),
             },
             Err(status) => RunnerRead::failed(status),
         };
@@ -233,7 +241,7 @@ async fn list(
     api: &str,
     credentials: &Credentials,
     target: &Target,
-) -> Result<Vec<Runner>, ReadStatus> {
+) -> Result<(Vec<Runner>, bool), ReadStatus> {
     let (installation_id, path) = match target {
         Target::Organization {
             installation_id,
@@ -259,6 +267,7 @@ async fn list(
     let token = mint(api, credentials, installation_id, target).await?;
     let mut runners = Vec::new();
     let mut seen = HashSet::new();
+    let mut whole = false;
     for page in 1..=PAGES {
         let answer = send(
             request(Method::GET, api, &path)
@@ -286,10 +295,11 @@ async fn list(
             }
         }
         if !full {
+            whole = true;
             break;
         }
     }
-    Ok(runners)
+    Ok((runners, whole))
 }
 
 /// A token for one listing, accepted only when GitHub grants exactly the read asked for (and `metadata: read`) for

@@ -9,14 +9,17 @@
 //! - `scalesets`: the non-cleaned Linux Scale Set proofs and native macOS Scale Sets and assignments in SQLite.
 //! - `actions`: the observed Actions sources and their active and recent jobs in SQLite.
 //!
+//! Each listing GitHub answers is kept in SQLite as far as it says since when each runner is online or offline
+//! ([`db::ci_runners`]), so one that fails later can still name the time of the last good read.
+//!
 //! The GitHub listings run [`inventory::CONCURRENCY`] at a time under one [`GITHUB_DEADLINE`], so a stalled GitHub
 //! never costs the stored inventory. One organization or repository GitHub refuses carries its own status and never
 //! fails the read. Without a GitHub
 //! App the read still answers the SQLite parts. No token, JWT, session, order or JIT configuration is in the answer.
-//! The read starts no Operation and writes nothing; it is separate from Tasks' `ci:runners`.
+//! The read starts no Operation and writes nothing else; it is separate from Tasks' `ci:runners`.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{HashMap, HashSet},
     time::Duration,
 };
 
@@ -26,14 +29,24 @@ use axum::{
 };
 use chrono::Utc;
 use laravel::container::Inject;
-use orbit_hub_core::db::{self, actions as adb, scaleset as sdb, scaleset_macos as mdb};
-use orbit_proto::scaleset::{APPROVED_REPOSITORY, APPROVED_REPOSITORY_ID};
+use orbit_extension::{Host, ci_places::CiPlaces};
+use orbit_hub_core::db::{
+    self, actions as adb,
+    ci_runners::{self, Listed, Seen},
+    scaleset as sdb, scaleset_macos as mdb,
+};
 use serde_json::{Value, json};
 
-use super::{ApiResult, data};
+use super::{
+    ApiResult,
+    ci_jobs::view,
+    ci_machines::{Place, Registration, node_of},
+    ci_repositories::repository_names,
+    data,
+};
 use crate::AppState;
 use crate::github::{
-    Credentials, Repository,
+    Credentials,
     actions::observe::WINDOW,
     inventory::{self, ReadStatus, RunnerRead, Target},
 };
@@ -81,7 +94,7 @@ async fn show(state: Inject<AppState>) -> ApiResult<Response> {
             .map(|i| i.id)
             .collect();
         // Each listing, with the target to read, or none for a suspended installation GitHub is not asked about.
-        let mut listings: Vec<(Value, Option<Target>)> = Vec::new();
+        let mut listings: Vec<(Value, Listed, Option<Target>)> = Vec::new();
         for installation in installations
             .iter()
             .filter(|i| i.account_type == db::github::OwnerType::Organization)
@@ -92,7 +105,7 @@ async fn show(state: Inject<AppState>) -> ApiResult<Response> {
             });
             let entry =
                 json!({"account": installation.account, "installation_id": installation.id});
-            listings.push((entry, target));
+            listings.push((entry, Listed::Organization(installation.id), target));
         }
         let organization_count = listings.len();
         for source in &sources {
@@ -110,29 +123,68 @@ async fn show(state: Inject<AppState>) -> ApiResult<Response> {
                 "repository_id": source.repository_id,
                 "installation_id": source.installation_id,
             });
-            listings.push((entry, target));
+            listings.push((entry, Listed::Repository(source.repository_id), target));
         }
 
         let credentials = Credentials::new(app.identity.app_id, app.private_key.into_inner());
-        let targets: Vec<Target> = listings.iter().filter_map(|(_, t)| t.clone()).collect();
+        let targets: Vec<Target> = listings.iter().filter_map(|(.., t)| t.clone()).collect();
         let deadline = tokio::time::Instant::now() + GITHUB_DEADLINE;
         let mut reads = inventory::runners_all(&state.github_api, &credentials, &targets, deadline)
             .await
             .into_iter();
-        for (index, (mut entry, target)) in listings.into_iter().enumerate() {
+        let mut answers = Vec::with_capacity(listings.len());
+        for (entry, listed, target) in listings {
+            let failed = RunnerRead::failed;
             let read = match target {
-                Some(_) => reads.next().unwrap_or(RunnerRead {
-                    status: ReadStatus::Unavailable,
-                    runners: Vec::new(),
-                }),
-                None => RunnerRead {
-                    status: ReadStatus::Suspended,
-                    runners: Vec::new(),
-                },
+                Some(_) => reads
+                    .next()
+                    .unwrap_or_else(|| failed(ReadStatus::Unavailable)),
+                None => failed(ReadStatus::Suspended),
             };
+            if read.status == ReadStatus::Ok {
+                let seen: Vec<Seen> = read.runners.iter().map(seen).collect();
+                ci_runners::record(listed, &seen, read.whole, read.read_at).await?;
+            }
+            answers.push((entry, listed, read));
+        }
+
+        let answered = ci_runners::answered().await?;
+        let since: HashMap<_, _> = ci_runners::known()
+            .await?
+            .into_iter()
+            .map(|one| ((one.listed, one.id), (one.status, one.since)))
+            .collect();
+        let machines = ci_runners::machines().await?;
+        let registrations = registrations(&proofs, &assignments).await?;
+        for (index, (mut entry, listed, read)) in answers.into_iter().enumerate() {
+            let place = match listed {
+                Listed::Organization(_) => entry["account"].as_str().map(Place::Organization),
+                Listed::Repository(_) => entry["repository"].as_str().map(Place::Repository),
+            };
+            let runners: Vec<Value> = read
+                .runners
+                .iter()
+                .map(|runner| {
+                    let mut shown = json!(runner);
+                    // A newer listing can have been kept meanwhile. Its time is not that of this state.
+                    let state = since.get(&(listed, runner.id));
+                    let state = state.filter(|(status, _)| *status == runner.status);
+                    shown["since"] = json!(state.map(|(_, since)| since));
+                    shown["node"] = json!(place.and_then(|place| node_of(
+                        &runner.name,
+                        &runner.labels,
+                        &runner.os,
+                        place,
+                        &registrations,
+                        &machines,
+                    )));
+                    shown
+                })
+                .collect();
             entry["status"] = json!(read.status);
             entry["error_code"] = json!(read.status.error_code());
-            entry["runners"] = json!(read.runners);
+            entry["observed_at"] = json!(answered.get(&listed));
+            entry["runners"] = json!(runners);
             if index < organization_count {
                 organizations.push(entry);
             } else {
@@ -212,28 +264,7 @@ async fn show(state: Inject<AppState>) -> ApiResult<Response> {
         .collect();
     let action_jobs: Vec<Value> = jobs
         .iter()
-        .map(|j| {
-            json!({
-                "repository_id": j.repository_id,
-                "repository": names.get(&j.repository_id),
-                "run_id": j.run_id,
-                "run_attempt": j.run_attempt,
-                "job_id": j.job_id,
-                "workflow": j.workflow,
-                "head_sha": j.head_sha,
-                "event": j.event,
-                "pull_request": j.pull_request,
-                "labels": j.labels,
-                "status": j.status.as_str(),
-                "conclusion": j.conclusion,
-                "runner_id": j.runner_id,
-                "runner_name": j.runner_name,
-                "created_at": j.created_at,
-                "started_at": j.started_at,
-                "completed_at": j.completed_at,
-                "read_at": j.read_at,
-            })
-        })
+        .map(|job| view(job, names.get(&job.repository_id).map(String::as_str)))
         .collect();
 
     Ok((
@@ -256,6 +287,61 @@ async fn show(state: Inject<AppState>) -> ApiResult<Response> {
         })),
     )
         .into_response())
+}
+
+fn seen(runner: &inventory::Runner) -> Seen {
+    Seen {
+        id: runner.id,
+        name: runner.name.clone(),
+        labels: runner.labels.clone(),
+        status: runner.status.clone(),
+    }
+}
+
+/// The runners that Orbit registered itself: those of the Scale Sets, and those in the runner places of Tasks.
+async fn registrations(
+    proofs: &[sdb::ProofSummary],
+    assignments: &[mdb::AssignmentSummary],
+) -> ApiResult<Vec<Registration>> {
+    let proofs = proofs.iter().map(|one| {
+        (
+            &one.runner_name,
+            &one.repository,
+            &one.organization,
+            &one.node,
+        )
+    });
+    let assignments = assignments.iter().map(|one| {
+        (
+            &one.runner_name,
+            &one.repository,
+            &one.organization,
+            &one.node,
+        )
+    });
+    let mut all: Vec<Registration> = proofs
+        .chain(assignments)
+        .filter_map(|(runner, repository, organization, node)| {
+            Some(Registration {
+                runner: runner.clone()?,
+                repository: repository.clone(),
+                organization: Some(organization.clone()),
+                node: node.clone(),
+            })
+        })
+        .collect();
+    // Without Tasks nobody has a runner place.
+    if let Ok(places) = laravel::resolve::<dyn CiPlaces>().await {
+        let host = laravel::resolve::<dyn Host>().await?;
+        let placed = places.runners(&*host).await?.into_iter();
+        all.extend(placed.map(|one| Registration {
+            runner: one.name,
+            repository: one.repository,
+            organization: None,
+            node: one.node,
+        }));
+    }
+    Ok(all)
 }
 
 /// The longest quarantine reason answered, in characters; a longer one is cut and ends in `…`.
@@ -315,21 +401,6 @@ fn identifier_like(word: &str) -> bool {
     });
     let dotted = word.len() >= 20 && word.matches('.').count() >= 2;
     hyphenated_uuid || long_hex || dotted
-}
-
-/// The `owner/name` of each repository ID the Hub knows: the approved Orbit repository, then each Scale Set
-/// record's repository. A name that is not a plain `owner/name` is left out.
-fn repository_names<'a>(
-    recorded: impl IntoIterator<Item = (i64, &'a str)>,
-) -> BTreeMap<i64, String> {
-    let mut names = BTreeMap::from([(APPROVED_REPOSITORY_ID, APPROVED_REPOSITORY.to_owned())]);
-    for (id, repository) in recorded {
-        if id > 0 && !repository.starts_with("github.com/") && Repository::parse(repository).is_ok()
-        {
-            names.entry(id).or_insert_with(|| repository.to_owned());
-        }
-    }
-    names
 }
 
 #[cfg(test)]

@@ -1,0 +1,102 @@
+{
+  "data": {
+    "generated_at": "2027-01-01T10:42:05Z",
+    "github_app_configured": true,
+    "organizations": [
+      {
+        "account": "acme",
+        "installation_id": 77,
+        "status": "rate_limited",
+        "error_code": "github.rate_limited",
+        "observed_at": "2027-01-01T10:05:12Z",
+        "runners": []
+      }
+    ],
+    "repositories": [
+      {
+        "repository": "acme/shop",
+        "repository_id": 9001,
+        "installation_id": 77,
+        "status": "ok",
+        "error_code": null,
+        "observed_at": "2027-01-01T10:42:04Z",
+        "runners": [
+          {
+            "os": "linux",
+            "status": "online",
+            "busy": true,
+            "ephemeral": false,
+            "runner_group_id": 1,
+            "id": 31,
+            "name": "orbit-linux-beast-1",
+            "labels": ["self-hosted", "Linux", "X64", "orbit-linux"],
+            "since": "2026-12-29T07:15:30Z",
+            "node": "beast"
+          },
+          {
+            "os": "linux",
+            "status": "offline",
+            "busy": false,
+            "ephemeral": false,
+            "runner_group_id": 1,
+            "id": 24,
+            "name": "sabre",
+            "labels": ["self-hosted", "Linux", "X64", "orbit-linux"],
+            "since": "2027-01-01T08:02:11Z",
+            "node": "sabre"
+          },
+          {
+            "os": "linux",
+            "status": "online",
+            "busy": false,
+            "ephemeral": false,
+            "runner_group_id": 1,
+            "id": 40,
+            "name": "builder",
+            "labels": ["self-hosted", "Linux", "X64"],
+            "since": "2027-01-01T09:30:00Z",
+            "node": null
+          }
+        ]
+      }
+    ],
+    "scalesets": {"linux_proofs": [], "macos_sets": [], "macos_assignments": []},
+    "actions": {
+      "window_hours": 24,
+      "sources": [
+        {
+          "repository_id": 9001,
+          "installation_id": 77,
+          "repository": "acme/shop",
+          "state": "rate_limited",
+          "last_reconciled_at": "2027-01-01T10:05:12Z",
+          "active_attempts": 1,
+          "last_refusal_code": "github.rate_limited"
+        }
+      ],
+      "jobs": [
+        {
+          "repository_id": 9001,
+          "repository": "acme/shop",
+          "run_id": 7001,
+          "run_attempt": 1,
+          "job_id": 90412,
+          "name": "rust (hub)",
+          "workflow": "CI",
+          "head_sha": "0123456789abcdef0123456789abcdef01234567",
+          "event": "pull_request",
+          "pull_request": 264,
+          "labels": ["orbit-linux"],
+          "status": "queued",
+          "conclusion": null,
+          "runner_id": null,
+          "runner_name": null,
+          "created_at": "2027-01-01T10:03:40Z",
+          "started_at": null,
+          "completed_at": null,
+          "read_at": "2027-01-01T10:05:12Z"
+        }
+      ]
+    }
+  }
+}
