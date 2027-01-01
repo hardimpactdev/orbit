@@ -1058,8 +1058,17 @@ async fn a_destroyed_group_before_its_dequeue_holds_the_head_until_the_reason_ar
 
         // A second queue cycle of the same head, again destroyed before its dequeue: the earlier `QUEUE_CLEARED` no
         // longer applies, so the head waits for this cycle's reason and is never queued in between.
-        github.lock().unwrap().queued.retain(|&pr| pr != 63);
-        deliver_signed(&s, "merge_group", &destroyed(63)).await;
+        let group2 = "5555555555555555555555555555555555555555";
+        {
+            let mut gh = github.lock().unwrap();
+            gh.queued.retain(|&pr| pr != 63);
+            gh.commits.insert(group2, vec![failure("lint")]);
+        }
+        let destroyed_cycle2 = json!({"action": "destroyed", "reason": "dequeued", "merge_group": {
+            "head_ref": "refs/heads/gh-readonly-queue/main/pr-63-0123",
+            "base_ref": "refs/heads/main", "head_sha": group2
+        }});
+        deliver_signed(&s, "merge_group", &destroyed_cycle2).await;
         rounds_settled(&app, &[tasks[2]]).await;
         assert_eq!(enqueues(63), 1);
         assert_eq!(
@@ -1078,7 +1087,7 @@ async fn a_destroyed_group_before_its_dequeue_holds_the_head_until_the_reason_ar
             work[0]["brief"]
                 .as_str()
                 .unwrap()
-                .contains(&format!("CI failed on merge queue group {GROUP}")),
+                .contains(&format!("CI failed on merge queue group {group2}")),
             "{work:?}"
         );
     })
@@ -4751,6 +4760,161 @@ async fn newly_failing_unrelated_check_does_not_falsely_release_main_red_hold() 
     .await;
 }
 
+#[tokio::test]
+async fn queue_reentry_during_eviction_ci_never_withdraws_or_records_a_retry() {
+    use tokio::sync::Notify;
+    for delivery in [false, true] {
+        let github = MockGitHub::default();
+        let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+        app.scope(async || {
+            let s = state(&app).await;
+            let task = feedback_group(&s, &github).await[0].0;
+            evict(&s, false).await;
+            let (started, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            {
+                let mut gh = github.lock().unwrap();
+                gh.actions.clear();
+                gh.commits.insert(GROUP, vec![failure("lint")]);
+                gh.pause_checks = Some((started.clone(), resume.clone()));
+            }
+            let destroyed = json!({"action":"destroyed", "reason":"dequeued", "merge_group":{
+                "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main","head_sha":GROUP}});
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(deliver_signed(&s, "merge_group", &destroyed), async {
+                    started.notified().await;
+                    github.lock().unwrap().queued.push(61);
+                    if delivery {
+                        let event = json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
+                        deliver_signed(&s, "pull_request", &event).await;
+                    }
+                    resume.notify_one();
+                });
+            }).await.unwrap();
+            crate::extensions::settle_background().await;
+            assert!(github.lock().unwrap().queued.contains(&61));
+            assert!(repairs(&s, task).await.is_empty());
+            let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            assert_eq!(shown["data"]["needs_attention"], false, "{shown}");
+            assert_eq!(db::sql("SELECT count(*) FROM task_ci_retries WHERE task_id = ?1")
+                .unwrap().bind(task).scalar::<i64>().await.unwrap(), Some(0));
+        }).await;
+    }
+}
+
+#[tokio::test]
+async fn delayed_old_merge_group_destruction_cannot_replace_newer_eviction_group() {
+    let group2 = "5555555555555555555555555555555555555555";
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = feedback_group(&s, &github).await[0].0;
+        // Cycle 0: PR 61 is queued and checks_requested saw GROUP, then dequeue arrived while GROUP destruction was delayed.
+        github.lock().unwrap().queued.push(61);
+        let requested_g1 = json!({"action":"checks_requested", "merge_group":{
+            "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main",
+            "head_sha":GROUP,"head_commit":{"timestamp":"2026-12-31T18:00:00Z"}}});
+        deliver_signed(&s, "merge_group", &requested_g1).await;
+        rounds_settled(&app, &[task]).await;
+        github.lock().unwrap().queued.clear();
+        evict(&s, false).await;
+        rounds_settled(&app, &[task]).await;
+        // Manual re-entry clears cycle 0, retires GROUP, and advances queue_cycle.
+        github.lock().unwrap().queued.push(61);
+        let enqueued =
+            json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
+        accepted(&s, "pull_request", &enqueued, "ignored").await;
+        rounds_settled(&app, &[task]).await;
+        // Cycle 1: evicted again bare before group2's destruction arrives.
+        github.lock().unwrap().queued.clear();
+        evict(&s, false).await;
+        rounds_settled(&app, &[task]).await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions.clear();
+            gh.commits
+                .insert(group2, vec![("lint", "completed", Some("success"))]);
+            gh.commits.insert(GROUP, vec![failure("lint")]);
+        }
+
+        // Delayed cycle-0 destruction for retired GROUP arrives BEFORE group2:
+        // must be rejected without setting Veto::Now or triggering an immediate bare fix-up round.
+        let destroyed_g1 = json!({"action":"destroyed", "reason":"dequeued", "merge_group":{
+            "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main",
+            "head_sha":GROUP,"head_commit":{"timestamp":"2026-12-31T18:00:00Z"}}});
+        deliver_signed(&s, "merge_group", &destroyed_g1).await;
+        rounds_settled(&app, &[task]).await;
+        assert!(
+            repairs(&s, task).await.is_empty(),
+            "rejected retired group destruction must not trigger an immediate bare eviction round"
+        );
+
+        // Now cycle 1's real group2 destruction arrives and is recorded cleanly.
+        let destroyed_g2 = json!({"action":"destroyed", "reason":"dequeued", "merge_group":{
+            "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main",
+            "head_sha":group2,"head_commit":{"timestamp":"2026-12-31T18:05:00Z"}}});
+        deliver_signed(&s, "merge_group", &destroyed_g2).await;
+        rounds_settled(&app, &[task]).await;
+        // Another replay of GROUP after group2 still cannot overwrite group2.
+        deliver_signed(&s, "merge_group", &destroyed_g1).await;
+        rounds_settled(&app, &[task]).await;
+
+        let stored = db::sql(
+            "SELECT dequeued_group_sha, queue_cycle FROM task_pull_state WHERE pull_request = 61",
+        )
+        .unwrap()
+        .select_one()
+        .await
+        .unwrap()
+        .unwrap();
+        let stored_group: Option<String> = stored.try_get(0).unwrap();
+        let stored_cycle: i64 = stored.try_get(1).unwrap();
+        assert_eq!(stored_group.as_deref(), Some(group2));
+        assert_eq!(stored_cycle, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn paused_bare_eviction_does_not_act_after_reentry_and_second_bare_eviction() {
+    use tokio::sync::Notify;
+
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = feedback_group(&s, &github).await[0].0;
+        // Cycle 0: bare CI eviction (no destroyed group recorded).
+        evict(&s, false).await;
+        let (started, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        github.lock().unwrap().pause_checks = Some((started.clone(), resume.clone()));
+
+        // Start a tick that reads cycle 0's bare eviction and pauses during CI read.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(tick(), async {
+                started.notified().await;
+                // Re-enter (advances queue_cycle to 1) while paused, then evict again bare on cycle 1.
+                github.lock().unwrap().queued.push(61);
+                let enqueued =
+                    json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
+                deliver_signed(&s, "pull_request", &enqueued).await;
+                github.lock().unwrap().queued.clear();
+                evict(&s, false).await;
+                resume.notify_one();
+            });
+        })
+        .await
+        .unwrap();
+        crate::extensions::settle_background().await;
+        // Cycle 0's paused bare eviction must not have recorded a fix-up round for cycle 1.
+        assert!(
+            repairs(&s, task).await.is_empty(),
+            "stale bare eviction from cycle 0 must not act on cycle 1"
+        );
+    })
+    .await;
+}
+
 /// A merge-queue eviction caused by an unrelated file (such as another PR ahead in the merge queue)
 /// goes through the same attribution path as PR checks: it flags `check_failed` attention without
 /// redrafting, revoking approval, or waking the implementer, and subsequent ticks do not flap it
@@ -4803,6 +4967,16 @@ async fn a_merge_group_eviction_from_an_unrelated_failure_flags_attention_withou
             after["data"]["attention"]["reason"], "check_failed",
             "{after}"
         );
+        assert!(repairs(&s, task).await.is_empty());
+
+        // Once GitHub actually queues this same head again, the old group's question is obsolete.
+        github.lock().unwrap().queued.push(61);
+        let event = json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
+        deliver_signed(&s, "pull_request", &event).await;
+        crate::extensions::settle_background().await;
+        let (_, queued) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(queued["data"]["needs_attention"], false, "{queued}");
+        assert!(github.lock().unwrap().queued.contains(&61));
         assert!(repairs(&s, task).await.is_empty());
     })
     .await;

@@ -852,8 +852,9 @@ impl<'a> Queue<'a> {
     /// Asks the node what it holds now. Every number it names is taken from then on, also one that only it remembers.
     async fn ask(&self) -> Result<Report, JobError> {
         let report = call(self.state, self.node, &FirewallList {}).await?;
-        let put_back = report.switch.as_ref().map(|switch| switch.candidate);
-        let named = [report.applied, put_back].into_iter().flatten();
+        let switched = report.switch.as_ref().map(|switch| switch.candidate);
+        let retired = report.retirement.as_ref().map(|told| told.candidate);
+        let named = [report.applied, switched, retired].into_iter().flatten();
         if let Some(highest) = named.max_by_key(|named| named.revision) {
             fdb::raise_highest(self.node, highest)
                 .await

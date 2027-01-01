@@ -51,6 +51,8 @@ pub(super) struct MessageDispatch {
     pub(super) title_seed: Option<String>,
     /// A wake the server queued (`{ source, outcome, summary }`): shown as a notice.
     pub(super) notification: Option<Value>,
+    /// The originating provider thread and the specific buffer offered for replay.
+    pub(super) provider_continuation: Option<Value>,
     /// Internal only. An Orbit task or terminal PR wake survives an unread steer.
     #[serde(default)]
     pub(super) active_wake: bool,
@@ -370,6 +372,16 @@ pub(super) fn is_non_human(command: &Value) -> bool {
 }
 
 pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
+    dispatch(tx, command, false)
+}
+
+/// A steer left in the outbox cannot start a turn during startup, even if its
+/// target finished just before shutdown. Keep this policy internal to recovery.
+pub(crate) fn queue_recovered_steer(tx: &mut Tx<'_>, command: Value) -> Outcome {
+    dispatch(tx, command, true)
+}
+
+fn dispatch(tx: &mut Tx<'_>, command: Value, recovering_steer: bool) -> Outcome {
     let thread = live_thread(tx, command["threadId"].as_str().unwrap_or_default())?;
     // Only a person's message starts work in a settled thread, and it stays settled. Checked
     // in the write that admits the message, so a settle after the caller read the thread counts.
@@ -422,6 +434,9 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
         }
     }
     let orbit_wake = crate::orbit_tasks::wake_event(&command)?;
+    if super::queue::stale_continuation(&command, &thread) {
+        return Ok(vec![]);
+    }
     let buffered = super::queue::is_buffered_provider_notification(&command);
     let mut c: MessageDispatch = decode(command)?;
     c.active_wake |= orbit_wake.is_some();
@@ -447,23 +462,30 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     {
         return Err(CommandError::ThreadArchived(refusal));
     }
-    // Both a late decline and end-of-turn recovery dispatch the same message again.
-    if c.steer_follow_up_of_run_id.is_some()
-        && crate::orbit_tasks::stale_wake(tx, &c.thread_id, &c.message_id)?
-    {
-        return Ok(vec![]);
-    }
-    // A steer fallback cannot create a second live or completed follow-up for the same
-    // `(source run, message)` pair (e.g. if `end_run` and a late steer decline race). A
-    // cancelled follow-up stays out of the way so a re-promoted steer can still fall back.
-    if let Some(source) = c.steer_follow_up_of_run_id.as_deref()
-        && tx.entities(&c.thread_id, "runs")?.iter().any(|run| {
-            run["status"] != "cancelled"
-                && run["steerFollowUpOfRunId"].as_str() == Some(source)
-                && run["userMessageId"].as_str() == Some(c.message_id.as_str())
-        })
-    {
-        return Ok(vec![]);
+    // A late decline and turn completion may race for the same attempt. Recovery
+    // must also respect a delivery already rebound to another run.
+    if let Some(source) = c.steer_follow_up_of_run_id.as_deref() {
+        let delivered = tx
+            .entities_where(&c.thread_id, "runs", "userMessageId", &c.message_id)?
+            .iter()
+            .any(|run| {
+                run["status"] != "cancelled"
+                    && (recovering_steer || run["steerFollowUpOfRunId"].as_str() == Some(source))
+            });
+        if delivered || crate::orbit_tasks::stale_wake(tx, &c.thread_id, &c.message_id)? {
+            return Ok(vec![]);
+        }
+        if let Some(message) = tx
+            .entity(&c.thread_id, "messages", &c.message_id)?
+            .filter(crate::pull_requests::is_watch_wake)
+        {
+            let Some(current) = crate::pull_requests::for_delivery(tx, &c.thread_id, message)?
+            else {
+                return Ok(vec![]);
+            };
+            c.text = current["text"].as_str().unwrap_or_default().to_owned();
+            c.notification = Some(current["notification"].clone());
+        }
     }
     let fresh = c.fresh_context == Some(true);
     if fresh {
@@ -555,14 +577,20 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
         .to_owned();
     let goal = native_goal(tx, &c.text, !c.attachments.is_empty(), &instance)?;
     // A late rejection must respect a hold even if the queue was empty when the run ended.
-    let hold_follow_up = match c.steer_follow_up_of_run_id.as_deref() {
-        Some(source) => {
-            thread_stopped_after_run_start(tx, &c.thread_id, source)?
-                || (!buffered
-                    && super::run::failed_run_holds_follow_up(tx, &c.thread_id, source, &instance)?)
-        }
-        None => false,
-    };
+    let hold_follow_up = recovering_steer
+        || match c.steer_follow_up_of_run_id.as_deref() {
+            Some(source) => {
+                thread_stopped_after_run_start(tx, &c.thread_id, source)?
+                    || (!buffered
+                        && super::run::failed_run_holds_follow_up(
+                            tx,
+                            &c.thread_id,
+                            Some(source),
+                            &instance,
+                        )?)
+            }
+            None => false,
+        };
     let (delivery, interrupt) = if hold_follow_up {
         (Delivery::Queue { first: true }, None)
     } else {
@@ -757,16 +785,14 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
             }
             None => false,
         };
-    let held = worktree_missing
-        || hold_follow_up
-        || (queued
-            && !wake_skips_hold
+    let queue_held = queued
             && !spoken
             // Without the call it would have started past the held ones.
             && !tx.voice_call_withholds(&c.thread_id)
             && queued_runs(tx, &c.thread_id)?
                 .iter()
-                .any(|r| r["queueHeld"] == true));
+                .any(|r| r["queueHeld"] == true);
+    let held = worktree_missing || hold_follow_up || (queue_held && !wake_skips_hold);
     let mut run = json!({
         "id": run_id,
         "threadId": c.thread_id,
@@ -797,6 +823,12 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     });
     if held {
         run["queueHeld"] = json!(true);
+    } else if buffered
+        && c.provider_continuation.is_some()
+        && (queue_held
+            || super::run::failed_run_holds_follow_up(tx, &c.thread_id, None, &instance)?)
+    {
+        run["replayOnly"] = json!(true);
     }
     if let Some(strategy) = &preparation {
         run["workspacePreparation"] = strategy.clone();
@@ -1030,6 +1062,9 @@ fn message_metadata(message: &mut Value, c: &MessageDispatch) {
     }
     if let Some(notification) = &c.notification {
         message["notification"] = notification.clone();
+        if let Some(origin) = &c.provider_continuation {
+            message["providerContinuation"] = origin.clone();
+        }
     }
     if let Some(sender) = &c.sender_thread_id {
         message["senderThreadId"] = json!(sender);

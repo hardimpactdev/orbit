@@ -1,6 +1,6 @@
 //! A profile registration taking over a reserved web panel's place: what loads, the menu and
-//! shortcuts, host replacement on profile updates, route controls on the Linked items and Pull
-//! request tabs, entry routes, WebMCP tools and saved layouts.
+//! shortcuts, host replacement on profile updates, route controls on the Linked items and Mission
+//! Control tabs, entry routes, WebMCP tools and saved layouts.
 
 use conn_state::{PanelSurface, RightPanelTab};
 use gpui_kit::test::TestWindowExt as _;
@@ -9,8 +9,7 @@ use serde_json::{Value, json};
 
 use crate::app::ConnMacApp;
 use crate::panels::addons::{
-    LINKED_ITEMS_ADDON_ID, MCP_ADDON_ID, MISSION_CONTROL_ADDON_ID, PULL_REQUEST_ADDON_ID,
-    RESERVED_PANEL_IDS,
+    LINKED_ITEMS_ADDON_ID, MCP_ADDON_ID, MISSION_CONTROL_ADDON_ID, RESERVED_PANEL_IDS,
 };
 use crate::panels::web_panel::WebPanelHost;
 
@@ -23,7 +22,12 @@ const MISSION_CONTROL_URL: &str = "https://mission-control.orbit.test/";
 fn linked_tab() -> RightPanelTab {
     RightPanelTab::Addon(LINKED_ITEMS_ADDON_ID.to_owned())
 }
-const PR_URL: &str = "https://pull-requests.orbit.test/";
+
+/// The Mission Control tab: an ordinary profile panel that also shows pull requests.
+fn mission_control_tab() -> RightPanelTab {
+    RightPanelTab::Addon(MISSION_CONTROL_ADDON_ID.to_owned())
+}
+
 const MCP_URL: &str = "https://mcp.orbit.test/";
 
 /// An empty local panels folder. The app bundle ships no web panels: each reserved id's place
@@ -620,7 +624,7 @@ async fn a_profile_update_replaces_every_linked_items_host_and_stops_its_bridge(
 }
 
 #[gpui_kit::test]
-fn linked_items_and_pull_request_tabs_show_working_route_controls_for_a_registration(
+fn linked_items_and_mission_control_tabs_show_working_route_controls_for_a_registration(
     cx: &mut TestAppContext,
 ) {
     let _staged = stage();
@@ -628,7 +632,7 @@ fn linked_items_and_pull_request_tabs_show_working_route_controls_for_a_registra
     let live_edit = "http://127.0.0.1:5173/";
     let rows = |linked_preview: Option<&str>, pr_preview: Option<&str>| {
         let mut linked = row(LINKED_ITEMS_ADDON_ID, LINKED_URL);
-        let mut pr = row(PULL_REQUEST_ADDON_ID, PR_URL);
+        let mut pr = row(MISSION_CONTROL_ADDON_ID, MISSION_CONTROL_URL);
         if let Some(preview) = linked_preview {
             linked["previewUrl"] = json!(preview);
         }
@@ -639,8 +643,8 @@ fn linked_items_and_pull_request_tabs_show_working_route_controls_for_a_registra
     };
     let switcher = |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).route_switcher_for_test(cx));
 
-    // Unregistered Linked items and Pull request places load nothing: no route controls on either tab.
-    for tab in [linked_tab(), RightPanelTab::PullRequests] {
+    // Unregistered Linked items and Mission Control places load nothing: no route controls on either tab.
+    for tab in [linked_tab(), mission_control_tab()] {
         select(cx, &app, tab.clone());
         render_frames(cx, window);
         assert_eq!(switcher(cx), None, "{tab:?}: unregistered");
@@ -650,7 +654,11 @@ fn linked_items_and_pull_request_tabs_show_working_route_controls_for_a_registra
     apply_profile(cx, &app, window, version, rows(None, None));
     for (tab, id, url) in [
         (linked_tab(), LINKED_ITEMS_ADDON_ID, LINKED_URL),
-        (RightPanelTab::PullRequests, PULL_REQUEST_ADDON_ID, PR_URL),
+        (
+            mission_control_tab(),
+            MISSION_CONTROL_ADDON_ID,
+            MISSION_CONTROL_URL,
+        ),
     ] {
         select(cx, &app, tab.clone());
         render_frames(cx, window);
@@ -729,10 +737,10 @@ fn linked_items_and_pull_request_tabs_show_working_route_controls_for_a_registra
         cx.read(|cx| assert_eq!(reset.read(cx).reloads_for_test(), 1, "{tab:?}"));
     }
 
-    // Removing the rows leaves both places unavailable with a Retry, without route controls.
+    // Removing the rows leaves both places unavailable, without route controls.
     version += 1;
     apply_profile(cx, &app, window, version, json!([]));
-    for tab in [linked_tab(), RightPanelTab::PullRequests] {
+    for tab in [linked_tab(), mission_control_tab()] {
         select(cx, &app, tab.clone());
         render_frames(cx, window);
         assert_eq!(switcher(cx), None, "{tab:?}");
@@ -740,9 +748,7 @@ fn linked_items_and_pull_request_tabs_show_working_route_controls_for_a_registra
 }
 
 #[gpui_kit::test]
-fn entry_routes_reach_mission_control_and_the_registered_pull_request_panel(
-    cx: &mut TestAppContext,
-) {
+fn entry_routes_reach_mission_control(cx: &mut TestAppContext) {
     let _staged = stage();
     let (window, app) = mount(cx);
     apply_profile(
@@ -750,10 +756,7 @@ fn entry_routes_reach_mission_control_and_the_registered_pull_request_panel(
         &app,
         window,
         2,
-        json!([
-            row(MISSION_CONTROL_ADDON_ID, MISSION_CONTROL_URL),
-            row(PULL_REQUEST_ADDON_ID, PR_URL)
-        ]),
+        json!([row(MISSION_CONTROL_ADDON_ID, MISSION_CONTROL_URL)]),
     );
 
     // A task link (`orbit://task/<id>`) opens the task in Mission Control, as a chat card does. A page that has not reported its tools
@@ -782,30 +785,46 @@ fn entry_routes_reach_mission_control_and_the_registered_pull_request_panel(
         );
     });
 
-    // Both linked pull request and inbox open inside the unified PullRequests tab.
-    let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
-    for (inbox, tab, tool) in [
-        (false, RightPanelTab::PullRequests, "open_pull_request"),
-        (true, RightPanelTab::PullRequests, "open_inbox"),
-    ] {
-        cx.update(|cx| {
-            right_panel.update(cx, |panel, cx| {
-                panel.handle_pr_host_action_for_test(inbox, cx)
-            });
-        });
-        render_frames(cx, window);
-        let pr = shown_host(cx, &app, PULL_REQUEST_ADDON_ID).expect("Pull request page");
-        assert!(resting(cx, &pr).starts_with(PR_URL));
+    // A page's request for a pull request, and one for their list, reach the same page.
+    use crate::panels::web_panel::{HostActionAnswer, WebPanelEvent};
+    let asked = |cx: &mut TestAppContext, tool: &str| {
         cx.read(|cx| {
-            assert_eq!(right_panel.read(cx).tab(), tab);
-            assert!(
-                pr.read(cx)
-                    .invoked_tools_for_test()
-                    .iter()
-                    .any(|invoked| invoked == tool),
-                "{tool}"
-            );
-        });
+            let tools = mission_control.read(cx).invoked_tools_for_test();
+            tools.iter().filter(|invoked| *invoked == tool).count()
+        })
+    };
+    let before = asked(cx, "orbit_inspect");
+    select(cx, &app, RightPanelTab::Files);
+    let (answer, _outcome) = HostActionAnswer::channel();
+    for (event, tool, times) in [
+        (
+            WebPanelEvent::OpenPullRequest {
+                host: "github.com".to_owned(),
+                repository: "acme/app".to_owned(),
+                number: 7,
+                answer,
+            },
+            "orbit_inspect",
+            before + 1,
+        ),
+        (
+            WebPanelEvent::HostAction(
+                conn_panel_browser::web_host_bridge::HostPanelAction::OpenPullRequestsInbox,
+            ),
+            "orbit_navigate",
+            1,
+        ),
+    ] {
+        cx.update(|cx| mission_control.update(cx, |_, cx| cx.emit(event)));
+        render_frames(cx, window);
+        cx.executor()
+            .advance_clock(crate::panels::web_panel::PAGE_LOAD_WAIT_TIMEOUT);
+        cx.run_until_parked();
+        assert_eq!(asked(cx, tool), times, "{tool}");
+        let tab = cx.read(|cx| app.read(cx).layout().right_panel_tab.clone());
+        assert_eq!(tab, mission_control_tab(), "{tool}");
+        let now = shown_host(cx, &app, MISSION_CONTROL_ADDON_ID).expect("its page");
+        assert_eq!(now.entity_id(), mission_control.entity_id(), "{tool}");
     }
 }
 

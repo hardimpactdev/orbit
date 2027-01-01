@@ -124,7 +124,7 @@ pub(super) async fn installation_with_slug(
     credentials: &Credentials,
     repository: &Repository,
 ) -> std::result::Result<(i64, Option<String>), TokenError> {
-    let jwt = credentials.jwt()?;
+    let jwt = credentials.jwt().await?;
     let response = send_for_token(
         request(
             client::reqwest::Method::GET,
@@ -174,7 +174,7 @@ pub(super) async fn mint_read_token(
     repository: &Repository,
     permissions: &[&str],
 ) -> std::result::Result<String, TokenError> {
-    let jwt = credentials.jwt()?;
+    let jwt = credentials.jwt().await?;
     let grants: serde_json::Map<String, Value> = permissions
         .iter()
         .map(|name| ((*name).to_owned(), json!("read")))

@@ -1037,6 +1037,56 @@ fn a_recovered_page_keeps_its_live_route(cx: &mut TestAppContext) {
     });
 }
 
+/// A page an update carries over stays where it is, though its panel was saved at another route.
+#[gpui_kit::test]
+fn a_page_an_update_carries_over_stays_where_it_is(cx: &mut TestAppContext) {
+    let snapshot = left_session(cx, remote_panel(), "env:a", None);
+    let session = snapshot.session_id;
+    let service = AutoService::new();
+    service.leave_running(vec![snapshot]);
+    let (_dir, ledger) = ledger_for(Some(&service), &[("env:a\u{1f}orbit", session)]);
+    install(cx, &service, Some(ledger));
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    let live = hosts[0].read_with(cx, |host, _| format!("{}#/nodes", host.target_url));
+    hosts[0].update(cx, |host, cx| {
+        host.follow_route("/#/tasks", cx);
+        let page = record(7, 3);
+        host.take_over(
+            page.incarnation.expect("a host"),
+            conn_web_proto::PageId(1),
+            cx,
+        );
+        let mut page = page;
+        page.url.clone_from(&live);
+        host.surface_event_for_test(&SurfaceEvent::Reattached(page), cx);
+        assert_eq!(host.current_url(), live, "it goes to no saved route");
+        assert_eq!(host.route, None, "and not later either");
+        assert_eq!(host.session_id(), Some(session), "with the session it had");
+    });
+}
+
+/// A new copy that was started long before an update takes over read the ledger then. What the old
+/// copy recorded since counts: a panel opened meanwhile keeps its session and page.
+#[gpui_kit::test]
+fn a_panel_opened_since_the_new_copy_started_keeps_its_session(cx: &mut TestAppContext) {
+    let snapshot = left_session(cx, remote_panel(), "env:a", None);
+    let session = snapshot.session_id;
+    let service = AutoService::new();
+    service.leave_running(vec![snapshot]);
+    let (_dir, path) = ledger_for(Some(&service), &[]);
+    install(cx, &service, Some(path.clone()));
+    let mut ledger = ledger_on_disk(&path);
+    ledger
+        .sessions
+        .insert("env:a\u{1f}orbit".to_owned(), session);
+    ledger.save(&path).expect("saved");
+    cx.update(crate::panel_session::PanelSessions::reload_ledger);
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    cx.run_until_parked();
+    assert_eq!(session_of(&hosts[0], cx), session);
+    assert_eq!(creates(&service), 0, "no new session");
+}
+
 #[gpui_kit::test]
 fn a_recovered_page_that_navigated_or_failed_while_detached_revokes_nodes_and_resets_webmcp(
     cx: &mut TestAppContext,
@@ -1941,6 +1991,232 @@ fn answers_go_only_to_the_connection_their_request_came_on(cx: &mut TestAppConte
         replies(&service)
     );
     assert_eq!(session_of(&hosts[0], cx), session, "reattached in place");
+}
+
+/// What the next Conn learns of typed text: that there is some, from the first key until the page's
+/// next document, and also when it was typed after that Conn had read the ledger.
+#[gpui_kit::test]
+fn the_ledger_says_which_page_holds_typed_text(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("a folder");
+    let path = dir.path().join("panel-sessions.json");
+    let service = AutoService::new();
+    install(cx, &service, Some(path.clone()));
+    let (_window, hosts) = mount(
+        cx,
+        vec![
+            (remote_panel(), context("env:a")),
+            (remote_panel(), context("env:b")),
+        ],
+    );
+    let session = session_of(&hosts[0], cx);
+    let key = hosts[0].read_with(cx, |host, _| host.owner_panel_key().to_owned());
+    let event = |cx: &mut TestAppContext, event: SurfaceEvent| {
+        hosts[0].update(cx, |host, cx| host.surface_event_for_test(&event, cx));
+    };
+    event(cx, SurfaceEvent::UserInput { typed: false });
+    assert!(ledger_on_disk(&path).typed.is_empty(), "a click is no text");
+    event(cx, SurfaceEvent::UserInput { typed: true });
+    assert!(
+        ledger_on_disk(&path).typed.iter().eq([&session]),
+        "one page"
+    );
+    let url = "https://panel.test/next".to_owned();
+    event(cx, SurfaceEvent::PageLoaded { url });
+    assert!(ledger_on_disk(&path).typed.is_empty(), "a new document");
+
+    // The next Conn reads the ledger, and connects only once this one is gone.
+    let next = AutoService::new();
+    next.leave_running(vec![service.session(session).expect("it lives")]);
+    let mut ledger = ledger_on_disk(&path);
+    ledger.service = Some(next.identity());
+    ledger.save(&path).expect("saved");
+    install(cx, &next, Some(path.clone()));
+    let holds = |cx: &mut TestAppContext| {
+        cx.update(|cx| crate::panel_session::PanelSessions::holds_text(&key, cx))
+    };
+    assert!(!holds(cx));
+    ledger.typed.insert(session);
+    ledger.save(&path).expect("saved");
+    crate::panel_session::ServiceTransport::recover(&*next);
+    cx.run_until_parked();
+    assert!(holds(cx), "what was typed last counts");
+    cx.update(|cx| crate::panel_session::PanelSessions::forget_session(session, cx));
+    assert!(!holds(cx));
+    assert!(
+        ledger_on_disk(&path).typed.is_empty(),
+        "it goes with its session"
+    );
+}
+
+/// A bridged panel has no page, only a placeholder, until the service made its session. A call or a
+/// wait made then lasts until the real page is there, shown or hidden, and the page is made for it.
+#[gpui_kit::test]
+fn a_call_made_before_the_session_waits_for_the_page(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    for hidden in [false, true] {
+        let service = AutoService::new();
+        service.set_manual(true);
+        install(cx, &service, None);
+        cx.update(|cx| cx.set_global(TestPageHost(|_| panic!("no page to reclaim"))));
+        let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+        let host = &hosts[0];
+        let (mut tools, mut loaded, mut call) = host.update(cx, |host, cx| {
+            assert!(host.session.is_none(), "still asked for");
+            host.set_visible(!hidden, cx);
+            host.make_page_for_agent(cx);
+            (
+                host.wait_for_tools(PAGE_LOAD_WAIT_TIMEOUT, cx),
+                host.wait_for_load(PAGE_LOAD_WAIT_TIMEOUT, cx),
+                host.invoke_tool_with(
+                    "ping",
+                    json!({}),
+                    TOOL_CALL_TIMEOUT,
+                    ToolCallContextScope::Any,
+                    cx,
+                ),
+            )
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        assert!(tools.try_recv().is_err() && loaded.try_recv().is_err());
+        assert!(call.try_recv().is_err(), "hidden: {hidden}: it waits");
+        assert!(host.read_with(cx, |host, cx| host.is_loading(cx)));
+
+        service.set_manual(false);
+        service.release_held();
+        cx.run_until_parked();
+        host.read_with(cx, |host, cx| {
+            assert!(host.page_loaded, "hidden: {hidden}: its page was made");
+            assert_eq!(host.surface.read(cx).is_visible(), !hidden);
+        });
+        assert!(loaded.try_recv().is_ok());
+        let began = std::time::Instant::now();
+        let answer = loop {
+            cx.run_until_parked();
+            if let Ok(answer) = call.try_recv() {
+                break answer;
+            }
+            assert!(began.elapsed() < Duration::from_secs(5), "no answer");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(answer, Ok(json!(true)), "hidden: {hidden}");
+    }
+}
+
+/// No session comes, as the service cannot start. Whoever waits hears that at once, and the next
+/// load asks for a session again.
+#[gpui_kit::test]
+fn a_session_that_cannot_open_ends_the_wait_and_is_asked_for_again(cx: &mut TestAppContext) {
+    let service = AutoService::new();
+    service.set_connect_fails(true);
+    service.hold_connect();
+    install(cx, &service, None);
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    let host = &hosts[0];
+    let (mut loaded, mut call) = host.update(cx, |host, cx| {
+        (
+            host.wait_for_load(PAGE_LOAD_WAIT_TIMEOUT, cx),
+            host.invoke_tool_with(
+                "ping",
+                json!({}),
+                TOOL_CALL_TIMEOUT,
+                ToolCallContextScope::Any,
+                cx,
+            ),
+        )
+    });
+    cx.run_until_parked();
+    assert!(loaded.try_recv().is_err() && call.try_recv().is_err());
+    service.release_connect();
+    cx.run_until_parked();
+    assert!(loaded.try_recv().is_ok(), "nothing more to wait for");
+    let error = call.try_recv().expect("answered").expect_err("no page");
+    assert!(error.contains("unavailable"), "{error}");
+    host.read_with(cx, |host, cx| {
+        assert!(!host.is_loading(cx) && host.page_needs_load());
+    });
+    service.set_connect_fails(false);
+    host.update(cx, |host, cx| host.reload(cx));
+    cx.run_until_parked();
+    assert!(host.read_with(cx, |host, _| host.session.is_some()));
+}
+
+/// A session an earlier Conn left without a page, or whose page cannot be taken over, gets a new page.
+/// Its first address is where the tab was left, whatever that Conn recorded of typed text: no document
+/// is there that could hold any.
+#[gpui_kit::test]
+fn a_new_page_of_an_earlier_session_opens_where_its_tab_is(cx: &mut TestAppContext) {
+    use conn_web::host_runtime::ReattachError;
+
+    const ROUTE: &str = "/#/pull-requests/github.com/acme/app/7";
+    // Whether the session had a page, had text typed in it, still fits the panel, and is hidden.
+    for (has_page, typed, fits, hidden) in [
+        (false, false, true, false),
+        (false, false, true, true),
+        (false, true, true, false),
+        (true, false, true, false),
+        (true, false, true, true),
+        (true, true, true, false),
+        (true, true, false, false),
+    ] {
+        let case = format!("page: {has_page}, typed: {typed}, fits: {fits}, hidden: {hidden}");
+        let changed = (!fits).then(|| "another host".to_owned());
+        let mut snapshot = left_session(cx, remote_panel(), "env:a", changed);
+        let session = snapshot.session_id;
+        if !has_page {
+            snapshot.config.cef_page_id = None;
+            snapshot.config.cef_host_incarnation = None;
+        }
+        let service = AutoService::new();
+        service.leave_running(vec![snapshot]);
+        let (_dir, path) = ledger_for(Some(&service), &[("env:a\u{1f}orbit", session)]);
+        if typed {
+            let mut ledger = ledger_on_disk(&path);
+            record_typed(&mut ledger, session);
+            ledger.save(&path).expect("saved");
+        }
+        service.set_manual(true);
+        install(cx, &service, Some(path));
+        cx.update(|cx| cx.set_global(TestPageHost(|_| Err(ReattachError::UnknownPage))));
+        let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+        let host = &hosts[0];
+        let loads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = loads.clone();
+        cx.update(|cx| {
+            cx.subscribe(host, move |host, event: &WebPanelEvent, cx| {
+                if matches!(event, WebPanelEvent::PageChanged) {
+                    seen.borrow_mut().push(host.read(cx).current_url());
+                }
+            })
+            .detach();
+        });
+        host.update(cx, |host, cx| {
+            host.set_visible(!hidden, cx);
+            host.follow_route(ROUTE, cx);
+        });
+        service.set_manual(false);
+        service.release_held();
+        cx.run_until_parked();
+        host.update(cx, |host, cx| {
+            assert_eq!(host.session_id() == Some(session), fits, "{case}");
+            // As its first layout does, once it shows.
+            host.set_visible(true, cx);
+            host.make_page_for_agent(cx);
+        });
+        cx.run_until_parked();
+        let there = format!("https://orbit-panel.test{ROUTE}");
+        assert_eq!(loads.borrow().first(), Some(&there), "{case}");
+        host.read_with(cx, |host, _| {
+            assert!(host.page_loaded, "{case}");
+            assert_eq!(host.current_url(), there, "{case}");
+            assert!(!host.has_unsaved_work(), "{case}");
+        });
+    }
+}
+
+fn record_typed(ledger: &mut crate::panel_service::SessionLedger, session: BridgeSessionId) {
+    ledger.typed.insert(session);
 }
 
 /// A reload starts a new document wherever the page is, and that document gets the bridge. Going

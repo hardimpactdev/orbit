@@ -174,7 +174,7 @@ def panel_steps(panels: list[str]) -> list[Step]:
 TYPESCRIPT = "contracts/typescript"
 # The lane's Bun: the panels lane installs this pin (conn-checks.yml `bun-version-file`), and the
 # TypeScript contract runs there. A pin of its own, once it declares one, must be the same Bun.
-LANE_BUN = "apps/gpui/panels/pull-request"
+LANE_BUN = "apps/gpui/panels/linked-items"
 
 
 def typescript_bun_pin() -> str:
@@ -1386,13 +1386,17 @@ AGENT_BUS_PROOF_SUITES = {
         "a_new_connection_and_another_hub_are_new_generations",
         "only_its_own_notices_are_changes_and_a_refusal_keeps_its_code", package="orbit-ai-forwarder"),
     "agent calls and logs": BusSuite(
-        ("executor::calls::", "executor::logs::", "executor::database::", "executor::bus::"),
+        ("executor::calls::", "executor::logs::", "executor::database::", "executor::bus::",
+         "executor::hub_switch::bus_tests::"),
         ("executor::calls::tests::the_real_handler_answers_a_request_from_the_bus_and_opens_no_bad_log",
          "executor::logs::controller::tests::a_stream_of_its_own_follows_a_log_and_says_when_it_went_away",
          "executor::logs::controller::tests::a_dropped_stream_ends_its_source_and_a_node_serves_only_so_many",
          "executor::database::object_tests::an_object_is_received_over_the_bus_chunk_by_chunk",
          "executor::database::object_tests::a_dump_is_read_over_the_bus_for_an_import",
-         "executor::bus::tests::progress_goes_over_the_bus_in_order_and_never_holds_up_the_order"),
+         "executor::bus::tests::progress_goes_over_the_bus_in_order_and_never_holds_up_the_order",
+         "executor::hub_switch::bus_tests::hub_switch_vpn_and_broker_orders_mean_the_same_over_each_transport",
+         "executor::hub_switch::bus_tests::hub_switch_confirmation_needs_the_hub_and_the_prepared_step_and_counts_once",
+         "executor::hub_switch::bus_tests::hub_switch_rolls_back_at_the_deadline_with_both_ways_gone"),
         target=AGENT_BINARY),
     "agent settings": BusSuite(
         ("egress_policy::", "observer::websocket_apps::", "ai_forwarder::", "github_credentials::", "wake::"),

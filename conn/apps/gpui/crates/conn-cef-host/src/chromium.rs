@@ -86,7 +86,13 @@
 //! and Chromium's current frame rate included), and reports the native windows
 //! the process created or showed (`ConnHost.nativeWindows`), and reports a page's DevTools bridge
 //! and its last Inspect (`ConnHost.devtools`), and reports the page's CDP gate and its last seal
-//! (`ConnHost.credentialLock`). A credential-locked page refuses every hook.
+//! (`ConnHost.credentialLock`), and makes Chromium's own teardown outlast its emergency deadline
+//! (`ConnHost.slowTeardown`, [`SLOW_TEARDOWN`]). A credential-locked page refuses every hook.
+//!
+//! - **Teardown.** Chromium's 10 second teardown watchdog, which ends the process with status 2,
+//!   is off in the host (`conn-web`'s `browser_switches`): a busy machine alone can need longer,
+//!   and the exit would cut the profile's last writes short. [`TEARDOWN_LIMIT`] bounds a teardown
+//!   that hangs.
 
 use crate::backend::{
     ArmedScript, BackendError, BackendEvent, FillReport, FillSpec, PageBackend, PageSpec, Ticket,
@@ -113,7 +119,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 mod favicon;
@@ -125,6 +131,13 @@ const PROFILE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum time [`CefBackend::shutdown`] pumps while views close.
 const CLOSE_GRACE: Duration = Duration::from_millis(1500);
 const CLOSE_PUMP_INTERVAL: Duration = Duration::from_millis(5);
+/// The longest Chromium's teardown may take before the host counts it as hung and aborts, so an
+/// unattended host never keeps its locks for good. Far past any slow teardown: the process ends
+/// abnormally (`SIGABRT`), never as a clean exit.
+pub const TEARDOWN_LIMIT: Duration = Duration::from_secs(60);
+/// How long `ConnHost.slowTeardown` holds the teardown: past the 10 seconds after which
+/// Chromium's own watchdog would end the process.
+pub const SLOW_TEARDOWN: Duration = Duration::from_secs(12);
 /// The private CDP domain of the test hooks.
 const HOOK_DOMAIN: &str = "ConnHost.";
 /// How long an Inspect waits for the frontend to become ready.
@@ -498,6 +511,8 @@ pub struct CefBackend {
     isolated: HashMap<Ticket, IsolatedRun>,
     next_commit: u64,
     test_hooks: bool,
+    /// The test hooks asked for a teardown of at least [`SLOW_TEARDOWN`].
+    slow_teardown: bool,
     /// Pages whose script dispatch the test hooks paused.
     paused: std::collections::BTreeSet<PageId>,
     held: Vec<Dispatch>,
@@ -564,6 +579,28 @@ fn shutdown_close_wait<T>(
         }
         sleep(CLOSE_PUMP_INTERVAL.min(deadline.saturating_duration_since(now())));
     }
+}
+
+/// Runs `work` here; if it takes longer than `limit`, runs `expired` on another thread meanwhile.
+fn bounded<T>(
+    limit: Duration,
+    work: impl FnOnce() -> T,
+    expired: impl FnOnce() + Send + 'static,
+) -> T {
+    let (done, finished) = mpsc::channel::<()>();
+    let watch = std::thread::Builder::new()
+        .name("conn-cef-host-teardown".into())
+        .spawn(move || {
+            if finished.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+                expired();
+            }
+        });
+    if let Err(err) = watch {
+        eprintln!("conn-cef-host: the teardown runs without a limit: {err}");
+    }
+    let out = work();
+    drop(done);
+    out
 }
 
 /// The profile `page` runs in: an ephemeral one is the page's own, keyed by its id.
@@ -853,6 +890,7 @@ impl CefBackend {
             isolated: HashMap::new(),
             next_commit: 0,
             test_hooks: options.test_hooks,
+            slow_teardown: false,
             paused: std::collections::BTreeSet::new(),
             held: Vec::new(),
             devtools: BTreeMap::new(),
@@ -875,7 +913,7 @@ impl CefBackend {
 
     /// Closes every view, pumps while they go, and shuts Chromium down, which writes every
     /// profile to disk and then releases the browser profile's lock: when this returns another
-    /// host may start on the same profile.
+    /// host may start on the same profile. A teardown past [`TEARDOWN_LIMIT`] aborts the process.
     pub fn shutdown(self, log: &HostLog) {
         let runtime = WebRuntime::global();
         log.line(format_args!(
@@ -898,7 +936,21 @@ impl CefBackend {
             "cef_shutdown_begin live={}",
             runtime.live_browser_count()
         ));
-        runtime.shutdown_pumped();
+        if self.slow_teardown && !runtime.hold_shutdown(SLOW_TEARDOWN) {
+            log.line(format_args!("slow_teardown_refused"));
+        }
+        let hung = log.clone();
+        bounded(
+            TEARDOWN_LIMIT,
+            || runtime.shutdown_pumped(),
+            move || {
+                hung.line(format_args!(
+                    "cef_shutdown_hung limit_s={}",
+                    TEARDOWN_LIMIT.as_secs()
+                ));
+                std::process::abort();
+            },
+        );
         let locked = runtime.holds_profile_lock();
         log.line(format_args!("cef_shutdown_end profile_locked={locked}"));
         if locked {
@@ -987,6 +1039,10 @@ impl CefBackend {
                 CdpOutcome::Ok {
                     result: json!({ "dispatched": count }),
                 }
+            }
+            "ConnHost.slowTeardown" => {
+                self.slow_teardown = true;
+                CdpOutcome::Ok { result: json!({}) }
             }
             "ConnHost.nativeWindows" => {
                 let seen = conn_web::native_windows::counts();
@@ -2725,6 +2781,31 @@ mod tests {
     use super::*;
     use conn_web_proto::{NetworkRule, PanelNetworkPolicy};
     use std::cell::Cell;
+
+    #[test]
+    fn bounded_work_expires_only_past_its_limit() {
+        let (tx, expired) = mpsc::channel();
+        let late = tx.clone();
+        let out = bounded(
+            Duration::from_millis(1),
+            // Returns only once the limit passed.
+            || expired.recv_timeout(Duration::from_secs(30)),
+            move || late.send("expired").expect("send"),
+        );
+        assert_eq!(out, Ok("expired"), "work past its limit is reported");
+
+        let out = bounded(
+            Duration::from_secs(3600),
+            || 7,
+            move || tx.send("expired").expect("send"),
+        );
+        assert_eq!(out, 7);
+        assert_eq!(
+            expired.recv_timeout(Duration::from_secs(30)),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "finished work ends its watch at once, unreported"
+        );
+    }
 
     #[test]
     fn shutdown_close_wait_skips_pumping_when_already_closed() {

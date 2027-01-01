@@ -31,6 +31,7 @@ mod links;
 mod peers;
 pub mod ports;
 mod remote_tasks;
+mod selection;
 mod sessions;
 pub mod snapshot;
 mod time;
@@ -45,10 +46,11 @@ pub use filings::{
 };
 pub use peers::{LinkInfo, PeerCall, PeerFailure, PeerLimits, PeerSender, Peers};
 pub use ports::{
-    AnnotationViewer, AnnotationsPort, ClaimCheck, PanelPortError, PanelsPort,
-    ScheduledTaskRunOutcome, ScheduledTaskUpsertError, ScheduledTasksPort, SecretPermit,
-    SecretsPort, TestLoginsPort,
+    AnnotationViewer, AnnotationsPort, ClaimCheck, MacPanels, OpenPanels, PanelGroupReply,
+    PanelPortError, PanelsPort, ScheduledTaskRunOutcome, ScheduledTaskUpsertError,
+    ScheduledTasksPort, SecretPermit, SecretsPort, SilentMac, TestLoginsPort,
 };
+pub use selection::{SelectionResolutionError, resolve_model_selection};
 pub use tools::devices::DeviceCommandError;
 pub use transport::Reply;
 pub use worktrees::WorktreeConfig;

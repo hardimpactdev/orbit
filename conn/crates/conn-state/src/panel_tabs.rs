@@ -8,12 +8,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::OrbitDocumentRef;
 use crate::layout::{
-    BrowserTabId, PULL_REQUEST_ADDON_ID, PanelSurface, RETIRED_TASKS_ADDON_ID,
+    BrowserTabId, MISSION_CONTROL_ADDON_ID, PanelSurface, RETIRED_TASKS_ADDON_ID,
     RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab,
 };
 use crate::thread_tabs::{
     Destination, EnvironmentId, Tab, TabId, TabKind, ThreadId, ThreadTabs, Title,
-    merge_thread_tabs, random_tab_id,
+    merge_thread_tabs, random_tab_id, translate_retired_tabs,
 };
 
 /// The right panel's open tabs and the active one.
@@ -87,7 +87,7 @@ fn next_terminal_request() -> u64 {
 }
 
 /// FNV-1a: a tab's identity must not change with the build that computes it.
-fn stable_hash(text: &str) -> u64 {
+pub(crate) fn stable_hash(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
@@ -105,8 +105,7 @@ pub struct ClosedTab {
 /// What [`RightPanelTabs::adopt`] changed that the caller must act on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AdoptedTabs {
-    /// Tabs that now point somewhere else ([`RightPanelTabs::destination`]), new ones included. The
-    /// Pull requests tab without a destination is at its inbox.
+    /// Tabs that now point somewhere else ([`RightPanelTabs::destination`]), new ones included.
     pub navigated: Vec<TabId>,
     /// Tabs whose title another device changed, new ones included.
     pub retitled: Vec<TabId>,
@@ -516,8 +515,7 @@ impl RightPanelTabs {
             }
             self.kept.retain(|id| *id != tab.id);
             let moved = known.as_ref().map(|(_, view)| &view.destination) != Some(&tab.destination);
-            let to_inbox = tab.kind == TabKind::PullRequests && known.is_some();
-            if moved && (tab.destination.is_some() || to_inbox) {
+            if moved && tab.destination.is_some() {
                 adopted.navigated.push(tab.id.clone());
             }
             if known.as_ref().map(|(_, view)| &view.title) != Some(&tab.title) {
@@ -592,7 +590,7 @@ fn panel_tab(kind: &TabKind) -> RightPanelTab {
         TabKind::Terminal => RightPanelTab::Terminal,
         TabKind::Browser => RightPanelTab::Browser,
         TabKind::Database => RightPanelTab::Database,
-        TabKind::PullRequests => RightPanelTab::PullRequests,
+        TabKind::PullRequests => RightPanelTab::Addon(MISSION_CONTROL_ADDON_ID.to_owned()),
         TabKind::Device => RightPanelTab::Device,
         TabKind::File => RightPanelTab::File,
         TabKind::Addon(id) => RightPanelTab::Addon(id.clone()),
@@ -724,38 +722,6 @@ impl ThreadPanels {
             tabs.activate(PanelSurface::Browser(id));
         });
         self.mark_open(owner);
-    }
-
-    /// Lets go of `surface`, a tab of thread `owner` that another device closed and that stayed for
-    /// its unsaved work. Tab `next` shows in its place, as it does on the other devices. Whether it
-    /// was such a tab.
-    pub fn release(
-        &mut self,
-        owner: &PanelOwner,
-        surface: &PanelSurface,
-        next: Option<&TabId>,
-        shown: &mut RightPanelTabs,
-    ) -> bool {
-        let Some(tabs) = self.tabs_mut(owner, shown) else {
-            return false;
-        };
-        let Some(at) = tabs
-            .index_of(surface)
-            .filter(|at| tabs.kept(&tabs.views[*at].id))
-        else {
-            return false;
-        };
-        let showed = tabs.active.as_ref() == Some(&tabs.views[at].id);
-        tabs.close_at(at);
-        if showed {
-            tabs.show_followed(next.filter(|id| tabs.index_of_id(id).is_some()));
-        }
-        if tabs.tabs.is_empty()
-            && let Some(panel) = self.parked.get_mut(owner)
-        {
-            panel.open = false;
-        }
-        true
     }
 
     /// Close a tab on a parked thread without selecting it.
@@ -1282,8 +1248,8 @@ fn deserialize_shared<'de, D: Deserializer<'de>>(de: D) -> Result<Option<ThreadT
     Ok(serde_json::from_value(value).ok())
 }
 
-/// Rewrites tabs older builds saved. A tab of a retired surface becomes its add-on or built-in, and
-/// joins that one's tab when both were open. Browser tabs never join, and neither do the bare file
+/// Rewrites tabs older builds saved. A tab of a retired surface becomes its add-on, and joins that
+/// one's tab when both were open, going where [`translate_retired_tabs`] says. Browser tabs never join, and neither do the bare file
 /// panels that stand for Orbit documents: each is a tab of its own, told apart by `shared`. A tab
 /// of the retired Tasks surface (`"tasks"` and `"addon:tasks-addon"`, both decoding as the retired
 /// Tasks add-on) is dropped: its board lives in the Mission Control add-on now, which the user
@@ -1291,24 +1257,26 @@ fn deserialize_shared<'de, D: Deserializer<'de>>(de: D) -> Result<Option<ThreadT
 /// first surviving tab when none precedes it), and none only when no tab survives.
 pub fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
     let retired_tasks = RightPanelTab::Addon(RETIRED_TASKS_ADDON_ID.to_owned());
-    let pull_request_addon = RightPanelTab::Addon(PULL_REQUEST_ADDON_ID.to_owned());
     for thread in &mut saved.threads {
+        if let Some((joined, id)) = thread.shared.as_mut().and_then(translate_retired_tabs) {
+            // A tab nobody used here stays so only when that held for all that joined.
+            let unused = joined.iter().all(|tab| thread.arrived.contains(tab));
+            thread.arrived.retain(|tab| !joined.contains(tab));
+            if unused {
+                thread.arrived.push(id);
+            }
+        }
         let old_active = thread.active;
         let mut new_active = None;
         // How many surviving tabs preceded the shown tab, when retirement dropped it.
         let mut dropped_active_after = None;
         let mut out = Vec::with_capacity(thread.tabs.len());
-        for (old_idx, mut surface) in thread.tabs.drain(..).enumerate() {
-            if let SavedSurface::Panel { ref mut tab } = surface {
-                if *tab == retired_tasks {
-                    if old_active == Some(old_idx) {
-                        dropped_active_after = Some(out.len());
-                    }
-                    continue;
+        for (old_idx, surface) in thread.tabs.drain(..).enumerate() {
+            if matches!(&surface, SavedSurface::Panel { tab } if *tab == retired_tasks) {
+                if old_active == Some(old_idx) {
+                    dropped_active_after = Some(out.len());
                 }
-                if *tab == pull_request_addon {
-                    *tab = RightPanelTab::PullRequests;
-                }
+                continue;
             }
             let stands_alone = matches!(
                 surface,
@@ -1426,6 +1394,8 @@ fn url_host(url: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     /// Owners on one environment, by thread id.
@@ -2108,7 +2078,10 @@ mod tests {
         for surface in RightPanelTab::MENU_ORDER
             .into_iter()
             .filter(|tab| *tab != RightPanelTab::Browser)
-            .chain([RightPanelTab::Addon("configured-later".into())])
+            .chain(
+                ["configured-later", MISSION_CONTROL_ADDON_ID]
+                    .map(|id| RightPanelTab::Addon(id.into())),
+            )
             .map(PanelSurface::Kind)
             .chain([
                 PanelSurface::File("src/main.rs".into()),
@@ -2132,8 +2105,8 @@ mod tests {
         assert!(tabs.navigate(&file, Destination::file("src/main.rs", Some(42))));
         assert!(!tabs.navigate(&file, Destination::file("src/lib.rs", None)));
         assert!(tabs.navigate(
-            &id("pull-requests"),
-            Destination::pull_request("github.com", "acme/app", 7)
+            &id("addon:orbit"),
+            Destination::route("/#/pull-requests/github.com/acme/app/7")
         ));
         assert!(tabs.navigate(&id("terminal"), Destination::terminal("term-1")));
         let addon = id("addon:configured-later");
@@ -2159,9 +2132,9 @@ mod tests {
                 "terminal",
                 "files",
                 "diff",
-                "pull-requests",
                 "device",
                 "addon:configured-later",
+                "addon:orbit",
                 "file",
                 "file",
                 "file",
@@ -2320,65 +2293,19 @@ mod tests {
         assert_eq!(addresses, [moved, secret]);
     }
 
-    /// A tab that stayed for its unsaved work goes once it may, shown or not. What shows on the other
-    /// devices shows then, not its neighbour. A tab that is open elsewhere is not let go.
-    #[test]
-    fn thread_tabs_release_a_kept_tab() {
-        let owner = PanelOwner::new("env", "t1");
-        let pulls = PanelSurface::Kind(RightPanelTab::PullRequests);
-        for parked in [false, true] {
-            let mut panels = ThreadPanels::default();
-            let mut shown = ThreadPanel::default();
-            panels.switch(Some(owner.clone()), &mut shown);
-            shown.open = true;
-            for tab in [
-                RightPanelTab::Files,
-                RightPanelTab::Diff,
-                RightPanelTab::PullRequests,
-            ] {
-                shown.tabs.activate(PanelSurface::Kind(tab));
-            }
-            let id = |tabs: &RightPanelTabs, tab| {
-                tabs.id_of(&PanelSurface::Kind(tab)).cloned().expect("open")
-            };
-            let files = id(&shown.tabs, RightPanelTab::Files);
-            let kept = id(&shown.tabs, RightPanelTab::PullRequests);
-            if parked {
-                panels.switch(Some(PanelOwner::new("env", "t2")), &mut shown);
-            }
-            assert!(!panels.release(&owner, &pulls, Some(&files), &mut shown.tabs));
-            let tabs = panels.tabs_mut(&owner, &mut shown.tabs).expect("a thread");
-            tabs.keep(&kept);
-            assert!(panels.release(&owner, &pulls, Some(&files), &mut shown.tabs));
-            let tabs = panels.tabs(&owner, &shown.tabs).expect("a thread");
-            assert_eq!(tabs.tabs().len(), 2);
-            assert_eq!(tabs.active_id(), Some(&files), "parked: {parked}");
-        }
-    }
-
-    /// Whether another device closes a tab at once or after it stayed for its work, a terminal that
-    /// shows in its place was not asked for here, even when an agent had prepared one that never
-    /// showed. Asking for it afterwards counts.
+    /// When another device closes the tab in front of it, a terminal that shows was not asked for
+    /// here, even when an agent had prepared one that never showed. Asking for it afterwards counts.
     #[test]
     fn thread_tabs_a_close_elsewhere_asks_for_no_terminal() {
         let owner = PanelOwner::new("env", "t1");
         let terminal = PanelSurface::Kind(RightPanelTab::Terminal);
-        let pulls = PanelSurface::Kind(RightPanelTab::PullRequests);
-        for (parked, stays, named) in [
-            (false, false, true),
-            (true, false, true),
-            (false, true, true),
-            (true, true, true),
-            // Without a selection from elsewhere the neighbour shows, which nobody chose either.
-            (false, true, false),
-            (true, true, false),
-        ] {
-            let case = format!("parked: {parked}, stays: {stays}, named: {named}");
+        for parked in [false, true] {
+            let case = format!("parked: {parked}");
             let mut panels = ThreadPanels::default();
             let mut shown = ThreadPanel::default();
             panels.switch(Some(PanelOwner::new("env", "t2")), &mut shown);
             panels.prepare(&owner, RightPanelTab::Terminal, &mut shown.tabs);
-            panels.prepare(&owner, RightPanelTab::PullRequests, &mut shown.tabs);
+            panels.prepare(&owner, RightPanelTab::Diff, &mut shown.tabs);
             if !parked {
                 panels.switch(Some(owner.clone()), &mut shown);
             }
@@ -2386,18 +2313,9 @@ mod tests {
             assert!(tabs.terminal_asked().is_some(), "prepared, never shown");
             let sent = tabs.share(&owner).expect("shared");
             let mut result = sent.clone();
-            result.closed = vec![result.tabs.pop().expect("the pull requests").id];
-            let id = result.tabs[0].id.clone();
-            result.selected = Some(id.clone());
-            panels.adopt(Some(&sent), &result, &mut shown.tabs, |surface| {
-                stays && *surface == pulls
-            });
-            if stays {
-                let tabs = panels.tabs(&owner, &shown.tabs).expect("a thread");
-                assert_eq!(tabs.active(), Some(&pulls), "{case}");
-                let next = named.then_some(&id);
-                assert!(panels.release(&owner, &pulls, next, &mut shown.tabs));
-            }
+            result.closed = vec![result.tabs.pop().expect("the Diff").id];
+            result.selected = Some(result.tabs[0].id.clone());
+            panels.adopt(Some(&sent), &result, &mut shown.tabs, |_| false);
             let tabs = panels.tabs_mut(&owner, &mut shown.tabs).expect("a thread");
             assert_eq!(tabs.tabs(), std::slice::from_ref(&terminal), "{case}");
             assert_eq!(tabs.active(), Some(&terminal), "{case}");
@@ -2491,6 +2409,225 @@ mod tests {
         let older = restart(older);
         assert_eq!(older.tabs(), [PanelSurface::File("src/main.rs".into())]);
         assert_eq!(older.active(), None);
+
+        // A build from before Mission Control showed pull requests saved its tab among them. It
+        // comes back once, on its pull request, and further restarts change nothing.
+        let json = legacy_file(
+            &["file", "pull-requests", "file", "file", "terminal"],
+            &json!([
+                {"id": "document:1", "kind": "file",
+                 "destination": {"type": "document", "project": "orbit", "entry": 1}},
+                {"id": "pull-requests", "kind": "pull-requests",
+                 "destination": {"type": "pullRequest", "host": "github.com",
+                                 "repository": "acme/app", "number": 7}},
+                {"id": "document:2", "kind": "file",
+                 "destination": {"type": "document", "project": "orbit", "entry": 2}},
+                {"id": "file:3", "kind": "file"},
+                {"id": "terminal", "kind": "terminal",
+                 "destination": {"type": "terminal", "terminalId": "term-1"}},
+            ]),
+            1,
+        );
+        let mut tabs = restart(SavedThreadPanels::from_json(&json).expect("this format"));
+        let mission_control =
+            PanelSurface::Kind(RightPanelTab::Addon(MISSION_CONTROL_ADDON_ID.to_owned()));
+        for round in 0..3 {
+            assert_eq!(
+                tabs.tabs(),
+                [
+                    document(1),
+                    mission_control.clone(),
+                    document(2),
+                    PanelSurface::Kind(RightPanelTab::File),
+                    PanelSurface::Kind(RightPanelTab::Terminal),
+                ],
+                "restart {round}"
+            );
+            assert_eq!(tabs.active(), Some(&mission_control), "restart {round}");
+            let id = tabs.id_of(&mission_control).expect("open");
+            assert_eq!(
+                tabs.destination(id),
+                Destination::route("/#/pull-requests/github.com/acme/app/7").as_ref()
+            );
+            let mut panels = ThreadPanels::default();
+            let mut shown = ThreadPanel::default();
+            panels.switch(Some(owner.clone()), &mut shown);
+            shown.tabs = tabs.clone();
+            let saved = panels.save(&shown, |_| None);
+            assert!(!saved.to_json().contains("pull-requests\""), "{round}");
+            tabs = restart(saved);
+        }
+    }
+
+    /// A saved file of an older build: thread `env:t1` with `kinds` as its tabs, `shared` as their
+    /// shared form and tab `active` showing.
+    fn legacy_file(kinds: &[&str], shared: &serde_json::Value, active: usize) -> String {
+        let tabs: Vec<_> = kinds
+            .iter()
+            .map(|kind| json!({"kind": "panel", "tab": kind}))
+            .collect();
+        json!({"version": 1, "threads": [{
+            "owner": PanelOwner::new("env", "t1"), "open": true, "tabs": tabs, "active": active,
+            "shared": {"environmentId": "env", "threadId": "t1", "tabs": shared,
+                       "selected": shared[active]["id"]},
+        }]})
+        .to_string()
+    }
+
+    /// Every form an older build saved a pull request tab in comes back as the one Mission Control
+    /// tab, on the pull request that showed. A task stays where it was while the pull request was
+    /// behind it, an inbox names nothing, and the tabs around it are untouched.
+    #[test]
+    fn legacy_pr_tab_restore() {
+        let pull = |kind: &str, number: u64| {
+            json!({"id": kind, "kind": kind, "destination": {"type": "pullRequest",
+                   "host": "github.com", "repository": "acme/app", "number": number}})
+        };
+        let files = json!({"id": "files", "kind": "files"});
+        let task = json!({"id": "addon:orbit", "kind": "addon:orbit",
+                          "destination": {"type": "route", "route": "/#/tasks/42"}});
+        let retired_addon = json!({"id": "addon:pull-request-addon",
+                                   "kind": "addon:pull-request-addon"});
+        let inbox = json!({"id": "pull-requests", "kind": "pull-requests"});
+        let nested = json!({"id": "pull-requests", "kind": "pull-requests",
+            "destination": {"type": "pullRequest", "host": "gitlab.com",
+                            "repository": "group/team/app", "number": 3}});
+        let seven = Some("/#/pull-requests/github.com/acme/app/7");
+        let tasks = Some("/#/tasks/42");
+        // The saved surfaces, their shared form, the tab that shows, and where it leads.
+        let cases = [
+            (
+                vec!["pull-requests", "files"],
+                json!([pull("pull-requests", 7), files]),
+                0,
+                seven,
+            ),
+            // The oldest build's name, which was never shared under it.
+            (
+                vec!["pull-request", "files"],
+                json!([pull("pull-requests", 7), files]),
+                1,
+                seven,
+            ),
+            (
+                vec!["addon:pull-request-addon", "files"],
+                json!([retired_addon, files]),
+                0,
+                None,
+            ),
+            (
+                vec!["pull-requests", "files"],
+                json!([inbox, files]),
+                0,
+                None,
+            ),
+            (
+                vec!["pull-requests", "files"],
+                json!([nested, files]),
+                0,
+                None,
+            ),
+            // Next to Mission Control: what showed wins, else the task stays.
+            (
+                vec!["addon:orbit", "files", "pull-requests"],
+                json!([task, files, pull("pull-requests", 7)]),
+                2,
+                seven,
+            ),
+            (
+                vec!["addon:orbit", "files", "pull-requests"],
+                json!([task, files, pull("pull-requests", 7)]),
+                1,
+                tasks,
+            ),
+            (
+                vec!["pull-requests", "files", "addon:orbit"],
+                json!([inbox, files, task]),
+                0,
+                tasks,
+            ),
+            // All of them at once.
+            (
+                vec![
+                    "pull-request",
+                    "pull-requests",
+                    "addon:pull-request-addon",
+                    "files",
+                ],
+                json!([pull("pull-requests", 7), retired_addon, files]),
+                0,
+                seven,
+            ),
+        ];
+        let owner = PanelOwner::new("env", "t1");
+        let surface = PanelSurface::Kind(RightPanelTab::Addon(MISSION_CONTROL_ADDON_ID.to_owned()));
+        for (kinds, shared, active, leads) in cases {
+            let case = format!("{kinds:?}, {active} shows");
+            let mut json = legacy_file(
+                &kinds,
+                &shared,
+                active.min(shared.as_array().map_or(0, Vec::len) - 1),
+            );
+            for restart in 0..3 {
+                let mut saved = SavedThreadPanels::from_json(&json).expect("this format");
+                normalize_retired_panel_tabs(&mut saved);
+                let mut panels = ThreadPanels::default();
+                panels.restore(saved, &mut RightPanelTabs::default());
+                let mut shown = ThreadPanel::default();
+                panels.switch(Some(owner.clone()), &mut shown);
+                let tabs = &shown.tabs;
+                let mission_control = tabs.tabs().iter().filter(|tab| **tab == surface).count();
+                assert_eq!(
+                    (tabs.tabs().len(), mission_control),
+                    (2, 1),
+                    "{case}, {restart}"
+                );
+                let files = PanelSurface::Kind(RightPanelTab::Files);
+                assert!(tabs.tabs().contains(&files), "{case}, {restart}");
+                let shows = if kinds[active] == "files" {
+                    &files
+                } else {
+                    &surface
+                };
+                assert_eq!(tabs.active(), Some(shows), "{case}, {restart}");
+                let id = tabs.id_of(&surface).expect("open");
+                assert_eq!(
+                    id.as_str(),
+                    "addon:orbit",
+                    "{case}: the id every device gives it"
+                );
+                assert_eq!(
+                    tabs.destination(id),
+                    leads.and_then(Destination::route).as_ref(),
+                    "{case}, {restart}"
+                );
+                json = panels.save(&shown, |_| None).to_json();
+                assert!(!json.contains("pull-request\"") && !json.contains("pull-requests\""));
+                assert!(
+                    !json.contains("pull-request-addon"),
+                    "{case}: not written again"
+                );
+            }
+        }
+    }
+
+    /// A retired tab that no one used here yet still counts as unused, unless Mission Control's own
+    /// tab was used.
+    #[test]
+    fn legacy_pr_tab_restore_keeps_what_nobody_used() {
+        let shared = json!([{"id": "pull-requests", "kind": "pull-requests"},
+                            {"id": "addon:orbit", "kind": "addon:orbit"}]);
+        for (arrived, unused) in [
+            (vec!["pull-requests"], false),
+            (vec!["pull-requests", "addon:orbit"], true),
+        ] {
+            let json = legacy_file(&["pull-requests", "addon:orbit"], &shared, 0);
+            let mut saved = SavedThreadPanels::from_json(&json).expect("this format");
+            saved.threads[0].arrived = arrived.iter().filter_map(|id| TabId::new(id)).collect();
+            normalize_retired_panel_tabs(&mut saved);
+            let ids: Vec<_> = saved.threads[0].arrived.iter().map(TabId::as_str).collect();
+            assert_eq!(ids, if unused { vec!["addon:orbit"] } else { vec![] });
+        }
     }
 
     /// Closing the only tab while another device opens one behind it leaves that one, selected.

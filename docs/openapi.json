@@ -10970,7 +10970,7 @@
         "tags": [
           "Insights"
         ],
-        "description": "Returns everything the Dashboard shows about one period and the period before it, for what the caller reaches, in one read: counted series, distinct visitors of each tracked site, the first failures, and what is true now. All of it is about the same `end`. Each source has its own state, and one that is off, late or broken is a gap that takes nothing from the others. What is not known is null and never zero. The `path` of an item reads the record and checks access again.",
+        "description": "Returns everything the Dashboard shows about one period and the period before it, for what the caller reaches, in one read: counted series, the Projects behind finished tasks and deploys, the kinds of Operations that failed or took longest, distinct visitors of each tracked site, the first failures, and what is true now. All of it is about the same `end`. Each source has its own state, and one that is off, late or broken is a gap that takes nothing from the others. What is not known is null and never zero. The `path` of an item reads the record and checks access again.",
         "parameters": [
           {
             "name": "period",
@@ -11000,6 +11000,882 @@
                   "properties": {
                     "data": {
                       "$ref": "#/components/schemas/InsightsDashboard"
+                    }
+                  }
+                },
+                "examples": {
+                  "granted": {
+                    "summary": "A day for a caller with a grant to one node, with three of its series",
+                    "value": {
+                      "data": {
+                        "period": "24h",
+                        "scope": "granted",
+                        "start": "2026-12-29T11:00:00Z",
+                        "end": "2026-12-30T10:42:05Z",
+                        "step_seconds": 3600,
+                        "buckets": 24,
+                        "last_partial": true,
+                        "previous": {
+                          "start": "2026-12-28T11:00:00Z",
+                          "end": "2026-12-29T10:42:05Z"
+                        },
+                        "sources": {
+                          "metrics": {
+                            "status": "partial",
+                            "reason": null,
+                            "observed_at": "2026-12-30T10:41:48Z"
+                          },
+                          "visitors": {
+                            "status": "partial",
+                            "reason": null,
+                            "observed_at": "2026-12-30T10:42:05Z"
+                          },
+                          "failed_deploys": {
+                            "status": "available",
+                            "reason": null,
+                            "observed_at": "2026-12-30T10:42:05Z"
+                          },
+                          "failed_operations": {
+                            "status": "available",
+                            "reason": null,
+                            "observed_at": "2026-12-30T10:42:05Z"
+                          },
+                          "cancelled_tasks": {
+                            "status": "unavailable",
+                            "reason": "fleet_access_required",
+                            "observed_at": null
+                          },
+                          "ai_limits": {
+                            "status": "unavailable",
+                            "reason": "fleet_access_required",
+                            "observed_at": null
+                          },
+                          "restarts": {
+                            "status": "available",
+                            "reason": null,
+                            "observed_at": "2026-12-30T10:42:05Z"
+                          },
+                          "blockers": {
+                            "status": "unavailable",
+                            "reason": "fleet_access_required",
+                            "observed_at": null
+                          }
+                        },
+                        "series": [
+                          {
+                            "metric": "delivered_merges",
+                            "group": "matched",
+                            "estimated": true,
+                            "current": {
+                              "values": [
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                2.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              "value": 2.0,
+                              "coverage": "complete",
+                              "reasons": [],
+                              "incomplete": []
+                            },
+                            "previous": {
+                              "values": [
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                1.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              "value": 1.0,
+                              "coverage": "complete",
+                              "reasons": [],
+                              "incomplete": []
+                            },
+                            "change": {
+                              "difference": 1.0,
+                              "ratio": 1.0
+                            }
+                          },
+                          {
+                            "metric": "merge_to_production_seconds",
+                            "group": "p50",
+                            "estimated": true,
+                            "current": {
+                              "values": [
+                                null,
+                                null,
+                                null,
+                                null,
+                                450.0,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null
+                              ],
+                              "value": 450.0,
+                              "coverage": "complete",
+                              "reasons": [],
+                              "incomplete": [
+                                {
+                                  "first": 0,
+                                  "last": 3,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "no_events"
+                                  ]
+                                },
+                                {
+                                  "first": 5,
+                                  "last": 23,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "no_events"
+                                  ]
+                                }
+                              ]
+                            },
+                            "previous": {
+                              "values": [
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                240.0,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null
+                              ],
+                              "value": 240.0,
+                              "coverage": "complete",
+                              "reasons": [],
+                              "incomplete": [
+                                {
+                                  "first": 0,
+                                  "last": 6,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "no_events"
+                                  ]
+                                },
+                                {
+                                  "first": 8,
+                                  "last": 23,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "no_events"
+                                  ]
+                                }
+                              ]
+                            },
+                            "change": {
+                              "difference": 210.0,
+                              "ratio": 0.875
+                            }
+                          },
+                          {
+                            "metric": "operations",
+                            "group": "failed",
+                            "estimated": true,
+                            "current": {
+                              "values": [
+                                0.0,
+                                0.0,
+                                0.0,
+                                1.02,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                1.98,
+                                0.0
+                              ],
+                              "value": 3.0,
+                              "coverage": "complete",
+                              "reasons": [],
+                              "incomplete": []
+                            },
+                            "previous": {
+                              "values": [
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                1.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              "value": 1.0,
+                              "coverage": "complete",
+                              "reasons": [],
+                              "incomplete": []
+                            },
+                            "change": {
+                              "difference": 2.0,
+                              "ratio": 2.0
+                            }
+                          }
+                        ],
+                        "models": null,
+                        "projects": {
+                          "found": [
+                            {
+                              "ref": {
+                                "type": "project",
+                                "id": 7
+                              },
+                              "name": "Shop",
+                              "completed_tasks": {
+                                "current": {
+                                  "value": 6.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "previous": {
+                                  "value": 4.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 2.0,
+                                  "ratio": 0.5
+                                }
+                              },
+                              "succeeded_deploys": {
+                                "current": {
+                                  "value": 2.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "previous": {
+                                  "value": 0.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 2.0,
+                                  "ratio": null
+                                }
+                              }
+                            },
+                            {
+                              "ref": {
+                                "type": "project",
+                                "id": 12
+                              },
+                              "name": "Newsletter",
+                              "completed_tasks": {
+                                "current": {
+                                  "value": 1.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                },
+                                "change": null
+                              },
+                              "succeeded_deploys": {
+                                "current": {
+                                  "value": 0.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                },
+                                "change": null
+                              }
+                            }
+                          ],
+                          "more": false,
+                          "reasons": []
+                        },
+                        "operation_kinds": {
+                          "found": [
+                            {
+                              "kind": "tool.update",
+                              "finished": {
+                                "current": {
+                                  "value": 4.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "previous": {
+                                  "value": 2.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 2.0,
+                                  "ratio": 1.0
+                                }
+                              },
+                              "failed": {
+                                "current": {
+                                  "value": 2.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "previous": {
+                                  "value": 0.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 2.0,
+                                  "ratio": null
+                                }
+                              },
+                              "p50": {
+                                "current": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "fleet_access_required"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "fleet_access_required"
+                                  ]
+                                },
+                                "change": null
+                              },
+                              "p95": {
+                                "current": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "fleet_access_required"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "fleet_access_required"
+                                  ]
+                                },
+                                "change": null
+                              }
+                            },
+                            {
+                              "kind": "process.start",
+                              "finished": {
+                                "current": {
+                                  "value": 9.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "previous": {
+                                  "value": 6.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 3.0,
+                                  "ratio": 0.5
+                                }
+                              },
+                              "failed": {
+                                "current": {
+                                  "value": 1.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "previous": {
+                                  "value": 1.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 0.0,
+                                  "ratio": 0.0
+                                }
+                              },
+                              "p50": {
+                                "current": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "fleet_access_required"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "fleet_access_required"
+                                  ]
+                                },
+                                "change": null
+                              },
+                              "p95": {
+                                "current": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "fleet_access_required"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "fleet_access_required"
+                                  ]
+                                },
+                                "change": null
+                              }
+                            }
+                          ],
+                          "more": false,
+                          "mean": {
+                            "current": {
+                              "value": null,
+                              "coverage": "gap",
+                              "reasons": [
+                                "fleet_access_required"
+                              ]
+                            },
+                            "previous": {
+                              "value": null,
+                              "coverage": "gap",
+                              "reasons": [
+                                "fleet_access_required"
+                              ]
+                            },
+                            "change": null
+                          },
+                          "reasons": []
+                        },
+                        "machines": [
+                          {
+                            "ref": {
+                              "type": "node",
+                              "id": "5f0c2f3e-6d5b-4a55-9b52-0c7d5c1f7a10"
+                            },
+                            "name": "app-1",
+                            "path": "/api/v1/nodes/app-1",
+                            "observed_at": "2026-12-30T10:41:48Z",
+                            "cpu": {
+                              "metric": "cpu",
+                              "group": "busy",
+                              "estimated": true,
+                              "current": {
+                                "values": [
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  null,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18
+                                ],
+                                "value": 0.18,
+                                "coverage": "incomplete",
+                                "reasons": [
+                                  "missed_scrapes"
+                                ],
+                                "incomplete": [
+                                  {
+                                    "first": 5,
+                                    "last": 5,
+                                    "coverage": "gap",
+                                    "reasons": [
+                                      "missed_scrapes"
+                                    ]
+                                  }
+                                ]
+                              },
+                              "previous": {
+                                "values": [
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12
+                                ],
+                                "value": 0.12,
+                                "coverage": "complete",
+                                "reasons": [],
+                                "incomplete": []
+                              },
+                              "change": {
+                                "difference": 0.06,
+                                "ratio": 0.5
+                              }
+                            },
+                            "memory": {
+                              "metric": "memory",
+                              "group": "used",
+                              "estimated": true,
+                              "current": {
+                                "values": [
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5
+                                ],
+                                "value": 0.5,
+                                "coverage": "complete",
+                                "reasons": [],
+                                "incomplete": []
+                              },
+                              "previous": {
+                                "values": [
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4
+                                ],
+                                "value": 0.4,
+                                "coverage": "complete",
+                                "reasons": [],
+                                "incomplete": []
+                              },
+                              "change": {
+                                "difference": 0.1,
+                                "ratio": 0.25
+                              }
+                            }
+                          }
+                        ],
+                        "sites": {
+                          "found": [
+                            {
+                              "ref": {
+                                "type": "instance",
+                                "id": 42
+                              },
+                              "name": "shop.example",
+                              "path": "/api/v1/instances/42/analytics/stats",
+                              "estimated": false,
+                              "current": {
+                                "values": [
+                                  1,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  1,
+                                  2,
+                                  1
+                                ],
+                                "values_reason": null,
+                                "value": 2,
+                                "value_reason": null
+                              },
+                              "previous": {
+                                "values": null,
+                                "values_reason": "timed_out",
+                                "value": 1,
+                                "value_reason": null
+                              }
+                            }
+                          ],
+                          "more": false
+                        },
+                        "omitted": [
+                          "multi_node_operations",
+                          "operation_seconds",
+                          "tokens"
+                        ],
+                        "items": {
+                          "failed_deploys": {
+                            "found": [],
+                            "more": false,
+                            "path": "/api/v1/deployments?status=failed&finished_from=2026-12-29T11:00:00Z&finished_before=2026-12-30T10:42:05Z"
+                          },
+                          "failed_operations": {
+                            "found": [
+                              {
+                                "ref": {
+                                  "type": "operation",
+                                  "id": "2b7c9a04-5d1e-4c86-8f3a-91e0d4b6a752"
+                                },
+                                "name": "process.start",
+                                "place": "app-1",
+                                "status": "failed",
+                                "code": "process.start_failed",
+                                "at": "2026-12-30T09:41:02.500Z",
+                                "path": null
+                              },
+                              {
+                                "ref": {
+                                  "type": "operation",
+                                  "id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81"
+                                },
+                                "name": "tool.update",
+                                "place": "app-1",
+                                "status": "failed",
+                                "code": "tool.update_failed",
+                                "at": "2026-12-30T09:12:44.018Z",
+                                "path": null
+                              },
+                              {
+                                "ref": {
+                                  "type": "operation",
+                                  "id": "c40e8d17-7a2b-4f59-b6c1-3e85f0a9d264"
+                                },
+                                "name": "tool.update",
+                                "place": "app-1",
+                                "status": "failed",
+                                "code": "tool.update_failed",
+                                "at": "2026-12-29T14:20:11.204Z",
+                                "path": null
+                              }
+                            ],
+                            "more": false,
+                            "path": "/api/v1/operations?status=failed&finished_from=2026-12-29T11:00:00Z&finished_before=2026-12-30T10:42:05Z"
+                          },
+                          "cancelled_tasks": null
+                        },
+                        "now": {
+                          "ai_limits": null,
+                          "restarts": [
+                            {
+                              "ref": {
+                                "type": "node",
+                                "id": "5f0c2f3e-6d5b-4a55-9b52-0c7d5c1f7a10"
+                              },
+                              "name": "app-1",
+                              "path": "/api/v1/nodes/app-1",
+                              "required": true,
+                              "observed_at": "2026-12-30T10:41:50Z",
+                              "online": true
+                            }
+                          ],
+                          "blockers": null,
+                          "disks": [
+                            {
+                              "ref": {
+                                "type": "node",
+                                "id": "5f0c2f3e-6d5b-4a55-9b52-0c7d5c1f7a10"
+                              },
+                              "name": "app-1",
+                              "fullest": {
+                                "mountpoint": "/",
+                                "size_bytes": 107374182400.0,
+                                "available_bytes": 32212254720.0,
+                                "used": 0.7,
+                                "forecast": {
+                                  "type": "full",
+                                  "at": "2027-02-11T04:00:00Z"
+                                }
+                              },
+                              "reasons": []
+                            }
+                          ]
+                        }
+                      }
                     }
                   }
                 }
@@ -17145,7 +18021,7 @@
         "tags": [
           "Firewall rules"
         ],
-        "description": "Records an allow or deny for one port or range on a Linux node and starts `firewall.allow` or `firewall.deny` to apply it.",
+        "description": "Records an allow or deny for one port or range on a Linux node and starts `firewall.allow` or `firewall.deny` to apply it. On a shared host where an active `ufw` decides, an allow waits instead: the Hub keeps it, the node gets no order and nothing opens. Create it again once the node reports `enforce` to apply it. Use a waiting allow for access from outside Orbit, never in place of a missing attachment.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -17205,7 +18081,7 @@
         },
         "responses": {
           "202": {
-            "description": "Accepted. Returns the `firewall.allow` or `firewall.deny` Operation; `input.rule_id` is the rule. An allow that only repeats Orbit's own access returns an Operation that already `succeeded`.",
+            "description": "Accepted. Returns the `firewall.allow` or `firewall.deny` Operation; `input.rule_id` is the rule. An allow that only repeats Orbit's own access returns an Operation that already `succeeded`. So does one that waits, with `result.outcome` `waiting`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -17250,7 +18126,7 @@
         "tags": [
           "Firewall rules"
         ],
-        "description": "Starts `firewall.remove` for one rule of the node. The record goes when the node no longer has the rule.",
+        "description": "Starts `firewall.remove` for one rule of the node. The record goes when the node no longer has the rule. A waiting rule goes at once, also while the node is away.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -17271,7 +18147,7 @@
         ],
         "responses": {
           "202": {
-            "description": "Accepted. Returns the running `firewall.remove` Operation.",
+            "description": "Accepted. Returns the running `firewall.remove` Operation, or for a waiting rule one that already `succeeded`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -17406,6 +18282,161 @@
             }
           }
         }
+      },
+      "put": {
+        "operationId": "node-firewall-access-set",
+        "summary": "Switch firewall access",
+        "tags": [
+          "Firewall rules"
+        ],
+        "description": "Switches one Linux node between `legacy` and `strict` firewall access. The request checks that the node can be switched and returns a queued `firewall.access` Operation, which waits for the node's turn, checks again and lets the node keep the new table only when it reaches the Hub with it. Strict access is refused before any change while something about the node is unsettled. Legacy access is available whenever the node is online with an agent that can switch and no other firewall Operation of it is open. Operator rules stay in force either way.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "access"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "access": {
+                    "type": "string",
+                    "enum": [
+                      "legacy",
+                      "strict"
+                    ],
+                    "description": "`strict` closes everything that no exposure, operator rule or temporary grant opens. `legacy` opens the whole WireGuard interface, and SSH from anywhere but Docker and the Instance bridge."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the queued `firewall.access` Operation. Its `result` has `access`, `revision` and `changed`, which is false when the node had the access already. When it fails after the switch began, `result` has the `access` the node kept and the one `requested`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node cannot be switched, and nothing was recorded. For both values of `access`: the node is offline (`node.offline`), another firewall Operation of the node is open (`operation.target_busy`), its agent cannot switch (`firewall.access_unsupported`), or `Idempotency-Key` belongs to another `firewall.access` request (`operation.idempotency_conflict`). For `strict` only: the node does not say which access it confirmed (`firewall.access_unknown`), `ufw` decides there (`firewall.ufw_active`), the unit that loads the table at boot is missing, off, failed or unknown (`firewall.boot_unit_missing`, `firewall.boot_unit_disabled`, `firewall.boot_unit_failed`, `firewall.boot_unit_unknown`), the firewall is not settled (`firewall.revision_mismatch`, `firewall.revision_conflict`, `firewall.table_drifted`, `firewall.table_unknown`, `firewall.mode_mismatch`, `firewall.mode_unknown`, `firewall.transport_ports_mismatch`, `firewall.unconfirmed`, `firewall.revoking`, `firewall.emergency_open`, with every code in `details.drift`), operator rules failed or are not finished (`firewall.rules_unfinished`, with their ids in `details.firewall_rules`), or nobody can tell which websocket listener an Instance uses and it can be one of this node (`firewall.listener_unresolved`, with `instance_id`, `side` and `node` of each in `details.unresolved_listeners`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`access` is missing or neither `strict` nor `legacy`, or there is another field (`validation.failed`), the node does not run Linux (`firewall_rule.platform_unsupported`), or it has no agent (`node.agent_required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/ufw/retire": {
+      "post": {
+        "operationId": "node-ufw-retire",
+        "summary": "Retire UFW",
+        "tags": [
+          "Firewall rules"
+        ],
+        "description": "Lets Orbit's own firewall decide on one shared Linux host in place of an active `ufw`. The node ends in `enforce` mode with `legacy` access, which opens the whole WireGuard interface and does not block public SSH. When `ufw` has rules that Orbit did not create, the request changes nothing and answers `409` `firewall.ufw_rules_unowned` with every rule and their digest; sending that digest back accepts that they stop applying. A rule is Orbit's own only by an exact comment of this installation: in its `{prefix}:` namespace, a valid `{prefix}-cluster-lan:{source}:{proto}:{port}` tag, or `{bridge}-in`, `{bridge}-docker` or `{bridge}-wireguard` of its Instance bridge. Otherwise returns a queued `firewall.ufw_retire` Operation. The node keeps the retirement only after it reached the Hub over a new connection twice, before and after `ufw` is switched off; otherwise `ufw` comes back. Allows that wait on the node become active with it.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "ufw_rules_sha256": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "The digest from `firewall.ufw_rules_unowned`. It accepts that exactly those rules stop applying. Not needed when `ufw` has no rule that Orbit did not create."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the queued `firewall.ufw_retire` Operation. Its `result` has `mode`, `access` and `revision`. When the retirement was undone, the Operation fails and `result` has the `mode` (`coexist`) and `access` the node kept.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node keeps `ufw`, and nothing was recorded. `ufw` has rules that Orbit did not create (`firewall.ufw_rules_unowned`) or none of those that were accepted (`firewall.ufw_rules_changed`), both with `rules` and `ufw_rules_sha256` in `details`; the node is offline (`node.offline`); another firewall Operation of the node is open (`operation.target_busy`); its agent cannot retire `ufw` (`firewall.ufw_retire_unsupported`); `ufw` does not decide there (`firewall.coexist_required`); it has strict access (`firewall.legacy_required`); operator rules failed or are not finished (`firewall.rules_unfinished`, with their ids in `details.firewall_rules`); the firewall is not known or not settled (`firewall.access_unknown`, `firewall.revision_mismatch`, `firewall.revision_conflict`, `firewall.table_drifted`, `firewall.table_unknown`, `firewall.mode_mismatch`, `firewall.mode_unknown`, `firewall.transport_ports_mismatch`, `firewall.unconfirmed`, `firewall.revoking`, `firewall.emergency_open`); the rules in `ufw` cannot be read whole (`firewall.ufw_inactive`, `firewall.ufw_unreadable`, `firewall.ufw_rules_too_large`, `firewall.ufw_manages_builtins`); the node's UpCloud profile is not sound now or would not be afterwards (`upcloud.*`); or `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`ufw_rules_sha256` is not 64 lowercase hex digits, or there is another field (`validation.failed`), the node does not run Linux (`firewall_rule.platform_unsupported`), or it has no agent (`node.agent_required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/firewall-rules": {
@@ -17415,7 +18446,7 @@
         "tags": [
           "Firewall rules"
         ],
-        "description": "Lists the recorded rules by node, with their stored drift. `managed` and `live` need `node`.",
+        "description": "Lists the recorded rules by node, with their stored drift. `waiting` marks an allow that the Hub keeps for a shared host and that opens nothing. `managed` and `live` need `node`.",
         "parameters": [
           {
             "name": "node",
@@ -18478,7 +19509,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Returns Prometheus counters of finished Operations by recorded kind, node and status, a histogram of the time from creation to finish by kind, production deploys by Project and result, a histogram of the time from a merge to the first production deploy that has it by Project, top-level tasks by Project and result, task merges by Project, reviews by verdict, needs_attention flags by reason, histograms of the time from a task's start to its merge and to its completion, and final task tokens by provider, model and type. Counting started with the release that added each of them, and goes on while the Metrics and Tasks switches are off, except that no merge is matched to a deploy while Tasks is off. Every series has an epoch label, which a database restore replaces, and a baseline timestamp. Available over HTTP to WireGuard peers with Hub access and to the node running Metrics.",
+        "description": "Returns Prometheus counters of finished Operations by recorded kind, node and status, a histogram of the time from creation to finish by kind, production deploys by Project and result, a histogram of the time from a merge to the first production deploy that has it by Project, top-level tasks by Project and result, task merges by Project, reviews by verdict, needs_attention flags by reason, histograms of the time from a task's start to its merge and to its completion, final task tokens by provider, model and type, recorded commands by command, caller and status, their errors by code and a histogram of their durations, and ended schedule runs by schedule and status with a histogram of their durations. Successful reads do not count as commands. Counting started with the release that added each of them, and goes on while the Metrics and Tasks switches are off, except that no merge is matched to a deploy while Tasks is off. Every series has an epoch label, which a database restore replaces, and a baseline timestamp. Available over HTTP to WireGuard peers with Hub access and to the node running Metrics.",
         "responses": {
           "200": {
             "description": "Prometheus text exposition. The task, token and merge series are left out while Tasks is disabled.",
@@ -23577,7 +24608,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Instance has no container yet (`instance.lifecycle_conflict`).",
+            "description": "A macOS VM cannot serve container logs (`instance.logs_unsupported`) or the Linux Instance has no container yet (`instance.lifecycle_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -28840,7 +29871,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Edit title, brief, or objectives in backlog or unreserved todo. The Hub validates the complete resulting todo task atomically, including an edit combined with promotion. Omitted fields, ID, queue position, provenance and unchanged dependencies stay intact. Mode changes only in backlog.",
+        "description": "Edit title, brief, or objectives in backlog or unreserved todo. Started manual tasks also accept brief and objective edits under the rules below. The Hub validates the complete resulting todo task atomically, including an edit combined with promotion. Omitted fields, ID, queue position, provenance and unchanged dependencies stay intact. Mode changes only in backlog.",
         "requestBody": {
           "required": true,
           "content": {
@@ -28857,7 +29888,7 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 8000,
-                    "description": "Editable in backlog and todo, and on a started manual task while no turn, check or publication is under way."
+                    "description": "Editable in backlog or unreserved todo. On a started manual task, omit `objectives` to edit before the first turn, during implementation, retries or checks, while waiting for task:finish or at a gate. Review and publication lock the brief."
                   },
                   "status": {
                     "type": "string",
@@ -28927,7 +29958,7 @@
                     "items": {
                       "$ref": "#/components/schemas/TaskObjectiveInput"
                     },
-                    "description": "Complete checklist in position order. IDs and positions must each be unique. Omit to keep the current checklist. Also editable on a started manual task while no turn, check or publication is under way."
+                    "description": "Complete checklist in position order. IDs and positions must each be unique. Omit to keep the current checklist. On a started manual task, sending this field with or without a brief requires an idle workflow with no pending retry or delivery awaiting a check or task:finish."
                   }
                 },
                 "additionalProperties": false,
@@ -28938,7 +29969,7 @@
         },
         "responses": {
           "200": {
-            "description": "The updated task with its current brief version.",
+            "description": "The updated task with its current brief version. A `blocked_by` edit in `todo` returns the recomputed `start_waiting` and any remaining blocker IDs.",
             "content": {
               "application/json": {
                 "schema": {
@@ -28962,7 +29993,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The extension is off or a field is locked. A provisioning reservation, even without an Instance ID, refuses edits (tasks.provisioning) except a blocked_by-only change while waiting on blockers. A started manual task takes a new brief or objectives only while nothing of it is under way (`tasks.step_in_flight`) and no other command holds it (`extension.busy`). A task that holds a task slot does not move to an owner that already runs another one (`tasks.owner_busy`).",
+            "description": "The extension is off or a field is locked. A provisioning reservation, even without an Instance ID, refuses edits (tasks.provisioning) except a blocked_by-only change while waiting on blockers. On a started manual task, review or publication locks the brief and objectives require an idle workflow with no pending retry (`tasks.step_in_flight`). Both edits require the task lock (`extension.busy`). A task that holds a task slot does not move to an owner that already runs another one (`tasks.owner_busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -34662,7 +35693,7 @@
           "task_slots_used": {
             "type": "integer",
             "minimum": 0,
-            "description": "The `task_slots` that awake Linux task Instances take on this node: `2` for each one whose Project has a `nested_fleet`, `1` for each other one. Creating, active and destroying restricted Linux copies of tasks and schedule runs count; defaults, feature Instances (also the restricted ones that a caller created), sleeping task copies and macOS VMs never do. Slots that admission holds for a pending wake or an incoming transfer are not part of it."
+            "description": "Slots used by awake task instances and schedule runs in creating, active or destroying status. Linux counts 2 for a Project with a `nested_fleet` and 1 otherwise. Each macOS task VM counts as 1 against `max_concurrent_vms` regardless of the Project. Excludes feature instances (including caller-restricted VMs), default instances, production instances, pending wakes and incoming transfers."
           },
           "conn": {
             "oneOf": [
@@ -40340,6 +41371,10 @@
               "removing"
             ]
           },
+          "waiting": {
+            "type": "boolean",
+            "description": "True for a `provisioning` allow that the Hub keeps for a shared host where an active `ufw` decides. No change runs, and the rule opens nothing. False for a `provisioning` rule whose change runs."
+          },
           "error_code": {
             "type": [
               "string",
@@ -43060,7 +44095,7 @@
                 "type": "null"
               }
             ],
-            "description": "Why the wake that a step of the task asked for waits for its Linux node's `task_slots`. Null once the wake is admitted, or when no wake waits. While it is set, `hub.instance_state` is `waking`. A refused `task:wake` never sets it."
+            "description": "Why an automatic wake waits for Linux slots, its pinned Mac or its owner. Null once the wake is admitted, or when no wake waits. While it is set, `hub.instance_state` is `waking`. A refused `task:wake` never sets it."
           },
           "status": {
             "type": "string",
@@ -44721,22 +45756,24 @@
           "message",
           "since"
         ],
-        "description": "A requested wake of a sleeping Linux task Instance that waits for its node's `task_slots`. The Hub tries it again, without a timer, whenever task capacity changes, a Linux task node comes online or converges, or the Hub starts. Wakes on one node go in request order, and before any `todo` start: while the node can hold the wake at all, it takes no new task copy. A wake on an offline node, or one that needs more than the node's whole `task_slots`, keeps waiting without holding the node back for others.",
+        "description": "An automatic wake waiting for Linux task slots, a slot on its original Mac or its owner to release another task. Only a Linux capacity wait reserves a node, and only when it is online and can fit the wake. Wakes on that node run in request order before new starts.",
         "properties": {
           "code": {
             "type": "string",
             "enum": [
-              "instance.task_capacity_reached"
+              "instance.task_capacity_reached",
+              "instance.vm_limit_reached",
+              "tasks.owner_busy"
             ]
           },
           "message": {
             "type": "string",
-            "description": "The node, its task slots and what the wake waits for."
+            "description": "The capacity constraint or the task that holds the owner's slot."
           },
           "since": {
             "type": "string",
             "format": "date-time",
-            "description": "When the wake was first refused its slots. Later refusals keep it."
+            "description": "When this wake first began waiting. Later refusals keep it."
           }
         }
       },
@@ -48276,7 +49313,7 @@
                 "type": "null"
               }
             ],
-            "description": "Why the wake that a step of the task asked for waits for its Linux node's `task_slots`. Null once the wake is admitted, or when no wake waits. While it is set, `hub.instance_state` is `waking`. A refused `task:wake` never sets it."
+            "description": "Why an automatic wake waits for Linux slots, its pinned Mac or its owner. Null once the wake is admitted, or when no wake waits. While it is set, `hub.instance_state` is `waking`. A refused `task:wake` never sets it."
           },
           "start_requested_at": {
             "type": [
@@ -49460,7 +50497,7 @@
         "properties": {
           "status": {
             "type": "string",
-            "description": "`partial` when any number that the source can have is missing in either window. The gap says why itself, and what is known stays. For `metrics` that is each bucket and window of every series, model and machine, and each volume. Buckets with `unsupported_granularity`, times with `no_events` and a missing forecast are not missing numbers. `unavailable` when all of it is missing.",
+            "description": "`partial` when any number that the source can have is missing in either window. The gap says why itself, and what is known stays. For `metrics` that is each bucket and window of every series, model, listed Project, kind of Operation and machine, and each volume. Buckets with `unsupported_granularity`, times with `no_events` or `fleet_access_required` and a missing forecast are not missing numbers. `unavailable` when all of it is missing.",
             "enum": [
               "available",
               "partial",
@@ -49489,6 +50526,22 @@
       },
       "InsightsReference": {
         "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "id"
+            ],
+            "properties": {
+              "type": {
+                "const": "project"
+              },
+              "id": {
+                "type": "integer"
+              }
+            }
+          },
           {
             "type": "object",
             "additionalProperties": false,
@@ -49680,7 +50733,7 @@
       },
       "InsightsReason": {
         "type": "string",
-        "description": "Why a span is not completely observed. `missed_scrapes`: Prometheus lacks scrapes. `absent`: the scrapes lack the series. `unknown_start` and `reset`: a counter began above zero or went back, and that balance is in no value. `moved`: a machine's exporter went to another port. `restored`: the counters started again after a restore. `pending`: the span has only begun. `no_events`: nothing finished, so nothing took any time. `timed_out`, `too_large` and `unavailable`: the read failed.",
+        "description": "Why a span is not completely observed. `missed_scrapes`: Prometheus lacks scrapes. `absent`: the scrapes lack the series. `unknown_start` and `reset`: a counter began above zero or went back, and that balance is in no value. `moved`: a machine's exporter went to another port. `restored`: the counters started again after a restore. `pending`: the span has only begun. `no_events`: nothing finished, so nothing took any time. `timed_out`, `too_large` and `unavailable`: the read failed. `fleet_access_required`: it is known about the whole fleet only, which the caller does not reach.",
         "enum": [
           "missed_scrapes",
           "absent",
@@ -49692,7 +50745,8 @@
           "no_events",
           "timed_out",
           "too_large",
-          "unavailable"
+          "unavailable",
+          "fleet_access_required"
         ]
       },
       "InsightsCount": {
@@ -50219,6 +51273,96 @@
           }
         }
       },
+      "InsightsCompared": {
+        "type": "object",
+        "description": "What was counted in both windows.",
+        "additionalProperties": false,
+        "required": [
+          "current",
+          "previous",
+          "change"
+        ],
+        "properties": {
+          "current": {
+            "$ref": "#/components/schemas/InsightsCount"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/InsightsCount"
+          },
+          "change": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InsightsChange"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "InsightsProject": {
+        "type": "object",
+        "description": "What got done in one Project.",
+        "additionalProperties": false,
+        "required": [
+          "ref",
+          "name",
+          "completed_tasks",
+          "succeeded_deploys"
+        ],
+        "properties": {
+          "ref": {
+            "$ref": "#/components/schemas/InsightsReference"
+          },
+          "name": {
+            "type": "string",
+            "description": "The name of the Project now."
+          },
+          "completed_tasks": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "Its part of `task_results` in the group `completed`."
+          },
+          "succeeded_deploys": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "Its part of `production_deploys` in the group `succeeded`."
+          }
+        }
+      },
+      "InsightsOperationKind": {
+        "type": "object",
+        "description": "How the finished Operations of one kind went where the caller reaches.",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "finished",
+          "failed",
+          "p50",
+          "p95"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "The kind as the Operations have it, or `other` for all kinds that came after the first 128."
+          },
+          "finished": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "Its part of `operations` with any status."
+          },
+          "failed": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "Its part of `operations` in the group `failed`."
+          },
+          "p50": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "The median of its seconds from creation to end. Null for a window that is not `complete`, and without access to the whole fleet."
+          },
+          "p95": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "The 95th percentile of its seconds, null as `p50` is."
+          }
+        }
+      },
       "InsightsDashboard": {
         "type": "object",
         "description": "The Dashboard in one read.",
@@ -50235,6 +51379,8 @@
           "sources",
           "series",
           "models",
+          "projects",
+          "operation_kinds",
           "machines",
           "sites",
           "omitted",
@@ -50420,6 +51566,73 @@
                 "type": "null"
               }
             ]
+          },
+          "projects": {
+            "type": "object",
+            "description": "The Projects that the caller reaches in which a task was completed or a production deploy succeeded, in either window. A deleted Project is not here. The numbers are estimates and need not add up to those of `series`.",
+            "additionalProperties": false,
+            "required": [
+              "found",
+              "more",
+              "reasons"
+            ],
+            "properties": {
+              "found": {
+                "type": "array",
+                "description": "Those with most completed tasks and succeeded deploys together in the current window first.",
+                "items": {
+                  "$ref": "#/components/schemas/InsightsProject"
+                },
+                "maxItems": 20
+              },
+              "more": {
+                "type": "boolean",
+                "description": "Whether the caller reaches more such Projects."
+              },
+              "reasons": {
+                "type": "array",
+                "description": "Why the tasks, the deploys or both could not be read by Project. Empty when they were, also when there are none.",
+                "items": {
+                  "$ref": "#/components/schemas/InsightsReason"
+                }
+              }
+            }
+          },
+          "operation_kinds": {
+            "type": "object",
+            "description": "The kinds of Operations that finished on the nodes that the caller reaches, in either window. Those on several nodes are only in the whole fleet's. The numbers are estimates.",
+            "additionalProperties": false,
+            "required": [
+              "found",
+              "more",
+              "mean",
+              "reasons"
+            ],
+            "properties": {
+              "found": {
+                "type": "array",
+                "description": "Those with most failures in the current window first, then the ones with the highest `p95`. `other` is last.",
+                "items": {
+                  "$ref": "#/components/schemas/InsightsOperationKind"
+                },
+                "maxItems": 20
+              },
+              "more": {
+                "type": "boolean",
+                "description": "Whether more kinds finished where the caller reaches."
+              },
+              "mean": {
+                "$ref": "#/components/schemas/InsightsCompared",
+                "description": "The average seconds of the finished Operations of all kinds, also of those that are not listed. Null without access to the whole fleet."
+              },
+              "reasons": {
+                "type": "array",
+                "description": "Why the numbers, the times or both could not be read by kind. Empty when they were, also when there are none.",
+                "items": {
+                  "$ref": "#/components/schemas/InsightsReason"
+                }
+              }
+            }
           },
           "machines": {
             "type": "array",

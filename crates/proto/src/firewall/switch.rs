@@ -1,4 +1,4 @@
-//! How a node tells what became of a switch of its access ([`super::exposure::Access`]).
+//! How a node tells what became of a switch of its access ([`super::exposure::Access`]) or of its mode ([`Retirement`]).
 //!
 //! The Hub orders a switch with a snapshot of its own number, and names the order in it ([`super::Apply::switch`]). The node
 //! keeps on disk what became of that one order, whatever else changes its firewall later. So a Hub that lost the answer, or
@@ -28,7 +28,22 @@ pub struct Progress {
     pub failure: Option<Failure>,
 }
 
-/// How far a switch is.
+/// The last retirement of `ufw` the node began, and how far it is. A pending one says nothing about how it ends: the node
+/// then still names the snapshot and the mode from before, whatever its kernel holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retirement {
+    /// The order that asked for it.
+    pub order: String,
+    /// The snapshot that the node enforces once it kept this.
+    pub candidate: Applied,
+    pub phase: Phase,
+    /// Why it was not kept, without any secret. A pending one has it while the node cannot go back: with
+    /// `firewall.ufw_restore_failed`, `ufw` does not start again and the candidate stays loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
+}
+
+/// How far a switch or a retirement is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -43,7 +58,7 @@ pub enum Phase {
     Unknown,
 }
 
-/// Why a node did not keep a switch.
+/// Why a node did not keep a switch or a retirement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failure {
     pub code: String,

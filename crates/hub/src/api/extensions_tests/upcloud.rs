@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use axum::{Json, Router, extract::State, routing::get};
 use chrono::Utc;
 use orbit_hub_core::upcloud_client::with_test_server;
+use orbit_proto::firewall::Applied;
 use tokio::net::TcpListener;
 
 use crate::{bus, db, extensions, presence};
@@ -258,6 +259,131 @@ async fn adoption_staging_drift_recovery_and_opt_out(app: Application) {
     tokio::select! {
         result=axum::serve(listener,simulator(remote.clone())).into_future()=>panic!("simulator stopped: {result:?}"),
         ()=with_test_server(addr, exercise(&s,&remote))=>{}
+    }
+}
+
+/// Every row of every table, except those that say what was asked of the Hub.
+async fn managed_records() -> std::collections::BTreeMap<String, Vec<String>> {
+    const ASKED: [&str; 7] = [
+        "activities",
+        "counter_labels",
+        "counters",
+        "firewall_rules",
+        "operations",
+        "upcloud_firewalls",
+        "upcloud_previews",
+    ];
+    let tables = db::sql("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .unwrap()
+        .select()
+        .await
+        .unwrap();
+    let mut records = std::collections::BTreeMap::new();
+    for table in tables {
+        let table: String = table.try_get(0).unwrap();
+        if ASKED.contains(&table.as_str()) || table.starts_with("sqlite_") {
+            continue;
+        }
+        let columns = db::sql("SELECT group_concat('quote(\"' || name || '\")', ' || ''|'' || ') FROM pragma_table_info(?1)")
+            .unwrap()
+            .bind(&table)
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .unwrap();
+        let read = format!("SELECT {columns} FROM \"{table}\" ORDER BY 1");
+        let rows = laravel::db::default_connection()
+            .unwrap()
+            .query(laravel::db::AssertSqlSafe(read))
+            .select()
+            .await
+            .unwrap();
+        let rows = rows.iter().map(|row| row.try_get(0).unwrap()).collect();
+        records.insert(table, rows);
+    }
+    records
+}
+
+/// Clients of a media server on the shared host that is not Orbit's: one on the LAN, one network that the provider would let in once a
+/// rule for it is active, and everybody.
+#[laravel::test(app = fixture)]
+async fn waiting_allows_change_no_provider_rule_and_no_managed_record(app: Application) {
+    let s = state(&app).await;
+    seed(&s).await;
+    orbit_hub_core::firewall::fake::announce(&s, "edge");
+    let remote = make_remote(UUID, "192.0.2.3", "2001:db8::1", "10.12.0.4", vec![]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let staged = async {
+        seed_vpn(&s).await;
+        operator(&s, "deny", "tcp", "9001", "any").await;
+        let settings = json!({"manage_firewalls":true});
+        call(&s, Method::PUT, ROOT, Some(settings)).await;
+        let selected = select(&s, &preview(&s).await, true).await;
+        assert_eq!(selected["data"]["selected"], true, "{selected}");
+        tick().await;
+        let desired = preview(&s).await["desired"].clone();
+        let (rules, writes) = {
+            let remote = remote.lock().unwrap();
+            (remote.rules.clone(), remote.writes.len())
+        };
+        assert!(!rules.is_empty());
+        let list = "/api/v1/firewall-rules?node=edge&managed=true";
+        let managed = call(&s, Method::GET, list, None).await.1["data"][0]["managed"].clone();
+        let records = managed_records().await;
+
+        let mut waiting = Vec::new();
+        for source in ["10.20.0.15", "198.51.100.0/24", "any"] {
+            let body = json!({"node":"edge","action":"allow","port":"8096","protocol":"tcp","source":source,"label":"media server"});
+            let (created, error) = tool(&s, "firewall-rule-create", body).await;
+            assert!(!error, "{created}");
+            let operation = &created["operation"];
+            assert_eq!(operation["result"]["outcome"], "waiting", "{created}");
+            waiting.push(operation["input"]["rule_id"].clone());
+        }
+        tick().await;
+
+        let (listed, error) = tool(
+            &s,
+            "firewall-rule-list",
+            json!({"node":"edge","managed":true}),
+        )
+        .await;
+        assert!(!error, "{listed}");
+        let marked: Vec<Value> = listed["data"][0]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|rule| rule["waiting"] == true)
+            .map(|rule| rule["id"].clone())
+            .collect();
+        assert_eq!(marked.len(), 3, "{listed}");
+        assert!(waiting.iter().all(|id| marked.contains(id)));
+        assert_eq!(listed["data"][0]["managed"], managed);
+        assert_eq!(managed_records().await, records);
+
+        let show = call(&s, Method::GET, NODE, None).await.1;
+        let selection = &show["data"]["selection"];
+        assert_eq!(selection["status"], "configuration_matches", "{show}");
+        assert_eq!(selection["pending_allow_ids"], json!([]), "{show}");
+        assert_eq!(preview(&s).await["desired"], desired);
+        {
+            let remote = remote.lock().unwrap();
+            assert_eq!(remote.rules, rules);
+            assert_eq!(remote.writes.len(), writes);
+        }
+
+        // A rule whose change runs is not settled, so the profile is not checked past it.
+        let running = waiting[0].as_i64().unwrap();
+        db::firewall::reprovision(running, None, Utc::now())
+            .await
+            .unwrap();
+        let (_, refused) = call(&s, Method::POST, PREVIEW, Some(profile())).await;
+        assert_eq!(code(&refused), "upcloud.host", "{refused}");
+    };
+    tokio::select! {
+        result=axum::serve(listener,simulator(remote.clone())).into_future()=>panic!("simulator stopped: {result:?}"),
+        ()=with_test_server(addr, staged)=>{}
     }
 }
 
@@ -2888,4 +3014,413 @@ fn simulator_for(uuid: &str, remote: Shared) -> Router {
             get(get_rules).put(put_rules),
         )
         .with_state(remote)
+}
+
+/// `edge` keeps its firewall itself, as a shared host whose agent can retire `ufw`.
+fn retiring() -> Application {
+    crate::app::testing_mcp_from(crate::app::testing_builder(|state| {
+        let agent = bus::fake::Agent::new(|_, _| Ok(json!({})));
+        let bus = bus::Bus::new(state.nats.clone(), &state.subject_prefix);
+        state.bus = Arc::new(bus.with_agent(agent));
+    }))
+}
+
+/// `edge` reports the firewall it has now.
+async fn edge_reports(s: &TestState) {
+    let mut observed = s.node_states.latest("edge").unwrap();
+    observed.firewall = orbit_hub_core::firewall::fake::report(s, "edge").firewall;
+    observed.observed_at = Utc::now();
+    s.node_states.record(observed, Utc::now());
+}
+
+/// What Orbit keeps of the profile: its mode, its selection and its status.
+async fn kept_profile() -> (Value, String, String) {
+    let row = db::sql("SELECT profile, selection, status FROM upcloud_firewalls")
+        .unwrap()
+        .select_one()
+        .await
+        .unwrap()
+        .unwrap();
+    let profile: Value = serde_json::from_str(&row.try_get::<String>(0).unwrap()).unwrap();
+    (
+        profile["mode"].clone(),
+        row.try_get(1).unwrap(),
+        row.try_get(2).unwrap(),
+    )
+}
+
+/// Runs the queued job of a retirement here, where the simulator answers. The one that the API starts runs in a task of its own.
+async fn retires(s: &TestState) -> Result<Value, String> {
+    use orbit_hub_core::{firewall::snapshot::switch::retire, operations};
+    let digest = orbit_proto::firewall::Digest::of(b"");
+    let kind = operations::kinds::firewall::UFW_RETIRE;
+    let input = json!({"ufw_rules_sha256": digest});
+    let queued = operations::record_waiting("edge", kind, input)
+        .await
+        .unwrap();
+    let mut op = queued.clone();
+    let ended = Box::pin(retire::resume((**s).clone(), queued)).await;
+    let told = ended.clone().map_err(|error| error.code().to_owned());
+    operations::conclude(&mut op, ended);
+    db::finish_operation(&op).await.unwrap();
+    told
+}
+
+/// What the Hub has on record of `edge`: its confirmed and its reserved snapshot, the highest number, the mode and the selection of the
+/// profile, and whether each of its rules is active and on the node, or waits.
+#[derive(Debug, Clone, PartialEq)]
+struct Durable {
+    confirmed: Option<Applied>,
+    reserved: Option<(Applied, Applied)>,
+    highest: u64,
+    mode: Value,
+    selection: String,
+    rules: Vec<(i64, String, bool, Option<bool>)>,
+}
+
+async fn durable() -> Durable {
+    let row = db::get_node("edge").await.unwrap().unwrap().firewall;
+    let rules = db::firewall::list(Some("edge")).await.unwrap();
+    let (mode, selection, _) = kept_profile().await;
+    Durable {
+        confirmed: row.wanted,
+        reserved: row.switch.map(|open| (open.former, open.candidate.applied)),
+        highest: row.highest,
+        mode,
+        selection,
+        rules: rules
+            .into_iter()
+            .map(|rule| (rule.id, rule.status, rule.waiting, rule.held))
+            .collect(),
+    }
+}
+
+/// Has the Hub stop once the node carried the order of a retirement out, with the answer lost. Answers the Operation as it is on record.
+async fn stops_during_a_retirement(s: &TestState) -> db::Operation {
+    use orbit_hub_core::{firewall::snapshot::switch::retire, operations};
+    let agent = s.bus.agent().unwrap();
+    let digest = orbit_proto::firewall::Digest::of(b"");
+    let kind = operations::kinds::firewall::UFW_RETIRE;
+    let input = json!({"ufw_rules_sha256": digest});
+    let queued = operations::record_waiting("edge", kind, input)
+        .await
+        .unwrap();
+    agent.hold_kind(orbit_proto::action::FIREWALL_UFW_RETIRE);
+    tokio::select! {
+        ended = Box::pin(retire::resume((**s).clone(), queued.clone())) => panic!("it has no answer: {ended:?}"),
+        () = agent.wait_for_held_receipt() => {}
+    }
+    agent.hold(false);
+    agent.drain_pending();
+    let op = db::get_operation(queued.id).await.unwrap().unwrap();
+    assert_eq!(op.status, db::Status::Running);
+    op
+}
+
+/// Has a Hub that starts with the records alone take up `op`, and answers how that ended.
+async fn resumes_after_a_restart(s: &TestState, mut op: db::Operation) -> Result<Value, String> {
+    use orbit_hub_core::{firewall::snapshot::switch::retire, operations};
+    let hub = crate::AppState {
+        locks: Default::default(),
+        firewall_attempts: Default::default(),
+        ..(**s).clone()
+    };
+    let ended = Box::pin(retire::resume(hub, op.clone())).await;
+    let told = ended.clone().map_err(|error| error.code().to_owned());
+    operations::conclude(&mut op, ended);
+    db::finish_operation(&op).await.unwrap();
+    told
+}
+
+/// The profile is checked as it is and as it will be, and changes in the write that makes the waiting allows active.
+#[laravel::test(app = retiring)]
+async fn a_profile_follows_a_retirement_of_ufw_and_nothing_less(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    agent.keep_firewall("edge", orbit_hub_core::firewall::fake::Node::default());
+    seed(&s).await;
+    db::set_nats_key("edge", "synthetic-edge").await.unwrap();
+    // Its agent enrolled anew with that key.
+    let seal = agent.seal_key("edge");
+    db::record_seal_key("edge", &seal).await.unwrap();
+    presence::test_seen("edge", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let remote = make_remote(UUID, "192.0.2.3", "2001:db8::1", "10.12.0.4", vec![]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let retired = Box::pin(async {
+        seed_vpn(&s).await;
+        let observed = s.node_states.latest("edge").unwrap();
+        orbit_hub_core::firewall::fake::make_retirable(&s, "edge").await;
+        // An older report than the last one would count for nothing.
+        s.node_states.record(
+            orbit_proto::state::NodeState {
+                observed_at: Utc::now(),
+                ..observed
+            },
+            Utc::now(),
+        );
+        edge_reports(&s).await;
+        let settings = json!({"manage_firewalls":true});
+        call(&s, Method::PUT, ROOT, Some(settings)).await;
+        let selected = select(&s, &preview(&s).await, true).await;
+        assert_eq!(selected["data"]["selected"], true, "{selected}");
+        tick().await;
+        let before = kept_profile().await;
+        assert_eq!(
+            (&before.0, before.2.as_str()),
+            (&json!("coexist"), "configuration_matches")
+        );
+        let chain = remote.lock().unwrap().rules.clone();
+
+        const RETIRE: &str = "/api/v1/nodes/edge/ufw/retire";
+        let allow = async |port: &str, source: &str| {
+            let body = json!({"action":"allow","port":port,"protocol":"tcp","source":source});
+            let path = "/api/v1/nodes/edge/firewall-rules";
+            let (_, body) = call(&s, Method::POST, path, Some(body)).await;
+            assert_eq!(body["data"]["result"]["outcome"], "waiting", "{body}");
+            body["data"]["input"]["rule_id"].as_i64().unwrap()
+        };
+        let untouched = async |why: &str| {
+            assert_eq!(kept_profile().await.0, before.0, "{why}");
+            assert_eq!(remote.lock().unwrap().rules, chain, "{why}");
+            let node = db::get_node("edge").await.unwrap().unwrap();
+            assert_eq!(node.firewall.switch, None, "{why}");
+            let runs = agent.runs();
+            let sent = runs
+                .iter()
+                .filter(|run| run.kind == orbit_proto::action::FIREWALL_UFW_RETIRE);
+            sent.count()
+        };
+        // The profile is sound now, and would not be with this allow in force.
+        let ssh = allow("22", "198.51.100.0/24").await;
+        agent.firewall("edge", |f| {
+            f.ufw_rules = vec!["9000/tcp ALLOW IN Anywhere".into()]
+        });
+        let (status, refused) = call(&s, Method::POST, RETIRE, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(
+            code(&refused),
+            "upcloud.unsafe",
+            "before anybody accepts rules"
+        );
+        agent.firewall("edge", |f| f.ufw_rules.clear());
+        assert_eq!(retires(&s).await.unwrap_err(), "upcloud.unsafe");
+        assert_eq!(untouched("a candidate that is not sound").await, 0);
+        db::firewall::delete(ssh).await.unwrap();
+        // It is not sound now: the provider lists another server.
+        let server = remote.lock().unwrap().server.clone();
+        remote.lock().unwrap().server["networking"] = json!({});
+        let (_, refused) = call(&s, Method::POST, RETIRE, None).await;
+        assert_eq!(code(&refused), "upcloud.identity", "{refused}");
+        assert_eq!(untouched("a profile that is not sound").await, 0);
+        remote.lock().unwrap().server = server;
+
+        // Nobody selects another profile past the check, from the request on.
+        let review = preview(&s).await;
+        let kind = orbit_hub_core::operations::kinds::firewall::UFW_RETIRE;
+        let queued = orbit_hub_core::operations::record_waiting("edge", kind, json!({}));
+        let mut queued = queued.await.unwrap();
+        let refused = select(&s, &review, true).await;
+        assert_eq!(code(&refused), "upcloud.host", "{refused}");
+        assert!(refused.to_string().contains("retirement"), "{refused}");
+        assert_eq!(kept_profile().await.1, before.1);
+        orbit_hub_core::operations::conclude(&mut queued, Err("synthetic".into()));
+        db::finish_operation(&queued).await.unwrap();
+
+        let scoped = allow("8096", "198.51.100.0/24").await;
+        let anyone = allow("8097", "any").await;
+        agent.firewall("edge", |f| {
+            f.undoes = Some(("firewall.unconfirmed", "no answer"))
+        });
+        assert_eq!(retires(&s).await.unwrap_err(), "firewall.unconfirmed");
+        assert_eq!(untouched("an undo").await, 1);
+        // The answer to an undo is lost, and the Hub starts again.
+        let held = || agent.firewall("edge", |f| f.applied());
+        let settled = durable().await;
+        let waits = |id| (id, "provisioning".to_owned(), true, Some(false));
+        assert_eq!(settled.rules, [waits(scoped), waits(anyone)]);
+        assert_eq!((&settled.mode, settled.reserved), (&json!("coexist"), None));
+        let former = settled.confirmed.unwrap();
+        let op = stops_during_a_retirement(&s).await;
+        let open = durable().await;
+        let (began, aborted) = open.reserved.unwrap();
+        assert_eq!((began, aborted.revision), (former, settled.highest + 1));
+        assert_eq!(
+            open,
+            Durable {
+                reserved: Some((former, aborted)),
+                highest: aborted.revision,
+                ..settled.clone()
+            },
+            "only the reservation is new"
+        );
+        assert_eq!(held(), Some(former), "the node went back");
+        let again = resumes_after_a_restart(&s, op).await;
+        assert_eq!(again.unwrap_err(), "firewall.unconfirmed");
+        assert_eq!(
+            durable().await,
+            Durable {
+                highest: aborted.revision,
+                ..settled
+            },
+            "what was confirmed stays, and the number is taken"
+        );
+        assert!(!db::firewall::issued("edge", aborted).await.unwrap());
+        assert_eq!(untouched("an undo that a new Hub hears of").await, 2);
+        assert_eq!(kept_profile().await.1, before.1, "the selection stays");
+        for id in [scoped, anyone] {
+            let rule = db::firewall::get("edge", id).await.unwrap().unwrap();
+            assert!(rule.waiting && rule.held == Some(false));
+        }
+
+        // A profile that cannot be written keeps every other record from changing, and the Operation open, until it can.
+        agent.firewall("edge", |f| f.undoes = None);
+        agent.hold_kind(orbit_proto::action::FIREWALL_UFW_RETIRE);
+        let settles = async {
+            agent.wait_for_held_receipt().await;
+            agent.hold(false);
+            let row = db::get_node("edge").await.unwrap().unwrap().firewall;
+            let candidate = row.switch.clone().unwrap().candidate.applied;
+            assert_ne!(row.wanted, Some(candidate));
+            assert_eq!(
+                candidate.revision,
+                aborted.revision + 1,
+                "an aborted number never comes again"
+            );
+            let set = async |profile: String| {
+                let update = db::sql("UPDATE upcloud_firewalls SET profile = ?1").unwrap();
+                update.bind(profile).statement().await.unwrap();
+            };
+            let sound = db::sql("SELECT profile FROM upcloud_firewalls").unwrap();
+            let sound: String = sound.scalar().await.unwrap().unwrap();
+            set("{}".into()).await;
+            let runs = agent.runs();
+            let order = runs
+                .iter()
+                .rfind(|run| run.kind == orbit_proto::action::FIREWALL_UFW_RETIRE);
+            assert!(s.bus.release_order(&order.unwrap().order));
+            // The job has the answer and gives its turn back.
+            let failed = orbit_hub_core::firewall::snapshot::deliver(&s, "edge").await;
+            assert_eq!(failed.unwrap_err().message(), "database error");
+            let now = db::get_node("edge").await.unwrap().unwrap().firewall;
+            assert_eq!((now.wanted, now.switch.is_some()), (row.wanted, true));
+            let rule = db::firewall::get("edge", scoped).await.unwrap().unwrap();
+            assert!(rule.waiting, "nothing of it is recorded alone");
+            assert!(db::firewall::retiring("edge").await.unwrap());
+            set(sound).await;
+            orbit_hub_core::firewall::snapshot::deliver(&s, "edge")
+                .await
+                .unwrap();
+            candidate
+        };
+        let (ended, candidate) = tokio::join!(retires(&s), settles);
+        let ended = ended.unwrap();
+        assert_eq!(ended["revision"], candidate.revision);
+        let recorded = durable().await;
+        assert_eq!(
+            (recorded.confirmed, recorded.reserved),
+            (Some(candidate), None)
+        );
+        assert_eq!(
+            (&ended["mode"], &ended["access"]),
+            (&json!("enforce"), &json!("legacy"))
+        );
+        let after = kept_profile().await;
+        assert_eq!(after.0, "enforce");
+        assert_ne!(
+            after.1, before.1,
+            "a check of the former selection writes nothing more"
+        );
+        for id in [scoped, anyone] {
+            let rule = db::firewall::get("edge", id).await.unwrap().unwrap();
+            assert_eq!(
+                (rule.status.as_str(), rule.waiting, rule.held),
+                ("active", false, Some(true))
+            );
+        }
+        // With the node's next report the provider follows: the scoped allow by itself, the open one once somebody approves it.
+        edge_reports(&s).await;
+        for _ in 0..50 {
+            tick().await;
+            if kept_profile().await.2 == "configuration_matches" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let show = call(&s, Method::GET, NODE, None).await.1;
+        let selection = &show["data"]["selection"];
+        assert_eq!(selection["status"], "configuration_matches", "{show}");
+        assert_eq!(selection["pending_allow_ids"], json!([anyone]));
+        let rules = remote.lock().unwrap().rules.clone();
+        let opens = |port: &str| {
+            rules
+                .iter()
+                .any(|rule| rule["destination_port_start"] == port)
+        };
+        assert!(opens("8096") && !opens("8097") && !opens("22"), "{rules:?}");
+
+        // The same end when a new Hub hears of it: the node, its rules and the profile as they were before, and one more try.
+        for id in [scoped, anyone] {
+            db::firewall::wait(id, Utc::now()).await.unwrap();
+        }
+        db::sql("UPDATE firewall_rules SET held = 0")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        agent.firewall("edge", |f| f.coexists = true);
+        orbit_hub_core::firewall::snapshot::deliver(&s, "edge")
+            .await
+            .unwrap();
+        edge_reports(&s).await;
+        db::sql("UPDATE upcloud_firewalls SET profile = json_set(profile, '$.mode', 'coexist')")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        let settled = durable().await;
+        assert_eq!(settled.rules, [waits(scoped), waits(anyone)]);
+        assert_eq!((&settled.mode, settled.reserved), (&json!("coexist"), None));
+        let former = settled.confirmed.unwrap();
+        assert_eq!(held(), Some(former));
+        let op = stops_during_a_retirement(&s).await;
+        let open = durable().await;
+        let (began, candidate) = open.reserved.unwrap();
+        assert_eq!((began, candidate.revision), (former, settled.highest + 1));
+        assert_eq!(
+            open,
+            Durable {
+                reserved: Some((former, candidate)),
+                highest: candidate.revision,
+                ..settled.clone()
+            },
+            "the node kept it, and the records say nothing of that yet"
+        );
+        assert_eq!(held(), Some(candidate));
+        let ended = resumes_after_a_restart(&s, op).await.unwrap();
+        assert_eq!(
+            ended,
+            json!({"mode": "enforce", "access": "legacy", "revision": candidate.revision})
+        );
+        let now = durable().await;
+        assert_ne!(now.selection, settled.selection);
+        let is_active = |id| (id, "active".to_owned(), false, Some(true));
+        assert_eq!(
+            now,
+            Durable {
+                confirmed: Some(candidate),
+                reserved: None,
+                highest: candidate.revision,
+                mode: json!("enforce"),
+                selection: now.selection.clone(),
+                rules: vec![is_active(scoped), is_active(anyone)],
+            }
+        );
+    });
+    tokio::select! {
+        result=axum::serve(listener,simulator(remote.clone())).into_future()=>panic!("simulator stopped: {result:?}"),
+        ()=with_test_server(addr, retired)=>{}
+    }
 }

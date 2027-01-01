@@ -52,6 +52,9 @@ mod linked_roots;
 #[path = "engine_tests/orbit_tasks.rs"]
 mod orbit_tasks;
 
+#[path = "engine_tests/pr_wakes.rs"]
+mod pr_wakes;
+
 #[path = "engine_tests/membership.rs"]
 mod membership;
 
@@ -5847,15 +5850,20 @@ async fn a_restart_cancels_a_queued_buffered_provider_notification() {
             .await;
         }
         dispatch(&engine, message("t1", "c5", "after")).await;
+        let mut saved = provider_wake("c6", "Command finished");
+        saved["providerContinuation"] = json!({"generation":"held","providerThreadId":"provider-thread:t1",
+            "providerSessionId":"prior","providerInstanceId":"claudeAgent","completions":[{"taskId":"build","outcome":"completed"}]});
+        // Provider metadata belongs to the internal dispatch, outside the client contract.
+        assert!(engine.inner().dispatch_value(saved).await.is_ok());
         let p = projection(&engine, "t1").await;
-        for run in ["run:t1:2", "run:t1:3", "run:t1:4"] {
+        for run in ["run:t1:2", "run:t1:3", "run:t1:4", "run:t1:5"] {
             assert_eq!(run_of(&p, run)["status"], "queued", "{run}");
         }
     }
     let engine = open_held(&db);
     let p = projection(&engine, "t1").await;
     assert_eq!(run_of(&p, "run:t1:2")["status"], "cancelled");
-    for run in ["run:t1:3", "run:t1:4"] {
+    for run in ["run:t1:3", "run:t1:4", "run:t1:5"] {
         assert_eq!(run_of(&p, run)["status"], "queued", "{run}");
         assert_eq!(run_of(&p, run)["queueHeld"], true, "{run}");
     }

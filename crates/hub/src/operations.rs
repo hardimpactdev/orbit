@@ -41,8 +41,12 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
                 Box::pin(orbit_hub_nodes::operations::firewall::resume(s, op.clone())) as Job,
             )
         }
-        kinds::firewall::ACCESS => Resumed::from(Box::pin(
+        // A queued one claims itself together with its switch.
+        kinds::firewall::ACCESS => Resumed::claiming(Box::pin(
             orbit_hub_core::firewall::snapshot::switch::resume(s, op.clone()),
+        ) as Job),
+        kinds::firewall::UFW_RETIRE => Resumed::claiming(Box::pin(
+            orbit_hub_core::firewall::snapshot::switch::retire::resume(s, op.clone()),
         ) as Job),
         kinds::tools::UPDATE
             if op.status == db::Status::Queued
@@ -235,6 +239,10 @@ mod resume_tests {
             (firewall::DENY, json!({"rule_id": 3})),
             (firewall::REMOVE, json!({"rule_id": 3})),
             (kinds::firewall::ACCESS, json!({"access": "strict"})),
+            (
+                kinds::firewall::UFW_RETIRE,
+                json!({"ufw_rules_sha256": "ab".repeat(32)}),
+            ),
             (kind::NODE_CONVERGE, json!({"roles": null, "full": false})),
             (
                 kind::NODE_CONVERGE,

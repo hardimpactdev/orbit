@@ -40,6 +40,7 @@ use gpui_kit::{
 use serde_json::Value;
 
 use crate::annotator_surfaces::{self, SurfaceHitTester};
+use crate::handover_observer::HandoverPage;
 use crate::input::{map_cursor_style, map_modifiers, map_mouse_button};
 use crate::local_page::{LocalPage, random_hex};
 use crate::runtime_warmup;
@@ -273,6 +274,9 @@ pub struct IsolatedSurface {
     view: Rc<RefCell<Option<HostView>>>,
     /// The page of an earlier Conn to take over instead of making one, once.
     reattach: Rc<Cell<Option<RecordedPage>>>,
+    /// The page this surface stands in for in a test, which has no view.
+    #[cfg(any(test, feature = "test-support"))]
+    page_for_test: Option<conn_web_proto::PageId>,
     annotator_surface: Option<PanelSurface>,
     /// Cached CDP hit-tester for the live `HostView`.
     hit_tester: Rc<RefCell<Option<Arc<dyn SurfaceHitTester>>>>,
@@ -436,6 +440,8 @@ impl IsolatedSurface {
             sent_pointer: Vec::new(),
             view: Rc::new(RefCell::new(None)),
             reattach: Rc::new(Cell::new(None)),
+            #[cfg(any(test, feature = "test-support"))]
+            page_for_test: None,
             annotator_surface: None,
             hit_tester: Rc::new(RefCell::new(None)),
             rendered_frame: None,
@@ -542,6 +548,8 @@ impl IsolatedSurface {
             sent_pointer: Vec::new(),
             view: Rc::new(RefCell::new(None)),
             reattach: Rc::new(Cell::new(None)),
+            #[cfg(any(test, feature = "test-support"))]
+            page_for_test: None,
             annotator_surface: None,
             hit_tester: Rc::new(RefCell::new(None)),
             rendered_frame: None,
@@ -590,6 +598,18 @@ impl IsolatedSurface {
             annotator_surfaces::remove(&previous.id);
         }
         self.annotator_surface = Some(PanelSurface { id, label, state });
+    }
+
+    /// Takes the page out of the Annotator's reach.
+    pub(crate) fn withhold_from_annotator(&mut self) {
+        if let Some(surface) = self.annotator_surface.take() {
+            annotator_surfaces::remove(&surface.id);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn offers_annotator(&self) -> bool {
+        self.annotator_surface.is_some()
     }
 
     /// The same Web Panel can change serving tabs without loading another document.
@@ -711,10 +731,24 @@ impl IsolatedSurface {
 
     /// The page this surface controls and a handle on its commands, for an update handover.
     #[must_use]
-    pub fn handover_page(&self) -> Option<(conn_web_proto::PageId, conn_web::proxy::PageClient)> {
-        let view = self.view.borrow();
-        let view = view.as_ref()?;
-        Some((view.page_id(), view.client()))
+    pub fn handover_page(&self) -> Option<HandoverPage> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(page) = self.page_for_test {
+            return Some(HandoverPage { page, client: None });
+        }
+        self.view.borrow().as_ref().map(HandoverPage::of)
+    }
+
+    /// Whether the page has the keyboard.
+    #[must_use]
+    pub fn has_keyboard(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
+    }
+
+    /// Makes this surface stand in for one whose view shows `page`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_page_for_test(&mut self, page: Option<conn_web_proto::PageId>) {
+        self.page_for_test = page;
     }
 
     /// The frame on screen now, so a placeholder can stand in for this page elsewhere.
@@ -982,7 +1016,6 @@ impl IsolatedSurface {
         }
 
         self.creating_view.set(true);
-        let page_url = self.page_url.clone();
         let prefix = self.prefix.clone();
         let view_slot = self.view.clone();
         let hit_tester_slot = self.hit_tester.clone();
@@ -1016,6 +1049,11 @@ impl IsolatedSurface {
                 creating_flag.set(false);
                 return;
             }
+            // Read now, not when the view was asked for: the owner may send it elsewhere after.
+            let page_url = entity
+                .upgrade()
+                .map(|surface| surface.read(cx).page_url.clone())
+                .unwrap_or_default();
             // Only consume the record once the deferred open can actually run.
             let reattach = reattach.take();
             if reattach.is_some() {
@@ -1150,6 +1188,9 @@ impl IsolatedSurface {
                         // Load milestones reach CDP listeners (the agent driver waits on them).
                         browser_view.cdp_subscribe(&["Page"]);
                         browser_view.resume_events();
+                        if reattached {
+                            crate::handover_queue::deliver_held(&browser_view);
+                        }
                         let record = PageRecord {
                             page: browser_view.page_id(),
                             document: browser_view.navigation().and_then(|(document, _)| document),
@@ -1236,6 +1277,13 @@ impl IsolatedSurface {
                     None => ViewOpen::TestEvent(SurfaceEvent::PageLoaded { url: page_url }),
                 };
                 finish(opened, cx);
+                return;
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(view) = reattach.and_then(|(incarnation, page)| {
+                crate::handover_observer::take_promoted_view(incarnation, page)
+            }) {
+                finish(ViewOpen::Reattached(Ok(view)), cx);
                 return;
             }
             #[cfg(any(test, feature = "test-support"))]
@@ -1517,7 +1565,6 @@ impl IsolatedSurface {
         if !self.focus_handle.is_focused(window) {
             return;
         }
-        conn_ui::activity::note_user_input();
         cx.emit(SurfaceEvent::UserInput {
             typed: crate::web_keyboard::edits_text(&event.keystroke),
         });

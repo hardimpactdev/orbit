@@ -8,8 +8,8 @@ use orbit_proto::{
     action,
     instance_check::{Commit, MergeRound},
     instance_publish::{
-        CHECKOUT_DIRTY, Export, FetchMergeBase, HEAD_DRIFT, MAX_BUNDLE_BYTES, TaskCheckout,
-        UPLOAD_TIMEOUT,
+        CHECKOUT_DIRTY, Export, FetchMergeBase, HEAD_DRIFT, MAX_BUNDLE_BYTES, SyncTaskHead,
+        TaskCheckout, UPLOAD_TIMEOUT,
     },
 };
 use uuid::Uuid;
@@ -124,14 +124,7 @@ fn node_failure(error: operations::JobError) -> Refusal {
     Refusal::conflict(code, orbit_redact::redact_credentials(error.message()))
 }
 
-pub(crate) async fn prepare_merge(state: &AppState, id: i64, round: MergeRound) -> HostResult<()> {
-    let target = target(id, round.head).await?;
-    if target.base_branch != round.base_branch {
-        return Err(Refusal::conflict(
-            "tasks.merge_base_changed",
-            "The pull request no longer targets the Project's default branch.",
-        ));
-    }
+async fn read_token(state: &AppState, target: &Target) -> HostResult<String> {
     operations::require_online(state, &target.node)
         .await
         .map_err(node_failure)?;
@@ -144,16 +137,52 @@ pub(crate) async fn prepare_merge(state: &AppState, id: i64, round: MergeRound) 
     .map_err(|_| {
         Refusal::conflict(
             "tasks.github_token_unavailable",
-            "Could not read the Project's default branch.",
+            "Could not read the Project's repository.",
         )
     })?;
+    Ok(token.token)
+}
+
+pub(crate) async fn sync_head(
+    state: &AppState,
+    id: i64,
+    delivered: Commit,
+    published: Commit,
+) -> HostResult<()> {
+    let target = target(id, delivered).await?;
+    let order = SyncTaskHead {
+        source_token: read_token(state, &target).await?,
+        checkout: target.checkout,
+        published,
+        starting_commit: target.base_commit,
+        repository_url: target.repository.https_url(),
+    };
+    operations::send_action(
+        state,
+        &target.node,
+        action::INSTANCE_TASK_SYNC,
+        serde_json::json!(order),
+    )
+    .await
+    .map_err(node_failure)?;
+    Ok(())
+}
+
+pub(crate) async fn prepare_merge(state: &AppState, id: i64, round: MergeRound) -> HostResult<()> {
+    let target = target(id, round.head).await?;
+    if target.base_branch != round.base_branch {
+        return Err(Refusal::conflict(
+            "tasks.merge_base_changed",
+            "The pull request no longer targets the Project's default branch.",
+        ));
+    }
     let order = FetchMergeBase {
+        source_token: read_token(state, &target).await?,
         checkout: target.checkout,
         base: round.base,
         base_branch: round.base_branch,
         starting_commit: target.base_commit,
         repository_url: target.repository.https_url(),
-        source_token: token.token,
     };
     operations::send_action(
         state,

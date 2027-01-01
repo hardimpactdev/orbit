@@ -48,7 +48,7 @@
 //!   it back to the probe, which finds the winner, or launches again when the locks are free and
 //!   nobody won. All of it within [`HostOptions::contention_budget`].
 
-use super::{HostCommand, HostOptions, HostSession, LaunchError, StageSource};
+use super::{ExistingHost, HostCommand, HostOptions, HostSession, LaunchError, StageSource};
 use crate::host_staging;
 use crate::ipc::{self, Connection, IpcError, PeerRequirement, ReadLimit};
 use crate::profile_lock::ProfileError;
@@ -688,7 +688,7 @@ pub(super) fn connect_or_start(
 pub(super) fn connect_existing(
     command: &HostCommand,
     options: &HostOptions,
-) -> Result<Option<HostSession>, LaunchError> {
+) -> Result<ExistingHost<HostSession>, LaunchError> {
     if options.cancelled() {
         return Err(LaunchError::cancelled());
     }
@@ -706,10 +706,9 @@ pub(super) fn connect_existing(
                     pid: session.proxy().peer().pid,
                 },
             );
-            Ok(Some(session))
+            Ok(ExistingHost::Attached(session))
         }
-        // Another build, nobody, or a host starting or leaving: nothing to observe. A mismatched
-        // host is never sent `Replaced`; its connection only closes.
+        // A mismatched host is never sent `Replaced`; its connection only closes.
         Probe::Mismatch { pid, why } => {
             report(
                 call,
@@ -718,15 +717,21 @@ pub(super) fn connect_existing(
                     why,
                 },
             );
-            Ok(None)
+            Ok(ExistingHost::OtherBuild)
         }
         Probe::Busy(why) => {
-            report(call, AttachOutcome::Skip { pid: None, why });
-            Ok(None)
+            report(
+                call,
+                AttachOutcome::Skip {
+                    pid: None,
+                    why: why.clone(),
+                },
+            );
+            Ok(ExistingHost::Busy(why))
         }
         Probe::Absent => {
             report(call, AttachOutcome::Absent);
-            Ok(None)
+            Ok(ExistingHost::Absent)
         }
     }
 }

@@ -815,10 +815,48 @@ fn missing(reason: dashboard::Reason) -> dashboard::Count {
     dashboard::Count::new(None, BTreeSet::from([reason]))
 }
 
-/// An answer without any gap: every series, one model, and each machine with its volume.
+/// What got done in Project `id`: as many tasks as its number, after half of them, and one deploy after none.
+fn project(id: i64) -> dashboard::ProjectResults {
+    let both = |previous: f64, current: f64| dashboard::Compared {
+        current: whole(current),
+        previous: whole(previous),
+        change: dashboard::Change::between(&whole(previous), &whole(current)),
+    };
+    dashboard::ProjectResults {
+        id,
+        completed_tasks: both(id as f64 / 2.0, id as f64),
+        succeeded_deploys: both(0.0, 1.0),
+    }
+}
+
+/// How the Operations of `kind` went. Only the whole fleet has the times.
+fn kind(query: &dashboard::Query, kind: &str) -> dashboard::KindResults {
+    let both = |previous: f64, current: f64| dashboard::Compared {
+        current: whole(current),
+        previous: whole(previous),
+        change: dashboard::Change::between(&whole(previous), &whole(current)),
+    };
+    let time = |previous, current| {
+        if query.reach.fleet {
+            both(previous, current)
+        } else {
+            dashboard::Compared::gap(dashboard::Reason::FleetAccessRequired)
+        }
+    };
+    dashboard::KindResults {
+        kind: kind.into(),
+        finished: both(8.0, 12.0),
+        failed: both(0.0, 3.0),
+        p50: time(4.0, 6.0),
+        p95: time(40.0, 60.0),
+    }
+}
+
+/// An answer without any gap: every series, one model, each Project, one kind of Operations, and each machine with its volume.
 fn known(query: &dashboard::Query) -> dashboard::Reply {
     use dashboard::{
-        Change, Disk, Forecast, Metric, ModelTokens, Models, NoForecast, Reply, Series, Volume,
+        Change, Disk, Forecast, MAX_PROJECTS, Metric, ModelTokens, Models, NoForecast,
+        OperationKinds, Projects, Reply, Series, Volume,
     };
 
     let scraped = "2026-12-30T10:41:31Z".parse().unwrap();
@@ -833,6 +871,24 @@ fn known(query: &dashboard::Query) -> dashboard::Reply {
         }],
         reasons: BTreeSet::new(),
     });
+    let reached = &query.reach.projects;
+    reply.projects = Some(Projects {
+        found: reached
+            .iter()
+            .take(MAX_PROJECTS)
+            .map(|id| project(*id))
+            .collect(),
+        more: reached.len() > MAX_PROJECTS,
+        reasons: BTreeSet::new(),
+    });
+    let mut kinds = OperationKinds::gap(query, dashboard::Reason::Unavailable);
+    if OperationKinds::reached(query) {
+        let one = kind(query, "node.converge");
+        kinds.mean = one.p50.clone();
+        kinds.found.push(one);
+        kinds.reasons.clear();
+    }
+    reply.operation_kinds = Some(kinds);
     for machine in &mut reply.machines {
         machine.newest_scrape = Some(scraped);
         machine.cpu = Series::build(query, Metric::Cpu, "busy", |_| whole(0.5));
@@ -912,6 +968,7 @@ async fn dashboard_metrics_are_partial_while_any_number_of_either_window_is_miss
     .statement()
     .await
     .unwrap();
+    add_project(42, "Shop", NODE).await;
     let state = state(&app).await;
     let host = app.resolve::<dyn Host>().await;
     let left = app.resolve::<Left>().await;
@@ -964,7 +1021,30 @@ async fn dashboard_metrics_are_partial_while_any_number_of_either_window_is_miss
     let mut tokens = tokens.filter(|one| one["metric"] == "tokens");
     assert!(tokens.all(|one| one["previous"]["coverage"] == "complete"));
 
-    let partly: [(&str, Change); 10] = [
+    let partly: [(&str, Change); 16] = [
+        ("a kind that is new", |_, reply| {
+            let kind = &mut reply.operation_kinds.as_mut().unwrap().found[0];
+            (kind.failed.previous, kind.failed.change) = (missing(Reason::Absent), None);
+        }),
+        ("a time that is not known", |_, reply| {
+            let kind = &mut reply.operation_kinds.as_mut().unwrap().found[0];
+            (kind.p95.previous, kind.p95.change) = (missing(Reason::MissedScrapes), None);
+        }),
+        ("no mean", |_, reply| {
+            let kinds = reply.operation_kinds.as_mut().unwrap();
+            kinds.mean = dashboard::Compared::gap(Reason::MissedScrapes);
+        }),
+        ("no kind could be read", |query, reply| {
+            let gap = dashboard::OperationKinds::gap(query, Reason::TimedOut);
+            reply.operation_kinds = Some(gap);
+        }),
+        ("a project that is new", |_, reply| {
+            let tasks = &mut reply.projects.as_mut().unwrap().found[0].completed_tasks;
+            (tasks.previous, tasks.change) = (missing(Reason::Absent), None);
+        }),
+        ("no project could be read", |query, reply| {
+            reply.projects = Some(dashboard::Projects::gap(query, Reason::TimedOut));
+        }),
         ("a model that is used no more", |_, reply| {
             model(reply, missing(Reason::Absent), whole(7.0));
         }),
@@ -1114,6 +1194,224 @@ async fn dashboard_metrics_are_partial_while_any_number_of_either_window_is_miss
     assert_eq!(wrong, Vec::<String>::new());
 }
 
+async fn add_project(id: i64, name: &str, node: &str) {
+    db::sql(
+        "INSERT INTO projects (id, name, slug, code, type, source_access, node, created_at, updated_at)
+             VALUES (?1, ?2, 'p' || ?1, 'p' || ?1, 'laravel', 'public', (SELECT id FROM nodes WHERE name = ?3), ?4, ?4)",
+    )
+    .unwrap()
+    .bind(id)
+    .bind(name)
+    .bind(node)
+    .bind(db::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// The Hub asks about the Projects that a reader reaches and names those in the answer. What the reader does not reach is not
+/// there, in no list, count or reason, also when the node says something about it.
+#[laravel::test(app = testing_known)]
+async fn the_dashboard_names_the_projects_that_its_reader_reaches(app: Application) {
+    const IDLE: &str = "idle";
+    let idle_ip = Ipv4Addr::new(10, 44, 0, 12);
+
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, EXPORTER_IP).await;
+    seed_node(&app, IDLE, idle_ip).await;
+    db::sql(
+        "INSERT INTO metrics_stack (id, node, domain, deployment, readiness)
+         VALUES (1, (SELECT id FROM nodes WHERE name = ?1), 'metrics.orbit', 'synthetic', 'ready')",
+    )
+    .unwrap()
+    .bind(NODE)
+    .statement()
+    .await
+    .unwrap();
+    add_project(42, "Shop", EXPORTER).await;
+    add_project(43, "Newsletter", NODE).await;
+    // It is on no node, so only the fleet has it.
+    add_project(44, "Handbook", "none").await;
+    let state = state(&app).await;
+    let host = app.resolve::<dyn Host>().await;
+    let left = app.resolve::<Left>().await;
+    let agent = state.bus.agent().unwrap();
+    let now = "2026-12-30T10:42:05Z".parse().unwrap();
+    let show = async |ip: Ipv4Addr, change: Change| {
+        *left.0.lock().unwrap() = change;
+        let caller = crate::access::caller(ip.into()).await.unwrap().unwrap();
+        let period = dashboard::Period::Day;
+        let read = crate::api::insights::read(&state, &*host, &caller, period, now).await;
+        let shown = serde_json::to_value(read.unwrap()).unwrap();
+        crate::api::insights::tests::assert_documented(&shown);
+        let asked = agent.runs().pop().unwrap();
+        (shown, asked.params["reach"]["projects"].clone())
+    };
+    let names = |shown: &Value| -> Vec<(Value, Value)> {
+        let found = shown["projects"]["found"].as_array().unwrap().iter();
+        found
+            .map(|one| (one["ref"].clone(), one["name"].clone()))
+            .collect()
+    };
+    let named = |id: i64, name: &str| (json!({"type": "project", "id": id}), json!(name));
+    let (shop, newsletter, handbook) = (
+        named(42, "Shop"),
+        named(43, "Newsletter"),
+        named(44, "Handbook"),
+    );
+
+    let (all, asked) = show(SERVING_IP, |_, _| {}).await;
+    assert_eq!(asked, json!([42, 43, 44]));
+    assert_eq!(names(&all), [shop.clone(), newsletter, handbook.clone()]);
+    assert_eq!(all["projects"]["more"], false);
+    assert_eq!(
+        all["projects"]["found"][0]["completed_tasks"],
+        json!({
+            "current": {"value": 42.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 21.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 21.0, "ratio": 1.0},
+        })
+    );
+    assert_eq!(
+        all["projects"]["found"][0]["succeeded_deploys"]["change"],
+        json!({"difference": 1.0, "ratio": null})
+    );
+
+    // One of three, and nothing about the others.
+    let (own, asked) = show(EXPORTER_IP, |_, _| {}).await;
+    assert_eq!((asked, names(&own)), (json!([42]), vec![shop.clone()]));
+    assert_eq!(own["projects"]["more"], false);
+    assert_eq!(own["projects"]["reasons"], json!([]));
+    assert_eq!(own["sources"]["metrics"]["status"], "available");
+    for other in ["Newsletter", "Handbook"] {
+        assert!(!own.to_string().contains(other), "{own}");
+    }
+    let nothing = json!({"found": [], "more": false, "reasons": []});
+    let (none, asked) = show(idle_ip, |_, _| {}).await;
+    assert_eq!((asked, &none["projects"]), (json!([]), &nothing));
+
+    // A reader without any misses nothing either in the answer of an agent that does not know the list yet. Another one is told.
+    let (none, _) = show(idle_ip, |_, reply| reply.projects = None).await;
+    assert_eq!(none["projects"], nothing);
+    assert_eq!(none["sources"], own["sources"]);
+    let (unread, _) = show(EXPORTER_IP, |_, reply| reply.projects = None).await;
+    assert_eq!(unread["projects"]["reasons"], json!(["unavailable"]));
+    assert_eq!(unread["series"], own["series"]);
+
+    // A node that names another Project has not answered the question.
+    let (wrong, _) = show(EXPORTER_IP, |_, reply| {
+        reply.projects.as_mut().unwrap().found.push(project(43));
+    })
+    .await;
+    assert_eq!(names(&wrong), []);
+    assert_eq!(wrong["projects"]["reasons"], json!(["unavailable"]));
+    assert!(!wrong.to_string().contains("Newsletter"));
+    // A gap is shown with its reason, and never as zero.
+    let (short, _) = show(EXPORTER_IP, |_, reply| {
+        let tasks = &mut reply.projects.as_mut().unwrap().found[0].completed_tasks;
+        (tasks.previous, tasks.change) = (missing(dashboard::Reason::Absent), None);
+    })
+    .await;
+    let tasks = &short["projects"]["found"][0]["completed_tasks"];
+    assert_eq!(
+        (&tasks["previous"], &tasks["change"]),
+        (
+            &json!({"value": null, "coverage": "gap", "reasons": ["absent"]}),
+            &Value::Null
+        )
+    );
+
+    // A deleted Project is asked about no more.
+    let delete = async |id: i64| {
+        let delete = db::sql("DELETE FROM projects WHERE id = ?1").unwrap();
+        delete.bind(id).statement().await.unwrap();
+    };
+    delete(43).await;
+    let (left_over, asked) = show(SERVING_IP, |_, _| {}).await;
+    assert_eq!(asked, json!([42, 44]));
+    assert_eq!(names(&left_over), [shop, handbook]);
+    assert_eq!(left_over["series"], all["series"]);
+}
+
+/// The kinds of Operations are shown as the node says them. The whole fleet has their times, and a reader of a part is told why it
+/// has none, which is no gap in its answer. An agent that does not know the list yet did not say that there are none.
+#[laravel::test(app = testing_known)]
+async fn the_dashboard_gives_the_times_of_each_kind_to_the_whole_fleet_only(app: Application) {
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, EXPORTER_IP).await;
+    db::sql(
+        "INSERT INTO metrics_stack (id, node, domain, deployment, readiness)
+         VALUES (1, (SELECT id FROM nodes WHERE name = ?1), 'metrics.orbit', 'synthetic', 'ready')",
+    )
+    .unwrap()
+    .bind(NODE)
+    .statement()
+    .await
+    .unwrap();
+    let state = state(&app).await;
+    let host = app.resolve::<dyn Host>().await;
+    let left = app.resolve::<Left>().await;
+    let now = "2026-12-30T10:42:05Z".parse().unwrap();
+    let show = async |ip: Ipv4Addr, change: Change| {
+        *left.0.lock().unwrap() = change;
+        let caller = crate::access::caller(ip.into()).await.unwrap().unwrap();
+        let period = dashboard::Period::Day;
+        let read = crate::api::insights::read(&state, &*host, &caller, period, now).await;
+        let shown = serde_json::to_value(read.unwrap()).unwrap();
+        crate::api::insights::tests::assert_documented(&shown);
+        shown
+    };
+    let count = |value: f64| json!({"value": value, "coverage": "complete", "reasons": []});
+    let both = |previous: f64, current: f64, ratio: Value| {
+        json!({
+            "current": count(current),
+            "previous": count(previous),
+            "change": {"difference": current - previous, "ratio": ratio},
+        })
+    };
+    let refused = json!({"value": null, "coverage": "gap", "reasons": ["fleet_access_required"]});
+    let refused = json!({"current": refused, "previous": refused, "change": null});
+    let (finished, failed) = (both(8.0, 12.0, json!(0.5)), both(0.0, 3.0, json!(null)));
+
+    let all = show(SERVING_IP, |_, _| {}).await;
+    let (median, slow) = (both(4.0, 6.0, json!(0.5)), both(40.0, 60.0, json!(0.5)));
+    assert_eq!(
+        all["operation_kinds"],
+        json!({
+            "found": [{"kind": "node.converge", "finished": finished, "failed": failed, "p50": median, "p95": slow}],
+            "more": false,
+            "mean": median,
+            "reasons": [],
+        })
+    );
+    let own = show(EXPORTER_IP, |_, _| {}).await;
+    assert_eq!(
+        own["operation_kinds"],
+        json!({
+            "found": [{"kind": "node.converge", "finished": finished, "failed": failed, "p50": refused, "p95": refused}],
+            "more": false,
+            "mean": refused,
+            "reasons": [],
+        })
+    );
+    assert_eq!(own["sources"]["metrics"]["status"], "available");
+
+    let unread = show(EXPORTER_IP, |_, reply| reply.operation_kinds = None).await;
+    let expected = json!({"found": [], "more": false, "mean": refused, "reasons": ["unavailable"]});
+    assert_eq!(unread["operation_kinds"], expected);
+    assert_eq!(unread["sources"]["metrics"]["status"], "partial");
+    for kept in ["series", "projects", "machines", "now"] {
+        assert_eq!(unread[kept], own[kept], "{kept}");
+    }
+    // A node that gives this reader a time has not answered its question.
+    let wrong = show(EXPORTER_IP, |_, reply| {
+        let kinds = reply.operation_kinds.as_mut().unwrap();
+        kinds.mean = kinds.found[0].finished.clone();
+    })
+    .await;
+    assert_eq!(wrong["operation_kinds"], expected);
+}
+
 /// The node's answer as it really travels: as JSON over the message bus. The Hub shows its numbers as they are, and checks only
 /// that they answer the question and compare nothing across a restore.
 #[laravel::test(app = testing)]
@@ -1178,6 +1476,202 @@ async fn a_dashboard_answer_keeps_its_change_over_the_message_bus(app: Applicati
     let change = reply.series[0].change.unwrap();
     assert_eq!(change.difference, -10.0);
     agent.close().await;
+}
+
+/// The Hub is updated before the agents. The answer of one that does not know the list of Projects yet, as it sent it, keeps all
+/// that is in it, and the list alone could not be read. A list that is there is checked all the same.
+#[laravel::test(app = testing)]
+async fn the_dashboard_keeps_the_answer_of_an_agent_without_the_list_of_projects(app: Application) {
+    // With a list the same answer is whole. A list with a Project that the reader does not reach makes it none.
+    let [shown, named, refused] = older_answers(
+        &app,
+        include_str!("../../../proto/tests/fixtures/dashboard-reply-before-projects.json"),
+        [7, 8].map(|id| added_kinds(1) + &added_project(id)),
+    )
+    .await;
+    let unread = json!({"found": [], "more": false, "reasons": ["unavailable"]});
+    assert_eq!(shown["projects"], unread);
+    assert_eq!(shown["sources"]["metrics"]["status"], "partial");
+    assert_eq!(named["projects"]["found"][0]["name"], "Shop");
+    assert_eq!(named["sources"]["metrics"]["status"], "available");
+    assert_eq!(refused["projects"], unread);
+    assert_eq!(refused["sources"]["metrics"]["status"], "unavailable");
+    assert_eq!(refused["series"][0]["current"]["value"], Value::Null);
+}
+
+/// The same for an agent that knows the Projects, and not the kinds of Operations.
+#[laravel::test(app = testing)]
+async fn the_dashboard_keeps_the_answer_of_an_agent_without_the_list_of_kinds(app: Application) {
+    const SENT: &str =
+        include_str!("../../../proto/tests/fixtures/dashboard-reply-before-operation-kinds.json");
+
+    // It is on no node, so only the fleet has it.
+    add_project(8, "Newsletter", "none").await;
+    // More kinds than fit make the answer none.
+    let lists = [1, 21].map(added_kinds);
+    let [shown, named, refused] = older_answers(&app, SENT, lists).await;
+    let unread = |reason: &str| {
+        let gap = json!({"value": null, "coverage": "gap", "reasons": [reason]});
+        let mean = json!({"current": gap, "previous": gap, "change": null});
+        json!({"found": [], "more": false, "mean": mean, "reasons": [reason]})
+    };
+    assert_eq!(shown["operation_kinds"], unread("unavailable"));
+    assert_eq!(shown["sources"]["metrics"]["status"], "partial");
+    let sent: Value = serde_json::from_str(SENT).unwrap();
+    let mut projects = sent["projects"].clone();
+    for (project, name) in Iterator::zip(
+        projects["found"].as_array_mut().unwrap().iter_mut(),
+        ["Newsletter", "Shop"],
+    ) {
+        let project = project.as_object_mut().unwrap();
+        let id = project.remove("id").unwrap();
+        project.insert("ref".into(), json!({"type": "project", "id": id}));
+        project.insert("name".into(), name.into());
+    }
+    assert_eq!(shown["projects"], projects);
+
+    assert_eq!(named["projects"], projects);
+    assert_eq!(named["operation_kinds"]["found"][0]["kind"], "synthetic.0");
+    assert_eq!(named["sources"]["metrics"]["status"], "available");
+    assert_eq!(refused["operation_kinds"], unread("too_large"));
+    assert_eq!(
+        refused["projects"],
+        json!({"found": [], "more": false, "reasons": ["too_large"]})
+    );
+    assert_eq!(refused["sources"]["metrics"]["status"], "unavailable");
+    assert_eq!(refused["series"][0]["current"]["value"], Value::Null);
+}
+
+/// What a newer agent adds to its answer: one Project, or some kinds of Operations.
+fn added_project(id: i64) -> String {
+    let both = one_in_both();
+    let project = json!({"id": id, "completed_tasks": both, "succeeded_deploys": both});
+    let projects = json!({"found": [project], "more": false, "reasons": []});
+    format!("\"projects\":{projects},")
+}
+
+fn added_kinds(count: usize) -> String {
+    let both = one_in_both();
+    let found = (0..count).map(|at| {
+        json!({"kind": format!("synthetic.{at}"), "finished": both, "failed": both, "p50": both, "p95": both})
+    });
+    let found: Vec<_> = found.collect();
+    let kinds = json!({"found": found, "more": false, "mean": both, "reasons": []});
+    format!("\"operation_kinds\":{kinds},")
+}
+
+fn one_in_both() -> Value {
+    let count = json!({"value": 1.0, "coverage": "complete", "reasons": []});
+    json!({"current": count, "previous": count, "change": {"difference": 0.0, "ratio": 0.0}})
+}
+
+/// What the Hub shows of `recorded`, the literal answer of an older agent about a fleet with three machines, and then of the same
+/// answer with each of `lists` in it. All that the agent sent has to be in the first one.
+async fn older_answers(
+    app: &Application,
+    recorded: &'static str,
+    lists: [String; 2],
+) -> [Value; 3] {
+    use orbit_bus_proto::fleet;
+
+    seed_metrics_node(app).await;
+    db::sql(
+        "INSERT INTO metrics_stack (id, node, domain, deployment, readiness)
+         VALUES (1, (SELECT id FROM nodes WHERE name = ?1), 'metrics.orbit', 'synthetic', 'ready')",
+    )
+    .unwrap()
+    .bind(NODE)
+    .statement()
+    .await
+    .unwrap();
+    add_project(7, "Shop", NODE).await;
+    let state = (*state(app).await).clone();
+    let bus = crate::live_bus::LiveBus::serving(&state).await;
+    let agent = bus.join(&state, NODE).await;
+    let subject = fleet::to_node(&crate::live_bus::identity(NODE).await, fleet::RPC);
+    let list = Arc::new(Mutex::new(String::new()));
+    let added = Arc::clone(&list);
+    let serving = agent.serve_calls(&subject, move |request| {
+        let added = added.lock().unwrap().clone();
+        async move {
+            let request: rpc::Request = serde_json::from_slice(&request.payload).unwrap();
+            // The machines of the recorded answer are those of this fleet. Nothing else is changed.
+            let machines = request.params["reach"]["machines"].as_array().unwrap();
+            let mut sent = recorded.to_owned();
+            for (at, machine) in machines.iter().enumerate() {
+                let recorded = uuid::Uuid::from_u128(at as u128 + 1).to_string();
+                assert!(sent.contains(&recorded));
+                sent = sent.replace(&recorded, machine["id"].as_str().unwrap());
+            }
+            sent = sent.replacen('{', &format!("{{{added}"), 1);
+            Ok(format!("{{\"ok\":{sent}}}").into_bytes().into())
+        }
+    });
+    let _serving = serving.await.unwrap();
+
+    let host = app.resolve::<dyn Host>().await;
+    let caller = crate::access::caller(SERVING_IP.into())
+        .await
+        .unwrap()
+        .unwrap();
+    let show = async || {
+        let now = "2026-12-30T10:00:00Z".parse().unwrap();
+        let period = dashboard::Period::Day;
+        let read = crate::api::insights::read(&state, &*host, &caller, period, now).await;
+        let shown = serde_json::to_value(read.unwrap()).unwrap();
+        crate::api::insights::tests::assert_documented(&shown);
+        shown
+    };
+    let shown = show().await;
+    let sent: Value = serde_json::from_str(recorded).unwrap();
+    let values = |buckets: &Value, field: &str| -> Vec<Value> {
+        let buckets = buckets[field].as_array().unwrap().iter();
+        buckets.map(|one| one["value"].clone()).collect()
+    };
+    let assert_kept = |shown: &Value, sent: &Value| {
+        for field in ["metric", "group", "change"] {
+            assert_eq!(shown[field], sent[field]);
+        }
+        for (window, buckets) in [("current", "buckets"), ("previous", "earlier")] {
+            for field in ["value", "coverage", "reasons"] {
+                assert_eq!(
+                    shown[window][field], sent[window][field],
+                    "{}",
+                    sent["metric"]
+                );
+            }
+            assert!(shown[window]["value"].is_number());
+            assert_eq!(shown[window]["values"], json!(values(sent, buckets)));
+        }
+    };
+    let pairs = |field: &str| {
+        let (shown, sent) = (&shown[field], &sent[field]);
+        let (shown, sent) = (shown.as_array().unwrap(), sent.as_array().unwrap());
+        assert_eq!(shown.len(), sent.len(), "{field}");
+        Iterator::zip(shown.clone().into_iter(), sent.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(pairs("series").len(), 20);
+    for (shown, sent) in pairs("series") {
+        assert_kept(&shown, &sent);
+    }
+    assert_eq!(shown["models"], sent["models"]);
+    assert_eq!(pairs("machines").len(), 3);
+    for (at, (machine, sent)) in pairs("machines").iter().enumerate() {
+        assert_eq!(machine["observed_at"], sent["newest_scrape"]);
+        for series in ["cpu", "memory"] {
+            assert_kept(&machine[series], &sent[series]);
+        }
+        let disk = &shown["now"]["disks"][at];
+        assert_eq!(disk["fullest"], sent["disk"]["fullest"]);
+    }
+    let mut with = Vec::new();
+    for added in lists {
+        *list.lock().unwrap() = added;
+        with.push(show().await);
+    }
+    agent.close().await;
+    let [first, second] = with.try_into().unwrap();
+    [shown, first, second]
 }
 
 async fn operation_count() -> i64 {
@@ -6304,7 +6798,7 @@ enum Upgraded {
 /// the next one makes its container again. It is neither replaced nor made before the switch is over, nor when an operator denies it the
 /// exporter then. Without that it is, and a switch that somebody asks for meanwhile waits until it runs.
 async fn an_upgrade_of_prometheus_waits_for_a_switch(app: Application, by: Upgraded, failed: bool) {
-    use orbit_hub_core::firewall::fake::{ask_for_strict, queue_strict, until_waiting};
+    use orbit_hub_core::firewall::fake::{self, ask_for_strict, queue_strict, until_waiting};
     use orbit_hub_core::firewall::{exposures::refresh, paths, snapshot};
     use orbit_proto::firewall::exposure::Access;
 
@@ -6340,7 +6834,7 @@ async fn an_upgrade_of_prometheus_waits_for_a_switch(app: Application, by: Upgra
         false => [before[0] + 1, before[1]],
     };
     let back = async || {
-        let back = snapshot::switch::start(&state, EXPORTER, Access::Legacy).await;
+        let back = fake::switch(&state, EXPORTER, Access::Legacy).await;
         let back = back.unwrap().expect("it was strict");
         let wait = Duration::from_secs(5);
         let done = orbit_hub_core::operations::wait_settled(&state, back.id, wait).await;

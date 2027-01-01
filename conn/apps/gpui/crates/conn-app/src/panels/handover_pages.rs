@@ -1,4 +1,5 @@
-//! The right panel's part in an update handover's live pages ([`crate::handover::cutover`]).
+//! The right panel's part in an update handover's live pages ([`crate::handover::cutover`]). That
+//! of the panel windows is in [`super::window`].
 //!
 //! The outgoing app lists the pages it hands over: every live Browser tab and web panel, with
 //! the one on screen marked visible. The new copy paints the visible page's Observer frames in
@@ -8,17 +9,18 @@
 
 use std::sync::Arc;
 
+use conn_panel_browser::handover_observer::{HandoverPage, PageId};
 use conn_panel_browser::handover_queue;
 use conn_state::{PanelOwner, PanelSurface, RightPanelTab};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, ImageSource, KeyDownEvent, KeyUpEvent, ObjectFit,
-    RenderImage, div, img,
+    AnyElement, App, Context, Entity, FocusHandle, ImageSource, KeyDownEvent, KeyUpEvent,
+    Keystroke, ObjectFit, RenderImage, div, img,
 };
 
 use super::browser::BrowserPanel;
-use super::{RightPanel, addons, declarative_browser};
+use super::{RightPanel, declarative_browser};
 use crate::handover::cutover::{HandoverPageBinding, PageOwner};
 
 /// Which thread's which surface an Observer frame shows.
@@ -46,7 +48,6 @@ impl RightPanel {
     /// The web panel add-on the active tab shows, if any.
     pub(super) fn shown_addon_id(&self) -> Option<&str> {
         match &self.tab {
-            RightPanelTab::PullRequests => Some(addons::PULL_REQUEST_ADDON_ID),
             RightPanelTab::Addon(id) if !self.page_covered_by_task_agent(id) => Some(id.as_str()),
             _ => None,
         }
@@ -76,27 +77,20 @@ impl RightPanel {
 
     /// Every page this panel controls, with its binding (the one on screen is visible and
     /// focused) and a handle on its commands (outgoing app).
-    pub(crate) fn handover_pages(
-        &self,
-        cx: &App,
-    ) -> Vec<(HandoverPageBinding, conn_web::proxy::PageClient)> {
+    pub(crate) fn handover_pages(&self, cx: &App) -> Vec<(HandoverPageBinding, HandoverPage)> {
         let shown_page = self.shown_page(cx);
         let mut pages = Vec::new();
-        let mut push = |owner: PageOwner,
-                        live: Option<(
-            conn_panel_browser::handover_observer::PageId,
-            conn_web::proxy::PageClient,
-        )>| {
-            if let Some((page, client)) = live {
-                let visible = shown_page == Some(page.0);
+        let mut push = |owner: PageOwner, live: Option<HandoverPage>| {
+            if let Some(live) = live {
+                let visible = shown_page == Some(live.page.0);
                 pages.push((
                     HandoverPageBinding {
                         owner,
-                        page: page.0,
+                        page: live.page.0,
                         focused: visible,
                         visible,
                     },
-                    client,
+                    live,
                 ));
             }
         };
@@ -135,10 +129,10 @@ impl RightPanel {
         }
         if self.tab == RightPanelTab::Browser {
             let browser = self.shown_browser_panel(cx)?;
-            return browser.read(cx).handover_page().map(|(page, _)| page.0);
+            return browser.read(cx).handover_page().map(|live| live.page.0);
         }
         let host = self.addon_hosts.get(self.shown_addon_id()?)?;
-        host.read(cx).handover_page(cx).map(|(page, _)| page.0)
+        host.read(cx).handover_page(cx).map(|live| live.page.0)
     }
 
     /// Paints `image`, a rendered Observer frame of `page`, in place of the web surface on
@@ -149,9 +143,11 @@ impl RightPanel {
         image: Arc<RenderImage>,
         cx: &mut Context<'_, Self>,
     ) {
+        // Another page than before shows on another surface.
         let shows = self
             .observer_frame
             .as_mut()
+            .filter(|frame| frame.page == page)
             .and_then(|frame| frame.shows.take());
         let previous = self.observer_frame.replace(ObserverFrame {
             page,
@@ -166,10 +162,18 @@ impl RightPanel {
     }
 
     /// Whether a rendered Observer frame was painted in the surface's place.
+    #[cfg(test)]
     pub(crate) fn observer_painted(&self) -> bool {
         self.observer_frame
             .as_ref()
             .is_some_and(|frame| frame.painted)
+    }
+
+    /// Whether a rendered Observer frame of `page` was painted in the surface's place.
+    pub(crate) fn observer_paints(&self, page: u64) -> bool {
+        self.observer_frame
+            .as_ref()
+            .is_some_and(|frame| frame.page == page && frame.painted)
     }
 
     /// Drops the Observer frame (an empty place stands in until the page mounts).
@@ -195,40 +199,52 @@ impl RightPanel {
         if bound != identity {
             return None;
         }
-        let page = frame.page;
-        let image = frame.image.clone();
-        Some(
-            div()
-                .id("right-panel-handover-observer")
-                .test_support()
-                .track_focus(&self.observer_focus)
-                .size_full()
-                .on_key_down(move |event: &KeyDownEvent, _window, cx| {
-                    if handover_queue::capture_keystroke(
-                        conn_panel_browser::handover_observer::PageId(page),
-                        &event.keystroke,
-                        true,
-                    ) {
-                        cx.stop_propagation();
-                    }
-                })
-                .on_key_up(move |event: &KeyUpEvent, _window, cx| {
-                    if handover_queue::capture_keystroke(
-                        conn_panel_browser::handover_observer::PageId(page),
-                        &event.keystroke,
-                        false,
-                    ) {
-                        cx.stop_propagation();
-                    }
-                })
-                .child(
-                    img(ImageSource::Render(image))
-                        .size_full()
-                        .object_fit(ObjectFit::Fill),
-                )
-                .into_any_element(),
-        )
+        Some(observed_page(
+            "right-panel-handover-observer",
+            &self.observer_focus,
+            frame.page,
+            Some(frame.image.clone()),
+            None,
+        ))
     }
+}
+
+/// Takes a key typed into a page's stand-in that is not kept for the page any more.
+pub(super) type SendKey = std::rc::Rc<dyn Fn(&Keystroke, bool, &App)>;
+
+/// What stands in for the web surface of `page` until this copy mounts it: `image`, its newest
+/// Observer frame, or an empty place. Keys typed into it are kept for the page until its surface
+/// took them, and go to `send` from then on.
+pub(super) fn observed_page(
+    id: &'static str,
+    focus: &FocusHandle,
+    page: u64,
+    image: Option<Arc<RenderImage>>,
+    send: Option<SendKey>,
+) -> AnyElement {
+    let page = PageId(page);
+    let take = move |keystroke: &Keystroke, down: bool, cx: &mut App| {
+        if handover_queue::capture_keystroke(page, keystroke, down) {
+            cx.stop_propagation();
+        } else if let Some(send) = &send {
+            send(keystroke, down, cx);
+            cx.stop_propagation();
+        }
+    };
+    let take_up = take.clone();
+    div()
+        .id(id)
+        .test_support()
+        .track_focus(focus)
+        .size_full()
+        .on_key_down(move |event: &KeyDownEvent, _window, cx| take(&event.keystroke, true, cx))
+        .on_key_up(move |event: &KeyUpEvent, _window, cx| take_up(&event.keystroke, false, cx))
+        .children(image.map(|image| {
+            img(ImageSource::Render(image))
+                .size_full()
+                .object_fit(ObjectFit::Fill)
+        }))
+        .into_any_element()
 }
 
 /// A rendered Observer frame as an image GPUI draws (GPUI keeps BGRA in its RGBA buffer).

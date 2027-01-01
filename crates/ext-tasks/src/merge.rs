@@ -93,8 +93,8 @@ async fn overridden(group: &store::Row, commit: &Commit) -> HostResult<ReviewedP
         commit: commit.clone(),
         title: group.title.clone(),
         body: format!(
-            "Orbit task #{}.{checked} The task's caller published this commit over the findings of its independent review.",
-            group.id
+            "Orbit task {}.{checked} The task's caller published this commit over the findings of its independent review.",
+            group.key().await?
         ),
         pull_request: None,
     })

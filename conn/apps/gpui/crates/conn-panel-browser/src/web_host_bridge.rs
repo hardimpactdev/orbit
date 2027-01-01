@@ -91,10 +91,8 @@ pub enum HostPanelAction {
         url: String,
     },
     OpenPullRequestsInbox,
-    /// The pull request page holds a comment or an edit that is not sent, or no longer does. While
-    /// it does, it refuses to follow its tab or to close with it, and Conn asks again after `false`.
-    /// That is all this does: it can be late or lost, so it permits nothing. Never says what the text
-    /// is.
+    /// A page's report of text that is not sent. The retired Pull requests panel needed it; Conn
+    /// accepts it and does nothing, as it keeps any page with typed text by itself.
     PullRequestDraft {
         unsent: bool,
     },
@@ -337,6 +335,17 @@ pub fn is_http_or_https_url(raw: &str) -> bool {
         return false;
     };
     matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some_and(|h| !h.is_empty())
+}
+
+/// Why a page in a window of its own gets no answer to [`HostPanelAction::needs_thread`].
+pub const NO_THREAD: &str = "This panel is in a window of its own and belongs to no thread.";
+
+impl HostPanelAction {
+    /// Whether the action reaches the composer or the Diff of the thread its panel belongs to.
+    #[must_use]
+    pub fn needs_thread(&self) -> bool {
+        matches!(self, Self::SendPrompt { .. } | Self::OpenPullRequestCode(_))
+    }
 }
 
 /// Validates the bridge switch and payload invariants for a [`HostPanelAction`]. Any bridged

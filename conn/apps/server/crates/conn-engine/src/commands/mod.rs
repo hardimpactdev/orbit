@@ -20,7 +20,9 @@ mod settings;
 mod stop;
 mod thread;
 
-pub(crate) use message::{admit_launch, is_native_maintenance, message_dispatch};
+pub(crate) use message::{
+    admit_launch, is_native_maintenance, message_dispatch, queue_recovered_steer,
+};
 pub(crate) use organize::is_delegated_completion;
 pub(crate) use organize::settle;
 pub(crate) use pull_requests::{

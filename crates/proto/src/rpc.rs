@@ -475,6 +475,16 @@ impl Call for FirewallAudit {
     type Reply = crate::firewall::audit::Audit;
 }
 
+/// `firewall.ufw.preflight`: reads the rules in `ufw` that are not Orbit's, changing nothing
+/// ([`crate::firewall::ufw`]). It answers all of them or an error, never a part.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallUfwPreflight {}
+
+impl Call for FirewallUfwPreflight {
+    const KIND: &'static str = kind::FIREWALL_UFW_PREFLIGHT;
+    type Reply = crate::firewall::ufw::Preflight;
+}
+
 /// Checks whether the local Reverb accepts a signed read with the current app credentials.
 #[derive(Serialize, Deserialize)]
 pub struct WebsocketHealth(pub crate::websocket_apps::App);
@@ -571,6 +581,42 @@ pub struct AnnotationDeliverReply {
 impl Call for AnnotationDeliver {
     const KIND: &'static str = kind::ANNOTATION_DELIVER;
     type Reply = AnnotationDeliverReply;
+}
+
+/// Create the idle General thread that will own a task. Retries keep the same request ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskOwnerThread {
+    /// None selects the node's own Conn Server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<u64>,
+    pub environment_id: String,
+    pub request_id: uuid::Uuid,
+    pub title: String,
+    pub model: TaskTurnModel,
+}
+
+/// What became of a [`TaskOwnerThread`]. The message is the Agent's own text, never the Conn Server's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum TaskOwnerThreadReply {
+    /// A replay returns the original thread with `created` false.
+    Created {
+        thread_id: String,
+        created: bool,
+    },
+    Permanent {
+        code: String,
+        message: String,
+    },
+    Retryable {
+        code: String,
+        message: String,
+    },
+}
+
+impl Call for TaskOwnerThread {
+    const KIND: &'static str = kind::TASK_OWNER_THREAD;
+    type Reply = TaskOwnerThreadReply;
 }
 
 /// One task event for the Conn Server its owner thread is on.
@@ -685,8 +731,7 @@ pub struct DeliveryEvidence {
     pub digest: String,
 }
 
-/// The model a task turn asks for. The Orbit Agent maps `effort` to the option its Conn Server
-/// advertises for this provider instance and model.
+/// Conn Server maps the neutral `effort` to the option advertised by this instance and model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskTurnModel {
@@ -925,6 +970,7 @@ pub const FRANKENPHP_METRICS_PORT: u16 = 19180;
 pub mod kind {
     pub const MODEL_CATALOG_DELIVER: &str = "model_catalog.deliver";
     pub const ANNOTATION_DELIVER: &str = "annotation.deliver";
+    pub const TASK_OWNER_THREAD: &str = "task.owner_thread";
     pub const TASK_DELIVER: &str = "task.deliver";
     pub const TASK_REVIEW_READY: &str = "task.review.ready";
     pub const TASK_TURN: &str = "task:turn";
@@ -942,6 +988,7 @@ pub mod kind {
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
     pub const FIREWALL_LIST: &str = "firewall.list";
     pub const FIREWALL_AUDIT: &str = "firewall.audit";
+    pub const FIREWALL_UFW_PREFLIGHT: &str = "firewall.ufw.preflight";
     pub const PROCESS_LOGS: &str = "process.logs";
     pub const SCHEDULE_LOGS: &str = "schedule.logs";
     pub const NODE_DOCTOR: &str = "node.doctor";
@@ -955,6 +1002,7 @@ pub mod kind {
     pub const ALL: &[&str] = &[
         MODEL_CATALOG_DELIVER,
         ANNOTATION_DELIVER,
+        TASK_OWNER_THREAD,
         TASK_DELIVER,
         TASK_REVIEW_READY,
         TASK_TURN,
@@ -972,6 +1020,7 @@ pub mod kind {
         WEBSOCKET_HEALTH,
         FIREWALL_LIST,
         FIREWALL_AUDIT,
+        FIREWALL_UFW_PREFLIGHT,
         PROCESS_LOGS,
         SCHEDULE_LOGS,
         NODE_DOCTOR,
@@ -999,6 +1048,13 @@ pub trait Handler: Send + Sync + 'static {
         _: AnnotationDeliver,
     ) -> impl Future<Output = Result<AnnotationDeliverReply, String>> + Send {
         std::future::ready(Err("rpc.unsupported: no annotation.deliver handler".into()))
+    }
+
+    fn task_owner_thread(
+        &self,
+        _: TaskOwnerThread,
+    ) -> impl Future<Output = Result<TaskOwnerThreadReply, String>> + Send {
+        std::future::ready(Err("rpc.unsupported: no task.owner_thread handler".into()))
     }
 
     fn task_deliver(
@@ -1103,6 +1159,13 @@ pub trait Handler: Send + Sync + 'static {
 
     fn firewall_audit(&self, _: FirewallAudit) -> Result<crate::firewall::audit::Audit, String> {
         Err("rpc.unknown: no firewall.audit handler".into())
+    }
+
+    fn firewall_ufw_preflight(
+        &self,
+        _: FirewallUfwPreflight,
+    ) -> Result<crate::firewall::ufw::Preflight, String> {
+        Err("rpc.unknown: no firewall.ufw.preflight handler".into())
     }
 
     fn process_logs(&self, call: ProcessLogs) -> Result<ProcessLogsReply, String>;
@@ -1260,6 +1323,10 @@ async fn decide<H: Handler>(kind: &str, params: serde_json::Value, handler: Arc<
             let call = decode!(AnnotationDeliver);
             encode(&Answer::from(handler.annotation_deliver(call).await))
         }
+        kind::TASK_OWNER_THREAD => {
+            let call = decode!(TaskOwnerThread);
+            encode(&Answer::from(handler.task_owner_thread(call).await))
+        }
         kind::TASK_DELIVER => {
             let call = decode!(TaskDeliver);
             encode(&Answer::from(handler.task_deliver(call).await))
@@ -1309,6 +1376,7 @@ async fn decide<H: Handler>(kind: &str, params: serde_json::Value, handler: Arc<
         kind::WEBSOCKET_HEALTH => run!(WebsocketHealth, websocket_health),
         kind::FIREWALL_LIST => run!(FirewallList, firewall_list),
         kind::FIREWALL_AUDIT => run!(FirewallAudit, firewall_audit),
+        kind::FIREWALL_UFW_PREFLIGHT => run!(FirewallUfwPreflight, firewall_ufw_preflight),
         kind::PROCESS_LOGS => run!(ProcessLogs, process_logs),
         kind::SCHEDULE_LOGS => run!(ScheduleLogs, schedule_logs),
         kind::NODE_DOCTOR => run!(NodeDoctor, node_doctor),
@@ -1553,6 +1621,39 @@ mod tests {
             instance_id: "codex-work".into(),
             model: "gpt-5.5".into(),
             effort: effort.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn task_owner_thread_wire_round_trips() {
+        assert_eq!(TaskOwnerThread::KIND, "task.owner_thread");
+        assert!(kind::ALL.contains(&TaskOwnerThread::KIND));
+        let call = TaskOwnerThread {
+            instance_id: None,
+            environment_id: "env".into(),
+            request_id: uuid::Uuid::from_u128(9),
+            title: "ACME-3: Fix the menu".into(),
+            model: task_model(Some("high")),
+        };
+        let wire = serde_json::to_value(&call).unwrap();
+        assert_eq!(
+            wire,
+            json!({
+                "environment_id":"env", "request_id":call.request_id, "title":call.title,
+                "model":{"instance_id":"codex-work","model":"gpt-5.5","effort":"high"}
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<TaskOwnerThread>(wire).unwrap(),
+            call
+        );
+        for wire in [
+            json!({"outcome":"created","thread_id":"t1","created":false}),
+            json!({"outcome":"permanent","code":"tasks.model_refused","message":"Unlisted model"}),
+            json!({"outcome":"retryable","code":"conn.unavailable","message":"Unavailable"}),
+        ] {
+            let reply: TaskOwnerThreadReply = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(reply).unwrap(), wire);
         }
     }
 

@@ -438,6 +438,7 @@ impl ConnMacApp {
                 }
             }
             self.right_panel_add_menu_open = false;
+            self.panel_windows.tab_menu = None;
             self.panel_route_menu_open = false;
             self.seam_drag = None;
             self.layout.right_panel_tab = panel
@@ -572,6 +573,9 @@ impl ConnMacApp {
         self.panel_addons = std::sync::Arc::clone(&shared);
         self.right_panel.update(cx, |panel, cx| {
             panel.set_addons(std::sync::Arc::clone(&shared), cx)
+        });
+        self.update_panel_windows(cx, |view, cx| {
+            view.set_addons(std::sync::Arc::clone(&shared), cx);
         });
         self.schedule_recovered_panel_retry(cx);
         cx.notify();
@@ -920,26 +924,6 @@ impl ConnMacApp {
         self.show_right_panel_surface(cx);
     }
 
-    /// Opens a specific pull request detail view inside the unified `Pull requests` right-panel
-    /// tab (`RightPanelTab::PullRequests`). Works with or without a local project because Orbit
-    /// Hub resolves `(host, repository, number)` fleet-wide.
-    pub(crate) fn open_pull_request_detail(
-        &mut self,
-        host: Option<String>,
-        repository: String,
-        number: i64,
-        url: String,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let project_id = self.context_project_id();
-        self.right_panel.update(cx, |panel, cx| {
-            panel.open_pull_request(project_id, host, repository, number, url, cx);
-        });
-        self.right_panel_tabs
-            .activate(PanelSurface::Kind(RightPanelTab::PullRequests));
-        self.show_right_panel_surface(cx);
-    }
-
     /// The add menu's choice (`+`, its letter keys, the launcher): Browser always adds a new
     /// tab (`createBrowserSurface`); other kinds show their one tab.
     pub(crate) fn add_right_panel_tab(&mut self, tab: RightPanelTab, cx: &mut Context<'_, Self>) {
@@ -1036,16 +1020,12 @@ impl ConnMacApp {
         !self.is_scratch_project(project_id, root)
     }
 
-    /// `tab`, normalized (the retired `Addon("tasks-addon")` → Mission Control,
-    /// `Addon("pull-request-addon")` → Pull requests), or Browser when the shown thread has no
-    /// project and `tab` is an add-on that needs one.
+    /// `tab`, normalized (the retired `Addon("tasks-addon")` → Mission Control), or Browser when the
+    /// shown thread has no project and `tab` is an add-on that needs one.
     pub(super) fn tab_for_shown_thread(&self, tab: RightPanelTab) -> RightPanelTab {
         let tab = match tab {
             RightPanelTab::Addon(id) if id == conn_state::RETIRED_TASKS_ADDON_ID => {
                 RightPanelTab::Addon(crate::panels::addons::MISSION_CONTROL_ADDON_ID.to_owned())
-            }
-            RightPanelTab::Addon(id) if id == crate::panels::addons::PULL_REQUEST_ADDON_ID => {
-                RightPanelTab::PullRequests
             }
             other => other,
         };

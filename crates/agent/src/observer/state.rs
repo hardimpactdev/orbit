@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 
 use orbit_proto::conn_server::{ConnServerInstall, ConnServerObservation};
 
+use crate::executor::hub_switch;
 use crate::executor::roles::runtime::ActiveConnServer;
 use crate::executor::roles::{self, Settings, check};
 use crate::executor::{
@@ -195,6 +196,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         // Every Linux agent also carries out `remote_control.drop_peer`: no node serves a Terminal it cannot revoke.
         extra_capabilities: vec![
             orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY.to_owned(),
+            orbit_proto::FIREWALL_UFW_RETIRE_CAPABILITY.to_owned(),
         ],
         apple_signing_team_id: None,
         apple_signing_targets: Vec::new(),
@@ -254,26 +256,25 @@ fn wireguard(
     }
 }
 
-/// The broker the agent connects to, without credentials, and its client's live connection state.
+/// The broker the agent uses, without credentials, and its client's live connection state.
 ///
-/// The target is worked out on each read: a hub switch moves the running client to another broker
-/// (`executor::hub_switch`) without a restart, so the URL the agent started with is not enough.
+/// The target is asked for on each read: a hub switch moves the running client to another broker
+/// ([`hub_switch::Broker`]) without a restart, so the URL the agent started with is not enough.
 #[derive(Clone)]
 pub struct Broker {
-    /// `ORBIT_NATS_URL` as the agent read it at start, before any hub switch decided the broker.
-    bootstrap: String,
+    active: hub_switch::Broker,
     switch: crate::hub_switch::Store,
     state: Arc<dyn Fn() -> BrokerConnectionState + Send + Sync>,
 }
 
 impl Broker {
-    /// The broker of `client`: `bootstrap` unless the hub switch in `switch` decides another.
+    /// The broker that `active` has in effect, and the connection of `client`. `switch` is the saved hub switch.
     pub fn new(
-        bootstrap: &str,
+        active: hub_switch::Broker,
         switch: crate::hub_switch::Store,
         client: async_nats::Client,
     ) -> Self {
-        Self::with_state(bootstrap, switch, move || match client.connection_state() {
+        Self::with_state(active, switch, move || match client.connection_state() {
             async_nats::connection::State::Connected => BrokerConnectionState::Connected,
             async_nats::connection::State::Disconnected => BrokerConnectionState::Disconnected,
             async_nats::connection::State::Pending => BrokerConnectionState::Pending,
@@ -281,25 +282,22 @@ impl Broker {
     }
 
     fn with_state(
-        bootstrap: &str,
+        active: hub_switch::Broker,
         switch: crate::hub_switch::Store,
         state: impl Fn() -> BrokerConnectionState + Send + Sync + 'static,
     ) -> Self {
         Self {
-            bootstrap: bootstrap.to_owned(),
+            active,
             switch,
             state: Arc::new(state),
         }
     }
 
-    /// The effective broker now, as the hub switch decides it at start and while the agent runs. An unreadable
-    /// switch state leaves the target unknown rather than naming a broker that may be retired.
+    /// The broker in effect now. An unreadable switch state leaves the target unknown: the agent cannot tell then
+    /// whether its broker is about to change, or was retired.
     fn target(&self) -> Option<String> {
         match self.switch.load() {
-            Ok(switch) => broker_target(crate::hub_switch::effective_nats_url(
-                &self.bootstrap,
-                switch.as_ref(),
-            )),
+            Ok(_) => broker_target(&self.active.url()),
             Err(error) => {
                 tracing::debug!(
                     error = format!("{error:#}"),
@@ -311,7 +309,7 @@ impl Broker {
     }
 
     /// The connection as it is now. Reads the hub switch file, so it runs off the async runtime.
-    fn observe(&self, at: chrono::DateTime<chrono::Utc>) -> BrokerObservation {
+    pub(crate) fn observe(&self, at: chrono::DateTime<chrono::Utc>) -> BrokerObservation {
         BrokerObservation {
             state: Some((self.state)()),
             target: self.target(),
@@ -939,6 +937,16 @@ mod tests {
         fs::remove_dir_all(&s.state).unwrap();
     }
 
+    /// This agent carries out the order and the call that the capability stands for.
+    #[test]
+    fn a_linux_report_announces_that_the_agent_retires_ufw() {
+        let s = settings("ufw");
+        let report = serde_json::to_value(observe(&s, "n1", &SessionKey::new().unwrap())).unwrap();
+        let known: orbit_proto::state::KnownRoles = serde_json::from_value(report).unwrap();
+        assert!(known.supports(orbit_proto::FIREWALL_UFW_RETIRE_CAPABILITY));
+        assert!(known.supports(orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY));
+    }
+
     #[test]
     fn reported_digests_are_keyed_and_leak_no_setting() {
         let mut s = settings("keyed");
@@ -1372,7 +1380,7 @@ mod tests {
         let switch = tempfile::tempdir().unwrap();
         let store = crate::hub_switch::Store::in_state_dir(switch.path());
         let broker = Broker::with_state(
-            "nats://node:SUAsekretseed@10.6.0.1:4222",
+            hub_switch::Broker::new("nats://node:SUAsekretseed@10.6.0.1:4222"),
             store,
             move || *shared.lock().unwrap(),
         );
@@ -1420,7 +1428,7 @@ mod tests {
             )
         };
         let broker = Broker::with_state(
-            "nats://10.6.0.1:4222",
+            hub_switch::Broker::new("nats://10.6.0.1:4222"),
             crate::hub_switch::Store::new(switch.path().join("none")),
             || BrokerConnectionState::Connected,
         );
@@ -1526,18 +1534,22 @@ mod tests {
         assert!(sender.due(&changed, now, Some(1)));
     }
 
-    /// A hub switch moves the running client to another broker without a restart: the target follows the switch
-    /// file on each read, and a rollback or an unreadable file never leaves the retired broker reported.
+    /// A hub switch moves the running client to another broker without a restart: the target follows the broker in effect
+    /// on each read, and a rollback or an unreadable file never leaves the retired broker reported.
     #[test]
     fn broker_target_follows_a_live_hub_switch() {
+        use crate::hub_switch::Side;
         use orbit_proto::hub_switch::{
-            HubEndpoints, HubSwitchPhase, HubSwitchPrepare, HubSwitchState,
+            HubEndpoints, HubSwitchPhase, HubSwitchPrepare, HubSwitchState, RollbackReason,
         };
 
         let dir = tempfile::tempdir().unwrap();
         let store = crate::hub_switch::Store::in_state_dir(dir.path());
         const PRIOR: &str = "nats://10.9.0.1:4222";
-        let broker = Broker::with_state(PRIOR, store.clone(), || BrokerConnectionState::Connected);
+        let active = hub_switch::Broker::new(PRIOR);
+        let broker = Broker::with_state(active.clone(), store.clone(), || {
+            BrokerConnectionState::Connected
+        });
         let now = chrono::Utc::now();
         assert_eq!(broker.observe(now).target.as_deref(), Some(PRIOR));
 
@@ -1561,6 +1573,7 @@ mod tests {
         for phase in [HubSwitchPhase::Switched, HubSwitchPhase::Confirmed] {
             switch.phase = phase;
             write(&switch);
+            active.put(Side::Destination, &switch.effective().nats_url);
             let observed = broker.observe(now);
             assert_eq!(
                 observed.target.as_deref(),
@@ -1569,6 +1582,18 @@ mod tests {
             );
             assert!(!serde_json::to_string(&observed).unwrap().contains("sekret"));
         }
+        // The next switch starts there, and goes back there. The broker before that is not named again.
+        let mut next = HubSwitchState::new(
+            switch.prepare.clone(),
+            switch.prepare.destination.clone(),
+            now,
+        );
+        next.phase = HubSwitchPhase::RolledBack;
+        next.rollback_reason = Some(RollbackReason::Requested);
+        write(&next);
+        active.put(Side::Prior, &next.effective().nats_url);
+        let observed = broker.observe(now);
+        assert_eq!(observed.target.as_deref(), Some("nats://10.9.0.2:4222"));
         // A state file that cannot be read leaves the target unknown.
         std::fs::write(store.path(), b"not json").unwrap();
         assert_eq!(broker.observe(now).target, None);
@@ -1728,7 +1753,7 @@ mod tests {
             Arc::default(),
             Arc::clone(&terminal),
             Broker::new(
-                &nats.url,
+                hub_switch::Broker::new(&nats.url),
                 crate::hub_switch::Store::in_state_dir(&roles.state),
                 client.clone(),
             ),
@@ -1838,7 +1863,7 @@ mod tests {
             Arc::default(),
             Machine::new().terminal_reporting(Arc::clone(&changed)),
             Broker::with_state(
-                "nats://127.0.0.1:1",
+                hub_switch::Broker::new("nats://127.0.0.1:1"),
                 crate::hub_switch::Store::in_state_dir(&roles.state),
                 || BrokerConnectionState::Disconnected,
             ),

@@ -28,7 +28,8 @@ use orbit_proto::instance::AgentHomeFile;
 use orbit_proto::rpc::{
     AnnotationDeliver, AnnotationDeliverReply, ModelCatalogDeliver, ModelCatalogReply,
     TASK_RECEIPT_FILES_FAILED, TaskDeliver, TaskDeliverReply, TaskHistory, TaskHistoryReply,
-    TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply, TaskWork,
+    TaskMetrics, TaskMetricsReply, TaskOwnerThread, TaskOwnerThreadReply, TaskReceipt, TaskTurn,
+    TaskTurnReply, TaskWork,
 };
 use serde::Deserialize;
 use tokio::sync::watch;
@@ -65,6 +66,8 @@ pub async fn wait_for_connect(state: &mut watch::Receiver<(u64, bool)>) {
 /// Hub's call budget includes opening the prompt session.
 const PROMPT_DEADLINE: Duration = Duration::from_secs(45);
 const DELIVERY_UNAVAILABLE: &str = "conn.unavailable: Conn could not deliver the annotation";
+const OWNER_THREAD_UNAVAILABLE: &str =
+    "conn.unavailable: Conn could not create the task owner thread";
 const TASK_UNAVAILABLE: &str = "conn.unavailable: Conn could not take the task event";
 const CATALOG_UNAVAILABLE: &str = "conn.unavailable: Conn did not acknowledge the model catalog";
 const PERMISSION_DENIED: &str = "conn.unavailable: permission_denied (EPERM/EACCES) opening a Conn session. Check agent access to the Conn state directory and Full Disk Access on macOS.";
@@ -245,6 +248,31 @@ impl<I> Relay<I> {
         .map_err(str::to_owned)
     }
 
+    /// Verify the destination before sending the prompt session or any task data.
+    pub async fn task_owner_thread(
+        &self,
+        call: TaskOwnerThread,
+        host_prompt: impl FnOnce(&str) -> Result<Session, String> + Send + 'static,
+    ) -> TaskOwnerThreadReply
+    where
+        I: AnnotationSessions,
+    {
+        tokio::time::timeout(PROMPT_DEADLINE, async {
+            let session = self
+                .delivery_session(
+                    call.instance_id,
+                    &call.environment_id,
+                    host_prompt,
+                    OWNER_THREAD_UNAVAILABLE,
+                )
+                .await?;
+            Ok(session.create_owner_thread(&self.http, &call).await)
+        })
+        .await
+        .unwrap_or(Err(OWNER_THREAD_UNAVAILABLE))
+        .unwrap_or_else(owner_failure)
+    }
+
     /// Forwards one task event to its owner thread's Conn Server, found as for [`Self::annotation_deliver`].
     pub async fn task_deliver(
         &self,
@@ -279,6 +307,15 @@ impl<I> Relay<I> {
 fn failure(text: &str) -> (String, String) {
     let (code, message) = text.split_once(": ").unwrap_or((text, ""));
     (code.to_owned(), message.to_owned())
+}
+
+fn owner_failure(text: &'static str) -> TaskOwnerThreadReply {
+    let (code, message) = failure(text);
+    if text == ENVIRONMENT_MISMATCH {
+        TaskOwnerThreadReply::Permanent { code, message }
+    } else {
+        TaskOwnerThreadReply::Retryable { code, message }
+    }
 }
 
 fn permanent(text: &'static str) -> TaskDeliverReply {

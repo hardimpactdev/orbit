@@ -243,7 +243,7 @@ async fn sleepers(host: &dyn Host) -> HostResult<Vec<Sleeper>> {
     };
     let mut sleepers = Vec::new();
     for wake in store::linux_wakes().await? {
-        if !wake.waiting && !unslotted(wake.task) {
+        if !wake.waiting_for_slots && !unslotted(wake.task) {
             continue;
         }
         let Some(facts) = host.instance(wake.instance).await? else {
@@ -369,6 +369,14 @@ pub(crate) async fn ready_instance(host: &dyn Host, task: i64, instance: i64) ->
         }
         return Ok(true);
     }
+    if workflow::offline_recovery(&tasks::find(task).await?).await?
+        && host
+            .node(&facts.node)
+            .await?
+            .is_some_and(|node| !node.online)
+    {
+        return Err(workflow::node_offline());
+    }
     request(task).await?;
     Ok(false)
 }
@@ -386,7 +394,7 @@ async fn request(task: i64) -> HostResult<()> {
     Ok(())
 }
 
-/// Ends the wait for slots of `task`'s wake, which needs none any more, and keeps its request. Answers whether it waited.
+/// Clears the reason `task`'s wake waited and keeps its request. Answers whether it waited.
 async fn stop_waiting(task: i64) -> HostResult<bool> {
     tasks::transaction(async {
         let waited = store::clear_wake_waiting(task).await?;
@@ -539,6 +547,11 @@ async fn claim_linux_slot(
         return Ok(SlotAdmission::Ready(unslotted()));
     }
     tasks::transaction(async {
+        if asker == Asker::Request
+            && let Some(holder) = owner_holder(task).await?
+        {
+            return Err(crate::owner::busy(holder));
+        }
         let Some(node) = host.node(&facts.node).await? else {
             return Ok(SlotAdmission::Ready(unslotted()));
         };
@@ -628,25 +641,59 @@ async fn admit_requested(host: &Arc<dyn Host>, task: i64, lock: HostLock) -> Hos
         return Ok(());
     }
     // While its owner runs another task, the wake waits for that one and keeps no node's slots from others.
-    if owner_holder(task).await?.is_some() {
-        return yield_slots(host, task).await;
+    if let Some(holder) = owner_holder(task).await? {
+        return defer_requested(host, task, &crate::owner::busy(holder)).await;
     }
-    let hold = match claim_linux_slot(&state().await, &**host, task, Asker::Request).await? {
-        SlotAdmission::Ready(hold) => hold,
-        SlotAdmission::Deferred(_) => return Ok(()),
+    let hold = match claim_linux_slot(&state().await, &**host, task, Asker::Request).await {
+        Ok(SlotAdmission::Ready(hold)) => hold,
+        Ok(SlotAdmission::Deferred(_)) => return Ok(()),
+        Err(error) if error.code == crate::owner::BUSY => {
+            return defer_requested(host, task, &error).await;
+        }
+        Err(error) => return Err(error),
     };
     match begin(host, task, lock, None, hold).await {
         // A rolled-back admission leaves the original wake request deferred.
         Err(error) if error.code == orbit_extension::INSTANCE_TASK_CAPACITY_REACHED => Ok(()),
-        Err(error) if error.code == crate::owner::BUSY => yield_slots(host, task).await,
+        Err(error) if matches!(error.code, crate::owner::BUSY | INSTANCE_VM_LIMIT_REACHED) => {
+            defer_requested(host, task, &error).await
+        }
         result => result.map(drop),
     }
 }
 
-/// Ends the wait for slots of a wake that cannot use them now, so its node takes others. The request stays.
-async fn yield_slots(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
-    if stop_waiting(task).await? {
-        crate::queue::wake_linux(host).await;
+/// Record a refusal outside the rolled-back admission. A wake waiting for its owner may have
+/// just given up its Linux reservation, so let other wakes and starts use the node immediately.
+/// Re-checks the owner inside the transaction so a concurrent unbind or slot release is never
+/// overwritten with a stale `tasks.owner_busy` wait.
+async fn defer_requested(host: &Arc<dyn Host>, task: i64, reason: &Refusal) -> HostResult<()> {
+    let retry = tasks::transaction(async {
+        let reason = if reason.code == crate::owner::BUSY {
+            let Some(holder) = owner_holder(task).await? else {
+                return Ok(true);
+            };
+            crate::owner::busy(holder)
+        } else {
+            reason.clone()
+        };
+        if store::defer_wake(task, reason.code, &reason.message, Utc::now()).await? {
+            tasks::publish(tasks::UPDATED, task).await?;
+            if reason.code == crate::owner::BUSY {
+                reopen(host).await?;
+            }
+        }
+        Ok(false)
+    })
+    .await?;
+    if retry {
+        if store::task_instance(task)
+            .await?
+            .is_some_and(|binding| binding.host.is_some())
+        {
+            start(task).await;
+        } else {
+            crate::queue::wake_linux(host).await;
+        }
     }
     Ok(())
 }
@@ -658,6 +705,28 @@ async fn owner_holder(task: i64) -> HostResult<Option<i64>> {
         return Ok(None);
     }
     crate::owner::holder(&tasks::find(task).await?, crate::owner::Asks::Wake).await
+}
+
+/// The caller holds the task lock and verified the gate. Exclude wake admission until the cancellation commits.
+pub(crate) async fn cancel_gate_wake(host: &Arc<dyn Host>, task: i64) -> HostResult<bool> {
+    let _start = host.lock(SLUG, &start_key(task)).await?;
+    if running(&**host, task).await?.is_some() || store::teardown(task).await?.is_some() {
+        return Err(crate::park::busy());
+    }
+    if !store::wake_requested(task).await? {
+        return Ok(false);
+    }
+    tasks::transaction(async {
+        retire(host, task).await?;
+        crate::retries::done(task, crate::retries::RetryKind::Wake).await?;
+        if flagged(&tasks::find(task).await?) {
+            store::clear(task, Utc::now()).await?;
+        }
+        workflow::gate::clear_wake(task).await?;
+        workflow::changed(task).await?;
+        Ok(true)
+    })
+    .await
 }
 
 /// Serialize with wake admission so a queued request cannot claim a slot between the check and removal.
@@ -721,10 +790,16 @@ async fn claim_wake_slot(host: &dyn Host, task: i64) -> HostResult<()> {
         return Ok(());
     };
     if let (Some(name), Some(instance)) = (binding.host, binding.instance_id) {
-        let node = host.node(&name).await?.ok_or_else(capacity_reached)?;
-        if !store::claim_vm_slot(task, instance, &node).await? {
-            return Err(capacity_reached());
-        }
+        let reason = match host.node(&name).await? {
+            None => "is unavailable",
+            Some(node) if !node.online => "is offline",
+            Some(node) if store::claim_vm_slot(task, instance, &node).await? => return Ok(()),
+            Some(_) => "has no free VM slot",
+        };
+        return Err(Refusal::conflict(
+            INSTANCE_VM_LIMIT_REACHED,
+            format!("The task instance's Mac host {name} {reason}."),
+        ));
     }
     Ok(())
 }
@@ -747,7 +822,13 @@ async fn begin(
     // Runs in the transaction that records the Operation.
     let admit: AdmitOperation = Box::new(move |operation| {
         Box::pin(async move {
-            claim_wake_slot(&*admission, task).await?;
+            if let Err(error) = claim_wake_slot(&*admission, task).await {
+                // Explicit requests report the same capacity conflict on both platforms.
+                if request.is_some() && error.code == INSTANCE_VM_LIMIT_REACHED {
+                    return Err(refused_slots(&error.message));
+                }
+                return Err(error);
+            }
             if store::set_wake_operation(task, Some(&operation.to_string())).await? {
                 // The wake got its slots, so its node takes others again.
                 tasks::publish(tasks::UPDATED, task).await?;
@@ -793,7 +874,7 @@ pub(crate) async fn running(host: &dyn Host, task: i64) -> HostResult<Option<Uui
 pub(crate) struct WakeRecord {
     pub requested: bool,
     pub operation: Option<String>,
-    /// Why the requested wake waits for its node's `task_slots`, and since when.
+    /// Why the requested wake waits for capacity or its owner, and since when.
     pub waiting: Option<store::Waiting>,
 }
 
@@ -940,6 +1021,8 @@ async fn wake_and_resume(
                 retire(host, task).await?;
             }
             clear_operation(host, task).await?;
+            // defer_wake only records a wait if an automatic step still needs the wake.
+            store::defer_wake(task, error.code, &error.message, Utc::now()).await?;
             workflow::changed(task).await
         })
         .await?;
@@ -995,23 +1078,33 @@ async fn wake_and_resume(
         };
     }
     // The node of a wake that failed, whose agent's return pulls its automatic retry forward.
+    let offline_recovery = woken.is_err() && workflow::offline_recovery(&row).await?;
     let node = match (&woken, instance) {
-        (Err(_), Some(instance)) => host.instance(instance).await?.map(|facts| facts.node),
+        (Err(_), Some(instance)) if !offline_recovery => {
+            host.instance(instance).await?.map(|facts| facts.node)
+        }
         _ => None,
+    };
+    // Keep any suppressed failure silent from retiring the wake request until `workflow::resume` settles it.
+    let recovery = if woken.is_ok() {
+        Some(crate::deliveries::recovering(task).await)
+    } else {
+        None
     };
     tasks::transaction(async {
         retire(host, task).await?;
         clear_operation(host, task).await?;
         match &woken {
             Ok(()) => {
-                if flagged(&tasks::find(task).await?) {
+                if flagged(&row) {
                     store::clear(task, Utc::now()).await?;
                 }
                 crate::retries::done(task, crate::retries::RetryKind::Wake).await?;
             }
+            Err(_) if offline_recovery => {}
             Err(error) => {
                 // A failed publication keeps its flag, so the next wake or start still retries it.
-                let reason = if workflow::publication_retry(&tasks::find(task).await?).await? {
+                let reason = if workflow::publication_retry(&row).await? {
                     AttentionReason::PublishFailed
                 } else {
                     AttentionReason::WakeFailed
@@ -1040,6 +1133,14 @@ async fn wake_and_resume(
     }
     // A step that fails, such as a publication retry that fails again, still lets the waiting task park below.
     let resumed = workflow::resume(host, task).await;
+    drop(recovery);
+    if let Err(error) = tasks::transaction(crate::deliveries::observe(task)).await {
+        tracing::warn!(
+            task,
+            code = error.code,
+            "Could not observe task after wake resumed"
+        );
+    }
     let status = tasks::status_of(&tasks::find(task).await?)?;
     // A resumed publication can still be Reviewing with no reviewer dispatched
     // and no CI event forthcoming. Refresh that draft after releasing the lock.
@@ -1414,11 +1515,6 @@ impl Input {
             retry: false,
         }
     }
-}
-
-/// `task:wake` for a parked VM whose Mac has no free slot: nothing is woken or recorded.
-fn capacity_reached() -> Refusal {
-    refused_slots("The task instance's node has too few free slots.")
 }
 
 /// `task:wake` for a sleeping task instance that cannot have its slots now, because of `why`.

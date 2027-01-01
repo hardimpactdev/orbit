@@ -212,7 +212,7 @@ impl Workflow {
         group.mode.is_manual() && self.interactive.is_none() && group.merged_at.is_none()
     }
 
-    /// The agent turn, check or publication that is under way keeps the task's text as it was sent.
+    /// Whether the workflow can accept new objectives, subject to pending retries.
     fn quiet(&self) -> bool {
         self.publish_operation.is_none()
             && match &self.step {
@@ -382,7 +382,7 @@ pub(crate) struct Paused {
 pub(crate) struct RunningTurn {
     pub run_id: String,
     pub role: Role,
-    pub accepted_at: DateTime<Utc>,
+    pub last_progress_at: DateTime<Utc>,
 }
 
 /// Where the workflow of a task stands, for its owner.
@@ -412,19 +412,22 @@ pub(crate) async fn standing(task: i64) -> HostResult<Standing> {
                     run_id,
                     terminal: false,
                     ended: false,
-                    accepted_at: Some(accepted_at),
+                    accepted_at,
+                    last_progress_at,
                     ..
                 },
             ..
-        }) => Some(RunningTurn {
-            run_id: run_id.clone(),
-            role: if candidate.is_some() {
-                Role::Reviewer
-            } else {
-                Role::Implementer
-            },
-            accepted_at: *accepted_at,
-        }),
+        }) => last_progress_at
+            .or(*accepted_at)
+            .map(|last_progress_at| RunningTurn {
+                run_id: run_id.clone(),
+                role: if candidate.is_some() {
+                    Role::Reviewer
+                } else {
+                    Role::Implementer
+                },
+                last_progress_at,
+            }),
         _ => None,
     };
     let gate = workflow.gate.as_deref();
@@ -549,6 +552,17 @@ pub(crate) async fn idle(now: DateTime<Utc>) -> HostResult<Vec<i64>> {
     Ok(idle)
 }
 
+/// Keep the gate and its held step, but stop asking for a wake in the caller's transaction.
+pub(crate) async fn clear_wake(task: i64) -> HostResult<()> {
+    if let Some(mut workflow) = store::workflow(task).await?
+        && let Some(gate) = &mut workflow.gate
+    {
+        gate.wake = false;
+        store::save(task, &workflow).await?;
+    }
+    Ok(())
+}
+
 /// The task instance is awake for the gate now: its idle time starts again.
 pub(crate) async fn touch(task: i64) -> HostResult<()> {
     tasks::transaction(async {
@@ -622,13 +636,29 @@ impl Workflow {
 pub(crate) fn step_in_flight() -> Refusal {
     Refusal::conflict(
         "tasks.step_in_flight",
-        "The brief and objectives of a manual task change only while no turn, check or publication is under way. Repeat the update at the task's next gate.",
+        "Review and publication lock the brief. Objectives require an idle workflow with no pending retry. Retry at the next gate.",
     )
 }
 
-/// Refuses an edit of the brief or objectives of active task `task` unless it is manual and nothing of it is under way.
-/// Called with the task lock, so no step starts on the text before the edit.
-pub(crate) async fn check_edit(task: &Row) -> HostResult<()> {
+/// A gate releases the brief for editing unless a publication operation is still in flight.
+pub(crate) async fn check_brief_edit(task: &Row) -> HostResult<()> {
+    let Some(workflow) = store::workflow(task.id).await? else {
+        return Ok(());
+    };
+    let reviewing_or_publishing = match &workflow.step {
+        Step::Agent(active) => active.candidate.is_some(),
+        Step::Approved(_) => true,
+        Step::Checking { .. } | Step::InteractiveIdle { .. } => false,
+    };
+    if workflow.publish_operation.is_some() || (workflow.gate.is_none() && reviewing_or_publishing)
+    {
+        return Err(step_in_flight());
+    }
+    Ok(())
+}
+
+/// Sending objectives, even alongside a brief, requires a quiet workflow under the task lock.
+pub(crate) async fn check_objective_edit(task: &Row) -> HostResult<()> {
     let workflow = store::workflow(task.id).await?.ok_or_else(step_in_flight)?;
     // An automatic retry goes out with the text it was scheduled with.
     if !workflow.quiet()
@@ -655,28 +685,51 @@ fn checked_parts(items: Option<&[TaskObjective]>) -> Vec<(&str, Option<&str>, Op
         .collect()
 }
 
-/// Records an edit [`check_edit`] admitted, in its transaction, and writes the held turn's prompt again for the task as
-/// it is `now`.
+/// Record the edit in its transaction, even before the first turn has been queued.
 pub(crate) async fn edited(before: &Row, now: &Row) -> HostResult<()> {
-    let mut workflow = store::workflow(now.id).await?.ok_or_else(step_in_flight)?;
+    let brief_changed = before.brief != now.brief;
+    let objectives_changed = before.objectives != now.objectives;
+    if !brief_changed && !objectives_changed {
+        return Ok(());
+    }
+    let mut workflow = store::workflow(now.id).await?;
     let subject = Subject {
-        gate: workflow.gate.as_ref().map(|gate| gate.kind),
+        gate: workflow
+            .as_ref()
+            .and_then(|w| w.gate.as_ref())
+            .map(|gate| gate.kind),
         ..Subject::default()
     };
-    if before.brief != now.brief {
+    if brief_changed {
         interventions::record(now.id, Kind::BriefEdit, subject).await?;
     }
-    if before.objectives != now.objectives {
+    if objectives_changed {
         interventions::record(now.id, Kind::ObjectiveEdit, subject).await?;
     }
-    let Some(gate) = &mut workflow.gate else {
+    let Some(workflow) = &mut workflow else {
         return Ok(());
     };
-    gate.idle_since = Utc::now();
-    gate.check_outdated |=
-        checked_parts(before.objectives.as_deref()) != checked_parts(now.objectives.as_deref());
-    Box::pin(render(now, &mut workflow)).await?;
-    store::save(now.id, &workflow).await
+    if let Some(gate) = &mut workflow.gate {
+        gate.idle_since = Utc::now();
+        gate.check_outdated |=
+            checked_parts(before.objectives.as_deref()) != checked_parts(now.objectives.as_deref());
+    } else if !matches!(
+        &workflow.step,
+        Step::Agent(active) if active.candidate.is_none()
+            && !active.correcting
+            && matches!(
+                &active.turn,
+                Turn::Pending {
+                    prompt: Some(prompt),
+                    ..
+                } if prompt != super::failed_turn::CONTINUE_PROMPT
+            )
+    ) {
+        // Sent turns keep their text. Corrections, failed-turn continuations and interactive follow-ups stay as queued.
+        return Ok(());
+    }
+    Box::pin(render(now, workflow)).await?;
+    store::save(now.id, workflow).await
 }
 
 /// Writes the prompt of the pending turn again from its instruction and the records of today.
@@ -685,7 +738,14 @@ async fn render(group: &Row, workflow: &mut Workflow) -> HostResult<()> {
         return Ok(());
     };
     let candidate = match &workflow.step {
-        Step::Agent(active) if matches!(active.turn, Turn::Pending { .. }) => {
+        Step::Agent(active)
+            if !active.correcting
+                && matches!(
+                    &active.turn,
+                    Turn::Pending { prompt, .. }
+                        if prompt.as_deref() != Some(super::failed_turn::CONTINUE_PROMPT)
+                ) =>
+        {
             active.candidate.clone()
         }
         _ => return Ok(()),
@@ -708,6 +768,12 @@ async fn render(group: &Row, workflow: &mut Workflow) -> HostResult<()> {
         },
     ))
     .await?;
+    let role = if candidate.is_some() {
+        Role::Reviewer
+    } else {
+        Role::Implementer
+    };
+    let instruction = super::with_guidance(instruction, role, &workflow.review.guidance);
     let text = prompt(group, &instruction, &facts);
     if let Step::Agent(ActiveAgent {
         turn: Turn::Pending { prompt, .. },
@@ -862,13 +928,17 @@ async fn plan(host: &dyn Host, task: &Row, input: &StepInput) -> HostResult<Plan
         .actions(task.objectives.as_deref())?
         .contains(&input.action)
     {
-        return Err(Refusal::conflict(
-            "tasks.step_not_allowed",
-            format!(
+        let message = match (gate.kind, input.action) {
+            (GateKind::ImplementFinished, Action::Publish) if gate.checked() =>
+                "Every new candidate commit requires an independent review before publishing. Use action review first.".into(),
+            (GateKind::ImplementFinished, Action::Publish) =>
+                "Every new candidate commit requires an independent review before publishing. Pass the check and use action review first.".into(),
+            _ => format!(
                 "The task is paused at {}, which does not take this action.",
                 gate.kind
             ),
-        ));
+        };
+        return Err(Refusal::conflict("tasks.step_not_allowed", message));
     }
     let mut approval = Approval::Stands;
     if input.action == Action::Publish {
@@ -1018,7 +1088,11 @@ async fn implement(
         workflow.review.guide(guidance);
     }
     if matches!(&workflow.step, Step::Agent(active) if active.candidate.is_none()) {
-        workflow.guide_pending();
+        if workflow.instruction.is_some() {
+            Box::pin(render(group, workflow)).await?;
+        } else if input.guidance.is_some() {
+            workflow.guide_pending();
+        }
         return tasks_progress(group.id, workflow, TaskStatus::Running).await;
     }
     let commit = gate.candidate.as_ref().ok_or_else(super::stale_check)?;
@@ -1038,6 +1112,14 @@ async fn implement(
 
 /// `task:park`: what must hold before its Operation starts.
 pub(crate) async fn check_park(host: &dyn Host, task: &Row) -> HostResult<i64> {
+    Ok(park_target(host, task).await?.id)
+}
+
+/// Admission and the park worker check the same conditions under the task lock.
+pub(crate) async fn park_target(
+    host: &dyn Host,
+    task: &Row,
+) -> HostResult<orbit_extension::InstanceFacts> {
     require_manual(task)?;
     let busy = || {
         Refusal::conflict(
@@ -1055,8 +1137,8 @@ pub(crate) async fn check_park(host: &dyn Host, task: &Row) -> HostResult<i64> {
             "The task has no task instance to park.",
         ));
     };
-    if tasks_store::wake_requested(task.id).await?
-        || wake::running(host, task.id).await?.is_some()
+    if wake::running(host, task.id).await?.is_some()
+        || tasks_store::teardown(task.id).await?.is_some()
         || crate::retries::failed_turn_waits(task.id).await?
         || crate::retries::pending_stalled_turn(task.id).await?
         || task.attention.as_ref().is_some_and(|attention| {
@@ -1069,6 +1151,7 @@ pub(crate) async fn check_park(host: &dyn Host, task: &Row) -> HostResult<i64> {
     {
         return Err(busy());
     }
+    let wake_requested = tasks_store::wake_requested(task.id).await?;
     let facts = host.instance(instance).await?.ok_or_else(|| {
         Refusal::conflict(
             "tasks.instance_unavailable",
@@ -1078,13 +1161,17 @@ pub(crate) async fn check_park(host: &dyn Host, task: &Row) -> HostResult<i64> {
     if facts.busy {
         return Err(busy());
     }
-    if facts.power != "awake" {
+    if wake_requested {
+        if !paused(task.id).await? || !matches!(facts.power.as_str(), "asleep" | "awake") {
+            return Err(busy());
+        }
+    } else if facts.power != "awake" {
         return Err(Refusal::conflict(
             "tasks.instance_asleep",
             "The task instance is asleep already.",
         ));
     }
-    Ok(instance)
+    Ok(facts)
 }
 
 /// Records that the caller parked the task.

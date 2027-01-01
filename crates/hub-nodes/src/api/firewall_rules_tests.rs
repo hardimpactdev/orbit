@@ -918,6 +918,7 @@ async fn hub_serving_host_and_local_wireguard_port_refuse_denies(app: Applicatio
             boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
             access: None,
             switch: None,
+            retirement: None,
             wireguard_listen_port: NonZeroU16::new(port),
             applied: None,
         }),
@@ -1497,4 +1498,332 @@ async fn hub_restart_before_the_node_applied_leaves_the_rule_out(app: Applicatio
         report.firewall.unwrap().applied,
         db::get_node("n1").await.unwrap().unwrap().firewall.wanted
     );
+}
+
+/// Says whether an active `ufw` decides on `node`, and has the node report it to `hub`.
+async fn ufw_decides(hub: &crate::AppState, node: &str, decides: bool) {
+    let agent = hub.bus.agent().unwrap();
+    agent.firewall(node, |f| f.coexists = decides);
+    returns(hub, node).await;
+    // The report starts a delivery of its own.
+    let queue = crate::locks::Key::new(crate::locks::ResourceKind::FirewallSend, node);
+    drop(hub.locks.claim([queue], None).await.unwrap());
+}
+
+/// The Hub as it starts again, with nothing that a node reported before.
+fn started_again(state: &TestState) -> crate::AppState {
+    crate::AppState {
+        node_states: crate::converge::NodeStates::with_transport_ports(
+            state.firewall_ports.transport(),
+        ),
+        ..restarted(state)
+    }
+}
+
+/// A LAN client of a service that is not Orbit's.
+fn lan_client() -> Value {
+    json!({
+        "action": "allow", "port": "8096", "protocol": "tcp", "source": "192.0.2.10", "label": "media player on the LAN"
+    })
+}
+
+/// Creates an allow that waits, and answers its id.
+async fn waits(state: &TestState, node: &str, body: Value) -> i64 {
+    let runs = state.bus.agent().unwrap().runs().len();
+    let (status, res) = create(state, node, body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let id = res["data"]["input"]["rule_id"].as_i64().unwrap();
+    let done = finished(state, res["data"]["id"].as_str().unwrap()).await;
+    for op in [&res["data"], &done] {
+        assert_eq!(op["kind"], "firewall.allow");
+        assert_eq!(op["status"], "succeeded", "{op}");
+        assert_eq!(op["result"], json!({"rule_id": id, "outcome": "waiting"}));
+    }
+    assert_eq!(
+        state.bus.agent().unwrap().runs().len(),
+        runs,
+        "the node is neither ordered nor asked anything"
+    );
+    still_waits(node, id).await;
+    id
+}
+
+async fn still_waits(node: &str, id: i64) {
+    let rule = fdb::get(node, id).await.unwrap().unwrap();
+    assert_eq!(
+        (rule.status.as_str(), rule.waiting, rule.held),
+        ("provisioning", true, Some(false))
+    );
+    assert_eq!((rule.error_code, rule.drift_at), (None, None));
+    assert_eq!(rule.drift, "unverifiable");
+}
+
+/// The rules of `node` as the list shows them, by id.
+async fn listed(state: &TestState, query: &str) -> std::collections::BTreeMap<i64, Value> {
+    let (status, res) = list(state, query).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let rules = res["data"][0]["rules"].as_array().unwrap().clone();
+    let by_id = rules.into_iter().map(|r| (r["id"].as_i64().unwrap(), r));
+    by_id.collect()
+}
+
+/// The ids of the rules in every snapshot that `node` was sent since `from`, alone or with an order that configures it.
+fn sent_rules(state: &TestState, from: usize) -> Vec<Vec<i64>> {
+    let runs = state.bus.agent().unwrap().runs();
+    let keys = ["snapshot", orbit_proto::firewall::SNAPSHOT_PARAM];
+    let snapshots = runs[from..]
+        .iter()
+        .flat_map(|run| keys.map(|key| &run.params[key]));
+    let ids = |s: &Value| {
+        let rules = s["rules"].as_array().unwrap().iter();
+        rules.map(|rule| rule["id"].as_i64().unwrap()).collect()
+    };
+    snapshots.filter(|s| s.is_object()).map(ids).collect()
+}
+
+#[laravel::test(app = snapshot_agent)]
+async fn allow_on_a_coexist_node_waits(app: Application) {
+    let state = state(&app).await;
+    snapshot_node(&state, "shared").await;
+    ufw_decides(&state, "shared", true).await;
+    let agent = state.bus.agent().unwrap();
+    let before = agent.firewall("shared", |f| f.held.clone());
+    let from = agent.runs().len();
+    let id = waits(&state, "shared", lan_client()).await;
+    assert_eq!(agent.firewall("shared", |f| f.held.clone()), before);
+
+    // Its identity counts like that of any other rule.
+    for (action, protocol, code) in [
+        ("deny", "tcp", "firewall_rule.conflict"),
+        ("allow", "any", "firewall_rule.overlap"),
+    ] {
+        let mut other = lan_client();
+        other["action"] = json!(action);
+        other["protocol"] = json!(protocol);
+        let (status, res) = create(&state, "shared", other).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], code);
+    }
+    let mut renamed = lan_client();
+    renamed["label"] = json!("television");
+    assert_eq!(waits(&state, "shared", renamed).await, id);
+
+    // A deny is applied as before, and a converge goes through. Neither takes the waiting rule along.
+    let deny = json!({"action": "deny", "port": "9001", "protocol": "tcp"});
+    let (_, res) = create(&state, "shared", deny).await;
+    let done = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["outcome"], "applied");
+    let denied = done["result"]["rule_id"].as_i64().unwrap();
+    operations::send_action(
+        &state,
+        "shared",
+        action::NODE_CONVERGE,
+        json!({"roles": []}),
+    )
+    .await
+    .unwrap();
+    crate::firewall::snapshot::deliver(&state, "shared")
+        .await
+        .unwrap();
+    let sent = sent_rules(&state, from);
+    assert!(sent.len() >= 2, "{sent:?}");
+    assert!(sent.iter().all(|rules| *rules == [denied]), "{sent:?}");
+    let node = db::get_node("shared").await.unwrap().unwrap();
+    assert!(
+        crate::firewall::snapshot::current(&state, &node)
+            .await
+            .unwrap()
+    );
+
+    // The table is read, and the waiting rule is not missed there.
+    let rules = listed(&state, "?node=shared&live=true").await;
+    assert_eq!(rules[&id]["waiting"], true);
+    assert_eq!(rules[&id]["status"], "provisioning");
+    assert_eq!(rules[&id]["label"], "television");
+    assert_eq!(rules[&denied]["waiting"], false);
+    assert_eq!(rules[&denied]["drift"], "in_sync");
+    still_waits("shared", id).await;
+}
+
+#[laravel::test(app = snapshot_agent)]
+async fn a_waiting_allow_outlives_a_restart_and_never_applies_by_itself(app: Application) {
+    let state = state(&app).await;
+    snapshot_node(&state, "shared").await;
+    ufw_decides(&state, "shared", true).await;
+    let id = waits(&state, "shared", lan_client()).await;
+    let from = state.bus.agent().unwrap().runs().len();
+
+    let hub = started_again(&state);
+    orbit_hub_core::operations::resume(&hub, resumable)
+        .await
+        .unwrap();
+    still_waits("shared", id).await;
+    // The node comes back as it was, and later without `ufw`.
+    for decides in [true, false] {
+        for hub in [&hub, &*state] {
+            ufw_decides(hub, "shared", decides).await;
+            crate::firewall::snapshot::deliver(hub, "shared")
+                .await
+                .unwrap();
+            still_waits("shared", id).await;
+        }
+    }
+    let sent = sent_rules(&state, from);
+    assert!(sent.iter().all(Vec::is_empty), "{sent:?}");
+    assert_eq!(changes(&state), 0);
+
+    // Somebody has to ask again.
+    let (_, res) = create(&state, "shared", lan_client()).await;
+    let done = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["result"]["outcome"], "applied", "{done}");
+    assert_eq!(done["result"]["rule_id"], id);
+    let rule = fdb::get("shared", id).await.unwrap().unwrap();
+    assert_eq!(
+        (rule.status.as_str(), rule.waiting, rule.held),
+        ("active", false, Some(true))
+    );
+    assert_eq!(changes(&state), 1);
+    let held = state.bus.agent().unwrap().firewall("shared", |f| f.rules());
+    assert_eq!(held, [id.unsigned_abs()]);
+}
+
+#[laravel::test(app = snapshot_agent)]
+async fn a_waiting_allow_is_destroyed_while_its_node_is_away(app: Application) {
+    let state = state(&app).await;
+    snapshot_node(&state, "shared").await;
+    ufw_decides(&state, "shared", true).await;
+    let id = waits(&state, "shared", lan_client()).await;
+    crate::presence::test_go_offline(&state, "shared", Utc::now()).await;
+    // Nothing is known of the node any more, not even what its agent takes.
+    state.node_states.forget("shared");
+    let runs = state.bus.agent().unwrap().runs().len();
+    let gone = destroy(&state, "shared", id).await;
+    assert_eq!(gone["kind"], "firewall.remove");
+    assert_eq!(gone["status"], "succeeded", "{gone}");
+    let result = json!({"rule_id": id, "outcome": "rule_absent"});
+    assert_eq!(gone["result"], result);
+    assert!(fdb::get("shared", id).await.unwrap().is_none());
+    assert_eq!(state.bus.agent().unwrap().runs().len(), runs);
+}
+
+/// Without a report nobody knows who decides on the node: it is asked, and its own refusal stands until somebody repeats the create.
+#[laravel::test(app = snapshot_agent)]
+async fn an_allow_waits_only_once_the_mode_is_known(app: Application) {
+    let state = state(&app).await;
+    snapshot_node(&state, "shared").await;
+    let agent = state.bus.agent().unwrap();
+    agent.firewall("shared", |f| f.coexists = true);
+    let (_, res) = create(&state, "shared", lan_client()).await;
+    let done = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(
+        done["error_code"], "firewall_rule.allow_unavailable",
+        "{done}"
+    );
+    assert_eq!(changes(&state), 1);
+    let id = res["data"]["input"]["rule_id"].as_i64().unwrap();
+    let rule = listed(&state, "?node=shared").await.remove(&id).unwrap();
+    assert_eq!(
+        (&rule["status"], &rule["waiting"]),
+        (&json!("failed"), &json!(false))
+    );
+
+    ufw_decides(&state, "shared", true).await;
+    assert_eq!(waits(&state, "shared", lan_client()).await, id);
+    assert_eq!(changes(&state), 1);
+
+    // A node that is away and never said it.
+    node("silent", &[]).await;
+    let (_, res) = create(&state, "silent", lan_client()).await;
+    let done = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["error_code"], "node.offline", "{done}");
+    let rules = fdb::list(Some("silent")).await.unwrap();
+    assert!(rules.iter().all(|rule| !rule.waiting));
+}
+
+/// Waiting would take a rule that the node holds out of its next snapshot.
+#[laravel::test(app = snapshot_agent)]
+async fn an_allow_that_the_node_holds_does_not_wait(app: Application) {
+    let state = state(&app).await;
+    snapshot_node(&state, "shared").await;
+    ufw_decides(&state, "shared", false).await;
+    for (decides, outcome) in [(false, "applied"), (true, "rule_exists")] {
+        ufw_decides(&state, "shared", decides).await;
+        let (_, res) = create(&state, "shared", lan_client()).await;
+        let done = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["result"]["outcome"], outcome, "{done}");
+        let rules = fdb::list(Some("shared")).await.unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            (rules[0].status.as_str(), rules[0].waiting, rules[0].held),
+            ("active", false, Some(true))
+        );
+    }
+}
+
+#[laravel::test(app = snapshot_agent)]
+async fn the_list_tells_a_waiting_rule_from_one_whose_change_runs(app: Application) {
+    let state = state(&app).await;
+    for name in ["shared", "own"] {
+        snapshot_node(&state, name).await;
+        ufw_decides(&state, name, name == "shared").await;
+    }
+    let waiting = waits(&state, "shared", lan_client()).await;
+    let op = unanswered(&state, create(&state, "own", lan_client())).await;
+    let running = op["input"]["rule_id"].as_i64().unwrap();
+    for (node, id, waits) in [("shared", waiting, true), ("own", running, false)] {
+        let rule = listed(&state, &format!("?node={node}"))
+            .await
+            .remove(&id)
+            .unwrap();
+        assert_eq!(rule["status"], "provisioning");
+        assert_eq!(rule["waiting"], waits, "{node}");
+    }
+    lose_answer(&state);
+    let done = finished(&state, op["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+}
+
+/// An allow was sent and cancelled before anybody knew what became of it. `ufw` decides by the time it is created again. The node's
+/// report settles the old change, and the waiting rule only when the node holds it after all.
+#[laravel::test(app = snapshot_agent)]
+async fn an_older_change_leaves_a_waiting_rule_alone(app: Application) {
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    for applied in [true, false] {
+        let name = if applied { "holds" } else { "never-did" };
+        snapshot_node(&state, name).await;
+        ufw_decides(&state, name, false).await;
+        let before = agent.firewall(name, |f| f.clone());
+        let op = unanswered(&state, create(&state, name, lan_client())).await;
+        let id = op["id"].as_str().unwrap();
+        if !applied {
+            agent.keep_firewall(name, before);
+        }
+        agent.firewall(name, |f| f.unreadable = true);
+        lose_answer(&state);
+        let uri = format!("/api/v1/operations/{id}/cancel");
+        let (status, res) = call(&state, Method::POST, &uri, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(finished(&state, id).await["status"], "cancelled");
+
+        ufw_decides(&state, name, true).await;
+        let rule = waits(&state, name, lan_client()).await;
+        assert_eq!(op["input"]["rule_id"], rule);
+        let node = db::get_node(name).await.unwrap().unwrap();
+        assert!(node.firewall.change.is_some(), "the old change is open");
+        agent.firewall(name, |f| f.unreadable = false);
+        ufw_decides(&state, name, true).await;
+        let node = db::get_node(name).await.unwrap().unwrap();
+        assert!(node.firewall.change.is_none(), "the old change is settled");
+        if applied {
+            let record = fdb::get(name, rule).await.unwrap().unwrap();
+            assert_eq!(
+                (record.status.as_str(), record.waiting, record.held),
+                ("active", false, Some(true))
+            );
+        } else {
+            still_waits(name, rule).await;
+        }
+    }
 }

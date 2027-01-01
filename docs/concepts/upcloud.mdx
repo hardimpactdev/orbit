@@ -66,11 +66,17 @@ With selected spokes, a change to the hub IP or port through `PATCH /vpn` stages
 
 ## How host rules sync
 
-Use [Orbit firewall rules](/api/firewall-rule/create) as usual. In `enforce` mode, an active allow from a specific public address or public CIDR syncs automatically after the agent confirms the host input rule. A narrower exception precedes a broader deny. Protocol `any` means TCP and UDP. Orbit excludes failed rules, private and tunnel sources, bridge services, forwarding and translation-only rules.
+Use [Orbit firewall rules](/api/firewall-rule/create) as usual. In `enforce` mode, an active allow from a specific public address or public CIDR syncs automatically after the agent confirms the host input rule. A narrower exception precedes a broader deny. Protocol `any` means TCP and UDP. Orbit excludes failed rules, allows that [wait on a shared host](/api/firewall-rule/create#keep-an-allow-for-a-shared-host), private and tunnel sources, bridge services, forwarding and translation-only rules.
 
 An unrestricted host allow (`any` or a zero-length prefix) can serve private traffic. In `coexist` mode, even a scoped allow left in the Orbit table cannot establish what the external firewall accepts. Orbit omits these ambiguous allows and lists their IDs in `pending_allow_ids` while other verified rules keep syncing. Verify the external firewall and public intent first. To publish a pending allow, include its existing ID in `public_allow_ids` in a fresh preview and review the resulting chain before selecting again. Include any earlier approvals you still want. Reusing an ID for a different rule does not carry approval forward. Orbit refuses conflicting management paths and plans over 1,000 rules.
 
 Previews expire after ten minutes. A newer preview replaces the previous one. The Hub checks the host and provider again before accepting the preview. If either policy changes, preview again. `positions` lists one-based positions to keep, replace, add or remove. The complete chain ends in inbound drop and outbound accept, including when the existing filter is on. A final unconditional rule matching the current directional default can be omitted on readback.
+
+## Retire UFW on a selected Node
+
+[`node:ufw:retire`](/api/node/ufw-retire) changes the host from `coexist` to `enforce`, and the profile follows without a new preview. Before anything changes, the Hub reads the server and checks the profile twice: as it is, and in `enforce` mode with the allows that wait on the Node. It refuses with the profile's own code when either check fails, for example `upcloud.unsafe` when a waiting allow opens SSH. Selecting a profile for the Node is refused with `upcloud.host` until the retirement has ended.
+
+The profile changes in the same write that makes the waiting allows active, and its status is `pending` until the next check. That check needs the Node's first report in `enforce` mode, so it can show `upcloud.host` for up to three minutes. Scoped allows then sync as [above](#how-host-rules-sync), and unrestricted ones still need your approval. An undone retirement leaves the profile as it was.
 
 ## Check status and stop management
 

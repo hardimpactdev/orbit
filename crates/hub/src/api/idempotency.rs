@@ -333,6 +333,16 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "/api/v1/nodes/{}/firewall-rules/{}",
         "firewall.remove",
     ),
+    endpoint(
+        "PUT",
+        "/api/v1/nodes/{}/firewall-access",
+        orbit_hub_core::operations::kinds::firewall::ACCESS,
+    ),
+    endpoint(
+        "POST",
+        "/api/v1/nodes/{}/ufw/retire",
+        orbit_hub_core::operations::kinds::firewall::UFW_RETIRE,
+    ),
     // Instances
     endpoint(
         "POST",

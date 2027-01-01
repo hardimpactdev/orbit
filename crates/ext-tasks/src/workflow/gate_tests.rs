@@ -25,7 +25,7 @@ async fn set(sql: &'static str, task: i64) {
 }
 
 /// A manual task on its awake Linux copy of a Project that serves no web, with its first turn queued.
-async fn manual() -> i64 {
+pub(super) async fn manual() -> i64 {
     let id = task_with_instance().await.id;
     set("UPDATE tasks SET mode = 'interactive' WHERE id = ?1", id).await;
     assert!(prepare_start(id).await.unwrap());
@@ -47,6 +47,23 @@ async fn refused(fake: &Arc<Fake>, task: i64, body: Value) -> (u16, &'static str
     let refusal = step(fake, task, body).await.unwrap_err();
     assert_eq!(json!(store::workflow(task).await.unwrap()), before);
     (refusal.status, refusal.code)
+}
+
+async fn publish_before_review(fake: &Arc<Fake>, task: i64, expected: &str) {
+    let before = json!(store::workflow(task).await.unwrap());
+    let refusal = step(
+        fake,
+        task,
+        json!({"action": "publish", "override_reason": "Ready."}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (refusal.status, refusal.code),
+        (409, "tasks.step_not_allowed")
+    );
+    assert_eq!(refusal.message, expected);
+    assert_eq!(json!(store::workflow(task).await.unwrap()), before);
 }
 
 /// The turn the fake Conn accepted ends with `receipt`.
@@ -161,6 +178,11 @@ async fn a_manual_task_pauses_after_implement_and_after_review_then_publishes_an
         refused(&fake, task, json!({"action": "publish"})).await,
         (409, "tasks.step_not_allowed")
     );
+    publish_before_review(
+        &fake,
+        task,
+        "Every new candidate commit requires an independent review before publishing. Use action review first.",
+    ).await;
     // A restart leaves the task at its gate, and task:start does not go around it.
     reconcile(&host).await.unwrap();
     assert_eq!(gate_of(task).await, "implement_finished");
@@ -238,6 +260,11 @@ async fn a_failed_check_pauses_and_only_an_implement_step_repairs_it(_app: Appli
         assert_eq!(shown["manual_gate"], "implement_finished", "failure {n}");
         assert_eq!(shown["needs_attention"], false);
         assert_eq!(shown["manual_gate_context"]["check"]["exit_code"], 7);
+        publish_before_review(
+            &fake,
+            task,
+            "Every new candidate commit requires an independent review before publishing. Pass the check and use action review first.",
+        ).await;
         assert_eq!(
             shown["manual_gate_context"]["actions"],
             json!(["implement"])
@@ -335,6 +362,7 @@ async fn an_override_publishes_a_rejected_commit_with_its_reason_recorded(_app: 
         "validation_failed"
     );
 
+    set("UPDATE tasks SET number = 927 WHERE id = ?1", task).await;
     let reason = "The name follows the module.";
     let outcome = step(
         &fake,
@@ -361,7 +389,9 @@ async fn an_override_publishes_a_rejected_commit_with_its_reason_recorded(_app: 
             .unwrap()
             .is_none()
     );
-    assert!(!fake.pull_text.lock().unwrap().contains(reason));
+    let body = fake.pull_text.lock().unwrap().clone();
+    assert!(body.starts_with("Orbit task PPP-927."), "{body}");
+    assert!(!body.contains(reason));
     assert_eq!(
         kinds(task).await,
         [("review_override".into(), Some(reason.into()))]
@@ -401,8 +431,340 @@ async fn an_unconfigured_check_opens_the_gates_with_its_warning(_app: Applicatio
     assert!(!text.contains("Local checks passed"), "{text}");
 }
 
+async fn edit_refused(task: i64, body: &Value, status: u16, code: &str) {
+    let refusal = tasks::update(task, body).await.unwrap_err();
+    assert_eq!((refusal.status, refusal.code), (status, code), "{body}");
+}
+
+async fn objectives_locked(task: i64) {
+    let both = objectives("New proof", "cargo test --test new");
+    let only = json!({"objectives": both["objectives"]});
+    for edit in [only, both] {
+        edit_refused(task, &edit, 409, "tasks.step_in_flight").await;
+    }
+}
+
+async fn change_brief(task: i64, problem: &str) -> Value {
+    let brief = READY.replace("It is broken.", problem);
+    let shown = tasks::update(task, &json!({"brief": brief})).await.unwrap();
+    assert_eq!(shown["brief"], brief);
+    shown
+}
+
 #[laravel::test(app = app)]
-async fn the_brief_and_objectives_change_at_a_gate_and_not_during_a_turn(_app: Application) {
+async fn a_manual_brief_edit_before_the_first_turn_records_a_version_without_a_gate(
+    _app: Application,
+) {
+    let task = task_with_instance().await.id;
+    set("UPDATE tasks SET mode = 'interactive' WHERE id = ?1", task).await;
+    let _fake = fake("awake").await;
+    objectives_locked(task).await;
+    let shown = change_brief(task, "Before the first turn").await;
+    assert!(store::workflow(task).await.unwrap().is_none());
+    let history = interventions::view(task).await.unwrap();
+    let edits = history.as_array().unwrap();
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0]["kind"], "brief_edit");
+    assert_eq!(edits[0]["gate"], Value::Null);
+    let version = shown["brief_review"]["version"].as_i64().unwrap();
+    let same = change_brief(task, "Before the first turn").await;
+    assert_eq!(same["brief_review"]["version"], version);
+    assert_eq!(interventions::view(task).await.unwrap(), history);
+    let next = change_brief(task, "Another correction").await;
+    assert_eq!(next["brief_review"]["version"], version + 1);
+    assert_eq!(next["brief_review"]["state"], "pending");
+}
+
+#[laravel::test(app = app)]
+async fn only_an_unsent_implementer_prompt_picks_up_the_new_brief(_app: Application) {
+    let task = manual().await;
+    let fake = fake("awake").await;
+    objectives_locked(task).await;
+    change_brief(task, "Queued correction").await;
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+    let sent = fake.prompts.lock().unwrap()[0].clone();
+    assert!(sent.contains("Queued correction") && !sent.contains("Fix checkout"));
+    let state = raw_state(task).await;
+    objectives_locked(task).await;
+    change_brief(task, "While running").await;
+    assert_eq!(raw_state(task).await, state);
+    assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+
+    edit_refused(
+        task,
+        &json!({"brief": "Incomplete"}),
+        422,
+        "tasks.brief_invalid",
+    )
+    .await;
+    let edit = json!({"brief": READY});
+    fake.busy.lock().unwrap().push(task.to_string());
+    edit_refused(task, &edit, 409, "extension.busy").await;
+    fake.busy.lock().unwrap().clear();
+    set("UPDATE tasks SET mode = NULL WHERE id = ?1", task).await;
+    edit_refused(task, &edit, 409, "tasks.not_in_backlog").await;
+    assert!(
+        tasks::find(task)
+            .await
+            .unwrap()
+            .brief
+            .contains("While running")
+    );
+}
+
+#[laravel::test(app = app)]
+async fn a_brief_edit_keeps_a_private_follow_up_prompt_absent(_app: Application) {
+    let task = manual().await;
+    let _fake = fake("awake").await;
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Pending { prompt, .. },
+        ..
+    }) = &mut workflow.step
+    else {
+        panic!("expected a pending turn");
+    };
+    *prompt = None;
+    store::save(task, &workflow).await.unwrap();
+    let before = raw_state(task).await;
+    change_brief(task, "Private follow-up").await;
+    assert_eq!(raw_state(task).await, before);
+}
+
+#[laravel::test(app = app)]
+async fn a_brief_edit_during_wake_keeps_step_guidance(_app: Application) {
+    let task = manual().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    reviewed(&fake, task, 1, &changes_on(&sha(1), "Fix the cart.")).await;
+    // A failed check after a guided repair keeps prior guidance; stepping and editing the brief must not duplicate it.
+    let prior = "Keep helper A untouched.";
+    step(
+        &fake,
+        task,
+        json!({"action": "implement", "guidance": prior}),
+    )
+    .await
+    .unwrap();
+    answer(task, &delivery_of(&sha(2))).await;
+    let pending = pending_check(task).await.unwrap().unwrap();
+    let failed = Ok(Checked {
+        objective_results: vec![],
+        project_exit_code: None,
+        deliverables: Vec::new(),
+        exit_code: 7,
+        output: "boom".into(),
+        report: None,
+    });
+    let run = task_checks::Run {
+        kind: task_checks::Kind::Command,
+        project: true,
+        refusal: None,
+    };
+    let refusal = Box::pin(tasks::transaction(async {
+        Box::pin(settle_and_record(
+            task,
+            pending.handoff_id,
+            pending.commit,
+            run,
+            failed,
+        ))
+        .await
+    }))
+    .await
+    .unwrap()
+    .0
+    .unwrap();
+    assert_eq!(refusal.code, "tasks.check_failed");
+    park::asked(&host, task).await.unwrap();
+    super::park_tests::parked(&fake).await;
+    assert_eq!(fake.power(), "asleep");
+
+    // Stepping into repair on a parked task adds caller guidance while the task instance wakes.
+    let guidance = "Use the cached total instead of recomputing.";
+    step(
+        &fake,
+        task,
+        json!({"action": "implement", "guidance": guidance}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(gate_of(task).await, Value::Null);
+    change_brief(task, "Brief updated during wake").await;
+
+    woken(&fake).await;
+    dispatch_with_host(&host, task).await.unwrap();
+    let sent = fake.prompts.lock().unwrap().last().unwrap().clone();
+    assert!(
+        sent.contains("Brief updated during wake") && !sent.contains("Fix checkout"),
+        "{sent}"
+    );
+    assert_eq!(sent.matches(prior).count(), 1, "{sent}");
+    assert_eq!(sent.matches(guidance).count(), 1, "{sent}");
+}
+
+#[laravel::test(app = app)]
+async fn a_brief_edit_preserves_handoff_corrections_retries_and_unchanged_prompts(
+    _app: Application,
+) {
+    let task = manual().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    dispatch_with_host(&host, task).await.unwrap();
+
+    // A retry continuation queued by prepare_start keeps its retry instruction when the brief changes.
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Accepted { terminal, .. },
+        ..
+    }) = &mut workflow.step
+    else {
+        panic!("expected a sent turn");
+    };
+    *terminal = true;
+    store::save(task, &workflow).await.unwrap();
+    crate::flag_attention(
+        task,
+        AttentionReason::UnsavedWork,
+        Some("Uncommitted work."),
+    )
+    .await
+    .unwrap();
+    assert!(prepare_start(task).await.unwrap());
+    change_brief(task, "Updated before retry dispatch").await;
+    let after_retry = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Pending {
+            prompt: Some(retried),
+            ..
+        },
+        ..
+    }) = after_retry.step
+    else {
+        panic!("expected a pending retry prompt");
+    };
+    assert!(
+        retried.contains("Retry the previous turn, whose work Orbit could not take over"),
+        "{retried}"
+    );
+    assert!(
+        retried.contains("Updated before retry dispatch"),
+        "{retried}"
+    );
+
+    // Submitting unchanged brief content skips prompt rebuilding and records no new intervention.
+    let before_noop = raw_state(task).await;
+    let before_history = interventions::view(task).await.unwrap();
+    change_brief(task, "Updated before retry dispatch").await;
+    assert_eq!(raw_state(task).await, before_noop);
+    assert_eq!(interventions::view(task).await.unwrap(), before_history);
+
+    // Automatic failed-turn continuation keeps CONTINUE_PROMPT even if an earlier instruction lingered.
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    if let Step::Agent(active) = &mut workflow.step {
+        active.correcting = false;
+        active.queue_prompt(super::failed_turn::CONTINUE_PROMPT.to_owned());
+    }
+    workflow.instruction = Some("Implement the requested work.".to_owned());
+    store::save(task, &workflow).await.unwrap();
+    change_brief(
+        task,
+        "Updated while failed-turn continuation awaits dispatch",
+    )
+    .await;
+    let after_continue = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Pending {
+            prompt: Some(kept), ..
+        },
+        ..
+    }) = after_continue.step
+    else {
+        panic!("expected a pending failed-turn continuation prompt");
+    };
+    assert_eq!(kept, super::failed_turn::CONTINUE_PROMPT);
+
+    // A pending handoff correction keeps its handoff-only prompt even if an earlier instruction lingered.
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let correction_prompt = "Your turn ended with work that is not committed. Commit only known paths and write the delivery receipt.";
+    if let Step::Agent(active) = &mut workflow.step {
+        active.correcting = true;
+        active.queue_prompt(correction_prompt.to_owned());
+    }
+    workflow.instruction = Some("Implement the requested work.".to_owned());
+    store::save(task, &workflow).await.unwrap();
+    change_brief(task, "Updated while correcting handoff").await;
+    let after_correction = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Pending {
+            prompt: Some(kept), ..
+        },
+        ..
+    }) = after_correction.step
+    else {
+        panic!("expected a pending correction prompt");
+    };
+    assert_eq!(kept, correction_prompt);
+}
+
+#[laravel::test(app = app)]
+async fn implementer_retries_lock_only_objectives(_app: Application) {
+    use crate::retries::{self, RetryKind};
+    let task = manual().await;
+    let fake = fake("awake").await;
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Accepted {
+            terminal, run_id, ..
+        },
+        ..
+    }) = &mut workflow.step
+    else {
+        panic!("expected a sent turn");
+    };
+    *terminal = true;
+    let run = run_id.clone();
+    store::save(task, &workflow).await.unwrap();
+    change_brief(task, "Terminal turn").await;
+    retries::schedule_failed_turn(task, &run, "failed", Utc::now())
+        .await
+        .unwrap();
+    objectives_locked(task).await;
+    change_brief(task, "Failed turn").await;
+    assert!(retries::failed_turn_waits(task).await.unwrap());
+    retries::unschedule_failed_turn(task).await.unwrap();
+    retries::record(task, RetryKind::StalledTurn, "stalled", None)
+        .await
+        .unwrap();
+    objectives_locked(task).await;
+    change_brief(task, "Stalled turn").await;
+    assert!(retries::pending_stalled_turn(task).await.unwrap());
+}
+
+#[laravel::test(app = app)]
+async fn a_publication_locks_the_brief_even_before_the_operation_starts(_app: Application) {
+    let task = manual().await;
+    let fake = fake("awake").await;
+    reviewed(&fake, task, 1, &approval_of(&sha(1))).await;
+    change_brief(task, "At the approval gate").await;
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    assert!(matches!(workflow.step, Step::Approved(_)));
+    assert!(workflow.gate.is_some());
+    let edit = json!({"brief": READY});
+    workflow.publish_operation = Some(Uuid::now_v7());
+    store::save(task, &workflow).await.unwrap();
+    edit_refused(task, &edit, 409, "tasks.step_in_flight").await;
+    workflow.publish_operation = None;
+    workflow.gate = None;
+    store::save(task, &workflow).await.unwrap();
+    edit_refused(task, &edit, 409, "tasks.step_in_flight").await;
+}
+
+#[laravel::test(app = app)]
+async fn a_combined_edit_waits_for_a_gate_and_refreshes_the_held_reviewer_prompt(
+    _app: Application,
+) {
     let task = manual().await;
     let fake = fake("awake").await;
     let edit = json!({
@@ -530,6 +892,193 @@ async fn a_gate_parks_when_asked_or_after_ten_idle_minutes_and_a_wake_starts_the
     assert_eq!(count(&fake, "task_turn"), 1);
     woken(&fake).await;
     assert_eq!(count(&fake, "task_turn"), 2);
+}
+
+async fn read_with_hub(host: &Fake, task: i64) -> Value {
+    tasks::read(
+        tasks::Reader {
+            host,
+            caller: &operator(),
+        },
+        task,
+    )
+    .await
+    .unwrap()
+}
+
+async fn deferred_gate(fake: &Arc<Fake>, task: i64, code: &str) {
+    let row = tasks::find(task).await.unwrap();
+    published(&row).await;
+    Box::pin(feedback_round(&fake.host(), &row)).await;
+    wake::settled_claims().await;
+    let shown = read_with_hub(fake, task).await;
+    assert_eq!(shown["manual_gate"], "post_publish_attention");
+    assert_eq!(shown["hub"]["instance_state"], "waking");
+    assert_eq!(shown["wake_waiting"]["code"], code);
+    assert!(!park::consider(&fake.host(), task).await.unwrap());
+    assert!(tasks_store::wake_requested(task).await.unwrap());
+}
+
+async fn park_deferred_gate(fake: &Arc<Fake>, task: i64) {
+    let host = fake.host();
+    let row = tasks::find(task).await.unwrap();
+    assert_eq!(gate::check_park(&*host, &row).await.unwrap(), INSTANCE);
+    let response = lifecycle::park(Arc::clone(&host), task, None)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    let (id, _, _) = fake
+        .operation_inputs()
+        .into_iter()
+        .find(|(_, kind, _)| kind == "tasks.park")
+        .unwrap();
+    let op = fake.settle(id).await.unwrap();
+    assert_eq!(op.status, OperationStatus::Succeeded, "{op:?}");
+    assert_eq!(
+        fake.outputs.lock().unwrap()[&id],
+        json!({"task_id": task, "instance_id": INSTANCE})
+    );
+    assert_eq!(count(fake, "instance_sleep_frozen"), 0);
+    assert!(!tasks_store::wake_requested(task).await.unwrap());
+    let shown = read_with_hub(fake, task).await;
+    assert_eq!(shown["wake_waiting"], Value::Null);
+    assert_eq!(shown["hub"]["instance_state"], "asleep");
+    assert_eq!(shown["manual_gate"], "post_publish_attention");
+    assert_eq!(kinds(task).await, [("manual_park".into(), None)]);
+    assert_eq!(wake::reserved_nodes().await.unwrap(), Vec::<String>::new());
+    assert_eq!(
+        gate::check_park(&*host, &row).await.unwrap_err().code,
+        "tasks.instance_asleep"
+    );
+    // A follow-up looking at the same gate must not request the wake again.
+    dispatch_with_host(&host, task).await.unwrap();
+    assert!(!tasks_store::wake_requested(task).await.unwrap());
+}
+
+#[laravel::test(app = app)]
+async fn parking_a_deferred_gate_releases_linux_capacity_until_the_repair_step(_app: Application) {
+    let task = manual().await;
+    let fake = fake("asleep").await;
+    deferred_wakes::slots(&fake, 1, 1);
+    deferred_gate(&fake, task, orbit_extension::INSTANCE_TASK_CAPACITY_REACHED).await;
+    assert_eq!(wake::reserved_nodes().await.unwrap(), ["dev"]);
+    park_deferred_gate(&fake, task).await;
+
+    deferred_wakes::slots(&fake, 1, 0);
+    step(&fake, task, json!({"action": "implement"}))
+        .await
+        .unwrap();
+    woken(&fake).await;
+    assert_eq!(fake.power(), "awake");
+    assert_eq!(count(&fake, "instance_wake"), 1);
+    assert_eq!(count(&fake, "task_turn"), 1);
+    assert!(fake.prompts.lock().unwrap()[0].contains("Handle an empty cart."));
+}
+
+#[laravel::test(app = app)]
+async fn parking_a_deferred_gate_resumes_the_owners_queued_start(_app: Application) {
+    let task = manual().await;
+    let fake = fake("asleep").await;
+    let sibling = deferred_wakes::another().await;
+    owned_by_a_thread(task).await;
+    owned_by_a_thread(sibling).await;
+    set(
+        "INSERT INTO instances (id, project_id, name) VALUES (?1, 1, 'other')",
+        deferred_wakes::OTHER,
+    )
+    .await;
+    deferred_gate(&fake, task, crate::owner::BUSY).await;
+    let mut body = objectives("Tests pass.", "cargo test");
+    body["project_id"] = json!(1);
+    body["title"] = json!("Next");
+    body["status"] = json!("todo");
+    body["owner"] = json!({"environment_id": "env-1", "thread_id": "a"});
+    let todo = tasks::create(None, &body).await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    lifecycle::starts_settled().await;
+    assert_eq!(
+        tasks::show(todo).await.unwrap()["start_waiting"]["code"],
+        crate::owner::BUSY
+    );
+    // The sibling has parked. Only the outstanding gate wake now holds the owner's slot.
+    set(
+        "UPDATE instances SET power = 'asleep' WHERE id = ?1",
+        deferred_wakes::OTHER,
+    )
+    .await;
+    let next = tasks::find(todo).await.unwrap();
+    assert_eq!(
+        crate::owner::holder(&next, crate::owner::Asks::Start)
+            .await
+            .unwrap(),
+        Some(task)
+    );
+    park_deferred_gate(&fake, task).await;
+    lifecycle::starts_settled().await;
+    for (id, _, _) in fake.operation_inputs() {
+        fake.settle(id).await;
+    }
+    assert_eq!(fake.clone_calls(), 1);
+    assert_ne!(
+        tasks::show(todo).await.unwrap()["start_waiting"]["code"],
+        crate::owner::BUSY
+    );
+}
+
+#[laravel::test(app = app)]
+async fn parking_a_deferred_gate_sleeps_an_instance_that_woke_elsewhere(_app: Application) {
+    let task = manual().await;
+    let fake = fake("asleep").await;
+    deferred_wakes::slots(&fake, 1, 1);
+    deferred_gate(&fake, task, orbit_extension::INSTANCE_TASK_CAPACITY_REACHED).await;
+    *fake.power.lock().unwrap() = "awake";
+    assert_eq!(park::asked(&fake.host(), task).await.unwrap(), INSTANCE);
+    assert_eq!(count(&fake, "instance_sleep_frozen"), 1);
+    assert_eq!(fake.power(), "asleep");
+    assert!(!tasks_store::wake_requested(task).await.unwrap());
+}
+
+#[laravel::test(app = app)]
+async fn parking_refuses_a_running_wake_a_teardown_and_a_wake_outside_a_gate(_app: Application) {
+    let task = manual().await;
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    let row = tasks::find(task).await.unwrap();
+    published(&row).await;
+    tasks_store::request_wake(task, Utc::now()).await.unwrap();
+    assert!(
+        gate::parks(&*host, task, gate::ParkReason::Asked)
+            .await
+            .unwrap()
+    );
+    assert!(!gate::paused(task).await.unwrap());
+    assert_eq!(
+        gate::check_park(&*host, &row).await.unwrap_err().code,
+        "tasks.step_in_flight"
+    );
+
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&hold));
+    feedback_round(&host, &row).await;
+    wake::settled_claims().await;
+    assert!(gate::paused(task).await.unwrap());
+    assert!(wake::running(&*host, task).await.unwrap().is_some());
+    assert_eq!(
+        gate::check_park(&*host, &row).await.unwrap_err().code,
+        "tasks.step_in_flight"
+    );
+    hold.notify_one();
+    woken(&fake).await;
+    assert!(
+        tasks_store::request_safety_wake(task, "cancel", Utc::now())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        gate::check_park(&*host, &row).await.unwrap_err().code,
+        "tasks.step_in_flight"
+    );
 }
 
 /// Red CI, requested changes and a conflict on the published pull request wake the task instance and pause.
@@ -753,13 +1302,10 @@ async fn an_override_stands_only_for_the_objectives_it_was_given_for(_app: Appli
     assert!(approved().await.is_none());
 }
 
-/// Between the delivery and its check's start, and while another command holds the task, the text stays as it is.
 #[laravel::test(app = app)]
-async fn no_edit_comes_between_a_delivery_and_its_check(_app: Application) {
+async fn checks_lock_objectives_and_review_also_locks_the_brief(_app: Application) {
     let task = manual().await;
     let fake = fake("awake").await;
-    let edit = objectives("Check checkout", "cargo test --test new");
-    let code = || async { tasks::update(task, &edit).await.unwrap_err().code };
     deliver(task, "deliver-1", &sha(1)).await;
     assert!(
         pending_check(task)
@@ -769,27 +1315,60 @@ async fn no_edit_comes_between_a_delivery_and_its_check(_app: Application) {
             .operation
             .is_none()
     );
-    assert_eq!(code().await, "tasks.step_in_flight");
+    objectives_locked(task).await;
+    change_brief(task, "Before the check").await;
+    let operation = Uuid::now_v7();
+    record_check(task, operation).await.unwrap();
+    objectives_locked(task).await;
+    change_brief(task, "During the check").await;
+    assert_eq!(
+        pending_check(task).await.unwrap().unwrap().operation,
+        Some(operation)
+    );
     assert!(run_check(task).await.is_none());
+    assert!(
+        gate::held_prompt(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("During the check")
+    );
 
     fake.busy.lock().unwrap().push(task.to_string());
-    assert_eq!(code().await, "extension.busy");
+    let edit = objectives("Check checkout", "cargo test --test new");
+    edit_refused(task, &edit, 409, "extension.busy").await;
     // An edit of nothing the task's steps are sent needs no lock.
     tasks::update(task, &json!({"owner": null})).await.unwrap();
     fake.busy.lock().unwrap().clear();
 
-    // A review that failed goes on for the objectives the commit was checked against.
+    change_brief(task, "Ready for review").await;
     step(&fake, task, json!({"action": "review"}))
         .await
         .unwrap();
+    assert!(
+        fake.prompts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains("Ready for review")
+    );
+    let brief = json!({"brief": READY});
+    edit_refused(task, &brief, 409, "tasks.step_in_flight").await;
+    objectives_locked(task).await;
+    // A failed review resumes against the same brief and objectives.
     let mut workflow = store::workflow(task).await.unwrap().unwrap();
-    if let Step::Agent(active) = &mut workflow.step
-        && let Turn::Accepted { terminal, .. } = &mut active.turn
-    {
-        *terminal = true;
-    }
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Accepted { terminal, .. },
+        ..
+    }) = &mut workflow.step
+    else {
+        panic!("expected a sent review");
+    };
+    *terminal = true;
     store::save(task, &workflow).await.unwrap();
-    assert_eq!(code().await, "tasks.step_in_flight");
+    edit_refused(task, &brief, 409, "tasks.step_in_flight").await;
+    objectives_locked(task).await;
 }
 
 async fn raw_state(task: i64) -> Value {
@@ -1242,19 +1821,20 @@ async fn an_override_needs_a_review_of_the_objectives_as_they_are(_app: Applicat
 }
 
 #[laravel::test(app = app)]
-async fn an_edit_loop_keeps_its_text_while_a_delivery_waits_for_finish(_app: Application) {
+async fn an_idle_edit_loop_accepts_brief_changes_even_while_a_delivery_waits_for_finish(
+    _app: Application,
+) {
     let task = manual().await;
     let _fake = fake("awake").await;
     crate::annotation::created_for_test(task).await;
     let edit = objectives("Check checkout", "cargo test --test new");
     let delivered = idle_step(task, Some(&sha(1))).await;
     in_edit_loop(task, None, Some(delivered)).await;
-    assert_eq!(
-        tasks::update(task, &edit).await.unwrap_err().code,
-        "tasks.step_in_flight"
-    );
+    objectives_locked(task).await;
+    change_brief(task, "Waiting for finish").await;
     let idle = idle_step(task, None).await;
     in_edit_loop(task, None, Some(idle)).await;
+    change_brief(task, "Idle without a delivery").await;
     tasks::update(task, &edit).await.unwrap();
 }
 

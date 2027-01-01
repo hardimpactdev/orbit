@@ -112,13 +112,34 @@ pub(crate) struct Row {
     pub deploy: Box<Deploy>,
 }
 
+/// Only historical subtasks lack a Project number.
+pub(crate) fn task_key(code: &str, number: Option<i64>) -> String {
+    number.map_or_else(|| code.to_owned(), |number| format!("{code}-{number}"))
+}
+
 impl Row {
+    pub(crate) async fn project(&self) -> Result<Project> {
+        Ok(project(self.project_id)
+            .await?
+            .ok_or_else(|| laravel::Error::msg("the task's Project is gone"))?)
+    }
+
+    pub(crate) async fn key(&self) -> Result<String> {
+        Ok(task_key(&self.project().await?.code, self.number))
+    }
+
     /// The attention that holds the task's work: any but one that is only about its owner
     /// ([`AttentionReason::owner_unreachable`]). Whatever decides if work goes on asks this, never `attention` itself.
     pub(crate) fn hold(&self) -> Option<&Attention> {
         self.attention
             .as_deref()
             .filter(|attention| !attention.reason.owner_unreachable())
+    }
+
+    pub(crate) fn node_offline(&self) -> bool {
+        self.attention
+            .as_ref()
+            .is_some_and(|a| a.reason == AttentionReason::NodeOffline)
     }
 
     /// Whether the task's attention is only about its owner, whom no event reaches.
@@ -1102,8 +1123,8 @@ pub(crate) async fn clear_wake(task: i64) -> Result<bool> {
     Ok(waited)
 }
 
-/// Records, in the caller's transaction, why the task's requested wake waits for slots, keeping the first time it began
-/// to. A task without a requested wake records nothing. Answers whether the wait or its message changed.
+/// Records, in the caller's transaction, why the requested wake waits, keeping the time it first began waiting.
+/// A task without a requested wake records nothing. Answers whether the wait or its message changed.
 pub(crate) async fn defer_wake(
     task: i64,
     code: &str,
@@ -1125,7 +1146,7 @@ pub(crate) async fn defer_wake(
         > 0)
 }
 
-/// The task's wake waits for slots no more. Answers whether it did.
+/// Clears any wake wait. Answers whether it changed.
 pub(crate) async fn clear_wake_waiting(task: i64) -> Result<bool> {
     Ok(sql(
         "UPDATE task_instances SET wake_waiting_code = NULL, wake_waiting_message = NULL,
@@ -1138,23 +1159,35 @@ pub(crate) async fn clear_wake_waiting(task: i64) -> Result<bool> {
         > 0)
 }
 
+/// The persisted reason `task`'s requested wake waits, if any.
+pub(crate) async fn wake_waiting_code(task: i64) -> Result<Option<String>> {
+    Ok(
+        sql("SELECT wake_waiting_code FROM task_instances WHERE task_id = ?1")?
+            .bind(task)
+            .scalar::<Option<String>>()
+            .await?
+            .flatten(),
+    )
+}
+
 /// A requested wake of a Linux task instance.
 pub(crate) struct LinuxWake {
     pub task: i64,
     pub instance: i64,
     pub requested_at: String,
     /// It was refused its slots and waits for them.
-    pub waiting: bool,
+    pub waiting_for_slots: bool,
 }
 
 /// The requested Linux wakes, in request order.
 pub(crate) async fn linux_wakes() -> Result<Vec<LinuxWake>> {
     sql(
-        "SELECT task_id, instance_id, wake_requested_at, wake_waiting_code IS NOT NULL
+        "SELECT task_id, instance_id, wake_requested_at, wake_waiting_code IS ?1
          FROM task_instances
          WHERE wake_requested_at IS NOT NULL AND host IS NULL AND instance_id IS NOT NULL
          ORDER BY wake_requested_at, task_id",
     )?
+    .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
     .select()
     .await?
     .iter()
@@ -1163,7 +1196,7 @@ pub(crate) async fn linux_wakes() -> Result<Vec<LinuxWake>> {
             task: r.try_get(0)?,
             instance: r.try_get(1)?,
             requested_at: r.try_get(2)?,
-            waiting: r.try_get(3)?,
+            waiting_for_slots: r.try_get(3)?,
         })
     })
     .collect()
@@ -1180,8 +1213,8 @@ pub(crate) async fn wake_operation(task: i64) -> Result<Option<String>> {
     )
 }
 
-/// Records the task's running `tasks.wake` Operation; `None` once it ended. An admitted wake waits for slots no more:
-/// call it in the transaction that admits it. Answers whether the wake waited for them.
+/// Records the task's running `tasks.wake` Operation; `None` once it ended. An admitted wake no longer waits:
+/// call it in the transaction that admits it. Answers whether the wake was waiting.
 pub(crate) async fn set_wake_operation(task: i64, operation: Option<&str>) -> Result<bool> {
     let waited = operation.is_some() && clear_wake_waiting(task).await?;
     sql("UPDATE task_instances SET wake_operation_id = ?2 WHERE task_id = ?1")?

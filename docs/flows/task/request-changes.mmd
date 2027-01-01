@@ -77,6 +77,7 @@ sequenceDiagram
   opt admitted: one fixup round on the same pull request, as trusted GitHub feedback
     G->>I: Wake if asleep, send the fixup turn<br/>tasks.feedback_dispatch path
     %%> What it does:
+    %%> - For an approval carried on GitHub, first fast-forward the clean checkout to the exact published head as in `task/publish-and-merge`.
     %%> - Check the changed commit with the configured Project check and ordered objective commands. A fresh independent read-only reviewer assesses the published draft.
     %%> - a failed check or a reviewer that requests changes stays in the round, as in any fixup round
     G->>I: tasks.check · new candidate

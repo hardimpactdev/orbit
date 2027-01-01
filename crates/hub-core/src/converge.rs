@@ -17,6 +17,7 @@ use std::ops::Deref;
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, TimeDelta, Utc};
+use orbit_proto::firewall::switch::Phase;
 use orbit_proto::firewall::{
     Applied, BootUnitState, FirewallState, PolicyMode, TransportPorts, Unconfirmed,
 };
@@ -1689,7 +1690,7 @@ fn compare_items(
         });
     }
     if let Some(firewall) = observed.and_then(|state| state.firewall.as_ref()) {
-        let snapshot = snapshot_drift(firewall.applied, desired, takes_snapshots);
+        let snapshot = snapshot_drift(firewall.applied, &desired.wanted(), takes_snapshots);
         out.push(firewall_item(firewall, ports, snapshot));
     }
     if let Some(disabled) = observed.and_then(|state| state.apt_auto_upgrades_disabled) {
@@ -1767,52 +1768,89 @@ fn transport_ports_mismatch(firewall: &FirewallState, ports: TransportPorts) -> 
         .is_some_and(|reported| ports.held_as(reported))
 }
 
-/// How the snapshot a node `applied` differs from the desired one. An agent that takes none, and was never sent any, is
+/// The snapshot a node should hold, as its row has it.
+pub(crate) struct Wanted {
+    pub applied: Option<Applied>,
+    pub stale: bool,
+    pub conflict: bool,
+}
+
+impl Desired {
+    fn wanted(&self) -> Wanted {
+        Wanted {
+            applied: self.firewall,
+            stale: self.firewall_stale,
+            conflict: self.firewall_conflict,
+        }
+    }
+}
+
+/// How the snapshot a node `applied` differs from the `wanted` one. An agent that takes none, and was never sent any, is
 /// compared by its table and ports alone.
-fn snapshot_drift(
+pub(crate) fn snapshot_drift(
     applied: Option<Applied>,
-    desired: &Desired,
+    wanted: &Wanted,
     takes_snapshots: bool,
 ) -> Option<&'static str> {
     use crate::firewall::snapshot::{REVISION_CONFLICT, REVISION_MISMATCH};
 
-    let wanted = desired.firewall;
-    if desired.firewall_conflict || applied.is_some_and(|held| held.conflicts_with(wanted)) {
+    let last = wanted.applied;
+    if wanted.conflict || applied.is_some_and(|held| held.conflicts_with(last)) {
         return Some(REVISION_CONFLICT);
     }
-    let settled = wanted.is_some() && applied == wanted && !desired.firewall_stale;
-    (!settled && (takes_snapshots || wanted.is_some())).then_some(REVISION_MISMATCH)
+    let settled = last.is_some() && applied == last && !wanted.stale;
+    (!settled && (takes_snapshots || last.is_some())).then_some(REVISION_MISMATCH)
 }
 
-fn firewall_item(
+/// The node could not bring `ufw` back after a retirement that was not kept, so Orbit's own table stays loaded.
+const UFW_RESTORE_FAILED: &str = "firewall.ufw_restore_failed";
+
+/// What is wrong with the firewall a node reported, beside its `snapshot`.
+pub(crate) struct FirewallDrift {
+    pub codes: Vec<&'static str>,
+    /// The report leaves out whether anything is.
+    pub unverifiable: bool,
+}
+
+pub(crate) fn firewall_drift(
     firewall: &FirewallState,
     ports: Option<TransportPorts>,
-    snapshot: Option<&str>,
-) -> Item {
+    snapshot: Option<&'static str>,
+) -> FirewallDrift {
     let mut drift = Vec::new();
     if firewall
         .detected_mode
         .is_some_and(|mode| mode != firewall.mode)
     {
-        drift.push("firewall.mode_mismatch".into());
+        drift.push("firewall.mode_mismatch");
     }
     // While a changed table waits for this Hub, the loaded one is not the confirmed one on purpose.
     if firewall.in_sync == Some(false) && firewall.unconfirmed != Some(Unconfirmed::Waiting) {
-        drift.push("firewall.table_drifted".into());
+        drift.push("firewall.table_drifted");
     }
     if firewall.unconfirmed.is_some() {
-        drift.push("firewall.unconfirmed".into());
+        drift.push("firewall.unconfirmed");
     }
     if firewall.emergency_open.is_some() {
-        drift.push("firewall.emergency_open".into());
+        drift.push("firewall.emergency_open");
     }
     if firewall.revoking {
-        drift.push("firewall.revoking".into());
+        drift.push("firewall.revoking");
+    }
+    // The node retired `ufw` without an end, and cannot tell that `ufw` protects it again. It tries that by itself.
+    if firewall.retirement.as_ref().is_some_and(|told| {
+        told.phase == Phase::Pending
+            && told
+                .failure
+                .as_ref()
+                .is_some_and(|f| f.code == UFW_RESTORE_FAILED)
+    }) {
+        drift.push(UFW_RESTORE_FAILED);
     }
     if ports.is_some_and(|ports| transport_ports_mismatch(firewall, ports)) {
-        drift.push("firewall.transport_ports_mismatch".into());
+        drift.push("firewall.transport_ports_mismatch");
     }
-    drift.extend(snapshot.map(str::to_owned));
+    drift.extend(snapshot);
     let mut boot_unknown = false;
     // `ufw` decides on a shared host, which has no such unit. No converge is due for one that lacks it: its agent
     // installs it by itself.
@@ -1820,22 +1858,37 @@ fn firewall_item(
         let boot = firewall.boot.as_ref();
         match boot.map_or(BootUnitState::Missing, |unit| unit.state) {
             BootUnitState::Enabled => {}
-            BootUnitState::Disabled => drift.push("firewall.boot_unit_disabled".into()),
-            BootUnitState::Missing => drift.push("firewall.boot_unit_missing".into()),
+            BootUnitState::Disabled => drift.push("firewall.boot_unit_disabled"),
+            BootUnitState::Missing => drift.push("firewall.boot_unit_missing"),
             BootUnitState::Unknown => boot_unknown = true,
         }
         if boot.is_some_and(|unit| unit.failure.is_some()) {
-            drift.push("firewall.boot_unit_failed".into());
+            drift.push("firewall.boot_unit_failed");
         }
     }
     let unverifiable = drift.is_empty()
         && (firewall.detected_mode.is_none() || firewall.in_sync.is_none() || boot_unknown);
     if firewall.detected_mode.is_none() {
-        drift.push("firewall.mode_unknown".into());
+        drift.push("firewall.mode_unknown");
     }
     if boot_unknown {
-        drift.push("firewall.boot_unit_unknown".into());
+        drift.push("firewall.boot_unit_unknown");
     }
+    FirewallDrift {
+        codes: drift,
+        unverifiable,
+    }
+}
+
+fn firewall_item(
+    firewall: &FirewallState,
+    ports: Option<TransportPorts>,
+    snapshot: Option<&'static str>,
+) -> Item {
+    let FirewallDrift {
+        codes,
+        unverifiable,
+    } = firewall_drift(firewall, ports, snapshot);
     Item {
         family: "firewall",
         resource: "host".to_owned(),
@@ -1845,9 +1898,9 @@ fn firewall_item(
             .as_str()
             .into(),
         observed: Some(firewall.mode.as_str().into()),
-        matches: drift.is_empty() && !unverifiable,
+        matches: codes.is_empty() && !unverifiable,
         unverifiable,
-        drift,
+        drift: codes.into_iter().map(str::to_owned).collect(),
     }
 }
 
@@ -1982,7 +2035,7 @@ pub fn plan(
                     || (desired
                         .agent_roles
                         .supports(orbit_proto::FIREWALL_SNAPSHOT_CAPABILITY)
-                        && snapshot_drift(firewall.applied, desired, true).is_some())
+                        && snapshot_drift(firewall.applied, &desired.wanted(), true).is_some())
                     || firewall.detected_mode.is_none()
                     || firewall.needs_reconcile()
             })
@@ -2479,6 +2532,7 @@ mod tests {
             boot: Some(BootUnitState::Enabled.into()),
             access: None,
             switch: None,
+            retirement: None,
             wireguard_listen_port: None,
             applied: None,
         };
@@ -2522,6 +2576,7 @@ mod tests {
             boot: Some(BootUnitState::Enabled.into()),
             access: None,
             switch: None,
+            retirement: None,
             wireguard_listen_port: None,
             applied: None,
         };
@@ -2554,6 +2609,31 @@ mod tests {
             ..healthy.clone()
         };
         assert_eq!(shown(revoking), ["firewall.revoking"]);
+        // Only `ufw` that does not come back needs somebody. A retirement on its way, or one that ended, is no drift.
+        let retiring = |phase, code: Option<&str>| FirewallState {
+            retirement: Some(orbit_proto::firewall::switch::Retirement {
+                order: "ufw-retire-1".into(),
+                candidate: Applied {
+                    revision: 5,
+                    digest: "ab".repeat(32).parse().unwrap(),
+                },
+                phase,
+                failure: code.map(|code| orbit_proto::firewall::switch::Failure {
+                    code: code.into(),
+                    reason: "synthetic".into(),
+                }),
+            }),
+            ..healthy.clone()
+        };
+        let stuck = retiring(Phase::Pending, Some(UFW_RESTORE_FAILED));
+        assert_eq!(shown(stuck), ["firewall.ufw_restore_failed"]);
+        for quiet in [
+            retiring(Phase::Pending, None),
+            retiring(Phase::Confirmed, None),
+            retiring(Phase::Reverted, Some(UFW_RESTORE_FAILED)),
+        ] {
+            assert!(firewall_item(&quiet, None, None).matches, "{quiet:?}");
+        }
         // A converge tries an unconfirmed table again. Only its time or the console ends an opening.
         assert!(!open.needs_reconcile());
     }
@@ -2669,6 +2749,7 @@ mod tests {
                 boot: Some(BootUnitState::Enabled.into()),
                 access: None,
                 switch: None,
+                retirement: None,
                 wireguard_listen_port: None,
                 applied,
             });
@@ -2759,6 +2840,7 @@ mod tests {
                 boot: Some(BootUnitState::Enabled.into()),
                 access: None,
                 switch: None,
+                retirement: None,
                 wireguard_listen_port: None,
                 applied: None,
             });
@@ -3218,6 +3300,7 @@ mod tests {
             boot: Some(BootUnitState::Enabled.into()),
             access: None,
             switch: None,
+            retirement: None,
             wireguard_listen_port: None,
             applied: None,
         });

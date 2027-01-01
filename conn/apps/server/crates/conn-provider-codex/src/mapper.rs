@@ -2723,7 +2723,7 @@ impl<E: Env> Mapper<E> {
                     provider_thread_id: turn.provider_thread_id.as_str().into(),
                     detail: Some(background_command_detail(item)),
                     notification: Some(notice),
-                    delivery: Some("message_text".into()),
+                    delivery: Some(conn_provider::ContinuationDelivery::MessageText),
                     voice_turn: None,
                 },
             )));

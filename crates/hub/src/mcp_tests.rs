@@ -841,6 +841,8 @@ async fn tools_list_advertises_http_arguments(app: Application) {
         ("firewall-rule-list", &[]),
         ("firewall-audit", &["node"]),
         ("node-firewall-access-show", &["node"]),
+        ("node-firewall-access-set", &["node", "access"]),
+        ("node-ufw-retire", &["node"]),
         ("node-add", &["name", "wireguard_ip"]),
         ("database-query", &["database", "sql"]),
         ("env-update", &["instance", "key", "value"]),
@@ -931,6 +933,7 @@ async fn tools_list_advertises_http_arguments(app: Application) {
         ("firewall-rule-list", "node", "string"),
         ("firewall-audit", "node", "string"),
         ("node-firewall-access-show", "node", "string"),
+        ("node-firewall-access-set", "access", "string"),
         ("firewall-rule-list", "managed", "boolean"),
         ("firewall-rule-list", "live", "boolean"),
         ("node-add", "wireguard_ip", "string"),
@@ -2422,7 +2425,7 @@ mod firewall_audit {
     }
 }
 
-/// `node-firewall-access-show` through every middleware of the Hub.
+/// `node-firewall-access-show` and `node-firewall-access-set` through every middleware of the Hub.
 mod firewall_access {
     use orbit_hub_core::firewall::{fake, snapshot};
 
@@ -2537,5 +2540,124 @@ mod firewall_access {
             "firewall:audit succeeded",
         ];
         assert_eq!(recorded().await, expected);
+    }
+
+    /// Over MCP the refusal has the whole list, and its digest starts the retirement. A repeat over HTTP with one key starts one.
+    #[laravel::test(app = answering)]
+    async fn ufw_is_retired_over_mcp_and_http(app: Application) {
+        record_serving().await;
+        let state = api::tests::state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        for (name, address) in [("data", "10.44.0.11"), ("lab", "10.44.0.12")] {
+            enforcing(&state, name, address).await;
+            db::set_nats_key(name, &format!("synthetic-{name}"))
+                .await
+                .unwrap();
+            db::record_seal_key(name, &agent.seal_key(name))
+                .await
+                .unwrap();
+            fake::make_retirable(&state, name).await;
+        }
+        // More rules than an audit lists.
+        let rules: Vec<String> = (0..1500)
+            .map(|n| format!("{}/tcp ALLOW IN 192.0.2.0/24 # client {n}", 1024 + n))
+            .collect();
+        agent.firewall("data", |f| f.ufw_rules.clone_from(&rules));
+        let ask = async |arguments: Value| {
+            let call = tool_request("node-ufw-retire", arguments);
+            app.post("/mcp").json(call).await.json()
+        };
+        let refused = ask(json!({"node": "data"})).await;
+        assert_eq!(refused["result"]["isError"], true);
+        let error = tool_body(&refused)["error"].clone();
+        assert_eq!(error["code"], "firewall.ufw_rules_unowned");
+        assert_eq!(error["details"]["rules"], json!(rules));
+        let digest = &error["details"]["ufw_rules_sha256"];
+        let reply = ask(json!({"node": "data", "ufw_rules_sha256": digest})).await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let started = tool_body(&reply)["operation"].clone();
+        assert_eq!(started["kind"], "firewall.ufw_retire", "{started}");
+        let ended = api::tests::finished(&state, started["id"].as_str().unwrap()).await;
+        assert_eq!(ended["status"], "succeeded", "{ended}");
+        assert_eq!(ended["result"]["mode"], "enforce");
+
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let request = app.request(Method::POST, "/api/v1/nodes/lab/ufw/retire");
+            let reply = request.header("Idempotency-Key", "retire-1").await;
+            assert_eq!(reply.status(), StatusCode::ACCEPTED);
+            let id = reply.json()["data"]["id"].as_str().unwrap().to_owned();
+            api::tests::finished(&state, &id).await;
+            ids.push(id);
+        }
+        assert_eq!(ids[0], ids[1]);
+        let kept = db::sql(
+            "SELECT properties FROM activities WHERE command = 'node:ufw:retire' AND status = 'succeeded' ORDER BY id LIMIT 1",
+        );
+        let kept = kept.unwrap().scalar::<String>().await.unwrap().unwrap();
+        assert!(kept.contains(digest.as_str().unwrap()), "{kept}");
+    }
+
+    /// One node is switched over MCP and back over HTTP, where a repeat with the same key starts nothing. Activity keeps the access that
+    /// somebody asked for.
+    #[laravel::test(app = answering)]
+    async fn a_node_is_switched_over_mcp_and_http(app: Application) {
+        const PATH: &str = "/api/v1/nodes/data/firewall-access";
+        record_serving().await;
+        let state = api::tests::state(&app).await;
+        enforcing(&state, "data", "10.44.0.11").await;
+        db::set_nats_key("data", "synthetic-data").await.unwrap();
+        let agent = state.bus.agent().unwrap();
+        db::record_seal_key("data", &agent.seal_key("data"))
+            .await
+            .unwrap();
+        fake::make_switchable(&state, "data").await;
+        let reports = || {
+            let report = fake::report(&state, "data");
+            state.node_states.record(report, chrono::Utc::now());
+        };
+        reports();
+        let call = json!({"node": "data", "access": "strict"});
+        let call = tool_request("node-firewall-access-set", call);
+        let reply = app.post("/mcp").json(call).await.json();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let started = tool_body(&reply)["operation"].clone();
+        assert_eq!(started["kind"], "firewall.access", "{started}");
+        let ended = api::tests::finished(&state, started["id"].as_str().unwrap()).await;
+        assert_eq!(ended["status"], "succeeded", "{ended}");
+        assert_eq!(ended["result"]["access"], "strict");
+        reports();
+
+        let back = async |access: &str| {
+            let request = app.request(Method::PUT, PATH);
+            let request = request.header("Idempotency-Key", "back-1");
+            let reply = request.json(json!({"access": access})).await;
+            (reply.status(), reply.json())
+        };
+        let (status, first) = back("legacy").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+        let id = first["data"]["id"].as_str().unwrap();
+        let ended = api::tests::finished(&state, id).await;
+        assert_eq!(ended["status"], "succeeded", "{ended}");
+        let (status, again) = back("legacy").await;
+        assert_eq!(
+            (status, &again["data"]["id"]),
+            (StatusCode::ACCEPTED, &json!(id))
+        );
+        let (status, other) = back("strict").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{other}");
+        assert_eq!(other["error"]["code"], "operation.idempotency_conflict");
+        let node = db::get_node("data").await.unwrap().unwrap();
+        assert_eq!(json!(node.firewall.access), "legacy");
+
+        let kept = db::sql(
+            "SELECT properties FROM activities WHERE command = 'node:firewall-access:set' ORDER BY id LIMIT 2",
+        );
+        let kept = kept.unwrap().select().await.unwrap();
+        let kept: Vec<String> = kept.iter().map(|row| row.try_get(0).unwrap()).collect();
+        for (text, access) in kept.iter().zip(["strict", "legacy"]) {
+            assert!(text.contains(&format!("\"access\":\"{access}\"")), "{text}");
+        }
+        assert_eq!(kept.len(), 2);
     }
 }

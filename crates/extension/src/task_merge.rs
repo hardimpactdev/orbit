@@ -18,6 +18,9 @@ pub fn is_orbit(repository: &str) -> bool {
     repository.eq_ignore_ascii_case(ORBIT_REPOSITORY)
 }
 
+/// Bump when the Hub can prove updates previously refused. Version 2 omits unchanged patch context.
+pub const BASE_UPDATE_PROOF_VERSION: i64 = 2;
+
 /// A pull request head that moved since its approval, for the Hub to prove from Git objects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseUpdate {
@@ -306,6 +309,12 @@ pub enum MergeEvent {
         /// The pull request was reopened: a fresh request to queue it, which ends a manual dequeue's hold.
         reopened: bool,
     },
+    /// GitHub added a pull request to its merge queue. Refreshes live queue membership for held
+    /// pull requests without triggering admission.
+    Enqueued {
+        /// Number in the Project's repository.
+        number: u64,
+    },
     /// A pull request closed as merged and may unblock its dependency group.
     Merged {
         /// Number in the Project's repository.
@@ -321,6 +330,10 @@ pub enum MergeEvent {
     MergeGroup {
         /// The pull request identified in the merge queue ref.
         number: u64,
+        /// The synthetic merge group commit, when GitHub supplies it.
+        group: Option<Commit>,
+        /// GitHub's commit timestamp for the synthetic merge group, when supplied.
+        group_at: Option<DateTime<Utc>>,
     },
     /// GitHub took a pull request out of its merge queue.
     Dequeued {
@@ -337,6 +350,8 @@ pub enum MergeEvent {
         number: u64,
         /// The synthetic merge group commit.
         group: Option<Commit>,
+        /// GitHub's commit timestamp for the synthetic merge group, when supplied.
+        group_at: Option<DateTime<Utc>>,
         /// GitHub's reason, such as `merged`, `invalidated` or `dequeued`.
         reason: Option<String>,
     },

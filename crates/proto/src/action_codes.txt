@@ -208,6 +208,7 @@ conn.invalid_base
 conn.invalid_cursor
 conn.invalid_event
 conn.invalid_limit
+conn.invalid_request
 conn.invalid_run
 conn.invalid_thread
 conn.listen_conflict
@@ -437,8 +438,10 @@ firewall.allow_unavailable
 firewall.apply
 firewall.apply_failed
 firewall.audit
+firewall.boot_unit_failed
 firewall.busy
 firewall.cluster_lan
+firewall.coexist_required
 firewall.deny
 firewall.emergency_unavailable
 firewall.grants
@@ -467,6 +470,17 @@ firewall.source_invalid
 firewall.source_set_unknown
 firewall.store_failed
 firewall.strict
+firewall.ufw.preflight
+firewall.ufw.retire
+firewall.ufw_disable_failed
+firewall.ufw_inactive
+firewall.ufw_manages_builtins
+firewall.ufw_restore_failed
+firewall.ufw_retire
+firewall.ufw_retire_interrupted
+firewall.ufw_rules_changed
+firewall.ufw_rules_too_large
+firewall.ufw_unreadable
 firewall.unconfirmed
 firewall.verify_failed
 firewall.zone_unresolved
@@ -629,6 +643,7 @@ instance.lifecycle_conflict
 instance.limits_unreadable
 instance.log_unreadable
 instance.logs
+instance.logs_unsupported
 instance.mail_unreachable
 instance.mailpit_setup
 instance.nested_detach_unsafe
@@ -680,6 +695,7 @@ instance.sync_environment
 instance.task_capacity_reached
 instance.task_export
 instance.task_merge_base
+instance.task_sync
 instance.task_verify
 instance.teardown_step_failed
 instance.teardown_step_unavailable
@@ -1022,6 +1038,7 @@ system.posix_acl_default
 task.deliver
 task.history
 task.metrics
+task.owner_thread
 task.receipt
 task.review.ready
 task.work

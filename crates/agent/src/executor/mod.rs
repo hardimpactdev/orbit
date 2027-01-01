@@ -75,8 +75,8 @@ pub struct Context {
     pub agent_unit: String,
     /// The file holding this node's NATS nkey seed (`ORBIT_NATS_CREDENTIALS`).
     pub nats_credentials: std::path::PathBuf,
-    /// The NATS broker the agent connected to: the prior endpoint of a staged hub switch.
-    pub nats_url: String,
+    /// The NATS broker in effect, which a staged hub switch starts from, and the agent's connection there.
+    pub broker: hub_switch::Broker,
     /// The results journal folder (`ORBIT_AGENT_JOURNAL`, or `<state>/journal`).
     pub journal_dir: std::path::PathBuf,
     /// Names, ports and folders the role steps use.
@@ -161,6 +161,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_EXEC => instance::exec::run(ctx, &req.params),
         action::INSTANCE_TASK_EXPORT => instance::publish::export(ctx, &req.params),
         action::INSTANCE_TASK_VERIFY => instance::publish::verify(ctx, &req.params),
+        action::INSTANCE_TASK_SYNC => instance::publish::sync_head(ctx, &req.params),
         action::INSTANCE_TASK_MERGE_BASE => instance::publish::fetch_merge_base(ctx, &req.params),
         action::BULK_OFFER => bulk::offer(ctx, &req.params),
         action::BULK_FETCH => bulk::fetch(ctx, &req.params),
@@ -303,6 +304,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             instance::sync_environment(ctx, &req.params).map_err(ActionError::from)
         }
         action::FIREWALL_APPLY => firewall::apply(ctx, &req.params),
+        action::FIREWALL_UFW_RETIRE => firewall::retire(ctx, &req.params),
         kind
         @ ("firewall.allow" | "firewall.deny" | "firewall.remove" | "firewall.cluster_lan") => {
             Err(firewall::retired(kind))
@@ -475,7 +477,7 @@ pub(crate) mod tests {
             session_key: crate::observer::state::SessionKey::new().unwrap(),
             agent_unit: "next-agent.service".into(),
             nats_credentials: std::path::PathBuf::from(&state).join("nats.nkey"),
-            nats_url: "nats://127.0.0.1:4222".into(),
+            broker: hub_switch::Broker::new("nats://127.0.0.1:4222"),
             journal_dir: std::path::PathBuf::from(&state).join("journal"),
             roles: roles::Settings {
                 firewall_ports: None,

@@ -152,6 +152,7 @@ sequenceDiagram
     G->>I: Fetch the pinned base and send one implementer turn<br/>node fetch · original Instance · same conversation
     %%> What it does:
     %%> - a sleeping or busy task instance is woken first in its own `tasks.wake` Operation, without the task lock (see `task/park-and-wake`); the round stays recorded with its turn pending, and the end of the wake fetches the base and sends the turn; a wake that fails flags `wake_failed`, and `task:start` or Resolve conflicts requests it again
+    %%> - For an approval carried on GitHub, resume the conversation of the original delivery. First fast-forward the clean task branch to the exact published head as in `task/publish-and-merge`.
     %%> - the node fetches the exact base commit into the task's checkout; the implementer, in its existing Conn conversation, merges that commit into the pinned head on the task's branch, resolves the conflicts and writes a delivery receipt
     %%> - the Hub records the dispatch with its client request ID before Conn sees it, so a retry or restart never sends the turn twice
     alt the turn cannot be delivered

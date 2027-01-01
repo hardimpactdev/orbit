@@ -1452,6 +1452,19 @@ async fn queue_with(
     implementer: Option<i64>,
     pins: Pins<'_>,
 ) -> HostResult<Workflow> {
+    queue_with_guidance(group, role, candidate, instruction, &[], implementer, pins).await
+}
+
+/// [`queue_with`], keeping caller guidance out of `Workflow.instruction` so prompt re-renders apply it once.
+async fn queue_with_guidance(
+    group: &Row,
+    role: Role,
+    candidate: Option<Commit>,
+    instruction: &str,
+    guidance: &[String],
+    implementer: Option<i64>,
+    pins: Pins<'_>,
+) -> HostResult<Workflow> {
     let id = match implementer.filter(|_| role == Role::Implementer) {
         Some(agent) => {
             store::state(agent, AgentState::Idle).await?;
@@ -1468,7 +1481,8 @@ async fn queue_with(
         instruction.push_str("\n\n");
         instruction.push_str(&note);
     }
-    let prompt = prompt(group, &instruction, &facts);
+    let guided = with_guidance(instruction.clone(), role, guidance);
+    let prompt = prompt(group, &guided, &facts);
     let request_id = Uuid::now_v7();
     let step = Step::Agent(ActiveAgent {
         id,
@@ -1562,14 +1576,18 @@ async fn first_turn(task: i64) -> HostResult<Workflow> {
 pub(crate) async fn queue_first_turn(task: i64, note: Option<&str>) -> HostResult<()> {
     if store::workflow(task).await?.is_none() {
         let mut workflow = first_turn(task).await?;
-        if let Some(note) = note
-            && let Step::Agent(active) = &mut workflow.step
-            && let Turn::Pending {
-                prompt: Some(prompt),
-                ..
-            } = &mut active.turn
-        {
-            let _ = write!(prompt, "\n\n{note}");
+        if let Some(note) = note {
+            if let Step::Agent(active) = &mut workflow.step
+                && let Turn::Pending {
+                    prompt: Some(prompt),
+                    ..
+                } = &mut active.turn
+            {
+                let _ = write!(prompt, "\n\n{note}");
+            }
+            if let Some(instruction) = &mut workflow.instruction {
+                let _ = write!(instruction, "\n\n{note}");
+            }
         }
         store::save(task, &workflow).await?;
     }
@@ -1605,6 +1623,36 @@ fn correction_required() -> Refusal {
     )
 }
 
+/// A start probes this run in place, even if a new review would use a different conversation.
+fn offline_turn(group: &Row, workflow: &Workflow) -> bool {
+    group.node_offline()
+        && matches!(
+            &workflow.step,
+            Step::Agent(ActiveAgent {
+                turn: Turn::Accepted {
+                    terminal: false,
+                    ..
+                },
+                ..
+            })
+        )
+}
+
+pub(crate) async fn offline_recovery(group: &Row) -> HostResult<bool> {
+    Ok(group.node_offline()
+        && store::workflow(group.id)
+            .await?
+            .is_some_and(|workflow| offline_turn(group, &workflow)))
+}
+
+pub(crate) fn node_offline() -> Refusal {
+    Refusal::new(
+        503,
+        "tasks.node_offline",
+        "The task instance's node or Conn Server is still unreachable.",
+    )
+}
+
 /// Whether a start adds `guidance` to the implementer turn it releases or builds. `false` when the turn that waits to be
 /// sent already carries it as its latest guidance. Any other start refuses it.
 async fn adds_guidance(
@@ -1621,6 +1669,9 @@ async fn adds_guidance(
             Err(guidance_unused())
         };
     };
+    if offline_turn(group, workflow) {
+        return Err(guidance_unused());
+    }
     if let Step::Agent(ActiveAgent {
         id,
         candidate: None,
@@ -1720,6 +1771,9 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
         Some(workflow) if workflow.gate.is_some() => Ok(false),
         Some(mut workflow) => {
             let group = tasks::find(task).await?;
+            if offline_turn(&group, &workflow) {
+                return Ok(false);
+            }
             if let Some(text) = guidance {
                 workflow.review.guide(text);
             }
@@ -1796,6 +1850,7 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                         guidance.map(str::to_owned).as_slice(),
                     );
                     remind(task, active, &request, &workflow.review.history.inventory()).await?;
+                    workflow.instruction = None;
                     store::state(active.id, AgentState::Working).await?;
                     store::save(task, &workflow).await?;
                     return Ok(true);
@@ -1810,7 +1865,7 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                     None => "Resume in a restricted conversation",
                     _ => "Retry the previous failed turn",
                 };
-                let instruction = if let Some(commit) = &active.candidate {
+                let (role, instruction) = if let Some(commit) = &active.candidate {
                     let review = Box::pin(review_instruction(
                         task,
                         commit,
@@ -1821,8 +1876,7 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                         workflow.feedback_source.as_deref(),
                     ))
                     .await?;
-                    let instruction = format!("{previous}. {review}");
-                    with_guidance(instruction, Role::Reviewer, &workflow.review.guidance)
+                    (Role::Reviewer, format!("{previous}. {review}"))
                 } else {
                     let action = if interactive_editing {
                         INTERACTIVE_START_INSTRUCTION
@@ -1837,7 +1891,7 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                     let instruction = with_merge_round(instruction, pending_merge);
                     let instruction =
                         with_fixup(task, instruction, workflow.feedback_source.as_deref()).await?;
-                    with_guidance(instruction, Role::Implementer, &workflow.review.guidance)
+                    (Role::Implementer, instruction)
                 };
                 let facts = Box::pin(context::gather(
                     &group,
@@ -1855,7 +1909,9 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                 // A new work prompt: only receipts of dispatches from here on count. It hands off the same work, so a
                 // spent correction stays spent.
                 active.handoffs.clear();
-                active.queue_prompt(prompt(&group, &instruction, &facts));
+                let guided = with_guidance(instruction.clone(), role, &workflow.review.guidance);
+                active.queue_prompt(prompt(&group, &guided, &facts));
+                workflow.instruction = group.mode.is_manual().then_some(instruction);
                 store::state(active.id, AgentState::Working).await?;
                 if let Some(draft) = &mut workflow.review.draft {
                     // The new review joins CI that is read and verified again for this head.
@@ -2012,12 +2068,12 @@ pub(crate) async fn failed_objective(task: i64, pending: &PendingCheck) -> HostR
 async fn queue_repair(group: &Row, workflow: &mut Workflow, prompt: String) -> HostResult<()> {
     let prompt = with_merge_round(prompt, workflow.pending_merge_round());
     let prompt = with_fixup(group.id, prompt, workflow.feedback_source.as_deref()).await?;
-    let prompt = with_guidance(prompt, Role::Implementer, &workflow.review.guidance);
-    let mut next = queue_with(
+    let mut next = queue_with_guidance(
         group,
         Role::Implementer,
         None,
         &prompt,
+        &workflow.review.guidance,
         workflow.conflict_implementer,
         workflow.pins(),
     )
@@ -2090,12 +2146,13 @@ pub(crate) async fn start(
         Ok(())
     })
     .await?;
-    let retry = publication_retry(&tasks::find(task).await?).await?;
+    let group = tasks::find(task).await?;
+    let retry = publication_retry(&group).await?;
     // A sleeping task instance is woken first, also when no step is left: a ready one clears `wake_failed`. While it
     // wakes, the start returns and the wake resumes the step.
     if !wake::ready(&**host, task).await? {
-        // A publication retry fails while its wake runs, as `task:complete` does; the wake's end publishes.
-        if retry {
+        // The wake still has to publish or probe the accepted run.
+        if retry || offline_recovery(&group).await? {
             return Err(wake::waking());
         }
         return Ok(());
@@ -2118,21 +2175,29 @@ pub(crate) async fn start_claimed(host: &Arc<dyn Host>, task: i64) -> HostResult
 /// agent turn. Called with the task lock, by `task:start` and by the end of a wake.
 pub(crate) async fn resume(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     if gate::paused(task).await? {
-        dispatch_with_host(host, task).await
-    } else if let Some(pending) = pending_check(task).await? {
-        check::start(host, task, pending).await
-    } else if should_publish(task).await? || publication_retry(&tasks::find(task).await?).await? {
-        publish::release(host, task).await
-    } else if let Some(round) = store::workflow(task)
-        .await?
-        .and_then(|workflow| workflow.merge_round)
-    {
-        // A conflict round's first turn needs its pinned base in the checkout before it goes out.
-        let _ = start_merge_round(host, task, round).await?;
-        Ok(())
-    } else {
-        dispatch_with_host(host, task).await
+        return dispatch_with_host(host, task).await;
     }
+    if let Some(pending) = pending_check(task).await? {
+        return check::start(host, task, pending).await;
+    }
+    let group = tasks::find(task).await?;
+    if should_publish(task).await? || publication_retry(&group).await? {
+        return publish::release(host, task).await;
+    }
+    if let Some(workflow) = store::workflow(task).await? {
+        if offline_turn(&group, &workflow) {
+            if Box::pin(reconcile_turn(host, task, Utc::now(), Locked::Held)).await? {
+                crate::park::schedule(task).await;
+            }
+            return Ok(());
+        }
+        if let Some(round) = workflow.merge_round {
+            // A conflict round's first turn needs its pinned base in the checkout before it goes out.
+            let _ = start_merge_round(host, task, round).await?;
+            return Ok(());
+        }
+    }
+    dispatch_with_host(host, task).await
 }
 
 /// Queues a conflict round's implementer turn and revokes the published head's approval for merging, in the caller's
@@ -2154,9 +2219,11 @@ pub(crate) async fn begin_merge_round(
     let mut history = current.review.history;
     let mut draft_rejected = false;
     let mut draft_approved = false;
-    if let Some(draft) = current
+    let draft = current
         .review
         .draft
+        .filter(|_| group.mode == crate::model::TaskMode::Autopilot);
+    if let Some(draft) = draft
         .as_ref()
         .filter(|d| d.reviewed && d.head == round.head)
     {
@@ -2184,12 +2251,12 @@ pub(crate) async fn begin_merge_round(
             || current.review_approval_id.is_some());
     let instruction = with_fixup(task, instruction, current.feedback_source.as_deref()).await?;
     let guidance = current.review.guidance;
-    let instruction = with_guidance(instruction, Role::Implementer, &guidance);
-    let mut next = queue_with(
+    let mut next = queue_with_guidance(
         &group,
         Role::Implementer,
         None,
         &instruction,
+        &guidance,
         Some(implementer),
         Pins {
             round: true,
@@ -2223,7 +2290,7 @@ pub(crate) async fn begin_merge_round(
     next.merge_round = Some(round);
     next.conflict_prior_approved = prior_approved;
     next.conflict_implementer = Some(implementer);
-    next.review.restore = current.review.draft.map(|draft| draft.head);
+    next.review.restore = draft.map(|draft| draft.head);
     next.interactive = current.interactive;
     if next.stepped(&group) {
         // A round no caller asked for pauses first.
@@ -2320,7 +2387,12 @@ pub(crate) async fn start_merge_round(
         if !wake::ready_instance(&**host, task, instance).await? {
             return Ok(Ok(None));
         }
-        if let Err(error) = host.prepare_task_merge(instance, round.clone()).await {
+        let prepared = async {
+            carry::sync_checkout(&**host, task).await?;
+            host.prepare_task_merge(instance, round.clone()).await
+        }
+        .await;
+        if let Err(error) = prepared {
             let message = format!(
                 "{} Use task:resolve-conflicts to resume the conflict round.",
                 error.message
@@ -2647,7 +2719,12 @@ async fn queue_fixup(
     );
     let published = base.clone();
     let mut next = queue(group, Role::Implementer, None, &instruction).await?;
-    next.review.restore = workflow.review.draft.take().map(|draft| draft.head);
+    next.review.restore = workflow
+        .review
+        .draft
+        .take()
+        .filter(|_| group.mode == crate::model::TaskMode::Autopilot)
+        .map(|draft| draft.head);
     if source == FeedbackSource::Checks(base.clone()).key() {
         next.review.red_ci_approved = Some(base.clone());
     }
@@ -2789,6 +2866,16 @@ fn dispatch_inner<'a>(
                 return Ok(Ok(first_accepted));
             }
             let agent = store::agent(agent_id).await?;
+            if agent.role() == Role::Implementer
+                && let Err(error) = carry::sync_checkout(host, task).await
+            {
+                tasks::transaction(async {
+                    fail_dispatch(task, agent_id, &error.message, &error).await?;
+                    changed(task).await
+                })
+                .await?;
+                return Ok(Err(error));
+            }
             let project = work.project_id;
             let frozen =
                 crate::roles::freeze(host, task, project, &agent, work.title.clone(), request_id)
@@ -2845,7 +2932,9 @@ fn dispatch_inner<'a>(
                                 if active.candidate.is_none()
                                     && let Some(head) = restore
                                 {
-                                    if work.merged_at.is_none() {
+                                    if work.merged_at.is_none()
+                                        && work.mode == crate::model::TaskMode::Autopilot
+                                    {
                                         restoring = true;
                                         let pr = publish::pull_request(task)
                                             .await?
@@ -2914,7 +3003,8 @@ fn dispatch_inner<'a>(
                         tracing::warn!(
                             task,
                             code = error.code,
-                            refusal = refused_tool(&error),
+                            refusal =
+                                turn_failures::refused_tool(&error).map(|(refusal, _)| refusal),
                             "Could not start task agent turn"
                         );
                         if refused.is_some() && refusal_conclusive {
@@ -3332,6 +3422,16 @@ async fn observe_with(
         return Ok(false);
     };
     let _lock = host.lock(SLUG, &task.to_string()).await?;
+    observe_locked(host, task, instance, observation, missed).await
+}
+
+async fn observe_locked(
+    host: Arc<dyn Host>,
+    task: i64,
+    instance: i64,
+    observation: &Observation,
+    missed: Option<&MissedSettle>,
+) -> HostResult<bool> {
     if store::group_for_instance(instance).await? != Some(task)
         || !host.extension_enabled(SLUG).await?
     {
@@ -3657,6 +3757,7 @@ async fn advance(
                 ),
             );
             remind(task, active, &request, &workflow.review.history.inventory()).await?;
+            workflow.instruction = None;
         }
         Transition::Correct(correction) => {
             remind(
@@ -3666,6 +3767,7 @@ async fn advance(
                 &workflow.review.history.inventory(),
             )
             .await?;
+            workflow.instruction = None;
         }
         Transition::UnsavedWork(message) => {
             crate::retries::done(task, crate::retries::RetryKind::StalledTurn).await?;
@@ -3955,27 +4057,6 @@ fn conn_refusal(error: &Refusal) -> Option<String> {
             .chars()
             .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'));
     safe.then(|| format!("{code} {text}"))
-}
-
-/// The Conn tool that refused the turn and the code it gave, as `<tool>` or `<tool> (<code>)`, for the log. Only the exact
-/// `conn.prompt_refused` text of `orbit-agent` has them, and only when both are plain words: any other message can hold
-/// free text, so it is never logged.
-fn refused_tool(error: &Refusal) -> Option<&str> {
-    let refusal = error
-        .message
-        .strip_prefix("conn.prompt_refused: Conn refused ")?;
-    let plain = |word: &str| orbit_redact::plain_word(word).is_some_and(|plain| plain == word);
-    let safe = match refusal.split_once(' ') {
-        None => plain(refusal),
-        Some((tool, code)) => {
-            plain(tool)
-                && code
-                    .strip_prefix('(')
-                    .and_then(|code| code.strip_suffix(')'))
-                    .is_some_and(plain)
-        }
-    };
-    safe.then_some(refusal)
 }
 
 async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult<()> {
@@ -4552,12 +4633,13 @@ pub(crate) async fn publication(task: i64) -> HostResult<Option<ReviewedPullRequ
     Ok(Some(ReviewedPullRequest {
         commit: commit.clone(),
         draft: true,
-        title: group.title,
         body: format!(
-            "Orbit task #{task}. {} Hosted checks and independent review are pending.{}",
+            "Orbit task {}. {} Hosted checks and independent review are pending.{}",
+            group.key().await?,
             check.statement(),
             assumptions_text(&store::assumptions(task, delivery, commit).await?)
         ),
+        title: group.title,
         pull_request: None,
     }))
 }
@@ -4899,7 +4981,8 @@ pub(crate) async fn red_ci_recovery(task: i64) -> HostResult<Option<RedCiRecover
     {
         return Ok(None);
     }
-    let allows_draft = workflow.review.restore.as_ref() != Some(&head);
+    let allows_draft = group.mode == crate::model::TaskMode::Autopilot
+        && workflow.review.restore.as_ref() != Some(&head);
     let recoverable = red_ci_idle_for_recovery(&workflow, &head).await?
         && publish::pull_request(task)
             .await?
@@ -4932,10 +5015,13 @@ pub(crate) async fn recover_green_rerun(
     if red_ci_candidate(&workflow).as_ref() != Some(head) {
         return Ok(false);
     }
-    if draft_state == PullDraftState::Draft && workflow.review.restore.as_ref() == Some(head) {
+    let group = tasks::find(task).await?;
+    if draft_state == PullDraftState::Draft
+        && (group.mode != crate::model::TaskMode::Autopilot
+            || workflow.review.restore.as_ref() == Some(head))
+    {
         return Ok(false);
     }
-    let group = tasks::find(task).await?;
     if !tasks::status_of(&group)?.active()
         || group.ended_at.is_some()
         || group.merged_at.is_some()
@@ -4966,7 +5052,7 @@ pub(crate) async fn recover_green_rerun(
     workflow.setup_recoveries = None;
     complete_merge_round(task, &mut workflow, head).await?;
     workflow.review.restore = None;
-    workflow.review.draft = Some(Draft {
+    workflow.review.draft = (group.mode == crate::model::TaskMode::Autopilot).then(|| Draft {
         head: head.clone(),
         needs_evidence: false,
         ci: Some(CiOutcome::Green),
@@ -5635,6 +5721,8 @@ pub(crate) async fn retry_stalled_turn(host: &Arc<dyn Host>, task: i64) -> HostR
     let prepared = tasks::transaction(async {
         let prepared = prepare_start(task).await?;
         if prepared {
+            // The agent is working again. Retire the stall flag before announcing its resend.
+            recompute_attention(task).await?;
             changed(task).await?;
         }
         Ok(prepared)
@@ -5780,6 +5868,7 @@ async fn settle_missed(
     coords: &ActiveTurnCoords,
     work_settled: Option<bool>,
     evidence: Option<SettleEvidence>,
+    locked: Locked,
 ) -> HostResult<bool> {
     let Some(settled) = work_settled else {
         return Ok(false);
@@ -5829,7 +5918,9 @@ async fn settle_missed(
         handoffs: active.handoffs.clone(),
         evidence,
     };
-    Box::pin(observe_with(Arc::clone(host), &observation, Some(&missed))).await
+    locked
+        .observe_missed(host, task, &observation, &missed)
+        .await
 }
 
 /// What the receipts under the handoff IDs of the turn `coords` names say now.
@@ -5930,7 +6021,12 @@ async fn handed_in(
 
 /// Observes the end of the active turn's run when Conn says it ended and Orbit missed the event, as the event would have
 /// been. An end already seen changes nothing.
-async fn end_missed(host: &Arc<dyn Host>, task: i64, coords: &ActiveTurnCoords) -> HostResult<()> {
+async fn end_missed(
+    host: &Arc<dyn Host>,
+    task: i64,
+    coords: &ActiveTurnCoords,
+    locked: Locked,
+) -> HostResult<()> {
     let (Some(instance), Some((_, thread))) = (
         coords.instance_id.and_then(|id| u64::try_from(id).ok()),
         coords.conn_ref.as_ref(),
@@ -5960,7 +6056,8 @@ async fn end_missed(host: &Arc<dyn Host>, task: i64, coords: &ActiveTurnCoords) 
         handoffs: active.handoffs,
         evidence: None,
     };
-    Box::pin(observe_with(Arc::clone(host), &observation, Some(&missed)))
+    locked
+        .observe_missed(host, task, &observation, &missed)
         .await
         .map(drop)
 }
@@ -6085,12 +6182,50 @@ pub(crate) async fn reconcile_active_turn(
     task: i64,
     now: DateTime<Utc>,
 ) -> HostResult<bool> {
-    // 1. Unlocked pre-read: return immediately without touching locks or Conn if nothing is active.
+    reconcile_turn(host, task, now, Locked::Acquire).await
+}
+
+/// Background reconciliation locks only to commit. A start or wake already owns this task's lock.
+#[derive(Clone, Copy)]
+enum Locked {
+    Acquire,
+    Held,
+}
+
+impl Locked {
+    fn observe_missed<'a>(
+        self,
+        host: &Arc<dyn Host>,
+        task: i64,
+        observation: &'a Observation,
+        missed: &'a MissedSettle,
+    ) -> futures::future::BoxFuture<'a, HostResult<bool>> {
+        let host = Arc::clone(host);
+        Box::pin(async move {
+            match self {
+                Self::Acquire => observe_with(host, observation, Some(missed)).await,
+                Self::Held => {
+                    let Ok(instance) = i64::try_from(observation.instance_id) else {
+                        return Ok(false);
+                    };
+                    observe_locked(host, task, instance, observation, Some(missed)).await
+                }
+            }
+        })
+    }
+}
+
+async fn reconcile_turn(
+    host: &Arc<dyn Host>,
+    task: i64,
+    now: DateTime<Utc>,
+    locked: Locked,
+) -> HostResult<bool> {
     let Some(coords) = read_active_turn_coords(task).await? else {
         return Ok(false);
     };
 
-    // 2. Unlocked remote probe: never hold the task lock across remote Conn RPCs.
+    // Background probes do not take the task lock across remote Conn RPCs.
     let probed = crate::retries::Probed {
         agent: coords.agent_id,
         run: &coords.run_id,
@@ -6126,6 +6261,9 @@ pub(crate) async fn reconcile_active_turn(
             }
             // Never a turn failure: the probes are counted, and enough of them in a row flag `node_offline`.
             TaskTurnStatus::Unknown | _ => {
+                if matches!(locked, Locked::Held) {
+                    return Err(node_offline());
+                }
                 crate::retries::probe_unknown(&**host, task, coords.instance_id, probed).await?;
                 return Ok(false);
             }
@@ -6187,7 +6325,7 @@ pub(crate) async fn reconcile_active_turn(
         _ => HandedIn::Nothing,
     };
     if judged == Judged::Completed || matches!(handed, HandedIn::Valid(_)) {
-        end_missed(host, task, &coords).await?;
+        end_missed(host, task, &coords, locked).await?;
     }
     let (evidence, unreadable) = match handed {
         HandedIn::Valid(evidence) => (Some(evidence), false),
@@ -6195,7 +6333,7 @@ pub(crate) async fn reconcile_active_turn(
         HandedIn::Nothing => (None, false),
     };
 
-    // A settle Orbit missed is decided as the settle would have been, outside the lock: `observe` takes it.
+    // Replay the missed settle under the same lock as a live observation.
     let valid = evidence.is_some();
     if let Some(activity) = activity
         && !activity.live_run()
@@ -6206,6 +6344,7 @@ pub(crate) async fn reconcile_active_turn(
             // Receipts found valid decide also when Conn cannot say that the work is settled.
             activity.work_settled.or(valid.then_some(false)),
             evidence,
+            locked,
         ))
         .await?
     {
@@ -6218,11 +6357,14 @@ pub(crate) async fn reconcile_active_turn(
         return Ok(false);
     }
 
-    // 3. Short-lived task lock: re-read, verify the exact same active turn is still in flight, and commit.
-    let _lock = match host.try_lock(SLUG, &task.to_string()) {
-        Ok(lock) => lock,
-        Err(error) if error.code == "extension.busy" => return Ok(false),
-        Err(error) => return Err(error),
+    // Under the task lock, verify the same active turn is still in flight before committing.
+    let _lock = match locked {
+        Locked::Held => None,
+        Locked::Acquire => match host.try_lock(SLUG, &task.to_string()) {
+            Ok(lock) => Some(lock),
+            Err(error) if error.code == "extension.busy" => return Ok(false),
+            Err(error) => return Err(error),
+        },
     };
     let group = tasks::find(task).await?;
     if !tasks::status_of(&group)?.active() {
@@ -6360,7 +6502,6 @@ pub(crate) async fn reconcile_active_turn(
             tracing::warn!(
                 task,
                 run_id = %run_id,
-                message = %trimmed,
                 "Active Conn turn failed during reconciliation"
             );
             fail_active_turn(
@@ -7368,7 +7509,6 @@ async fn checked_delivery(
         workflow.feedback_source.as_deref(),
     )
     .await?;
-    let instruction = with_guidance(instruction, Role::Reviewer, &workflow.review.guidance);
     let mut review = workflow.review;
     review.needs_parent_check = false;
     let fixup = workflow.feedback_base.is_some();
@@ -7403,11 +7543,12 @@ async fn checked_delivery(
         prior_approved: prior_approved.as_ref(),
         check: Some(check),
     };
-    let mut next = queue_with(
+    let mut next = queue_with_guidance(
         &group,
         Role::Reviewer,
         Some(commit),
         &instruction,
+        &review.guidance,
         None,
         pins,
     )

@@ -12,7 +12,7 @@ Operations start **only** through the HTTP API, the MCP server, or the Hub itsel
 Not every API call starts a background job:
 
 - **Synchronous (`200 OK` or `201 Created`).** Reads (`node:list`, `project:show`, `operation:show`, `process:logs`), Hub-only record mutations (`project:*`, `project:process:*`, `project:schedule:*` (enabling, disabling and running one also starts an Operation per Schedule), `instance:setup-step:*`, `instance:teardown-step:*`, `instance:deploy-step:*`, `github:*`, `extension:*`), and unchanged attachment repeats finish inside the HTTP request.
-- **Recorded synchronously (`202 Accepted`).** [Add a firewall rule](/api/firewall-rule/create) records `outcome: "rule_exists"` when the request repeats an Orbit-protected port.
+- **Recorded synchronously (`202 Accepted`).** [Add a firewall rule](/api/firewall-rule/create) records `outcome: "rule_exists"` when the request repeats an Orbit-protected port, and `outcome: "waiting"` for an allow on a shared host where `ufw` decides.
 - **Asynchronous (`202 Accepted`).** A request that starts an Operation records it as `running` (or `queued` when waiting in Hub FIFO order behind earlier work on a target node), spawns its background job, and returns immediately with the Operation record. Cancellation returns the record of the existing Operation.
 
 ## Admission with `202 Accepted`
@@ -158,7 +158,8 @@ At startup the Hub restores locks and queue order for open Operations (`queued` 
 | `instance.transfer` | The transfer plan in `input` and each recorded forward or rollback step. |
 | `node.converge` | Its nodes and roles in `input`, its recorded `plan` step and the nodes' live state. |
 | `firewall.allow`, `firewall.deny`, `firewall.remove` | The change saved on the node's record. Its order is not sent again: the revision and digest the node reports decide whether it took effect. While the node is away, the Operation waits for its first report. |
-| `firewall.access` | The switch saved on the node's record. Its order is not sent again: what the node reports about that order decides. Until the node can say so, the Operation waits. |
+| `firewall.access` | A queued one has sent nothing, so it waits for its turn again and judges the node again. A running one has the switch saved on the node's record. Its order is not sent again: what the node reports about that order decides. Until the node can say so, the Operation waits. |
+| `firewall.ufw_retire` | A queued one waits for its turn again with all of its checks. A running one has the candidate saved on the node's record, and the node may still have it confirmed. Its order is not sent again: what the node reports about that order, with its mode and revision, ends the Operation. Until then it stays `running`. |
 | `provider.rollout` | Its target versions in `input`, the recorded approved versions, what the machines report, and its recorded messages, release, stop reason and alerts. |
 | `database_server.transfer` | Continues the move or an existing rollback from recorded steps. After ownership switches, it only continues forward on the destination. |
 | `node.role_relocate` | Rebuilds the relocation from its saved input and progress. |
@@ -212,6 +213,7 @@ Startup recovery also puts the records an interrupted Operation held into the st
 | `schedule.run` | The Project schedule's `manual` run is `failed`, with `error_code` `operation.interrupted`. |
 | `firewall.allow`, `firewall.deny`, `firewall.remove` | The rule is `failed` when the node does not hold the change, or when it was never sent. |
 | `firewall.access` | Only a restored database backup ends one. The switch is forgotten, and the node says which access it confirmed. |
+| `firewall.ufw_retire` | Only a restored database backup ends one. The candidate is forgotten, so the node brings `ufw` back unless it kept the retirement already. A node that did holds a newer revision than the backup and waits for an operator's converge. |
 | `provider.check` | Nothing changes. Its task and the items it remembers are one write, so both exist or neither does. |
 | any | The [firewall paths](/architecture/firewall-access#what-the-hub-declares) it opened close, except those of [an attachment that may have written](/architecture/firewall-access#an-unfinished-attachment) an Instance's `.env`. This also holds for an Operation that a restored database backup held running. |
 | any | A Process still `creating` without a resumed `instance.create` or `instance.deploy` is `failed`. |

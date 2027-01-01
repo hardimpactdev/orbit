@@ -97,8 +97,10 @@ impl PanelsFile {
             file.panels.name_browser_pages();
         }
         normalize_retired_panel_tabs(&mut file.panels);
+        file.sharing.tabs_sync.translate_retired_tabs();
         for other in &mut file.sharing.other_profiles {
             normalize_retired_panel_tabs(&mut other.panels);
+            other.sync.translate_retired_tabs();
         }
         Some(file)
     }
@@ -239,8 +241,8 @@ impl ConnMacApp {
     }
 
     /// Writes `thread-panels.json` synchronously on the calling thread when dirty (used right
-    /// before relaunching for an update).
-    pub(super) fn flush_thread_panels_sync(&mut self, cx: &mut Context<'_, Self>) {
+    /// before relaunching for an update). Whether the panels are on disk.
+    pub(super) fn flush_thread_panels_sync(&mut self, cx: &mut Context<'_, Self>) -> bool {
         self.panel_saves.scheduled = None;
         let Some(path) = self
             .panel_saves
@@ -248,7 +250,7 @@ impl ConnMacApp {
             .clone()
             .filter(|_| crate::handover::saves_allowed())
         else {
-            return;
+            return true;
         };
         self.note_pages(cx);
         let layout = self.current_thread_panels(cx);
@@ -256,12 +258,15 @@ impl ConnMacApp {
         if self.panel_saves.in_flight.is_none()
             && self.panel_saves.written.as_ref() == Some(&layout)
         {
-            return;
+            return true;
         }
-        if write_layout_in_order(&path, &layout.to_json(), next_write()) == Some(true) {
+        let landed = write_layout_in_order(&path, &layout.to_json(), next_write());
+        if landed == Some(true) {
             self.panel_saves.written = Some(layout);
             self.panel_saves.dirty = false;
         }
+        // One that a newer write overtook is on disk in that.
+        landed.unwrap_or(true)
     }
 
     fn schedule_thread_panel_save(&mut self, delay: Duration, cx: &mut Context<'_, Self>) {
@@ -509,14 +514,14 @@ impl ConnMacApp {
 static NEWEST_WRITE: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
 static WRITE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-fn next_write() -> u64 {
+pub(super) fn next_write() -> u64 {
     WRITE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 /// Writes `json` unless a newer write of `path` landed already (a background write that runs
 /// after a synchronous flush): `None` then, else whether it landed. Writes run one at a time,
 /// so a flush returns after any write in flight.
-fn write_layout_in_order(path: &Path, json: &str, generation: u64) -> Option<bool> {
+pub(super) fn write_layout_in_order(path: &Path, json: &str, generation: u64) -> Option<bool> {
     let mut newest = NEWEST_WRITE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -532,7 +537,7 @@ fn write_layout(path: &Path, json: &str) -> bool {
     match conn_ui::prefs::write_private_file(path, json) {
         Ok(()) => true,
         Err(error) => {
-            eprintln!("could not save thread panels: {error}");
+            eprintln!("could not save {}: {error}", path.display());
             false
         }
     }
@@ -797,34 +802,24 @@ mod tests {
         assert!(saved_tasks_only.threads[0].tabs.is_empty());
         assert_eq!(saved_tasks_only.threads[0].active, None);
 
-        // Addon("pull-request-addon") normalizes to RightPanelTab::PullRequests and deduplicates cleanly.
-        let pr_addon =
-            RightPanelTab::Addon(crate::panels::addons::PULL_REQUEST_ADDON_ID.to_owned());
-        let mut saved_pr = saved_with(
-            vec![
-                SavedSurface::Panel {
-                    tab: RightPanelTab::PullRequests,
-                },
-                SavedSurface::Panel { tab: pr_addon },
-                SavedSurface::Panel {
-                    tab: RightPanelTab::Files,
-                },
-            ],
-            Some(2),
-        );
+        // Every retired pull request tab joins Mission Control's.
+        let mission_control = SavedSurface::Panel {
+            tab: RightPanelTab::Addon(conn_state::MISSION_CONTROL_ADDON_ID.to_owned()),
+        };
+        let files = SavedSurface::Panel {
+            tab: RightPanelTab::Files,
+        };
+        let retired = ["pull-requests", "addon:pull-request-addon", "pull-request"];
+        let mut tabs: Vec<_> = retired
+            .map(|raw| SavedSurface::Panel {
+                tab: legacy_tab(raw),
+            })
+            .into();
+        tabs.insert(1, files.clone());
+        let mut saved_pr = saved_with(tabs, Some(3));
         normalize_retired_panel_tabs(&mut saved_pr);
-        assert_eq!(
-            saved_pr.threads[0].tabs,
-            vec![
-                SavedSurface::Panel {
-                    tab: RightPanelTab::PullRequests,
-                },
-                SavedSurface::Panel {
-                    tab: RightPanelTab::Files,
-                },
-            ]
-        );
-        assert_eq!(saved_pr.threads[0].active, Some(1));
+        assert_eq!(saved_pr.threads[0].tabs, vec![mission_control, files]);
+        assert_eq!(saved_pr.threads[0].active, Some(0));
     }
 
     #[test]
@@ -833,6 +828,10 @@ mod tests {
             ("api", crate::panels::addons::API_CLIENT_ADDON_ID),
             ("mcp", crate::panels::addons::MCP_ADDON_ID),
             ("linked-items", crate::panels::addons::LINKED_ITEMS_ADDON_ID),
+            (
+                "pull-requests",
+                crate::panels::addons::MISSION_CONTROL_ADDON_ID,
+            ),
         ] {
             let canonical = RightPanelTab::Addon(id.to_owned());
             // An older app saved the retired built-in string next to the add-on.

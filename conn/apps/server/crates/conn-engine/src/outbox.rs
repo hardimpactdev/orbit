@@ -21,7 +21,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::commands::Effect;
-use crate::store::{Lease, NOT_OWNER, Store, StoreResult, Tx, lease_guard, owns};
+use crate::store::{Lease, NOT_OWNER, Owner, Store, StoreResult, Tx, lease_guard, owns};
 
 /// The outbox table. `progress` is what a running effect recorded so a later process can go on
 /// from there (a rollback's phase and the provider's answer).
@@ -280,6 +280,20 @@ impl Tx<'_> {
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )
             .map(|(rows, settled)| (rows > 0).then_some(settled > 0))
+            .map_err(err)
+    }
+
+    /// A replay that went back on hold did not start a turn. A succeeded start
+    /// would count as acceptance if a later release were interrupted by shutdown.
+    pub(crate) fn cancel_replay_start(&self, run_id: &str) -> StoreResult<()> {
+        self.sql()
+            .execute(
+                "UPDATE effect_outbox SET status = 'cancelled', completed_at = ?2, updated_at = ?2
+             WHERE effect_type = 'provider-turn.start' AND status = 'running'
+               AND json_extract(payload, '$.runId') = ?1",
+                params![run_id, self.now()],
+            )
+            .map(drop)
             .map_err(err)
     }
 
@@ -635,68 +649,17 @@ impl Store {
     /// The ownership check and the writes are one transaction: an engine whose open a newer
     /// one overtook gets [`NOT_OWNER`] and must not go on, or it would cancel the newer
     /// engine's rows.
+    #[cfg(test)]
     pub(crate) fn reconcile_after_process_loss(&self, replay: bool) -> StoreResult<(usize, usize)> {
         let now = self.now_iso();
-        let bound = if replay {
-            format!(
-                "effect_type IN ({})",
-                PROCESS_BOUND
-                    .iter()
-                    .map(|t| format!("'{t}'"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        } else {
-            "1 = 1".to_owned()
-        };
         let tx = rusqlite::Transaction::new_unchecked(
             self.raw(),
             rusqlite::TransactionBehavior::Immediate,
         )
         .map_err(err)?;
-        if !owns(&tx, self.owner())? {
-            return Err(NOT_OWNER.into());
-        }
-        // Only the owner migrates, inside its own write: a stale opener leaves the journal.
-        self.migrate_pending_rollbacks(&tx)?;
-        let cancelled = tx
-            .execute(
-                &format!(
-                    "UPDATE effect_outbox
-                     SET status = 'cancelled', completed_at = ?1, updated_at = ?1,
-                         last_error = 'Cancelled because the server process ended before the effect completed.'
-                     WHERE status IN ('pending', 'running') AND {bound}"
-                ),
-                [&now],
-            )
-            .map_err(err)?;
-        // A completed turn cannot confirm delivery of a lost steer. Match the
-        // current run too, so a rebound wake still settles after its follow-up.
-        if replay {
-            tx.execute(
-                "UPDATE orbit_task_completions AS c SET outcome = 'kept'
-                 WHERE c.outcome = 'pending' AND c.idle = 0
-                   AND c.run_id IS NOT NULL AND c.wake_id IS NOT NULL
-                   AND (SELECT e.status FROM effect_outbox e
-                        WHERE e.thread_id = c.thread_id AND e.effect_type = 'provider-turn.steer'
-                          AND e.payload ->> '$.runId' = c.run_id
-                          AND e.payload ->> '$.messageId' = c.wake_id
-                        ORDER BY e.id DESC LIMIT 1) IN ('cancelled', 'failed')",
-                [],
-            )
-            .map_err(err)?;
-        }
-        let requeued = tx
-            .execute(
-                "UPDATE effect_outbox
-                 SET status = 'pending', updated_at = ?1,
-                     last_error = 'Requeued after the previous server process ended.'
-                 WHERE status = 'running'",
-                [&now],
-            )
-            .map_err(err)?;
+        let counts = reconcile_after_process_loss_on(&tx, self.owner(), &now, replay)?;
         tx.commit().map_err(err)?;
-        Ok((requeued, cancelled))
+        Ok(counts)
     }
 
     /// Moves the rollbacks an older build kept in `pending_rollbacks` into the outbox, then
@@ -707,7 +670,7 @@ impl Store {
     /// - an entry with no unsettled row becomes a row the previous process was running;
     /// - an unsettled row with no entry committed its result already (the result cleared the
     ///   entry), so it settles and never runs again.
-    fn migrate_pending_rollbacks(&self, tx: &Connection) -> StoreResult<()> {
+    fn migrate_pending_rollbacks_on(tx: &Connection, now: &str) -> StoreResult<()> {
         let exists: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pending_rollbacks')",
@@ -718,7 +681,6 @@ impl Store {
         if !exists {
             return Ok(());
         }
-        let now = self.now_iso();
         tx.execute_batch(
             "CREATE TEMP VIEW legacy_rollback_rows AS
                SELECT id, json_extract(payload, '$.commandId') AS rollback_id FROM effect_outbox
@@ -743,7 +705,7 @@ impl Store {
              WHERE NOT EXISTS (SELECT 1 FROM legacy_rollback_rows
                                WHERE rollback_id = journal.command_id)
              ORDER BY rowid",
-            [&now],
+            [now],
         )
         .map_err(err)?;
         tx.execute(
@@ -754,7 +716,7 @@ impl Store {
                            WHERE command_id = json_extract(effect_outbox.payload, '$.commandId'))
              WHERE id IN (SELECT id FROM legacy_rollback_rows
                           WHERE rollback_id IN (SELECT command_id FROM pending_rollbacks))",
-            [&now],
+            [now],
         )
         .map_err(err)?;
         tx.execute(
@@ -763,7 +725,7 @@ impl Store {
                  last_error = 'Its result was committed before the upgrade.'
              WHERE id IN (SELECT id FROM legacy_rollback_rows
                           WHERE rollback_id NOT IN (SELECT command_id FROM pending_rollbacks))",
-            [&now],
+            [now],
         )
         .map_err(err)?;
         tx.execute_batch("DROP VIEW legacy_rollback_rows; DROP TABLE pending_rollbacks;")
@@ -810,40 +772,9 @@ impl Store {
     }
 
     /// Unsettled rollbacks with the phase each recorded, in commit order.
+    #[cfg(test)]
     pub(crate) fn unsettled_rollbacks(&self) -> StoreResult<Vec<UnsettledRollback>> {
-        let mut stmt = self
-            .raw()
-            .prepare(
-                "SELECT json_extract(payload, '$.commandId'), thread_id, progress FROM effect_outbox
-                 WHERE effect_type = 'provider-thread.rollback' AND status IN ('pending', 'running')
-                 ORDER BY id",
-            )
-            .map_err(err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })
-            .map_err(err)?;
-        let mut out = vec![];
-        for row in rows {
-            let (command_id, thread_id, progress) = row.map_err(err)?;
-            let progress: Value = progress
-                .and_then(|p| serde_json::from_str(&p).ok())
-                .unwrap_or(Value::Null);
-            let phase = progress["phase"].as_str().unwrap_or("admitted").to_owned();
-            let snapshot = Some(progress["snapshot"].clone()).filter(|s| !s.is_null());
-            out.push(UnsettledRollback {
-                command_id: command_id.unwrap_or_default(),
-                thread_id,
-                phase,
-                snapshot,
-            });
-        }
-        Ok(out)
+        unsettled_rollbacks_on(self.raw())
     }
 
     /// Records that the settle script of `thread_id`'s settlement `settled_at` starts: `true`
@@ -888,6 +819,116 @@ impl Store {
                 e => Err(err(e)),
             })
     }
+}
+
+impl Tx<'_> {
+    pub(crate) fn reconcile_after_process_loss(
+        &mut self,
+        replay: bool,
+    ) -> StoreResult<(usize, usize)> {
+        reconcile_after_process_loss_on(self.sql(), self.owner(), self.now(), replay)
+    }
+
+    pub(crate) fn unsettled_rollbacks(&self) -> StoreResult<Vec<UnsettledRollback>> {
+        unsettled_rollbacks_on(self.sql())
+    }
+}
+
+fn reconcile_after_process_loss_on(
+    tx: &Connection,
+    owner: Option<&Owner>,
+    now: &str,
+    replay: bool,
+) -> StoreResult<(usize, usize)> {
+    let bound = if replay {
+        format!(
+            "effect_type IN ({})",
+            PROCESS_BOUND
+                .iter()
+                .map(|t| format!("'{t}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    } else {
+        "1 = 1".to_owned()
+    };
+    if !owns(tx, owner)? {
+        return Err(NOT_OWNER.into());
+    }
+    // Only the owner migrates, inside its own write: a stale opener leaves the journal.
+    Store::migrate_pending_rollbacks_on(tx, now)?;
+    let cancelled = tx
+        .execute(
+            &format!(
+                "UPDATE effect_outbox
+                 SET status = 'cancelled', completed_at = ?1, updated_at = ?1,
+                     last_error = 'Cancelled because the server process ended before the effect completed.'
+                 WHERE status IN ('pending', 'running') AND {bound}"
+            ),
+            [now],
+        )
+        .map_err(err)?;
+    // A completed turn cannot confirm delivery of a lost steer. Match the
+    // current run too, so a rebound wake still settles after its follow-up.
+    if replay {
+        tx.execute(
+            "UPDATE orbit_task_completions AS c SET outcome = 'kept'
+             WHERE c.outcome = 'pending' AND c.idle = 0
+               AND c.run_id IS NOT NULL AND c.wake_id IS NOT NULL
+               AND (SELECT e.status FROM effect_outbox e
+                    WHERE e.thread_id = c.thread_id AND e.effect_type = 'provider-turn.steer'
+                      AND e.payload ->> '$.runId' = c.run_id
+                      AND e.payload ->> '$.messageId' = c.wake_id
+                    ORDER BY e.id DESC LIMIT 1) IN ('cancelled', 'failed')",
+            [],
+        )
+        .map_err(err)?;
+    }
+    let requeued = tx
+        .execute(
+            "UPDATE effect_outbox
+             SET status = 'pending', updated_at = ?1,
+                 last_error = 'Requeued after the previous server process ended.'
+             WHERE status = 'running'",
+            [now],
+        )
+        .map_err(err)?;
+    Ok((requeued, cancelled))
+}
+
+fn unsettled_rollbacks_on(conn: &Connection) -> StoreResult<Vec<UnsettledRollback>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT json_extract(payload, '$.commandId'), thread_id, progress FROM effect_outbox
+             WHERE effect_type = 'provider-thread.rollback' AND status IN ('pending', 'running')
+             ORDER BY id",
+        )
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(err)?;
+    let mut out = vec![];
+    for row in rows {
+        let (command_id, thread_id, progress) = row.map_err(err)?;
+        let progress: Value = progress
+            .and_then(|p| serde_json::from_str(&p).ok())
+            .unwrap_or(Value::Null);
+        let phase = progress["phase"].as_str().unwrap_or("admitted").to_owned();
+        let snapshot = Some(progress["snapshot"].clone()).filter(|s| !s.is_null());
+        out.push(UnsettledRollback {
+            command_id: command_id.unwrap_or_default(),
+            thread_id,
+            phase,
+            snapshot,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

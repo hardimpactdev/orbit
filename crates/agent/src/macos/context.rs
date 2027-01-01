@@ -423,8 +423,8 @@ pub(super) mod tests {
         assert!(known.supports(orbit_proto::BULK_LANE_CAPABILITY));
     }
 
-    /// The Hub sends its origin to an agent that announces it. This one cannot keep it yet, and would be asked again each
-    /// time it returns.
+    /// The Hub sends its origin to an agent that announces it. This one takes it at its enrollment alone, never from an order,
+    /// and would be asked again each time it returns.
     #[test]
     fn a_mac_does_not_announce_that_it_takes_the_hub_url() {
         let ctx = ctx();
@@ -433,6 +433,21 @@ pub(super) mod tests {
             let known: orbit_proto::state::KnownRoles = serde_json::from_value(state).unwrap();
             assert!(!known.capabilities.is_empty());
             assert!(!known.supports(orbit_proto::HUB_URL_CAPABILITY));
+        }
+    }
+
+    /// No Mac has a `ufw`, and this agent refuses both the order and the call.
+    #[test]
+    fn a_mac_does_not_announce_that_it_retires_ufw() {
+        let mut ctx = ctx();
+        for awaiting_fixed_path in [false, true] {
+            ctx.awaiting_fixed_path = awaiting_fixed_path;
+            for state in [ctx.fast_baseline_node_state(), ctx.build_node_state()] {
+                let state = serde_json::to_value(state).unwrap();
+                let known: orbit_proto::state::KnownRoles = serde_json::from_value(state).unwrap();
+                assert!(!known.capabilities.is_empty());
+                assert!(!known.supports(orbit_proto::FIREWALL_UFW_RETIRE_CAPABILITY));
+            }
         }
     }
 

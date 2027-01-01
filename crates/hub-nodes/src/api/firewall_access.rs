@@ -1,14 +1,19 @@
-//! `node:firewall-access:show`: what strict access would open and close on one node.
+//! `node:firewall-access:show`: what strict access would open and close on one node, and `node:firewall-access:set`, which switches it.
 //!
 //! `GET /nodes/{node}/firewall-access` derives the node's source sets and exposures from the Hub's records, as its snapshot would
 //! carry them under strict access, and reads its audit (`firewall.audit`) for the flows that strict access would end. It changes nothing. Without the
 //! audit the rest still answers, and the flows are `unknown`.
+//!
+//! `PUT /nodes/{node}/firewall-access` with `{access}` starts `firewall.access`, or says why the node cannot be switched
+//! ([`crate::firewall::snapshot::switch`]).
 
-use axum::{Json, extract::Path, http::StatusCode};
+use axum::{Json, body::Bytes, extract::Path, http::StatusCode, response::Response};
 use laravel::container::Inject;
-use serde_json::{Value, json};
+use orbit_proto::firewall::exposure::Access;
+use serde_json::{Map, Value, json};
 
-use super::{ApiError, ApiResult, data, nodes::find_node};
+use super::{ApiError, ApiResult, accepted, data, nodes::find_node};
+use crate::firewall::snapshot::switch::{self, NotReady, Refusal};
 use crate::firewall::{exposures::Records, preview};
 use crate::{AppState, db, operations::firewall as jobs};
 
@@ -20,10 +25,16 @@ pub fn routes(route: &mut super::Api<'_>) {
     );
     // It writes nothing, not even that somebody asked.
     route.quiet_read("node:firewall-access:show");
+    route.put(
+        "node:firewall-access:set",
+        "/nodes/{node}/firewall-access",
+        set,
+    );
 }
 
-async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Json<Value>> {
-    let n = find_node(&node).await?;
+/// The node, whose firewall Orbit keeps.
+pub(super) async fn find(node: &str) -> ApiResult<db::Node> {
+    let n = find_node(node).await?;
     super::require_linux(&n, "firewall_rule.platform_unsupported", "firewall access")?;
     if !n.agent {
         return Err(ApiError::new(
@@ -35,6 +46,60 @@ async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Js
             ),
         ));
     }
+    Ok(n)
+}
+
+fn wanted(body: &[u8]) -> ApiResult<Access> {
+    let map: Map<String, Value> = match serde_json::from_slice(body) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) => return Err(ApiError::validation("body", "must be a JSON object")),
+        Err(e) => return Err(ApiError::validation("body", e.to_string())),
+    };
+    if let Some(key) = map.keys().find(|key| *key != "access") {
+        let why = "unknown field; the only field is access";
+        return Err(ApiError::validation(key, why));
+    }
+    match map.get("access").and_then(Value::as_str) {
+        Some("strict") => Ok(Access::Strict),
+        Some("legacy") => Ok(Access::Legacy),
+        _ => Err(ApiError::validation(
+            "access",
+            "The access field is required; it is strict or legacy.",
+        )),
+    }
+}
+
+async fn set(
+    state: Inject<AppState>,
+    Path(node): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let n = find(&node).await?;
+    let access = wanted(&body)?;
+    started(switch::start(&state, &n, access).await)
+}
+
+/// The Operation of a switch that `started`, or why the node refuses it.
+pub(super) fn started(started: Result<db::Operation, NotReady>) -> ApiResult<Response> {
+    match started {
+        Ok(operation) => Ok(accepted(operation)),
+        Err(NotReady::Refused(Refusal { code, why, details })) => {
+            let refused = ApiError::conflict(code, why);
+            Err(match details {
+                Some(details) => refused.with_details(details),
+                None => refused,
+            })
+        }
+        Err(NotReady::Failed(error)) => Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            error.to_string(),
+        )),
+    }
+}
+
+async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Json<Value>> {
+    let n = find(&node).await?;
     let internal =
         |error: String| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", error);
     let audit = jobs::audit(&state, &n.name).await.map_err(internal)?;

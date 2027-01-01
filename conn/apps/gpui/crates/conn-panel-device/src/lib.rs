@@ -53,9 +53,9 @@ use gpui_kit::{
 
 use self::fleet::FleetState;
 use self::stream::{
-    DeviceKey, EventLogHandle, ScreenInfo, StreamSessionHandle, StreamStatus, StreamUiEvent,
-    capture_and_save_screenshot, map_window_point_to_screen, screen_aspect, start_event_log_stream,
-    start_stream_session,
+    DeviceKey, EventLogHandle, ScreenInfo, StreamSessionHandle, StreamSessionReceivers,
+    StreamStatus, StreamUiEvent, capture_and_save_screenshot, map_window_point_to_screen,
+    screen_aspect, start_event_log_stream, start_stream_session,
 };
 use self::ui::{LoadingStage, device_loading_view, outline_sm_button};
 use self::workspace::{ToolsInputs, WorkspaceMenu, render_workspace};
@@ -75,6 +75,8 @@ pub struct DevicePanel {
     // The open device's controls and Tools drawer.
     tools_open: bool,
     workspace_menu: Option<WorkspaceMenu>,
+    #[cfg(any(test, feature = "test-support"))]
+    streams_for_test: bool,
     tools_inputs: ToolsInputs,
     last_ios_orientation: DeviceOrientation,
     launching: bool,
@@ -108,6 +110,8 @@ pub struct DevicePanel {
 
     // Shared project annotations queue & click-to-annotate state.
     pub(crate) annotations: AnnotationUiState,
+    /// Whether the screen of a device can be annotated: not where no thread could have the pin.
+    annotates: bool,
 
     // Virtual Machines list and the open Mac VM screen (`vm_screen.rs`).
     vm: vm_screen::VmState,
@@ -156,10 +160,20 @@ impl Drop for DevicePanel {
 }
 
 impl DevicePanel {
+    /// Whether a menu of the panel is open.
+    #[must_use]
+    pub fn overlay_open(&self) -> bool {
+        self.workspace_menu.is_some() || self.hub.menu.is_some()
+    }
+
     /// Whether a device stream (simulator or emulator screen and input) or a Mac VM screen is
     /// live, on screen or parked. Conn's idle-gated auto-reload waits while this holds.
     #[must_use]
     pub fn has_active_stream(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.streams_for_test {
+            return true;
+        }
         stream_live(
             self.stream_session
                 .as_ref()
@@ -204,6 +218,8 @@ impl DevicePanel {
             width: Rc::default(),
             tools_open: false,
             workspace_menu: None,
+            #[cfg(any(test, feature = "test-support"))]
+            streams_for_test: false,
             tools_inputs,
             last_ios_orientation: DeviceOrientation::Portrait,
             launching: false,
@@ -230,8 +246,28 @@ impl DevicePanel {
             screenshot_error: None,
             screenshot_notice: None,
             annotations,
+            annotates: true,
             vm,
         }
+    }
+
+    /// The panel is in a window of its own: it offers no annotations, as there is no thread for
+    /// a pin.
+    pub fn withhold_annotations(&mut self) {
+        self.annotates = false;
+    }
+
+    /// A screen is live, or no longer, without a device.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stream_for_test(&mut self, live: bool) {
+        self.streams_for_test = live;
+    }
+
+    /// Whether the panel offers annotations.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn annotates_for_test(&self) -> bool {
+        self.annotates
     }
 
     pub fn sync_annotations(
@@ -463,7 +499,16 @@ impl DevicePanel {
 
         let (handle, receivers) = start_stream_session(source, target);
         self.stream_session = Some(handle);
+        Self::follow_stream(receivers, generation, cx);
+    }
 
+    /// Shows what the stream of `generation` sends, until another one takes its place. The pictures and the events are read
+    /// apart, in any order, so only an event changes the status.
+    fn follow_stream(
+        receivers: StreamSessionReceivers,
+        generation: u64,
+        cx: &mut Context<'_, Self>,
+    ) {
         let decoded_slot = receivers.decoded_slot;
         let mut frame_wake_rx = receivers.frame_wake_rx;
         cx.spawn(async move |this, cx| {
@@ -487,10 +532,6 @@ impl DevicePanel {
                             cx.defer(move |cx| cx.drop_image(old, None));
                         }
                         panel.stream_frame_size = Some(dims);
-                        // A picture decoded before the stream ended does not hide why it did.
-                        if !panel.stream_status.is_final() {
-                            panel.stream_status = StreamStatus::Streaming;
-                        }
                         cx.notify();
                         true
                     })
@@ -511,6 +552,9 @@ impl DevicePanel {
                             return false;
                         }
                         match event {
+                            // A picture does not hide why the stream ended.
+                            StreamUiEvent::Status(StreamStatus::Streaming)
+                                if panel.stream_status.is_final() => {}
                             StreamUiEvent::Status(status) => {
                                 let moved = matches!(status, StreamStatus::Moved(_));
                                 panel.stream_status = status;

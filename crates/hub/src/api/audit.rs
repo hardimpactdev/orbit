@@ -180,7 +180,7 @@ impl Call<'_> {
         });
         let error = &body["error"];
         let method = self.method.as_str();
-        db::activities::insert(&NewActivity {
+        db::activities::insert_request(&NewActivity {
             request_id: self.request_id.to_owned(),
             command: self.command.to_owned(),
             method: method.to_owned(),

@@ -19,6 +19,17 @@
 //! exited does the new copy start what one process at a time may hold: the control socket, the
 //! outbox, agent panels, the web-panel service and its finalized pages.
 //!
+//! Every window of the app changes over at the same GO, under the same commit. The offer names the
+//! panel windows ([`GroupWindows`]); the new copy opens a concealed window for each, under its
+//! counterpart, and READY waits for the visible page of all of them. GO names them again, as they
+//! are then, and wins. All pages change over or none: a page that cannot be promoted refuses the
+//! commit before DONE, and the outgoing app takes every page back. GO names the bound Orbit profile
+//! and the pages of every profile, each by its owner key; the new copy sets that profile first.
+//!
+//! Keys for the pages have one way through, whichever copy they are typed into
+//! ([`conn_panel_browser::handover_queue`]): from the first captured one they are queued, and the
+//! queue ends only when the copy that ends up with the pages has delivered it.
+//!
 //! The two processes talk through files in a private folder in the user's temporary directory:
 //! `conn-handover-<outgoing pid>-<nonce>`, mode `0700`, owned by this user and never a symlink.
 //! Every message is written whole (`0600` temporary file, then a rename); `outcome.json` is
@@ -38,6 +49,11 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+use conn_state::thread_tabs::Destination;
+use conn_state::{WindowGroupId, WindowGroups, WindowPanelId};
+
+use crate::panels::addons::{OrbitRoute, PanelAddon, PanelAddonManifest};
 
 use crate::session_state::{FocusedSurface, SavedReadingPosition, SavedSelection, SessionState};
 
@@ -170,6 +186,10 @@ pub(crate) struct Ready {
     /// same READY as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) observer_no_host: Option<bool>,
+    /// Whether [`ObserverReport::Unavailable`] means that the running CEF host is of another
+    /// version than this copy's, so its pages can only load again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) observer_other_build: Option<bool>,
 }
 
 /// A process's OS-verified identity: its id and start time, which tell it apart from a later
@@ -180,6 +200,114 @@ pub(crate) struct Started {
     pub(crate) pid: u32,
     /// Microseconds since the epoch; 0 when unknown (then it is never signalled).
     pub(crate) start_time: u64,
+}
+
+/// A panel window of the outgoing app: the new copy's window of the same group takes its place.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct GroupWindow {
+    pub(crate) group: WindowGroupId,
+    /// Its window number, which the new window orders under.
+    pub(crate) below: i64,
+    pub(crate) frame: Frame,
+}
+
+/// The Orbit profile the outgoing app has bound. The new copy sets it before anything else and
+/// derives what its pages are known by from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BoundProfile {
+    pub(crate) id: i64,
+    /// The first one this Mac bound, whose pages carry no profile in their keys.
+    pub(crate) first: Option<i64>,
+}
+
+/// What the windows' panels were in a profile that is not bound.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ParkedPanels {
+    /// What its pages' keys carry.
+    pub(crate) scope: Option<i64>,
+    /// Where its panels are.
+    pub(crate) places: Vec<(WindowPanelId, Destination)>,
+    /// The registrations its web panels' pages were made from.
+    pub(crate) addons: Vec<CarriedAddon>,
+}
+
+/// A web panel's registration, whole: the manifest leaves out what only a profile knows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CarriedAddon {
+    manifest: PanelAddonManifest,
+    profile_origins: Option<std::collections::BTreeSet<String>>,
+    orbit_route: Option<(u64, u64)>,
+    settings: Option<serde_json::Map<String, serde_json::Value>>,
+    order: Option<i64>,
+    root_dir: Option<PathBuf>,
+    entry_rel_path: Option<String>,
+    synced: bool,
+    bundled: bool,
+}
+
+impl CarriedAddon {
+    /// `None` for a registration that holds a place without a page.
+    pub(crate) fn of(addon: &PanelAddon) -> Option<Self> {
+        let PanelAddon {
+            manifest,
+            root_dir,
+            entry_rel_path,
+            synced,
+            bundled,
+            placeholder,
+        } = addon.clone();
+        placeholder.is_none().then(|| Self {
+            profile_origins: manifest.profile_origins.clone(),
+            orbit_route: manifest
+                .orbit_route
+                .map(|route| (route.project_id, route.instance_id)),
+            settings: manifest.settings.clone(),
+            order: manifest.order,
+            manifest,
+            root_dir,
+            entry_rel_path,
+            synced,
+            bundled,
+        })
+    }
+
+    pub(crate) fn into_addon(self) -> PanelAddon {
+        PanelAddon {
+            manifest: PanelAddonManifest {
+                profile_origins: self.profile_origins,
+                orbit_route: self
+                    .orbit_route
+                    .map(|(project_id, instance_id)| OrbitRoute {
+                        project_id,
+                        instance_id,
+                    }),
+                settings: self.settings,
+                order: self.order,
+                ..self.manifest
+            },
+            root_dir: self.root_dir,
+            entry_rel_path: self.entry_rel_path,
+            synced: self.synced,
+            bundled: self.bundled,
+            placeholder: None,
+        }
+    }
+}
+
+/// The outgoing app's panel groups and their windows. An outgoing app from before them sends none,
+/// which means none were open.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct GroupWindows {
+    /// Every group, the last used first.
+    pub(crate) groups: WindowGroups,
+    /// The windows that are open, in the groups' order.
+    pub(crate) windows: Vec<GroupWindow>,
+    /// The profiles that are put away, each with what brings its panels back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) parked: Vec<ParkedPanels>,
+    /// The group whose window has the keyboard. `None`: the main window, or no window of the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) key: Option<WindowGroupId>,
 }
 
 /// The outgoing app's last word: what changed since the new copy read the saved state.
@@ -215,9 +343,20 @@ pub(crate) struct Go {
     /// The new-thread draft on screen, when no thread is: the new copy switches to it.
     #[serde(default)]
     pub(crate) open_draft_id: Option<String>,
+    /// The panel windows as they are at GO.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) group_windows: Option<GroupWindows>,
+    /// The bound profile at GO; `None` without one, or from an outgoing app from before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) profile: Option<BoundProfile>,
 }
 
 impl Go {
+    /// The group whose window had the keyboard, when it was not the main window.
+    pub(crate) fn key_group(&self) -> Option<&WindowGroupId> {
+        self.group_windows.as_ref()?.key.as_ref()
+    }
+
     /// GO's pages, in order.
     pub(crate) fn page_ids(&self) -> Vec<u64> {
         self.pages.iter().map(|binding| binding.page).collect()
@@ -588,7 +727,8 @@ fn flags() -> &'static Flags {
     }
 }
 
-fn is_incoming() -> bool {
+/// Whether this process is the new copy of a handover, also once it took over.
+pub(crate) fn is_incoming() -> bool {
     #[cfg(test)]
     {
         TEST_INCOMING.with(std::cell::Cell::get)
@@ -646,8 +786,64 @@ pub(crate) fn announce_start() {
     let _ = INCOMING.set(incoming);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The handover this thread's app is the new copy of.
+    pub(crate) static TEST_INCOMING_AT: std::cell::Cell<Option<&'static Incoming>> =
+        const { std::cell::Cell::new(None) };
+    /// Blocking work gets a thread of its own, as in the app: its test's app goes on meanwhile.
+    pub(crate) static TEST_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the new copy, which has this process's id in a test, has exited.
+    pub(crate) static TEST_GUEST_EXITED: std::cell::RefCell<Option<std::sync::Arc<AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The parts of a handover that block their thread: they wait for the other copy or the host.
+pub(crate) trait Blocking {
+    /// Runs `work` off the main thread.
+    fn run_blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> gpui_kit::Task<T>;
+}
+
+impl Blocking for gpui_kit::BackgroundExecutor {
+    fn run_blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> gpui_kit::Task<T> {
+        #[cfg(test)]
+        if TEST_THREADS.get() {
+            let queue = conn_panel_browser::handover_queue::share_for_test();
+            let views = conn_panel_browser::handover_observer::share_for_test();
+            let exited = TEST_GUEST_EXITED.with_borrow(Clone::clone);
+            let (done, result) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                queue();
+                views();
+                TEST_GUEST_EXITED.set(exited);
+                let _ = done.send(work());
+            });
+            let executor = self.clone();
+            return self.spawn(async move {
+                loop {
+                    if let Ok(result) = result.try_recv() {
+                        return result;
+                    }
+                    executor.timer(Duration::from_millis(5)).await;
+                }
+            });
+        }
+        self.spawn(async move { work() })
+    }
+}
+
 /// This process's handover from an outgoing app, if it is the new copy of one.
 pub(crate) fn incoming() -> Option<&'static Incoming> {
+    #[cfg(test)]
+    if let Some(incoming) = TEST_INCOMING_AT.get() {
+        return Some(incoming);
+    }
     INCOMING.get().and_then(Option::as_ref)
 }
 
@@ -709,6 +905,25 @@ pub(crate) fn hand_activation_to(
 pub(crate) struct HandoverPair {
     pub(crate) outgoing: u32,
     pub(crate) incoming: u32,
+}
+
+/// The two processes of the handover this process is the new copy of.
+pub(crate) fn incoming_pair() -> Option<HandoverPair> {
+    let incoming_pid = std::process::id();
+    #[cfg(test)]
+    {
+        is_incoming().then_some(HandoverPair {
+            outgoing: 1,
+            incoming: incoming_pid,
+        })
+    }
+    #[cfg(not(test))]
+    {
+        incoming().map(|incoming| HandoverPair {
+            outgoing: incoming.from,
+            incoming: incoming_pid,
+        })
+    }
 }
 
 /// Foreground and Space, read live from the system right before an activation.
@@ -831,8 +1046,45 @@ pub(crate) fn native_busy() -> NativeBusy {
     }
 }
 
+/// What a test's windows were told, since the test platform has no AppKit windows.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Placed {
+    /// Invisible at a frame, under a window number.
+    Concealed(Frame, i64),
+    /// Shown under a window number.
+    Under(i64),
+    /// A normal window at a frame, active or not.
+    TookOver(Option<Frame>, bool),
+    /// Asked to be the active app's key window.
+    Activated,
+}
+
+/// The windows of a test: where each one is for [`outgoing_spot`], and what each was told.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct TestWindows {
+    /// `None`: in the Dock or full screen. A window not named here reads as the platform says.
+    pub(crate) spots: std::collections::HashMap<gpui_kit::WindowId, Option<(i64, Frame)>>,
+    pub(crate) placed: Vec<(gpui_kit::WindowId, Placed)>,
+    /// Whether the app is the active one.
+    pub(crate) active: bool,
+    /// Whether the app's windows take clicks, once that was set.
+    pub(crate) clicks: Option<bool>,
+    /// Every window went off screen.
+    pub(crate) hidden: bool,
+}
+
+#[cfg(test)]
+fn note_placed(window: &gpui_kit::Window, placed: Placed) {
+    let id = window.window_handle().window_id();
+    TEST_WINDOWS.with_borrow_mut(|windows| windows.placed.push((id, placed)));
+}
+
 #[cfg(test)]
 thread_local! {
+    pub(crate) static TEST_WINDOWS: std::cell::RefCell<TestWindows> =
+        std::cell::RefCell::default();
     /// What [`foreground`] reads in this test, instead of the system.
     pub(crate) static TEST_FOREGROUND: std::cell::Cell<Option<Foreground>> =
         const { std::cell::Cell::new(None) };
@@ -900,6 +1152,10 @@ impl TestHandover {
         flags.handed_over.store(false, Ordering::Release);
         flags.outgoing_gone.store(false, Ordering::Release);
         flags.promoted.store(false, Ordering::Release);
+        TEST_WINDOWS.take();
+        TEST_INCOMING_AT.set(None);
+        TEST_THREADS.set(false);
+        TEST_GUEST_EXITED.take();
         conn_panel_browser::agent_calls::reset_for_test();
     }
 }
@@ -915,6 +1171,13 @@ impl Drop for TestHandover {
 
 /// The outgoing window's number and frame, when it can hand over.
 pub(crate) fn outgoing_spot(window: &gpui_kit::Window) -> Option<(i64, Frame)> {
+    #[cfg(test)]
+    {
+        let id = window.window_handle().window_id();
+        if let Some(spot) = TEST_WINDOWS.with_borrow(|windows| windows.spots.get(&id).copied()) {
+            return spot;
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         mac::outgoing_spot(window)
@@ -928,6 +1191,8 @@ pub(crate) fn outgoing_spot(window: &gpui_kit::Window) -> Option<(i64, Frame)> {
 
 /// Makes the new window invisible and click-through at `frame`, under window `below`.
 pub(crate) fn conceal(window: &gpui_kit::Window, frame: Frame, below: i64) {
+    #[cfg(test)]
+    note_placed(window, Placed::Concealed(frame, below));
     #[cfg(target_os = "macos")]
     mac::conceal(window, frame, below);
     #[cfg(not(target_os = "macos"))]
@@ -936,6 +1201,8 @@ pub(crate) fn conceal(window: &gpui_kit::Window, frame: Frame, below: i64) {
 
 /// Shows the new window under window `below`, still click-through.
 pub(crate) fn show_under(window: &gpui_kit::Window, below: i64) {
+    #[cfg(test)]
+    note_placed(window, Placed::Under(below));
     #[cfg(target_os = "macos")]
     mac::show_under(window, below);
     #[cfg(not(target_os = "macos"))]
@@ -945,6 +1212,8 @@ pub(crate) fn show_under(window: &gpui_kit::Window, below: i64) {
 /// Shows the new window as a normal one, at `frame` when given, active when `activate`. It stays
 /// click-through until [`take_clicks_again`].
 pub(crate) fn take_over(window: &gpui_kit::Window, frame: Option<Frame>, activate: bool) {
+    #[cfg(test)]
+    note_placed(window, Placed::TookOver(frame, activate));
     #[cfg(target_os = "macos")]
     mac::take_over(window, frame, activate);
     #[cfg(not(target_os = "macos"))]
@@ -954,6 +1223,8 @@ pub(crate) fn take_over(window: &gpui_kit::Window, frame: Option<Frame>, activat
 /// Asks for this app to be active with `window` key and in front (`activateIgnoringOtherApps:`
 /// and `makeKeyAndOrderFront:`).
 pub(crate) fn activate(window: &gpui_kit::Window) {
+    #[cfg(test)]
+    note_placed(window, Placed::Activated);
     #[cfg(target_os = "macos")]
     mac::activate(window);
     #[cfg(not(target_os = "macos"))]
@@ -1021,6 +1292,10 @@ pub(crate) fn bundle_path(pid: u32) -> Option<PathBuf> {
 
 /// Whether this app is the active app.
 pub(crate) fn app_active() -> bool {
+    #[cfg(test)]
+    if TEST_WINDOWS.with_borrow(|windows| windows.active) {
+        return true;
+    }
     #[cfg(target_os = "macos")]
     {
         mac::app_active()
@@ -1041,24 +1316,30 @@ pub(crate) fn yield_to(pid: u32) {
 
 /// Makes every window of this app click-through.
 pub(crate) fn stop_taking_clicks() {
+    #[cfg(test)]
+    TEST_WINDOWS.with_borrow_mut(|windows| windows.clicks = Some(false));
     #[cfg(target_os = "macos")]
     mac::set_ignores_clicks(true);
 }
 
 /// Undoes [`stop_taking_clicks`].
 pub(crate) fn take_clicks_again() {
+    #[cfg(test)]
+    TEST_WINDOWS.with_borrow_mut(|windows| windows.clicks = Some(true));
     #[cfg(target_os = "macos")]
     mac::set_ignores_clicks(false);
 }
 
 /// Takes every window of this app off screen at once, without animation.
 pub(crate) fn hide_all() {
+    #[cfg(test)]
+    TEST_WINDOWS.with_borrow_mut(|windows| windows.hidden = true);
     #[cfg(target_os = "macos")]
     mac::hide_all();
 }
 
 /// When process `pid` started, in microseconds since the epoch.
-fn process_start_time(pid: u32) -> Option<u64> {
+pub(crate) fn process_start_time(pid: u32) -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
         mac::process_start_time(pid)
@@ -1074,6 +1355,10 @@ fn process_start_time(pid: u32) -> Option<u64> {
 /// the same time (a process that reuses the id started at another). Unknown start times never
 /// match.
 pub(crate) fn process_matches(started: Started) -> bool {
+    #[cfg(test)]
+    if let Some(exited) = TEST_GUEST_EXITED.with_borrow(Clone::clone) {
+        return !exited.load(Ordering::Acquire);
+    }
     started.start_time != 0 && process_start_time(started.pid) == Some(started.start_time)
 }
 
@@ -1947,6 +2232,11 @@ mod tests {
                 ..SessionState::default()
             }),
             open_draft_id: Some("draft-1".to_owned()),
+            group_windows: Some(group_windows()),
+            profile: Some(BoundProfile {
+                id: 4,
+                first: Some(1),
+            }),
         };
         let json = serde_json::to_string(&go).expect("serialize");
         assert_eq!(serde_json::from_str::<Go>(&json).expect("parse"), go);
@@ -1968,6 +2258,64 @@ mod tests {
             serde_json::from_str::<Go>(r#"{"selected_thread_id":"thread-1"}"#).expect("parse");
         assert_eq!(older.selected_thread_id.as_deref(), Some("thread-1"));
         assert_eq!(older.selected_environment, None);
+    }
+
+    /// Two groups, the last used one with two panels and the keyboard.
+    fn group_windows() -> GroupWindows {
+        let mut groups = WindowGroups::new(conn_state::MacSeed::random());
+        let mut windows = Vec::new();
+        for (kind, below) in [
+            (conn_state::RightPanelTab::Device, 81),
+            (conn_state::RightPanelTab::Browser, 82),
+        ] {
+            let group = groups.open_group(kind, None).expect("a group").id().clone();
+            windows.insert(
+                0,
+                GroupWindow {
+                    group,
+                    below,
+                    frame: launch().frame,
+                },
+            );
+        }
+        let last = windows[0].group.clone();
+        groups
+            .open(&last, conn_state::RightPanelTab::Database, None)
+            .expect("a panel");
+        GroupWindows {
+            groups,
+            windows,
+            parked: Vec::new(),
+            key: Some(last),
+        }
+    }
+
+    #[test]
+    fn an_offer_and_go_without_groups_from_an_older_copy_still_parse() {
+        let go = serde_json::from_str::<Go>(r#"{"active":true,"pages":[]}"#).expect("parse");
+        assert_eq!(go.group_windows, None);
+        assert_eq!(go.key_group(), None);
+        let offer = serde_json::from_str::<cutover::Offer>(
+            r#"{"outgoing":{"pid":5,"start_time":6},"handover_nonce":7,
+                "pages":[{"owner":{"kind":"browser_tab","tab":3},"page":11,"visible":true}]}"#,
+        )
+        .expect("parse");
+        assert_eq!(offer.group_windows, None);
+        assert_eq!(offer.page_ids(), [11]);
+        // With none open nothing is sent, so an older new copy reads what it always did.
+        let json = serde_json::to_string(&Go::default()).expect("json");
+        assert!(!json.contains("group_windows"), "{json}");
+
+        let offer = cutover::Offer {
+            group_windows: Some(group_windows()),
+            ..offer
+        };
+        let json = serde_json::to_string(&offer).expect("json");
+        assert_eq!(
+            serde_json::from_str::<cutover::Offer>(&json).expect("parse"),
+            offer,
+            "same ids, order, active panel and frames"
+        );
     }
 
     #[test]

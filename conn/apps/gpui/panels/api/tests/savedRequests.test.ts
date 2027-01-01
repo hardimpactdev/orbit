@@ -10,6 +10,7 @@ import { formBody, formRows } from "../src/lib/requestBody";
 import { createDraft, DEFAULT_OWNER_KEY, useApiPanelStore } from "../src/store/apiStore";
 import {
   flushSavedRequests,
+  flushSavedRequestsOnClose,
   fromSavedRequest,
   savedRequestsIdle,
   startSavedRequestsSync,
@@ -17,6 +18,8 @@ import {
 } from "../src/store/savedRequests";
 
 const originalFetch = globalThis.fetch;
+// `GENERAL_REQUESTS_SCOPE` of crates/conn-api-client/src/store.rs, as the host names it.
+const GENERAL = " general";
 const BRIDGE = { url: "http://127.0.0.1:49999", token: "tok" };
 
 // The native panel's file as an upgraded profile has it: no web-only fields.
@@ -397,11 +400,185 @@ describe("saved requests", () => {
     startSavedRequestsSync();
     useApiPanelStore.getState().addTab("env:thread-9");
     await savedRequestsIdle();
+    useApiPanelStore.getState().addTab("env:thread-9");
+    await savedRequestsIdle();
+    // The host is asked once which scope the page has. It names none, so nothing is ever saved.
+    expect(host.urls).toEqual([`${BRIDGE.url}/api/requests`]);
+    expect(host.posts).toEqual([]);
+    expect(host.file).toEqual(NATIVE);
+    expect(ids("env:thread-9")).toHaveLength(3);
+    expect(sessionStorage.getItem("conn-api-unsaved:env:thread-9\u0000")).toBeNull();
 
     useApiPanelStore.getState().setBridge(null);
     open("env:thread-8", "proj-a");
     await savedRequestsIdle();
+    expect(host.urls).toHaveLength(1);
+  });
+
+  test("two General pages without a project save and reload each other's requests", async () => {
+    const host = fakeHost();
+    host.show(GENERAL);
+    boot("window-1", null);
+    await savedRequestsIdle();
+    // The second page read General before the first one saved anything.
+    open("window-2", null);
+    await savedRequestsIdle();
+    expect(host.posts).toEqual([]);
+    const store = useApiPanelStore.getState();
+    store.updateUrl("window-2", ids("window-2")[0], "https://general.test/two");
+    await savedRequestsIdle();
+    let releaseRead = () => {};
+    host.gates.set(GENERAL, new Promise((resolve) => (releaseRead = resolve)));
+    open("window-1", null);
+    // Typed before this page has heard of the other one's request.
+    store.updateUrl("window-1", ids("window-1")[0], "https://general.test/one");
+    releaseRead();
+    await savedRequestsIdle();
+
+    expect(host.posts.map((post) => post.scope)).toEqual([GENERAL, GENERAL]);
+    const urls = () => (host.file[GENERAL] as Project).requests.map((r) => r.url).sort();
+    expect(urls()).toEqual(["https://general.test/one", "https://general.test/two"]);
+    expect(host.file["proj-a"]).toEqual(NATIVE["proj-a"]);
+    expect(host.file["proj-b"]).toEqual(NATIVE["proj-b"]);
+
+    host.gates.clear();
+    for (const page of ["window-1", "window-2"]) {
+      reload(page, null);
+      await savedRequestsIdle();
+      expect(shown(page).bucket.tabs.map((tab) => tab.url).sort()).toEqual(urls());
+    }
+    expect(host.posts).toHaveLength(2);
+  });
+
+  test("a General page asks for nothing before the host names its owner", async () => {
+    const host = fakeHost();
+    host.show(GENERAL);
+    useApiPanelStore.getState().setBridge(BRIDGE);
+    startSavedRequestsSync();
+    useApiPanelStore.getState().addTab(DEFAULT_OWNER_KEY);
+    await savedRequestsIdle();
     expect(host.urls).toEqual([]);
+    open("window-1", null);
+    await savedRequestsIdle();
+    expect(host.urls).toHaveLength(1);
+    expect(host.posts).toEqual([]);
+  });
+
+  // The key the desktop app gives a panel that has no owner, thread or project.
+  const hostContext = { ownerKey: DEFAULT_OWNER_KEY, threadId: null, projectId: null };
+
+  function mountBeforeContext() {
+    stopSavedRequestsSync();
+    resetStore();
+    useApiPanelStore.getState().setBridge(BRIDGE);
+    startSavedRequestsSync();
+  }
+
+  test("a delivered context with the placeholder's key loads, saves and reloads General", async () => {
+    const host = fakeHost();
+    host.show(GENERAL);
+    host.file[GENERAL] = structuredClone(NATIVE["proj-b"]);
+    mountBeforeContext();
+    await savedRequestsIdle();
+    expect(host.urls).toEqual([]);
+    useApiPanelStore.getState().setContext(hostContext);
+    await savedRequestsIdle();
+    expect(ids(DEFAULT_OWNER_KEY)).toEqual(["req00003"]);
+
+    useApiPanelStore.getState().updateUrl(DEFAULT_OWNER_KEY, "req00003", "https://general.test/edit");
+    await savedRequestsIdle();
+    expect(host.posts.map((post) => post.scope)).toEqual([GENERAL]);
+
+    // A fresh page, whose context came before it started to sync, has only the file.
+    sessionStorage.removeItem(`conn-api-unsaved:${DEFAULT_OWNER_KEY}\u0000`);
+    stopSavedRequestsSync();
+    resetStore();
+    useApiPanelStore.getState().setBridge(BRIDGE);
+    useApiPanelStore.getState().setContext(hostContext);
+    startSavedRequestsSync();
+    await savedRequestsIdle();
+    expect(shown(DEFAULT_OWNER_KEY).active?.url).toBe("https://general.test/edit");
+    expect(host.posts).toHaveLength(1);
+  });
+
+  test("a delivered context with the placeholder's key and no scope saves nothing", async () => {
+    const host = fakeHost();
+    mountBeforeContext();
+    useApiPanelStore.getState().setContext(hostContext);
+    await savedRequestsIdle();
+    useApiPanelStore.getState().addTab(DEFAULT_OWNER_KEY);
+    await savedRequestsIdle();
+    expect(host.urls).toHaveLength(1);
+    expect(host.posts).toEqual([]);
+    expect(host.file).toEqual(NATIVE);
+    expect(sessionStorage.getItem(`conn-api-unsaved:${DEFAULT_OWNER_KEY}\u0000`)).toBeNull();
+  });
+
+  test("a General draft typed during the first read survives a refused save and a reload", async () => {
+    for (const existing of [false, true]) {
+      const host = fakeHost();
+      host.show(GENERAL);
+      if (existing) host.file[GENERAL] = structuredClone(NATIVE["proj-b"]);
+      let release = () => {};
+      host.gates.set(GENERAL, new Promise((resolve) => (release = resolve)));
+      const owner = `window-${existing}`;
+      boot(owner, null);
+      const draft = ids(owner)[0];
+      useApiPanelStore.getState().updateUrl(owner, draft, "https://general.test/pasted");
+      host.postFails = true;
+      let refused = false;
+      host.onPost = () => (refused = true);
+      release();
+      await savedRequestsIdle();
+      expect(refused).toBe(true);
+      expect(host.posts).toEqual([]);
+
+      host.postFails = false;
+      reload(owner, null);
+      await savedRequestsIdle();
+      expect(shown(owner).active?.url).toBe("https://general.test/pasted");
+      const saved = (host.file[GENERAL] as Project).requests.map((r) => r.id);
+      expect(saved).toEqual(existing ? ["req00003", draft] : [draft]);
+      expect(sessionStorage.getItem(`conn-api-unsaved:${owner}\u0000`)).toBeNull();
+      stopSavedRequestsSync();
+      resetStore();
+    }
+  });
+
+  test("a General page's refused save comes back after a reload, and close reports it", async () => {
+    const host = fakeHost();
+    host.show(GENERAL);
+    const owner = "window-1";
+    boot(owner, null);
+    await savedRequestsIdle();
+    host.postFails = true;
+    useApiPanelStore.getState().updateUrl(owner, ids(owner)[0], "https://general.test/kept");
+    expect(await flushSavedRequestsOnClose()).toBe(false);
+    host.postFails = false;
+    reload(owner, null);
+    await savedRequestsIdle();
+    expect(shown(owner).active?.url).toBe("https://general.test/kept");
+    expect((host.file[GENERAL] as Project).requests[0].url).toBe("https://general.test/kept");
+    expect(await flushSavedRequestsOnClose()).toBe(true);
+  });
+
+  test("a page without a project never takes a project's scope, nor a project General's", async () => {
+    const host = fakeHost();
+    // The host still names the project the panel left.
+    host.show("proj-a");
+    boot("env:thread-9", null);
+    await savedRequestsIdle();
+    useApiPanelStore.getState().addTab("env:thread-9");
+    await savedRequestsIdle();
+    expect(ids("env:thread-9")).not.toContain("req00001");
+
+    host.show(GENERAL);
+    open("env:thread-1", "general");
+    await savedRequestsIdle();
+    useApiPanelStore.getState().addTab("env:thread-1");
+    await savedRequestsIdle();
+    expect(host.posts).toEqual([]);
+    expect(host.file).toEqual(NATIVE);
   });
 
   function boot(owner: string, project: string | null) {
@@ -569,7 +746,7 @@ describe("saved requests", () => {
     }
   });
 
-  function reload(owner: string, project: string) {
+  function reload(owner: string, project: string | null) {
     stopSavedRequestsSync();
     resetStore();
     boot(owner, project);

@@ -271,6 +271,12 @@ pub const FIREWALL_STRICT_CAPABILITY: &str = "firewall.strict";
 /// Hub switches no other node.
 pub const FIREWALL_ACCESS_CAPABILITY: &str = "firewall.access";
 
+/// The agent reads the rules in `ufw` that are not Orbit's ([`rpc::FirewallUfwPreflight`]), retires a shared host's `ufw`
+/// ([`action::FIREWALL_UFW_RETIRE`]) and reports its mode and what became of that ([`firewall::Report::retirement`]). The
+/// Hub sends neither to an agent without it. Only a Linux agent has the handlers, and adds this to its
+/// [`state::NodeState::extra_capabilities`]; every agent reports [`CAPABILITIES`].
+pub const FIREWALL_UFW_RETIRE_CAPABILITY: &str = "firewall.ufw_retire";
+
 /// The agent takes the addresses its peers reach it at from a firewall snapshot ([`firewall::Snapshot::peer_addresses`]),
 /// serves its artifacts on these alone, and opens grants to them. It keeps the grants of a split worker release until the
 /// Hub settles them ([`production::SplitCutoverPhase::SettleGrants`]). The Hub sends neither to an agent without it.
@@ -677,6 +683,8 @@ pub mod action {
     pub const INSTANCE_EXEC: &str = "instance.exec";
     pub const INSTANCE_TASK_EXPORT: &str = "instance.task_export";
     pub const INSTANCE_TASK_VERIFY: &str = "instance.task_verify";
+    /// Fast-forward a clean task branch to a proven published head.
+    pub const INSTANCE_TASK_SYNC: &str = "instance.task_sync";
     pub const INSTANCE_TASK_MERGE_BASE: &str = "instance.task_merge_base";
     /// A production Instance's retained `old` serves again through the same switch, checks and retire as a deploy.
     pub const INSTANCE_ROLLBACK: &str = "instance.rollback";
@@ -837,6 +845,12 @@ pub mod action {
     /// [`super::FIREWALL_SNAPSHOT_CAPABILITY`]. A repeat of the applied snapshot succeeds and touches nothing; a lower
     /// revision, or the same one with other content, is refused.
     pub const FIREWALL_APPLY: &str = "firewall.apply";
+    /// Has Orbit's own table decide on a shared host in place of `ufw`, which it switches off and leaves installed. Uses
+    /// [`crate::firewall::Retire`]. Only for an agent that reports [`super::FIREWALL_UFW_RETIRE_CAPABILITY`]. The node keeps
+    /// it once it reached the Hub with `ufw` on and again with `ufw` off, and otherwise brings `ufw` back before its table
+    /// goes. Answers the [`crate::firewall::switch::Retirement`], which `firewall.list` names too, so a lost answer needs no
+    /// second order. The same order again answers the same and changes nothing.
+    pub const FIREWALL_UFW_RETIRE: &str = "firewall.ufw.retire";
     /// Params `{"manager", "package", "desired_version", "package_owned", "repository", "repository_packages"}`.
     /// Installs a Tool's package; refuses a present package Orbit does not own.
     pub const TOOL_INSTALL: &str = "tool.install";
@@ -1020,6 +1034,7 @@ pub mod action {
         INSTANCE_TASK_EXPORT,
         INSTANCE_TASK_VERIFY,
         INSTANCE_TASK_MERGE_BASE,
+        INSTANCE_TASK_SYNC,
         INSTANCE_ROLLBACK,
         INSTANCE_RELEASE_READ,
         INSTANCE_RELEASE_ENVIRONMENT,
@@ -1060,6 +1075,7 @@ pub mod action {
         DEVICES_CONVERGE,
         REMOTE_CONTROL_TERMINAL_CONVERGE,
         FIREWALL_APPLY,
+        FIREWALL_UFW_RETIRE,
         TOOL_INSTALL,
         TOOL_UPDATE,
         TOOL_REMOVE,

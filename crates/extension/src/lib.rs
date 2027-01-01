@@ -388,6 +388,23 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// Checks, before anything changes, that what an enabled extension keeps for the firewall of `node` is sound now and stays so once
+    /// Orbit's own table decides there in place of `ufw`, with the waiting operator rules `allows` in it. It may ask others and take
+    /// its time. A refusal keeps the node as it is.
+    fn ufw_retirement_ready<'a>(
+        &'a self,
+        _node: &'a str,
+        _allows: &'a [i64],
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Records that Orbit's own table decides on `node` now, in the transaction that records the same of the node and its rules. It
+    /// only writes its own records, also while the extension is disabled. A retirement that was undone calls nothing.
+    fn ufw_retired<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Notifies an enabled extension after a node successfully joins or converges.
     fn node_converged<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async { Ok(()) })

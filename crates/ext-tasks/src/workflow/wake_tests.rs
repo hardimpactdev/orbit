@@ -199,6 +199,9 @@ pub(crate) struct Fake {
     pub(super) home_files: Mutex<Vec<Vec<orbit_proto::instance::AgentHomeFile>>>,
     /// How the Conn Server refuses the next agent turns, while set.
     pub(super) turn_refusal: Mutex<Option<Refusal>>,
+    /// While set, the next `task_turn` notifies `turn_entered` and waits until notified.
+    pub(super) turn_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pub(super) turn_entered: Arc<tokio::sync::Notify>,
     /// How the task Instance refuses to fetch a conflict round's base, while set.
     pub(super) merge_refusal: Mutex<Option<Refusal>>,
     /// The target of each agent turn sent, in order.
@@ -962,6 +965,11 @@ impl Host for Fake {
             };
             self.targets.lock().unwrap().push(target.clone());
             let turn = self.called("task_turn");
+            let gate = self.turn_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                self.turn_entered.notify_one();
+                gate.notified().await;
+            }
             if let Some(refusal) = self.turn_refusal.lock().unwrap().clone() {
                 return Err(refusal);
             }
@@ -1051,6 +1059,20 @@ impl Host for Fake {
                 })
             })?;
             Ok(checked)
+        })
+    }
+
+    fn sync_task_head(
+        &self,
+        _id: i64,
+        delivered: Commit,
+        published: Commit,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            self.awake("tasks.instance_unavailable")?;
+            assert_ne!(delivered, published);
+            self.called("sync_task_head");
+            Ok(())
         })
     }
 
@@ -5136,6 +5158,27 @@ mod deferred_wakes {
         shown["wake_waiting"].clone()
     }
 
+    async fn check_lists(host: &dyn Host, task: i64, wait: &Value) {
+        let caller = operator();
+        for view in [json!({}), json!({"view": "summary"})] {
+            let args = tasks::ListArgs::parse(view.as_object().unwrap()).unwrap();
+            let reader = tasks::Reader {
+                host,
+                caller: &caller,
+            };
+            let page = tasks::list(reader, &args).await.unwrap();
+            let row = page["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == task)
+                .unwrap();
+            assert_eq!(&row["wake_waiting"], wait, "{view}");
+            assert_eq!(row["start_waiting"], Value::Null, "{view}");
+            assert_eq!(row["hub"]["instance_state"], "waking");
+        }
+    }
+
     fn updates(fake: &Fake) -> usize {
         let events = fake.live_events.lock().unwrap();
         events.iter().filter(|(k, _)| *k == tasks::UPDATED).count()
@@ -5174,18 +5217,7 @@ mod deferred_wakes {
         assert!(first["since"].is_string(), "{first}");
         let row = tasks::find(group.id).await.unwrap();
         assert_eq!(attention(&row), None);
-        let caller = operator();
-        for view in [json!({}), json!({"view": "summary"})] {
-            let args = tasks::ListArgs::parse(view.as_object().unwrap()).unwrap();
-            let reader = tasks::Reader {
-                host: &*host,
-                caller: &caller,
-            };
-            let page = tasks::list(reader, &args).await.unwrap();
-            assert_eq!(page["data"][0]["wake_waiting"], first, "{view}");
-            assert_eq!(page["data"][0]["start_waiting"], Value::Null, "{view}");
-            assert_eq!(page["data"][0]["hub"]["instance_state"], "waking");
-        }
+        check_lists(&*host, group.id, &first).await;
 
         // The same refusal again, also after a restart, is no news.
         let told = updates(&fake);
@@ -5215,6 +5247,98 @@ mod deferred_wakes {
         woken(&fake).await;
         assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
         assert_eq!(woke(&fake), [group.id]);
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_waiting_tracks_mac_capacity_before_and_after_dispatch(_app: Application) {
+        use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
+
+        let task = task_with_instance().await.id;
+        let fake = fake("asleep").await;
+        mac_vm(&fake, task).await;
+        let host = fake.host();
+        let mut occupants = Vec::new();
+        for name in ["first", "second"] {
+            let body = json!({
+                "project_id": 1, "title": name, "brief": "Work",
+                "objectives": [crate::objective::review("test", "Check checkout")]
+            });
+            let other = tasks::create(None, &body).await.unwrap();
+            let id = other["id"].as_i64().unwrap();
+            tasks_store::reserve_instance(id, name).await.unwrap();
+            tasks_store::take_slot(id, "mini", Utc::now())
+                .await
+                .unwrap();
+            occupants.push(id);
+        }
+        let refused = explicit_request(&host, task, Uuid::new_v4())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, INSTANCE_TASK_CAPACITY_REACHED);
+        assert_eq!(waiting(task).await, Value::Null);
+
+        tasks_store::request_wake(task, Utc::now()).await.unwrap();
+        let before = updates(&fake);
+        wake::drain_mac(&host).await.unwrap();
+        let full = waiting(task).await;
+        assert_eq!(full["code"], INSTANCE_VM_LIMIT_REACHED);
+        assert!(full["since"].is_string());
+        assert!(full["message"].as_str().unwrap().contains("mini"));
+        check_lists(&*host, task, &full).await;
+        assert_eq!(reserved().await, [""; 0]);
+        wake::drain_mac(&host).await.unwrap();
+        assert_eq!(updates(&fake), before + 1);
+        assert!(tasks_store::drop_slot(occupants[0]).await.unwrap());
+        *fake.node_offline.lock().unwrap() = true;
+        wake::drain_mac(&host).await.unwrap();
+        let offline = waiting(task).await;
+        assert_eq!(offline["code"], INSTANCE_VM_LIMIT_REACHED);
+        assert_eq!(offline["since"], full["since"]);
+        assert!(offline["message"].as_str().unwrap().contains("offline"));
+        assert!(fake.wake_instances.lock().unwrap().is_empty());
+
+        *fake.node_offline.lock().unwrap() = false;
+        fake.vm_full.lock().unwrap().push(INSTANCE);
+        wake::drain_mac(&host).await.unwrap();
+        woken(&fake).await;
+        let refused = waiting(task).await;
+        assert_eq!(refused["code"], INSTANCE_VM_LIMIT_REACHED);
+        assert_eq!(refused["message"], "The Mac runs two VMs.");
+        check_lists(&*host, task, &refused).await;
+        assert!(
+            !tasks_store::task_instance(task)
+                .await
+                .unwrap()
+                .unwrap()
+                .slot_held
+        );
+        assert_eq!(reserved().await, [""; 0]);
+
+        fake.vm_full.lock().unwrap().clear();
+        queue::wake(&host).await;
+        queue::settled().await;
+        woken(&fake).await;
+        assert_eq!(waiting(task).await, Value::Null);
+        assert!(!tasks_store::wake_requested(task).await.unwrap());
+        assert_eq!(fake.power(), "awake");
+    }
+
+    #[laravel::test(app = app)]
+    async fn an_explicit_mac_wake_refused_by_the_node_has_no_wait(_app: Application) {
+        let task = task_with_instance().await.id;
+        let fake = fake("asleep").await;
+        mac_vm(&fake, task).await;
+        fake.vm_full.lock().unwrap().push(INSTANCE);
+        let id = explicit_request(&fake.host(), task, Uuid::new_v4())
+            .await
+            .unwrap();
+        let op = fake.settle(id).await.unwrap();
+        assert_eq!(
+            op.error_code.as_deref(),
+            Some(orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED)
+        );
+        assert_eq!(waiting(task).await, Value::Null);
+        assert!(!tasks_store::wake_requested(task).await.unwrap());
     }
 
     #[laravel::test(app = app)]

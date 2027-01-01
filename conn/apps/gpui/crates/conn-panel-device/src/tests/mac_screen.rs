@@ -14,6 +14,8 @@ pub(crate) struct MacScreen {
     pub(crate) url: String,
     /// The viewers it accepted.
     pub(crate) viewers: Arc<AtomicUsize>,
+    /// The presses of a button they sent.
+    pub(crate) presses: Arc<AtomicUsize>,
     picture: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -25,14 +27,23 @@ impl MacScreen {
         let viewers = Arc::<AtomicUsize>::default();
         let (picture, shows) = watch::channel(false);
         let count = Arc::clone(&viewers);
+        let presses = Arc::<AtomicUsize>::default();
+        let pressed = Arc::clone(&presses);
         let task = tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
-                tokio::spawn(serve(tcp, node, Arc::clone(&count), shows.clone()));
+                tokio::spawn(serve(
+                    tcp,
+                    node,
+                    Arc::clone(&count),
+                    Arc::clone(&pressed),
+                    shows.clone(),
+                ));
             }
         });
         Self {
             url,
             viewers,
+            presses,
             picture,
             task,
         }
@@ -54,6 +65,7 @@ async fn serve(
     mut tcp: TcpStream,
     node: &str,
     viewers: Arc<AtomicUsize>,
+    presses: Arc<AtomicUsize>,
     mut shows: watch::Receiver<bool>,
 ) {
     let mut head = [0; 4096];
@@ -93,7 +105,14 @@ async fn serve(
     };
     tokio::select! {
         () = watch => {}
-        () = async { while let Some(Ok(_)) = from_viewer.next().await {} } => {}
+        () = async {
+            while let Some(Ok(said)) = from_viewer.next().await {
+                let said = said.to_text().unwrap_or_default();
+                if said.contains(r#""type":"pointer""#) && said.contains(r#""kind":"down""#) {
+                    presses.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        } => {}
     }
 }
 

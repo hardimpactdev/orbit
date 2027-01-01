@@ -62,7 +62,9 @@ const NODE: Scope = Scope::Node {
 const EARLIER: Uuid = Uuid::from_u128(0xe1);
 const LATER: Uuid = Uuid::from_u128(0xe2);
 
+mod kinds;
 mod machines;
+mod projects;
 mod reach;
 
 /// What Prometheus stored: the samples of each series, by time.
@@ -119,9 +121,12 @@ impl World {
         let (name, labels) = selector.split_once('{').unwrap();
         let labels = labels.trim_end_matches('}').split(',');
         let labels: Vec<_> = labels
-            .map(|label| match label.split_once("=~") {
-                None => (label, None),
-                Some((name, pattern)) => (name, Some(whole_value(pattern))),
+            .map(|label| {
+                let one = |by| Some((label.split_once(by)?, by == "=~"));
+                match one("=~").or_else(|| one("!~")) {
+                    None => (label, None),
+                    Some(((name, pattern), is)) => (name, Some((whole_value(pattern), is))),
+                }
             })
             .collect();
         let matches = |series: &str| {
@@ -132,10 +137,13 @@ impl World {
             let own_labels: Vec<_> = rest.trim_end_matches('}').split(',').collect();
             labels.iter().all(|(label, pattern)| match pattern {
                 None => own_labels.contains(label),
-                Some(pattern) => own_labels.iter().any(|own| {
-                    let value = own.strip_prefix(label).and_then(|v| v.strip_prefix('='));
-                    value.is_some_and(|value| pattern.is_match(value))
-                }),
+                Some((pattern, is)) => {
+                    let found = own_labels.iter().any(|own| {
+                        let value = own.strip_prefix(label).and_then(|v| v.strip_prefix('='));
+                        value.is_some_and(|value| pattern.is_match(value))
+                    });
+                    found == *is
+                }
             })
         };
         self.series
@@ -252,6 +260,42 @@ fn parts(expression: &str, form: &'static str) -> Option<Vec<String>> {
 
 /// What a fixed query finds at `t`, by group. A query of any other form is none of this module's.
 fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64)> {
+    // Several queries in one: each says in a label which it is.
+    if let Some(parts) = expression.strip_prefix("label_replace(") {
+        let parts = parts.split(" or label_replace(");
+        let found = parts.flat_map(|part| {
+            let (own, label) = part.rsplit_once(", \"part\", \"").unwrap();
+            let label = label.strip_suffix("\", \"\", \"\")").unwrap();
+            // One that is read at a time of its own, and shown at a single step.
+            let found = match own.strip_prefix("last_over_time((") {
+                None => evaluate(world, own, t),
+                Some(alone) => {
+                    let (own, times) = alone.split_once(")[1ms:1ms] @ ").unwrap();
+                    let (at, step) = times.split_once(") and on() (vector(time()) == ").unwrap();
+                    let time = |text: &str| (text.parse::<f64>().unwrap() * 1000.0).round() as i64;
+                    if time(step.strip_suffix(')').unwrap()) == t {
+                        evaluate(world, own, time(at))
+                    } else {
+                        Vec::new()
+                    }
+                }
+            };
+            let found = found.into_iter();
+            found.map(move |(names, group, value)| {
+                if names.is_empty() {
+                    ("part".to_owned(), label.to_owned(), value)
+                } else {
+                    (format!("{names}, part"), format!("{group}\n{label}"), value)
+                }
+            })
+        });
+        return found.collect();
+    }
+    // One that leaves out the hours without anything.
+    if let Some(all) = expression.strip_suffix(" * 3600000 / 3660000 > 0") {
+        let all = evaluate(world, &format!("{all} * 3600000 / 3660000"), t);
+        return all.into_iter().filter(|(.., value)| *value > 0.0).collect();
+    }
     let form = |form: &'static str| parts(expression, form);
     let number = |text: &str| text.parse::<i64>().unwrap();
     let label = |series: &str, name: &str| {
@@ -293,6 +337,18 @@ fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64
         });
         for (_, _, sum) in &mut sums {
             *sum = *sum * number(&p[5]) as f64 / range as f64;
+        }
+        return sums;
+    }
+    // For a window that has no value after a reset.
+    if let Some(p) = form("sum by (LABEL) (increase(SERIES[Nms])) * N / N") {
+        assert_eq!(p[2], p[4]);
+        let range = number(&p[2]);
+        let mut sums = grouped(&p[0], &p[1], &|samples| {
+            increase(within(samples, t, range), t, range)
+        });
+        for (_, _, sum) in &mut sums {
+            *sum = *sum * number(&p[3]) as f64 / range as f64;
         }
         return sums;
     }
@@ -357,6 +413,12 @@ fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64
         let start = (t - number(&p[1])).div_euclid(60_000) + 1;
         let minutes = (start..=t.div_euclid(60_000)).map(|minute| minute * 60_000);
         let count = minutes.filter(|m| seen(*m)).count();
+        return Vec::from_iter((count > 0).then(|| (String::new(), String::new(), count as f64)));
+    }
+    if let Some(p) = form("sum(count_over_time(SERIES[Nms]))") {
+        let counts = world.select(&p[0]).into_iter();
+        let counts = counts.map(|(_, samples)| within(samples, t, number(&p[1])).len());
+        let count = counts.sum::<usize>();
         return Vec::from_iter((count > 0).then(|| (String::new(), String::new(), count as f64)));
     }
     if let Some(p) = form("max(timestamp(SERIES))") {

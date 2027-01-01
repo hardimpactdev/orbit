@@ -47,6 +47,80 @@ use crate::commands::{self, CommandError, Effect, finish_run};
 use crate::store::{Draft, StoreResult, Tx};
 use crate::time::millis_from_iso;
 
+pub(crate) struct PendingWatchSteer {
+    pub thread_id: String,
+    run_id: String,
+    message_id: String,
+}
+
+/// Process-loss reconciliation cancels every steer. Only unclaimed rows are
+/// known not to have reached a provider, so snapshot those in delivery order.
+pub(crate) fn pending_watch_steers(
+    conn: &rusqlite::Connection,
+) -> StoreResult<Vec<PendingWatchSteer>> {
+    use crate::store::err;
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.thread_id, e.payload ->> '$.runId', m.id
+         FROM effect_outbox e JOIN entities m ON m.thread_id = e.thread_id
+           AND m.kind = 'messages' AND m.id = e.payload ->> '$.messageId'
+         WHERE e.effect_type = 'provider-turn.steer' AND e.status = 'pending'
+           AND m.body ->> '$.notification.source.pullRequest' IS NOT NULL
+         ORDER BY e.id",
+        )
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(PendingWatchSteer {
+                thread_id: row.get(0)?,
+                run_id: row.get(1)?,
+                message_id: row.get(2)?,
+            })
+        })
+        .map_err(err)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(err)
+}
+
+pub(crate) fn recover_watch_steers(
+    tx: &mut Tx<'_>,
+    pending: &[PendingWatchSteer],
+) -> StoreResult<Vec<Effect>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut effects = vec![];
+    for PendingWatchSteer {
+        thread_id,
+        run_id,
+        message_id,
+    } in pending
+    {
+        if !seen.insert((thread_id, message_id)) {
+            continue;
+        }
+        let Some(thread) = tx.thread(thread_id)? else {
+            continue;
+        };
+        if crate::send_refusal(&thread).is_some() || crate::is_settled(&thread) {
+            continue;
+        }
+        let Some(message) = tx
+            .entity(thread_id, "messages", message_id)?
+            .filter(crate::pull_requests::is_watch_wake)
+        else {
+            continue;
+        };
+        // The follow-up handler rechecks each change and rejects duplicate runs.
+        effects.extend(crate::runner::requeue_steer(
+            tx,
+            thread_id,
+            run_id,
+            message_id,
+            &message,
+            commands::queue_recovered_steer,
+        )?);
+    }
+    Ok(effects)
+}
+
 /// `continueThreadsAfterServerUpdate`, resolved per project as upstream's `resolveProjectSettings`
 /// does: whether a restart continues a cut turn and sends unattended work again.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -536,6 +610,13 @@ fn unaccepted(
     if commands::request_pending(tx, thread_id, run)? {
         return Ok(Unaccepted::Cancel);
     }
+    // A saved completion can be reviewed and released just like a queued prompt.
+    if message["providerContinuation"].is_object()
+        && crate::runner::continuation_has_evidence(&message)
+        && !stop_requested(tx, thread_id, run)?
+    {
+        return Ok(Unaccepted::Hold);
+    }
     if message["createdBy"] == "user" && !scheduled && !delivered_elsewhere {
         return Ok(Unaccepted::Hold);
     }
@@ -586,12 +667,16 @@ fn resend_command(run_id: &str) -> String {
 
 /// Puts a run whose prompt never arrived at the head of the held queue, with the thread's
 /// queued runs behind it, all held; its prompt goes back to pending.
-fn hold(tx: &mut Tx<'_>, thread_id: &str, run: &Value) -> StoreResult<()> {
+pub(crate) fn hold(tx: &mut Tx<'_>, thread_id: &str, run: &Value) -> StoreResult<()> {
+    reset_start(tx, thread_id, run)?;
     let run_id = run["id"].as_str().unwrap_or_default().to_owned();
     let queued = commands::queued_runs(tx, thread_id)?;
     let mut held = run.clone();
     held["status"] = json!("queued");
     held["queueHeld"] = json!(true);
+    if let Some(fields) = held.as_object_mut() {
+        fields.remove("replayOnly");
+    }
     held["queuePosition"] = json!(1);
     held["startedAt"] = Value::Null;
     tx.append(Draft::new(thread_id, "run.updated", held).run(Some(&run_id)))?;
@@ -683,7 +768,6 @@ pub(crate) fn recover(
     } else {
         match unaccepted(tx, thread_id, run, policy)? {
             Unaccepted::Hold => {
-                reset_start(tx, thread_id, run)?;
                 hold(tx, thread_id, run)?;
                 return Ok(vec![]);
             }

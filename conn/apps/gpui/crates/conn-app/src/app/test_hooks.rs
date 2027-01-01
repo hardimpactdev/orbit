@@ -33,9 +33,28 @@ impl ConnMacApp {
             std::sync::Arc::from(addons);
         self.panel_addons = std::sync::Arc::clone(&shared);
         self.right_panel
-            .update(cx, |panel, _| panel.set_addons_for_test(shared));
+            .update(cx, |panel, _| panel.set_addons_for_test(shared.clone()));
+        self.update_panel_windows(cx, |view, cx| view.set_addons(shared.clone(), cx));
         self.schedule_recovered_panel_retry(cx);
         cx.notify();
+    }
+
+    /// The primary threads run on the machine whose Orbit server is `server` now.
+    pub(crate) fn show_threads_of_for_test(&mut self, server: &str) {
+        self.orbit.active_server_id = Some(server.to_owned());
+    }
+
+    pub(crate) fn right_panel_menu_for_test(&mut self, open: bool, cx: &mut Context<'_, Self>) {
+        self.right_panel_add_menu_open = open;
+        cx.notify();
+    }
+
+    /// The quit hook's saves, as `cx.quit()` runs them.
+    pub(crate) fn quit_saves_for_test(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+    ) -> impl std::future::Future<Output = ()> + use<> {
+        self.quit_saves(cx)
     }
 
     pub(crate) fn pending_recovered_panel_owners_for_test(

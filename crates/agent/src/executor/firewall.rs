@@ -22,6 +22,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use chrono::Utc;
@@ -32,12 +33,12 @@ use orbit_firewall::policy::observe::{self, Observer};
 use orbit_firewall::policy::{HostPolicy, LanDatabase, PolicyMode, Protocol, ServicePort};
 use orbit_firewall::rules::{self, FirewallRule};
 use orbit_firewall::store::{Admission, Firewall};
-use orbit_firewall::ufw_shim::{ClusterLanStep, ClusterLanSync};
+use orbit_firewall::ufw_shim::{self, ClusterLanStep, ClusterLanSync, Ufw};
 use orbit_proto::ActionError;
 use orbit_proto::firewall::exposure::Access;
 use orbit_proto::firewall::{
     Applied, Apply, BUS_PORT, ClusterLanAllow, Digest, EmergencyOpen, FirewallState, Report,
-    SNAPSHOT_PARAM, Snapshot, TransportPorts, Unconfirmed,
+    Retire, SNAPSHOT_PARAM, Snapshot, TransportPorts, Unconfirmed,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -51,6 +52,7 @@ pub(crate) mod emergency;
 mod facts;
 pub(crate) mod grants;
 mod listeners;
+mod retire;
 mod revoke;
 mod ssh;
 #[cfg(test)]
@@ -75,7 +77,7 @@ pub(super) fn tables(prefix: &str) -> [String; 2] {
 }
 
 fn probe_mode() -> io::Result<PolicyMode> {
-    orbit_firewall::ufw_shim::is_active().map(|active| {
+    ufw_shim::is_active().map(|active| {
         if active {
             PolicyMode::Coexist
         } else {
@@ -392,7 +394,10 @@ mod earlier {
 fn write_json(path: &Path, content: &impl Serialize) -> Result<(), String> {
     let data = serde_json::to_vec(content).expect("the stored firewall serializes");
     orbit_atomic_file::publish_file(path, &data, 0o600)
-        .map_err(|err| format!("firewall.store_failed: {}: {err}", path.display()))
+        .map_err(|err| format!("firewall.store_failed: {}: {err}", path.display()))?;
+    #[cfg(test)]
+    retire::tests::step();
+    Ok(())
 }
 
 /// One JSON file, or `None` when it does not exist.
@@ -412,6 +417,9 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, S
 type SyncUfw =
     fn(&str, &[ClusterLanAllow], ClusterLanStep, Option<Instant>) -> Result<ClusterLanSync, String>;
 
+/// This host's own `ufw`.
+static HOST_UFW: LazyLock<ufw_shim::Program> = LazyLock::new(ufw_shim::Program::host);
+
 /// Joins the node's persisted configuration with its rules and netlink table.
 struct HostFirewall<'a, N> {
     roles: &'a roles::Settings,
@@ -421,6 +429,8 @@ struct HostFirewall<'a, N> {
     ssh_port_env: Option<u16>,
     process_ports_ready: fn(&roles::Settings) -> bool,
     sync_ufw_cluster_lan: SyncUfw,
+    /// The host's `ufw`, for the order that retires it.
+    ufw: &'a (dyn Ufw + Sync),
     zones: ReadZones,
     holder: Holder,
     /// Reads the agent's own connections to the Hub, which no change may end.
@@ -444,7 +454,8 @@ impl<'a, N> HostFirewall<'a, N> {
                 super::processes::egress::descriptor(roles).is_file()
                     && NodeNetfilter::process_ports_ready().unwrap_or(false)
             },
-            sync_ufw_cluster_lan: orbit_firewall::ufw_shim::sync_cluster_lan,
+            sync_ufw_cluster_lan: ufw_shim::sync_cluster_lan,
+            ufw: &*HOST_UFW,
             zones: orbit_firewall::netread::zones,
             holder: |ip| orbit_firewall::netread::ipv4_address_owner(ip, ""),
             to_hub: &revoke::to_hub,
@@ -699,8 +710,13 @@ impl<N: Copy> HostFirewall<'_, N> {
 
     /// What the node holds. An agent from before snapshots that ran since leaves its own content: it writes the rules
     /// file without a revision, and the peers or ports in their files. The node then holds no snapshot, and what that
-    /// agent enforced is converted as at the first start.
+    /// agent enforced is converted as at the first start. While an attempt to retire `ufw` is marked, the node holds what it
+    /// did before, whatever part of the files that attempt wrote.
     fn load(&self) -> Result<Stored, String> {
+        let candidates = self.candidates()?;
+        if let Some(attempt) = candidates.attempt {
+            return Ok(attempt.former);
+        }
         let [config, rules, lan] = self.earlier_paths();
         let numbered = read_json::<Value>(&rules)?.filter(|held| held.get("revision").is_some());
         let Some(held) = numbered else {
@@ -709,7 +725,7 @@ impl<N: Copy> HostFirewall<'_, N> {
         let mut stored = Stored::deserialize(held)
             .map_err(|err| format!("firewall.store_failed: {}: {err}", rules.display()))?;
         // A save that was cut off changed the others first. This file is still the whole of the policy before it.
-        if self.candidates()?.keeping {
+        if candidates.keeping {
             return Ok(stored.checked());
         }
         // A file that does not read says nothing. The next write puts it right.
@@ -727,8 +743,11 @@ impl<N: Copy> HostFirewall<'_, N> {
     }
 
     /// What the node holds, for a reader that takes no turn: one file, which every change replaces last and whole. Without
-    /// it no start has restored the firewall yet, and there is no mode either.
+    /// it no start has restored the firewall yet, and there is no mode either. A marked attempt counts as in [`Self::load`].
     fn held(&self) -> Result<Stored, String> {
+        if let Some(attempt) = self.candidates()?.attempt {
+            return Ok(attempt.former);
+        }
         let held = read_json::<Stored>(&self.stored_path())?;
         Ok(held.map(Stored::checked).unwrap_or_default())
     }
@@ -1081,6 +1100,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             ssh_port_env: self.ssh_port_env,
             process_ports_ready: |_| false,
             sync_ufw_cluster_lan: self.sync_ufw_cluster_lan,
+            ufw: self.ufw,
             zones: self.zones,
             holder: self.holder,
             to_hub: self.to_hub,
@@ -1089,7 +1109,22 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             settle: self.settle,
             systemd: self.systemd.clone(),
         };
+        // An attempt to retire `ufw` that cannot be undone keeps its table. The agent starts all the same, to say so.
+        let protection = match base.settle_retirement() {
+            Ok(()) => None,
+            Err(error) => {
+                let protection = self.protection()?;
+                if protection.is_none() {
+                    return Err(error);
+                }
+                tracing::warn!(%error, "cannot undo the retirement of ufw; the enforced table stays");
+                protection
+            }
+        };
         let load = |host: &Self| {
+            if let Some(protection) = &protection {
+                return host.load_kernel(protection);
+            }
             let confirmed = host.settled(mode)?;
             if confirmed.mode.is_none() {
                 return host.wait_for_mode(&confirmed);
@@ -1109,7 +1144,10 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
     /// Loads the confirmed table with what is checked live.
     fn reload(&self) -> Result<(), String> {
         let _turn = self.turn(confirm::TURN)?;
-        let confirmed = self.settled(None)?;
+        let confirmed = match (self.settled(None), self.protection()?) {
+            (Err(_), Some(protection)) => return self.load_kernel(&protection).map(drop),
+            (confirmed, _) => confirmed?,
+        };
         if confirmed.mode.is_none() {
             return self.wait_for_mode(&confirmed).map(drop);
         }
@@ -1125,20 +1163,50 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         mode: Option<PolicyMode>,
         part: Part<'_>,
     ) -> Result<(), String> {
+        self.configure_probed(sent, || mode, part)
+    }
+
+    /// [`Self::configure`] in the mode that `probe` finds.
+    fn configure_probed(
+        &self,
+        sent: &Sent,
+        probe: impl Fn() -> Option<PolicyMode>,
+        part: Part<'_>,
+    ) -> Result<(), String> {
+        let probed = probe();
         let _turn = self.turn(confirm::TURN)?;
-        let changed = self.change(sent, mode, part);
+        let changed = self
+            .detected(probed, probe)
+            .and_then(|mode| self.change(sent, mode, part));
         self.settle_beside();
         changed.map(drop)
     }
 
+    /// The mode that was `probed` before this turn began, or what `probe` says now when that would change the confirmed one:
+    /// the change ahead of this turn can have switched `ufw` off, or on again.
+    fn detected(
+        &self,
+        probed: Option<PolicyMode>,
+        probe: impl Fn() -> Option<PolicyMode>,
+    ) -> Result<Option<PolicyMode>, String> {
+        self.settle_retirement()?;
+        Ok(if probed.is_some() && probed != self.load()?.mode {
+            probe()
+        } else {
+            probed
+        })
+    }
+
     /// The agent's own upkeep. While another change has its turn this one leaves, since that change settles the table.
-    fn repair(&self, probe: impl FnOnce() -> Option<PolicyMode>) -> Result<(), String> {
-        let mode = probe();
+    fn repair(&self, probe: impl Fn() -> Option<PolicyMode>) -> Result<(), String> {
+        let probed = probe();
         let _turn = match self.turn(std::time::Duration::ZERO) {
             Err(error) if error.starts_with("firewall.busy") => return Ok(()),
             turn => turn?,
         };
-        let repaired = self.upkeep(mode);
+        let repaired = self
+            .detected(probed, probe)
+            .and_then(|mode| self.upkeep(mode));
         self.settle_beside();
         repaired
     }
@@ -1241,24 +1309,28 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
     /// The node's firewall as it is now, also while a change waits for the Hub.
     fn observe(
         &self,
-        probe: impl FnOnce() -> io::Result<PolicyMode>,
+        probe: impl Fn() -> io::Result<PolicyMode>,
     ) -> Result<Option<FirewallState>, String> {
-        let detected = check_mode(probe);
-        let state = self.look(detected)?;
-        // A change can land between the reads of its file and its table.
+        let before = self.candidates()?;
+        let state = self.look(check_mode(&probe))?;
+        // A change can land between the reads of its file and its table, and one can have switched `ufw` meanwhile.
         if state.as_ref().is_some_and(|state| {
             state.in_sync == Some(false) && state.unconfirmed != Some(Unconfirmed::Waiting)
-        }) {
-            return self.look(detected);
+        }) || self.candidates()? != before
+        {
+            return self.look(check_mode(&probe));
         }
         Ok(state)
     }
 
     fn look(&self, detected: Option<PolicyMode>) -> Result<Option<FirewallState>, String> {
+        let is_retiring = self.candidates()?.attempt.is_some();
         let stored = self.held()?;
         let Some(mode) = stored.mode else {
             return Ok(None);
         };
+        // `ufw` is off on purpose then, and says nothing about the mode.
+        let detected = if is_retiring { Some(mode) } else { detected };
         let firewall = self.confirmed_firewall(&stored);
         let live = match firewall.observe() {
             Ok(live) => Some(live),
@@ -1276,6 +1348,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
                 })
                 .map(|record| record.until),
         });
+        let candidates = self.candidates()?;
         Ok(Some(FirewallState {
             mode,
             detected_mode: detected,
@@ -1290,7 +1363,8 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             ssh_ports: Some(firewall.policy.ssh_ports.iter().copied().collect()),
             boot: (mode == PolicyMode::Enforce).then(|| self.boot_unit()),
             access: Some(stored.access()),
-            switch: self.candidates()?.switch,
+            switch: candidates.switch,
+            retirement: candidates.retirement,
         }))
     }
 
@@ -1311,9 +1385,12 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             .list(self.applied(&stored)?)
             .map_err(|error| error.to_string())?;
         Ok(Report {
+            unconfirmed: stored.mode.and_then(|mode| self.standing(&stored, mode)),
+            mode: stored.mode,
             access: Some(stored.access()),
             pending: candidates.is_pending(),
             switch: candidates.switch,
+            retirement: candidates.retirement,
             busy: turn.is_none(),
             ..listed
         })
@@ -1422,6 +1499,17 @@ pub fn apply(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     HostFirewall::system(&ctx.roles).apply_snapshot(&input)
 }
 
+/// `firewall.ufw.retire`.
+pub fn retire(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let input = Retire::deserialize(params).map_err(|_| input_invalid())?;
+    HostFirewall::system(&ctx.roles).retire(&input)
+}
+
+/// `firewall.ufw.preflight`: changes nothing, and takes no turn.
+pub(super) fn preflight(ctx: &Context) -> Result<orbit_proto::firewall::ufw::Preflight, String> {
+    HostFirewall::system(&ctx.roles).preflight()
+}
+
 /// An order from a Hub before snapshots, still queued when this agent started. It changed one part of the firewall, and
 /// only a whole snapshot does now: the Hub settles the change from what this node reports.
 pub fn retired(kind: &str) -> ActionError {
@@ -1487,7 +1575,7 @@ pub(crate) fn sync(roles: &roles::Settings, sent: &Sent, role: &str) -> Result<(
 /// external firewall again.
 pub(crate) fn reconcile(roles: &roles::Settings, sent: &Sent) -> Result<(), ActionError> {
     as_root(roles, |host| {
-        host.configure(sent, check_mode(probe_mode), Part::All)
+        host.configure_probed(sent, || check_mode(probe_mode), Part::All)
     })
     .map_err(store_failure)
 }
@@ -1495,7 +1583,7 @@ pub(crate) fn reconcile(roles: &roles::Settings, sent: &Sent) -> Result<(), Acti
 /// [`reconcile`] for an order no operator asked for: facts of the node that were put back stay so.
 pub(crate) fn reconcile_unasked(roles: &roles::Settings, sent: &Sent) -> Result<(), ActionError> {
     as_root(roles, |host| {
-        host.configure(sent, check_mode(probe_mode), Part::New)
+        host.configure_probed(sent, || check_mode(probe_mode), Part::New)
     })
     .map_err(store_failure)
 }
@@ -1854,6 +1942,7 @@ pub(crate) mod tests {
 
     impl Netfilter for &TestKernel {
         fn replace(&self, ruleset: &Ruleset) -> Result<(), Failure> {
+            retire::tests::step();
             if observes(&ruleset.table) {
                 if self.fail_observation.get() {
                     return Err(Failure::from("firewall.apply_failed"));
@@ -1867,6 +1956,7 @@ pub(crate) mod tests {
             }
             self.replaces.set(self.replaces.get() + 1);
             self.table.replace(Some(ruleset.clone()));
+            retire::tests::step();
             Ok(())
         }
 
@@ -1896,7 +1986,9 @@ pub(crate) mod tests {
         }
 
         fn remove(&self, table: &str) -> Result<(), Failure> {
+            retire::tests::step();
             self.slot(table).replace(None);
+            retire::tests::step();
             Ok(())
         }
 
@@ -2093,6 +2185,7 @@ pub(crate) mod tests {
                 netfilter: self,
                 process_ports_ready: |_| false,
                 sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+                ufw: &retire::tests::Untouched,
                 zones: |_| panic!("only strict access needs zones"),
                 holder: self.holder,
                 to_hub: &*self.to_hub,
@@ -3206,6 +3299,7 @@ pub(crate) mod tests {
             ssh_port_env: Some(2223),
             process_ports_ready: |_| false,
             sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+            ufw: &retire::tests::Untouched,
             zones: |_| panic!("only strict access needs zones"),
             holder,
             to_hub: &|| panic!("a preview ends nothing"),
@@ -3275,6 +3369,7 @@ pub(crate) mod tests {
             ssh_port_env: None,
             process_ports_ready: |_| false,
             sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+            ufw: &retire::tests::Untouched,
             zones: |_| panic!("only strict access needs zones"),
             holder,
             to_hub: &|| panic!("a preview ends nothing"),
@@ -3343,6 +3438,7 @@ pub(crate) mod tests {
             ssh_port_env,
             process_ports_ready: |_| false,
             sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+            ufw: &retire::tests::Untouched,
             zones: |_| panic!("only strict access needs zones"),
             holder,
             to_hub: &|| panic!("a preview ends nothing"),
@@ -3435,6 +3531,7 @@ pub(crate) mod tests {
             ssh_port_env: None,
             process_ports_ready: |_| false,
             sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+            ufw: &retire::tests::Untouched,
             zones: |_| panic!("only strict access needs zones"),
             holder,
             to_hub: &|| panic!("a preview ends nothing"),
@@ -3562,6 +3659,7 @@ pub(crate) mod tests {
             ssh_port_env,
             process_ports_ready: |_| false,
             sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+            ufw: &retire::tests::Untouched,
             zones: |_| panic!("only strict access needs zones"),
             holder,
             to_hub: &|| panic!("a preview ends nothing"),

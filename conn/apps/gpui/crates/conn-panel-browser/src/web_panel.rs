@@ -45,7 +45,7 @@ pub const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum time to wait for a newly mounted web panel's initial `PageLoaded` before failing a
 /// queued `invoke_tool` call.
-const PAGE_LOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
+pub const PAGE_LOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Maximum time `panel_list_tools(panelId)` waits for an unmounted WebMCP panel to boot and
 /// register its live tools.
@@ -1039,6 +1039,14 @@ fn build_tool_call_js(
     ))
 }
 
+/// Whether `error`, a failed tool call's, says that Conn gave up waiting: for the page to load, or
+/// for the tool.
+#[must_use]
+pub fn is_call_timeout(error: &str) -> bool {
+    (error.starts_with("Tool call '") && error.contains("' timed out after "))
+        || error.starts_with("Web panel did not finish loading within ")
+}
+
 /// Extracts a return value or error message from a CDP `Runtime.evaluate` reply payload.
 fn parse_cdp_eval_reply(reply: &Value) -> Result<Value, String> {
     if let Some(details) = reply.get("exceptionDetails") {
@@ -1213,6 +1221,52 @@ pub enum WebPanelEvent {
     },
     /// A bridged web panel dispatched a validated host shell intent (`POST /conn/host-action`).
     HostAction(super::web_host_bridge::HostPanelAction),
+    /// A bridged web panel asked for a pull request, and hears from `answer` whether it opened.
+    OpenPullRequest {
+        host: String,
+        repository: String,
+        number: i64,
+        answer: HostActionAnswer,
+    },
+}
+
+/// Why a host action did not do what it was asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostActionFailure {
+    /// The request itself was at fault, not what it reached.
+    pub invalid: bool,
+    pub message: String,
+}
+
+/// Where the outcome of a host action goes: to the page that asked. The first one counts. A page
+/// whose action is dropped unanswered hears that nothing took it.
+#[derive(Clone)]
+pub struct HostActionAnswer(
+    std::rc::Rc<std::cell::RefCell<Option<oneshot::Sender<Result<(), HostActionFailure>>>>>,
+);
+
+impl HostActionAnswer {
+    /// An answer and where it arrives.
+    #[must_use]
+    pub fn channel() -> (Self, oneshot::Receiver<Result<(), HostActionFailure>>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            Self(std::rc::Rc::new(std::cell::RefCell::new(Some(tx)))),
+            rx,
+        )
+    }
+
+    pub fn send(&self, outcome: Result<(), HostActionFailure>) {
+        if let Some(tx) = self.0.borrow_mut().take() {
+            let _ = tx.send(outcome);
+        }
+    }
+}
+
+impl fmt::Debug for HostActionAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostActionAnswer").finish_non_exhaustive()
+    }
 }
 
 struct PendingToolCall {
@@ -1332,6 +1386,8 @@ pub struct WebPanelHost {
     retry_focus: gpui_kit::FocusHandle,
     calls: usize,
     pub last_used: std::time::Instant,
+    /// The panel is in a window of its own ([`Self::belong_to_no_thread`]).
+    without_thread: bool,
     /// Whether the panel has a tab open in its thread, so its page stays alive while hidden.
     /// A host without one was mounted only for an agent and may be released when idle.
     tab_open: bool,
@@ -1345,9 +1401,10 @@ pub struct WebPanelHost {
     address: Option<String>,
     /// Whether the address is one the user or an agent chose here ([`Self::own_route`]).
     page_use: PageUse,
-    inputs: u64,
     /// The route another Mac moved this tab to, until there is a page to show it.
     route: Option<String>,
+    /// The page of the Conn before this one stays where it is ([`Self::take_over`]).
+    stays_put: bool,
     /// The name agents see for this panel's desktop tabs, such as "Orbit (panel)".
     preview_title: String,
     /// The desktop tabs agents drive this panel through: one per thread that holds it.
@@ -1368,6 +1425,10 @@ pub struct WebPanelHost {
     /// Waiters awaiting initial WebMCP tool discovery for a cold-booted panel.
     next_tools_waiter_id: u64,
     pending_tools_waiters: Vec<(u64, oneshot::Sender<Option<Vec<PanelAddonTool>>>)>,
+    /// The page was asked for while there was only a placeholder.
+    page_wanted: bool,
+    /// Waiters for the page itself ([`Self::wait_for_load`]).
+    pending_load_waiters: Vec<(u64, oneshot::Sender<()>)>,
     /// Live `Connection` handle the panel's forwarded Conn calls and streams use (for primary or
     /// linked environments).
     connection_tx: tokio::sync::watch::Sender<Option<conn_client::Connection>>,
@@ -1652,14 +1713,15 @@ impl WebPanelHost {
             next_tool_call_id: 1,
             calls: 0,
             last_used: std::time::Instant::now(),
+            without_thread: false,
             tab_open: false,
             pending_tool_calls: Vec::new(),
             pending_notices: Vec::new(),
             target_url: plan.target_url,
             address: None,
             page_use: PageUse::default(),
-            inputs: 0,
             route: None,
+            stays_put: false,
             preview_title,
             preview_handles: Vec::new(),
             control_attached: false,
@@ -1669,6 +1731,8 @@ impl WebPanelHost {
             live_tools: None,
             next_tools_waiter_id: 1,
             pending_tools_waiters: Vec::new(),
+            page_wanted: false,
+            pending_load_waiters: Vec::new(),
             connection_tx,
             #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
             laravel_toolbar,
@@ -1803,8 +1867,8 @@ impl WebPanelHost {
     fn surface_event(&mut self, event: &SurfaceEvent, cx: &mut Context<'_, Self>) {
         match event {
             SurfaceEvent::UserInput { typed } => {
-                self.inputs += 1;
                 let first = if *typed {
+                    self.note_typed(true, cx);
                     self.page_use.type_text()
                 } else {
                     self.page_use.touch()
@@ -1825,6 +1889,7 @@ impl WebPanelHost {
             SurfaceEvent::PageLoaded { url } => {
                 self.page_loaded = true;
                 self.load_failure = None;
+                self.note_typed(false, cx);
                 let by_itself = self.page_use.document_started();
                 self.address = Some(url.clone());
                 cx.emit(WebPanelEvent::AddressChanged);
@@ -1843,6 +1908,7 @@ impl WebPanelHost {
                 self.flush_pending_notices(cx);
                 self.sync_preview_handles(cx);
                 self.schedule_tools_waiter_flush(cx);
+                self.flush_load_waiters();
                 self.record_page(cx);
                 cx.emit(WebPanelEvent::PageChanged);
             }
@@ -1862,9 +1928,24 @@ impl WebPanelHost {
                 self.recovered = None;
                 self.revoke_nodes("Panel navigated", cx);
                 self.live_tools = None;
+                // The old document is gone with what was typed in it. The page made in its place
+                // opens where the tab is.
+                self.note_typed(false, cx);
+                self.page_use.document_started();
+                self.show_route(cx);
                 self.record_page(cx);
+                self.make_awaited_page(cx);
             }
             SurfaceEvent::UserInput { .. } => {}
+        }
+    }
+
+    /// Keeps the record of typed text for the Conn after this one up to date.
+    fn note_typed(&self, typed: bool, cx: &mut Context<'_, Self>) {
+        if typed != self.page_use.is_unsaved()
+            && let Some(session) = &self.session
+        {
+            crate::panel_session::PanelSessions::note_typed(session.session_id, typed, cx);
         }
     }
 
@@ -2029,6 +2110,7 @@ impl WebPanelHost {
                         Ok((snapshot, recovered)) => host.session_ready(snapshot, recovered, cx),
                         Err(why) => {
                             log::warn!("the panel's bridge session could not open: {why}");
+                            host.end_vain_waits(cx);
                         }
                     }
                 });
@@ -2073,6 +2155,12 @@ impl WebPanelHost {
                 self.webmcp_invoke_key = key.0;
             }
             self.recovered = Some(snapshot.config.clone());
+            // Without its page there is no document that could hold what was typed.
+            let has_page = snapshot.config.cef_page_id.is_some()
+                && snapshot.config.cef_host_incarnation.is_some();
+            if has_page && crate::panel_session::PanelSessions::typed(snapshot.session_id, cx) {
+                self.page_use.typed_before();
+            }
         }
         self.session = Some(snapshot);
         self.session_suspended = false;
@@ -2102,6 +2190,9 @@ impl WebPanelHost {
         );
         let visible = self.surface.read(cx).is_visible();
         surface.update(cx, |surface, cx| {
+            if self.without_thread {
+                surface.withhold_from_annotator();
+            }
             surface.set_visible(visible, cx);
             if let Some(recorded) = &self.recovered
                 && let (Some(incarnation), Some(page)) =
@@ -2145,7 +2236,41 @@ impl WebPanelHost {
         }
         self.show_route(cx);
         self.sync_preview_handles(cx);
+        self.make_awaited_page(cx);
+        self.end_vain_waits(cx);
         cx.notify();
+    }
+
+    /// Makes the page that was asked for while there was only a placeholder or a page that could not
+    /// be taken over: hidden or not laid out yet, nothing else would. A recorded page is reattached
+    /// first.
+    fn make_awaited_page(&mut self, cx: &mut Context<'_, Self>) {
+        if self.recovered.is_none() && (self.page_wanted || self.is_awaited()) {
+            self.page_wanted = false;
+            self.surface.update(cx, |surface, cx| {
+                surface.make_view_while_hidden(HIDDEN_PAGE_BOUNDS, cx);
+            });
+        }
+    }
+
+    /// Whether a call or a caller waits for the page.
+    fn is_awaited(&self) -> bool {
+        !self.pending_tool_calls.is_empty()
+            || !self.pending_tools_waiters.is_empty()
+            || !self.pending_load_waiters.is_empty()
+    }
+
+    /// Tells everyone who waits for a page that there will be none, once that is so.
+    fn end_vain_waits(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(reason) = self.page_unavailable_reason(cx) else {
+            return;
+        };
+        for call in std::mem::take(&mut self.pending_tool_calls) {
+            let error = format!("Web panel surface is unavailable: {reason}");
+            let _ = call.reply.send(Err(error));
+        }
+        self.flush_tools_waiters();
+        self.flush_load_waiters();
     }
 
     /// The recovered page was taken over: grants continue only when it still shows the
@@ -2156,6 +2281,17 @@ impl WebPanelHost {
         cx: &mut Context<'_, Self>,
     ) {
         let Some(recorded) = self.recovered.take() else {
+            if !self.wants_session {
+                self.route = None;
+                // A page without a bridge was granted nothing that could end.
+                self.page_loaded = true;
+                self.load_failure = None;
+                self.address = Some(record.url);
+                self.push_page_state(cx);
+                self.flush_load_waiters();
+                self.sync_preview_handles(cx);
+                cx.emit(WebPanelEvent::PageChanged);
+            }
             return;
         };
         let live = crate::panel_service::LivePage {
@@ -2198,6 +2334,11 @@ impl WebPanelHost {
         self.flush_pending_tool_calls(cx);
         self.flush_pending_notices(cx);
         self.schedule_tools_waiter_flush(cx);
+        self.flush_load_waiters();
+        self.page_wanted = false;
+        if std::mem::take(&mut self.stays_put) {
+            self.route = None;
+        }
         self.show_route(cx);
         self.sync_preview_handles(cx);
         self.record_page(cx);
@@ -2547,21 +2688,63 @@ impl WebPanelHost {
                     );
                     return;
                 };
-                let outcome =
-                    match super::web_host_bridge::validate_host_action(&capabilities, &action) {
-                        Ok(()) => {
-                            cx.emit(WebPanelEvent::HostAction(action));
-                            ForwardOutcome::Ok {
+                let checked = super::web_host_bridge::validate_host_action(&capabilities, &action);
+                if checked.is_ok()
+                    && let super::web_host_bridge::HostPanelAction::OpenPullRequest {
+                        host,
+                        repository,
+                        number,
+                        ..
+                    } = action
+                {
+                    let (answer, outcome) = HostActionAnswer::channel();
+                    cx.emit(WebPanelEvent::OpenPullRequest {
+                        host,
+                        repository,
+                        number,
+                        answer,
+                    });
+                    let transport = Arc::downgrade(&transport);
+                    cx.spawn(async move |_, _| {
+                        let outcome = match outcome.await {
+                            Ok(Ok(())) => ForwardOutcome::Ok {
                                 result: Value::Null,
+                            },
+                            Ok(Err(HostActionFailure {
+                                invalid: true,
+                                message,
+                            })) => ForwardOutcome::BadRequest { message },
+                            Ok(Err(HostActionFailure { message, .. })) => {
+                                ForwardOutcome::UpstreamConnectionError { error: message }
                             }
+                            Err(_) => ForwardOutcome::HostActionClosed,
+                        };
+                        if let Some(transport) = transport.upgrade() {
+                            reply(outcome, &transport);
                         }
-                        Err((403, message)) => ForwardOutcome::Forbidden {
-                            message: message.to_owned(),
-                        },
-                        Err((_, message)) => ForwardOutcome::BadRequest {
-                            message: message.to_owned(),
-                        },
-                    };
+                    })
+                    .detach();
+                    return;
+                }
+                let outcome = match checked {
+                    Ok(()) if self.without_thread && action.needs_thread() => {
+                        ForwardOutcome::Forbidden {
+                            message: super::web_host_bridge::NO_THREAD.to_owned(),
+                        }
+                    }
+                    Ok(()) => {
+                        cx.emit(WebPanelEvent::HostAction(action));
+                        ForwardOutcome::Ok {
+                            result: Value::Null,
+                        }
+                    }
+                    Err((403, message)) => ForwardOutcome::Forbidden {
+                        message: message.to_owned(),
+                    },
+                    Err((_, message)) => ForwardOutcome::BadRequest {
+                        message: message.to_owned(),
+                    },
+                };
                 reply(outcome, &transport);
             }
             ForwardKind::Rpc { method, payload } => {
@@ -2776,6 +2959,39 @@ impl WebPanelHost {
         rx
     }
 
+    /// Resolves once a call would not wait for the page any more, or `timeout` elapsed. The page can
+    /// report its tools before that.
+    pub fn wait_for_load(
+        &mut self,
+        timeout: Duration,
+        cx: &mut Context<'_, Self>,
+    ) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        if !self.is_loading(cx) {
+            let _ = tx.send(());
+            return rx;
+        }
+        let id = self.next_tools_waiter_id;
+        self.next_tools_waiter_id = self.next_tools_waiter_id.wrapping_add(1);
+        self.pending_load_waiters.push((id, tx));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(timeout).await;
+            // Dropping its sender ends the wait.
+            let _ = this.update(cx, |host, _| {
+                host.pending_load_waiters
+                    .retain(|(waiter, _)| *waiter != id);
+            });
+        })
+        .detach();
+        rx
+    }
+
+    fn flush_load_waiters(&mut self) {
+        for (_, waiter) in std::mem::take(&mut self.pending_load_waiters) {
+            let _ = waiter.send(());
+        }
+    }
+
     fn handle_surface_message(&mut self, value: &Value, cx: &mut Context<'_, Self>) {
         match value.get("type").and_then(Value::as_str) {
             Some("webmcp:reset") => {
@@ -2903,8 +3119,50 @@ impl WebPanelHost {
     pub fn handover_page(
         &self,
         cx: &gpui_kit::App,
-    ) -> Option<(conn_web_proto::PageId, conn_web::proxy::PageClient)> {
+    ) -> Option<crate::handover_observer::HandoverPage> {
         self.surface.read(cx).handover_page()
+    }
+
+    /// Takes over `page`, which the Conn before this one left in the host process `incarnation`,
+    /// and leaves it where it is: a route asked for before counts only when the page is gone. A
+    /// panel with a bridge finds its page with its session.
+    pub fn take_over(
+        &mut self,
+        incarnation: conn_web::ipc::ProcessIncarnation,
+        page: conn_web_proto::PageId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.stays_put = true;
+        if self.wants_session {
+            return;
+        }
+        self.surface.update(cx, |surface, cx| {
+            surface.reattach_page(incarnation, page);
+            surface.make_view_while_hidden(HIDDEN_PAGE_BOUNDS, cx);
+        });
+    }
+
+    /// Whether the page has the keyboard.
+    #[must_use]
+    pub fn page_has_keyboard(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.surface.read(cx).has_keyboard(window)
+    }
+
+    /// Gives the page the keyboard.
+    pub fn focus_page(&self, window: &mut Window, cx: &mut gpui_kit::App) {
+        self.surface
+            .update(cx, |surface, cx| surface.focus(window, cx));
+    }
+
+    /// Makes this panel stand in for one whose view shows `page`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_page_for_test(
+        &mut self,
+        page: Option<conn_web_proto::PageId>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.surface
+            .update(cx, |surface, _| surface.set_page_for_test(page));
     }
 
     /// The frame the page drew last, so a placeholder can stand in for it elsewhere.
@@ -3066,17 +3324,17 @@ impl WebPanelHost {
         self.page_use.is_unsaved() || self.busy()
     }
 
-    /// Whether there is a document here, or one that an earlier Conn left may still come.
+    /// Whether only [`Self::reload`] brings the page: it did not load, or its session did not open.
     #[must_use]
-    pub fn may_have_document(&self) -> bool {
-        self.page_loaded || self.session_opening || self.recovered.is_some()
+    pub fn page_needs_load(&self) -> bool {
+        self.load_failure.is_some()
+            || (self.wants_session && self.session.is_none() && !self.session_opening)
     }
 
-    /// How often the user pressed a key or button in the page. An answer of the page is out of date
-    /// once this changed.
+    /// Whether a call made now would wait for the page to load.
     #[must_use]
-    pub fn inputs(&self) -> u64 {
-        self.inputs
+    pub fn is_loading(&self, cx: &gpui_kit::App) -> bool {
+        !self.page_loaded && self.page_unavailable_reason(cx).is_none()
     }
 
     /// The address the page is at or loads next.
@@ -3126,6 +3384,8 @@ impl WebPanelHost {
 
     /// Makes the panel's page even while it is hidden, for an agent's request.
     pub fn make_page_for_agent(&mut self, cx: &mut Context<'_, Self>) {
+        // The placeholder makes none. The page that takes its place is made then.
+        self.page_wanted = self.target_url.is_empty();
         self.surface.update(cx, |surface, cx| {
             surface.make_view_while_hidden(HIDDEN_PAGE_BOUNDS, cx);
         });
@@ -3239,6 +3499,21 @@ impl WebPanelHost {
         if self.page_loaded {
             self.push_theme(cx);
         }
+    }
+
+    /// The panel is in a window of its own: its page hears that an action on a thread cannot be
+    /// done, and the Annotator is not offered the page, as there is no thread for a pin.
+    pub fn belong_to_no_thread(&mut self, cx: &mut Context<'_, Self>) {
+        self.without_thread = true;
+        self.surface
+            .update(cx, |surface, _| surface.withhold_from_annotator());
+    }
+
+    /// Whether the Annotator is offered the page.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn offers_annotator_for_test(&self, cx: &gpui_kit::App) -> bool {
+        self.surface.read(cx).offers_annotator()
     }
 
     /// Syncs the active Orbit environment id to the docked debug toolbar (when present).
@@ -3363,11 +3638,17 @@ impl WebPanelHost {
     /// Stands in for the surface taking over `page`, which an earlier Conn left with its document.
     #[cfg(any(test, feature = "test-support"))]
     pub fn taken_over_for_test(&mut self, page: u64, cx: &mut Context<'_, Self>) {
+        self.taken_over_at_for_test(page, "", cx);
+    }
+
+    /// [`Self::taken_over_for_test`], the document being at `url` by then.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn taken_over_at_for_test(&mut self, page: u64, url: &str, cx: &mut Context<'_, Self>) {
         let record = crate::isolated_surface::PageRecord {
             page: conn_web_proto::PageId(page),
             document: None,
             nav_seq: 0,
-            url: String::new(),
+            url: url.to_owned(),
             incarnation: None,
         };
         self.surface_event(&SurfaceEvent::Reattached(record), cx);
@@ -3654,6 +3935,7 @@ impl WebPanelHost {
     pub fn busy(&self) -> bool {
         self.calls != 0
             || !self.pending_tools_waiters.is_empty()
+            || !self.pending_load_waiters.is_empty()
             || self
                 .preview_handles
                 .iter()
@@ -3706,7 +3988,7 @@ impl WebPanelHost {
             let _ = this.update(cx, |host, cx| {
                 if let Some(pos) = host.pending_tool_calls.iter().position(|c| c.id == id) {
                     let pending = host.pending_tool_calls.remove(pos);
-                    let message = host.surface.read(cx).unavailable_reason().map_or_else(
+                    let message = host.page_unavailable_reason(cx).map_or_else(
                         || {
                             format!(
                                 "Web panel did not finish loading within {}s.",
@@ -3768,8 +4050,13 @@ impl WebPanelHost {
     }
 
     fn page_unavailable_reason(&self, cx: &gpui_kit::App) -> Option<String> {
+        if self.target_url.is_empty() && self.session_opening {
+            // Only a placeholder is there, until the service made the session.
+            return None;
+        }
         #[cfg(any(test, feature = "test-support"))]
-        if self.test_page.is_some() {
+        if self.test_page.is_some() && !self.target_url.is_empty() {
+            // The scripted page stands in for a real one, not for the placeholder before it.
             return None;
         }
         self.surface.read(cx).unavailable_reason()
@@ -3811,8 +4098,8 @@ impl WebPanelHost {
         if ready.is_empty() {
             return;
         }
-        // Drain cold-queued tool calls strictly in FIFO order so prerequisite state transitions
-        // (such as `open_inbox` before `get_pr_state`) complete before subsequent calls dispatch.
+        // Drain cold-queued tool calls strictly in FIFO order, so what one of them changes in the
+        // page is there before the next one runs.
         conn_ui::RT.spawn(async move {
             for (cdp, call) in ready {
                 let eval_rx = evaluate_tool_call_on_cdp(
@@ -3900,7 +4187,8 @@ fn api_toolbar_tab_key(context: &WebPanelContext) -> String {
 }
 
 /// The service's saved-requests scope for the context's project: the environment and primary
-/// flag read back from the store key the scope was made with.
+/// flag read back from the store key the scope was made with. General's key has an empty
+/// environment, which is how `ApiProjectScope::from_parts` knows it in the service.
 #[cfg(feature = "panel-api")]
 fn requests_scope_config(
     scope: &conn_api_client::store::ApiProjectScope,
@@ -4050,6 +4338,26 @@ pub use network_policy::{PanelNetworkPolicy, PanelRequestKind};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "panel-api")]
+    #[test]
+    fn a_requests_scope_reaches_the_service_as_the_one_the_panel_was_given() {
+        use conn_api_client::store::ApiProjectScope;
+        let scopes = [
+            Some(ApiProjectScope::general()),
+            ApiProjectScope::new("mini/a", "proj/b", true),
+            ApiProjectScope::new("mini", "general", false),
+        ];
+        for scope in scopes {
+            let scope = scope.expect("a scope");
+            let sent = requests_scope_config(&scope).expect("a scope for the service");
+            assert_eq!(
+                ApiProjectScope::from_parts(&sent.environment, &sent.project, sent.primary),
+                Some(scope),
+                "{sent:?}"
+            );
+        }
+    }
 
     /// Static panels its own bridge serves open in several threads at once, or stay parked, each
     /// in a memory-only profile of its own; a panel at a stable origin, or not mounted yet

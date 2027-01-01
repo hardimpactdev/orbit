@@ -198,7 +198,7 @@ impl Resources for HubResources {
         project: i64,
     ) -> BoxFuture<'_, HostResult<GitHubContentsAccess>> {
         Box::pin(async move {
-            use crate::github::{Access, token};
+            use crate::github::{read_cache, token};
             outside_transaction()?;
             let repository = projects::get_project_by_id(project)
                 .await
@@ -212,19 +212,23 @@ impl Resources for HubResources {
                     )
                 })?;
             let api = self.state.github_api.as_ref();
-            let token = token::cached_repository_token(api, &repository, Access::Contents)
+            let unavailable = |error: crate::github::GitHubError| {
+                Refusal::new(
+                    502,
+                    "github.unavailable",
+                    format!("Could not get repository read access: {error}."),
+                )
+            };
+            let token = read_cache::resolve()
                 .await
-                .map_err(|error| {
-                    Refusal::new(
-                        502,
-                        "github.unavailable",
-                        format!("Could not get repository read access: {error}."),
-                    )
-                })?;
+                .map_err(unavailable)?
+                .token(api, &repository, read_cache::Permission::Contents)
+                .await
+                .map_err(unavailable)?;
             Ok(GitHubContentsAccess {
                 api: api.to_owned(),
-                repository: token.repository,
-                token: Secret::new(token.token),
+                repository: format!("{}/{}", repository.owner, repository.name),
+                token: Secret::new(token),
             })
         })
     }
@@ -544,6 +548,18 @@ impl Resources for HubResources {
         })
     }
 
+    fn sync_task_head(
+        &self,
+        id: i64,
+        delivered: Commit,
+        published: Commit,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::task_publish::sync_head(&self.state, id, delivered, published).await
+        })
+    }
+
     fn prepare_task_merge(
         &self,
         id: i64,
@@ -770,6 +786,34 @@ mod tests {
 
     use super::*;
     use crate::api::tests::{call, state};
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn github_contents_access_reuses_the_internal_read_grant(app: Application) {
+        use orbit_hub_test_support::github::{TEST_KEY, project, store_app};
+
+        store_app(TEST_KEY).await;
+        let shop = project("shop", "SHO", "a/shop", "github_app").await;
+        let host = app.resolve::<dyn Host>().await;
+        let http = laravel::http::client::fake()
+            .with(
+                "*/repos/a/shop/installation",
+                json!({"id": 5, "permissions": {"contents": "read"}}),
+            )
+            .with(
+                "*/app/installations/5/access_tokens",
+                json!({
+                    "token": "ghs_contents",
+                    "permissions": {"contents": "read"},
+                    "expires_at": (Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339(),
+                }),
+            )
+            .prevent_stray_requests();
+        for _ in 0..2 {
+            let access = host.github_contents_access(shop.id).await.unwrap();
+            assert_eq!(access.repository, "a/shop");
+        }
+        http.assert_sent_count(2);
+    }
 
     #[laravel::test(app = crate::app::testing)]
     async fn typed_mutations_share_http_admission_and_refusal_details(app: Application) {

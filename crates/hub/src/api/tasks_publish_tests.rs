@@ -776,7 +776,7 @@ async fn live_nats_tasks_publication_publishes_the_checked_draft_before_review()
                 .contains(&git.candidate)
         );
         assert_eq!(writes[1].1["variables"]["id"], "PR_fixture");
-        assert_eq!(writes[2].1["title"], "Fix checkout");
+        assert!(writes[2].1.get("title").is_none());
         assert!(
             writes[2].1["body"]
                 .as_str()

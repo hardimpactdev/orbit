@@ -186,6 +186,41 @@ async fn a_github_app_pull_request_without_a_task_needs_a_trusted_approval_of_it
 }
 
 #[tokio::test]
+async fn queue_reentry_needs_live_membership_even_after_an_enqueue_or_group_delivery() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        auto_merge_project(&s).await;
+        github.lock().unwrap().pulls.insert(76, standalone(76, owner()));
+        let enqueue = json!({"action": "enqueued", "pull_request":{"number":76,"head":{"sha":HEAD}}});
+        let mut group = json!({"merge_group":{"head_ref":"refs/heads/gh-readonly-queue/main/pr-76-0123",
+            "base_ref":"refs/heads/main", "head_sha":GROUP}});
+        for reason in ["MANUAL", "CI_FAILURE", "CI_TIMEOUT", "dequeued"] {
+            github.lock().unwrap().queued.clear();
+            if reason == "dequeued" {
+                group["action"] = json!("destroyed");
+                group["reason"] = json!("dequeued");
+                handled(&s, "merge_group", &group).await;
+            } else {
+                handled(&s, "pull_request", &dequeued(76, HEAD, reason)).await;
+            }
+            group["action"] = json!("checks_requested");
+            handled(&s, "pull_request", &enqueue).await;
+            handled(&s, "merge_group", &group).await;
+            assert_eq!(pull_state("dequeued_reason").await.as_deref(), Some(reason));
+            assert!(github.lock().unwrap().queued.is_empty());
+            github.lock().unwrap().queued.push(76);
+            handled(&s, "pull_request", &enqueue).await;
+            assert_eq!(pull_state("dequeued_sha").await, None);
+            assert_eq!(pull_state("dequeued_group_sha").await, None);
+            assert_eq!(github.lock().unwrap().queued, [76]);
+            assert!(enqueues(&github).is_empty());
+        }
+    }).await;
+}
+
+#[tokio::test]
 async fn dequeues_and_red_checks_hold_a_head_until_a_new_commit() {
     let github = MockGitHub::default();
     let app = merge_app(Arc::clone(&github));

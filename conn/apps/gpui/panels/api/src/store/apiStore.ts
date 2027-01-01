@@ -55,9 +55,13 @@ function createInitialBucket(): OwnerBucket {
   };
 }
 
+// `delivered` marks a context the host gave. The page starts on a placeholder without it, whose
+// owner key a delivered context may share.
+type PanelContext = ConnPanelContext & { readonly delivered?: true };
+
 interface ApiPanelState {
   readonly activeOwnerKey: string;
-  readonly context: ConnPanelContext;
+  readonly context: PanelContext;
   readonly bridge: ConnPanelBridgeConfig | null;
   readonly byOwner: Readonly<Record<string, OwnerBucket>>;
   readonly results: Readonly<Record<string, ApiResult>>;
@@ -115,7 +119,7 @@ export const useApiPanelStore = create<ApiPanelState>()((set) => ({
       const existing = state.byOwner[ownerKey];
       return {
         activeOwnerKey: ownerKey,
-        context: { ...context, ownerKey },
+        context: { ...context, ownerKey, delivered: true },
         byOwner: existing ? state.byOwner : { ...state.byOwner, [ownerKey]: createInitialBucket() },
       };
     }),

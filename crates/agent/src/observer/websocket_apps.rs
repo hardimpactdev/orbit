@@ -12,7 +12,8 @@ use serde::Serialize;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
-use crate::{Config, credentials, executor::roles::websocket};
+use crate::executor::{hub_switch::Broker, roles::websocket};
+use crate::{Config, credentials};
 
 #[derive(Default)]
 struct Registry {
@@ -192,7 +193,7 @@ fn track_connection(connection: &watch::Sender<(u64, bool)>, event: Event) {
 }
 
 async fn watch_registry(
-    config: &Config,
+    (config, broker): (&Config, &Broker),
     (uplink, connected): (&Uplink, &watch::Receiver<(u64, bool)>),
     seal: &SealKey,
     dir: &Path,
@@ -221,7 +222,7 @@ async fn watch_registry(
                     track_connection(&connection, event);
                 }
             })
-            .connect(&config.nats_url)
+            .connect(broker.url())
             .await?;
     watch_connection(
         &client,
@@ -341,8 +342,10 @@ pub(crate) fn withdraw(settings: &crate::executor::roles::Settings) -> anyhow::R
 }
 
 /// Keeps the Reverb registry current whenever this node serves the websocket role. `connected` is the connection of `uplink`.
+/// Over NATS it opens one of its own, to what `broker` has in effect then.
 pub(crate) async fn run(
     config: Config,
+    broker: Broker,
     uplink: Uplink,
     connected: watch::Receiver<(u64, bool)>,
     seal: Arc<SealKey>,
@@ -351,7 +354,7 @@ pub(crate) async fn run(
 ) {
     let dir = websocket::apps_dir(&config.roles);
     run_enabled(enabled, |enabled| {
-        let (config, dir) = (&config, Path::new(&dir));
+        let (config, dir) = ((&config, &broker), Path::new(&dir));
         let link = (&uplink, &connected);
         let seal = &seal;
         let ready = &ready;
@@ -614,9 +617,10 @@ mod tests {
         let (ready, readiness) = watch::channel(false);
         let (uplink, connected) = (line.uplink(), line.connection());
         let folder = dir.path().to_owned();
+        let active = Broker::new(&config.nats_url);
         let watcher = tokio::spawn(async move {
             run_enabled(enable, |enabled| {
-                let (config, folder, seal, ready) = (&config, &folder, &seal, &ready);
+                let (config, folder, seal, ready) = ((&config, &active), &folder, &seal, &ready);
                 let link = (&uplink, &connected);
                 async move {
                     let _reset = ResetReady(ready);

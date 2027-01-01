@@ -114,6 +114,9 @@ impl Client {
                 detail["autoMergeMethod"] = json!(method);
             }
         }
+        if let Some(queued) = raw.get("isInMergeQueue").and_then(Value::as_bool) {
+            detail["inMergeQueue"] = json!(queued);
+        }
         if let Some(removal) = nodes(raw.get("mergeQueueRemovals").unwrap_or(&Value::Null))
             .last()
             .filter(|r| r.get("id").is_some())

@@ -362,6 +362,6 @@ export function operationFact(op: any) {
   };
 }
 
-export function ruleFact({ id, label, port, protocol, action, source, status, drift }: any) {
-  return { id, label, port, protocol, action, source, status, drift };
+export function ruleFact({ id, label, port, protocol, action, source, status, waiting, drift }: any) {
+  return { id, label, port, protocol, action, source, status, waiting, drift };
 }

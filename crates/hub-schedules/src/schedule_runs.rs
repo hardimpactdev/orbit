@@ -8,6 +8,8 @@
 //! as `scheduled`. The end of a run started by hand adds none: `project:schedule:run` recorded it, and its `schedule.run`
 //! Operation ends it. Nor does a report without a start and what started it, from an agent or a service that does not
 //! record them yet.
+//!
+//! Every run counts once in the event counters ([`orbit_hub_core::db::counters`]), whatever started it.
 
 use axum::body::Bytes;
 use chrono::Utc;
@@ -19,7 +21,7 @@ use orbit_proto::{
 
 use crate::{
     AppState,
-    db::{instances as idb, schedules as sdb},
+    db::{counters, instances as idb, schedules as sdb},
 };
 
 pub async fn run(state: AppState) -> anyhow::Result<()> {
@@ -110,13 +112,16 @@ async fn record(node: &str, run: &ScheduleRun) -> laravel::Result<()> {
         timer_state: run.timer_state.map(|state| state.as_str().to_owned()),
     };
     sdb::record_run(&s.id, &last, Utc::now()).await?;
+    // Also a run older than the last one: runs kept while the Hub was away can arrive in any order.
+    if s.status != sdb::status::REMOVING {
+        counters::count_reported_run(&s.id, run).await?;
+    }
     let (Some(started_at), Some(ScheduleRunTrigger::Timer)) = (run.started_at, run.trigger) else {
         return Ok(());
     };
     if s.status == sdb::status::REMOVING {
         return Ok(());
     }
-    // Also a run older than the last one: runs kept while the Hub was away can arrive in any order.
     let succeeded = run.status == ScheduleRunStatus::Success;
     sdb::record_timer_run(&s, started_at, run.finished_at, succeeded, &summary(run)).await
 }
@@ -287,13 +292,8 @@ mod tests {
         assert!(!answer("n1", b"{}").await.ok);
     }
 
-    /// The timer runs of a linked Schedule join its Project schedule's history once each, in any order, with their start and
-    /// end. A run by hand keeps the one row its request made, however its report arrives, and a Schedule of the Instance's
-    /// own adds none. Every report moves the Schedule's last run.
-    #[laravel::test(app = crate::app::testing)]
-    async fn timer_runs_of_a_linked_schedule_join_the_project_history_once() {
-        use ScheduleRunTrigger::{Manual, Timer};
-        let own = schedule().await;
+    /// A `command` Project schedule, and the Schedule recorded from it on the Instance of `own`.
+    async fn linked_to(own: &sdb::Schedule) -> (sdb::ProjectSchedule, sdb::Schedule) {
         let i = idb::get(own.instance_id.unwrap()).await.unwrap().unwrap();
         let definition = sdb::ProjectSchedule {
             id: uuid::Uuid::new_v4().to_string(),
@@ -320,6 +320,17 @@ mod tests {
             ..own.clone()
         };
         sdb::save(&linked).await.unwrap();
+        (definition, linked)
+    }
+
+    /// The timer runs of a linked Schedule join its Project schedule's history once each, in any order, with their start and
+    /// end. A run by hand keeps the one row its request made, however its report arrives, and a Schedule of the Instance's
+    /// own adds none. Every report moves the Schedule's last run.
+    #[laravel::test(app = crate::app::testing)]
+    async fn timer_runs_of_a_linked_schedule_join_the_project_history_once() {
+        use ScheduleRunTrigger::{Manual, Timer};
+        let own = schedule().await;
+        let (definition, linked) = linked_to(&own).await;
         let at = 1_765_000_000;
         let time = |at| DateTime::from_timestamp(at, 0).unwrap();
         let manual = sdb::ProjectScheduleRun {
@@ -387,7 +398,7 @@ mod tests {
         // The Schedule keeps the newest end of any run, the Project schedule that of its own history.
         let last = sdb::get(&linked.id).await.unwrap().unwrap().last_run;
         assert_eq!(last.last_run_at, Some(time(at + 430)));
-        let shown = sdb::get_project_schedule(i.project_id, "report")
+        let shown = sdb::get_project_schedule(definition.project_id, "report")
             .await
             .unwrap()
             .unwrap()
@@ -396,6 +407,10 @@ mod tests {
         assert_eq!(shown.last_run_status.as_deref(), Some("failed"));
         let own = sdb::get(&own.id).await.unwrap().unwrap().last_run;
         assert_eq!(own.last_run_at, Some(time(at + 90)));
+
+        // All of them count for the Schedule the node named, and none for the Project schedule.
+        assert_eq!(counted(&linked.id).await, (results(3, 2), 4, 680_000));
+        assert_eq!(counted(&definition.id).await.0, results(0, 0));
 
         // A Schedule being removed takes no run here either.
         sdb::set_state(&linked.id, sdb::status::REMOVING, None, Utc::now())
@@ -406,6 +421,134 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after, runs);
+    }
+
+    /// What the event counters hold of `schedule`: its runs by status, and how many had a duration with their sum.
+    async fn counted(schedule: &str) -> (Vec<(String, u64)>, u64, u64) {
+        let all = counters::read().await.unwrap();
+        let runs = all.schedule_runs.into_iter();
+        let runs = runs.filter(|one| one.labels[0] == schedule && one.value > 0);
+        let runs = runs.map(|one| (one.labels[1].clone(), one.value)).collect();
+        let mut durations = all.schedule_durations.iter();
+        let own = durations.find(|one| one.labels[0] == schedule);
+        let (observed, sum) =
+            own.map_or((0, 0), |one| (*one.cumulative.last().unwrap(), one.sum_ms));
+        (runs, observed, sum)
+    }
+
+    fn results(succeeded: u64, failed: u64) -> Vec<(String, u64)> {
+        let all = [("failed", failed), ("succeeded", succeeded)];
+        let all = all.into_iter().filter(|(_, count)| *count > 0);
+        all.map(|(status, count)| (status.to_owned(), count))
+            .collect()
+    }
+
+    /// Runs by the timer and by hand count once each with their result and time, in whatever order and however often the
+    /// node reports them. One without a known start has no time.
+    #[laravel::test(app = crate::app::testing)]
+    async fn every_reported_run_counts_once_in_any_order() {
+        use ScheduleRunTrigger::{Manual, Timer};
+        let s = schedule().await;
+        let at = 1_765_000_000;
+        let reports = [
+            run(&s, Some((Timer, at)), at + 60, Some(0)),
+            // Older than the last run, which alone the Schedule keeps.
+            run(&s, Some((Timer, at - 100)), at - 90, Some(2)),
+            // By hand, and it ended in the same second as the first.
+            run(&s, Some((Manual, at + 30)), at + 60, Some(0)),
+            run(&s, None, at - 600, Some(0)),
+        ];
+        for _ in 0..2 {
+            for report in &reports {
+                let report = serde_json::to_vec(report).unwrap();
+                assert!(answer("n1", &report).await.ok);
+                // A node that does not host it counts nothing.
+                assert!(answer("n2", &report).await.ok);
+            }
+        }
+        assert_eq!(counted(&s.id).await, (results(3, 1), 3, 100_000));
+
+        // What the Hub remembers is a week. An end from before that is in doubt, so it does not count.
+        let week = counters::REPORTS_KEPT.num_seconds();
+        let newest = run(&s, Some((Timer, at + week)), at + week, Some(0));
+        for (report, counts) in [
+            (&newest, 4),
+            (&reports[1], 4),
+            (&reports[0], 4),
+            (&run(&s, None, at + 1, Some(0)), 5),
+        ] {
+            let report = serde_json::to_vec(report).unwrap();
+            assert!(answer("n1", &report).await.ok);
+            assert_eq!(counted(&s.id).await.0, results(counts, 1));
+        }
+        let kept =
+            crate::db::sql("SELECT count(*) FROM counted_schedule_runs WHERE finished_at < ?1");
+        let kept = kept.unwrap().bind(at * 1000).scalar::<i64>();
+        assert_eq!(kept.await.unwrap(), Some(0));
+
+        // A Schedule being removed takes no run, and its series stay.
+        sdb::set_state(&s.id, sdb::status::REMOVING, None, Utc::now())
+            .await
+            .unwrap();
+        let late = run(&s, None, at + week + 60, Some(0));
+        let late = serde_json::to_vec(&late).unwrap();
+        assert!(answer("n1", &late).await.ok);
+        sdb::delete(&s.id).await.unwrap();
+        assert_eq!(counted(&s.id).await.0, results(5, 1));
+        let kept = crate::db::sql("SELECT count(*) FROM counted_schedule_runs");
+        let kept = kept.unwrap().scalar::<i64>();
+        assert_eq!(kept.await.unwrap(), Some(0));
+    }
+
+    /// The limit of what the Hub remembers: of a node that was away for more than a week and reports a newer run first, the
+    /// older one is recorded in the Project schedule's history, and is not counted.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_run_reported_a_week_after_a_newer_one_is_in_the_history_and_not_counted() {
+        use ScheduleRunTrigger::Timer;
+        let (definition, s) = linked_to(&schedule().await).await;
+        let at = 1_765_000_000;
+        let week = counters::REPORTS_KEPT.num_seconds();
+        let newer = run(&s, Some((Timer, at)), at + 60, Some(0));
+        let oldest_counted = run(&s, Some((Timer, at - week)), at + 60 - week, Some(0));
+        let too_old = run(&s, Some((Timer, at - week - 60)), at + 59 - week, Some(2));
+        for _ in 0..2 {
+            for report in [&newer, &oldest_counted, &too_old] {
+                let report = serde_json::to_vec(report).unwrap();
+                assert!(answer("n1", &report).await.ok);
+            }
+        }
+        assert_eq!(counted(&s.id).await, (results(2, 0), 2, 120_000));
+        let runs = sdb::list_project_schedule_runs(&definition.id, None, 10)
+            .await
+            .unwrap();
+        let ended: Vec<_> = runs
+            .iter()
+            .map(|run| (run.finished_at, run.status.as_str()))
+            .collect();
+        let expected = [
+            (Some(newer.finished_at), "succeeded"),
+            (Some(oldest_counted.finished_at), "succeeded"),
+            (Some(too_old.finished_at), "failed"),
+        ];
+        assert_eq!(ended, expected);
+    }
+
+    /// The Hub answers `ok: false` when it cannot count a run, records nothing, and counts it when it comes again.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_report_that_cannot_be_counted_is_not_recorded_and_counts_later() {
+        let s = schedule().await;
+        let report = report(&s, 1_765_000_000, Some(0));
+        let refuse =
+            "CREATE TRIGGER refused BEFORE INSERT ON counters WHEN NEW.series = 'schedule_runs'
+             BEGIN SELECT RAISE(ABORT, 'full'); END";
+        let statement = async |sql| crate::db::sql(sql).unwrap().statement().await.unwrap();
+        statement(refuse).await;
+        assert!(!answer("n1", &report).await.ok);
+        let last = sdb::get(&s.id).await.unwrap().unwrap().last_run;
+        assert_eq!(last, sdb::LastRun::default());
+        statement("DROP TRIGGER refused").await;
+        assert!(answer("n1", &report).await.ok);
+        assert_eq!(counted(&s.id).await, (results(1, 0), 0, 0));
     }
 
     #[laravel::test(app = crate::app::testing)]

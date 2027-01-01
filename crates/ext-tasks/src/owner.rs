@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use orbit_extension::{Host, HostResult, Refusal};
 use serde::Serialize;
@@ -283,15 +283,16 @@ async fn resume_waiting(host: Arc<dyn Host>, drained: Option<Platform>) -> HostR
     let mut linux = false;
     for (id, mac) in store::requested_wakes().await? {
         let platform = if mac { Platform::Mac } else { Platform::Linux };
+        let waiting_busy = store::wake_waiting_code(id).await?.as_deref() == Some(BUSY);
         // The end of a wake that runs decides about its own request.
         if drained == Some(platform)
-            || (mac && wake::refused(id).await)
+            || (mac && !waiting_busy && wake::refused(id).await)
             || wake::running(&*host, id).await?.is_some()
         {
             continue;
         }
         if let Some(task) = store::get(id).await?
-            && task.owner.is_some()
+            && (task.owner.is_some() || waiting_busy)
             && holder(&task, Asks::Wake).await?.is_none()
         {
             if mac {
@@ -350,11 +351,27 @@ async fn free(task: i64) -> HostResult<bool> {
     })
 }
 
-/// After a task's owner changed: a start that waited for the old owner's slot is looked at again.
-pub(crate) async fn changed_after_commit() -> HostResult<()> {
+/// After `task`'s owner changed in the caller's transaction: if the new owner already holds another slot, a requested
+/// wake waits for that owner instead of holding a Linux node reservation; after commit, the Linux queue wakes when a
+/// reservation was released, and waiting wakes and starts whose owner holds no slot are looked at again.
+pub(crate) async fn changed(task: &Row, now: DateTime<Utc>) -> HostResult<()> {
+    let reopen_linux = if store::wake_requested(task.id).await?
+        && store::teardown(task.id).await?.is_none()
+        && let Some(holder) = holder(task, Asks::Wake).await?
+    {
+        let released = store::wake_waiting_code(task.id).await?.as_deref()
+            == Some(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED);
+        store::defer_wake(task.id, BUSY, &busy(holder).message, now).await?;
+        released
+    } else {
+        false
+    };
     laravel::db::after_commit(move || async move {
         if let Ok(host) = laravel::resolve::<dyn Host>().await {
             let host: Arc<dyn Host> = host.into();
+            if reopen_linux {
+                crate::queue::wake_linux(&host).await;
+            }
             if let Err(error) = resume_free(&host).await {
                 tracing::warn!(
                     code = error.code,

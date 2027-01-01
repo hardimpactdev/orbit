@@ -2006,6 +2006,51 @@ fn logs_app() -> Application {
     })
 }
 
+#[laravel::test(app = logs_app)]
+async fn logs_refuse_mac_vms_before_checking_for_a_container(app: Application) {
+    let s = state(&app).await;
+    dev_node("dev", "10.9.0.5", true).await;
+    let id = instance_on("dev", "shop", "laravel-app", "creating").await;
+    db::sql("UPDATE instances SET container = NULL WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
+    let check = async |expected: &str| {
+        for follow in [false, true] {
+            let (status, res) = call(
+                &s,
+                Method::GET,
+                &format!("/api/v1/instances/{id}/logs?follow={follow}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{res}");
+            assert_eq!(code(&res), expected, "{res}");
+        }
+    };
+    check("instance.lifecycle_conflict").await;
+    idb::set_vm_template(id, "mac-base").await.unwrap();
+    check("instance.logs_unsupported").await;
+    let id = instance_on("dev", "tools", "laravel-app", "active").await;
+    db::sql("UPDATE nodes SET platform = 'macos' WHERE name = 'dev'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let (status, res) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/instances/{id}/logs"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&res), "instance.logs_unsupported");
+    assert!(s.bus.agent().unwrap().runs().is_empty());
+}
+
 /// A deployed production Instance's log is read from its live release: the agent learns the flavor, so it does not
 /// look for a development container.
 #[laravel::test(app = logs_app)]

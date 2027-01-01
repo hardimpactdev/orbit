@@ -291,8 +291,11 @@ async fn edit_pull(
         let mut open = pulls.open.lock().unwrap();
         let pull = open.iter_mut().find(|pull| pull["number"] == number);
         let pull = pull.unwrap();
-        pull["title"] = body["title"].clone();
-        pull["body"] = body["body"].clone();
+        for field in ["title", "body"] {
+            if let Some(value) = body.get(field) {
+                pull[field] = value.clone();
+            }
+        }
         pull.clone()
     };
     pulls.writes.lock().unwrap().push(("edit", body));
@@ -728,7 +731,7 @@ async fn a_crash_in_the_middle_never_opens_a_second_pull_request() {
             assert_published(&ended(&id).await, &head, 7).await;
             assert_eq!(fixture.pulls.written(), ["open", "edit"]);
             let edited = fixture.pulls.writes.lock().unwrap()[1].1.clone();
-            assert_eq!(edited, json!({"title": "New", "body": "New text"}));
+            assert_eq!(edited, json!({"body": "New text"}));
 
             // After the pull request was opened, during the last try there is.
             let (id, _, head) = fixture.worked(&s, "opened").await;

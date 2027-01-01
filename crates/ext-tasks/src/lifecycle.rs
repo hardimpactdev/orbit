@@ -152,12 +152,10 @@ pub(crate) fn judge_start(
         return crate::brief::assert_leaves_backlog(&task.brief, task.objectives.as_deref(), check);
     }
     if (matches!(status, TaskStatus::Running | TaskStatus::Reviewing) && instance.is_some())
-        // A step whose task instance could not be woken: the start wakes it again and resumes the step.
-        || (status == TaskStatus::WaitingForReview && instance.is_some() && wake::flagged(task))
-        // Hosted CI Orbit could not attribute: the start gives it to the implementer.
+        // Resume a failed wake, probe an offline turn, or give unattributed hosted CI to the implementer.
         || (status == TaskStatus::WaitingForReview
             && instance.is_some()
-            && crate::pulls::asked(task))
+            && (wake::flagged(task) || task.node_offline() || crate::pulls::asked(task)))
     {
         return Ok(());
     }
@@ -498,6 +496,8 @@ pub(crate) async fn start(
     if instance.is_none() {
         admit_start(&*host, &task, StartAdmission::Start).await?;
     }
+    // Keep any suppressed failure silent until this start hands off to a durable wait, wake, retry or stop.
+    let recovery = crate::deliveries::recovering(id).await;
     // The manual resume verb takes over from any automatic retry, with a fresh budget for a failure that follows.
     crate::retries::clear(id).await?;
     // Only a start request that ended is replaced: one that still waits keeps its failed node excluded.
@@ -505,13 +505,13 @@ pub(crate) async fn start(
         failover::clear(id).await?;
     }
     let worker = Arc::clone(&host);
-    host.start_operation_with_input(
-        PROVISION,
-        crate::operation_input(id),
-        lock,
-        Box::pin(async move {
-            OperationOutput::new(
-                attempt(
+    let result = host
+        .start_operation_with_input(
+            PROVISION,
+            crate::operation_input(id),
+            lock,
+            Box::pin(async move {
+                let outcome = attempt(
                     &worker,
                     id,
                     task.created_at,
@@ -519,11 +519,29 @@ pub(crate) async fn start(
                     Trigger::Requested,
                     None,
                 )
-                .await?,
-            )
-        }),
-    )
-    .await
+                .await;
+                drop(recovery);
+                if let Err(error) = tasks::transaction(crate::deliveries::observe(id)).await {
+                    tracing::warn!(
+                        task = id,
+                        code = error.code,
+                        "Could not observe task after start"
+                    );
+                }
+                OperationOutput::new(outcome?)
+            }),
+        )
+        .await;
+    if result.is_err()
+        && let Err(error) = tasks::transaction(crate::deliveries::observe(id)).await
+    {
+        tracing::warn!(
+            task = id,
+            code = error.code,
+            "Could not observe task after start refusal"
+        );
+    }
+    result
 }
 
 pub(crate) async fn turn(
@@ -1250,7 +1268,9 @@ async fn turn_failed(
     trigger: Trigger,
     error: &Refusal,
 ) -> HostResult<()> {
-    if trigger == Trigger::Requested {
+    if trigger == Trigger::Requested
+        || matches!(error.code, "tasks.node_offline" | "tasks.instance_waking")
+    {
         return Ok(());
     }
     fenced(id, attempt, async {
@@ -2813,22 +2833,45 @@ pub(crate) async fn end(
     end.check(&task)?;
     if matches!(end, End::Complete) {
         crate::merged::confirm(&host, &task).await?;
+    }
+    let recovery = crate::deliveries::recovering(id).await;
+    if matches!(end, End::Complete) {
         crate::retries::clear(id).await?;
     }
     let worker = Arc::clone(&host);
-    host.start_operation_with_input(
-        end.kind(),
-        input.operation_input(id),
-        lock,
-        Box::pin(async move {
-            run(&worker, id, end, input.check(), Asked::Request).await?;
-            if input.force {
-                tracing::warn!(task = id, "A forced end skipped the unsaved-work check");
-            }
-            crate::recovery::output(id, input.force.then_some(teardown::FORCED)).await
-        }),
-    )
-    .await
+    let result = host
+        .start_operation_with_input(
+            end.kind(),
+            input.operation_input(id),
+            lock,
+            Box::pin(async move {
+                let ended = run(&worker, id, end, input.check(), Asked::Request).await;
+                drop(recovery);
+                if let Err(error) = tasks::transaction(crate::deliveries::observe(id)).await {
+                    tracing::warn!(
+                        task = id,
+                        code = error.code,
+                        "Could not observe task after end"
+                    );
+                }
+                ended?;
+                if input.force {
+                    tracing::warn!(task = id, "A forced end skipped the unsaved-work check");
+                }
+                crate::recovery::output(id, input.force.then_some(teardown::FORCED)).await
+            }),
+        )
+        .await;
+    if result.is_err()
+        && let Err(error) = tasks::transaction(crate::deliveries::observe(id)).await
+    {
+        tracing::warn!(
+            task = id,
+            code = error.code,
+            "Could not observe task after end refusal"
+        );
+    }
+    result
 }
 
 /// The Operation of `task:cancel`, and of a cancel its safety wake resumes. Every end of a merged task runs as

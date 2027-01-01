@@ -38,14 +38,17 @@ pub(crate) fn next_runs_on_failed_provider(
         let message_id = next["userMessageId"].as_str().unwrap_or_default();
         let message = tx.entity(thread_id, "messages", message_id)?;
         // Only a pull request wake needs the thread's history.
-        let stale = match message.filter(crate::pull_requests::is_watch_wake) {
-            Some(message) => crate::pull_requests::stale_wake(
-                &thread,
-                &tx.entities(thread_id, "messages")?,
-                &message,
-            ),
-            None => false,
-        };
+        let stale = message
+            .as_ref()
+            .is_some_and(|m| super::queue::stale_continuation(m, &thread))
+            || match message.filter(crate::pull_requests::is_watch_wake) {
+                Some(message) => crate::pull_requests::stale_wake(
+                    &thread,
+                    &tx.entities(thread_id, "messages")?,
+                    &message,
+                ),
+                None => false,
+            };
         if !stale && !crate::orbit_tasks::stale_wake(tx, thread_id, message_id)? {
             break next;
         }
@@ -107,12 +110,12 @@ pub(crate) fn failure_holds_queue(failure: &Value) -> bool {
     )
 }
 
-/// A steer can be declined after the queue was held. Only the last executed run can
-/// still impose its failure hold, and only on work returning to its provider.
+/// A declined steer or a wake can arrive after the queue was held. Only the last
+/// executed run can still impose its failure hold on work returning to its provider.
 pub(super) fn failed_run_holds_follow_up(
     tx: &Tx<'_>,
     thread_id: &str,
-    source: &str,
+    source: Option<&str>,
     instance: &str,
 ) -> StoreResult<bool> {
     if active_run(tx, thread_id)?.is_some() {
@@ -121,7 +124,7 @@ pub(super) fn failed_run_holds_follow_up(
     let Some(run) = latest_executed_run(tx, thread_id)? else {
         return Ok(false);
     };
-    Ok(run["id"] == source
+    Ok(source.is_none_or(|id| run["id"] == id)
         && run["providerInstanceId"] == instance
         && crate::shell::latest_root_failure(tx, thread_id, Some(&run))?
             .as_ref()
@@ -287,7 +290,10 @@ pub(super) fn start_next_queued_as(
         // So is a question wake whose question or task moved on (`cancelStaleQuestionWakes`),
         // and an annotation run queued before annotations became claims: its saved prompt may
         // name pins that are gone or claimed since.
-        let stale = is_legacy_annotation_run(&run)
+        let stale = message
+            .as_ref()
+            .is_some_and(|m| super::queue::stale_continuation(m, &thread))
+            || is_legacy_annotation_run(&run)
             || crate::orbit_tasks::stale_wake(tx, thread_id, message_id)?
             || match &message {
                 Some(message) => crate::families::stale_question_wake(tx, thread_id, message)?,
@@ -300,24 +306,12 @@ pub(super) fn start_next_queued_as(
             }
             continue;
         }
-        let Some(message) = message.filter(|m| m["notification"]["source"]["kind"] == "monitor")
-        else {
-            break run;
-        };
-        let messages = tx.entities(thread_id, "messages")?;
-        if crate::pull_requests::stale_wake(&thread, &messages, &message) {
+        if let Some(message) = message
+            && crate::pull_requests::for_delivery(tx, thread_id, message)?.is_none()
+        {
             finish_run(tx, thread_id, &run_id, "cancelled", None)?;
             only = None;
             continue;
-        }
-        if let Some(mut current) = crate::pull_requests::current_wake(&thread, &messages, &message)
-        {
-            current["updatedAt"] = json!(tx.now());
-            let mut write = Draft::new(thread_id, "message.updated", current).run(Some(&run_id));
-            if let Some(root) = run["rootNodeId"].as_str() {
-                write = write.node(Some(root));
-            }
-            tx.append(write)?;
         }
         break run;
     };

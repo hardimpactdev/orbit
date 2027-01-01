@@ -425,7 +425,7 @@ fn current_thread_runtime() -> tokio::runtime::Builder {
 /// The startup warning for a glibc build, given the value of `MALLOC_ARENA_MAX`. glibc gives
 /// threads up to 8 x CPU arenas of 64 MiB each and does not trim them, so blocking threads
 /// can hold gigabytes. `None` when the variable sets a limit.
-#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 fn glibc_arena_warning(env_val: Option<&str>) -> Option<&'static str> {
     match env_val {
         Some(value) if !value.trim().is_empty() => None,

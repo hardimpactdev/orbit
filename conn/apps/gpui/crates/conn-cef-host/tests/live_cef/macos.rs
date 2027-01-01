@@ -15,6 +15,7 @@
     reason = "the scenarios panic as assertions"
 )]
 
+use conn_cef_host::chromium::{SLOW_TEARDOWN, TEARDOWN_LIMIT};
 use conn_web::ipc::PeerRequirement;
 use conn_web::proxy::{HostProxy, PageHandle, PageRequest, ProxyError};
 use conn_web_proto::{
@@ -45,6 +46,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a host may take to shut Chromium down before its launcher kills it. A busy runner needs more than the app's
 /// `DEFAULT_SHUTDOWN_GRACE`, whose kill `conn-web`'s `host_session` test covers.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a host that leaves on its own may take to exit. Chromium's teardown takes as long as the machine is busy; a
+/// hung one ends itself, abnormally, at the host's own limit, so this only has to outlast that.
+const LEAVE_TIMEOUT: Duration = TEARDOWN_LIMIT.saturating_add(Duration::from_secs(10));
 /// How long one page event may take.
 const EVENT_TIMEOUT: Duration = Duration::from_secs(20);
 /// `ExecuteJs` timeout.
@@ -536,7 +540,7 @@ impl Session {
 
     fn shutdown(mut self) -> bool {
         let _ = self.proxy.shutdown_host();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + LEAVE_TIMEOUT;
         while Instant::now() < deadline {
             if let Ok(Some(status)) = self.daemon.try_wait() {
                 if !status.success() {
@@ -5981,6 +5985,7 @@ fn a_host_session_child_streams_snapshots_and_is_reaped(session: &mut Session) {
 struct LiveHost {
     child: Child,
     dir: PathBuf,
+    profile: PathBuf,
 }
 
 impl LiveHost {
@@ -6025,34 +6030,76 @@ impl LiveHost {
         Self {
             child,
             dir: dir.to_path_buf(),
+            profile: profile.to_path_buf(),
         }
     }
 
-    fn running(&mut self) -> bool {
-        self.child.try_wait().expect("try_wait").is_none()
+    /// This host's lifecycle lines: a predecessor on the same directory wrote to the same file.
+    fn log(&self) -> String {
+        let log = std::fs::read_to_string(self.dir.join("host.log")).expect("host.log");
+        let own = format!(" starting pid={} ", self.child.id());
+        let start = log.find(&own).expect("this host's first line");
+        log[start..].to_owned()
     }
 
-    /// Waits at most `limit` for the host to exit on its own; how long it took.
-    fn wait_exit(&mut self, limit: Duration) -> (std::process::ExitStatus, Duration) {
-        let started = Instant::now();
+    /// The host's `exiting` line, once it decided to leave: why, and with how many pages and
+    /// clients. The teardown that follows is not part of it.
+    fn exiting(&self) -> Option<String> {
+        let log = self.log();
+        let (_, line) = log.split_once(" exiting ")?;
+        line.split_once('\n').map(|(line, _)| line.to_owned())
+    }
+
+    /// Whether the host still serves: a host that only tears Chromium down does not.
+    fn serving(&mut self) -> bool {
+        self.exiting().is_none() && self.child.try_wait().expect("try_wait").is_none()
+    }
+
+    /// Waits at most `limit` for the host to decide to leave; its `exiting` line.
+    fn wait_exiting(&self, limit: Duration, why: &str) -> String {
+        let deadline = Instant::now() + limit;
         loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                return (status, started.elapsed());
+            if let Some(line) = self.exiting() {
+                return line;
             }
             assert!(
-                started.elapsed() < limit,
-                "the host did not exit in {limit:?}"
+                Instant::now() < deadline,
+                "{why}: the host did not decide to leave in {limit:?}\n{}",
+                host_log_tail(&self.dir)
             );
             std::thread::sleep(Duration::from_millis(10));
         }
     }
 
-    /// Asserts the host left as it should: status 0, socket gone, lock free.
-    fn assert_clean_exit(&mut self, limit: Duration, why: &str) -> Duration {
-        let (status, took) = self.wait_exit(limit);
+    /// Waits for the host to exit on its own.
+    fn wait_exit(&mut self) -> std::process::ExitStatus {
+        let deadline = Instant::now() + LEAVE_TIMEOUT;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("try_wait") {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the host did not exit in {LEAVE_TIMEOUT:?}\n{}",
+                host_log_tail(&self.dir)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Asserts the host leaves as it should: status 0, Chromium's teardown complete, socket gone,
+    /// lock and profile free.
+    fn assert_clean_exit(&mut self, why: &str) {
+        let status = self.wait_exit();
         assert!(
             status.success(),
             "{why}: a clean exit: {status}\n{}",
+            host_log_tail(&self.dir)
+        );
+        assert!(
+            self.log()
+                .ends_with(" cef_shutdown_end profile_locked=false\n"),
+            "{why}: the teardown completed\n{}",
             host_log_tail(&self.dir)
         );
         assert!(
@@ -6063,7 +6110,7 @@ impl LiveHost {
             !conn_web::ipc::host_lock_is_held(&self.dir).expect("probe"),
             "{why}: lock released"
         );
-        took
+        assert!(!profile_locked(&self.profile), "{why}: profile freed");
     }
 }
 
@@ -6147,7 +6194,7 @@ fn a_shut_down_host_frees_its_profile_before_its_lock_and_keeps_cookies(session:
     proxy.shutdown_host().expect("ShutdownHost");
     let mut violations = Vec::new();
     let mut samples = 0u32;
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + LEAVE_TIMEOUT;
     while conn_web::ipc::host_lock_is_held(&dir).expect("probe") {
         assert!(
             Instant::now() < deadline,
@@ -6168,7 +6215,7 @@ fn a_shut_down_host_frees_its_profile_before_its_lock_and_keeps_cookies(session:
     // exiting: it starts, and the cookie written by the first host's clean shutdown is there.
     let mut second = LiveHost::start(&dir, &profile, &[]);
     // The successor owns the socket and lock now; the first only has to exit cleanly.
-    let (status, _) = first.wait_exit(Duration::from_secs(20));
+    let status = first.wait_exit();
     assert!(
         status.success(),
         "the first host: a clean exit: {status}\n{}",
@@ -6186,8 +6233,7 @@ fn a_shut_down_host_frees_its_profile_before_its_lock_and_keeps_cookies(session:
     assert_no_native_windows(&page, "the successor");
     drop(page);
     proxy.shutdown_host().expect("ShutdownHost");
-    second.assert_clean_exit(Duration::from_secs(20), "the successor");
-    assert!(!profile_locked(&profile), "the successor freed the profile");
+    second.assert_clean_exit("the successor");
 }
 
 fn the_disconnect_grace_keeps_pages_for_a_returning_client_then_exits(session: &mut Session) {
@@ -6200,15 +6246,10 @@ fn the_disconnect_grace_keeps_pages_for_a_returning_client_then_exits(session: &
         &root.join("grace-lonely-profile"),
         &["--disconnect-grace-ms", "1500", "--idle-exit-ms", "0"],
     );
-    let took = lonely.assert_clean_exit(Duration::from_secs(20), "no client");
-    assert!(
-        took < Duration::from_secs(10),
-        "soon after the grace: {took:?}"
-    );
-    assert!(
-        !profile_locked(&root.join("grace-lonely-profile")),
-        "profile freed"
-    );
+    // Soon after the grace.
+    let line = lonely.wait_exiting(Duration::from_secs(10), "no client");
+    assert_eq!(line, "reason=orphaned pages=0 clients=0", "no client");
+    lonely.assert_clean_exit("no client");
 
     // A client comes and goes; one that returns within the grace finds its page.
     let dir = root.join("grace-ns");
@@ -6224,73 +6265,102 @@ fn the_disconnect_grace_keeps_pages_for_a_returning_client_then_exits(session: &
     drop(page);
     drop(proxy);
     std::thread::sleep(Duration::from_millis(800));
-    assert!(host.running(), "within the grace");
+    assert!(host.serving(), "within the grace");
     let proxy = connect(&dir);
     let page = proxy
         .attach(id, Role::Controller)
         .expect("the page waited for its client");
     std::thread::sleep(Duration::from_millis(2500));
-    assert!(host.running(), "the returning client cancelled the grace");
+    assert!(host.serving(), "the returning client cancelled the grace");
     assert_eq!(
         page.snapshot().expect("snapshot").url,
         url,
         "the page lives on"
     );
     // The client leaves for good: the host closes the page and exits cleanly.
+    let left = Instant::now();
     drop(page);
     drop(proxy);
-    let took = host.assert_clean_exit(Duration::from_secs(20), "grace expired");
+    let line = host.wait_exiting(EVENT_TIMEOUT, "grace expired");
+    let took = left.elapsed();
+    assert_eq!(line, "reason=orphaned pages=1 clients=0", "grace expired");
     assert!(
-        took >= Duration::from_millis(1500),
+        took >= Duration::from_millis(2000),
         "not before the grace: {took:?}"
     );
+    host.assert_clean_exit("grace expired");
 }
 
+/// The idle exit is timed up to the host's goodbye, which it sends before it tears Chromium down.
+/// The teardown itself is held past Chromium's 10 second watchdog and past the disconnect grace:
+/// however slow the machine makes it, it says nothing about the timer and still ends cleanly.
 fn the_idle_exit_waits_while_disconnected_and_fires_at_zero_views(session: &mut Session) {
+    const GRACE: Duration = Duration::from_secs(8);
+    const IDLE: Duration = Duration::from_millis(800);
     let root = session.root();
     let dir = root.join("idle-ns");
     let url = format!("{}/plain?idle", session.site_a);
     let mut host = LiveHost::start(
         &dir,
         &root.join("idle-profile"),
-        &["--disconnect-grace-ms", "8000", "--idle-exit-ms", "800"],
+        &[
+            "--disconnect-grace-ms",
+            &GRACE.as_millis().to_string(),
+            "--idle-exit-ms",
+            &IDLE.as_millis().to_string(),
+        ],
     );
     // No client and no view: only the grace runs.
     std::thread::sleep(Duration::from_millis(2000));
     assert!(
-        host.running(),
+        host.serving(),
         "the idle exit waits while nobody is connected"
     );
     let proxy = connect(&dir);
     let (page, _) = open_page(&proxy, &url);
     assert_no_native_windows(&page, "the idle host");
     std::thread::sleep(Duration::from_millis(1600));
-    assert!(host.running(), "a view keeps the host");
+    assert!(host.serving(), "a view keeps the host");
+    hook(&page, "ConnHost.slowTeardown");
     // The last view closes: a connected client and zero views.
     let id = page.id();
+    let closing = Instant::now();
     page.close().expect("close the last view");
     wait_event(&proxy, |event| match event {
         HostToClient::PageClosed { page, .. } if *page == id => Some(()),
         _ => None,
     });
-    let took = host.assert_clean_exit(Duration::from_secs(20), "idle");
+    // The client is still connected when the host says it is exiting.
+    let goodbye = loop {
+        match proxy.next_event(GRACE) {
+            Ok(_) => {}
+            Err(end) => break end,
+        }
+    };
+    let took = closing.elapsed();
     assert!(
-        took < Duration::from_secs(8),
-        "the idle exit, not the grace: {took:?}"
+        matches!(
+            goodbye,
+            ProxyError::HostShutdown(conn_web_proto::ShutdownReason::HostExiting)
+        ),
+        "the idle host says it is exiting: {goodbye:?}"
     );
-    match proxy.next_event(Duration::from_secs(1)) {
-        Err(ProxyError::HostShutdown(reason)) => {
-            assert_eq!(
-                reason,
-                conn_web_proto::ShutdownReason::HostExiting,
-                "the idle host says it is exiting"
-            );
-        }
-        other => {
-            // The proxy may already report the closed connection.
-            assert!(other.is_err(), "the connection ended: {other:?}");
-        }
-    }
+    assert!(
+        (IDLE..GRACE).contains(&took),
+        "after the idle time and promptly: {took:?}"
+    );
+    assert_eq!(
+        host.exiting().as_deref(),
+        Some("reason=idle pages=0 clients=1"),
+        "the idle exit, not the grace"
+    );
+    let teardown = Instant::now();
+    host.assert_clean_exit("idle");
+    let took = teardown.elapsed();
+    assert!(
+        took > SLOW_TEARDOWN - Duration::from_secs(1),
+        "the teardown was held: {took:?}"
+    );
 }
 
 /// Waits for `proxy`'s next `Rejected` that answers `request`; returns its reason.

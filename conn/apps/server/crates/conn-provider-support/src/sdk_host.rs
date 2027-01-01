@@ -137,6 +137,9 @@ pub enum QueryEvent {
     },
     /// The SDK withdrew a callback (the CLI cancelled its request).
     Cancel { id: String },
+    /// The SDK host acknowledged a marked `input` call, ordered strictly between frames
+    /// emitted before the prompt was accepted and frames emitted after.
+    InputAccepted { marker: String },
     /// The query ended; no more events follow.
     End(QueryEnd),
 }
@@ -253,6 +256,13 @@ fn helper_is_runnable(command: &HelperCommand) -> bool {
     command.program.is_file()
 }
 
+struct PendingReply {
+    tx: oneshot::Sender<Result<Value, String>>,
+    /// When set, `dispatch` delivers [`QueryEvent::InputAccepted`] to this query in stdout order
+    /// before waking the caller on an `ok: true` reply.
+    input_barrier: Option<(String, String)>,
+}
+
 #[derive(Default)]
 struct State {
     running: Option<Running>,
@@ -261,7 +271,7 @@ struct State {
     /// Open queries by id. An entry leaves when its `end` arrives.
     queries: HashMap<String, (u64, mpsc::Sender<QueryEvent>)>,
     /// Calls waiting for a `reply`, by request id.
-    replies: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
+    replies: HashMap<u64, PendingReply>,
     /// Session-file calls in flight; they keep the helper up.
     holds: usize,
     /// True while at least one Conn client is connected (`WarmPool` standby keepalive).
@@ -553,8 +563,19 @@ impl Inner {
     async fn request(
         &self,
         writer: &StdinWriter,
+        command: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, String> {
+        self.request_with_barrier(writer, command, timeout, None)
+            .await
+    }
+
+    async fn request_with_barrier(
+        &self,
+        writer: &StdinWriter,
         mut command: Value,
         timeout: Option<Duration>,
+        input_barrier: Option<(String, String)>,
     ) -> Result<Value, String> {
         let (id, rx) = {
             let mut state = self.lock();
@@ -564,7 +585,7 @@ impl Inner {
             state.next_id += 1;
             let id = state.next_id;
             let (tx, rx) = oneshot::channel();
-            state.replies.insert(id, tx);
+            state.replies.insert(id, PendingReply { tx, input_barrier });
             (id, rx)
         };
         // A caller that gives up (its future is dropped, as a Stop does to a start) takes its
@@ -764,8 +785,15 @@ async fn dispatch(inner: &Inner, mut line: Value) {
                     .unwrap_or("the host call failed")
                     .to_string())
             };
-            if let Some(tx) = inner.lock().replies.remove(&id) {
-                let _ = tx.send(result);
+            let pending = inner.lock().replies.remove(&id);
+            if let Some(pending) = pending {
+                if result.is_ok()
+                    && let Some((query_id, marker)) = pending.input_barrier
+                {
+                    deliver_query_event(inner, query_id, QueryEvent::InputAccepted { marker })
+                        .await;
+                }
+                let _ = pending.tx.send(result);
             }
         }
         "sdk" => dispatch_sdk(inner, line).await,
@@ -932,13 +960,34 @@ impl QueryHandle {
 
     /// Pushes input (a prompt or a steer, an `SDKUserMessage`) into the session.
     pub async fn input(&self, message: Value, timeout: Duration) -> ProviderResult<Value> {
+        self.input_inner(message, None, timeout).await
+    }
+
+    /// Pushes a prompt and delivers [`QueryEvent::InputAccepted`] on the query's event stream at
+    /// the host's acknowledgment reply, before any subsequent SDK frames.
+    pub async fn input_marked(
+        &self,
+        message: Value,
+        marker: String,
+        timeout: Duration,
+    ) -> ProviderResult<Value> {
+        self.input_inner(message, Some(marker), timeout).await
+    }
+
+    async fn input_inner(
+        &self,
+        message: Value,
+        marker: Option<String>,
+        timeout: Duration,
+    ) -> ProviderResult<Value> {
         let Some(writer) = self.writer().filter(|_| self.is_open()) else {
             return Err(ProviderError::SessionStopped);
         };
         let command = json!({"t": "input", "sessionId": self.id, "message": message});
+        let barrier = marker.map(|marker| (self.id.clone(), marker));
         self.helper
             .inner
-            .request(&writer, command, Some(timeout))
+            .request_with_barrier(&writer, command, Some(timeout), barrier)
             .await
             .map_err(|detail| ProviderError::Failed {
                 operation: "input",
@@ -1149,7 +1198,13 @@ read abort"#;
             let mut state = helper.inner.lock();
             for id in 0..1024 {
                 let (reply, _rx) = oneshot::channel();
-                state.replies.insert(id, reply);
+                state.replies.insert(
+                    id,
+                    PendingReply {
+                        tx: reply,
+                        input_barrier: None,
+                    },
+                );
             }
         }
         assert_eq!(

@@ -9,10 +9,10 @@ use orbit_proto::rpc::{
     AnnotationDeliver, AnnotationDeliverReply, BrokerInspect, BrokerInspection,
     CaddyMetricsDiscovery, CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema,
     DatabaseTables, DependencyScan, DockerAvailable, DockerProcessState, FirewallAudit,
-    FirewallList, Handler, NodeDoctor, OrderOutcomeReply, ProcessLogs, ProcessLogsReply, QueryRows,
-    ScheduleLogs, ScheduleLogsReply, SchemaTables, TableNames, TaskHistory, TaskHistoryReply,
-    TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply, TaskWork, ToolScan,
-    ToolScanReply, WebsocketHealth,
+    FirewallList, FirewallUfwPreflight, Handler, NodeDoctor, OrderOutcomeReply, ProcessLogs,
+    ProcessLogsReply, QueryRows, ScheduleLogs, ScheduleLogsReply, SchemaTables, TableNames,
+    TaskHistory, TaskHistoryReply, TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn,
+    TaskTurnReply, TaskWork, ToolScan, ToolScanReply, WebsocketHealth,
 };
 use tokio_util::bytes::Bytes;
 
@@ -46,6 +46,13 @@ impl Handler for Calls {
         call: AnnotationDeliver,
     ) -> Result<AnnotationDeliverReply, String> {
         self.3.annotation_deliver(call, self.host_prompt()).await
+    }
+
+    async fn task_owner_thread(
+        &self,
+        call: orbit_proto::rpc::TaskOwnerThread,
+    ) -> Result<orbit_proto::rpc::TaskOwnerThreadReply, String> {
+        Ok(self.3.task_owner_thread(call, self.host_prompt()).await)
     }
 
     async fn task_deliver(
@@ -155,6 +162,13 @@ impl Handler for Calls {
         _: FirewallAudit,
     ) -> Result<orbit_proto::firewall::audit::Audit, String> {
         Ok(firewall::audit(&self.0))
+    }
+
+    fn firewall_ufw_preflight(
+        &self,
+        _: FirewallUfwPreflight,
+    ) -> Result<orbit_proto::firewall::ufw::Preflight, String> {
+        redacted(firewall::preflight(&self.0))
     }
 
     fn process_logs(&self, call: ProcessLogs) -> Result<ProcessLogsReply, String> {

@@ -486,6 +486,7 @@ async fn report(state: &TestState, installed: &[&str]) {
                 boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
                 access: None,
                 switch: None,
+                retirement: None,
                 wireguard_listen_port: None,
                 applied: None,
             }),
@@ -691,6 +692,17 @@ fn counter_labels_stay_assigned_over_a_restart_and_later_ones_share_other() {
         .await
         .unwrap();
     };
+    // A command that the Hub's own API records, and what it counted.
+    let miss = async |state: &TestState| {
+        let (status, _) = call(state, Method::GET, "/api/v1/nodes/missing", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let all = read().await.unwrap();
+        let failed = all.commands.into_iter();
+        failed
+            .filter(|one| one.labels[0] == "node:show" && one.labels[2] == "failed")
+            .map(|one| one.value)
+            .collect::<Vec<_>>()
+    };
     let input = async |name: &str| {
         let all = read().await.unwrap();
         let mut found = all.tokens.into_iter();
@@ -701,7 +713,8 @@ fn counter_labels_stay_assigned_over_a_restart_and_later_ones_share_other() {
 
     let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     let (epoch, node) = laravel::testing::__run(first.scope(async || {
-        let _state = state(&first).await;
+        let hub = state(&first).await;
+        assert_eq!(miss(&hub).await, [1]);
         db::insert_node("n", "n", &[], Utc::now()).await.unwrap();
         let node = db::node_ids::require("n").await.unwrap().to_string();
         for n in 0..KINDS + 2 {
@@ -721,7 +734,8 @@ fn counter_labels_stay_assigned_over_a_restart_and_later_ones_share_other() {
 
     let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(second.scope(async || {
-        let _state = state(&second).await;
+        let hub = state(&second).await;
+        assert_eq!(miss(&hub).await, [2]);
         for n in [0, KINDS - 1, KINDS] {
             run(&format!("test.kind_{n}")).await;
         }

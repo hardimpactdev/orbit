@@ -674,7 +674,7 @@ impl Extension for Tasks {
     }
 }
 
-/// What the scheduler looks at every minute: gates that waited long enough to park, long agent turns, and events for an
+/// What the scheduler looks at every minute: gates that waited long enough to park, inactive agent turns, and events for an
 /// owner thread that may be sent again. A failure of one holds up no other.
 async fn minute_tick() -> HostResult<()> {
     let now = Utc::now();

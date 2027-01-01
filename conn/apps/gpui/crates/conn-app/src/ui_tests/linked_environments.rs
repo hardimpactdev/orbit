@@ -1957,14 +1957,14 @@ mod task_agent_empty_cache {
     }
 }
 
-pub(crate) fn pull_request_addon(root: &std::path::Path) -> crate::panels::addons::PanelAddon {
+pub(crate) fn mission_control_addon(root: &std::path::Path) -> crate::panels::addons::PanelAddon {
     std::fs::create_dir_all(root.join("dist")).expect("dist dir");
     std::fs::write(root.join("dist/index.html"), "<!doctype html>").expect("entry");
     crate::panels::addons::PanelAddon {
         manifest: crate::panels::addons::PanelAddonManifest {
-            id: crate::panels::addons::PULL_REQUEST_ADDON_ID.to_owned(),
-            name: "Pull requests".to_owned(),
-            icon: Some("pull-request".to_owned()),
+            id: crate::panels::addons::MISSION_CONTROL_ADDON_ID.to_owned(),
+            name: "Mission Control".to_owned(),
+            icon: Some("orbit".to_owned()),
             needs_project: false,
             entry: Some("dist/index.html".to_owned()),
             url: None,
@@ -1979,104 +1979,12 @@ pub(crate) fn pull_request_addon(root: &std::path::Path) -> crate::panels::addon
             webmcp: true,
             tools: Vec::new(),
         },
-        root_dir: Some(std::fs::canonicalize(root).expect("canonical pr root")),
+        root_dir: Some(std::fs::canonicalize(root).expect("canonical root")),
         entry_rel_path: Some("dist/index.html".to_owned()),
         synced: false,
         bundled: true,
         placeholder: None,
     }
-}
-
-/// The Tasks panel's `openPullRequest` for a task's PR: the bridge decodes the panel's exact
-/// payload, the Pull requests tab opens on that host, repository and number, its queued command
-/// is consumed once the panel mounts, and nothing falls back to the system browser.
-#[gpui_kit::test]
-fn pull_request_tab_routing_from_the_tasks_panel_payload(cx: &mut TestAppContext) {
-    use conn_panel_browser::web_host_bridge::{HostPanelAction, validate_host_action};
-
-    let (window, app) = mount_app(cx);
-    let pr_dir = tempfile::TempDir::new().expect("tempdir for pr addon");
-    let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.set_shell(kitchen_sink_shell(), cx);
-            app.set_panel_addons_for_test(vec![pull_request_addon(pr_dir.path())], cx);
-            app.select_thread("thread-selected", cx);
-        });
-    });
-    let _ = crate::panels::external_opens::take();
-
-    // `App.tsx` `openPullRequest` for https://github.com/hardimpactdev/orbit/pull/536.
-    let body = json!({
-        "action": "openPullRequest",
-        "projectId": null,
-        "host": "github.com",
-        "repository": "hardimpactdev/orbit",
-        "number": 536,
-        "url": "https://github.com/hardimpactdev/orbit/pull/536",
-    });
-    let action: HostPanelAction = serde_json::from_value(body).expect("the bridge decodes it");
-    let capabilities = ["api.send".to_owned()].into_iter().collect();
-    validate_host_action(&capabilities, &action).expect("the bridge accepts it");
-    cx.update(|cx| {
-        right_panel.update(cx, |panel, cx| {
-            assert!(
-                !panel.addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID),
-                "the Pull requests panel starts cold"
-            );
-            panel.dispatch_host_action_for_test(&action, cx);
-            // Cold: the exact pull request waits for the panel.
-            let (tool, args) = panel
-                .pending_pr_command_args_for_test()
-                .expect("a cold Pull requests tab queues the command");
-            assert_eq!(tool, "open_pull_request");
-            assert_eq!(args["host"], "github.com");
-            assert_eq!(args["repository"], "hardimpactdev/orbit");
-            assert_eq!(args["number"], 536);
-            assert_eq!(
-                args["url"],
-                "https://github.com/hardimpactdev/orbit/pull/536"
-            );
-            assert_eq!(panel.tab(), conn_state::RightPanelTab::PullRequests);
-        });
-    });
-    assert!(
-        crate::panels::external_opens::take().is_empty(),
-        "a pull request never falls back to the system browser"
-    );
-
-    // The app shows the tab, which mounts the panel and consumes the queued command.
-    crate::ui_tests::render_twice(cx, window);
-    cx.read(|cx| {
-        let app = app.read(cx);
-        assert_eq!(
-            app.layout().right_panel_tab,
-            conn_state::RightPanelTab::PullRequests
-        );
-        let panel = right_panel.read(cx);
-        assert!(panel.addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID));
-        assert_eq!(
-            panel.pending_pr_command_args_for_test(),
-            None,
-            "consumed on mount"
-        );
-        assert_eq!(panel.tab(), conn_state::RightPanelTab::PullRequests);
-    });
-    assert!(crate::panels::external_opens::take().is_empty());
-
-    // A malformed target is refused at the bridge, before any tab or browser.
-    let bad: HostPanelAction = serde_json::from_value(json!({
-        "action": "openPullRequest",
-        "host": "github.com",
-        "repository": "hardimpactdev/orbit",
-        "number": 0,
-        "url": "https://github.com/hardimpactdev/orbit/pull/0",
-    }))
-    .expect("decodes");
-    assert_eq!(
-        validate_host_action(&capabilities, &bad),
-        Err((400, "Invalid pull request target"))
-    );
 }
 
 /// The Hub files threads per environment: the same thread id on two environments resolves by

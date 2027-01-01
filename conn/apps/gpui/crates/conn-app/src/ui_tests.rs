@@ -60,12 +60,14 @@ mod image_viewer;
 mod linked_environments;
 #[cfg(feature = "memory-bench")]
 mod memory_bench;
+mod mission_control_pr;
 pub(crate) mod narrow_thread;
 mod open_thread;
 mod orchestrator_thread;
 mod panel_route;
 mod panel_state;
 mod panel_tab_bar;
+mod panel_windows;
 mod panels;
 mod panels_load_errors;
 mod panels_takeover;

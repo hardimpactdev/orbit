@@ -178,7 +178,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::INSTANCE_SPLIT_WORKER_CUTOVER
         | action::INSTANCE_TRANSFER_RESTORE => INSTANCE_ACTION_TIMEOUT,
         action::INSTANCE_TASK_EXPORT => orbit_proto::instance_publish::EXPORT_TIMEOUT,
-        action::INSTANCE_TASK_MERGE_BASE => Duration::from_mins(5),
+        action::INSTANCE_TASK_MERGE_BASE | action::INSTANCE_TASK_SYNC => Duration::from_mins(5),
         action::INSTANCE_REPLICA
         | action::BULK_FETCH
         | action::INSTANCE_TRANSFER_EXPORT
@@ -232,6 +232,10 @@ pub fn action_timeout(kind: &str) -> Duration {
         // The node keeps the changed table only once it reached this Hub over a new connection.
         action::FIREWALL_APPLY | action::DNS_CONVERGE => {
             ACTION_TIMEOUT + confirm::TURN + confirm::LIMIT
+        }
+        // The node asks this Hub twice, and `ufw` can take its time to stop and to come back.
+        action::FIREWALL_UFW_RETIRE => {
+            ACTION_TIMEOUT + orbit_proto::firewall::ufw::RETIRE_LIMIT
         }
         // They change the firewall without a confirmation, after the change ahead of them.
         action::HUB_SWITCH_CONFIRM
@@ -1280,7 +1284,7 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
 /// The Operation kinds a Hub restart resumes. Agent jobs resend under the same order IDs and
 /// read the agent's journal. The Hub release job reads the transient swap unit's journal.
 /// Every other kind ends at restart as `failed` ([`interrupt`]).
-pub const DURABLE: [&str; 17] = [
+pub const DURABLE: [&str; 18] = [
     kind::NODE_ADD,
     kinds::instances::CREATE,
     kinds::instances::DEPLOY,
@@ -1300,6 +1304,7 @@ pub const DURABLE: [&str; 17] = [
     kinds::firewall::DENY,
     kinds::firewall::REMOVE,
     kinds::firewall::ACCESS,
+    kinds::firewall::UFW_RETIRE,
 ];
 
 /// After a Hub restart: every running durable Operation runs again and waits for the orders it already sent;
@@ -2045,6 +2050,11 @@ pub(crate) mod tests {
         // One that switches the access is confirmed in the same time.
         let switch = json!({"snapshot": {"access": "strict"}, "switch": "firewall-switch-1"});
         assert!(order_timeout(action::FIREWALL_APPLY, &switch) >= worst_case + ACTION_TIMEOUT);
+        // The agent checks that its slowest way through a retirement of `ufw` fits in the limit.
+        assert_eq!(
+            budget(action::FIREWALL_UFW_RETIRE),
+            orbit_proto::firewall::ufw::RETIRE_LIMIT + ACTION_TIMEOUT
+        );
         for kind in [
             action::HUB_SWITCH_EXECUTE,
             action::HUB_SWITCH_CONFIRM,

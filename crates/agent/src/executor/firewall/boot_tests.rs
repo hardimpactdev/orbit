@@ -195,15 +195,15 @@ fn restore_command_without_a_readable_confirmed_policy_fails_and_changes_nothing
 }
 
 /// A systemd that keeps its units in a folder. It runs none of them.
-struct TestSystemd {
-    units: tempfile::TempDir,
+pub(in crate::executor::firewall) struct TestSystemd {
+    pub(in crate::executor::firewall) units: tempfile::TempDir,
     /// The unit file it holds since the last reload.
     loaded: Shared<Option<String>>,
-    enabled: Shared<bool>,
+    pub(in crate::executor::firewall) enabled: Shared<bool>,
     /// What a failed run said.
     failed: Shared<Option<String>>,
     /// The command that fails.
-    refuses: Shared<Option<&'static str>>,
+    pub(in crate::executor::firewall) refuses: Shared<Option<&'static str>>,
     /// Every command but `show`.
     calls: Mutex<Vec<String>>,
 }
@@ -211,7 +211,7 @@ struct TestSystemd {
 impl TestSystemd {
     const UNIT: &str = "orbit-agent-firewall.service";
 
-    fn new() -> Self {
+    pub(in crate::executor::firewall) fn new() -> Self {
         Self {
             units: tempfile::tempdir().unwrap(),
             loaded: Shared::default(),
@@ -226,11 +226,11 @@ impl TestSystemd {
         self.units.path().join(Self::UNIT)
     }
 
-    fn on_disk(&self) -> Option<String> {
+    pub(in crate::executor::firewall) fn on_disk(&self) -> Option<String> {
         fs::read_to_string(self.file()).ok()
     }
 
-    fn run(&self, args: &[&str]) -> Result<String, String> {
+    pub(in crate::executor::firewall) fn run(&self, args: &[&str]) -> Result<String, String> {
         if self.refuses.get() == Some(args[0]) {
             return Err(format!("systemctl {}: refused", args[0]));
         }
@@ -266,7 +266,7 @@ impl TestSystemd {
         Ok(String::new())
     }
 
-    fn calls(&self) -> Vec<String> {
+    pub(in crate::executor::firewall) fn calls(&self) -> Vec<String> {
         std::mem::take(&mut *self.calls.lock().unwrap())
     }
 }

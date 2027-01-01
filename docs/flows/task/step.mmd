@@ -41,6 +41,7 @@ sequenceDiagram
   %%> - WireGuard peer identity and Hub access (`403`), the `tasks` switch (`409 extension.disabled`), a valid body (`422 validation_failed`), a top-level task (`404 not_found`, `409 tasks.subtask_lifecycle`) no other command holds (`409 extension.busy`)
   %%> - the task is manual (`409 tasks.not_manual`) and paused at a gate (`409 tasks.not_at_gate`)
   %%> - `implement` goes from every gate. `review` goes from `implement_finished` and `publish` from `review_finished`, each only while the commit's check passed or is `unconfigured`, and still covers the objectives (`409 tasks.check_not_passed`, whatever the review or `override_reason` says). Anything else is `409 tasks.step_not_allowed`
+  %%> - every new candidate commit needs an independent review before `publish`. Even with `override_reason`, the owner cannot publish from `implement_finished`. Only at `review_finished` can the owner override the verdict for that commit
   %%> - `publish` needs a review of the commit for the objectives as they are now, titles and notes included (`409 tasks.review_outdated`, whatever `override_reason` says), and then its approval or a nonblank `override_reason` (`422 tasks.override_required`)
   %%> - a wake under way refuses `409 tasks.instance_waking` and records nothing: send the same step again once it is awake
   alt refused

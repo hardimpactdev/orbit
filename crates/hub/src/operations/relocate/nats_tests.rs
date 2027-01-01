@@ -1005,13 +1005,29 @@ fn a_switch_of_the_destination_waits_until_the_fleet_is_on_its_broker() {
     run.again(async |s| {
         agent.wait_for_held_receipt().await;
         fake::announce_access(s, "dst");
-        let switch = fake::ask_for_strict(s, "dst").await;
+        // The switch that the Hub before the restart had queued waits again, once the node reported.
+        let queued =
+            "SELECT id FROM operations WHERE kind = 'firewall.access' AND status = 'queued'";
+        let queued = db::sql(queued).unwrap().scalar::<String>().await;
+        let queued = queued.unwrap().expect("the queued switch");
+        let report = fake::report(s, "dst");
+        s.node_states.record(report, Utc::now());
+        while s.locks.strict_switches() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert!(!switch.began(), "the relocation has its turn back");
+        let waits = db::get_operation(queued.parse().unwrap()).await.unwrap();
+        let waits = waits.unwrap().status;
+        assert_eq!(
+            waits,
+            db::Status::Queued,
+            "the relocation has its turn back"
+        );
         s.bus.release_held();
         let done = finished(s, &id).await;
         assert_eq!(done["status"], "succeeded", "{done}");
-        assert_eq!(switch.ends(s).await.status, db::Status::Succeeded);
+        let done = finished(s, &queued).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
         let runs = agent.runs();
         let at = |found: &dyn Fn(&crate::bus::fake::Run) -> bool| runs.iter().rposition(found);
         let confirmed = at(&|run| run.kind == action::HUB_SWITCH_CONFIRM);

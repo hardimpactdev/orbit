@@ -71,10 +71,14 @@ pub(crate) use conn_panel_files::file_path;
 #[cfg(test)]
 mod file_icon_shots;
 mod handover_pages;
+pub(crate) mod pages;
+pub(crate) mod tab_menu;
+pub(crate) mod window;
 pub(crate) use self::handover_pages::observer_image;
 pub(crate) mod header;
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar as web_toolbar;
+pub(crate) mod pull_request_open;
 mod pull_request_review;
 pub(crate) mod task_agent;
 pub(crate) use conn_panel_terminal as terminal;
@@ -110,6 +114,9 @@ use self::device::DevicePanel;
 use self::diff::DiffPanel;
 use self::files::FilesPanel;
 use self::header::{PanelHeaderCallbacks, PanelHeaderProps, TabBarScroll, render_panel_header};
+use self::pull_request_open::{
+    PullRequestCall, PullRequestFailure, PullRequestOpens, PullRequestTarget, PullRequestTicket,
+};
 use self::task_agent::TaskAgentCrumbs;
 pub(crate) use self::task_agent::{TaskAgentPresentation, TaskAgentPresentationPhase};
 use self::terminal::TerminalPanel;
@@ -143,15 +150,10 @@ fn offered_addon<'a>(addons: &'a [addons::PanelAddon], id: &str) -> Option<&'a a
         .find(|addon| addon.manifest.id == id && !addon.is_hidden())
 }
 
-/// The web panel a native surface shows: Pull request and the Pull requests inbox show
-/// `pull-request-addon`, and an add-on tab shows its own add-on.
+/// The web panel a surface shows, if it is one.
 #[must_use]
 pub(crate) fn surface_addon_id(tab: &RightPanelTab) -> Option<&str> {
-    Some(match tab {
-        RightPanelTab::PullRequests => addons::PULL_REQUEST_ADDON_ID,
-        RightPanelTab::Addon(id) => id.as_str(),
-        _ => return None,
-    })
+    tab.addon_id()
 }
 
 /// Whether `tabs` holds a tab that shows web panel `id`.
@@ -184,11 +186,11 @@ pub(crate) fn linked_items_addon(addons: &[addons::PanelAddon]) -> Option<&addon
     offered_addon(addons, addons::LINKED_ITEMS_ADDON_ID)
 }
 
-/// What an Orbit task's place says when the profile has no Mission Control add-on.
-pub(crate) const MISSION_CONTROL_MISSING: &str =
-    "Mission Control is not installed. Add the Orbit panel to your profile to open tasks.";
+/// What Mission Control's place says when the profile has no such add-on.
+pub(crate) const MISSION_CONTROL_MISSING: &str = "Mission Control is not installed. Add the Orbit panel to your profile to open tasks and pull requests.";
 
-/// The Mission Control add-on (`orbit`) that holds Orbit tasks (menu row and `K` shortcut).
+/// The Mission Control add-on (`orbit`) that holds Orbit tasks and pull requests (menu row and `K`
+/// shortcut).
 #[must_use]
 pub(crate) fn mission_control_addon(addons: &[addons::PanelAddon]) -> Option<&addons::PanelAddon> {
     offered_addon(addons, addons::MISSION_CONTROL_ADDON_ID)
@@ -357,34 +359,18 @@ pub(crate) enum RightPanelEvent {
     BrowserAddressChanged,
     /// What agents read of a browser tab's page changed: the preview host reports it.
     BrowserNavChanged,
-    /// The Pull requests tab of thread `owner` went to this pull request, or to its inbox.
-    /// The Pull requests page of thread `owner` may let its tab go now.
-    PullRequestMayClose {
-        owner: conn_state::PanelOwner,
+    /// The panel of thread `owner` asked for a pull request: a page of it, Back from its code, or
+    /// Retry. The page, if any, waits for `answer`.
+    OpenPullRequest {
+        owner: Option<conn_state::PanelOwner>,
+        call: Result<PullRequestCall, PullRequestFailure>,
+        answer: Option<web_panel::HostActionAnswer>,
     },
-    PullRequestShown {
-        owner: conn_state::PanelOwner,
-        shown: Option<Destination>,
-    },
+    /// A page of the shown thread asked for the list of pull requests.
+    OpenPullRequestsOverview,
 }
 
 impl gpui_kit::EventEmitter<RightPanelEvent> for RightPanel {}
-
-/// The pull request `args` name, as the Pull requests page's tools take and answer it: the host is
-/// its own field or its address's.
-pub(crate) fn pull_request_of(args: &serde_json::Value) -> Option<Destination> {
-    let text = |name: &str| args.get(name).and_then(serde_json::Value::as_str);
-    let host = text("host").map(str::to_owned).or_else(|| {
-        let url = url::Url::parse(text("url")?).ok()?;
-        let host = url.host_str()?;
-        Some(
-            url.port()
-                .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}")),
-        )
-    })?;
-    let number = args.get("number")?.as_u64()?;
-    Destination::pull_request(&host, text("repository")?, number)
-}
 
 /// The desktop tab of add-on `id`'s page in thread `owner`. Each profile's page has its own, so an
 /// agent that drives one never finds itself on another profile's ([`page_owner_key`]).
@@ -411,9 +397,12 @@ pub(crate) fn page_owner_key(owner: &conn_state::PanelOwner, scope: Option<i64>)
     profile_key(format!("{}:{}", owner.environment, owner.thread), scope)
 }
 
-/// What the panel service knows the Pull requests page of thread `owner` by.
-pub(crate) fn pull_request_page_key(owner: &conn_state::PanelOwner, scope: Option<i64>) -> String {
-    let id = addons::PULL_REQUEST_ADDON_ID;
+/// What the panel service knows add-on `id`'s page of thread `owner` by.
+pub(crate) fn addon_page_key(
+    owner: &conn_state::PanelOwner,
+    scope: Option<i64>,
+    id: &str,
+) -> String {
     format!("{}\u{1f}{id}", page_owner_key(owner, scope))
 }
 
@@ -423,6 +412,16 @@ fn profile_key(key: String, scope: Option<i64>) -> String {
         Some(profile) => format!("{key}{PROFILE_MARK}{profile}"),
         None => key,
     }
+}
+
+/// The profile whose page [`profile_key`] knows by `key`.
+fn scope_of_key(key: &str) -> Option<i64> {
+    key.split_once(PROFILE_MARK)?.1.parse().ok()
+}
+
+/// Whether `key` is that of `unscoped`'s page in any profile ([`profile_key`]).
+fn is_page_key_of(key: &str, unscoped: &str) -> bool {
+    key.split(PROFILE_MARK).next() == Some(unscoped)
 }
 
 /// The thread and scope of the page [`page_owner_key`] knows by `key`.
@@ -435,19 +434,8 @@ pub(crate) fn owner_of_page_key(key: &str) -> Option<(conn_state::PanelOwner, Op
     Some((conn_state::PanelOwner::new(environment, thread), scope))
 }
 
-/// Where the tab of a surface still has to go. The Pull requests tab goes to its inbox for `None`.
+/// Where the tab of a surface still has to go.
 type Waiting = (conn_state::PanelOwner, PanelSurface, Option<Destination>);
-
-/// The call that has the Pull requests page go where its tab is, or let it close, unless it holds text
-/// that is not sent. It answers `{"followed": bool}`. A page that does not know it stays as it is.
-const FOLLOW_TAB: &str = "follow_tab";
-
-/// A Pull requests page that was asked to follow its tab and has not answered.
-struct AskedToFollow {
-    page: gpui_kit::EntityId,
-    /// Something changed meanwhile, so its answer may be out of date.
-    again: bool,
-}
 
 /// One profile's add-on pages while another profile is bound: hidden, and out of agents' reach.
 struct ProfilePages {
@@ -684,18 +672,13 @@ pub(crate) enum AgentPanelDispatch {
     ),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PrAddonMode {
-    Detail,
-    Inbox,
-}
-
-/// The caller of an `openPullRequestCode`: its panel owner and tab, and the pull request, file
-/// and scroll position it showed.
+/// The caller of an `openPullRequestCode`: its panel owner and tab, the address its page showed,
+/// and the pull request file it asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PullRequestCodeReturn {
     pub(crate) owner: Option<conn_state::PanelOwner>,
     pub(crate) tab: RightPanelTab,
+    address: Option<String>,
     pub(crate) target: web_host_bridge::PullRequestCodeTarget,
 }
 
@@ -783,7 +766,7 @@ pub struct RightPanel {
     /// navigation says (a restored address is not a visit).
     pending_browser_urls: Vec<(BrowserTabId, String, Navigation)>,
     /// Where another Mac, or a restart, left tabs whose surface shows them only once it is there:
-    /// an add-on's route, a pull request, a file's line. Browser tabs wait in
+    /// an add-on's route, a file's line. Browser tabs wait in
     /// [`Self::pending_browser_urls`].
     waiting: Vec<Waiting>,
     /// The pages of profiles that are not bound now, as they were left.
@@ -862,17 +845,8 @@ pub struct RightPanel {
     pending_open_task_id: Option<i64>,
     /// Keyboard focus of the Retry a panel's place offers while it awaits its registration.
     registration_retry_focus: gpui_kit::FocusHandle,
-    /// Tracks whether the Pull Requests inbox tab has been rendered at least once.
-    pull_requests_opened: bool,
-    /// Last view mode synced to `pull-request-addon` (`detail` vs `inbox`), so switching
-    /// `PullRequests -> Files -> PullRequest` always transitions back to detail mode.
-    pr_addon_last_mode: Option<PrAddonMode>,
-    /// Pending WebMCP command (`open_pull_request`, `open_inbox`, or `open_detail`) for `pull-request-addon`.
-    pending_pr_command: Option<(&'static str, serde_json::Value)>,
-    /// Completion signal for an in-flight `pull-request-addon` transition dispatched to the host,
-    /// so an immediately following agent tool call awaits it before invoking on CDP.
-    in_flight_pr_transition: Option<tokio::sync::watch::Receiver<bool>>,
-    asked_to_follow: Option<AskedToFollow>,
+    /// The pull requests asked for in Mission Control that did not open, or not yet.
+    pull_request_opens: PullRequestOpens,
     /// Where an `openPullRequestCode` came from while its pull request file shows in Diff, so
     /// Back returns there.
     pull_request_code_return: Option<PullRequestCodeReturn>,
@@ -1127,11 +1101,7 @@ impl RightPanel {
             selected_task_id: None,
             pending_open_task_id: None,
             registration_retry_focus: cx.focus_handle().tab_index(0).tab_stop(true),
-            pull_requests_opened: false,
-            pr_addon_last_mode: None,
-            pending_pr_command: None,
-            in_flight_pr_transition: None,
-            asked_to_follow: None,
+            pull_request_opens: PullRequestOpens::default(),
             pull_request_code_return: None,
             #[cfg(test)]
             pull_request_loader_for_test: None,
@@ -1301,58 +1271,12 @@ impl RightPanel {
                 .live_browser(*id, cx)
                 .is_some_and(|browser| browser.read(cx).has_unsaved_text()),
             PanelSurface::Kind(tab) => surface_addon_id(tab).is_some_and(|id| {
-                self.addon_host_of(owner, id).is_some_and(|host| {
-                    let host = host.read(cx);
-                    // Only the page can tell, and is asked: [`Self::ask_to_close`].
-                    let asked = id == addons::PULL_REQUEST_ADDON_ID && host.may_have_document();
-                    asked || host.has_unsaved_work()
-                })
+                self.addon_host_of(owner, id)
+                    .is_some_and(|host| host.read(cx).has_unsaved_work())
             }),
             // Closing these only closes a view.
             PanelSurface::File(_) | PanelSurface::OrbitDocument(_) => false,
         }
-    }
-
-    /// Asks the Pull requests page of thread `owner` whether its tab may close: not while it holds
-    /// text that is not sent. With it, the page and how often it was used, for
-    /// [`Self::is_untouched`].
-    pub(crate) fn ask_to_close(
-        &self,
-        owner: &conn_state::PanelOwner,
-        cx: &mut Context<'_, Self>,
-    ) -> Option<(
-        gpui_kit::EntityId,
-        u64,
-        tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>,
-    )> {
-        let page = self.addon_host_of(owner, addons::PULL_REQUEST_ADDON_ID)?;
-        let id = page.entity_id();
-        Some(page.clone().update(cx, |page, cx| {
-            let answer = page.invoke_tool_with(
-                FOLLOW_TAB,
-                serde_json::json!({ "closed": true }),
-                web_panel::TOOL_CALL_TIMEOUT,
-                web_panel::ToolCallContextScope::Any,
-                cx,
-            );
-            (id, page.inputs(), answer)
-        }))
-    }
-
-    /// Whether `page` is still the Pull requests page of thread `owner` and nobody used it since.
-    pub(crate) fn is_untouched(
-        &self,
-        owner: &conn_state::PanelOwner,
-        page: gpui_kit::EntityId,
-        inputs: u64,
-        cx: &App,
-    ) -> bool {
-        self.addon_host_of(owner, addons::PULL_REQUEST_ADDON_ID)
-            .is_some_and(|host| {
-                let same = host.entity_id() == page;
-                let host = host.read(cx);
-                same && host.inputs() == inputs && !host.busy()
-            })
     }
 
     /// Takes `surface` of thread `owner` to where another Mac moved its tab, or where a restart
@@ -1449,9 +1373,6 @@ impl RightPanel {
         // Parks the shown thread's pages with the others, and leaves those that no thread owns.
         self.set_owner(None, cx);
         let unowned = std::mem::take(&mut self.addon_hosts);
-        self.pending_pr_command = None;
-        self.pr_addon_last_mode = None;
-        self.in_flight_pr_transition = None;
         if self.task_agent.take().is_some() {
             cx.emit(RightPanelEvent::CloseTaskAgent);
         }
@@ -1745,8 +1666,7 @@ impl RightPanel {
         if let Some(browser) = self.browser(id) {
             return browser;
         }
-        let tokens = self.tokens.clone();
-        let browser = cx.new(|cx| BrowserPanel::new(tokens, self.card_clip.clone(), window, cx));
+        let browser = pages::browser_page(self.tokens.clone(), self.card_clip.clone(), window, cx);
         cx.subscribe(
             &browser,
             move |_, _, action: &annotations::AnnotationAction, cx| {
@@ -1789,10 +1709,6 @@ impl RightPanel {
             )
             .detach();
         }
-        let (project, root) = (self.project_id.clone(), self.workspace_root.clone());
-        let environment = self.environment_id.clone();
-        let history = (self.history_project.clone(), self.history_hostname.clone());
-        let annotations = self.annotations.clone();
         let host_handle = self
             .preview_handles
             .as_ref()
@@ -1802,26 +1718,16 @@ impl RightPanel {
             .iter()
             .position(|(tab, ..)| *tab == id)
             .map(|index| self.pending_browser_urls.remove(index));
-        browser.update(cx, |b, cx| {
-            if let Some(handle) = host_handle {
-                b.set_host_handle(handle);
-            }
-            b.set_project(project, cx);
-            b.set_workspace_root(root, cx);
-            if let Some(environment) = environment {
-                b.set_environment(environment, cx);
-            }
-            // Before the pending address: opening it records the visit under the project.
-            b.set_history_context(history.0, history.1, cx);
-            if let Some((records, claimers, ready, moves)) = annotations {
-                b.sync_annotations(records, claimers, ready, moves, cx);
-            }
-            match pending {
-                Some((_, url, Navigation::User)) => b.navigate(url, cx),
-                Some((_, url, Navigation::Restore)) => b.restore(url, cx),
-                None => {}
-            }
-        });
+        let start = pages::BrowserStart {
+            host_handle,
+            project: self.project_id.clone(),
+            workspace_root: self.workspace_root.clone(),
+            environment: self.environment_id.clone(),
+            history: (self.history_project.clone(), self.history_hostname.clone()),
+            annotations: self.annotations.clone(),
+            first: pending.map(|(_, url, source)| (url, source)),
+        };
+        pages::start_browser(&browser, start, cx);
         self.parked_titles.retain(|(tab, _)| *tab != id);
         self.browsers.push((id, browser.clone()));
         // The newest browser is the last the cap closes.
@@ -2209,111 +2115,8 @@ impl RightPanel {
         self.addon_hosts.contains_key(id)
     }
 
-    /// Plans the right-panel tab, any in-flight PR transition to await, and any prerequisite
-    /// WebMCP transition command for an agent tool call targeting `pull-request-addon` on the
-    /// shown thread.
-    ///
-    /// Updates `pr_addon_last_mode` and consumes any queued `pending_pr_command` up front so the
-    /// subsequent tab selection does not fire a competing mode transition, and returns:
-    /// - the `RightPanelTab` to show,
-    /// - any already-dispatched PR transition receiver still in flight, and
-    /// - any prerequisite `(tool, args)` that the caller must await to completion before invoking
-    ///   `tool_name`.
-    pub(crate) fn plan_pr_agent_tool(
-        &mut self,
-        tool_name: &str,
-        active_surface_is_inbox: bool,
-    ) -> (
-        RightPanelTab,
-        Option<tokio::sync::watch::Receiver<bool>>,
-        Option<(&'static str, serde_json::Value)>,
-    ) {
-        let in_flight = self
-            .in_flight_pr_transition
-            .clone()
-            .filter(|rx| !*rx.borrow());
-        match tool_name {
-            "open_inbox" => {
-                self.pr_addon_last_mode = Some(PrAddonMode::Inbox);
-                self.pending_pr_command = None;
-                (RightPanelTab::PullRequests, in_flight, None)
-            }
-            "get_pr_state" | "refresh_pr" => {
-                if active_surface_is_inbox {
-                    let prereq = match self.pending_pr_command.take() {
-                        Some(("open_inbox", args)) => Some(("open_inbox", args)),
-                        _ if self.pr_addon_last_mode != Some(PrAddonMode::Inbox) => {
-                            Some(("open_inbox", serde_json::json!({})))
-                        }
-                        _ => None,
-                    };
-                    self.pr_addon_last_mode = Some(PrAddonMode::Inbox);
-                    (RightPanelTab::PullRequests, in_flight, prereq)
-                } else {
-                    let pending = self.pending_pr_command.take();
-                    let mounted = self.addon_mounted(addons::PULL_REQUEST_ADDON_ID);
-                    let prereq = match pending {
-                        Some(("open_pull_request", args)) => Some(("open_pull_request", args)),
-                        Some(("open_detail", args)) if mounted => Some(("open_detail", args)),
-                        _ if mounted && self.pr_addon_last_mode != Some(PrAddonMode::Detail) => {
-                            Some(("open_detail", serde_json::json!({})))
-                        }
-                        _ => None,
-                    };
-                    self.pr_addon_last_mode = Some(PrAddonMode::Detail);
-                    (RightPanelTab::PullRequests, in_flight, prereq)
-                }
-            }
-            _ => {
-                self.pr_addon_last_mode = Some(PrAddonMode::Detail);
-                self.pending_pr_command = None;
-                (RightPanelTab::PullRequests, in_flight, None)
-            }
-        }
-    }
-
-    pub(crate) fn track_pr_transition(&mut self, done_rx: tokio::sync::watch::Receiver<bool>) {
-        self.in_flight_pr_transition = Some(done_rx);
-    }
-
-    pub(crate) fn clear_pr_addon_last_mode_if(
-        &mut self,
-        owner: &conn_state::PanelOwner,
-        expected: PrAddonMode,
-    ) {
-        if self.owner.as_ref() == Some(owner) && self.pr_addon_last_mode == Some(expected) {
-            self.pr_addon_last_mode = None;
-        }
-    }
-
-    pub(crate) fn flush_pending_pr_command(
-        &mut self,
-        host: &Entity<web_panel::WebPanelHost>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if let Some((tool, args)) = self.pending_pr_command.take() {
-            let (done_tx, done_rx) = tokio::sync::watch::channel(false);
-            self.in_flight_pr_transition = Some(done_rx);
-            host.update(cx, |panel, cx| {
-                let rx = panel.invoke_tool_with(
-                    tool,
-                    args,
-                    web_panel::TOOL_CALL_TIMEOUT,
-                    web_panel::ToolCallContextScope::Any,
-                    cx,
-                );
-                cx.spawn(async move |_, _| {
-                    let _ = rx.await;
-                    let _ = done_tx.send(true);
-                })
-                .detach();
-            });
-        }
-    }
-
-    /// Syncs the shell's per-owner open tab list into this panel so surface cleanup (such as
-    /// keeping `pull-request-addon` alive only while another PR tab remains open) inspects the
-    /// active owner's tabs rather than tabs accumulated from previous threads.
+    /// Syncs the shell's per-owner open tab list into this panel, so it inspects the active owner's
+    /// tabs rather than tabs accumulated from previous threads.
     pub(crate) fn set_tabs(&mut self, tabs: RightPanelTabs) {
         self.tabs = tabs;
     }
@@ -2575,28 +2378,19 @@ impl RightPanel {
             .iter()
             .find(|a| a.manifest.id == id && a.placeholder.is_none())?
             .clone();
-        let tokens = self.tokens.clone();
-        let context = self.web_panel_context_for_addon(id);
-        let config = web_panel::WebPanelConfig::for_addon(&addon);
-        let connection = self.web_panel_connection.clone();
-        let orbit_tasks = Arc::clone(&self.orbit_tasks);
-        let host = cx.new(|cx| {
-            web_panel::WebPanelHost::new_with_host_runtime(
-                config,
-                tokens,
-                context,
-                connection,
-                Some(orbit_tasks),
-                self.card_clip.clone(),
-                window,
-                cx,
-            )
-        });
+        let host = pages::web_page(
+            &addon,
+            self.tokens.clone(),
+            self.web_panel_context_for_addon(id),
+            self.web_panel_connection.clone(),
+            Arc::clone(&self.orbit_tasks),
+            self.card_clip.clone(),
+            window,
+            cx,
+        );
         let visible = self.surface_visible
             && !self.page_covered_by_task_agent(id)
-            && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
-                || (id == addons::PULL_REQUEST_ADDON_ID
-                    && self.tab == RightPanelTab::PullRequests));
+            && self.tab.addon_id() == Some(id);
         let serving = self.addon_serving_tab(id);
         let environment_id = self.environment_id.clone();
         host.update(cx, |panel, cx| {
@@ -2635,20 +2429,11 @@ impl RightPanel {
         cx.subscribe_in(
             host,
             window,
-            move |this, host, event: &web_panel::WebPanelEvent, window, cx| match event {
-                web_panel::WebPanelEvent::HostAction(
-                    web_host_bridge::HostPanelAction::PullRequestDraft { unsent },
-                ) => {
-                    if !unsent && this.page_scope == scope {
-                        this.ask_pull_request_again(owner.as_ref(), host, cx);
-                    }
-                }
+            move |this, _, event: &web_panel::WebPanelEvent, window, cx| match event {
                 // Another profile is bound: what this page does is not for its tabs.
                 _ if this.page_scope != scope => {}
                 web_panel::WebPanelEvent::CallsFinished => this.trim_parked_web_panels(cx),
                 web_panel::WebPanelEvent::PageChanged => {
-                    // Another document, or one that an earlier Conn left.
-                    this.ask_pull_request_again(owner.as_ref(), host, cx);
                     cx.emit(RightPanelEvent::BrowserNavChanged)
                 }
                 web_panel::WebPanelEvent::AddressChanged => {
@@ -2678,11 +2463,20 @@ impl RightPanel {
                 }
                 web_panel::WebPanelEvent::HostAction(action) => {
                     let _ = window;
-                    let moved = addon_id == addons::PULL_REQUEST_ADDON_ID
-                        && this.pull_request_page_moved(owner.clone(), action, cx);
-                    if !moved {
-                        this.handle_web_panel_host_action(owner.clone(), action, cx);
-                    }
+                    this.handle_web_panel_host_action(owner.clone(), action, cx);
+                }
+                web_panel::WebPanelEvent::OpenPullRequest {
+                    host,
+                    repository,
+                    number,
+                    answer,
+                } => {
+                    let target = PullRequestTarget::from_link(Some(host), repository, *number, "");
+                    cx.emit(RightPanelEvent::OpenPullRequest {
+                        owner: owner.clone(),
+                        call: target.map(PullRequestCall::new),
+                        answer: Some(answer.clone()),
+                    });
                 }
             },
         )
@@ -2813,7 +2607,7 @@ impl RightPanel {
         cx: &mut Context<'_, Self>,
     ) -> Result<Entity<web_panel::WebPanelHost>, String> {
         let shown = self.owner.as_ref() == Some(owner);
-        let config = match tab {
+        let addon = match tab {
             RightPanelTab::Addon(id) => {
                 let unavailable = self
                     .addons
@@ -2836,7 +2630,7 @@ impl RightPanel {
                 if let Some(reason) = addon.unavailable_reason() {
                     return Err(reason);
                 }
-                web_panel::WebPanelConfig::for_addon(addon)
+                addon.clone()
             }
             _ => return Err("Expected a web-based panel.".into()),
         };
@@ -2856,19 +2650,16 @@ impl RightPanel {
         } else {
             // Parked hosts only receive their owning environment's connection when foregrounded
             // via `set_context`, preventing cross-environment connection leaks.
-            let orbit_tasks = Arc::clone(&self.orbit_tasks);
-            let host = cx.new(|cx| {
-                web_panel::WebPanelHost::new_with_host_runtime(
-                    config,
-                    self.tokens.clone(),
-                    context,
-                    None,
-                    Some(orbit_tasks),
-                    self.card_clip.clone(),
-                    window,
-                    cx,
-                )
-            });
+            let host = pages::web_page(
+                &addon,
+                self.tokens.clone(),
+                context,
+                None,
+                Arc::clone(&self.orbit_tasks),
+                self.card_clip.clone(),
+                window,
+                cx,
+            );
             host.update(cx, |page, cx| {
                 page.set_environment(owner.environment.clone(), cx);
                 page.set_visible(false, cx);
@@ -2973,12 +2764,6 @@ impl RightPanel {
         if self.owner.as_ref() == next {
             return;
         }
-        // Clear any unconsumed PR command/mode and per-owner tab list so thread A's state never
-        // leaks into thread B when the right panel is closed or switches owners. Where the command
-        // was going waits for thread A.
-        self.requeue_pull_request();
-        self.pr_addon_last_mode = None;
-        self.in_flight_pr_transition = None;
         // Read the leaving thread's tabs as they go: its open panels park as open and keep
         // running hidden; pages mounted only for an agent park as disposable.
         let open_tabs = std::mem::take(&mut self.tabs);
@@ -3144,8 +2929,7 @@ impl RightPanel {
         if let Some(device) = &self.device {
             return device.clone();
         }
-        let tokens = self.tokens.clone();
-        let device = cx.new(|cx| DevicePanel::new(tokens, self.card_clip.clone(), window, cx));
+        let device = pages::device_page(self.tokens.clone(), self.card_clip.clone(), window, cx);
         cx.subscribe(&device, |_, _, _: &device::RefreshVirtualMachines, cx| {
             cx.emit(RightPanelEvent::RefreshVirtualMachines);
         })
@@ -3160,16 +2944,8 @@ impl RightPanel {
             },
         )
         .detach();
-        let annotations = self.annotations.clone();
-        let view = self.device_view();
-        let fleet = self.device_fleet.clone();
-        device.update(cx, |p, cx| {
-            p.set_fleet(fleet, cx);
-            if let Some((records, claimers, ready, moves)) = annotations {
-                p.sync_annotations(records, claimers, ready, moves, cx);
-            }
-            p.set_view(view, cx);
-        });
+        let (fleet, view) = (self.device_fleet.clone(), self.device_view());
+        pages::start_device(&device, fleet, self.annotations.clone(), view, cx);
         self.device = Some(device.clone());
         device
     }
@@ -3345,11 +3121,9 @@ impl RightPanel {
         }
         self.parked_web_panels.remove(owner);
         self.waiting.retain(|(of, ..)| of != owner);
+        self.pull_request_opens.forget_owner(owner);
         if self.owner.as_ref() == Some(owner) {
             self.addon_hosts.clear();
-            self.pending_pr_command = None;
-            self.pr_addon_last_mode = None;
-            self.in_flight_pr_transition = None;
             self.tabs = RightPanelTabs::default();
         }
         if let Some(device) = &self.device {
@@ -3406,11 +3180,6 @@ impl RightPanel {
     }
 
     #[cfg(test)]
-    pub(crate) fn pull_requests_mounted_for_test(&self) -> bool {
-        self.pull_requests_opened
-    }
-
-    #[cfg(test)]
     pub(crate) fn diff_mounted_for_test(&self) -> bool {
         self.diff.is_some()
     }
@@ -3418,6 +3187,11 @@ impl RightPanel {
     #[cfg(test)]
     pub(crate) fn device_mounted_for_test(&self) -> bool {
         self.device.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device_fleet_for_test(&self) -> &device::DeviceFleet {
+        &self.device_fleet
     }
 
     #[cfg(test)]
@@ -3510,7 +3284,7 @@ impl RightPanel {
         let database_busy = self
             .database
             .as_ref()
-            .is_some_and(|database| database.read(cx).has_active_or_unsaved_query());
+            .is_some_and(|database| database.read(cx).has_active_or_unsaved_query(cx));
         #[cfg(not(feature = "panel-database"))]
         let database_busy = false;
         BusySubsystems {
@@ -3836,11 +3610,12 @@ impl RightPanel {
         };
         self.pull_request_code_return = Some(PullRequestCodeReturn {
             owner: self.owner.clone(),
+            address: self.page_address(&tab, cx),
             tab,
             target: target.clone(),
         });
         self.refresh_pull_request_definitions(cx);
-        self.set_tab_internal(RightPanelTab::Diff, false, cx);
+        self.set_tab(RightPanelTab::Diff, cx);
         cx.emit(RightPanelEvent::OpenTab(RightPanelTab::Diff));
         cx.notify();
         Ok(())
@@ -3935,10 +3710,16 @@ impl RightPanel {
         self.refresh_pull_request_definitions(cx);
     }
 
+    /// The address the page of web panel tab `tab` shows, while it is there.
+    fn page_address(&self, tab: &RightPanelTab, cx: &App) -> Option<String> {
+        let host = self.addon_hosts.get(tab.addon_id()?)?;
+        Some(host.read(cx).current_url())
+    }
+
     /// Leaves the pull request file and returns to the panel that opened it, on the same pull
-    /// request, file and scroll position. A live caller page kept its own state and is only
-    /// shown again; a page that was closed meanwhile is asked to reopen that pull request, file
-    /// and scroll position.
+    /// request. A caller page that still shows what it did kept its own state, file and scroll
+    /// position included, and is only shown again. Mission Control opens the pull request again
+    /// when its page closed or went elsewhere meanwhile.
     pub(crate) fn pull_request_code_back(&mut self, cx: &mut Context<'_, Self>) {
         let Some(back) = self.pull_request_code_return.take() else {
             return;
@@ -3952,23 +3733,23 @@ impl RightPanel {
             return;
         }
         let tab = back.tab;
-        if tab == RightPanelTab::PullRequests
-            && !self.addon_hosts.contains_key(addons::PULL_REQUEST_ADDON_ID)
-        {
+        self.set_tab(tab.clone(), cx);
+        cx.emit(RightPanelEvent::OpenTab(tab.clone()));
+        let stayed = back.address.is_some() && self.page_address(&tab, cx) == back.address;
+        if tab.addon_id() == Some(addons::MISSION_CONTROL_ADDON_ID) && !stayed {
             let target = &back.target;
-            let args = serde_json::json!({
-                "projectId": target.project_id,
-                "host": target.host,
-                "repository": target.repository,
-                "number": target.number,
-                "file": target.file.selected_path(),
-                "line": target.line,
-                "scrollTop": target.scroll_top,
+            let target = PullRequestTarget::from_link(
+                Some(&target.host),
+                &target.repository,
+                target.number,
+                "",
+            );
+            cx.emit(RightPanelEvent::OpenPullRequest {
+                owner: self.owner.clone(),
+                call: target.map(PullRequestCall::new),
+                answer: None,
             });
-            self.dispatch_or_queue_pr_command(PrAddonMode::Detail, "open_pull_request", args, cx);
         }
-        self.set_tab_internal(tab.clone(), false, cx);
-        cx.emit(RightPanelEvent::OpenTab(tab));
         cx.notify();
     }
 
@@ -4052,6 +3833,8 @@ impl RightPanel {
     /// selects its tab; a page not mounted yet gets the task when it mounts.
     pub fn open_task(&mut self, task_id: i64, cx: &mut Context<'_, Self>) {
         self.selected_task_id = Some(task_id);
+        let page = self.shown_page_of_profile();
+        self.pull_request_opens.forget(&page);
         // The shown thread's task agent gives way to the task; another thread's stays with it.
         if self.page_covered_by_task_agent(addons::MISSION_CONTROL_ADDON_ID) {
             self.task_agent = None;
@@ -4123,7 +3906,6 @@ impl RightPanel {
         self.panel_open = visibility.open;
         self.sync_surface_visibility(cx);
         self.show_waiting_line(cx);
-        self.show_waiting_pull_request(cx);
     }
 
     /// Marks the line another Mac opened the shown file at. A panel that is closed or covered draws
@@ -4200,30 +3982,15 @@ impl RightPanel {
             device.update(cx, |d, cx| d.set_view(view, cx));
         }
         for (id, host) in &self.addon_hosts {
-            let is_pull_request = id == addons::PULL_REQUEST_ADDON_ID;
             let show = self.surface_visible
                 && !self.page_covered_by_task_agent(id)
-                && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
-                    || (is_pull_request && self.tab == RightPanelTab::PullRequests));
+                && self.tab.addon_id() == Some(id);
             host.update(cx, |p, cx| p.set_visible(show, cx));
         }
         // Diff loads only while shown, as in Conn.
         if let Some(diff) = &self.diff {
             diff.update(cx, |p, cx| p.set_active(show_diff, cx));
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending_pr_command_for_test(&self) -> Option<&'static str> {
-        self.pending_pr_command.as_ref().map(|(tool, _)| *tool)
-    }
-
-    /// Test helper: the queued pull-request command with its arguments.
-    #[cfg(test)]
-    pub(crate) fn pending_pr_command_args_for_test(
-        &self,
-    ) -> Option<(&'static str, serde_json::Value)> {
-        self.pending_pr_command.clone()
     }
 
     /// Test helper: handles `action` as the shown thread's bridged panel sends it through
@@ -4238,76 +4005,9 @@ impl RightPanel {
         self.handle_web_panel_host_action(owner, action, cx);
     }
 
-    #[cfg(test)]
-    pub(crate) fn handle_pr_host_action_for_test(
-        &mut self,
-        inbox: bool,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let action = if inbox {
-            web_host_bridge::HostPanelAction::OpenPullRequestsInbox
-        } else {
-            web_host_bridge::HostPanelAction::OpenPullRequest {
-                project_id: Some("proj-1".to_owned()),
-                host: "github.com".to_owned(),
-                repository: "nckrtl/conn".to_owned(),
-                number: 709,
-                url: "https://github.com/nckrtl/conn/pull/709".to_owned(),
-            }
-        };
-        let owner = self.owner.clone();
-        self.handle_web_panel_host_action(owner, &action, cx);
-    }
-
-    fn dispatch_or_queue_pr_command(
-        &mut self,
-        mode: PrAddonMode,
-        tool: &'static str,
-        args: serde_json::Value,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.pr_addon_last_mode = Some(mode);
-        self.pending_pr_command = None;
-        if let Some(panel_host) = self.addon_hosts.get(addons::PULL_REQUEST_ADDON_ID).cloned() {
-            let (done_tx, done_rx) = tokio::sync::watch::channel(false);
-            self.in_flight_pr_transition = Some(done_rx);
-            panel_host.update(cx, |panel, cx| {
-                let rx = panel.invoke_tool_with(
-                    tool,
-                    args,
-                    web_panel::TOOL_CALL_TIMEOUT,
-                    web_panel::ToolCallContextScope::Any,
-                    cx,
-                );
-                cx.spawn(async move |_, _| {
-                    let _ = rx.await;
-                    let _ = done_tx.send(true);
-                })
-                .detach();
-            });
-        } else {
-            self.pending_pr_command = Some((tool, args));
-        }
-    }
-
     /// Switches the active right-panel tab (opening it if not yet open), lazily spawning the
     /// terminal PTY on first visit. Browser shows the browser tab shown last, or a new one.
     pub fn set_tab(&mut self, tab: RightPanelTab, cx: &mut Context<'_, Self>) {
-        self.set_tab_internal(tab, true, cx);
-    }
-
-    fn set_tab_internal(
-        &mut self,
-        tab: RightPanelTab,
-        sync_pr_mode: bool,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let tab = match tab {
-            RightPanelTab::Addon(id) if id == addons::PULL_REQUEST_ADDON_ID => {
-                RightPanelTab::PullRequests
-            }
-            other => other,
-        };
         if tab == RightPanelTab::File {
             if let Some(document) = self.orbit_document.clone() {
                 self.set_orbit_document(document, cx);
@@ -4328,15 +4028,7 @@ impl RightPanel {
         }
         let tab_changed = self.tab != tab;
         let is_terminal = tab == RightPanelTab::Terminal;
-        self.tab = tab.clone();
-        self.show_waiting_pull_request(cx);
-        if sync_pr_mode
-            && tab == RightPanelTab::PullRequests
-            && self.pr_addon_last_mode.is_none()
-            && !matches!(self.pending_pr_command, Some(("open_pull_request", _)))
-        {
-            self.pr_addon_last_mode = Some(PrAddonMode::Inbox);
-        }
+        self.tab = tab;
         if !tab_changed {
             cx.notify();
             return;
@@ -4346,128 +4038,6 @@ impl RightPanel {
             self.terminal.update(cx, |p, cx| p.ensure_started(cx));
         }
         cx.notify();
-    }
-
-    /// Asks the shown thread's Pull requests page to go where another Mac, or a restart, left its
-    /// tab: a pull request or the inbox. The page refuses while it holds text that is not sent, which
-    /// only it can tell, so the place waits here until the page went there. It is asked again when it
-    /// says that its text is gone, and once it loaded or was taken over from an earlier Conn.
-    fn show_waiting_pull_request(&mut self, cx: &mut Context<'_, Self>) {
-        if !self.surface_visible || self.tab != RightPanelTab::PullRequests {
-            return;
-        }
-        let (Some(owner), Some(page)) = (
-            self.owner.clone(),
-            self.addon_hosts.get(addons::PULL_REQUEST_ADDON_ID).cloned(),
-        ) else {
-            return;
-        };
-        let Some(place) = self.waiting_pull_request(&owner).cloned() else {
-            return;
-        };
-        if let Some(asked) = &mut self.asked_to_follow
-            && asked.page == page.entity_id()
-        {
-            asked.again = true;
-            return;
-        }
-        let pull_request = match &place {
-            Some(Destination::PullRequest {
-                host,
-                repository,
-                number,
-            }) => serde_json::json!({
-                "projectId": self.project_id,
-                "host": host,
-                "repository": repository,
-                "number": number,
-            }),
-            _ => serde_json::Value::Null,
-        };
-        self.asked_to_follow = Some(AskedToFollow {
-            page: page.entity_id(),
-            again: false,
-        });
-        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
-        self.in_flight_pr_transition = Some(done_rx);
-        let answer = page.update(cx, |page, cx| {
-            page.invoke_tool_with(
-                FOLLOW_TAB,
-                serde_json::json!({ "pullRequest": pull_request }),
-                web_panel::TOOL_CALL_TIMEOUT,
-                web_panel::ToolCallContextScope::Any,
-                cx,
-            )
-        });
-        let scope = self.page_scope;
-        cx.spawn(async move |this, cx| {
-            let followed = answer
-                .await
-                .is_ok_and(|answer| answer.is_ok_and(|answer| answer["followed"] == true));
-            let _ = done_tx.send(true);
-            let _ = this.update(cx, |this, cx| {
-                // Another profile's threads can have the same ids.
-                if followed && this.page_scope == scope {
-                    this.pull_request_followed(&owner, &place, page.entity_id());
-                }
-                let asked = this
-                    .asked_to_follow
-                    .take_if(|asked| asked.page == page.entity_id());
-                if asked.is_some_and(|asked| asked.again) {
-                    this.show_waiting_pull_request(cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// `page` of thread `owner` may do now what it refused, or could not be asked, when its tab went
-    /// elsewhere or closed. An add-on without a pull request does nothing.
-    fn ask_pull_request_again(
-        &mut self,
-        owner: Option<&conn_state::PanelOwner>,
-        page: &Entity<web_panel::WebPanelHost>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let Some(owner) = owner else {
-            return;
-        };
-        if self.addon_host_of(owner, addons::PULL_REQUEST_ADDON_ID) != Some(page) {
-            return;
-        }
-        if self.owner.as_ref() == Some(owner) {
-            self.show_waiting_pull_request(cx);
-        }
-        cx.emit(RightPanelEvent::PullRequestMayClose {
-            owner: owner.clone(),
-        });
-    }
-
-    /// `page` of thread `owner` went to `place`, so that no longer waits. A later place still does.
-    fn pull_request_followed(
-        &mut self,
-        owner: &conn_state::PanelOwner,
-        place: &Option<Destination>,
-        page: gpui_kit::EntityId,
-    ) {
-        if self.waiting_pull_request(owner) == Some(place) {
-            self.forget_waiting(owner, &PanelSurface::Kind(RightPanelTab::PullRequests));
-        }
-        let shown = self.addon_hosts.get(addons::PULL_REQUEST_ADDON_ID);
-        if shown.is_some_and(|shown| shown.entity_id() == page) {
-            self.pr_addon_last_mode = Some(match place {
-                Some(_) => PrAddonMode::Detail,
-                None => PrAddonMode::Inbox,
-            });
-        }
-    }
-
-    /// Where the Pull requests tab of thread `owner` still has to go: `Some(None)` is the inbox.
-    fn waiting_pull_request(&self, owner: &conn_state::PanelOwner) -> Option<&Option<Destination>> {
-        let surface = PanelSurface::Kind(RightPanelTab::PullRequests);
-        let mut waiting = self.waiting.iter();
-        let (.., place) = waiting.find(|(of, waiting, _)| of == owner && *waiting == surface)?;
-        Some(place)
     }
 
     /// Shows browser tab `id`, opening it if it is new.
@@ -4627,39 +4197,17 @@ impl RightPanel {
             if id == addons::MISSION_CONTROL_ADDON_ID {
                 self.selected_task_id = None;
                 self.pending_open_task_id = None;
+                let page = self.shown_page_of_profile();
+                self.pull_request_opens.forget(&page);
             }
             if self.page_covered_by_task_agent(id) {
                 self.task_agent = None;
                 cx.emit(RightPanelEvent::CloseTaskAgent);
             }
         }
-        let is_pr_surface = matches!(surface, PanelSurface::Kind(RightPanelTab::PullRequests))
-            || matches!(
-                surface,
-                PanelSurface::Kind(RightPanelTab::Addon(id)) if id == addons::PULL_REQUEST_ADDON_ID
-            );
-        let host = if is_pr_surface {
-            let other_pr_open = self.tabs.tabs().iter().any(|open| {
-                matches!(open, PanelSurface::Kind(RightPanelTab::PullRequests))
-                    || matches!(
-                        open,
-                        PanelSurface::Kind(RightPanelTab::Addon(id))
-                            if id == addons::PULL_REQUEST_ADDON_ID
-                    )
-            });
-            if other_pr_open {
-                None
-            } else {
-                self.pending_pr_command = None;
-                self.pr_addon_last_mode = None;
-                self.in_flight_pr_transition = None;
-                self.addon_hosts.remove(addons::PULL_REQUEST_ADDON_ID)
-            }
-        } else {
-            match surface {
-                PanelSurface::Kind(RightPanelTab::Addon(id)) => self.addon_hosts.remove(id),
-                _ => None,
-            }
+        let host = match surface {
+            PanelSurface::Kind(RightPanelTab::Addon(id)) => self.addon_hosts.remove(id),
+            _ => None,
         };
         if let Some(host) = host {
             host.update(cx, |page, cx| page.tab_closed(cx));
@@ -4907,15 +4455,10 @@ impl Render for RightPanel {
                     "The Database panel is not enabled in this build.",
                 )
                 .into_any_element(),
-                RightPanelTab::PullRequests => self.render_pull_request_surface(true, window, cx),
                 RightPanelTab::Device => self.ensure_device(window, cx).into_any_element(),
                 RightPanelTab::Addon(id) => {
                     let id = id.clone();
-                    if id == addons::PULL_REQUEST_ADDON_ID {
-                        self.render_pull_request_surface(true, window, cx)
-                    } else {
-                        self.render_addon_surface(&id, window, cx)
-                    }
+                    self.render_addon_surface(&id, window, cx)
                 }
             }
         };
@@ -4942,6 +4485,7 @@ impl Render for RightPanel {
             return v_flex()
                 .size_full()
                 .children(self.render_mcp_legacy_recovery_banner(cx))
+                .children(self.render_pull_request_failure(cx))
                 .child(wrapped_body);
         }
         v_flex()
@@ -4950,6 +4494,7 @@ impl Render for RightPanel {
             .child(self.render_tabs(cx))
             .child(div().w_full().h(px(1.0)).bg(divider))
             .children(self.render_mcp_legacy_recovery_banner(cx))
+            .children(self.render_pull_request_failure(cx))
             .child(wrapped_body)
     }
 }
@@ -5148,106 +4693,113 @@ impl RightPanel {
 
 /// Handles host actions from bridged web panels, whatever their panel id.
 impl RightPanel {
-    /// Opens a specific pull request detail page inside the unified `Pull requests` panel,
-    /// dispatching or queuing `open_pull_request` and activating `RightPanelTab::PullRequests`.
-    pub(crate) fn open_pull_request(
-        &mut self,
-        project_id: Option<String>,
-        host: Option<String>,
-        repository: String,
-        number: i64,
-        url: String,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let args = serde_json::json!({
-            "projectId": project_id,
-            "host": host,
-            "repository": repository,
-            "number": number,
-            "url": url,
-        });
-        let host = host.or_else(|| Some(url::Url::parse(&url).ok()?.host_str()?.to_owned()));
-        let shown = host.zip(u64::try_from(number).ok());
-        let shown =
-            shown.and_then(|(host, number)| Destination::pull_request(&host, &repository, number));
-        self.leave_waiting_pull_request();
-        self.dispatch_or_queue_pr_command(PrAddonMode::Detail, "open_pull_request", args, cx);
-        self.set_tab_internal(RightPanelTab::PullRequests, false, cx);
-        cx.emit(RightPanelEvent::OpenTab(RightPanelTab::PullRequests));
-        self.report_pull_request(shown, cx);
+    /// The thread that shows and the bound profile, which together have one Mission Control page.
+    fn shown_page_of_profile(&self) -> (Option<i64>, Option<conn_state::PanelOwner>) {
+        (self.page_scope, self.owner.clone())
     }
 
-    /// Keeps where the queued command of the shown thread's Pull requests page was going, for when
-    /// the thread shows again.
-    fn requeue_pull_request(&mut self) {
-        let Some((tool, args)) = self.pending_pr_command.take() else {
-            return;
-        };
-        let place = match tool {
-            "open_inbox" => None,
-            "open_pull_request" => match pull_request_of(&args) {
-                Some(shown) => Some(shown),
-                None => return,
-            },
-            _ => return,
-        };
-        let surface = PanelSurface::Kind(RightPanelTab::PullRequests);
-        if let Some(owner) = self.owner.clone()
-            && !self
-                .waiting
-                .iter()
-                .any(|(of, waiting, _)| *of == owner && *waiting == surface)
-        {
-            self.waiting.push((owner, surface, place));
-        }
-    }
-
-    /// The shown thread's Pull requests tab went to `shown`, or to its inbox.
-    fn report_pull_request(&self, shown: Option<Destination>, cx: &mut Context<'_, Self>) {
-        if let Some(owner) = self.owner.clone() {
-            cx.emit(RightPanelEvent::PullRequestShown { owner, shown });
-        }
-    }
-
-    /// The user moved within the Pull requests page of thread `owner`: it is there already, so
-    /// nothing is sent back to it. Whether `action` was such a move.
-    fn pull_request_page_moved(
+    /// `call` is what thread `owner` asked for last. In the thread that shows, a task that still had
+    /// to open and a task agent over the page give way to it, as they do to another task.
+    pub(crate) fn begin_pull_request(
         &mut self,
         owner: Option<conn_state::PanelOwner>,
-        action: &web_host_bridge::HostPanelAction,
+        call: PullRequestCall,
         cx: &mut Context<'_, Self>,
-    ) -> bool {
-        let (mode, shown) = match action {
-            web_host_bridge::HostPanelAction::OpenPullRequest {
-                host,
-                repository,
-                number,
-                ..
-            } => {
-                let number = u64::try_from(*number).ok();
-                let shown = number.and_then(|n| Destination::pull_request(host, repository, n));
-                (PrAddonMode::Detail, shown)
+    ) -> PullRequestTicket {
+        if self.owner == owner {
+            self.pending_open_task_id = None;
+            if self.page_covered_by_task_agent(addons::MISSION_CONTROL_ADDON_ID) {
+                self.task_agent = None;
+                cx.emit(RightPanelEvent::CloseTaskAgent);
+                self.sync_surface_visibility(cx);
             }
-            web_host_bridge::HostPanelAction::OpenPullRequestsInbox => (PrAddonMode::Inbox, None),
-            _ => return false,
-        };
-        let Some(owner) = owner.or_else(|| self.owner.clone()) else {
-            return true;
-        };
-        self.forget_waiting(&owner, &PanelSurface::Kind(RightPanelTab::PullRequests));
-        if self.owner.as_ref() == Some(&owner) {
-            self.pending_pr_command = None;
-            self.pr_addon_last_mode = Some(mode);
         }
-        cx.emit(RightPanelEvent::PullRequestShown { owner, shown });
-        true
+        cx.notify();
+        let page = (self.page_scope, owner);
+        self.pull_request_opens.begin(page, call)
     }
 
-    /// The Pull requests tab goes somewhere here, so where another Mac left it no longer counts.
-    fn leave_waiting_pull_request(&mut self) {
-        if let Some(owner) = self.owner.clone() {
-            self.forget_waiting(&owner, &PanelSurface::Kind(RightPanelTab::PullRequests));
+    /// Shows `failure` in the thread on screen, for a link that names no pull request.
+    pub(crate) fn refuse_pull_request(
+        &mut self,
+        failure: PullRequestFailure,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let page = self.shown_page_of_profile();
+        self.pull_request_opens.refuse(page, failure);
+        cx.notify();
+    }
+
+    /// Whether nothing was asked for in the same thread since `ticket`, and its tab is still there.
+    pub(crate) fn is_latest_pull_request(&self, ticket: &PullRequestTicket) -> bool {
+        self.pull_request_opens.is_latest(ticket)
+    }
+
+    /// The request of `ticket` ended. A failure shows above the page of its thread and profile.
+    pub(crate) fn finish_pull_request(
+        &mut self,
+        ticket: &PullRequestTicket,
+        failure: Option<PullRequestFailure>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.pull_request_opens.finish(ticket, failure);
+        cx.notify();
+    }
+
+    /// Mission Control's page in the thread that shows, or in none.
+    pub(crate) fn shown_mission_control(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<Entity<web_panel::WebPanelHost>> {
+        self.ensure_addon_host(addons::MISSION_CONTROL_ADDON_ID, window, cx)
+    }
+
+    /// The failure that shows for the thread on screen.
+    #[cfg(test)]
+    pub(crate) fn pull_request_failure_for_test(&self) -> Option<PullRequestFailure> {
+        let (_, failure) = self
+            .pull_request_opens
+            .failure(&self.shown_page_of_profile())?;
+        Some(failure.clone())
+    }
+
+    /// The strip above Mission Control that says why a pull request did not open. The page below
+    /// stays on what it showed.
+    fn render_pull_request_failure(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
+        if self.tab.addon_id() != Some(addons::MISSION_CONTROL_ADDON_ID) {
+            return None;
         }
+        let (call, failure) = self
+            .pull_request_opens
+            .failure(&self.shown_page_of_profile())?;
+        let panel = cx.entity();
+        let retry = call.cloned().map(|call| {
+            let panel = panel.clone();
+            move |_: &mut Window, cx: &mut App| {
+                panel.update(cx, |this, cx| {
+                    cx.emit(RightPanelEvent::OpenPullRequest {
+                        owner: this.owner.clone(),
+                        call: Ok(call.clone()),
+                        answer: None,
+                    });
+                });
+            }
+        });
+        let dismiss = move |_: &mut Window, cx: &mut App| {
+            panel.update(cx, |this, cx| {
+                let page = this.shown_page_of_profile();
+                this.pull_request_opens.forget(&page);
+                cx.notify();
+            });
+        };
+        let message = failure.message().to_owned();
+        Some(pages::pull_request_failure(
+            message,
+            &self.tokens,
+            retry,
+            dismiss,
+        ))
     }
 
     fn handle_web_panel_host_action(
@@ -5269,52 +4821,15 @@ impl RightPanel {
             return;
         }
         match action {
-            web_host_bridge::HostPanelAction::OpenPullRequest {
-                project_id,
-                host,
-                repository,
-                number,
-                url,
-            } => {
-                let project_id = project_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| self.project_id.clone());
-                self.open_pull_request(
-                    project_id,
-                    Some(host.clone()),
-                    repository.clone(),
-                    *number,
-                    url.clone(),
-                    cx,
-                );
-            }
+            // Its page's own event, which has someone to answer to.
+            web_host_bridge::HostPanelAction::OpenPullRequest { .. } => {}
             web_host_bridge::HostPanelAction::OpenPullRequestsInbox => {
-                self.leave_waiting_pull_request();
-                self.dispatch_or_queue_pr_command(
-                    PrAddonMode::Inbox,
-                    "open_inbox",
-                    serde_json::json!({}),
-                    cx,
-                );
-                self.set_tab_internal(RightPanelTab::PullRequests, false, cx);
-                cx.emit(RightPanelEvent::OpenTab(RightPanelTab::PullRequests));
-                self.report_pull_request(None, cx);
+                cx.emit(RightPanelEvent::OpenPullRequestsOverview);
             }
-            web_host_bridge::HostPanelAction::OpenIssue { url, .. }
-            | web_host_bridge::HostPanelAction::OpenExternal { url } => open_external(url),
-            web_host_bridge::HostPanelAction::ConnectGitHub => {
-                if !conn_ui::in_test() {
-                    conn_ui::RT.spawn(async move {
-                        if let Ok(client) = conn_desktop::orbit::OrbitPullRequestsClient::live()
-                            && let Ok(started) = client.start_github_oauth().await
-                        {
-                            open_external(&started.authorize_url);
-                        }
-                    });
-                }
+            web_host_bridge::HostPanelAction::OpenIssue { .. }
+            | web_host_bridge::HostPanelAction::OpenExternal { .. }
+            | web_host_bridge::HostPanelAction::ConnectGitHub => {
+                pages::act_outside(action);
             }
             web_host_bridge::HostPanelAction::SendPrompt { prompt } => {
                 cx.emit(RightPanelEvent::SendPrompt(prompt.clone()));
@@ -5361,7 +4876,7 @@ impl RightPanel {
                 cx.notify();
             }
             web_host_bridge::HostPanelAction::CloseTaskAgent => self.close_task_agent(cx),
-            // Its page's own subscription took it, and no other page has one.
+            // Only the retired Pull requests panel waited for an answer to it.
             web_host_bridge::HostPanelAction::PullRequestDraft { .. } => {}
             web_host_bridge::HostPanelAction::OpenPullRequestCode(target) => {
                 if let Err(refusal) = self.open_pull_request_code(owner, target, cx) {
@@ -5445,89 +4960,16 @@ impl RightPanel {
                 }
                 host.into_any_element()
             }
-            None if id == addons::MISSION_CONTROL_ADDON_ID => {
-                self.missing_addon_state(id, MISSION_CONTROL_MISSING, cx)
-            }
-            None => {
-                self.missing_addon_state(id, format!("Add-on panel \"{id}\" is not installed."), cx)
-            }
-        }
-    }
-
-    fn render_pull_request_surface(
-        &mut self,
-        inbox: bool,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        if inbox {
-            self.pull_requests_opened = true;
-        }
-        match self.ensure_addon_host(addons::PULL_REQUEST_ADDON_ID, window, cx) {
-            Some(host) => {
-                self.flush_pending_pr_command(&host, cx);
-                host.into_any_element()
-            }
-            None => self.missing_addon_state(
-                addons::PULL_REQUEST_ADDON_ID,
-                if inbox {
-                    "The Pull requests panel add-on is not installed."
-                } else {
-                    "The Pull request panel add-on is not installed."
-                },
-                cx,
+            None => pages::missing_addon_state(
+                id,
+                pages::missing_addon(id),
+                &self.addons,
+                &self.registration_retry_focus,
+                &self.card_clip,
+                &self.tokens,
+                cx.listener(|_, _, _, cx| cx.emit(RightPanelEvent::RetryPanelRegistration)),
             ),
         }
-    }
-
-    /// What a web panel's place shows without a page: why the profile left it without one
-    /// (not loaded yet, not registered, a configuration error, turned off), else `missing`. A
-    /// place that awaits its registration offers a Retry that reads the profile again.
-    fn missing_addon_state(
-        &self,
-        id: &str,
-        missing: impl Into<gpui_kit::SharedString>,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let addon = self.addons.iter().find(|addon| addon.manifest.id == id);
-        let reason = addon.and_then(addons::PanelAddon::unavailable_reason);
-        let message: gpui_kit::SharedString = match reason {
-            Some(reason) => reason.into(),
-            None => missing.into(),
-        };
-        if addon.is_some_and(addons::PanelAddon::awaits_registration) {
-            let name = addon.map_or(id, |addon| addon.manifest.name.as_str());
-            return div()
-                .relative()
-                .size_full()
-                .child(conn_panel_browser::load_error_view::render_load_error(
-                    conn_panel_browser::load_error_view::LoadErrorIds {
-                        view: format!("panel.unavailable.{id}").into(),
-                        view_ax: format!("panel.unavailable.{id}").into(),
-                        view_label: format!("{name} is unavailable").into(),
-                        retry: format!("panel-unavailable-retry-{id}").into(),
-                        retry_ax: format!("panel.unavailable.{id}.retry").into(),
-                    },
-                    conn_panel_browser::load_error_view::LoadErrorText {
-                        message: message.to_string(),
-                        detail: "Waiting for the Hub panel registry".to_owned(),
-                        address: None,
-                    },
-                    &self.registration_retry_focus,
-                    &self.card_clip,
-                    &self.tokens,
-                    cx.listener(|_, _, _, cx| cx.emit(RightPanelEvent::RetryPanelRegistration)),
-                ))
-                .into_any_element();
-        }
-        div()
-            .id(gpui_kit::SharedString::from(format!(
-                "panel.unavailable.{id}"
-            )))
-            .a11y_group(format!("panel.unavailable.{id}"), message.clone())
-            .size_full()
-            .child(chrome::empty_state(&self.tokens, message))
-            .into_any_element()
     }
 
     /// The message a web panel's place shows instead of a page, if any.
@@ -5687,7 +5129,7 @@ mod right_panel_bridge_tests {
 
         let owner_a = PanelOwner::new("env-a", "thread-a");
         let owner_b = PanelOwner::new("env-b", "thread-b");
-        let addon_id = addons::PULL_REQUEST_ADDON_ID;
+        let addon_id = addons::LINKED_ITEMS_ADDON_ID;
         let prompts_received = Arc::new(AtomicUsize::new(0));
         let prompts_clone = Arc::clone(&prompts_received);
         let starts_received = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -5697,9 +5139,9 @@ mod right_panel_bridge_tests {
             cx.open_window(gpui_kit::WindowOptions::default(), |window, cx| {
                 let panel = cx.new(|cx| {
                     let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
-                    // The Pull request panel as the Hub panel registry serves it.
+                    // The Linked items panel as the Hub panel registry serves it.
                     panel.set_addons_for_test(Arc::from(addons::load_hosted_panels_for_test(&[
-                        addons::PULL_REQUEST_ADDON_ID,
+                        addons::LINKED_ITEMS_ADDON_ID,
                     ])));
                     panel
                 });

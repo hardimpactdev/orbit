@@ -17,7 +17,7 @@ use gpui_kit::{
 
 use super::DatabasePanel;
 use super::store::{default_port_placeholder, name_placeholder, parse_port_input};
-use super::views::{line, raised, raised_rgba};
+use super::views::{line, raised, raised_rgba, render_notice};
 use conn_ui::chrome::{
     self, FloatingSurfaceExt as _, PILL_RADIUS_PX, UI_LINE_HEIGHT_PX, UI_TEXT_PX,
 };
@@ -31,9 +31,42 @@ const DISABLED_OPACITY: f32 = 0.35;
 const ACTION_BUTTON_HEIGHT_PX: f32 = 30.0;
 const ACTION_BUTTON_PAD_X_PX: f32 = 12.0;
 
+/// Why Save wrote nothing: another panel got to the connection the form started from first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FormConflict {
+    Changed,
+    Removed,
+}
+
+impl FormConflict {
+    /// What happened to `origin` in `saved` since the form opened on it, if anything.
+    pub(super) fn with(origin: &PanelConnection, saved: &[PanelConnection]) -> Option<Self> {
+        match saved.iter().find(|connection| connection.id == origin.id) {
+            None => Some(Self::Removed),
+            Some(current) if current != origin => Some(Self::Changed),
+            Some(_) => None,
+        }
+    }
+
+    pub(super) const fn message(self) -> &'static str {
+        match self {
+            Self::Changed => {
+                "This connection was changed in another panel, so nothing was saved. What you typed is still here: save it as a new connection, or cancel to keep the other change."
+            }
+            Self::Removed => {
+                "This connection was removed in another panel, so nothing was saved. What you typed is still here: save it as a new connection, or cancel to leave it removed."
+            }
+        }
+    }
+}
+
 /// State for the open connection editor form (`editing` in `DatabasePanel.tsx`).
 pub(crate) struct ConnectionFormState {
     pub(crate) draft: PanelConnection,
+    /// The saved connection the form started from; `None` for a new one.
+    pub(super) origin: Option<PanelConnection>,
+    /// Set when the last Save wrote nothing because `origin` is no longer what is saved.
+    pub(super) conflict: Option<FormConflict>,
     name_input: Entity<InputState>,
     host_input: Entity<InputState>,
     port_input: Entity<InputState>,
@@ -57,6 +90,7 @@ impl std::fmt::Debug for ConnectionFormState {
 impl ConnectionFormState {
     pub(crate) fn new(
         initial: PanelConnection,
+        origin: Option<PanelConnection>,
         window: &mut Window,
         cx: &mut Context<'_, DatabasePanel>,
     ) -> Self {
@@ -114,6 +148,8 @@ impl ConnectionFormState {
 
         Self {
             draft: initial,
+            origin,
+            conflict: None,
             name_input,
             host_input,
             port_input,
@@ -263,6 +299,20 @@ impl ConnectionFormState {
 
         let entity_cancel = entity.clone();
         let entity_save = entity;
+        if let Some(conflict) = self.conflict {
+            // The notice's own margin comes off, so it is as wide as the fields.
+            fields = fields.child(div().mx(px(-chrome::BAR_INSET_PX)).child(render_notice(
+                tokens,
+                "db-form-conflict",
+                conflict.message(),
+            )));
+        }
+        let (save_id, save_label) = if self.conflict.is_some() {
+            ("db-form-save-new", "Save as new connection")
+        } else {
+            ("db-form-save", "Save connection")
+        };
+        let as_new = self.conflict.is_some();
         // The 12px field gap plus the actions' 12px top margin (`.lab-db-form-actions`) is the
         // 24px between the last field and the buttons.
         fields = fields.child(
@@ -285,12 +335,18 @@ impl ConnectionFormState {
                 )
                 .child(
                     action_button(
-                        "db-form-save",
-                        "Save connection",
+                        save_id,
+                        save_label,
                         tokens,
                         !can_save,
                         move |_, window, cx| {
-                            entity_save.update(cx, |panel, cx| panel.save_editing(window, cx));
+                            entity_save.update(cx, |panel, cx| {
+                                if as_new {
+                                    panel.save_editing_as_new(window, cx);
+                                } else {
+                                    panel.save_editing(window, cx);
+                                }
+                            });
                         },
                     )
                     .test_support(),

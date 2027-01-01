@@ -72,6 +72,16 @@ impl rpc::Handler for Desk {
             posted: call.annotation_id == 5,
         })
     }
+    async fn task_owner_thread(
+        &self,
+        call: rpc::TaskOwnerThread,
+    ) -> Result<rpc::TaskOwnerThreadReply, String> {
+        self.note(&call);
+        Ok(rpc::TaskOwnerThreadReply::Created {
+            thread_id: call.request_id.to_string(),
+            created: true,
+        })
+    }
     async fn task_deliver(&self, call: rpc::TaskDeliver) -> Result<rpc::TaskDeliverReply, String> {
         self.note(&call);
         Ok(rpc::TaskDeliverReply::Delivered {
@@ -199,6 +209,13 @@ impl rpc::Handler for Desk {
         self.note(&call);
         Err("desk.audit: refused".into())
     }
+    fn firewall_ufw_preflight(
+        &self,
+        call: rpc::FirewallUfwPreflight,
+    ) -> Result<orbit_proto::firewall::ufw::Preflight, String> {
+        self.note(&call);
+        Ok(ufw_rules())
+    }
     fn process_logs(&self, call: rpc::ProcessLogs) -> Result<rpc::ProcessLogsReply, String> {
         self.note(&call);
         assert_ne!(call.name, "panics", "synthetic");
@@ -284,6 +301,13 @@ fn firewall() -> Report {
     let report =
         json!({"table": "orbit", "present": true, "in_sync": true, "rules": [], "live": []});
     serde_json::from_value(report).unwrap()
+}
+
+fn ufw_rules() -> orbit_proto::firewall::ufw::Preflight {
+    orbit_proto::firewall::ufw::Preflight {
+        rules: vec!["22/tcp ALLOW IN Anywhere # ssh".into()],
+        ufw_rules_sha256: orbit_proto::firewall::Digest::of(b"22/tcp ALLOW IN Anywhere # ssh"),
+    }
 }
 
 fn inventory(instance: u64) -> Inventory {
@@ -383,6 +407,16 @@ fn valid_calls() -> Vec<Case> {
                 revision: 1,
             },
             Ok(rpc::AnnotationDeliverReply { posted: true }),
+        ),
+        valid(
+            &rpc::TaskOwnerThread {
+                instance_id: Some(7),
+                environment_id: "env".into(),
+                request_id: handoff,
+                title: "ACME-3: Fix the menu".into(),
+                model: rpc::TaskTurnModel {instance_id: "codex".into(), model: "gpt-5.4".into(), effort: None},
+            },
+            Ok(rpc::TaskOwnerThreadReply::Created { thread_id: handoff.to_string(), created: true }),
         ),
         valid(
             &rpc::TaskDeliver {
@@ -529,6 +563,7 @@ fn valid_calls() -> Vec<Case> {
         ),
         valid(&rpc::FirewallList {}, Ok(firewall())),
         valid(&rpc::FirewallAudit {}, Err("desk.audit: refused".into())),
+        valid(&rpc::FirewallUfwPreflight {}, Ok(ufw_rules())),
         valid(
             &process_logs("worker"),
             Ok(rpc::ProcessLogsReply {

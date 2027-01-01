@@ -17,6 +17,7 @@ use super::{find, project_of};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, data},
+    db::{self, instances as idb},
     operations::{self, instances::application},
     redact,
 };
@@ -46,6 +47,19 @@ async fn logs(
         return Err(ApiError::validation("lines", "must be between 1 and 1000"));
     }
     let i = find(&id).await?;
+    if idb::vm_template(i.id).await?.is_some()
+        || db::get_node(&i.node)
+            .await?
+            .is_some_and(|node| node.platform != "linux")
+    {
+        return Err(ApiError::conflict(
+            "instance.logs_unsupported",
+            format!(
+                "instance {} runs on a macOS VM and does not support container logs",
+                i.id
+            ),
+        ));
+    }
     if i.container.is_none() {
         return Err(ApiError::conflict(
             "instance.lifecycle_conflict",
