@@ -93,13 +93,7 @@ pub(super) fn read(settings: &roles::Settings) -> Audit {
             docker_ports: Box::new(|| {
                 published(
                     docker::present(),
-                    || {
-                        listeners::served(
-                            Path::new("/proc"),
-                            &DOCKER_SOCKETS,
-                            Instant::now() + READER_LIMIT,
-                        )
-                    },
+                    || docker_serves(Path::new("/proc"), Instant::now() + READER_LIMIT),
                     || {
                         orbit_docker::reconcile::within(READER_LIMIT, async |client| {
                             client.published().await
@@ -349,6 +343,16 @@ fn listening(proc: &Path, until: Instant) -> Section<Listener> {
         }
         Err(error) => unread("listeners", &error, READ_FAILED),
     }
+}
+
+/// Whether a daemon serves Docker's socket, as `proc` has it. Nobody may connect otherwise: systemd would start the daemon, and
+/// that its containers.
+///
+/// # Errors
+///
+/// Those of [`listeners::served`].
+pub(crate) fn docker_serves(proc: &Path, until: Instant) -> io::Result<bool> {
+    listeners::served(proc, &DOCKER_SOCKETS, until)
 }
 
 /// The published ports of a running daemon. `list` connects to the daemon, so it runs only while `served` says that a

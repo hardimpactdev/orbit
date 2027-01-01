@@ -262,6 +262,25 @@ pub struct ContainerMeta {
     pub env_names: Vec<String>,
 }
 
+/// How a container runs or ended, and nothing of how it is configured.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ContainerRun {
+    /// The daemon-assigned ID.
+    pub id: String,
+    /// The container's own name.
+    pub name: String,
+    /// Docker's container state.
+    pub status: String,
+    /// The most recent start timestamp.
+    pub started_at: String,
+    /// When it ended last.
+    pub finished_at: String,
+    /// How it ended last.
+    pub exit_code: i64,
+    /// How often its restart policy started it again since it was last started on request.
+    pub restarts: u64,
+}
+
 /// Options for a bounded tail or live follow.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
@@ -608,6 +627,43 @@ impl Client {
             .into_iter()
             .filter_map(|listed| canonical_name(listed.names))
             .collect())
+    }
+
+    /// How the containers with the requested labels run, of those whose name `wanted` takes. One that goes meanwhile is left
+    /// out.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon cannot list or inspect the containers.
+    pub async fn runs(
+        &self,
+        labels: &BTreeMap<String, String>,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<Vec<ContainerRun>> {
+        let mut runs = Vec::new();
+        for name in self.containers(labels).await? {
+            if !wanted(&name) {
+                continue;
+            }
+            let Some(found) = optional(self.0.inspect_container(&name, None).await)? else {
+                continue;
+            };
+            let state = found.state.unwrap_or_default();
+            runs.push(ContainerRun {
+                id: found.id.unwrap_or_default(),
+                name,
+                status: state
+                    .status
+                    .map_or_else(String::new, |status| status.to_string()),
+                started_at: state.started_at.unwrap_or_default(),
+                finished_at: state.finished_at.unwrap_or_default(),
+                exit_code: state.exit_code.unwrap_or_default(),
+                restarts: found
+                    .restart_count
+                    .and_then(|count| count.try_into().ok())
+                    .unwrap_or_default(),
+            });
+        }
+        Ok(runs)
     }
 
     /// The TCP and UDP ports that running containers publish on the host now, as `docker ps` shows them.

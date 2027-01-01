@@ -22,6 +22,8 @@ pub const RECEIPT: &str = "receipt";
 pub const CHAT: &str = "chat";
 /// One ended [`crate::ScheduleRun`]. The node keeps it until the Hub answered.
 pub const SCHEDULE_RUN: &str = "schedule-run";
+/// One [`crate::process_states::Report`]. What a node sees now replaces what it told before, so it keeps none of them.
+pub const PROCESS_STATES: &str = "process-states";
 /// One [`crate::PowerNotice`], or the question whether an Instance may sleep.
 pub const POWER: &str = "power";
 /// One [`crate::object::ReadRequest`], answered with one chunk ([`crate::object::BusChunk`]).
@@ -100,11 +102,12 @@ impl Chat {
 
 /// The last token of each NATS subject `<prefix>.agent.<node>.<endpoint>` on which a node tells or asks the Hub something,
 /// and what does the same over the bus. The Hub subscribes to no other one, so none can be without its counterpart.
-pub const NODE_ENDPOINTS: [(&str, &[&str]); 15] = [
+pub const NODE_ENDPOINTS: [(&str, &[&str]); 16] = [
     ("progress", &[PROGRESS]),
     ("receipts", &[RECEIPT]),
     ("conn_observations", &[CHAT]),
     ("schedule_runs", &[SCHEDULE_RUN]),
+    ("process_states", &[PROCESS_STATES]),
     ("power", &[POWER]),
     // One subject takes three kinds of request on NATS.
     ("object", &[OBJECT, BULK, GITHUB_CREDENTIAL]),

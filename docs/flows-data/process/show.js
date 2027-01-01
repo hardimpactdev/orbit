@@ -26,6 +26,8 @@
       "    %%> What it does:",
       "    %%> - reads the Process record (`systemd` or `docker`) with `desired_state`, lifecycle `status`, observed `runtime_status`, `runtime_config`, `created_at`, and `updated_at`",
       "    %%> - redacts every value inside `runtime_config.environment` as `[REDACTED]`",
+      "    %%> - adds `observed`: what the node saw at its last look, from the Hub's memory. While the node is offline, its agent does not look, the Instance sleeps, or no look in the last 150 seconds saw the Process, `state` is `null` and `unknown` says why",
+      "    %%> - a `failed` Process that Orbit wants `stopped` is `stopped`",
       "    %%> Not included:",
       "    %%> - no node contact, no Operation, no NATS order",
       "    G-->>C: 200 Process<br/>data",

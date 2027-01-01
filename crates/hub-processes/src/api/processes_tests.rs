@@ -204,6 +204,121 @@ async fn create_validates_the_body_and_target(app: Application) {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
+/// A full report of `node`, of its Processes `(instance, id, state)`, as its agent sends it.
+async fn look(s: &TestState, node: &str, seen: &[(Option<i64>, i64, &str)]) {
+    orbit_hub_core::process_states::answer_nodes(s);
+    let processes: Vec<_> = seen
+        .iter()
+        .map(|(instance, process, state)| {
+            json!({"process": process, "instance": instance, "state": state, "restarts": 2,
+                   "since": "2026-12-31T10:00:00Z", "exit_code": (*state != "running").then_some(1)})
+        })
+        .collect();
+    // Each look is the first of another run of the agent.
+    let now = Utc::now();
+    let run = format!(
+        "00000000-0000-4000-8000-{:012x}",
+        now.timestamp_micros() % (1 << 47)
+    );
+    let report = json!({"run": run, "seq": 1, "looked_at": now, "changed": processes});
+    db::set_nats_key(node, node).await.unwrap();
+    let what = orbit_proto::ask::PROCESS_STATES;
+    let answer = s.asks.test_ask(what, node, report.to_string()).await;
+    assert_eq!(answer.unwrap(), r#"{"ok":true}"#);
+}
+
+/// What process:list and process:show both say of Process `id`.
+async fn observed(s: &TestState, id: i64) -> Value {
+    let (status, one) = call(s, Method::GET, &format!("{P}/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    let (_, all) = call(s, Method::GET, P, None).await;
+    let rows = all["data"].as_array().unwrap();
+    let listed = rows.iter().find(|row| row["id"] == id).unwrap();
+    assert_eq!(listed, &one["data"]);
+    listed["observed"].clone()
+}
+
+#[laravel::test(app = with_online_agent)]
+async fn a_process_is_observed_or_says_why_it_is_not_known(app: Application) {
+    let s = with_node(&app).await;
+    with_instance().await;
+    let own = recorded_named("web", "docker", json!({})).await;
+    let new = db::processes::NewProcess {
+        node: "n1".into(),
+        instance_id: Some(5),
+        project_process_id: None,
+        name: "queue".into(),
+        runtime: "systemd".into(),
+        spec: serde_json::Map::new(),
+        desired_state: "running".into(),
+    };
+    let queue = db::processes::insert_process(&new, Utc::now())
+        .await
+        .unwrap()
+        .id;
+    let unknown = async |id: i64, why: &str| {
+        let seen = observed(&s, id).await;
+        assert_eq!(seen["unknown"], why, "{seen}");
+        for field in ["state", "since", "restarts", "exit_code"] {
+            assert_eq!(seen[field], Value::Null, "{field}: {seen}");
+        }
+        seen["observed_at"].clone()
+    };
+    let both = |state| [(None, own, state), (Some(5), queue, state)];
+
+    look(&s, "n1", &both("running")).await;
+    assert_ne!(unknown(own, "node_offline").await, Value::Null);
+    mark_online(&s, "n1").await;
+    let seen = observed(&s, own).await;
+    assert_eq!(seen["state"], "running");
+    assert_eq!(seen["since"], "2026-12-31T10:00:00Z");
+    assert_eq!(
+        (&seen["restarts"], &seen["exit_code"]),
+        (&json!(2), &Value::Null)
+    );
+    assert_eq!(seen["unknown"], Value::Null);
+    assert_eq!(observed(&s, queue).await["state"], "running");
+
+    // The record of what Orbit wants and did last stays as it is.
+    look(&s, "n1", &both("failed")).await;
+    let (_, one) = call(&s, Method::GET, &format!("{P}/{own}"), None).await;
+    assert_eq!(one["data"]["observed"]["state"], "failed");
+    assert_eq!(one["data"]["observed"]["exit_code"], 1);
+    assert_eq!(one["data"]["desired_state"], "running");
+    // A program that ends with an error because Orbit stopped it did not crash.
+    let now = Utc::now();
+    db::processes::set_state(own, "active", Some("stopped"), Some("exited"), now)
+        .await
+        .unwrap();
+    let (_, one) = call(&s, Method::GET, &format!("{P}/{own}"), None).await;
+    assert_eq!(one["data"]["observed"]["state"], "stopped");
+    assert_eq!(one["data"]["runtime_status"], "exited");
+
+    // At once, also while the last look still had it running.
+    look(&s, "n1", &both("running")).await;
+    let power = crate::db::instances::power::ASLEEP;
+    crate::db::instances::set_power(5, power, now)
+        .await
+        .unwrap();
+    unknown(queue, "instance_asleep").await;
+    let power = crate::db::instances::power::AWAKE;
+    crate::db::instances::set_power(5, power, now)
+        .await
+        .unwrap();
+
+    // Not found at the last look, and said by an Instance that it is not in.
+    look(&s, "n1", &[(Some(5), own, "running")]).await;
+    assert_ne!(unknown(queue, "not_seen").await, Value::Null);
+    unknown(own, "not_seen").await;
+
+    let older = orbit_proto::state::KnownRoles {
+        capabilities: vec!["process.startup_check".into()],
+        ..Default::default()
+    };
+    s.node_states.record_known_roles("n1", older);
+    unknown(own, "agent_outdated").await;
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn the_fleet_list_filters_by_node_and_show_returns_one(app: Application) {
     let s = with_node(&app).await;
