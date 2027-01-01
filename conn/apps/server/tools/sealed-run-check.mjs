@@ -20,7 +20,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { fileURLToPath } from "node:url";
-import { HOST_CLIS, RUN_DROPPED, RUN_KNOBS, RUN_SET, sealedCargoEnv } from "./sealed-env.mjs";
+import { HOST_CLIS, RUN_DROPPED, RUN_KNOBS, RUN_SET, isolateSccache, sealedCargoEnv } from "./sealed-env.mjs";
 
 const repo = NodePath.resolve(NodePath.dirname(fileURLToPath(import.meta.url)), "..");
 const failures = [];
@@ -89,7 +89,15 @@ for (const name of read) {
 // ---- the decoy outer environment ------------------------------------------------------------
 
 const root = NodeFS.realpathSync(NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-sealed-run-check-")));
-process.once("exit", () => NodeFS.rmSync(root, { recursive: true, force: true }));
+const sccache = isolateSccache();
+const cleanup = () => {
+  sccache.stop();
+  NodeFS.rmSync(root, { recursive: true, force: true });
+};
+process.once("exit", cleanup);
+for (const [signal, code] of [["SIGHUP", 129], ["SIGINT", 130], ["SIGTERM", 143]]) {
+  process.once(signal, () => process.exit(code));
+}
 const token = NodeCrypto.randomBytes(8).toString("hex");
 const decoyHome = NodePath.join(root, "decoy-home");
 NodeFS.mkdirSync(decoyHome);
@@ -114,6 +122,7 @@ const outer = Object.fromEntries(
 );
 const base = {
   ...outer,
+  ...sccache.env,
   ...Object.fromEntries(MARKERS.map((name) => [name, `marker-${name}-${token}`])),
   HOME: decoyHome,
   SHELL: shell,

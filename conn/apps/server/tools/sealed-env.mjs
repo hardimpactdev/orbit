@@ -1,6 +1,7 @@
 // Environments for the processes a check starts. Each gets only what it needs from the shell,
 // a fresh HOME and a stand-in login shell, so no token, setting or login of this machine
 // reaches it. `tools/canary.mjs` (the last check in tools/check.sh) proves that it holds.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -148,6 +149,36 @@ export function sealedNodeEnv(dir) {
 const COMPILER_CACHE_VARIABLES = [
   "SCCACHE_WEBDAV_ENDPOINT", "SCCACHE_WEBDAV_DISABLE_CREATE_DIR", "SCCACHE_SKIP_CACHE_CHECK", "SCCACHE_SERVER_UDS",
 ];
+
+/**
+ * Starts a per-run `sccache` daemon on a private Unix socket in the clean caller environment
+ * when a standalone harness is about to invoke `cargo` with an ephemeral `TMPDIR` or decoy `HOME`.
+ * Inside `tools/check.sh`, `CONN_CANARY_ROOT` is already set and `check-lib.sh` already isolated
+ * `SCCACHE_SERVER_UDS` before canary setup, so this returns a no-op handle.
+ */
+export function isolateSccache(env = process.env) {
+  const wrapper = env.RUSTC_WRAPPER ?? "";
+  if (env.CONN_CANARY_ROOT || process.platform === "win32" || !/(?:^|\/)sccache$/.test(wrapper)) {
+    return { env: {}, stop() {} };
+  }
+  const dir = NodeFS.mkdtempSync(NodePath.join("/tmp", "conn-sc-"));
+  const socket = NodePath.join(dir, "s");
+  const cleanEnv = { ...env, SCCACHE_SERVER_UDS: socket };
+  NodeChildProcess.spawnSync(wrapper, ["--start-server"], {
+    env: { ...cleanEnv, SCCACHE_IDLE_TIMEOUT: "3600" },
+    stdio: "ignore",
+  });
+  let stopped = false;
+  return {
+    env: { SCCACHE_SERVER_UDS: socket },
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      NodeChildProcess.spawnSync(wrapper, ["--stop-server"], { env: cleanEnv, stdio: "ignore" });
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
 
 /**
  * `sealedNodeEnv` for a `cargo run` of an example: cargo and rustup keep their own folders
