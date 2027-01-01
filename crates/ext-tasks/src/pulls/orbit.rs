@@ -6,12 +6,15 @@
 //! says otherwise refuse, and nothing falls back to a direct merge. GitHub pins only the head in the queue request, so a
 //! retarget after the last read is not excluded.
 
-use orbit_extension::task_merge::{ORBIT_REPOSITORY, is_orbit};
+use orbit_extension::{
+    HostLock,
+    task_merge::{ORBIT_REPOSITORY, is_orbit},
+};
 use serde_json::json;
 
 use super::{
     Author, Ci, Commit, Error, GITHUB_ACTIONS_APP_ID, Host, HostResult, PullRequest, QueueState,
-    REQUIRED_CHECKS, Refusal, Repository, TaskReviews, admissible, auto_merge_enabled,
+    REQUIRED_CHECKS, Refusal, Repository, TASKS, TaskReviews, admissible, auto_merge_enabled,
     dependency_group,
     eviction::{self, Entry},
     github_error, mutation_error, not_ready, outside_author, outside_task, reactive,
@@ -258,14 +261,15 @@ pub(super) async fn main_queue(
 }
 
 /// Everything admission rests on, read again right before the queue request. Nothing `pull` or an earlier read showed
-/// counts, apart from the identity and `head` it must still have.
+/// counts, apart from the identity and `head` it must still have. Returns the held PR-state leaf lock so the caller
+/// serializes its claim, mutation and post-mutation state updates against concurrent dequeue webhooks.
 pub(super) async fn confirm(
     host: &dyn Host,
     repository: &Repository,
     pull: &PullRequest,
     head: &Commit,
     gate: Gate<'_>,
-) -> HostResult<Entry> {
+) -> HostResult<(Entry, HostLock)> {
     let live = repository.pull_any(pull.number).await?;
     if live.node_id != pull.node_id || live.user != pull.user {
         return Err(outside_author());
@@ -280,12 +284,18 @@ pub(super) async fn confirm(
     if now != *head {
         return Err(head_changed());
     }
+    let state_lock = host
+        .lock(
+            TASKS,
+            &reactive::state_lock(repository.project, pull.number),
+        )
+        .await?;
     let entry = entry(repository, &live, head).await?;
     // GitHub was read for the last time. What the Hub itself records can have changed meanwhile.
     auto_merge_enabled(host, repository.project).await?;
     target(host, repository, &live).await?;
     gate.still_admits(host, repository, &live, &ci).await?;
-    Ok(entry)
+    Ok((entry, state_lock))
 }
 
 impl Gate<'_> {

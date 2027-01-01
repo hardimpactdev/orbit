@@ -1062,6 +1062,20 @@ impl Host for Fake {
         })
     }
 
+    fn sync_task_head(
+        &self,
+        _id: i64,
+        delivered: Commit,
+        published: Commit,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            self.awake("tasks.instance_unavailable")?;
+            assert_ne!(delivered, published);
+            self.called("sync_task_head");
+            Ok(())
+        })
+    }
+
     fn prepare_task_merge(
         &self,
         _instance: i64,

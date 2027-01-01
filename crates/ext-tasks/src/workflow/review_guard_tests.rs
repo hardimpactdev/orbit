@@ -3492,6 +3492,42 @@ async fn clean_update_carries_once(_app: Application) {
         }
     );
 
+    // On wake the checkout changes once. The original delivery still owns the receipt.
+    super::wake_tests::rested(&fake).await;
+    assert_eq!(
+        carry::checkout_head(task, pushed.clone()).await.unwrap(),
+        next
+    );
+    *fake.power.lock().unwrap() = "asleep";
+    assert_eq!(
+        carry::sync_checkout(&*host, task).await.unwrap_err().code,
+        "tasks.instance_unavailable"
+    );
+    assert_eq!(
+        carry::checkout_head(task, pushed.clone()).await.unwrap(),
+        next
+    );
+    *fake.power.lock().unwrap() = "awake";
+    for _ in 0..2 {
+        carry::sync_checkout(&*host, task).await.unwrap();
+    }
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|&&name| name == "sync_task_head")
+            .count(),
+        1
+    );
+    assert_eq!(
+        carry::checkout_head(task, pushed.clone()).await.unwrap(),
+        pushed
+    );
+    assert_eq!(
+        carry::delivered_head(task, pushed.clone()).await.unwrap(),
+        next
+    );
+    assert!(parked_work_published(task).await.unwrap());
+
     // The binding ends with what it rests on.
     change(
         "UPDATE tasks SET objectives = json_set(objectives, '$[0].title', ?2) WHERE id = ?1",
@@ -3500,6 +3536,73 @@ async fn clean_update_carries_once(_app: Application) {
     )
     .await;
     assert!(!admits(task, &pushed).await, "other objectives");
+}
+
+#[laravel::test(app = super::wake_tests::app)]
+async fn only_outdated_refusals_are_compared_again(_app: Application) {
+    let (task, fake) = Box::pin(repaired(Obstacle::None)).await;
+    let host = fake.host();
+    let next = sha(4);
+    green(task, &sha(2)).await;
+    let plan = carry::pushed(&*host, task, 7, &next)
+        .await
+        .unwrap()
+        .unwrap();
+    let refused = BaseUpdateVerdict::Unproven("changed patch");
+    let version =
+        "SELECT proof_version FROM task_approval_carries WHERE task_id = ?1 AND source = 'push'";
+    let old = "UPDATE task_approval_carries SET proof_version = 1 WHERE task_id = ?1 AND candidate_head = ?2";
+    for _ in 0..2 {
+        assert!(
+            carry::settle_pushed(&*host, task, &plan, &refused)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(count(version, task).await, 2);
+        assert!(
+            carry::pushed(&*host, task, 7, &next)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        change(old, task, next.as_str().into()).await;
+        assert_eq!(
+            carry::pushed(&*host, task, 7, &next)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&plan)
+        );
+    }
+    let proof = merged_onto(&sha(9), &sha(5));
+    assert!(
+        carry::settle_pushed(&*host, task, &plan, &proof)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(count(version, task).await, 2);
+    assert_eq!(count(CARRIES, task).await, 2);
+    change(old, task, next.as_str().into()).await;
+    assert!(admits(task, &next).await);
+    let later = sha(6);
+    let step = carry::pushed(&*host, task, 7, &later)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        carry::settle_pushed(&*host, task, &step, &merged_onto(&sha(9), &sha(7)))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        carry::pushed(&*host, task, 7, &next)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// Everything short of a proven clean update of the latest valid approval goes to a fresh reviewer, exactly once.

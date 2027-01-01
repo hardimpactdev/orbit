@@ -161,6 +161,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_EXEC => instance::exec::run(ctx, &req.params),
         action::INSTANCE_TASK_EXPORT => instance::publish::export(ctx, &req.params),
         action::INSTANCE_TASK_VERIFY => instance::publish::verify(ctx, &req.params),
+        action::INSTANCE_TASK_SYNC => instance::publish::sync_head(ctx, &req.params),
         action::INSTANCE_TASK_MERGE_BASE => instance::publish::fetch_merge_base(ctx, &req.params),
         action::BULK_OFFER => bulk::offer(ctx, &req.params),
         action::BULK_FETCH => bulk::fetch(ctx, &req.params),
