@@ -3231,6 +3231,7 @@ async fn repaired(obstacle: Obstacle) -> (i64, Arc<super::wake_tests::Fake>) {
         reviewed: false,
         rejection: None,
         ready: false,
+        update_body: false,
     });
     store::save(task, &workflow).await.unwrap();
     publish::moved(

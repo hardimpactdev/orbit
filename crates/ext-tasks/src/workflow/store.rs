@@ -37,8 +37,8 @@ pub(super) async fn active_workflows() -> HostResult<Vec<i64>> {
     .collect()
 }
 
-fn strip_manual_managed_draft(workflow: &mut Workflow, task_mode: &str) {
-    if task_mode != "autopilot" {
+fn strip_interactive_managed_draft(workflow: &mut Workflow) {
+    if workflow.interactive.is_some() {
         workflow.review.delivery = None;
         workflow.review.draft = None;
         workflow.review.restore = None;
@@ -46,7 +46,7 @@ fn strip_manual_managed_draft(workflow: &mut Workflow, task_mode: &str) {
 }
 
 pub(super) async fn workflow(task: i64) -> HostResult<Option<Workflow>> {
-    let Some(row) = sql("SELECT w.state, t.task_mode
+    let Some(row) = sql("SELECT w.state
          FROM task_workflows w
          JOIN tasks t ON t.id = w.task_id
          WHERE w.task_id = ?1")?
@@ -58,9 +58,8 @@ pub(super) async fn workflow(task: i64) -> HostResult<Option<Workflow>> {
         return Ok(None);
     };
     let text: String = row.try_get(0).map_err(crate::database_error)?;
-    let mode: String = row.try_get(1).map_err(crate::database_error)?;
     let mut workflow = Workflow::decode(&text).map_err(invalid_record)?;
-    strip_manual_managed_draft(&mut workflow, &mode);
+    strip_interactive_managed_draft(&mut workflow);
     // Rarely needed, and every step of the workflow holds this future.
     Box::pin(recover_history(task, &mut workflow)).await?;
     Ok(Some(workflow))
@@ -138,7 +137,7 @@ async fn recover_history(task: i64, workflow: &mut Workflow) -> HostResult<()> {
 /// `task:show`. The workflow itself still refuses it through [`workflow`].
 pub(super) async fn workflows(tasks: &[i64]) -> HostResult<Vec<(i64, Workflow)>> {
     let ids = serde_json::to_string(tasks).map_err(invalid_record)?;
-    let rows = sql("SELECT w.task_id, w.state, t.task_mode
+    let rows = sql("SELECT w.task_id, w.state
          FROM task_workflows w
          JOIN tasks t ON t.id = w.task_id
          WHERE w.task_id IN (SELECT value FROM json_each(?1))")?
@@ -150,10 +149,9 @@ pub(super) async fn workflows(tasks: &[i64]) -> HostResult<Vec<(i64, Workflow)>>
     for row in &rows {
         let task: i64 = row.try_get(0).map_err(crate::database_error)?;
         let state: String = row.try_get(1).map_err(crate::database_error)?;
-        let mode: String = row.try_get(2).map_err(crate::database_error)?;
         match Workflow::decode(&state) {
             Ok(mut workflow) => {
-                strip_manual_managed_draft(&mut workflow, &mode);
+                strip_interactive_managed_draft(&mut workflow);
                 workflows.push((task, workflow));
             }
             Err(error) => {
@@ -708,7 +706,7 @@ pub(crate) fn invalid_record(error: impl std::fmt::Display) -> Refusal {
     crate::database_error(laravel::Error::msg(error.to_string()))
 }
 
-fn missing_review() -> Refusal {
+pub(super) fn missing_review() -> Refusal {
     invalid_record("missing review receipt for the checked commit")
 }
 
