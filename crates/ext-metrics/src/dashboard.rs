@@ -3,14 +3,14 @@
 //! The Hub decides who may ask and what that reaches, and the node that Metrics is placed on answers: it owns the queries and all of
 //! the arithmetic ([`orbit_extension::dashboard`]). Nothing is stored, so a question can be asked again at any time.
 //!
-//! The Hub's Dashboard read asks about all that its caller reaches, which it resolved for its other sources too ([`Source`]). So does
-//! its read of the requests to Routes.
+//! The Hub's Dashboard read asks about all that its caller reaches, which it resolved for its other sources too ([`Source`]). So do
+//! its reads of the requests to Routes and of what ran.
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use orbit_extension::{
     Caller, Host, HostResult, NodeFacts, Refusal,
-    dashboard::{Period, Query, Reply, Scope, routes},
+    dashboard::{Period, Query, Reply, Scope, routes, runs},
     insights::{Gap, MetricsSource},
     task_insights::MetricsNode,
 };
@@ -95,6 +95,17 @@ impl MetricsSource for Source {
         Box::pin(asked(host, async move {
             let node = placed(host).await??;
             host.metrics_routes(&node.id, query).await
+        }))
+    }
+
+    fn runs<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        query: &'a runs::Query,
+    ) -> BoxFuture<'a, Result<runs::Reply, Gap>> {
+        Box::pin(asked(host, async move {
+            let node = placed(host).await??;
+            host.metrics_runs(&node.id, query).await
         }))
     }
 }

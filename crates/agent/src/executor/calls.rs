@@ -130,6 +130,16 @@ impl Handler for Calls {
         Ok(orbit_agent::dashboard::routes::answer(&url, &query, budget).await)
     }
 
+    async fn metrics_runs(
+        &self,
+        query: orbit_proto::dashboard::runs::Query,
+    ) -> Result<orbit_proto::dashboard::runs::Reply, String> {
+        let port = orbit_proto::metrics::PROMETHEUS_PORT;
+        let url = format!("http://127.0.0.1:{port}");
+        let budget = orbit_proto::dashboard::BUDGET;
+        Ok(orbit_agent::dashboard::runs::answer(&url, &query, budget).await)
+    }
+
     fn metrics_task_facts(
         &self,
         call: orbit_proto::task_insights::FactsCall,

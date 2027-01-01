@@ -37,6 +37,8 @@ use crate::{
 
 #[path = "metrics_routes.rs"]
 mod routes;
+#[path = "metrics_runs.rs"]
+mod runs;
 
 const NODE: &str = "services";
 const NODE_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 9);

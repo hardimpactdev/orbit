@@ -1,0 +1,255 @@
+---
+title: "insights:activity"
+sidebarTitle: "insights:activity"
+openapi: "/openapi.json GET /api/v1/insights/activity"
+description: "Read the recorded commands, their failures and how long they took over time, by command and by caller."
+---
+
+Reads how many commands Orbit recorded in a period, how many of them failed and how long they took, next to the period before. Below that it names the commands and the callers behind the numbers.
+
+```bash
+curl -s "$HUB/api/v1/insights/activity?period=24h"
+curl -s "$HUB/api/v1/insights/activity?period=7d&by=command&name=node:update"
+```
+
+On this day one scrape was missed, and `schedule:run` was used for the first time.
+
+```json
+{
+  "data": {
+    "period": "24h",
+    "scope": "fleet",
+    "start": "2026-12-29T11:00:00Z",
+    "end": "2026-12-30T10:42:05Z",
+    "step_seconds": 3600,
+    "buckets": 24,
+    "last_partial": true,
+    "previous": {"start": "2026-12-28T11:00:00Z", "end": "2026-12-29T10:42:05Z"},
+    "sources": {"metrics": {"status": "partial", "reason": null, "observed_at": "2026-12-30T10:41:48Z"}},
+    "only": null,
+    "series": [
+      {
+        "metric": "commands",
+        "group": "total",
+        "estimated": true,
+        "current": {
+          "values": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
+          "value": 48.0,
+          "coverage": "incomplete",
+          "reasons": ["missed_scrapes"],
+          "incomplete": [{"first": 3, "last": 3, "coverage": "incomplete", "reasons": ["missed_scrapes"]}]
+        },
+        "previous": {
+          "values": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+          "value": 24.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 24, "ratio": 1.0}
+      },
+      {
+        "metric": "commands",
+        "group": "failed",
+        "estimated": true,
+        "current": {
+          "values": [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 2.0,
+          "coverage": "incomplete",
+          "reasons": ["missed_scrapes"],
+          "incomplete": [{"first": 3, "last": 3, "coverage": "incomplete", "reasons": ["missed_scrapes"]}]
+        },
+        "previous": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 0.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 2, "ratio": null}
+      },
+      {
+        "metric": "command_seconds",
+        "group": "p50",
+        "estimated": true,
+        "current": {
+          "values": [0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04],
+          "value": 0.0475,
+          "coverage": "incomplete",
+          "reasons": ["missed_scrapes"],
+          "incomplete": [{"first": 3, "last": 3, "coverage": "incomplete", "reasons": ["missed_scrapes"]}]
+        },
+        "previous": {
+          "values": [0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04],
+          "value": 0.04,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": null
+      },
+      {
+        "metric": "command_seconds",
+        "group": "p95",
+        "estimated": true,
+        "current": {
+          "values": [0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9],
+          "value": 0.88,
+          "coverage": "incomplete",
+          "reasons": ["missed_scrapes"],
+          "incomplete": [{"first": 3, "last": 3, "coverage": "incomplete", "reasons": ["missed_scrapes"]}]
+        },
+        "previous": {
+          "values": [0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9],
+          "value": 0.9,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": null
+      }
+    ],
+    "commands": {
+      "found": [
+        {
+          "name": "task:create",
+          "finished": {
+            "current": {"value": 28.0, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
+            "previous": {"value": 24.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 4, "ratio": 0.1667}
+          },
+          "failed": {
+            "current": {"value": 2.0, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
+            "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 2, "ratio": null}
+          },
+          "p50": {
+            "current": {"value": 0.04, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
+            "previous": {"value": 0.04, "coverage": "complete", "reasons": []},
+            "change": null
+          },
+          "p95": {
+            "current": {"value": 0.9, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
+            "previous": {"value": 0.9, "coverage": "complete", "reasons": []},
+            "change": null
+          },
+          "errors": [{"code": "github.unavailable", "count": {"value": 2.0, "coverage": "incomplete", "reasons": ["missed_scrapes"]}}],
+          "most_failures": {"caller": "app-2", "count": {"value": 2.0, "coverage": "incomplete", "reasons": ["missed_scrapes"]}}
+        },
+        {
+          "name": "schedule:run",
+          "finished": {
+            "current": {"value": 20.0, "coverage": "incomplete", "reasons": ["missed_scrapes", "absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          },
+          "failed": {
+            "current": {"value": 0.0, "coverage": "incomplete", "reasons": ["missed_scrapes", "absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          },
+          "p50": {
+            "current": {"value": 0.075, "coverage": "incomplete", "reasons": ["missed_scrapes", "absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          },
+          "p95": {
+            "current": {"value": 0.0975, "coverage": "incomplete", "reasons": ["missed_scrapes", "absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          },
+          "errors": [],
+          "most_failures": null
+        }
+      ],
+      "more": false,
+      "reasons": []
+    },
+    "callers": {
+      "found": [
+        {
+          "name": "app-2",
+          "finished": {
+            "current": {"value": 28.0, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
+            "previous": {"value": 24.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 4, "ratio": 0.1667}
+          },
+          "failed": {
+            "current": {"value": 2.0, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
+            "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 2, "ratio": null}
+          }
+        },
+        {
+          "name": "orbit",
+          "finished": {
+            "current": {"value": 20.0, "coverage": "incomplete", "reasons": ["missed_scrapes", "absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          },
+          "failed": {
+            "current": {"value": 0.0, "coverage": "incomplete", "reasons": ["missed_scrapes", "absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          }
+        }
+      ],
+      "more": false,
+      "reasons": []
+    }
+  }
+}
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity. It needs Hub access, as [`activity:list`](/api/activity/list) does, because the numbers are about every node (see [Authentication](/api/overview#authentication)). Any other caller gets `403` and no number.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `insights-activity`.
+- **Time**: `start`, `end`, `previous` and the buckets are those of [`insights:dashboard`](/api/insights/dashboard#behavior).
+- **One name**: `by=command` or `by=caller` with a `name` narrows `series` to it. `commands` and `callers` stay as they are. A name that was never counted has only gaps with `absent`.
+- **Execution**: Reads only. The Hub asks the Metrics node one question, and the node makes the same number of queries for any number of commands. Nothing is stored.
+
+## What is counted
+
+The commands that [`activity:list`](/api/activity/list) shows by default: changes, and failures of any kind. Successful reads are not in the numbers. The time of a command is the time to its answer, so for one that starts an Operation it is not the time of the work. See [Event counters](/concepts/metrics#event-counters) for the rules and the limits of each counter.
+
+## Numbers
+
+| Field | Meaning |
+| --- | --- |
+| `series` | `commands` in the groups `total` and `failed`, and `command_seconds` as the median (`p50`) and the 95th percentile (`p95`). Times are counted by command only, so with `by=caller` there are none. |
+| `commands.found` | At most 20 commands: those with most failures in the current window first, of these the one with the highest `p95`, then the most frequent. `other` has all commands after the first 128 and comes last. |
+| `errors` | The five most frequent codes of a command in the current window. |
+| `most_failures` | The caller for whom the command failed most often in the current window, with any code. |
+| `callers.found` | At most 20 callers in the same order, without times. `orbit` is the Hub itself, and `unknown` a request that was refused before its node was known. A renamed node is a new caller. |
+| `p50`, `p95` | As exact as the steps of the histogram, from a millisecond to a minute. A command that took longer counts as a minute. |
+| `change` | Counts compare when at least 95% of the hours of both windows are complete and the counter was there all the time. Times compare only between two complete windows. Nothing compares across a restored database. |
+
+## What is not known
+
+What was not measured is `null`, never `0`. `coverage` says how much of a span a number covers, `reasons` why it is not all, and `incomplete` in which buckets.
+
+| Reason | Meaning |
+| --- | --- |
+| `missed_scrapes` | Prometheus lacks a scrape of the counters. They go on meanwhile, so the number is there and right unless the gap is at the start or the end of the span. An hour that begins or ends in a gap of more than five minutes has no number of its own, and what was counted in it is still in the whole window. |
+| `absent` | The counter was not there when the span began. The Hub adds it with the first count, so what is there is complete from then on. |
+| `no_events` | Nothing finished, so nothing took any time. |
+| `restored` | The Hub's database was restored, and the counters began again. What was counted between the last full hour and that moment is missing. |
+| `pending` | The hour has just begun, and no scrape took place in it yet. |
+| `timed_out`, `too_large`, `unavailable` | These numbers could not be read. The others stay. |
+
+`sources.metrics` has the state of the whole answer, as on the [Dashboard](/api/insights/dashboard#what-is-not-known). It is `unavailable` with a reason when Metrics is off, not set up or does not answer. That includes a Metrics node whose `orbit-agent` is older than this read: update the agent there.
+
+The counters began on 31 December 2026, and Prometheus keeps 32 days. So `30d` has hardly any previous window to compare with.
+
+## Flow
+
+<div className="flow-at" data-chart="insights/activity"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or no Hub access. |
+| `422` | `validation.failed` | `period` is missing or is not `24h`, `7d` or `30d`, `by` and `name` do not go together or are no command or caller, or there is another parameter. |
+| `500` | `internal` | Internal database error. |

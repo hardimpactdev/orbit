@@ -12,6 +12,17 @@ pub const PROMETHEUS_PORT: u16 = 19090;
 pub const SCRAPE_SECONDS: i64 = 60;
 /// The Prometheus job that scrapes the Hub's event counters.
 pub const EVENT_COUNTERS_JOB: &str = "event-counters";
+
+/// Whether `label` can be a name in the Hub's event counters, such as a command, a node or a model, and not free text. It has nothing
+/// that a query would have to escape.
+#[must_use]
+pub fn is_label(label: &str) -> bool {
+    (1..=100).contains(&label.len())
+        && label
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.:/@+[]".contains(&c))
+}
+
 /// The Prometheus job that scrapes the `node_exporter` of every node.
 pub const NODE_EXPORTER_JOB: &str = "node_exporter";
 /// The port of the native cAdvisor, or the first free one after it when node_exporter is there. The one that runs in Docker has

@@ -21,7 +21,7 @@ use orbit_extension::{
     task_groups::TaskEnd,
 };
 use orbit_proto::dashboard::{
-    Access, Query, Reach, Reason, Reply, Scope, routes as routes_insight,
+    Access, Query, Reach, Reason, Reply, Scope, routes as routes_insight, runs,
 };
 use orbit_proto::instance::AgentHomeFile;
 use orbit_proto::instance_check::{Check, Checked, Commit};
@@ -1952,6 +1952,17 @@ impl<S: Resources> Host for HubHost<S> {
             let fault = routes_insight::Reply::fault;
             let answer = metrics_answer(&self.state, node_id, query, fault).await?;
             Ok(answer.unwrap_or_else(|reason| routes_insight::Reply::gap(query, reason)))
+        })
+    }
+
+    fn metrics_runs<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a runs::Query,
+    ) -> BoxFuture<'a, HostResult<runs::Reply>> {
+        Box::pin(async move {
+            let answer = metrics_answer(&self.state, node_id, query, runs::Reply::fault).await?;
+            Ok(answer.unwrap_or_else(|reason| runs::Reply::gap(query, reason)))
         })
     }
 
