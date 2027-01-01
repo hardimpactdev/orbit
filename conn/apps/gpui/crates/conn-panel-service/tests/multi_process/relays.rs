@@ -1388,12 +1388,64 @@ pub(super) fn the_grace_queue_rechecks_and_bounds_waiting_requests() {
     shutdown(e);
 }
 
-pub(super) fn forwarded_requests_are_never_replayed() {
+/// Its service alone has a short reply timeout, so no request here needs an answer within it.
+pub(super) fn a_silent_shell_times_out_and_its_late_reply_is_dropped() {
     let dir = scratch();
     let mut options = options(dir.path());
     options.extra_args = ["--rpc-reply-timeout-ms", "800", "--max-in-flight", "1"]
         .map(OsString::from)
         .to_vec();
+    let mut shell = connect(&options);
+    let config = bridged("u1");
+    let session = create(&mut shell, config.clone());
+
+    // A connected shell that stays silent: 504, well before the default 30 s.
+    let started = Instant::now();
+    let pending = call_later(&session, "POST", "/conn/rpc", rpc("pullRequests.detail"));
+    let silent = recv_where(&mut shell, Duration::from_secs(2), is_forward);
+    let (status, body) = pending.join().expect("join");
+    assert_eq!(
+        (status, body["kind"].clone()),
+        (504, json!("shell_reply_timeout")),
+        "{body}"
+    );
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(15), "promptly: {waited:?}");
+
+    // The timeout freed the only slot (`--max-in-flight 1`), so the next call is dispatched. The
+    // late answer to the first is dropped: it never answers the second, which times out too.
+    let pending = call_later(&session, "POST", "/conn/rpc", rpc("pullRequests.list"));
+    let next = recv_where(&mut shell, Duration::from_secs(2), is_forward);
+    assert_ne!(forward_id(&next), forward_id(&silent), "its own id");
+    reply(
+        &mut shell,
+        forward_id(&silent),
+        ForwardOutcome::Ok {
+            result: json!("late"),
+        },
+    );
+    let (status, body) = pending.join().expect("join");
+    assert_eq!(
+        (status, body["kind"].clone()),
+        (504, json!("shell_reply_timeout")),
+        "{body}"
+    );
+
+    // The late answer did not cost the shell its connection.
+    let updated = update(&mut shell, session.session_id, config);
+    assert!(
+        matches!(updated, ServiceToShell::SessionAttached { .. }),
+        "still served: {updated:?}"
+    );
+    shutdown(shell);
+}
+
+pub(super) fn forwarded_requests_are_never_replayed() {
+    let dir = scratch();
+    let mut options = options(dir.path());
+    // The default reply timeout: nothing here waits for it, and a loaded machine needs the room.
+    // The short one is `a_silent_shell_times_out_and_its_late_reply_is_dropped`'s.
+    options.extra_args = ["--max-in-flight", "1"].map(OsString::from).to_vec();
     let mut a = connect(&options);
     let session = create(&mut a, bridged("u1"));
 
@@ -1423,23 +1475,6 @@ pub(super) fn forwarded_requests_are_never_replayed() {
         }
     }
     assert_eq!(dispatched, 1, "dispatched exactly once");
-
-    // A connected shell that stays silent: 504, and its late answer is dropped.
-    let pending = call_later(&session, "POST", "/conn/rpc", rpc("pullRequests.detail"));
-    let silent = recv_where(&mut b, Duration::from_secs(2), is_forward);
-    let (status, body) = pending.join().expect("join");
-    assert_eq!(
-        (status, body["kind"].clone()),
-        (504, json!("shell_reply_timeout")),
-        "{body}"
-    );
-    reply(
-        &mut b,
-        forward_id(&silent),
-        ForwardOutcome::Ok {
-            result: json!("late"),
-        },
-    );
 
     // One in flight at a time (`--max-in-flight 1`).
     let held = call_later(&session, "POST", "/conn/rpc", rpc("pullRequests.list"));
