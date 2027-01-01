@@ -6,6 +6,10 @@
 //! settles one row. A settlement with no recorded Operation keeps at most one row per handoff, kind and commit, so a
 //! replay never adds a second.
 //!
+//! Without a Project command nothing passed for the Project: a clean checkout and passing objective commands settle as
+//! [`UNCONFIGURED`] with no exit code. Its summary is the one text of the warning that task evidence, the delivery stage,
+//! the reviewer and the pull request show. A `passed` row from before that status stays as it was kept.
+//!
 //! A failed command run also keeps its failure class. It is `setup` only when the node sent a valid structured report of
 //! `monorepo/task-check.sh` declaring a setup failure, never from the exit status alone: any other command exiting 2 is
 //! an ordinary `check` failure. The report itself is kept bounded and redacted, as the node sent it ([`CheckReport`]).
@@ -27,6 +31,11 @@ use crate::store::{sql, ts};
 
 /// The node's answer when the candidate is not the clean, exact commit the check was ordered on.
 const CANDIDATE_UNAVAILABLE: &str = "instance.check_candidate_unavailable";
+
+/// The status of a verified delivery whose Project check command was not configured when its check was ordered.
+pub(crate) const UNCONFIGURED: &str = "unconfigured";
+/// What every reader of such a check is told first.
+pub(crate) const UNCONFIGURED_WARNING: &str = "Warning — No Project check configured";
 
 /// The most lines of a check's output tail an agent is shown: the last ones.
 pub(crate) const OUTPUT_LINES: usize = 64;
@@ -71,8 +80,25 @@ impl Kind {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Run {
     pub kind: Kind,
+    /// Whether the order had a Project command. [`Kind::Command`] alone does not say so: objective commands are one too.
+    pub project: bool,
     /// Why the delivery was refused without running the check: it names a commit that cannot have changed.
     pub refusal: Option<&'static str>,
+}
+
+impl Run {
+    /// The run of exactly the commands that are ordered.
+    pub(crate) fn of(
+        command: Option<&str>,
+        objectives: &[ObjectiveCommand],
+        refusal: Option<&'static str>,
+    ) -> Self {
+        Self {
+            kind: Kind::of(command, objectives),
+            project: command.is_some(),
+            refusal,
+        }
+    }
 }
 
 /// Bind the answer to the frozen checklist before either workflow or durable evidence can accept it.
@@ -186,8 +212,9 @@ pub(crate) struct Settlement {
 }
 
 impl Settlement {
-    /// `passed` and `failed` ran the command or the verification, `refused` ran nothing, `unverified` means the node
-    /// found no clean candidate at the commit, and `error` means the check could not run.
+    /// `passed` ran the Project command and `failed` a command or the verification. [`UNCONFIGURED`] means that all
+    /// there was to verify passed, without a Project command. `refused` ran nothing, `unverified` means the node found
+    /// no clean candidate at the commit, and `error` means the check could not run.
     pub(crate) fn of(run: Run, result: &HostResult<Checked>) -> Self {
         let objective_results = match (run.refusal, result) {
             (None, Ok(checked)) => checked.objective_results.clone(),
@@ -196,18 +223,16 @@ impl Settlement {
         let mut failure = None;
         let (status, exit_code, summary) = match (run.refusal, result) {
             (Some(reason), _) => ("refused", None, reason.to_owned()),
+            (None, Ok(Checked { exit_code: 0, .. })) if !run.project => {
+                (UNCONFIGURED, None, unconfigured(objective_results.len()))
+            }
             (None, Ok(Checked { exit_code: 0, .. })) => (
                 "passed",
                 Some(0),
-                match run.kind {
-                    Kind::Command if !objective_results.is_empty() => {
-                        "The task check passed.".to_owned()
-                    }
-                    Kind::Command => "The Project check passed.".to_owned(),
-                    Kind::Verification => {
-                        "The candidate commit verified. The Project has no check command."
-                            .to_owned()
-                    }
+                if objective_results.is_empty() {
+                    "The Project check passed.".to_owned()
+                } else {
+                    "The task check passed.".to_owned()
                 },
             ),
             (None, Ok(checked)) => {
@@ -245,17 +270,9 @@ impl Settlement {
                 ),
             ),
         };
-        // Only a command run that was not refused keeps its report; a report this side cannot write keeps none.
-        let report = match (run.refusal, result) {
-            (
-                None,
-                Ok(Checked {
-                    report: Some(report),
-                    ..
-                }),
-            ) => serde_json::to_string(&bounded_report(report.clone())).ok(),
-            _ => None,
-        };
+        // A report this side cannot write keeps none.
+        let report =
+            project_report(run, result).and_then(|report| serde_json::to_string(&report).ok());
         Self {
             kind: run.kind,
             status,
@@ -265,6 +282,25 @@ impl Settlement {
             report,
             objective_results,
         }
+    }
+}
+
+/// The warning of a verified delivery without a Project check, and what was verified: `commands` objective commands
+/// passed on its clean checkout.
+fn unconfigured(commands: usize) -> String {
+    let passed = match commands {
+        0 => "; no command ran".to_owned(),
+        1 => " and 1 passing objective command".to_owned(),
+        n => format!(" and {n} passing objective commands"),
+    };
+    format!("{UNCONFIGURED_WARNING}. Verified the clean checkout of the candidate commit{passed}.")
+}
+
+/// The bounded report of a run that was not refused. Only a Project command has one to give.
+fn project_report(run: Run, result: &HostResult<Checked>) -> Option<CheckReport> {
+    match (run.refusal, result) {
+        (None, Ok(checked)) if run.project => checked.report.clone().map(bounded_report),
+        _ => None,
     }
 }
 
@@ -360,12 +396,9 @@ impl Observation {
         result: &HostResult<Checked>,
     ) -> Self {
         let settlement = Settlement::of(run, result);
-        let (report, output) = match (run.refusal, result) {
-            (None, Ok(checked)) => (
-                checked.report.clone().map(bounded_report),
-                Some(Output::of(&checked.output)),
-            ),
-            _ => (None, None),
+        let output = match (run.refusal, result) {
+            (None, Ok(checked)) => Some(Output::of(&checked.output)),
+            _ => None,
         };
         Self {
             handoff,
@@ -376,10 +409,48 @@ impl Observation {
             exit_code: settlement.exit_code,
             summary: settlement.summary,
             failure: settlement.failure.map(str::to_owned),
-            report,
+            report: project_report(run, result),
             output,
         }
     }
+
+    /// Whether the delivery may go on to its draft: the check passed, or no Project command was ordered and every
+    /// objective command of `items` passed.
+    pub(crate) fn admits(
+        &self,
+        items: Option<&[orbit_hub_operations::task::TaskObjective]>,
+    ) -> bool {
+        settled_clean(&self.status, self.exit_code)
+            && (self.status != UNCONFIGURED
+                || self
+                    .objective_results
+                    .iter()
+                    .map(|result| (result.id.as_str(), result.status, result.exit_code))
+                    .eq(crate::objective::commands(items)
+                        .map(|(item, _)| (item.id.as_str(), ObjectiveStatus::Passed, 0))))
+    }
+
+    /// The warning to show beside this check, when it ran without a Project command.
+    pub(crate) fn warning(&self) -> Option<&str> {
+        (self.status == UNCONFIGURED).then_some(self.summary.as_str())
+    }
+
+    /// What this check says about its commit in public text.
+    pub(crate) fn statement(&self) -> String {
+        let commit = self.commit.as_str();
+        match self.warning() {
+            Some(warning) => format!("{warning} Checked commit: {commit}."),
+            None => format!("Local checks passed on {commit}."),
+        }
+    }
+}
+
+/// Whether a check settled with nothing against its commit: it passed, or it is [`UNCONFIGURED`], which has no exit code.
+pub(crate) fn settled_clean(status: &str, exit_code: Option<i64>) -> bool {
+    matches!(
+        (status, exit_code),
+        ("passed", Some(0)) | (UNCONFIGURED, None)
+    )
 }
 
 /// The kept check of `commit` in piece of work `work` of task group `task`, for a rebuilt reviewer prompt: the latest
@@ -417,7 +488,7 @@ pub(crate) async fn observation(
     let status: String = row.try_get(2).map_err(db)?;
     if !matches!(
         status.as_str(),
-        "passed" | "failed" | "refused" | "unverified" | "error"
+        "passed" | UNCONFIGURED | "failed" | "refused" | "unverified" | "error"
     ) {
         return Ok(None);
     }
@@ -620,12 +691,116 @@ mod tests {
         for command in [None, Some("true")] {
             let legacy = serde_json::from_value(json!({"exit_code":0,"output":""})).unwrap();
             let checked = validate(Some(&notes), legacy);
-            let run = Run {
-                kind: Kind::of(command, &[]),
-                refusal: None,
-            };
-            assert_eq!(Settlement::of(run, &checked).status, "passed");
+            let run = Run::of(command, &[], None);
+            let settled = Settlement::of(run, &checked);
+            assert_eq!(
+                (settled.status, settled.exit_code),
+                if command.is_some() {
+                    ("passed", Some(0))
+                } else {
+                    (UNCONFIGURED, None)
+                }
+            );
             assert_eq!(run.kind == Kind::Command, command.is_some());
+        }
+    }
+
+    /// Without a Project command only a clean run is `unconfigured`. Everything else keeps the status it has with one.
+    #[test]
+    fn a_missing_project_command_changes_only_a_clean_settlement() {
+        let objectives = [ObjectiveCommand {
+            id: "a".into(),
+            command: "true".into(),
+            directory: None,
+        }];
+        let ran = |code: i64, output: &str| {
+            Ok(serde_json::from_value::<Checked>(json!({
+                "exit_code": code, "output": output,
+                "report": {"status": "passed", "exit_code": 0},
+                "objective_results": [{"id": "a", "status": ObjectiveStatus::from_exit(code),
+                                       "exit_code": code, "output": "", "seconds": 0.5}],
+            }))
+            .unwrap())
+        };
+        let refused = |code: &'static str| Err(Refusal::new(422, code, "TOKEN=synthetic-value"));
+        let heading = orbit_proto::instance_check::AFTER_PASS_HEADING;
+        for (result, refusal, expected) in [
+            (ran(7, ""), None, ("failed", Some(7))),
+            (ran(1, heading), None, ("failed", Some(1))),
+            (ran(1, ""), Some("Nothing changed."), ("refused", None)),
+            (refused(CANDIDATE_UNAVAILABLE), None, ("unverified", None)),
+            (refused("instance.exec_failed"), None, ("error", None)),
+        ] {
+            for command in [None, Some("true")] {
+                let settled = Settlement::of(Run::of(command, &objectives, refusal), &result);
+                assert_eq!((settled.status, settled.exit_code), expected);
+                assert_eq!(settled.kind, Kind::Command);
+                assert!(!settled.summary.contains("synthetic-value"));
+                assert!(!settled.summary.contains(UNCONFIGURED_WARNING));
+                assert!(!settled_clean(settled.status, settled.exit_code));
+            }
+        }
+        for (command, status, exit_code) in [
+            (None, UNCONFIGURED, None),
+            (Some("true"), "passed", Some(0)),
+        ] {
+            let settled = Settlement::of(Run::of(command, &objectives, None), &ran(0, ""));
+            assert_eq!((settled.status, settled.exit_code), (status, exit_code));
+            assert_eq!(settled.report.is_some(), command.is_some());
+            assert_eq!(settled.objective_results.len(), 1);
+        }
+    }
+
+    /// A draft needs a result of every objective command of an `unconfigured` check, in order and passed.
+    #[test]
+    fn only_complete_unconfigured_evidence_admits_a_delivery() {
+        let items = crate::objective::from_stored(
+            &json!([
+                {"id":"a","position":1,"title":"A","verify_command":"true"},
+                {"id":"note","position":2,"title":"Note","verify_note":"Reads well."},
+                {"id":"b","position":3,"title":"B","verify_command":"true"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let result = |id: &str, code: i64| -> ObjectiveResult {
+            serde_json::from_value(json!({"id": id, "status": ObjectiveStatus::from_exit(code),
+                "exit_code": code, "output": "", "seconds": 0.5}))
+            .unwrap()
+        };
+        let check = |status: &str, exit_code, objective_results| Observation {
+            handoff: 1,
+            commit: Commit::parse(&"a".repeat(40)).unwrap(),
+            kind: Kind::Command,
+            status: status.into(),
+            exit_code,
+            summary: unconfigured(2),
+            failure: None,
+            report: None,
+            objective_results,
+            output: None,
+        };
+        let both = || vec![result("a", 0), result("b", 0)];
+        assert!(check(UNCONFIGURED, None, both()).admits(Some(&items)));
+        assert!(check("passed", Some(0), both()).admits(Some(&items)));
+        for results in [
+            vec![],
+            vec![result("a", 0)],
+            vec![result("b", 0), result("a", 0)],
+            vec![result("a", 0), result("b", 7)],
+            vec![result("a", 0), result("b", 0), result("b", 0)],
+        ] {
+            assert!(!check(UNCONFIGURED, None, results).admits(Some(&items)));
+        }
+        for (status, exit_code) in [
+            (UNCONFIGURED, Some(0)),
+            ("passed", None),
+            ("failed", Some(7)),
+            ("refused", None),
+            ("unverified", None),
+            ("error", None),
+        ] {
+            assert!(!check(status, exit_code, both()).admits(Some(&items)));
         }
     }
 }

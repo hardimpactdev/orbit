@@ -797,7 +797,7 @@ pub(crate) async fn flag_turn_failed(
 }
 
 /// The input a task's Operation records: the task's ID only, so `operation:show` and a restart that interrupts it name
-/// the task (`operation.interrupted`). It never holds a prompt, credential or other secret.
+/// the task (`operation.interrupted`). It never holds a prompt, command, credential or other secret.
 pub(crate) fn operation_input(task: i64) -> Value {
     json!({ "task_id": task })
 }

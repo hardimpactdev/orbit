@@ -6,7 +6,9 @@ use crate::{
     interventions, park,
     workflow::{
         gate::{self, StepInput},
-        review_guard_tests::{approval_of, changes_on, deliver, delivery_of, run_check, sha},
+        review_guard_tests::{
+            approval_of, changes_on, deliver, delivery_of, run_check, run_check_as, sha,
+        },
         tests::observe_receipt,
     },
 };
@@ -240,6 +242,7 @@ async fn a_failed_check_pauses_and_only_an_implement_step_repairs_it(_app: Appli
         });
         let run = task_checks::Run {
             kind: task_checks::Kind::Command,
+            project: true,
             refusal: None,
         };
         let refusal = Box::pin(tasks::transaction(async {
@@ -399,6 +402,39 @@ async fn an_override_publishes_a_rejected_commit_with_its_reason_recorded(_app: 
     );
 }
 
+/// A missing Project command alone closes no gate. The outcome and the public text of an override carry the warning.
+#[laravel::test(app = app)]
+async fn an_unconfigured_check_opens_the_gates_with_its_warning(_app: Application) {
+    let task = manual().await;
+    let fake = fake("awake").await;
+    deliver(task, "deliver-1", &sha(1)).await;
+    let kind = task_checks::Kind::Verification;
+    assert!(run_check_as(task, kind).await.is_none());
+    let shown = tasks::show(task).await.unwrap();
+    let context = &shown["manual_gate_context"];
+    let warning = "Warning — No Project check configured. Verified the clean checkout of the candidate commit; no command ran.";
+    assert_eq!(
+        context["check"],
+        json!({"status": "unconfigured", "exit_code": null, "summary": warning})
+    );
+    assert_eq!(context["actions"], json!(["implement", "review"]));
+    step(&fake, task, json!({"action": "review"}))
+        .await
+        .unwrap();
+    answer(task, &changes_on(&sha(1), "Rename the helper.")).await;
+    step(
+        &fake,
+        task,
+        json!({"action": "publish", "override_reason": "The name follows the module."}),
+    )
+    .await
+    .unwrap();
+    published_now(&fake, task, &sha(1)).await;
+    let text = fake.pull_text.lock().unwrap().clone();
+    assert_eq!(text.matches(warning).count(), 1, "{text}");
+    assert!(!text.contains("Local checks passed"), "{text}");
+}
+
 async fn edit_refused(task: i64, body: &Value, status: u16, code: &str) {
     let refusal = tasks::update(task, body).await.unwrap_err();
     assert_eq!((refusal.status, refusal.code), (status, code), "{body}");
@@ -526,6 +562,7 @@ async fn a_brief_edit_during_wake_keeps_step_guidance(_app: Application) {
     });
     let run = task_checks::Run {
         kind: task_checks::Kind::Command,
+        project: true,
         refusal: None,
     };
     let refusal = Box::pin(tasks::transaction(async {

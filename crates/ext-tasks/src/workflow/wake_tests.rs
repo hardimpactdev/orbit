@@ -217,7 +217,7 @@ pub(crate) struct Fake {
     /// The expected remote ref for each push.
     push_heads: Mutex<Vec<Option<Commit>>>,
     /// The text of the task's pull request on GitHub.
-    pull_text: Mutex<String>,
+    pub(super) pull_text: Mutex<String>,
     /// What the Git proof of a pull request update answers, while set, and each update it was asked for, in order.
     pub(super) base_update: Mutex<Option<BaseUpdateVerdict>>,
     pub(super) base_updates: Mutex<Vec<BaseUpdate>>,
@@ -7428,6 +7428,7 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
             &commit(HEAD),
             task_checks::Run {
                 kind: task_checks::Kind::Command,
+                project: true,
                 refusal: None,
             },
             &Ok(Checked {
