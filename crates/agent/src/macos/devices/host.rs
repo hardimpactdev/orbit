@@ -44,6 +44,11 @@ pub(super) trait Host: Send + Sync {
     fn tools(&self, desired: &Desired) -> Result<Tools, Missing>;
     /// Writes one Tool as the `primary_user`. The caller holds the Mac's mutation lock.
     fn write(&self, tool: &ToolOrderParams) -> Result<Value, ActionError>;
+    /// A free loopback port for the engine's next start. launchd starts the engine in a process of its own, so only the
+    /// number reaches it.
+    fn engine_port(&self) -> io::Result<u16> {
+        super::free_port()
+    }
     /// Runs `job` as `uid`.
     fn execute(&self, uid: u32, job: &Job) -> io::Result<()>;
     /// The engine's and the driver's services, `None` for one launchd does not hold.

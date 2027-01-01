@@ -28,8 +28,7 @@ struct Server {
 }
 
 impl Server {
-    fn start(port: u16) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    fn start(listener: TcpListener) -> Self {
         let port = listener.local_addr().unwrap().port();
         let status = Arc::new(AtomicU16::new(200));
         let stop = Arc::new(AtomicBool::new(false));
@@ -87,6 +86,8 @@ struct State {
     /// Successful `bootstrap` calls by label.
     starts: Vec<String>,
     services: BTreeMap<String, (u32, Server)>,
+    /// Holds the port chosen for the engine's next start, so nothing else can take it before the engine has it.
+    engine_listener: Option<TcpListener>,
     next_pid: u32,
 }
 
@@ -115,6 +116,7 @@ impl Mac {
                 installs: Vec::new(),
                 starts: Vec::new(),
                 services: BTreeMap::new(),
+                engine_listener: None,
                 next_pid: 100,
             }),
         };
@@ -224,15 +226,18 @@ impl Mac {
                 let label = Path::new(path).file_stem().unwrap().to_str().unwrap();
                 let definition = self.definition(label);
                 assert_eq!(definition["Label"].as_string(), Some(label));
-                let port = if label == job::ENGINE {
-                    argument(&definition, "--port").parse().unwrap()
+                let listener = if label == job::ENGINE {
+                    let listener = state.engine_listener.take().unwrap();
+                    let port = listener.local_addr().unwrap().port();
+                    assert_eq!(argument(&definition, "--port"), port.to_string());
+                    listener
                 } else {
-                    0
+                    free_listener().unwrap()
                 };
                 assert!(!state.services.contains_key(label), "duplicate {label}");
                 let pid = state.next_pid;
                 state.next_pid += 1;
-                let server = Server::start(port);
+                let server = Server::start(listener);
                 if label == job::DRIVER {
                     let file = self.devices_dir().join("daemon.json");
                     let body = json!({"pid": pid, "httpPort": server.port, "token": format!("{SECRET}-{pid}")});
@@ -320,14 +325,33 @@ impl Host for Arc<Mac> {
         self.state().policy.clone()
     }
 
+    fn engine_port(&self) -> io::Result<u16> {
+        let listener = free_listener()?;
+        let port = listener.local_addr()?.port();
+        self.state().engine_listener = Some(listener);
+        Ok(port)
+    }
+
     fn execute(&self, uid: u32, job: &Job) -> io::Result<()> {
         assert_eq!(uid, self.uid);
         // The job crosses a process boundary as JSON, so nothing secret may be in it.
         let wire = serde_json::to_string(job).unwrap();
         assert!(!wire.contains(SECRET));
-        serde_json::from_str::<Job>(&wire)
-            .unwrap()
-            .apply(&self.home(), uid, |args| self.launchctl(args))
+        // Another process that wants the engine's port after it was chosen and before the engine starts.
+        let rival = match job {
+            Job::Start { engine_port, .. } => {
+                Some(TcpListener::bind((Ipv4Addr::LOCALHOST, *engine_port)))
+            }
+            Job::Stop => None,
+        };
+        let applied =
+            serde_json::from_str::<Job>(&wire)
+                .unwrap()
+                .apply(&self.home(), uid, |args| self.launchctl(args));
+        if let Some(rival) = rival {
+            assert_eq!(rival.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        }
+        applied
     }
 
     fn services(&self, _: u32) -> io::Result<[Option<Service>; 2]> {
@@ -595,6 +619,34 @@ fn devices_lifecycle_updates_restart_and_failures_retry() {
     assert!(mac.state().services.is_empty());
     mac.pass(&supervisor, 25);
     assert_eq!(statuses(&supervisor), Some((Status::Ready, Status::Ready)));
+}
+
+/// [`Mac::execute`] sets a rival on the engine's port at every start.
+#[test]
+fn devices_lifecycle_no_rival_takes_the_engine_port_before_a_start_or_restart() {
+    let mac = Mac::new();
+    let supervisor = mac.ready();
+    let first = endpoints(&supervisor).unwrap().engine;
+
+    // The running engine still holds its port when the next one is chosen.
+    mac.answer(job::ENGINE, 503);
+    mac.pass(&supervisor, 5);
+    mac.pass(&supervisor, 60);
+    let second = endpoints(&supervisor).unwrap().engine;
+    assert_ne!(second, first);
+
+    // A failed start leaves nothing that keeps the next one from its port.
+    mac.answer(job::ENGINE, 503);
+    mac.pass(&supervisor, 5);
+    mac.state().fail_bootstrap = true;
+    mac.pass(&supervisor, 60);
+    assert!(mac.state().services.is_empty());
+    mac.state().fail_bootstrap = false;
+    mac.pass(&supervisor, 30);
+    let third = endpoints(&supervisor).unwrap().engine;
+    let engine = mac.definition(job::ENGINE);
+    assert_eq!(argument(&engine, "--port"), third.port().to_string());
+    assert_eq!(mac.state().starts.len(), 6);
 }
 
 #[test]
