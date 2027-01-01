@@ -20,9 +20,9 @@ use syntect::util::LinesWithEndings;
 
 use crate::artifact_template::{self, ArtifactTemplate, Segment, UseArtifactTemplateCallback};
 use crate::card_face::{
-    CARD_ACTION_BOX_PX, CARD_ACTION_ICON_PX, CARD_BODY_RADIUS_PX, CARD_ICON_GAP_PX, CARD_ICON_PX,
-    CARD_META_LINE_PX, CARD_TEXT_PX, CardFace, card_colors, card_header, card_shell,
-    fence_display_name,
+    CARD_ACTION_BOX_PX, CARD_ACTION_ICON_PX, CARD_BODY_PAD_X_PX, CARD_ICON_GAP_PX, CARD_ICON_PX,
+    CARD_INSET_PX, CARD_META_LINE_PX, CARD_RADIUS_PX, CARD_TEXT_PX, CardFace, PANEL_CARD_RADIUS_PX,
+    card_colors, card_header, card_shell, fence_display_name,
 };
 use crate::color::{
     SyntaxRole, file_chip_color, hsla, hsla_alpha, message_bubble_chip_color, prose_foreground,
@@ -48,10 +48,9 @@ const BLOCK_GAP_PX: f32 = 10.4;
 /// The wrap toggle's glyph: the lab draws it at 16px, two px over the header's other glyphs.
 const CODE_WRAP_GLYPH: &str = "superhero/wrap-lines.svg";
 const CODE_WRAP_GLYPH_PX: f32 = 16.0;
-/// Monospace code size inside fenced blocks: web's `--font-size-code` (13px default) at
-/// `--line-height-code` (1.625), so 21.125px.
-const CODE_FONT_PX: f32 = 13.0;
-const CODE_LINE_HEIGHT_PX: f32 = 13.0 * 1.625;
+/// Code in a thread: 13px on a 21px line, in a fenced block, a drawn diff and an approval's command.
+pub const CODE_FONT_PX: f32 = 13.0;
+pub const CODE_LINE_HEIGHT_PX: f32 = 21.0;
 const MONO_FONT_FAMILY: &str = conn_ui::theme::MONO_FONT;
 const SANS_FONT_FAMILY: &str = ".SystemUIFont";
 
@@ -228,6 +227,20 @@ impl MarkdownOptions<'_> {
 
     fn is_files(&self) -> bool {
         self.surface == MarkdownSurface::Files
+    }
+
+    /// The corners of a card in this Markdown.
+    fn card_radius(&self) -> f32 {
+        if self.is_files() {
+            PANEL_CARD_RADIUS_PX
+        } else {
+            CARD_RADIUS_PX
+        }
+    }
+
+    /// The corners of such a card's body.
+    fn card_body_radius(&self) -> f32 {
+        self.card_radius() - CARD_INSET_PX
     }
 
     fn prose_color(&self, tokens: &Tokens) -> Hsla {
@@ -1641,6 +1654,7 @@ fn render_block(
             block_id,
             template,
             tokens,
+            options.card_radius(),
             options.on_use_artifact_template.as_ref(),
         ),
     }
@@ -1853,7 +1867,7 @@ fn render_code_card(
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .rounded(px(CARD_BODY_RADIUS_PX))
+        .rounded(px(options.card_body_radius()))
         // Lab `.lf-markdown .m-code-body`: the panel's own background, ink text.
         .bg(if files {
             files::code_body_background(tokens)
@@ -1867,11 +1881,19 @@ fn render_code_card(
                 .id(SharedString::from(format!("code-scroll-{block_id}")))
                 .w_full()
                 .min_w_0()
-                .px(px(14.4))
+                .px(px(if files {
+                    files::CODE_PAD_X_PX
+                } else {
+                    CARD_BODY_PAD_X_PX
+                }))
                 .py(px(12.8))
                 .font_family(MONO_FONT_FAMILY)
                 .text_size(px(CODE_FONT_PX))
-                .line_height(px(CODE_LINE_HEIGHT_PX))
+                .line_height(px(if files {
+                    files::CODE_LINE_HEIGHT_PX
+                } else {
+                    CODE_LINE_HEIGHT_PX
+                }))
                 .text_color(if files {
                     hsla(tokens.foreground)
                 } else {
@@ -1892,6 +1914,7 @@ fn render_code_card(
         ("code", Role::Code, label)
     });
     let frame = card_shell(card)
+        .rounded(px(options.card_radius()))
         .id(md_element_id(block_id, frame_kind))
         .a11y(frame_role, md_ax_id(block_id, frame_kind), frame_label)
         .child(
@@ -3075,7 +3098,12 @@ fn build_styled_text_with_targets(
         } else if span.style.code {
             if let (Some(window), Some((body_px, space_px))) = (chip_window, body) {
                 is_chip = true;
-                let code_px = f32::from(body_px) * inline_code::CODE_EM;
+                let code_em = if look.files {
+                    files::INLINE_CODE_EM
+                } else {
+                    inline_code::CODE_EM
+                };
+                let code_px = f32::from(body_px) * code_em;
                 let shaped = inline_code::shape(
                     window,
                     &span.text,
@@ -4193,10 +4221,10 @@ mod tests {
         }
     }
 
-    /// A paragraph with inline code lays out as Conn's chip: the code is shaped at 0.85em, and
-    /// the paragraph reserves room for it with invisible no-break spaces.
+    /// A paragraph with inline code lays out as Conn's chip: the code is shaped at 13/14 of the
+    /// text, and the paragraph reserves room for it with invisible no-break spaces.
     #[gpui_kit::test]
-    fn inline_code_is_planned_as_a_085em_chip_in_reserved_room(cx: &mut gpui_kit::TestAppContext) {
+    fn inline_code_is_planned_as_a_13px_chip_in_reserved_room(cx: &mut gpui_kit::TestAppContext) {
         use gpui_kit::test::TestWindowExt as _;
         use gpui_kit::{Context, IntoElement, ParentElement as _, Render, Styled as _};
 
@@ -4228,10 +4256,10 @@ mod tests {
                 let body_px = window.text_style().font_size.to_pixels(window.rem_size());
                 assert_eq!(chips.len(), 2);
                 for chip in &chips {
-                    assert!((chip.code_px - f32::from(body_px) * 0.85).abs() < 1e-3);
+                    assert!((chip.code_px - f32::from(body_px) * 13.0 / 14.0).abs() < 1e-3);
                     assert!(
                         (f32::from(chip.shaped.font_size) - chip.code_px).abs() < 1e-3,
-                        "the code is shaped at 0.85em"
+                        "the code is shaped at 13/14 of the text"
                     );
                     let reserved = chip.nbsp as f32 * chip.space_px;
                     let chip_width = f32::from(chip.shaped.width())
@@ -4256,6 +4284,63 @@ mod tests {
         let (_, vcx) = cx.add_window_view(|_, _| Probe);
         for _ in 0..2 {
             vcx.update(|window, cx| window.render_frame(cx));
+        }
+    }
+
+    /// A code card in a thread has the composer's corners. The Files preview keeps its own card and
+    /// type, though it draws both with the same code.
+    #[gpui_kit::test]
+    fn the_files_preview_keeps_its_own_code_card(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Context, IntoElement, ParentElement as _, Render};
+
+        struct Probe(bool);
+        impl Render for Probe {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<'_, Self>,
+            ) -> impl IntoElement {
+                let theme = conn_theme::theme_by_id("dark-ocean").expect("a built-in theme");
+                gpui_kit::div()
+                    .w(gpui_kit::px(400.0))
+                    .p(gpui_kit::px(16.0))
+                    .child(render_markdown(
+                        "probe",
+                        "```rust\nlet a = 1;\nlet b = 2;\n```",
+                        &Tokens::derive(&theme),
+                        &if self.0 {
+                            MarkdownOptions::files_preview()
+                        } else {
+                            MarkdownOptions::default()
+                        },
+                    ))
+            }
+        }
+
+        for (files, radii, line_px) in [(false, [10.0, 7.0], 21.0), (true, [14.0, 11.0], 21.125)] {
+            let (_, vcx) = cx.add_window_view(|_, _| Probe(files));
+            for _ in 0..2 {
+                vcx.update(|window, cx| window.render_frame(cx));
+            }
+            vcx.update(|window, _| {
+                let scale = window.scale_factor();
+                let quads: Vec<_> = window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| quad.corner_radii.top_left.as_f32() > 0.0)
+                    .collect();
+                let drawn: Vec<f32> = quads
+                    .iter()
+                    .map(|quad| quad.corner_radii.top_left.as_f32() / scale)
+                    .collect();
+                assert_eq!(drawn, radii, "files: {files}");
+                let body = quads[1].bounds.size.height.as_f32() / scale;
+                assert!(
+                    (body - 2.0 * line_px - 2.0 * 12.8).abs() <= 0.5,
+                    "files: {files}: two lines of {line_px}px in {body}px"
+                );
+            });
         }
     }
 

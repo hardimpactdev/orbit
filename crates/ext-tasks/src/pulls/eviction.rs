@@ -260,27 +260,44 @@ impl History {
             .iter()
             .filter(|event| removal(event).is_some() && open(&event.id))
             .count();
-        // Of another head whose removal is known, a further delivery is a repeated one.
-        let settled = |head: &String| {
-            *head != self.head
-                && self
-                    .removals
-                    .values()
-                    .any(|removal| removal.head.as_ref() == Some(head))
+        // Of another head whose removal is known, a further delivery is a repeated one
+        // when an already-placed removal of that head could have the delivery's reason
+        // (or aged out of the bounded window, so its reason is no longer visible).
+        let settled = |dequeue: &Dequeue| {
+            dequeue.head != self.head
+                && self.removals.iter().any(|(event_id, removal)| {
+                    removal.head.as_ref() == Some(&dequeue.head)
+                        && events
+                            .iter()
+                            .find(|event| event.id == *event_id)
+                            .and_then(|event| self.removal(event))
+                            .is_none_or(|(shown_reason, _)| dequeue.fits(shown_reason))
+                })
         };
         let telling: Vec<_> = (0..self.dequeues.len())
-            .filter(|&at| !self.dequeues[at].placed && !settled(&self.dequeues[at].head))
+            .filter(|&at| !self.dequeues[at].placed && !settled(&self.dequeues[at]))
             .collect();
         let own = telling
             .iter()
             .copied()
             .find(|&at| self.dequeues[at].head == self.head);
         let first_seen_here = self.removals[&id].first_head == self.head;
+        let fits_one_open = |at: usize| {
+            events
+                .iter()
+                .filter(|event| {
+                    open(&event.id)
+                        && removal(event)
+                            .is_some_and(|(shown_reason, _)| self.dequeues[at].fits(shown_reason))
+                })
+                .count()
+                == 1
+        };
         let at = match (own, telling.as_slice()) {
             // The live head's entry is the newest one: each other delivery needs an older removal.
             (Some(own), all) if first_seen_here && all.len() <= unplaced => own,
             // Another head's delivery may also mean a removal at a commit Orbit does not know.
-            (None, &[other]) if unplaced == 1 && !self.meets_unknown(events, other) => other,
+            (None, &[other]) if fits_one_open(other) && !self.meets_unknown(events, other) => other,
             _ => return,
         };
         if !self.dequeues[at].fits(reason) {
@@ -384,6 +401,21 @@ impl History {
                     .is_some_and(|removal| removal.head.as_ref() == Some(&self.head))
         })
     }
+}
+
+/// Records what `live` shows of past removals while `head` is held outside the queue, without
+/// updating queue membership or refusing.
+pub(super) async fn observe(
+    project: i64,
+    number: u64,
+    head: &Commit,
+    live: &QueueTarget,
+) -> HostResult<()> {
+    let pull = id(number)?;
+    let recorded = history(project, pull, head).await?;
+    let mut history = recorded.clone();
+    history.place(&live.events);
+    keep(project, pull, &recorded, &history).await
 }
 
 /// Decides what `live` means for pull request `number` at `head`, and records what it shows of how the head left.
@@ -1340,5 +1372,131 @@ mod tests {
         state::remove(1, 5).await.unwrap();
         ticket().claim(1, 5, &head).await.unwrap();
         assert!(!evicted(1, 5, &head).await.unwrap());
+    }
+
+    /// An earlier head removed a second time for a different reason is not settled by its first removal:
+    /// its new delivery still places the second unnamed removal even after a new head is live.
+    #[test]
+    fn a_different_reason_delivery_places_an_earlier_heads_later_removal() {
+        let (x, y, group) = (commit(X), commit(Y), commit('f'));
+        let events = [
+            added("a1"),
+            removed("r1", Some("CI_FAILURE"), Some(&group)),
+            added("a2"),
+            removed("r2", Some(state::MANUAL), None),
+        ];
+
+        // Exact replay of an earlier head evicted for CI_FAILURE, manually re-queued, manually removed,
+        // and first observed after a new head moved in (so `r2.first_head == X`).
+        let mut history = of(
+            Some(member(Y, "a1", Asked::Entered)),
+            &[told(Y, Some(state::MANUAL))],
+        );
+        history.groups = vec![group.as_str().to_owned()];
+        history.removals.insert(
+            "r1".into(),
+            Removal {
+                head: Some(y.as_str().to_owned()),
+                first_head: y.as_str().to_owned(),
+                delivered: false,
+            },
+        );
+        history.removals.insert(
+            "r2".into(),
+            Removal {
+                head: None,
+                first_head: x.as_str().to_owned(),
+                delivered: false,
+            },
+        );
+        history.place(&events);
+        assert_eq!(history.removals["r2"].head.as_deref(), Some(y.as_str()));
+        assert!(history.dequeues[0].placed);
+        assert_eq!(history.exit(&events), Exit::None);
+
+        // Even if `r1` (CI_FAILURE) was never placed, `r2` (MANUAL) is the sole open removal fitting MANUAL.
+        let mut unplaced_first = of(None, &[told(Y, Some(state::MANUAL))]);
+        unplaced_first.groups = vec![group.as_str().to_owned()];
+        unplaced_first.place(&events);
+        assert_eq!(
+            unplaced_first.removals["r2"].head.as_deref(),
+            Some(y.as_str())
+        );
+        assert_eq!(unplaced_first.exit(&events), Exit::None);
+
+        // Fail-closed controls:
+        // 1. Same reason as an already-placed removal of Y -> could be a repeated delivery -> stays Unknown.
+        let same_reason = [
+            added("a1"),
+            removed("r1", Some(state::MANUAL), Some(&y)),
+            added("a2"),
+            removed("r2", Some(state::MANUAL), None),
+        ];
+        assert_eq!(
+            exit(of(None, &[told(Y, Some(state::MANUAL))]), &same_reason),
+            Exit::Unknown
+        );
+
+        // 2. Earlier placed removal of Y has no known reason -> could match -> stays Unknown.
+        let unknown_first = [
+            added("a1"),
+            removed("r1", None, Some(&y)),
+            added("a2"),
+            removed("r2", Some(state::MANUAL), None),
+        ];
+        assert_eq!(
+            exit(of(None, &[told(Y, Some(state::MANUAL))]), &unknown_first),
+            Exit::Unknown
+        );
+
+        // 3. Earlier placed removal of Y aged out of the 20-event window -> reason unknown -> stays Unknown.
+        let mut aged_out = of(None, &[told(Y, Some(state::MANUAL))]);
+        aged_out.removals.insert(
+            "r0".into(),
+            Removal {
+                head: Some(y.as_str().to_owned()),
+                first_head: y.as_str().to_owned(),
+                delivered: true,
+            },
+        );
+        assert_eq!(
+            exit(
+                aged_out,
+                &[added("a2"), removed("r2", Some(state::MANUAL), None)]
+            ),
+            Exit::Unknown
+        );
+
+        // 4. Both Y and live head X have unplaced MANUAL deliveries with only one open removal -> ambiguous.
+        let mut both = of(
+            Some(member(Y, "a1", Asked::Entered)),
+            &[told(Y, Some(state::MANUAL)), told(X, Some(state::MANUAL))],
+        );
+        both.groups = vec![group.as_str().to_owned()];
+        assert_eq!(exit(both, &events), Exit::Unknown);
+
+        // 5. Two open removals that both fit MANUAL -> ambiguous.
+        let two_fitting = [
+            added("a1"),
+            removed("r1", None, None),
+            added("a2"),
+            removed("r2", Some(state::MANUAL), None),
+        ];
+        assert_eq!(
+            exit(of(None, &[told(Y, Some(state::MANUAL))]), &two_fitting),
+            Exit::Unknown
+        );
+    }
+
+    #[laravel::test(app = crate::tests::app)]
+    async fn observe_records_removals_while_held_without_touching_membership(_app: Application) {
+        project().await;
+        let (old, next) = (commit(Y), commit(X));
+        let mut live = QueueTarget::default();
+        live.events = vec![added("a1"), removed("r1", Some(state::MANUAL), None)];
+        observe(1, 5, &old, &live).await.unwrap();
+        assert_eq!(membership(1, 5).await.unwrap(), None);
+        // Once `next` becomes live, `r1` was already seen on `old`, so `next` is open even without a delivery.
+        assert!(matches!(read(1, 5, &next, &live).await, Ok(Entry::Open(_))));
     }
 }

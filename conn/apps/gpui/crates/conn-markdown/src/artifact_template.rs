@@ -15,6 +15,7 @@ use gpui_kit::{
 };
 use markdown::mdast::Node;
 
+use super::card_face::CARD_INSET_PX;
 use super::color::{changed_files_panel, changed_files_surface, hsla};
 use super::icons;
 use conn_ui::a11y::ConnA11yExt as _;
@@ -22,8 +23,6 @@ use conn_ui::a11y::ConnA11yExt as _;
 const DIRECTIVE_MARKER: &str = "::artifact-template";
 const SKILL_NAME_PREFIX: &str = "artifact-template-";
 
-const CARD_RADIUS_PX: f32 = 14.0;
-const CARD_INSET_PX: f32 = 3.0;
 const HEADER_HEIGHT_PX: f32 = 30.0;
 const UI_FONT_PX: f32 = 13.0;
 const UI_LINE_HEIGHT_PX: f32 = 20.0;
@@ -587,11 +586,13 @@ impl BlockSpans {
 // -------------------------------------------------------------------------------------------
 
 /// The card for one template: kind icon and label in the header, the display name in the inset
-/// body, and a "Use template" action in the header when the chat can take the prompt.
+/// body, and a "Use template" action in the header when the chat can take the prompt. `radius` is
+/// the card's corner.
 pub fn render_card(
     block_id: &str,
     template: &ArtifactTemplate,
     tokens: &Tokens,
+    radius: f32,
     on_use: Option<&UseArtifactTemplateCallback>,
 ) -> AnyElement {
     let muted = hsla(tokens.muted_foreground);
@@ -646,7 +647,7 @@ pub fn render_card(
         .min_w_0()
         .px(px(11.0))
         .py(px(10.0))
-        .rounded(px(CARD_RADIUS_PX - CARD_INSET_PX))
+        .rounded(px(radius - CARD_INSET_PX))
         .bg(changed_files_panel(tokens))
         .text_size(px(UI_FONT_PX))
         .line_height(px(UI_LINE_HEIGHT_PX))
@@ -665,7 +666,7 @@ pub fn render_card(
         .min_w_0()
         .gap(px(CARD_INSET_PX))
         .p(px(CARD_INSET_PX))
-        .rounded(px(CARD_RADIUS_PX))
+        .rounded(px(radius))
         .bg(hsla(changed_files_surface(tokens)))
         .child(header)
         .child(body)

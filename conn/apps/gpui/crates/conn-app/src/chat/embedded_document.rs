@@ -1406,6 +1406,7 @@ impl Render for EmbeddedDocumentCard {
                     .gap(px(10.0))
                     .items_center()
                     .justify_center()
+                    .rounded(px(CARD_BODY_RADIUS_PX))
                     .bg(page_bg)
                     .child(
                         div()
@@ -1435,6 +1436,7 @@ impl Render for EmbeddedDocumentCard {
                     .items_center()
                     .justify_between()
                     .px(px(12.0))
+                    .rounded(px(CARD_BODY_RADIUS_PX))
                     .bg(page_bg)
                     .child(
                         div()
@@ -1470,6 +1472,7 @@ impl Render for EmbeddedDocumentCard {
                 .flex_col()
                 .gap(px(8.0))
                 .p(px(12.0))
+                .rounded_b(px(CARD_BODY_RADIUS_PX))
                 .bg(hsla(tokens.popover.with_alpha(1.0)))
                 .border_t_1()
                 .border_color(hsla(tokens.border))

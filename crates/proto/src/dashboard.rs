@@ -382,13 +382,15 @@ pub enum Reason {
     Unavailable,
     /// It is known about the whole fleet only, which the question does not reach. Nothing is missing: no answer could have it.
     FleetAccessRequired,
-    /// The repository was connected after the span began, and nobody knows all that happened in it before. Only an answer about
-    /// pull requests has this and the next two.
+    /// The repository was connected after the span began, and nobody knows all that happened in it before. Only the Hub's own read of
+    /// pull requests says this and the next one.
     NotConnected,
     /// GitHub's rate limit keeps the Hub from reading what happened since its last complete read.
     RateLimited,
-    /// GitHub refused to tell.
+    /// GitHub refused the Hub. The Hub's own read of CI jobs says this of a limit too.
     Refused,
+    /// The Hub did not read GitHub for that time, or no longer keeps what it read. Only the Hub's own read of CI jobs says this.
+    Unread,
 }
 
 /// What was counted in a span, and how much of the span that covers.

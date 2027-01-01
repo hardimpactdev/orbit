@@ -71,6 +71,25 @@ impl Cluster {
             .then_some(self.router.as_deref())
             .flatten()
     }
+
+    /// [`answering`] for the member `owner`. A Router, one that is to be and one that goes answer for their own Routes all along.
+    pub fn answering<'a>(&'a self, owner: &'a str) -> Option<&'a str> {
+        if [self.router.as_deref(), self.retiring_router.as_deref()].contains(&Some(owner)) {
+            return Some(owner);
+        }
+        let settled = self.retiring_router.is_none()
+            && matches!(self.router_status.as_deref(), None | Some("active"));
+        settled.then(|| self.active_router().unwrap_or(owner))
+    }
+}
+
+/// The node that answers the clients of `owner`'s private Routes: the active Router of its Cluster, else itself. None while a
+/// Cluster change decides that.
+pub async fn answering(owner: &str) -> Result<Option<String>> {
+    let Some(cluster) = for_member(owner).await? else {
+        return Ok(Some(owner.to_owned()));
+    };
+    Ok(cluster.answering(owner).map(str::to_owned))
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -558,7 +577,8 @@ pub async fn routing_busy(id: i64, candidate: Option<&str>) -> Result<bool> {
                    AND r.publication = 'private')
            OR EXISTS (SELECT 1 FROM operations o WHERE o.status = 'running' AND (
                 (o.node = m.node AND o.kind IN ('route.create', 'route.update', 'route.destroy',
-                    'route.target_set', 'route.caddy_converge', 'instance.destroy'))
+                    'route.target_set', 'route.certificate_set', 'route.certificate_renew',
+                    'route.caddy_converge', 'instance.destroy'))
                 OR (o.kind = 'instance.transfer'
                     AND (o.node = m.node OR json_extract(o.params, '$.destination') = m.node))
                 OR (o.kind = 'node.role_relocate' AND json_extract(o.params, '$.role') IN ('app-dev', 'app-prod')

@@ -1,10 +1,10 @@
 //! Inline code chips in Markdown text, drawn like Conn's `.chat-markdown :not(pre) > code`.
 //!
-//! Conn's CSS gives an inline `code` span `font-size: 0.85em`, `padding: 0.1em 0.35em`, a 1px
+//! An inline `code` span has 13/14 of the text's size ([`CODE_EM`]), `padding: 0.1em 0.35em`, a 1px
 //! transparent border, `border-radius: 0.25rem` and a `foreground` 10% background. GPUI's text
 //! runs carry neither a size nor a corner radius, so a span cannot be drawn as one run of the
 //! paragraph. Instead the paragraph reserves the chip's room with a run of invisible no-break
-//! spaces, and [`InlineCodeText`] paints the rounded background and the code, at 0.85em, on top
+//! spaces, and [`InlineCodeText`] paints the rounded background and the code, at its own size, on top
 //! of that room, using the paragraph's own text layout for the positions. The surrounding text
 //! wraps around the chip as it would around a word.
 
@@ -16,8 +16,8 @@ use gpui_kit::{
     TextLayout, TextRun, Window, fill, point, px, size,
 };
 
-/// `font-size: 0.85em`.
-pub const CODE_EM: f32 = 0.85;
+/// Code in a sentence: 13px in a 14px text.
+pub const CODE_EM: f32 = 13.0 / 14.0;
 /// Gap between an inline chip's leading icon and its label, matching web's `gap-[0.2em]` (rounded
 /// cleanly at 14px).
 pub const ICON_GAP_EM: f32 = 0.25;
@@ -510,13 +510,13 @@ impl IntoElement for InlineCodeText {
 mod tests {
     use super::*;
 
-    /// Conn's chip at the body's 14px: 11.9px code, 4.165px + 1px padding either side.
+    /// The chip at the body's 14px: 13px code, 4.55px + 1px padding either side.
     #[test]
-    fn chip_metrics_follow_the_web_css() {
+    fn chip_metrics_follow_the_codes_own_size() {
         let code_px = 14.0 * CODE_EM;
-        assert!((code_px - 11.9).abs() < 1e-4);
-        assert!((chip_pad_x(code_px) - (0.35 * 11.9 + 1.0)).abs() < 1e-4);
-        assert!((chip_pad_y(code_px) - (0.1 * 11.9 + 1.0)).abs() < 1e-4);
+        assert!((code_px - 13.0).abs() < 1e-4);
+        assert!((chip_pad_x(code_px) - (0.35 * 13.0 + 1.0)).abs() < 1e-4);
+        assert!((chip_pad_y(code_px) - (0.1 * 13.0 + 1.0)).abs() < 1e-4);
     }
 
     #[test]

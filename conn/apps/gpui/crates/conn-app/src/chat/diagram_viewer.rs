@@ -135,6 +135,7 @@ impl DiagramViewer {
                 cx,
             )
             .with_pinch_zoom()
+            .with_corner_radius(conn_ui::chrome::PANEL_CARD_BODY_RADIUS_PX)
         });
         let events = cx.subscribe(&surface, |this, _, event: &SurfaceEvent, cx| {
             if let SurfaceEvent::Message(message) = event {

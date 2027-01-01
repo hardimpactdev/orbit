@@ -1,0 +1,19 @@
+---
+title: "acme:zone:remove"
+sidebarTitle: "acme:zone:remove"
+openapi: "/openapi.json DELETE /api/v1/acme/zones/{zone}"
+description: "Forget a DNS zone and its token."
+---
+
+Deletes the stored token of a public DNS zone and answers `204`. Revoke the token at Cloudflare as well.
+
+A zone stays while a Route renews its [public certificate](/concepts/certificates#public-certificates-for-private-routes) in it. Set the issuer of that Route back to `orbit` with [`route:certificate:set`](/api/route/certificate-set) first.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
+| `404` | `not_found` | The zone is not stored. |
+| `409` | `acme.zone_in_use` | A Route renews its public certificate in this zone. |
+| `422` | `validation.failed` | The zone is no domain name. |

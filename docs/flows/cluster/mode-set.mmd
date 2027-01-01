@@ -24,6 +24,7 @@ sequenceDiagram
   %%> - `direct`: the Cluster has no TLD, a catch-all no single member owns (`409 cluster.direct_tld_ambiguous`), and every member is online (`409 node.unreachable`)
   %%> - `router`: the node is a managed Linux member with a WireGuard IPv4 address (`409 cluster.router_node_invalid`) and is online (`409 node.unreachable`)
   %%> - no unfinished Router or mode change other than this one's own retry (`409 cluster.router_transition_conflict`), no member Operation or removal (`409`), and no private Route publication in progress (`409 cluster.router_busy`)
+  %%> - no member other than the Router has a private Route with a public certificate (`409 cluster.public_certificate`): clients would come to a node that does not present it. `route:certificate:set` with `orbit` comes first
   %%> - a missing, failed or cleared Router never selects `direct`: only this request does
   alt refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422

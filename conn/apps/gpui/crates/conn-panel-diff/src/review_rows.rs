@@ -18,6 +18,7 @@ use gpui_kit::{div, px};
 use conn_state::diff_parser::DiffFile;
 use conn_state::review_coordinates::ReviewSide;
 use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::chrome::CARD_RADIUS_PX;
 
 use crate::review_submit::{
     InlineDraft, PullRequestKey, PullRequestReviewClient, ReviewDrafts, ReviewSubmitError,
@@ -29,8 +30,6 @@ use crate::{
     DiffLoadState, DiffPalette, DiffPanel, GutterComment, PullRequestDiffSource, ReviewRowExtras,
     UI_LINE_HEIGHT_PX, UI_TEXT_PX,
 };
-
-const CARD_RADIUS_PX: f32 = 8.0;
 
 impl DiffPanel {
     /// Lets the pull request file submit reviews through `client`; `None` keeps drafting but

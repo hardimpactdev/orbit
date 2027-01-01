@@ -372,8 +372,12 @@
               "api/route/create",
               "api/route/update",
               "api/route/target-set",
+              "api/route/certificate-set",
               "api/route/destroy",
-              "api/route/converge"
+              "api/route/converge",
+              "api/acme/zone-list",
+              "api/acme/zone-set",
+              "api/acme/zone-remove"
             ]
           },
           {
@@ -438,6 +442,7 @@
               "api/insights/activity",
               "api/insights/schedules",
               "api/insights/pull-requests",
+              "api/insights/ci",
               "api/deployment/list"
             ]
           },
@@ -621,7 +626,8 @@
               "api/github/app-destroy",
               "api/github/webhook",
               "api/github/token",
-              "api/github/ci-inventory"
+              "api/github/ci-inventory",
+              "api/github/ci-jobs"
             ]
           }
         ]

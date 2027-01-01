@@ -18,6 +18,7 @@ use gpui_kit::{
 
 use conn_state::diff_parser::DiffFile;
 use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::chrome::CARD_RADIUS_PX;
 
 use crate::review_threads::{
     MutationRequest, PullRequestThreadsLoader, ReviewThreadError, ThreadsLoad, UnplacedReason,
@@ -27,7 +28,6 @@ use crate::{
     ThreadSlot, UI_LINE_HEIGHT_PX, UI_TEXT_PX,
 };
 
-const CARD_RADIUS_PX: f32 = 8.0;
 const BUTTON_HEIGHT_PX: f32 = 24.0;
 
 impl DiffPanel {
@@ -688,4 +688,4 @@ pub(crate) fn thread_button(
 
 #[cfg(test)]
 #[path = "thread_rows_tests.rs"]
-mod tests;
+pub(crate) mod tests;

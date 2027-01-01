@@ -22,7 +22,7 @@ An `app` Route for a production Instance whose first release has not been deploy
 | Concept | Role |
 | --- | --- |
 | **Domain** | Fleet-unique hostname of at least two labels with no wildcards (such as `acme-dev.orbit` or `acme.example.com`). Changeable with [`route:update`](/api/route/update) (and [`instance:rename`](/api/instance/rename) for a development Instance's own Route); reserved platform names (`gateway`, `metrics`, `reverb`, and `analytics` under the Hub's private suffix or `.orbit`) cannot be claimed (`409 route.domain_conflict`). |
-| **Publication** | `private` (domains ending in the Hub's domain suffix, default `.orbit`, served with a certificate that chains to the [Fleet Root CA](/concepts/certificates)) or `public` (a certificate from ACME). |
+| **Publication** | `private` (domains ending in the Hub's domain suffix, default `.orbit`, served with a certificate that chains to the [Fleet Root CA](/concepts/certificates), or for a custom domain with a [publicly trusted one](/concepts/certificates#public-certificates-for-private-routes)) or `public` (a certificate from ACME). |
 | **Target** | The destination serving requests for that domain: an Instance on the serving node, a web root, or an upstream URL. |
 | **Status** | Lifecycle state on the Hub: `pending`, `active`, `removing`, or `failed`. |
 | **Web proxy** | The node-level HTTP and HTTPS proxy that terminates TLS and forwards requests to the target. |
@@ -103,6 +103,7 @@ All mutating Route endpoints return HTTP `202 Accepted` with an [Operation](/con
 | [`route:create`](/api/route/create) | `route.create` | Reserve a domain, point it at a target, and converge the node's web proxy. |
 | [`route:update`](/api/route/update) | `route.update` | Change a Route's domain or publication mode and converge the web proxy. |
 | [`route:target:set`](/api/route/target-set) | `route.target_set` | Change the target behind an existing Route and converge the web proxy. |
+| [`route:certificate:set`](/api/route/certificate-set) | `route.certificate_set` | Give a private Route a publicly trusted certificate, or its node's own again. |
 | [`route:destroy`](/api/route/destroy) | `route.destroy` | Remove a Route and withdraw it from the node's web proxy. |
 | [`route:converge`](/api/route/converge) | `route.caddy_converge` | Re-render and converge every Route served by a node. |
 | [`node:role:relocate`](/api/node/role-relocate) | `node.role_relocate` | Move `websocket` or `ingress` to another node. |

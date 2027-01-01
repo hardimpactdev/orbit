@@ -42,6 +42,7 @@
       "    GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.0 on orbit.agent.{node}.orders",
       "    %%> What it does:",
       "    %%> - publishes `{\"sites\": [...], \"keep\": [...]}` as a sealed JetStream order (`orbit.agent.{node}.orders`, 30 s timeout)",
+      "    %%> - a Route with a public certificate has it in its site when this node answers clients. Behind a Cluster Router the Router gets it with its proxies instead",
       "    Note over A: Merge and build configuration<br/>one admin change at a time",
       "    %%> What it does:",
       "    %%> - pulls the order from the node consumer and takes the agent's Caddy mutex, so no two admin writes interleave",

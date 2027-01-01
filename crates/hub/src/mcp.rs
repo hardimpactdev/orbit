@@ -39,8 +39,9 @@ const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 /// The largest JSON-RPC request the endpoint reads.
 const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 
-/// The largest HTTP response the MCP adapter buffers for a tool result.
-const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// The largest HTTP response the MCP adapter buffers for a tool result. The largest one that no request can narrow is the API
+/// document (`hub:openapi`), which is a little over 2 MiB.
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 pub use orbit_hub_core::validation::ToolCall;
 
@@ -374,7 +375,7 @@ async fn response_result(response: Response, protect_step_command: bool) -> Valu
             return error_result(&ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "mcp.response_too_large",
-                "The tool response exceeds 2 MiB. Narrow the request or use the HTTP API.",
+                "The tool response exceeds 4 MiB. Narrow the request or use the HTTP API.",
             ));
         }
         bytes.extend_from_slice(&chunk);
