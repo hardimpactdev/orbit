@@ -4334,6 +4334,15 @@ impl RightPanel {
                     });
                 }
             }),
+            on_dismiss_add_menu: {
+                let entity = entity.clone();
+                Rc::new(move |_, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.add_menu_open = false;
+                        cx.notify();
+                    });
+                })
+            },
             on_toggle_add_menu: {
                 let entity = entity.clone();
                 Rc::new(move |_, cx| {
@@ -4389,6 +4398,7 @@ impl RightPanel {
                 owns_window_leading_edge: false,
                 panel_open: true,
                 add_menu_open: self.add_menu_open,
+                add_menu_place: &tab_menu::MenuPlace::default(),
                 available_tabs: &available_tabs,
                 addons: &self.addons,
                 has_project: true,
