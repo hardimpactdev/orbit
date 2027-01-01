@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 
 use axum::http::{Method, StatusCode};
-use chrono::{SubsecRound, TimeDelta, Utc};
+use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use laravel::Application;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -92,8 +92,22 @@ async fn fleet(app: &Application) -> i64 {
 /// An Operation as the history has it: `age` seconds old, and ended after `took` milliseconds if it did.
 async fn past(node: &str, kind: &str, status: &str, age: i64, took: Option<i64>) -> Uuid {
     let id = Uuid::new_v4();
-    // Whole milliseconds, as the sort may be one off from the exact time and equal ones would not be equal then.
+    // Whole milliseconds: SQLite cuts a fraction above .999 and rounds others, so of two Operations that took equally long to
+    // the nanosecond one may sort a millisecond off.
     let created = (Utc::now() - TimeDelta::seconds(age)).trunc_subsecs(3);
+    past_as(id, node, kind, status, created, took).await;
+    id
+}
+
+/// [`past`] with the ID and the time of creation given.
+async fn past_as(
+    id: Uuid,
+    node: &str,
+    kind: &str,
+    status: &str,
+    created: DateTime<Utc>,
+    took: Option<i64>,
+) {
     db::sql(
         "INSERT INTO operations (id, node, kind, params, status, error_code, created_at, finished_at)
          VALUES (?1, COALESCE((SELECT id FROM nodes WHERE name = ?2), ?2), ?3, json_object('password', ?4), ?5,
@@ -110,7 +124,17 @@ async fn past(node: &str, kind: &str, status: &str, age: i64, took: Option<i64>)
     .statement()
     .await
     .unwrap();
-    id
+}
+
+/// Ends the running Operation `id` at `finished`.
+async fn succeed(id: Uuid, finished: DateTime<Utc>) {
+    db::sql("UPDATE operations SET status = 'succeeded', finished_at = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(id.to_string())
+        .bind(db::ts(finished))
+        .update()
+        .await
+        .unwrap();
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -572,13 +596,8 @@ async fn pages_by_duration_stay_while_operations_come_and_go(app: Application) {
         past("sabre", "node.action", "running", 0, None).await;
         past("shark", "node.action", "succeeded", -1, Some(1500)).await;
         if let Some(id) = open.get(page) {
-            db::sql("UPDATE operations SET status = 'succeeded', finished_at = ?2 WHERE id = ?1")
-                .unwrap()
-                .bind(id.to_string())
-                .bind(db::ts(Utc::now()))
-                .update()
-                .await
-                .unwrap();
+            // After the first page was read, also when the clock is set back meanwhile.
+            succeed(*id, Utc::now() + TimeDelta::seconds(2)).await;
         }
     }
     assert_eq!(found, all);
@@ -595,6 +614,135 @@ async fn pages_by_duration_stay_while_operations_come_and_go(app: Application) {
     let next = first["meta"]["next_cursor"].as_str().unwrap();
     let query = format!("?sort=-duration&status=failed&limit=3&cursor={next}");
     assert_eq!(ids(&read(&app, SERVING_IP, &query).await), equal[3..]);
+}
+
+/// The cursor stands at each place once, and new Operations with IDs on both sides of every tie, and ends that took as long as what
+/// is still to be read, move nothing.
+#[laravel::test(app = crate::app::testing)]
+async fn pages_by_duration_hold_at_every_tie_and_end(app: Application) {
+    fleet(&app).await;
+    let tie = |at: u128| Uuid::from_u128(at << 64);
+    let past_hour = (Utc::now() - TimeDelta::hours(1)).trunc_subsecs(3);
+    // What starts here ends after the first page was read, whatever it takes and however slow the test is.
+    let next_hour = past_hour + TimeDelta::hours(2);
+    for (limit, ties) in (1..=5).flat_map(|limit| {
+        [[1, 2, 3, 4, 5, 6], [6, 5, 4, 3, 2, 1], [4, 1, 6, 3, 2, 5]].map(|ties| (limit, ties))
+    }) {
+        let case = format!("limit {limit}, ties {ties:?}");
+        db::sql("DELETE FROM operations")
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        // They end among the ties, before them and after them.
+        let open = [(tie(3).as_u128() + 1000, 1500), (1, 60_000), (2, 1499)]
+            .map(|(id, took)| (Uuid::from_u128(id), took));
+        for (id, _) in open {
+            past_as(id, "sabre", "node.action", "running", next_hour, None).await;
+        }
+        let (longest, shortest) = (Uuid::from_u128(3), tie(9));
+        for (id, took) in [(shortest, 1499), (longest, 60_000)]
+            .into_iter()
+            .chain(ties.map(|at| (tie(at), 1500)))
+        {
+            past_as(
+                id,
+                "sabre",
+                "node.action",
+                "succeeded",
+                past_hour,
+                Some(took),
+            )
+            .await;
+        }
+        let all: Vec<Uuid> = open
+            .iter()
+            .rev()
+            .map(|(id, _)| *id)
+            .chain([longest])
+            .chain((1..=6).rev().map(tie))
+            .chain([shortest])
+            .collect();
+
+        let mut found = Vec::new();
+        let mut cursor = String::new();
+        for page in 0.. {
+            let uri = format!("?sort=-duration&limit={limit}{cursor}");
+            let body = read(&app, SERVING_IP, &uri).await;
+            found.extend(ids(&body));
+            let Some(next) = body["meta"]["next_cursor"].as_str() else {
+                break;
+            };
+            cursor = format!("&cursor={next}");
+            if page == 0 {
+                for (id, took) in open {
+                    succeed(id, next_hour + TimeDelta::milliseconds(took)).await;
+                }
+            }
+            for at in 0..=6 {
+                let id = Uuid::from_u128(tie(at).as_u128() + 10 + page);
+                past_as(
+                    id,
+                    "shark",
+                    "node.action",
+                    "succeeded",
+                    next_hour,
+                    Some(1500),
+                )
+                .await;
+            }
+        }
+        assert_eq!(found, all, "{case}");
+    }
+}
+
+/// Times with parts of a millisecond can make the stored duration one off. Pages follow what is stored, so they still agree with the
+/// whole list.
+#[laravel::test(app = crate::app::testing)]
+async fn pages_by_duration_agree_with_the_list_on_parts_of_a_millisecond(app: Application) {
+    fleet(&app).await;
+    let times = [
+        "2026-12-02T01:12:08.499928260Z",
+        "2026-12-01T00:41:07.999879347Z",
+        "2026-12-01T10:40:00.003500Z",
+        "2026-12-01T10:40:00.250Z",
+        "2026-12-01T19:23:24.499840322Z",
+        "2026-12-02T09:27:54.999807109Z",
+    ];
+    for (at, created) in (1..).zip(times) {
+        let (id, created) = (Uuid::from_u128(at), created.parse().unwrap());
+        past_as(id, "sabre", "node.action", "succeeded", created, Some(1500)).await;
+    }
+    let mut stored: Vec<(i64, Uuid)> = Vec::new();
+    for row in db::sql("SELECT duration_ms, id FROM operations")
+        .unwrap()
+        .select()
+        .await
+        .unwrap()
+    {
+        let (ms, id): (i64, String) = (row.try_get(0).unwrap(), row.try_get(1).unwrap());
+        assert!((1499..=1501).contains(&ms), "{id} took {ms} ms");
+        stored.push((ms, id.parse().unwrap()));
+    }
+    stored.sort();
+    let all: Vec<Uuid> = stored.iter().rev().map(|(_, id)| *id).collect();
+    assert_eq!(all.len(), times.len());
+    assert_eq!(ids(&read(&app, SERVING_IP, "?sort=-duration").await), all);
+
+    for limit in 1..times.len() {
+        let mut found = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let uri = format!("?sort=-duration&limit={limit}{cursor}");
+            let body = read(&app, SERVING_IP, &uri).await;
+            found.extend(ids(&body));
+            let Some(next) = body["meta"]["next_cursor"].as_str() else {
+                break;
+            };
+            cursor = format!("&cursor={next}");
+        }
+        assert_eq!(found, all, "limit {limit}");
+    }
 }
 
 /// A long history is neither read nor counted to its end, and an index leads to each page and each count.
