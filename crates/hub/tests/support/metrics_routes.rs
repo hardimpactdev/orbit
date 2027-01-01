@@ -231,18 +231,11 @@ async fn a_domain_that_another_route_had_brings_none_of_its_requests(app: Applic
 
     let next = add_route("next.test", "private", "app", None, tool).await;
     assert!(next > theirs, "the ID {theirs} was another Route's");
-    // Also when a Route goes with its node.
-    let last = add_route("last.test", "private", "edge", None, tool).await;
-    let gone = db::sql("DELETE FROM nodes WHERE name = 'edge'").unwrap();
-    gone.statement().await.unwrap();
-    assert!(db::routes::get(last).await.unwrap().is_none());
-    let again = add_route("last.test", "private", "app", None, tool).await;
-    assert!(again > last);
-    let expected = [
-        (mine, "name.test"),
-        (next, "next.test"),
-        (again, "last.test"),
-    ];
+    // Also when the one that is gone was the last of all.
+    db::routes::delete(next).await.unwrap();
+    let again = add_route("next.test", "private", "app", None, tool).await;
+    assert!(again > next);
+    let expected = [(mine, "name.test"), (again, "next.test")];
     expect_routes(&app, READER_IP, &expected).await;
 }
 
