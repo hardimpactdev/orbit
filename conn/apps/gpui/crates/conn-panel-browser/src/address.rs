@@ -16,29 +16,33 @@ pub(crate) fn resolve_address(raw: &str) -> String {
     if typed.is_empty() {
         return "about:blank".to_owned();
     }
+    read_address(typed).unwrap_or_else(|| format!("{SEARCH_URL}{}", encode_uri_component(typed)))
+}
+
+/// The URL that `typed` is, or `None` when it is no address.
+fn read_address(typed: &str) -> Option<String> {
     if has_scheme_with_authority(typed) || is_opaque_url(typed) {
-        return typed.to_owned();
+        return Some(typed.to_owned());
     }
-    if !typed.contains(char::is_whitespace)
-        && let Some(host) = host_of(typed)
-    {
-        let scheme = if is_local_host(&host) {
-            "http"
-        } else {
-            "https"
-        };
-        return format!("{scheme}://{typed}");
+    if typed.contains(char::is_whitespace) {
+        return None;
     }
-    format!("{SEARCH_URL}{}", encode_uri_component(typed))
+    let host = host_of(typed)?;
+    let scheme = if is_local_host(&host) {
+        "http"
+    } else {
+        "https"
+    };
+    Some(format!("{scheme}://{typed}"))
 }
 
 /// The `http` or `https` URL that an agent's `raw` names, as the address bar reads it. `None` for
 /// any other scheme, and for text the address bar would search for.
 #[must_use]
 pub fn web_address(raw: &str) -> Option<String> {
-    let url = resolve_address(raw);
-    let is_web = url::Url::parse(&url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
-    (is_web && !url.starts_with(SEARCH_URL)).then_some(url)
+    read_address(raw.trim()).filter(|url| {
+        url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+    })
 }
 
 /// `scheme://`, as `http://` or `file://`.
@@ -201,6 +205,14 @@ mod tests {
             ("https://example.test/a", Some("https://example.test/a")),
             (" localhost:5173 ", Some("http://localhost:5173")),
             ("example.com", Some("https://example.com")),
+            (
+                "https://duckduckgo.com/?q=rust",
+                Some("https://duckduckgo.com/?q=rust"),
+            ),
+            (
+                "duckduckgo.com/?q=rust",
+                Some("https://duckduckgo.com/?q=rust"),
+            ),
             ("file:///etc/hosts", None),
             ("data:text/html,x", None),
             ("about:blank", None),

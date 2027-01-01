@@ -22,7 +22,7 @@ use conn_state::thread_tabs::TabId;
 use conn_state::{
     PanelOwner, PanelSurface, PublicTabId, RightPanelTab, WindowGroupId, WindowPanelId,
 };
-use gpui_kit::{App, AsyncApp, Context, Entity, WeakEntity, Window};
+use gpui_kit::{AnyWindowHandle, App, AsyncApp, Context, Entity, WeakEntity, Window};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
@@ -139,8 +139,12 @@ impl ConnMacApp {
                 })
             }
             (PanelGroupAction::Show { .. }, Some(Named::Tab(owner, tab, _))) => {
-                this.update(cx, |app, cx| app.show_tab(&owner, &tab, cx))
+                let shows_in = this
+                    .update(cx, |app, cx| app.show_tab(&owner, &tab, cx))
                     .map_err(|_| APP_CLOSED.to_owned())?;
+                if let Some(window) = shows_in {
+                    cx.update(|cx| bring_to_front(window, keyboard, cx));
+                }
                 Ok(PanelGroupAnswer::Shown)
             }
             (PanelGroupAction::Show { .. }, Some(Named::Panel(group, panel))) => cx.update(|cx| {
@@ -292,14 +296,23 @@ impl ConnMacApp {
         Ok((tab, address))
     }
 
-    /// Selects `tab` of thread `owner`: now when the thread shows, else for when it does.
-    fn show_tab(&mut self, owner: &PanelOwner, tab: &TabId, cx: &mut Context<'_, Self>) {
+    /// Selects `tab` of thread `owner`: now when the thread shows, else for when it does. The window
+    /// the tab shows in now, if it does.
+    fn show_tab(
+        &mut self,
+        owner: &PanelOwner,
+        tab: &TabId,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<AnyWindowHandle> {
         if self.thread_panels.owner() == Some(owner) {
             self.select_open_tab(tab, cx);
-        } else if self.thread_panels.select_parked(owner, tab) {
+            return self.preview_window;
+        }
+        if self.thread_panels.select_parked(owner, tab) {
             self.save_thread_panels(cx);
             self.sync_preview_host(cx);
         }
+        None
     }
 
     /// The page of tab `surface` of thread `owner`, in the thread's own context.
@@ -560,7 +573,7 @@ impl ConnMacApp {
         if let Some(work) = self.work_in_tab(owner, surface, cx) {
             return Err(format!("Conn closed nothing. {title}: {work}."));
         }
-        self.close_tab_of(owner, surface, cx);
+        self.close_tab_of(owner, id, cx);
         Ok(())
     }
 
@@ -597,13 +610,7 @@ fn window_of(
     app: &WeakEntity<ConnMacApp>,
     id: &WindowGroupId,
     cx: &App,
-) -> Result<
-    (
-        gpui_kit::AnyWindowHandle,
-        Entity<crate::panels::window::PanelWindow>,
-    ),
-    String,
-> {
+) -> Result<(AnyWindowHandle, Entity<crate::panels::window::PanelWindow>), String> {
     app.read_with(cx, |app, _| app.panel_window(id))
         .ok()
         .flatten()

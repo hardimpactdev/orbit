@@ -575,7 +575,7 @@ pub(crate) fn open_panel(
     Ok(opened)
 }
 
-/// Puts a panel window in front, as the active one only with `keyboard`.
+/// Puts a window in front, as the active one only with `keyboard`.
 pub(super) fn bring_to_front(handle: AnyWindowHandle, keyboard: bool, cx: &mut App) {
     let _ = handle.update(cx, |_, window, _| {
         crate::window_buttons::order_front(window);
@@ -597,7 +597,7 @@ fn refused_in_window(kind: &RightPanelTab, addons: &[PanelAddon]) -> String {
             format!("{name} belongs to a thread, so it cannot be in a window of its own.")
         }
         Some((id, None)) => format!("Add-on panel '{id}' is not installed."),
-        Some((_, Some(addon))) if addon.is_hidden() => addon
+        Some((_, Some(addon))) if addon.is_hidden() || addon.is_unregistered() => addon
             .unavailable_reason()
             .unwrap_or_else(|| format!("{name} is turned off.")),
         Some((_, Some(addon))) if addon.manifest.needs_project => {

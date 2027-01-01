@@ -22,6 +22,7 @@ use tokio::sync::{Semaphore, oneshot};
 use super::panel_windows::{ENV, OTHER, THREAD, TOKENS, World, addon, of_a_thread, quit};
 use super::{from_json, linked_mini_shell, panel_request};
 use crate::app::panel_windows::PANEL_WINDOWS_FILE_NAME;
+use crate::panels::addons::{API_CLIENT_ADDON_ID, MCP_ADDON_ID};
 use crate::panels::web_panel::{PAGE_LOAD_WAIT_TIMEOUT, TestPanelPages, WebPanelHost};
 use crate::window_buttons::ORDERED_FRONT;
 
@@ -343,7 +344,8 @@ fn any_thread_lists_its_tabs_and_all_windows(cx: &mut TestAppContext) {
     });
     let primary = cx.update(|cx| cx.primary_display().expect("a display").id());
     cx.simulate_display_removed(primary);
-    let second = world.open(cx, addon(crate::panels::addons::MCP_ADDON_ID));
+    world.register_with(cx, 1, &[MCP_ADDON_ID]);
+    let second = world.open(cx, addon(MCP_ADDON_ID));
     cx.simulate_display_added(primary, None);
 
     let (tabs, groups) = world.list(cx, hidden);
@@ -800,6 +802,132 @@ fn agents_manage_windows_without_focus(cx: &mut TestAppContext) {
         assert!(error.contains("belongs to a thread"), "{kind:?}: {error}");
         assert!(world.groups(cx).is_empty());
     }
+}
+
+/// The profile is known and has no row for a panel whose id Conn keeps: it opens nowhere, from a menu
+/// neither. With a row it opens, before its page has loaded.
+#[gpui_kit::test]
+fn a_panel_the_profile_does_not_register_opens_in_no_window(cx: &mut TestAppContext) {
+    Pages::script(cx, false);
+    let world = World::new(cx);
+    let group = world.open(cx, RightPanelTab::Device);
+    let before = world.panels(cx, &group);
+    let caller = (None, OTHER);
+    let into = json!({"kind": "group", "id": group.as_str()});
+    let api = json!({"kind": "addon", "addonId": API_CLIENT_ADDON_ID});
+    let offered = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let (_, view) = world
+                .app
+                .read(cx)
+                .panel_window_for_test(&group)
+                .expect("it");
+            let rows =
+                crate::panels::window::window_menu_items(&view.read(cx).links_for_test().addons);
+            let row = rows
+                .iter()
+                .find(|row| row.tab == addon(API_CLIENT_ADDON_ID));
+            row.expect("the row stays").available
+        })
+    };
+    assert!(!offered(cx));
+    for window in [json!({"kind": "new"}), into.clone()] {
+        for panel in [&api, &json!({"kind": "mcp"})] {
+            let action = json!({"kind": "open", "window": window, "panel": panel});
+            let error = world.ask(cx, caller, action).expect_err("not registered");
+            assert!(error.contains("does not register"), "{error}");
+            assert_eq!(world.groups(cx), std::slice::from_ref(&group));
+            assert_eq!(world.open_windows(cx), 1);
+            assert_eq!(world.panels(cx, &group), before);
+        }
+    }
+
+    world.register_with(cx, 1, &[API_CLIENT_ADDON_ID]);
+    assert!(offered(cx));
+    for window in [json!({"kind": "new"}), into] {
+        let (group, panel) = world.opens(cx, window, api.clone(), false);
+        let page = world.page(cx, &group, &panel).expect("its page");
+        assert!(cx.read(|cx| page.read(cx).is_loading(cx)));
+    }
+}
+
+/// A thread's own tab shows in the main window, which comes to the front for it as a panel's window
+/// does, and takes the keyboard only when it is asked to.
+#[gpui_kit::test]
+fn showing_a_tab_brings_the_main_window_forward(cx: &mut TestAppContext) {
+    Pages::script(cx, true);
+    let world = World::new(cx);
+    world.select_tab(cx, RightPanelTab::Files);
+    world.select_tab(cx, RightPanelTab::Diff);
+    let (shown, hidden) = ((None, THREAD), (None, OTHER));
+    world.prepare(cx, hidden, "files");
+    world.prepare(cx, hidden, "devices");
+    let group = world.open(cx, RightPanelTab::Device);
+    let (handle, _) = world.window(cx, &group).expect("its window");
+    let before = world.in_front(cx);
+    assert_eq!(before.0, Some(handle), "the user works in the window");
+    let show = |id: &str| json!({"kind": "show", "id": id});
+    let tabs = world.list(cx, shown).0;
+    let theirs = world.list(cx, hidden).0;
+    ORDERED_FRONT.take();
+
+    // A thread that is not on screen changes nothing there, whatever it asks for.
+    for focus in [false, true] {
+        let reply = world.agent(cx, hidden, show(&theirs[0].id), focus);
+        assert_eq!(world.wait(cx, reply), Ok(PanelGroupAnswer::Shown));
+        assert!(
+            world.list(cx, hidden).0[0].active,
+            "it waits for its thread"
+        );
+        assert_eq!(ORDERED_FRONT.take(), []);
+        assert_eq!(world.in_front(cx), before);
+    }
+
+    let active = |cx: &mut TestAppContext| {
+        let tabs = world.list(cx, shown).0;
+        tabs.into_iter().find(|tab| tab.active).map(|tab| tab.id)
+    };
+    let reply = world.agent(cx, shown, show(&tabs[0].id), false);
+    assert_eq!(world.wait(cx, reply), Ok(PanelGroupAnswer::Shown));
+    assert_eq!(active(cx), Some(tabs[0].id.clone()));
+    assert_eq!(ORDERED_FRONT.take(), [world.main], "in front");
+    let now = world.in_front(cx);
+    assert_eq!(now.0, Some(handle), "without the keyboard");
+    assert_eq!(now.1["focused"], before.1["focused"]);
+    assert_eq!(now.1["thread"], before.1["thread"]);
+
+    let reply = world.agent(cx, shown, show(&tabs[1].id), true);
+    assert_eq!(world.wait(cx, reply), Ok(PanelGroupAnswer::Shown));
+    assert_eq!(active(cx), Some(tabs[1].id.clone()));
+    assert_eq!(ORDERED_FRONT.take(), [world.main]);
+    let now = world.in_front(cx);
+    assert_eq!(now.0, Some(world.main), "with it");
+    assert_eq!(now.1["thread"], before.1["thread"]);
+}
+
+/// A results page is an address like any other. Words are not one.
+#[gpui_kit::test]
+fn a_search_page_opens_by_its_address(cx: &mut TestAppContext) {
+    Pages::script(cx, true);
+    let world = World::new(cx);
+    let url = "https://duckduckgo.com/?q=rust";
+    let results = json!({"kind": "browser", "url": url});
+    let (group, first) = world.opens(cx, json!({"kind": "new"}), results.clone(), false);
+    let into = json!({"kind": "group", "id": group.as_str()});
+    let (_, second) = world.opens(cx, into.clone(), results, false);
+    let (_, view) = world.window(cx, &group).expect("its window");
+    for panel in [&first, &second] {
+        let page = cx.read(|cx| view.read(cx).browser_for_test(panel));
+        let page = page.expect("its page");
+        assert_eq!(cx.read(|cx| page.read(cx).target_url().to_owned()), url);
+    }
+    for text in ["rust lifetimes", "file:///etc/hosts", "data:text/html,x"] {
+        let action = json!({"kind": "open", "window": into,
+                            "panel": {"kind": "browser", "url": text}});
+        let error = world.ask(cx, (None, OTHER), action).expect_err("refused");
+        assert!(error.contains("http or https"), "{text}: {error}");
+    }
+    assert_eq!(world.panels(cx, &group).0.len(), 2);
 }
 
 /// While an update takes over, a call is refused whole. What this Mac does not have stays unknown,

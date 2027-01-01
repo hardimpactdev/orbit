@@ -85,14 +85,18 @@ fn designed_panels() -> [RightPanelTab; 6] {
     ]
 }
 
-/// Whether a panel of `kind` can be opened in a window now. A window has no project.
+/// Whether a panel of `kind` can be opened in a window now, from a menu or by an agent. A window has
+/// no project, and a web panel needs its registration, though not its page.
 #[must_use]
 pub(crate) fn offered_in_window(kind: &RightPanelTab, addons: &[PanelAddon]) -> bool {
     conn_state::opens_in_window(kind)
         && super::is_tab_enabled(kind)
         && kind.addon_id().is_none_or(|id| {
             addons.iter().any(|addon| {
-                addon.manifest.id == id && !addon.is_hidden() && !addon.manifest.needs_project
+                addon.manifest.id == id
+                    && !addon.is_hidden()
+                    && !addon.is_unregistered()
+                    && !addon.manifest.needs_project
             })
         })
 }

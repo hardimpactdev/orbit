@@ -62,7 +62,7 @@ An `id` names one tab, panel or group on one Mac. Take it from `open`, and do no
 | `panel_close(panelId)` | Closes that tab or panel. Closing the last panel of a group closes its window. |
 | `panel_close(groupId)` | Closes the window with all its panels. |
 
-A tab keeps its thread's context. A panel in a window is told nothing of the thread that opened or calls it. A tool call by id neither selects the panel nor brings its window forward. A window that is opened or shown comes to the front, and takes the keyboard only with `focusWindow` while the user is on the calling thread.
+A tab keeps its thread's context. A panel in a window is told nothing of the thread that opened or calls it. A tool call by id neither selects the panel nor brings its window forward. A window that is opened or shown comes to the front, as the main window does for a tab of the thread on screen, and takes the keyboard only with `focusWindow` while the user is on the calling thread.
 
 `panel_close` is refused with a reason while the panel holds work: text typed into its page, a running query, SQL that is not saved, an open connection form or a running tool call. SQL in a Database window goes when the window closes, so any SQL there counts. A window closes only when none of its panels holds work. Otherwise nothing closes, and the answer names the panels that do.
 

@@ -91,12 +91,19 @@ impl World {
 
     /// Profile `profile` is bound and registers the panels.
     pub(super) fn register(&self, cx: &mut TestAppContext, profile: i64) {
+        self.register_with(cx, profile, &[]);
+    }
+
+    /// The same, with the web panels `more` too.
+    pub(super) fn register_with(&self, cx: &mut TestAppContext, profile: i64, more: &[&str]) {
         self.version.set(self.version.get() + 1);
-        let rows = json!([
+        let mut rows = vec![
             registration(MISSION_CONTROL_ADDON_ID, "Mission Control"),
             registration(LINKED_ITEMS_ADDON_ID, "Linked items"),
             registration(TOKENS, "Token usage"),
-        ]);
+        ];
+        rows.extend(more.iter().map(|id| registration(id, id)));
+        let rows = Value::Array(rows);
         let fetch = crate::orbit_sync::tests::panel_fetch(profile, self.version.get(), rows);
         self.update(cx, |app, cx| {
             app.apply_orbit_profile_fetch_for_test(fetch, cx);

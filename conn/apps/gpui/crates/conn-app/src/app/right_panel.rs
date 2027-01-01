@@ -1128,7 +1128,9 @@ impl ConnMacApp {
             .update(cx, |panel, cx| panel.focus_browser_address(window, cx));
     }
 
-    /// Closes a right panel tab (`closeSurface`); closing the last one closes the panel.
+    /// Test helper: closes the tab that shows `surface` (`closeSurface`). Two tabs can show the same,
+    /// so the app itself closes one by its id ([`Self::close_open_tab`]).
+    #[cfg(test)]
     pub(crate) fn close_right_panel_tab(
         &mut self,
         surface: &PanelSurface,
@@ -1139,7 +1141,7 @@ impl ConnMacApp {
         }
     }
 
-    /// Closes open tab `id`, whatever else shows the same.
+    /// Closes open tab `id`, whatever else shows the same. Closing the last one closes the panel.
     pub(crate) fn close_open_tab(&mut self, id: &TabId, cx: &mut Context<'_, Self>) {
         let Some(surface) = self.right_panel_tabs.surface(id).cloned() else {
             return;
