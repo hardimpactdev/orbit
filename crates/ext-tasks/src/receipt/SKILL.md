@@ -155,8 +155,9 @@ Reviewers have no shell, write or delegation access.
 - `approved`: you verified the commit and it has no blocking defect. Include
   an empty `blocking_findings` list and the pull request `title` and `body`.
   Both must describe the full task change across the whole pull request.
-  On repair reviews and CI fixes after approval, never narrow either field
-  to the latest commit.
+  On repair reviews, conflict reviews and CI fixes after approval, never narrow
+  either field to the repair, resolved finding IDs, conflict resolution or latest
+  commit. Read the full diff with `scope: task` if needed.
 - `changes_requested`: the commit has a blocking defect with both a real
   trigger (normal use or one likely failure) and a material effect (data loss,
   security hole, crash/hang, stopping live work, broken contract/required

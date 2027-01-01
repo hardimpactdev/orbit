@@ -6,6 +6,7 @@
 
 use orbit_proto::instance_check::Commit;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use crate::receipt::{Finding, FindingId, Inventory, Review};
 
@@ -31,6 +32,8 @@ struct Round {
     commit: Option<Commit>,
     /// Every finding unresolved after the round. `None` when it is not known, which is never the same as none.
     blockers: Option<Vec<Finding>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    still_blocking: BTreeMap<FindingId, String>,
 }
 
 /// What a review did to the findings of the review before it, by finding ID.
@@ -114,6 +117,7 @@ impl History {
                 handoff: None,
                 commit: None,
                 blockers: None,
+                still_blocking: BTreeMap::new(),
             });
         }
     }
@@ -124,6 +128,7 @@ impl History {
             handoff: Some(handoff),
             commit,
             blockers: None,
+            still_blocking: BTreeMap::new(),
         });
     }
 
@@ -154,6 +159,14 @@ impl History {
             Some(round) => round.blockers.as_deref(),
             None => Some(&[]),
         }
+    }
+
+    pub(super) fn still_blocking_evidence(&self, id: FindingId) -> Option<&str> {
+        self.rounds
+            .last()?
+            .still_blocking
+            .get(&id)
+            .map(String::as_str)
     }
 
     /// What the implementer must address after `review`: every open finding, or the review's own when they are not known.
@@ -209,6 +222,7 @@ impl History {
             handoff: Some(handoff),
             commit: Some(review.commit().clone()),
             blockers: Some(review.findings().to_vec()),
+            still_blocking: review.still_blocking(),
         });
     }
 

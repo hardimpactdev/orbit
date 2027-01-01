@@ -773,6 +773,9 @@ pub struct ReviewedPullRequest {
     pub title: String,
     /// The body from the approved receipt.
     pub body: String,
+    /// Skip the body update on an existing open pull request. Opening still uses both title and body,
+    /// and ownership, head and draft checks and any Ready transition still apply.
+    pub preserve_body: bool,
     /// The task's recorded pull request, when it has one: only that pull request, still open, may carry the commit.
     /// Its publication fails rather than open another pull request when it closed or was replaced.
     pub pull_request: Option<u64>,
