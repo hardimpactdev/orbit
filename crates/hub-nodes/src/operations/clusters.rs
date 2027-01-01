@@ -6,7 +6,8 @@ use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
 use chrono::{DateTime, Utc};
 use orbit_proto::{
     action,
-    cluster::{Access, Config, Configure, DirectClients, Probe, ProbeReport, Probes, Proxy},
+    cluster::{Access, Config, Configure, DirectClients, Probe, ProbeReport, Probes, Proxy, Trust},
+    pki::PublicCertificate,
 };
 use serde_json::{Value, json};
 
@@ -101,6 +102,8 @@ struct Plan {
     routes: Vec<(String, String)>,
     /// The ID of each of them, by its domain, and of the private Routes on other nodes.
     ids: BTreeMap<String, i64>,
+    /// The public certificate that the clients of some of them get, and the SHA-256 of its leaf, by domain.
+    certificates: BTreeMap<String, (PublicCertificate, String)>,
     /// Earlier LAN addresses of members whose LAN change the Cluster has not converged on yet, by member. Only a live
     /// change of an active Router ([`Plan::load_live`]) keeps admitting them until that member's refresh succeeds; a
     /// full Router apply converges every member and leaves them out.
@@ -148,6 +151,7 @@ impl Plan {
             nodes,
             routes,
             ids: clusters::private_route_ids().await.map_err(db_error)?,
+            certificates: Box::pin(public_certificates()).await?,
             obsolete: BTreeMap::new(),
             applied: BTreeMap::new(),
             router_obsolete: Vec::new(),
@@ -420,12 +424,34 @@ impl Plan {
                     domain: domain.clone(),
                     upstream: upstream.clone(),
                     route: self.ids.get(domain).copied(),
+                    certificate: self.certificates.get(domain).map(|(one, _)| one.clone()),
                 });
                 probes.push(probe(domain, &upstream, &allowed_sources));
             }
-            probes.push(probe(domain, &listener, &[]));
+            probes.push(self.client_probe(domain, &listener));
         }
         Ok((proxies, probes))
+    }
+
+    /// The probe of what clients of `domain` get at `listener`: the public certificate that is on record for it, and no other, or
+    /// else one under the Fleet Root CA.
+    fn client_probe(&self, domain: &str, listener: &str) -> Probe {
+        let fleet = probe(domain, listener, &[]);
+        match self.certificates.get(domain) {
+            Some((_, leaf)) => Probe {
+                trust: Trust::Public,
+                leaf_sha256: Some(leaf.clone()),
+                ..fleet
+            },
+            None => fleet,
+        }
+    }
+
+    /// Whether clients of a Route of the Cluster get a public certificate.
+    fn has_public_certificates(&self) -> bool {
+        self.routes
+            .iter()
+            .any(|(domain, _)| self.certificates.contains_key(domain))
     }
 
     /// The direct-client policy of each private site `owner` serves.
@@ -480,7 +506,7 @@ impl Plan {
         for (domain, _) in self.routes.iter().filter(|(_, node)| node == owner) {
             probes.push(Probe {
                 access: Some(access),
-                ..probe(domain, &listener, &[])
+                ..self.client_probe(domain, &listener)
             });
         }
         Ok(probes)
@@ -492,6 +518,15 @@ impl Plan {
         owners.dedup();
         owners
     }
+}
+
+/// The public certificates that clients of private Routes get, by domain.
+async fn public_certificates() -> Result<BTreeMap<String, (PublicCertificate, String)>, JobError> {
+    let stored = db::certificates::enabled().await.map_err(db_error)?;
+    let certificates = stored.into_iter().filter_map(|stored| stored.public);
+    Ok(certificates
+        .map(|one| (one.hostname.clone(), (one.public(), one.leaf_sha256)))
+        .collect())
 }
 
 /// The client-facing HTTPS port of a Cluster Router.
@@ -516,6 +551,8 @@ fn probe(domain: &str, address: &str, allowed_sources: &[std::net::IpAddr]) -> P
         address: address.to_owned(),
         allowed_sources: allowed_sources.to_vec(),
         access: None,
+        trust: Trust::Fleet,
+        leaf_sha256: None,
     }
 }
 
@@ -1559,17 +1596,43 @@ async fn old_router_config(plan: &Plan, old: &Node) -> Result<Config, JobError> 
 
 async fn probe_router(state: &AppState, router: &str, probes: &[Probe]) -> Result<(), JobError> {
     for chunk in probes.chunks(32) {
-        send_action(
-            state,
-            router,
-            action::CLUSTER_ROUTER_PROBE,
-            json!(Probes {
-                probes: chunk.to_vec()
-            }),
-        )
-        .await?;
+        let reply = send_probes(state, router, chunk).await?;
+        if chunk.iter().any(|probe| !probe.trust.is_fleet()) {
+            require_public_certificates(router, &reply)?;
+        }
     }
     Ok(())
+}
+
+async fn send_probes(state: &AppState, node: &str, probes: &[Probe]) -> JobResult {
+    let probes = json!(Probes {
+        probes: probes.to_vec()
+    });
+    send_action(state, node, action::CLUSTER_ROUTER_PROBE, probes).await
+}
+
+/// Asks the Orbit Agent of `node` whether it presents public certificates. An older one without a CA does not get to an answer.
+async fn ask_public_certificates(state: &AppState, node: &str) -> Result<(), JobError> {
+    let reply = match send_probes(state, node, &[]).await {
+        Err(error) if error.code() == "pki.no_caddy" => Value::Null,
+        reply => reply?,
+    };
+    require_public_certificates(node, &reply)
+}
+
+/// Whether a `cluster.router_probe` reply is of an Orbit Agent that presents public certificates and proves them. An older one
+/// presents its own, and passes a probe of it, whatever it was asked.
+fn require_public_certificates(node: &str, reply: &Value) -> Result<(), JobError> {
+    let report = serde_json::from_value::<ProbeReport>(reply.clone());
+    if report.is_ok_and(|report| report.public_certificates) {
+        return Ok(());
+    }
+    Err(JobError::coded(
+        "route.certificate_unsupported",
+        format_args!(
+            "The Orbit Agent of node {node} cannot present the public certificate of a Route in the Cluster. Update it first."
+        ),
+    ))
 }
 
 async fn restore(
@@ -1763,6 +1826,10 @@ async fn serve(state: &AppState, plan: &Plan, router: &Node, change: Change) -> 
         .await;
     }
     cancel::settling(async {
+        if plan.has_public_certificates() {
+            // Its proof is from the attempt before.
+            probe_router(state, &router.name, &plan.router_config(router)?.1).await?;
+        }
         let dns = publish(state, plan, router).await?;
         finish_cutover(state, plan, router, old, dns).await
     })
@@ -2082,6 +2149,11 @@ pub fn stuck(cluster: &Cluster) -> bool {
 pub async fn job(state: AppState, id: i64, node: String, change: Change) -> JobResult {
     let plan = Plan::load(id).await?;
     let router = plan.node(&node)?;
+    if matches!(change, Change::Set | Change::Activate) && plan.has_public_certificates() {
+        // Before anything of the candidate or of a working Router changes. [`stage`] has the candidate prove each certificate
+        // before DNS leads to it.
+        Box::pin(ask_public_certificates(&state, &node)).await?;
+    }
     match change {
         Change::Set if plan.cluster.state == State::Inactive => {
             apply_pki(&state, &node, action::CLUSTER_ROUTER_PREPARE).await?;
@@ -2753,16 +2825,11 @@ async fn probe_capable(state: &AppState, node: &str, probes: &[Probe]) -> Result
         probes.chunks(32).collect()
     };
     for batch in batches {
-        let reply = send_action(
-            state,
-            node,
-            action::CLUSTER_ROUTER_PROBE,
-            json!(Probes {
-                probes: batch.to_vec()
-            }),
-        )
-        .await?;
+        let reply = send_probes(state, node, batch).await?;
         require_capability(node, &reply)?;
+        if batch.iter().any(|probe| !probe.trust.is_fleet()) {
+            require_public_certificates(node, &reply)?;
+        }
     }
     Ok(())
 }
@@ -3326,6 +3393,7 @@ mod tests {
                 .map(|(domain, owner)| ((*domain).into(), (*owner).into()))
                 .collect(),
             ids: BTreeMap::new(),
+            certificates: BTreeMap::new(),
             obsolete: BTreeMap::new(),
             applied: BTreeMap::new(),
             router_obsolete: Vec::new(),

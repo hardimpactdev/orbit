@@ -49,6 +49,7 @@ Send at least one field.
 | `409` | `route.executor_unavailable` | The node runs no Caddy or is offline, or the Route would be `public` on a node whose only web role is `mail-dev`. |
 | `409` | `operation.target_busy` | Another Route Operation holds the Route, or another Operation (a deploy, rollback, `env:sync`, a Process change, or another lifecycle change) holds the Route's Instance. |
 | `409` | `route.target_conflict` | The Route is not `active`: it is `pending`, `failed` (remove it with [`route:destroy`](/api/route/destroy) or retry the identical [`route:create`](/api/route/create)), or being removed. |
+| `409` | `route.certificate_active` | The Route has a public certificate, and the request changes its domain or publication. Set its issuer back to `orbit` with [`route:certificate:set`](/api/route/certificate-set) first. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `route.update` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — the body is empty, holds another field, a value is invalid, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

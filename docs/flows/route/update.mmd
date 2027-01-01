@@ -23,6 +23,7 @@ sequenceDiagram
   %%> - non-empty JSON object with valid `domain` (at least two labels, no wildcards), `publication`, and optional `web_root: null` (`422 validation.failed`)
   %%> - private domain ends in Hub domain suffix; domain is not a reserved platform hostname (`409 route.domain_conflict`); Route exists (`404 not_found`) and is `active` (`409 route.target_conflict`)
   %%> - serving node holds an active web proxy role and is online, and for a `public` Route one of `app-dev`, `app-prod`, `websocket`, or `ingress`, not `mail-dev` alone (`409 route.executor_unavailable`), no other Operation holds the Route or its Instance (`409 operation.target_busy`), and new domain is free (`409 route.domain_conflict`)
+  %%> - a Route with a public certificate keeps its domain and publication (`409 route.certificate_active`); `route:certificate:set` with `orbit` comes first
   alt refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422
     %%> Failure:

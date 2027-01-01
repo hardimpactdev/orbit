@@ -24,5 +24,6 @@ curl -s -X DELETE "$HUB/api/v1/clusters/dev/router"
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Cluster not found. |
+| `409` | `cluster.public_certificate` | The Cluster has an unfinished Router change and a private Route with a public certificate. Set its issuer to `orbit` with [`route:certificate:set`](/api/route/certificate-set) first. |
 | `409` | `operation.target_busy` or conflict | Another Operation holds the Cluster or Router. |
 | `422` | `validation.failed` | Invalid identifier. |

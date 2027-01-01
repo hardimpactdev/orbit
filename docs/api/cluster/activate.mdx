@@ -23,5 +23,6 @@ curl -s -X POST "$HUB/api/v1/clusters/dev/activate"
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Cluster not found. |
+| `409` | `cluster.public_certificate` | A member presents a public certificate for a private Route itself. Set its issuer to `orbit` with [`route:certificate:set`](/api/route/certificate-set) first. |
 | `409` | `operation.target_busy` or state conflict | Another Operation holds the Cluster or Router. |
 | `422` | `validation.failed` | Invalid request. |

@@ -12,6 +12,7 @@ use crate::{
 };
 
 mod admission;
+mod certificates;
 
 const CLUSTERS: &str = "/api/v1/clusters";
 

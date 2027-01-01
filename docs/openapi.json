@@ -3127,7 +3127,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes include `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. Activation without an assigned Router can return `cluster.router_required` or `route.router_required`.",
+            "description": "Conflict codes include `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. Activation without an assigned Router can return `cluster.router_required` or `route.router_required`. A change after which another node would answer clients of a Route without its public certificate returns `cluster.public_certificate`. The Operation fails with `route.certificate_unsupported` when the Router's Orbit Agent cannot present the public certificate of a Route.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3202,7 +3202,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes include `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. A Cluster in `direct` mode returns `cluster.direct_mode_active`.",
+            "description": "Conflict codes include `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. A Cluster in `direct` mode returns `cluster.direct_mode_active`. A change after which another node would answer clients of a Route without its public certificate returns `cluster.public_certificate`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3272,7 +3272,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `node.removing`, `cluster.membership_conflict`, `cluster.lan_ip_conflict`, `cluster.router_required`, `route.router_required`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`. A Cluster in `direct` mode returns `cluster.direct_mode_active`.",
+            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `node.removing`, `cluster.membership_conflict`, `cluster.lan_ip_conflict`, `cluster.router_required`, `route.router_required`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`. A Cluster in `direct` mode returns `cluster.direct_mode_active`. A change after which another node would answer clients of a Route without its public certificate returns `cluster.public_certificate`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3361,7 +3361,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `cluster.membership_missing`, `cluster.router_detach_forbidden`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`. A Cluster in `direct` mode returns `cluster.direct_mode_active`.",
+            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `cluster.membership_missing`, `cluster.router_detach_forbidden`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`. A Cluster in `direct` mode returns `cluster.direct_mode_active`. A change after which another node would answer clients of a Route without its public certificate returns `cluster.public_certificate`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3439,7 +3439,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes include `cluster.router_node_invalid`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. A Cluster in `direct` mode returns `cluster.direct_mode_active`.",
+            "description": "Conflict codes include `cluster.router_node_invalid`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. A Cluster in `direct` mode returns `cluster.direct_mode_active`. A change after which another node would answer clients of a Route without its public certificate returns `cluster.public_certificate`. The Operation fails with `route.certificate_unsupported` when the Router's Orbit Agent cannot present the public certificate of a Route.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3535,7 +3535,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes include `cluster.active_router_required` or `cluster.routes_require_router`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`.",
+            "description": "Conflict codes include `cluster.active_router_required` or `cluster.routes_require_router`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. A change after which another node would answer clients of a Route without its public certificate returns `cluster.public_certificate`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3638,7 +3638,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes include `cluster.inactive`, `cluster.direct_tld_ambiguous`, `cluster.router_node_invalid`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. The Operation fails with `cluster.direct_capability_missing` when a member's Orbit Agent lacks the direct-client capability, `route.probe_failed` when a name fails its TLS or HTTP access probe, and `cluster.direct_owner_invalid` or `cluster.direct_owner_ambiguous` when a name has no single identifiable owner.",
+            "description": "Conflict codes include `cluster.inactive`, `cluster.direct_tld_ambiguous`, `cluster.router_node_invalid`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. The Operation fails with `cluster.direct_capability_missing` when a member's Orbit Agent lacks the direct-client capability, `route.probe_failed` when a name fails its TLS or HTTP access probe, and `cluster.direct_owner_invalid` or `cluster.direct_owner_ambiguous` when a name has no single identifiable owner. A change after which another node would answer clients of a Route without its public certificate returns `cluster.public_certificate`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9196,7 +9196,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the node runs no Caddy or is offline, or has `mail-dev` as its only web role and the Route would be public (`route.executor_unavailable`), the Route is not `active` (`route.target_conflict`), another Operation holds the Route or its Instance (`operation.target_busy`), or `Idempotency-Key` belongs to another `route.update` request (`operation.idempotency_conflict`). Deactivate a Cluster before changing which private hostnames its members serve (`route.router_required`).",
+            "description": "Another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the node runs no Caddy or is offline, or has `mail-dev` as its only web role and the Route would be public (`route.executor_unavailable`), the Route is not `active` (`route.target_conflict`), another Operation holds the Route or its Instance (`operation.target_busy`), or `Idempotency-Key` belongs to another `route.update` request (`operation.idempotency_conflict`). Deactivate a Cluster before changing which private hostnames its members serve (`route.router_required`). A Route with a public certificate keeps its domain and publication until its issuer is `orbit` again (`route.certificate_active`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -32234,6 +32234,256 @@
         }
       }
     },
+    "/api/v1/routes/{route}/certificate": {
+      "put": {
+        "operationId": "route-certificate-set",
+        "summary": "Set who issues a private Route's certificate",
+        "tags": [
+          "Routes"
+        ],
+        "description": "Starts a `route.certificate_set` Operation. With `lets_encrypt`, the Hub orders a publicly trusted certificate for the one domain with a DNS-01 challenge in an authorized zone (`acme:zone:set`), and the node that answers clients presents it. The Route stays private: its publication and upstream do not change, and the node answers it to WireGuard visitors only. With `orbit`, clients get a certificate from the node's own authority again. The Operation succeeds once the node proved over TLS what clients get, and a failed one puts back what they got before. Orbit renews the certificate on its own, and has every record proved that no node proved yet (`route.certificate_renew`). With `orbit` and a Cluster Router that is offline, the issuer is recorded and proved later: `served_by` in the result is null then.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RouteId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "issuer"
+                ],
+                "properties": {
+                  "issuer": {
+                    "type": "string",
+                    "enum": [
+                      "orbit",
+                      "lets_encrypt"
+                    ],
+                    "description": "`lets_encrypt` for a publicly trusted certificate, or `orbit` for the node's authority under the Fleet Root CA, the default of every private Route.",
+                    "example": "lets_encrypt"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `route.certificate_set` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`route.certificate_unsupported` unless the Route is a private custom proxy, `acme.zone_missing` when no authorized DNS zone covers its domain, `route.extension_managed` or `route.target_conflict` for a Route that a service or role manages or that is not `active`, `route.executor_unavailable` when the serving node is offline, or for `lets_encrypt` the Cluster Router, `cluster.router_busy`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/acme/zones": {
+      "get": {
+        "operationId": "acme-zone-list",
+        "summary": "List the DNS zones for public certificates",
+        "tags": [
+          "Routes"
+        ],
+        "description": "Lists the public DNS zones in which the Hub may prove the names of private Routes, without their tokens.",
+        "responses": {
+          "200": {
+            "description": "The authorized zones, by name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/AcmeZone"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/v1/acme/zones/{zone}": {
+      "put": {
+        "operationId": "acme-zone-set",
+        "summary": "Authorize a DNS zone for public certificates",
+        "tags": [
+          "Routes"
+        ],
+        "description": "Stores a token with which the Hub writes DNS-01 challenge records in this zone, in place of an earlier one. The Hub first checks that the token reaches this zone and no other. It is stored encrypted, never returned and never sent to a node. HTTP only, so the token stays out of MCP transcripts.",
+        "parameters": [
+          {
+            "name": "zone",
+            "in": "path",
+            "required": true,
+            "description": "The public DNS zone, such as `example.com`.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "provider",
+                  "token"
+                ],
+                "properties": {
+                  "provider": {
+                    "type": "string",
+                    "enum": [
+                      "cloudflare"
+                    ],
+                    "description": "Who hosts the zone."
+                  },
+                  "token": {
+                    "type": "string",
+                    "format": "password",
+                    "writeOnly": true,
+                    "description": "A Cloudflare API token with Zone Read and DNS Edit for this zone alone."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The authorized zone, without its token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/AcmeZone"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The token reaches another zone, or not this one (`acme.token_scope`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "502": {
+            "description": "Cloudflare refused the token or did not answer (`acme.provider_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "acme-zone-remove",
+        "summary": "Forget a DNS zone and its token",
+        "tags": [
+          "Routes"
+        ],
+        "description": "Deletes the stored token of a zone. Refused while a Route renews its public certificate in the zone.",
+        "parameters": [
+          {
+            "name": "zone",
+            "in": "path",
+            "required": true,
+            "description": "The public DNS zone, such as `example.com`.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Forgotten."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "A Route renews its public certificate in this zone (`acme.zone_in_use`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/instances/{instance}/promote": {
       "post": {
         "operationId": "instance-promote",
@@ -39058,7 +39308,8 @@
           "targets",
           "edge_cache",
           "edge_cache_purge_on_deploy",
-          "edge_cache_purge_url"
+          "edge_cache_purge_url",
+          "certificate"
         ],
         "properties": {
           "id": {
@@ -39143,6 +39394,95 @@
               "null"
             ],
             "description": "HTTPS endpoint (`https://<domain>/_orbit/edge-cache/purge`) where the app can purge cached Varnish entries using its per-Route token, or null when `edge_cache` is disabled."
+          },
+          "certificate": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The publicly trusted certificate that clients of this private Route get (`route:certificate:set`), or the way back from one until a node proved it. Null when the node's own authority or, for a public Route, ACME on the node issues it.",
+            "required": [
+              "issuer",
+              "not_after",
+              "renews_at",
+              "served_by",
+              "error_code",
+              "retry_at"
+            ],
+            "properties": {
+              "issuer": {
+                "type": "string",
+                "enum": [
+                  "lets_encrypt",
+                  "orbit"
+                ],
+                "description": "Who issues what clients get. `orbit` shows only until a node proved that they get its own certificate again."
+              },
+              "not_after": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "When the public certificate ends. Null with `orbit`."
+              },
+              "renews_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "When Orbit renews it, with a third of its lifetime left. Null with `orbit`."
+              },
+              "served_by": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The node that proved to clients what this says, or null until one did."
+              },
+              "error_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Why the last attempt to renew, send or prove it failed, or null."
+              },
+              "retry_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "When Orbit tries again after a failed attempt, or null."
+              }
+            }
+          }
+        }
+      },
+      "AcmeZone": {
+        "type": "object",
+        "required": [
+          "zone",
+          "provider",
+          "updated_at"
+        ],
+        "properties": {
+          "zone": {
+            "type": "string",
+            "description": "The public DNS zone, such as `example.com`."
+          },
+          "provider": {
+            "type": "string",
+            "enum": [
+              "cloudflare"
+            ],
+            "description": "Who hosts the zone."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When its token was set."
           }
         }
       },

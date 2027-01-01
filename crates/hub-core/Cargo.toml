@@ -30,6 +30,8 @@ data-encoding = "2"
 ed25519-dalek = { version = "2", default-features = false }
 getrandom = "0.4"
 futures.workspace = true
+# Orders public certificates for private Routes, over Orbit's own HTTP client.
+instant-acme = { version = "0.8.6", default-features = false, features = ["ring"] }
 hmac.workspace = true
 ipnet = "2"
 laravel-database.workspace = true

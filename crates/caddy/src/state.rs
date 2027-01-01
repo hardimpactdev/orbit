@@ -2,7 +2,7 @@
 //! restart: the Hub's sites, each production Instance's live release, each sleeping Instance's swapped upstream,
 //! and the websocket role's servers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::Path;
 
@@ -102,6 +102,15 @@ impl State {
             },
         )
         .map_err(|e| format!("write {}: {e}", path.display()))
+    }
+
+    /// The names for which Caddy presents a certificate that the Hub sent.
+    pub(crate) fn presented(&self) -> BTreeSet<&str> {
+        let sites = self.sites.values();
+        let sites = sites.filter_map(|site| site.certificate.as_ref().map(|_| &*site.domain));
+        let proxies = self.clusters.values().flat_map(|one| &one.proxies);
+        let proxies = proxies.filter_map(|one| one.certificate.as_ref().map(|_| &*one.domain));
+        sites.chain(proxies).collect()
     }
 
     /// The ids of the sites whose upstream follows Instance `instance_id`.
