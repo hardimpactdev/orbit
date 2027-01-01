@@ -80,7 +80,7 @@
       "      %%> - a red `check_run` or `status` names its check, which is recorded at once as its head's first failure, so a rerun turned green before the read cannot hide it",
       "      %%> - `pull_request_review` (`submitted` with `changes_requested`) and a `pull_request_review_comment` or `issue_comment` that starts with `/fix` followed by a request can start a fix-up",
       "      %%> Dependency observation:",
-      "      %%> - a `push` to the branch that a Project is configured for makes what is recorded of the commit before stale at once, and has the source read in the background (see `metrics/advisories`)",
+      "      %%> - a `push` to the branch that a Project is configured for, or else to the one of its default Instance or the default of the repository, makes what is recorded of the commit before stale at once, and has the source read in the background (see `metrics/advisories`)",
       "      %%> Conflict rounds:",
       "      %%> - a `push` to a Project's default branch, and a `pull_request` or check event on a task pull request (a red check included), read each eligible task pull request it concerns; only GitHub's explicit `mergeable: false` on the published, approved head starts one conflict round, with or without `auto_merge` (see `task/resolve-conflicts`)",
       "      %%> - a red check alone, an unknown or clean answer, or a stale, held or unrelated pull request starts nothing and leaves the task as it is; the reply is the same either way",

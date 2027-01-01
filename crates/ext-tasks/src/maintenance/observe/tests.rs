@@ -68,6 +68,7 @@ async fn push(before: Option<char>, head: char, pushed_at: i64) {
     let (before, head) = (before.map(parse), parse(head));
     let push = Push {
         branch: "main",
+        default_branch: None,
         before: before.as_ref(),
         head: &head,
         pushed_at: Some(pushed_at),
@@ -148,27 +149,96 @@ async fn a_commit_that_a_push_left_behind_is_not_confirmed(app: Application) {
     assert_eq!(recorded().await, [(sha('a'), true)]);
 }
 
-/// A push can come in while the source is read, and before anything is recorded of the Project.
+/// A push can come in while the source is read, and before anything is recorded of the Project. Then only its commit counts, also if
+/// the public repository was asked before it.
 #[laravel::test(app = app)]
 async fn a_push_counts_for_a_read_that_began_before_it(app: Application) {
-    let fake = projects(&app, 1).await;
-    let project = fake.project_by_id(1).await.unwrap().unwrap();
-    let read = async || {
-        source::attempt(1, "acme/shop main").await.unwrap();
-        let (source, inventory) = dependencies::default_branch(&*fake, &project, None)
+    for public in [false, true] {
+        let fake = app.resolve::<Fake>().await;
+        if !public {
+            projects(&app, 1).await;
+        }
+        for table in [
+            "DELETE FROM task_project_sources",
+            "DELETE FROM task_project_observations",
+        ] {
+            sql(table).unwrap().statement().await.unwrap();
+        }
+        let project = fake.project_by_id(1).await.unwrap().unwrap();
+        let begin = async || source::Read::begin(1, "acme/shop main").await.unwrap();
+        let save = async |begun: source::Read, digit: char| {
+            let snapshot = Snapshot {
+                source: ProjectSource {
+                    branch: "main".into(),
+                    commit: sha(digit),
+                    public,
+                },
+                inventory: Inventory::from_lockfiles([]),
+            };
+            let saved = Saved::of(1).await.unwrap();
+            let read = Some((begun, snapshot));
+            let of = Observation::of(&*fake, "acme/shop", read, saved, &Revisions::new()).await;
+            let (observation, _) = of.unwrap();
+            observation.unwrap().save(&*fake, &project).await.unwrap();
+        };
+        commit(&fake, 1, None);
+        let early = begin().await;
+        push(Some('a'), 'b', 1).await;
+        save(early, 'a').await;
+        assert_eq!(recorded().await, [(sha('a'), false)], "public: {public}");
+        save(begin().await, 'b').await;
+        assert_eq!(recorded().await, [(sha('b'), true)], "public: {public}");
+        // Not even a commit that no push told of is later than one that came in meanwhile.
+        let early = begin().await;
+        push(Some('b'), 'd', 2).await;
+        save(early, 'c').await;
+        assert_eq!(recorded().await, [(sha('b'), false)], "public: {public}");
+        save(begin().await, 'd').await;
+        assert_eq!(recorded().await, [(sha('d'), true)], "public: {public}");
+        // A delivery that comes late meanwhile moved nothing.
+        let early = begin().await;
+        push(Some('8'), '9', 1).await;
+        save(early, 'e').await;
+        assert_eq!(recorded().await, [(sha('e'), true)], "public: {public}");
+        sql("DELETE FROM task_project_sources")
+            .unwrap()
+            .statement()
             .await
             .unwrap();
-        let read = Some(Snapshot { source, inventory });
-        let saved = Saved::of(1).await.unwrap();
-        let of = Observation::of(&*fake, "acme/shop", read, saved, &Revisions::new()).await;
-        of.unwrap().0.unwrap()
+    }
+}
+
+/// An agent that does not say which packages are public tells nothing that could end a finding, or take the place of an inventory
+/// that can be matched.
+#[laravel::test(app = app)]
+async fn an_inventory_that_cannot_be_verified_ends_nothing(app: Application) {
+    let fake = projects(&app, 1).await;
+    let scanned = |digit, registries| {
+        let package = |version: &str| Package {
+            ecosystem: orbit_proto::dependencies::Ecosystem::Cargo,
+            name: "itoa".into(),
+            version: version.into(),
+            unverified: registries,
+        };
+        let inventory = Inventory {
+            registries,
+            packages: vec![package(if registries { "1.0.0" } else { "2.0.0" })],
+            head: Some(Head {
+                commit: sha(digit),
+                branch: Some("main".into()),
+            }),
+            ..Inventory::from_lockfiles([])
+        };
+        fake.sources.lock().unwrap().insert(1, Some(inventory));
     };
-    let first = read().await;
-    commit(&fake, 1, None);
-    push(Some('a'), 'b', 1).await;
-    first.save(&*fake, &project).await.unwrap();
+    // Without another one it is recorded, and nothing says that it is clean.
+    scanned('a', false);
+    observe_all(&fake).await;
     assert_eq!(recorded().await, [(sha('a'), false)]);
-    commit(&fake, 1, Some('b'));
-    read().await.save(&*fake, &project).await.unwrap();
+    scanned('b', true);
+    observe_all(&fake).await;
     assert_eq!(recorded().await, [(sha('b'), true)]);
+    scanned('c', false);
+    observe_all(&fake).await;
+    assert_eq!(recorded().await, [(sha('b'), false)]);
 }

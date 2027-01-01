@@ -1,7 +1,8 @@
 //! Admits one round per Project per UTC week and closes it from committed Tasks state.
 //!
 //! A round starts only from findings that the advisory feeds of now prove: the last observation succeeded, and the Metrics node
-//! still has the same copies that it was made with, all of them current. No push may have left the observed commit behind.
+//! still has the same copies that it was made with, all of them current. The last read of the source confirmed
+//! the observed commit, and no push left it behind since.
 
 use std::collections::BTreeMap;
 
@@ -80,12 +81,9 @@ async fn admit(
          SELECT slot.week, o.commit_sha, o.pending_updates, o.pending_advisories, o.evidence
          FROM slot, task_project_observations o
          JOIN task_project_settings s ON s.project_id = o.project_id
+         JOIN task_project_sources p ON p.project_id = o.project_id AND p.read_commit = o.commit_sha
          WHERE o.project_id = ?1 AND o.evidence IS NOT NULL AND s.maintenance = 'on'
            AND o.repository = ?2 COLLATE NOCASE AND (?3 IS NULL OR o.branch = ?3)
-           AND NOT EXISTS (
-               SELECT 1 FROM task_project_sources p, json_each(p.superseded) c
-               WHERE p.project_id = o.project_id AND p.branch = o.branch AND c.value = o.commit_sha
-           )
            AND NOT EXISTS (
                SELECT 1 FROM task_maintenance_rounds r
                WHERE r.project_id = o.project_id AND (r.finished_at IS NULL OR r.week = slot.week)

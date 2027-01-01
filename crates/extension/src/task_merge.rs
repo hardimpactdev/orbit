@@ -299,6 +299,8 @@ pub enum MergeEvent {
     Push {
         /// The branch that moved.
         branch: String,
+        /// The default branch of the repository, if supplied by the delivery.
+        default_branch: Option<String>,
         /// Its tip until then, if supplied by the delivery.
         before: Option<Commit>,
         /// Its new tip.

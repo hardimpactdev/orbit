@@ -2,8 +2,8 @@
 //!
 //! The source is read when something tells that it changed, and otherwise every [`RECONCILE_HOURS`]. Between two reads the recorded
 //! inventory is matched again when a feed changed, without the source or the node that has it. `evidence` names the feeds of the last
-//! match while the inventory is what the source had when it was last read, and no push left that commit behind. Otherwise it is
-//! `NULL`: then the findings are only what was known last, and no maintenance starts from them.
+//! match while the last read confirmed the commit and no push left it behind ([`source`]). Otherwise it is `NULL`: then the findings
+//! are only what was known last, and no maintenance starts from them.
 
 mod source;
 
@@ -99,15 +99,8 @@ pub(crate) async fn pushed(project: i64, push: &Push<'_>) -> HostResult<()> {
     let Some(facts) = host.project_by_id(project).await? else {
         return Ok(());
     };
-    let configured = match dependencies::configured_branch(&*host, &facts).await? {
-        Some(branch) => Some(branch),
-        None => sql("SELECT branch FROM task_project_observations WHERE project_id = ?1")?
-            .bind(project)
-            .scalar::<String>()
-            .await
-            .map_err(database_error)?,
-    };
-    if configured.as_deref() == Some(push.branch)
+    let configured = dependencies::configured_branch(&*host, &facts).await?;
+    if configured.as_deref().or(push.default_branch) == Some(push.branch)
         && crate::tasks::transaction(source::push(project, push)).await?
     {
         source_changed(project).await?;
@@ -213,6 +206,7 @@ impl Saved {
                 source: ProjectSource {
                     branch: text(1)?,
                     commit: text(2)?,
+                    public: false,
                 },
                 inventory: decode(&text(3)?)?,
             },
@@ -256,22 +250,36 @@ async fn observe(
     let mut refused = None;
     let mut read = None;
     if due {
-        source::attempt(id, &configured).await?;
+        let begun = crate::tasks::transaction(source::Read::begin(id, &configured)).await?;
+        // Only what the public repository had can save it a request. What a checkout had must not show there.
         let known = saved.as_ref().map(|saved| &saved.snapshot);
+        let known =
+            known.filter(|known| begun.public_commit.as_ref() == Some(&known.source.commit));
         let answer = dependencies::default_branch(host, &project, known);
-        match tokio::time::timeout(patience, answer).await {
-            Ok(Ok((source, inventory))) => read = Some(Snapshot { source, inventory }),
-            Ok(Err(error)) => refused = Some(error),
-            Err(_) => {
-                refused = Some(Refusal::new(
-                    504,
-                    "dependencies.timed_out",
-                    "The dependencies of the Project could not be read in time.",
-                ));
+        let answer = tokio::time::timeout(patience, answer).await;
+        let answer = answer.unwrap_or_else(|_| {
+            Err(Refusal::new(
+                504,
+                "dependencies.timed_out",
+                "The dependencies of the Project could not be read in time.",
+            ))
+        });
+        match answer {
+            // Nothing can be matched in it, and what is recorded can.
+            Ok((_, inventory))
+                if !is_verifiable(&inventory)
+                    && saved
+                        .as_ref()
+                        .is_some_and(|saved| is_verifiable(&saved.snapshot.inventory)) =>
+            {
+                refused = Some(unverifiable());
+                begun.end(id).await?;
             }
-        }
-        if read.is_none() {
-            crate::tasks::transaction(source::lose(id)).await?;
+            Ok((source, inventory)) => read = Some((begun, Snapshot { source, inventory })),
+            Err(error) => {
+                refused = Some(error);
+                begun.end(id).await?;
+            }
         }
     }
     let recorded = match (read, saved) {
@@ -289,11 +297,24 @@ async fn observe(
     refused.map_or(Ok(()), Err).and(recorded)
 }
 
+/// Whether the scan tells which packages are public. One of an older agent does not, so nothing is known of any of them.
+fn is_verifiable(inventory: &Inventory) -> bool {
+    inventory.registries || inventory.packages.is_empty()
+}
+
+fn unverifiable() -> Refusal {
+    Refusal::new(
+        409,
+        "dependencies.registries_unknown",
+        "The dependency inventory does not say which packages are of a public registry.",
+    )
+}
+
 struct Observation {
     repository: String,
     source: ProjectSource,
-    /// Whether the source was read just now. Otherwise the inventory is the recorded one.
-    read: bool,
+    /// The read that it comes from. Otherwise the inventory is the recorded one.
+    read: Option<source::Read>,
     inventory: String,
     updates: String,
     advisories: String,
@@ -307,10 +328,11 @@ impl Observation {
     async fn of(
         host: &dyn Host,
         repository: &str,
-        read: Option<Snapshot>,
+        read: Option<(source::Read, Snapshot)>,
         saved: Option<Saved>,
         feeds: &Revisions,
     ) -> HostResult<(Option<Self>, Option<Refusal>)> {
+        let (begun, read) = read.unzip();
         let is_read = read.is_some();
         let (kept, of) = match saved {
             Some(saved) => (
@@ -341,8 +363,7 @@ impl Observation {
             }
             kept => match matched(host, &snapshot.inventory).await {
                 Ok((updates, advisories, evidence)) => (updates, advisories, Some(evidence), None),
-                // What a missing or stale feed leaves out would end a finding that still holds, so the last ones stay. Those of a
-                // package that is gone end.
+                // What nobody knows would end a finding that still holds, so the last ones stay. Those of a package that is gone end.
                 Err(error) => {
                     let (mut updates, mut advisories, _) = kept.unwrap_or_default();
                     let packages: BTreeSet<_> =
@@ -356,7 +377,7 @@ impl Observation {
         let observation = Self {
             repository,
             source: snapshot.source,
-            read: is_read,
+            read: begun,
             inventory: encode(&snapshot.inventory)?,
             updates: encode(&updates)?,
             advisories: encode(&advisories)?,
@@ -380,18 +401,12 @@ impl Observation {
             return Ok(false);
         }
         let (branch, commit) = (&self.source.branch, &self.source.commit);
-        // So may the branch: a push can have come in that left this commit behind.
-        let superseded = source::is_superseded(project.id, branch, commit).await?;
-        if self.read && superseded && source::has_other(project.id, branch, commit).await? {
-            // The checkout is further behind than what is recorded, which is worth more then.
-            source::lose(project.id).await?;
+        if let Some(read) = &self.read
+            && !read.found(project.id, &self.source).await?
+        {
             return Ok(false);
         }
-        if self.read {
-            let read = (!superseded).then_some(commit.as_str());
-            source::record_read(project.id, read).await?;
-        }
-        let current = source::read_commit(project.id).await?.as_ref() == Some(commit);
+        let confirmed = source::read_commit(project.id).await?.as_ref() == Some(commit);
         let known = sql(
             "SELECT count(*) FROM task_project_observations WHERE project_id = ?1
              AND (repository, branch, inventory, pending_updates, pending_advisories) = (?2, ?3, ?4, ?5, ?6)",
@@ -425,7 +440,7 @@ impl Observation {
         .bind(&self.inventory)
         .bind(&self.updates)
         .bind(&self.advisories)
-        .bind(self.evidence.filter(|_| current && !superseded))
+        .bind(self.evidence.filter(|_| confirmed))
         .statement()
         .await
         .map_err(database_error)?;
@@ -438,6 +453,9 @@ type Matched = (BTreeSet<Update>, BTreeSet<Advisory>, Revisions);
 
 /// What the feeds say about the packages of `inventory`. They go to the Metrics node only.
 async fn matched(host: &dyn Host, inventory: &Inventory) -> HostResult<Matched> {
+    if !is_verifiable(inventory) {
+        return Err(unverifiable());
+    }
     let matches = dependencies::advisory_matches(host, inventory).await?;
     let evidence = matches.evidence().ok_or_else(|| {
         Refusal::new(

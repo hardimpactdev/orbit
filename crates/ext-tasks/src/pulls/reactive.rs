@@ -102,6 +102,7 @@ pub(super) async fn github_event(project: i64, event: MergeEvent) -> HostResult<
     }
     if let MergeEvent::Push {
         branch,
+        default_branch,
         before,
         head,
         pushed_at,
@@ -109,6 +110,7 @@ pub(super) async fn github_event(project: i64, event: MergeEvent) -> HostResult<
     {
         let push = Push {
             branch,
+            default_branch: default_branch.as_deref(),
             before: before.as_ref(),
             head,
             pushed_at: *pushed_at,
