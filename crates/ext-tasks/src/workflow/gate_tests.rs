@@ -2416,7 +2416,7 @@ async fn sleeping_gate_offers_step_in_available_actions_and_deferred_wake_notifi
 
     // Capacity frees up and Hub auto-wakes the deferred gate: the owner gets a waking follow-up.
     *fake.used_task_slots.lock().unwrap() = 0;
-    queue::wake_linux(&host).await;
+    crate::queue::wake_linux(&host).await;
     woken(&fake).await;
     assert_eq!(fake.power(), "awake");
     assert_eq!(attention_told(&fake).await, 2);
