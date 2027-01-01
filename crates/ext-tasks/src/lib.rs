@@ -179,6 +179,8 @@ mod validation;
 mod wake;
 mod workflow;
 
+use std::collections::HashMap;
+
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query};
 use axum::http::{HeaderMap, StatusCode};
@@ -190,7 +192,9 @@ use laravel::{
     container::{Inject, Registrar},
     db::Migrations,
 };
-use orbit_extension::{Api, Caller, Extension, Host, HostResult, Refusal, Registry, ScheduledWork};
+use orbit_extension::{
+    Api, Caller, Extension, Host, HostResult, Refusal, Registry, ScheduledWork, TaskName,
+};
 use serde_json::{Map, Value, json};
 
 pub use brief_review::{BriefVerdict, VerdictSubmission, submit as submit_brief_verdict};
@@ -312,6 +316,13 @@ impl Extension for Tasks {
         instance_id: i64,
     ) -> BoxFuture<'_, HostResult<Option<orbit_extension::AnnotationRootThread>>> {
         Box::pin(conversations::annotation_root_thread(instance_id))
+    }
+
+    fn task_names<'a>(
+        &'a self,
+        ids: &'a [i64],
+    ) -> BoxFuture<'a, HostResult<HashMap<i64, TaskName>>> {
+        Box::pin(async move { Ok(store::names(ids).await?) })
     }
 
     fn observe_conn<'a>(
@@ -563,6 +574,9 @@ impl Extension for Tasks {
             std::sync::Arc::new(PullRequestReactions),
         );
         services.instance_as::<dyn orbit_extension::insights::TaskItemsSource>(
+            std::sync::Arc::new(dashboard::Source),
+        );
+        services.instance_as::<dyn orbit_extension::insights::PullRequestWaitsSource>(
             std::sync::Arc::new(dashboard::Source),
         );
         maintenance::services(services);

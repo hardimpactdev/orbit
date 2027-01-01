@@ -344,6 +344,9 @@ pub struct Operation {
     ///Result payload once finished, or null. Its shape depends on the kind: an object for most kinds, while a `node.action` (such as `instance.destroy`'s teardown report, an array) may answer any JSON value.
     pub result: ::serde_json::Value,
     pub status: OperationStatus,
+    ///Shown by `operation:show` when the Operation is about a task, and absent for every other.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub target: ::std::option::Option<TaskTarget>,
 }
 ///`OperationCancelResponse`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
@@ -1801,6 +1804,72 @@ impl<'de> ::serde::Deserialize<'de> for TaskRunnerVmTemplate {
     {
         Self::try_from(<::std::string::String>::deserialize(deserializer)?)
             .map_err(|e| { <D::Error as ::serde::de::Error>::custom(e.to_string()) })
+    }
+}
+///A task that an Operation or an Activity record is about.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct TaskTarget {
+    ///The number that `task:show` takes.
+    pub id: i64,
+    ///The task's identifier, its Project's code and its own number, such as `ABC-12`. Null when the task was deleted or has no number of its own, when the caller may not read it, or while the `tasks` extension is off.
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub name: ::std::option::Option<::std::string::String>,
+    ///The task's title. Absent when `name` is null.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub title: ::std::option::Option<::std::string::String>,
+    ///The kind of target.
+    #[serde(rename = "type")]
+    pub type_: TaskTargetType,
+}
+///The kind of target.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum TaskTargetType {
+    #[serde(rename = "task")]
+    Task,
+}
+impl ::std::fmt::Display for TaskTargetType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Task => f.write_str("task"),
+        }
+    }
+}
+impl ::std::str::FromStr for TaskTargetType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "task" => Ok(Self::Task),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for TaskTargetType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for TaskTargetType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
     }
 }
 ///`TaskTurnFailure`

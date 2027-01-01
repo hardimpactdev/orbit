@@ -154,7 +154,7 @@ enum Owner {
 }
 
 impl Counter {
-    /// The one that `metric` is made of; none for what a machine measures.
+    /// The one that `metric` is made of; none for what a machine measures, and what another read or the Hub itself counts.
     const fn of(metric: Metric) -> Option<Self> {
         Some(match metric {
             Metric::ProductionDeploys => Self::Deploys,
@@ -173,7 +173,10 @@ impl Counter {
             | Metric::ScheduleRunSeconds
             | Metric::ProcessRestarts
             | Metric::ProcessCpu
-            | Metric::ProcessMemory => return None,
+            | Metric::ProcessMemory
+            | Metric::OpenPullRequests
+            | Metric::PullRequests
+            | Metric::OpenToMergeSeconds => return None,
         })
     }
 

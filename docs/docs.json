@@ -442,6 +442,7 @@
               "api/insights/activity",
               "api/insights/schedules",
               "api/insights/processes",
+              "api/insights/pull-requests",
               "api/insights/ci",
               "api/deployment/list"
             ]
