@@ -279,6 +279,13 @@ impl LiveThread {
     fn take_active(&self) -> Option<ActiveRun> {
         lock(&self.state).active.take()
     }
+    /// Whether someone waits for the pump to store what the session sent ([`Inner::stored`]).
+    #[cfg(test)]
+    pub(crate) fn has_stored_waiter(&self) -> bool {
+        lock(&self.stored_waiters)
+            .as_ref()
+            .is_some_and(|waiters| !waiters.is_empty())
+    }
 }
 
 /// Whether a `LiveReplay` continuation carries durable completion evidence (visible output,
@@ -3757,6 +3764,14 @@ impl Inner {
                     reserved.retain(|(tid, _, _)| *tid != thread_id);
                     if let Some(run_id) = run_id {
                         live.take_active();
+                        #[cfg(test)]
+                        {
+                            let pause = lock(&self.worker_hooks).terminal_pause.take();
+                            if let Some((paused, release)) = pause {
+                                let _ = paused.send(());
+                                let _ = release.await;
+                            }
+                        }
                         let failure = oom_failure(&thread_id, status, failure).await;
                         let failure = failure.map(|detail| RunFailure { detail, retry });
                         self.end_run(&thread_id, &run_id, status, failure, reason, end)
@@ -4372,6 +4387,11 @@ impl Inner {
                 }
                 Err(_) => {}
             }
+        }
+        // The provider may have ended the turn already: the pump takes the active turn before it
+        // stores that end. What the provider reported decides, so it is stored first.
+        if let Some(live) = &live {
+            self.stored(live).await;
         }
         // No provider turn to stop: end the run here, and drop a session that may still run it.
         if let Some(live) = live
