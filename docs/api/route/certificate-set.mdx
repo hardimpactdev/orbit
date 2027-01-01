@@ -21,8 +21,9 @@ curl -X PUT -H "Content-Type: application/json" \
 ## Behavior
 
 - **Idempotency**: Accepts an optional `Idempotency-Key` header. See [Safe retries](/concepts/operations#safe-retries). Without one, the same request again sends and proves the stored certificate again, and orders a new one only when it is due for renewal.
-- **Execution**: Starts `route.certificate_set` and returns `202 Accepted`. The Hub orders a certificate for the one domain, unless a stored one still serves, and sends it to the node that answers clients. The Operation succeeds after that node proved over TLS what clients get. The publication, the upstream and every other Route stay as they are.
-- **Failure**: Clients keep the certificate they had. A certificate that was already issued stays stored, so the next attempt orders none.
+- **Execution**: Starts `route.certificate_set` and returns `202 Accepted`. The Hub orders a certificate for the one domain, unless a stored one still serves, and sends it to the node that answers clients. The Operation succeeds after that node proved over TLS what clients get. The publication, the upstream and every other Route stay as they are. While the certificate is public, the node closes every connection for this site from outside the WireGuard network.
+- **Failure**: The Hub puts back what clients had and has the node prove it. While no node proved it, [`route:show`](/api/route/show) shows `served_by` as `null`, and the Hub tries again when the node is back, or after 5 minutes. A certificate that was already issued is kept, so the next attempt orders none.
+- **Offline Router**: `orbit` is accepted while the Cluster Router is offline. The Operation then succeeds with `served_by` `null`, and the Hub has the certificate proved as soon as a node can.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds`. An order usually takes less than a minute, 20 seconds of which the Hub waits for the DNS record to reach every name server.
 
 The result has `issuer`, `served_by` (the node that answers clients) and, for `lets_encrypt`, `ordered`, `not_after` and `renews_at`.
@@ -37,11 +38,11 @@ The result has `issuer`, `served_by` (the node that answers clients) and, for `l
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | No Route has this ID. |
-| `409` | `route.certificate_unsupported` | The Route is public or serves an Instance. |
-| `409` | `acme.zone_missing` | No authorized DNS zone covers the domain. Add it with [`acme:zone:set`](/api/acme/zone-set). |
+| `409` | `route.certificate_unsupported` | The Route is public or serves an Instance, for either issuer. |
+| `409` | `acme.zone_missing` | For `lets_encrypt`: no authorized DNS zone covers the domain. Add it with [`acme:zone:set`](/api/acme/zone-set). |
 | `409` | `route.extension_managed`, `route.target_conflict` | A service or role manages the Route, or it is not `active`. |
-| `409` | `route.executor_unavailable` | The serving node or the Cluster Router is offline. |
-| `409` | `cluster.router_busy`, `operation.target_busy` | The Cluster is changing, or another Operation holds the Route. |
+| `409` | `route.executor_unavailable` | The serving node is offline, or for `lets_encrypt` the Cluster Router. |
+| `409` | `cluster.router_busy`, `operation.target_busy` | The Cluster is changing or has an unfinished Router change, or another Operation holds the Route. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another request. |
 | `422` | `validation.failed` | `issuer` is missing or unknown, or the body has another field. |
 
@@ -53,4 +54,5 @@ The Operation can fail with these codes:
 | `acme.dns_failed` | Cloudflare did not create the challenge record. |
 | `acme.order_failed` | Let's Encrypt refused the order or the proof. The message has its reason. |
 | `acme.certificate_invalid` | The issued certificate does not match what was ordered. |
+| `pki.reissue_failed` | The Hub could not issue a node CA that covers the domain. |
 | `route.probe_failed` | Clients did not get the expected certificate from the node. |

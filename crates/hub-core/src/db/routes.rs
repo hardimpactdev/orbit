@@ -45,8 +45,8 @@ pub struct Route {
     /// Per-Route purge token (encrypted with `APP_KEY`); never shown in Route views.
     #[serde(skip)]
     pub edge_cache_purge_token: Option<Encrypted<String>>,
-    /// The publicly trusted certificate that clients of this private Route get. None: one from the node's authority, or ACME
-    /// on the node for a public Route. Boxed: Routes lie on the stack of deeply nested jobs, and few have one.
+    /// The publicly trusted certificate that clients of this private Route get, also until a node proved the way back from one.
+    /// None: one from the node's authority, or ACME on the node for a public Route. Boxed: Routes lie on the stack of deeply nested jobs, and few have one.
     pub certificate: Option<Box<super::certificates::Shown>>,
 }
 
@@ -75,6 +75,14 @@ fn row(r: &Row) -> Result<Route> {
         fleet_mailpit: r.try_get::<i64>(16)? != 0,
         certificate: super::certificates::shown(r, 17)?.map(Box::new),
     })
+}
+
+impl Route {
+    /// Whether clients of this private Route are to get a publicly trusted certificate.
+    pub fn has_public_certificate(&self) -> bool {
+        let shown = self.certificate.as_ref();
+        shown.is_some_and(|shown| shown.issuer == super::certificates::LETS_ENCRYPT)
+    }
 }
 
 /// What a create stores. The Route starts `pending`.
@@ -222,7 +230,7 @@ pub async fn set_edge_cache_token(
 macro_rules! select_routes {
     ($($tail:tt)+) => {
         concat!(
-            "SELECT routes.id, routes.domain, routes.publication, (SELECT name FROM nodes WHERE id = routes.node), routes.instance_id, routes.web_root, routes.upstream, routes.status, routes.created_at, routes.updated_at, routes.mailpit, routes.restricted_proxy, routes.github_webhook, ec.route_id IS NOT NULL, COALESCE(ec.purge_on_deploy, 0), ec.purge_token, routes.fleet_mailpit, rc.not_before, rc.not_after, (SELECT name FROM nodes WHERE id = rc.served_by), rc.error_code, rc.retry_at FROM routes LEFT JOIN route_edge_caches ec ON ec.route_id = routes.id LEFT JOIN route_certificates rc ON rc.route_id = routes.id AND rc.enabled = 1 ",
+            "SELECT routes.id, routes.domain, routes.publication, (SELECT name FROM nodes WHERE id = routes.node), routes.instance_id, routes.web_root, routes.upstream, routes.status, routes.created_at, routes.updated_at, routes.mailpit, routes.restricted_proxy, routes.github_webhook, ec.route_id IS NOT NULL, COALESCE(ec.purge_on_deploy, 0), ec.purge_token, routes.fleet_mailpit, rc.enabled, ci.not_before, ci.not_after, (SELECT name FROM nodes WHERE id = rc.served_by), rc.error_code, rc.retry_at FROM routes LEFT JOIN route_edge_caches ec ON ec.route_id = routes.id LEFT JOIN route_certificates rc ON rc.route_id = routes.id AND (rc.enabled = 1 OR rc.served_by IS NULL) LEFT JOIN issued_certificates ci ON ci.leaf_sha256 = rc.leaf_sha256 ",
             $($tail)+
         )
     };

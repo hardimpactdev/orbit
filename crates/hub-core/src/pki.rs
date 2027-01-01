@@ -604,16 +604,16 @@ pub async fn summary() -> Result<Option<Summary>, Error> {
 /// The PKI `node` gets in `role.add` and `node.converge`: the root and the node's intermediate for names under `domain`.
 /// Issues the intermediate when the node has none or [`current`] says it no longer serves.
 /// The fleet suffix plus the names this node can serve as a Cluster member or Router.
+/// On its own a node serves its private Routes, which can have a name outside the suffix too.
 async fn node_domains(node: &str, domain: &str) -> Result<String, Error> {
-    let Some(cluster) = db::clusters::for_member(node).await.map_err(failed)? else {
-        return Ok(domain.to_owned());
-    };
     let mut names = std::collections::BTreeSet::from([domain.to_owned()]);
-    names.extend(cluster.tld);
-    for (name, _) in db::clusters::private_routes(cluster.id)
-        .await
-        .map_err(failed)?
-    {
+    let cluster = db::clusters::for_member(node).await.map_err(failed)?;
+    let routes = match &cluster {
+        Some(cluster) => db::clusters::private_routes(cluster.id).await,
+        None => db::clusters::node_private_routes(node).await,
+    };
+    names.extend(cluster.and_then(|cluster| cluster.tld));
+    for (name, _) in routes.map_err(failed)? {
         let name = name.strip_prefix("*.").unwrap_or(&name);
         if !names.iter().any(|suffix| {
             name == suffix
@@ -706,6 +706,43 @@ pub async fn renewal(node: &str, domain: &str, now: DateTime<Utc>) -> Result<Ren
     let names = node_domains(node, domain).await?;
     let (pki, record) = fresh(&root, node, &names, now).await?;
     Ok(Renewal::Due(pki, Box::new(record)))
+}
+
+/// Has the CA of `node` cover the private Route name `name`, so that a client which trusts the Fleet Root CA accepts what the node
+/// presents for it. A CA from before the Route does not permit the name. Does nothing when it does already, or when the node waits
+/// for a converge with another root.
+///
+/// # Errors
+///
+/// When the node does not take the new CA. Its record then stays as it was.
+pub async fn cover(
+    state: &crate::AppState,
+    node: &str,
+    name: &str,
+) -> Result<(), crate::operations::JobError> {
+    let reissued = async {
+        let Some(stored) = db::pki::intermediate(node).await.map_err(failed)? else {
+            return Ok(None);
+        };
+        let root = root().await?;
+        let covered = stored.domain.split(',').any(|permitted| {
+            name.strip_suffix(permitted)
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+        });
+        if covered || stored.root_sha256 != sha256_der(&der_of(&root.certificate)?) {
+            return Ok(None);
+        }
+        let names = node_domains(node, &state.domain_suffix).await?;
+        fresh(&root, node, &names, Utc::now()).await.map(Some)
+    };
+    let failed = |error: Error| crate::operations::JobError::coded("pki.reissue_failed", error);
+    let Some((pki, record)) = reissued.await.map_err(failed)? else {
+        return Ok(());
+    };
+    let params = serde_json::json!({ "pki": pki });
+    crate::operations::send_action(state, node, orbit_proto::action::PKI_RENEW, params).await?;
+    let stored = db::pki::put_intermediate(&record).await;
+    stored.map_err(|error| failed(Error::Failed(error.to_string())))
 }
 
 /// The roles that run the node's Caddy: a node holding one gets the PKI.

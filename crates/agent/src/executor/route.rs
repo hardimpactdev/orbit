@@ -139,7 +139,6 @@ mod probe {
     pub(super) struct Clients {
         fleet: TlsConnector,
         public: TlsConnector,
-        either: TlsConnector,
     }
 
     impl Clients {
@@ -155,12 +154,9 @@ mod probe {
                 .add(root)
                 .map_err(|_| invalid("invalid Fleet Root CA"))?;
             let public = rustls::RootCertStore::from_iter(public.iter().cloned());
-            let mut either = fleet.clone();
-            either.extend(public.roots.iter().cloned());
             Ok(Self {
                 fleet: connector(fleet)?,
                 public: connector(public)?,
-                either: connector(either)?,
             })
         }
 
@@ -168,7 +164,6 @@ mod probe {
             match trust {
                 Trust::Fleet => &self.fleet,
                 Trust::Public => &self.public,
-                Trust::Either => &self.either,
             }
         }
     }

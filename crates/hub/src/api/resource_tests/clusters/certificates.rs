@@ -15,7 +15,8 @@ use crate::bus::{Bus, fake::Agent};
 
 const TOKEN: &str = "synthetic-dns-token";
 const DOMAIN: &str = "tool.example.com";
-const NODES: [(&str, &str); 3] = [
+const NODES: [(&str, &str); 4] = [
+    ("10.44.0.20:443", "edge"),
     ("10.44.0.10:443", "router"),
     ("10.44.0.11:443", "source"),
     ("10.44.0.12:443", "destination"),
@@ -39,20 +40,28 @@ fn presents(caddies: &Caddies, node: &str) -> Result<Option<String>, ()> {
     Ok(proxy.certificate.as_ref().map(leaf))
 }
 
+/// Nodes whose Orbit Agent is from before public certificates: it drops the one it gets and trusts the Fleet Root CA alone.
+type Outdated = Arc<std::sync::Mutex<Vec<&'static str>>>;
+
 /// Answers as the nodes of [`routed_dev_nodes`] do. A probe gets what the Caddy at its address presents.
-fn nodes(world: &Arc<World>, caddies: &Caddies) -> Application {
+fn nodes(world: &Arc<World>, caddies: &Caddies, outdated: &Outdated) -> Application {
     let (endpoints, caddies) = (world.endpoints.clone(), caddies.clone());
+    let outdated = Arc::clone(outdated);
     crate::app::testing_builder(move |state| {
         let caddies = caddies.clone();
+        let outdated = Arc::clone(&outdated);
         let agent = Agent::new_with_node(move |node, kind, params| {
             let answer = match kind {
                 action::CLUSTER_ROUTER_PROBE => {
                     let Probes { probes } = serde_json::from_value(params.clone()).unwrap();
+                    if outdated.lock().unwrap().contains(&node) {
+                        return Ok(json!({"probed": probes.len(), "direct_client_policy": true}));
+                    }
                     for probe in &probes {
                         let at = NODES.iter().find(|(address, _)| *address == probe.address);
                         let got = presents(&caddies, at.unwrap().1);
                         let trusted = match (probe.trust, &got) {
-                            (Trust::Fleet, Ok(None)) | (Trust::Either, Ok(_)) => true,
+                            (Trust::Fleet, Ok(None)) => true,
                             (Trust::Public, Ok(leaf)) => *leaf == probe.leaf_sha256,
                             _ => false,
                         };
@@ -110,11 +119,260 @@ async fn served_by(s: &TestState, route: i64, node: &str) {
     panic!("{node} never proved the certificate");
 }
 
+/// The Router at which the private DNS has clients look for [`DOMAIN`].
+async fn led_to() -> Vec<String> {
+    let answers = db::vpn::cluster_answers().await.unwrap();
+    let answers = answers
+        .iter()
+        .filter(|one| one.names.iter().any(|name| name == DOMAIN));
+    answers.map(|one| one.router_address.to_string()).collect()
+}
+
+/// The private custom proxy Route [`DOMAIN`] on `source`, with a public certificate that the Router presents.
+async fn public_route(s: &TestState) -> i64 {
+    routed_dev_nodes(s).await;
+    db::sql("UPDATE vpn SET imported_domains = ?1")
+        .unwrap()
+        .bind(json!([DOMAIN]).to_string())
+        .update()
+        .await
+        .unwrap();
+    let body = json!({"domain": DOMAIN, "node": "source", "upstream": "http://127.0.0.1:9000"});
+    let made = router_operation(
+        s,
+        Method::POST,
+        "/api/v1/routes",
+        Some(body),
+        "route.create",
+    )
+    .await;
+    assert_eq!(made["status"], "succeeded", "{made}");
+    let zone = Some(json!({"provider": "cloudflare", "token": TOKEN}));
+    let (status, reply) = call(s, Method::PUT, "/api/v1/acme/zones/example.com", zone).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let route = made["input"]["route_id"].as_i64().unwrap();
+    let set = issuer(s, route, "lets_encrypt").await;
+    assert_eq!(set["status"], "succeeded", "{set}");
+    assert_eq!(set["result"]["served_by"], "router");
+    route
+}
+
+/// Every change that would lead clients straight to the member, which has no public certificate to show them.
+#[test]
+fn no_cluster_change_leads_clients_of_a_public_certificate_to_a_fleet_one() {
+    let (world, caddies) = (World::new(TOKEN, "example.com"), Caddies::default());
+    let app = nodes(&world, &caddies, &Outdated::default());
+    laravel::testing::__run(app.scope(async || {
+        world.serve();
+        let s = state(&app).await;
+        let agent = s.bus.agent().unwrap();
+        let route = public_route(&s).await;
+        assert_eq!(led_to().await, ["10.44.0.10"]);
+        let runs = agent.runs().len();
+        let force = || Some(json!({"force": true}));
+        for (method, path, body) in [
+            (Method::PUT, MODE, Some(json!({"mode": "direct"}))),
+            (Method::POST, "/api/v1/clusters/1/deactivate", None),
+            (Method::DELETE, "/api/v1/clusters/1/nodes/source", force()),
+            // The member as its own Router would have to show the certificate before its clients come.
+            (Method::PUT, "/api/v1/clusters/1/router/source", None),
+        ] {
+            refuse(
+                &s,
+                method,
+                path,
+                body,
+                StatusCode::CONFLICT,
+                "cluster.public_certificate",
+            )
+            .await;
+        }
+        assert_eq!(agent.runs().len(), runs, "a refused change reaches no node");
+        assert_eq!(led_to().await, ["10.44.0.10"]);
+        // A member without such a Route leaves as before.
+        let path = "/api/v1/clusters/1/nodes/destination";
+        cluster_change(&s, Method::DELETE, path, force(), "cluster.node_remove").await;
+        // With the node's own certificate back, so does everything else.
+        assert_eq!(issuer(&s, route, "orbit").await["status"], "succeeded");
+        let direct = Some(json!({"mode": "direct"}));
+        cluster_change(&s, Method::PUT, MODE, direct, "cluster.mode_set").await;
+    }));
+}
+
+#[test]
+fn another_router_proves_the_public_certificate_before_clients_come() {
+    let (world, caddies) = (World::new(TOKEN, "example.com"), Caddies::default());
+    let outdated = Outdated::default();
+    let app = nodes(&world, &caddies, &outdated);
+    laravel::testing::__run(app.scope(async || {
+        world.serve();
+        let s = state(&app).await;
+        let agent = s.bus.agent().unwrap();
+        let route = public_route(&s).await;
+        let public = presents(&caddies, "router").unwrap().unwrap();
+        let path = "/api/v1/clusters/1/router/destination";
+
+        outdated.lock().unwrap().push("destination");
+        let done = router_operation(&s, Method::PUT, path, None, "cluster.router_set").await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(
+            done["error_code"], "route.certificate_unsupported",
+            "{done}"
+        );
+        assert_eq!(led_to().await, ["10.44.0.10"]);
+        let cluster = clusters::get(1).await.unwrap().unwrap();
+        assert_eq!(cluster.active_router(), Some("router"));
+        assert_eq!(presents(&caddies, "router"), Ok(Some(public.clone())));
+
+        outdated.lock().unwrap().clear();
+        let before = agent.runs().len();
+        let done = router_operation(&s, Method::PUT, path, None, "cluster.router_set").await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(led_to().await, ["10.44.0.12"]);
+        let runs = agent.runs().split_off(before);
+        let proof = runs.iter().position(|run| {
+            run.kind == action::CLUSTER_ROUTER_PROBE
+                && run.node == "destination"
+                && run.params["probes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|probe| {
+                        probe["address"] == "10.44.0.12:443"
+                            && probe["trust"] == "public"
+                            && probe["leaf_sha256"] == *public
+                    })
+        });
+        let dns = runs.iter().position(|run| {
+            let zone = if run.kind == action::DNS_CONVERGE {
+                &run.params["zone"]
+            } else {
+                &run.params["dns"]
+            };
+            zone["records"][DOMAIN] == "10.44.0.12"
+        });
+        assert!(
+            proof.expect("a proof") < dns.expect("a DNS answer"),
+            "{runs:?}"
+        );
+        // The way from the Router to the member stays under the Fleet Root CA alone.
+        let upstream = runs
+            .iter()
+            .filter(|run| run.kind == action::CLUSTER_ROUTER_PROBE);
+        let mut upstream = upstream.flat_map(|run| run.params["probes"].as_array().unwrap());
+        let upstream = upstream
+            .find(|probe| probe["address"] == "10.44.0.11:443")
+            .unwrap();
+        assert_eq!(upstream.get("trust"), None);
+        assert_eq!(presents(&caddies, "source"), Ok(None));
+        assert_eq!(route, 1);
+    }));
+}
+
+/// The Router is gone for good, so no Cluster change can wait for it. The issuer goes back on record without it, the Cluster goes on
+/// without a Router, and the member then proves what it presents.
+#[test]
+fn a_dead_router_does_not_hold_the_certificate_or_the_cluster() {
+    let (world, caddies) = (World::new(TOKEN, "example.com"), Caddies::default());
+    let app = nodes(&world, &caddies, &Outdated::default());
+    laravel::testing::__run(app.scope(async || {
+        world.serve();
+        let s = state(&app).await;
+        let route = public_route(&s).await;
+        crate::presence::test_go_offline(&s, "router", Utc::now()).await;
+        let path = format!("/api/v1/routes/{route}/certificate");
+        let body = Some(json!({"issuer": "lets_encrypt"}));
+        refuse(
+            &s,
+            Method::PUT,
+            &path,
+            body,
+            StatusCode::CONFLICT,
+            "route.executor_unavailable",
+        )
+        .await;
+        let set = issuer(&s, route, "orbit").await;
+        assert_eq!(set["status"], "succeeded", "{set}");
+        assert_eq!(set["result"]["served_by"], Value::Null);
+        let shown = async || {
+            let path = format!("/api/v1/routes/{route}");
+            call(&s, Method::GET, &path, None).await.1["data"]["certificate"].take()
+        };
+        assert_eq!(shown().await["issuer"], "orbit", "nobody proved it yet");
+
+        let timer = laravel::task::spawn(crate::api::routes::certificate::run((*s).clone()));
+        let path = "/api/v1/clusters/1/deactivate";
+        cluster_change(&s, Method::POST, path, None, "cluster.deactivate").await;
+        for _ in 0..200 {
+            if shown().await.is_null() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            shown().await,
+            Value::Null,
+            "the member proved its own certificate"
+        );
+        assert_eq!(presents(&caddies, "source"), Ok(None));
+        timer.abort();
+    }));
+}
+
+/// An ingress on its own, whose web ports the whole internet reaches. What its real Caddy configuration does with a visitor is what
+/// counts here.
+#[test]
+fn an_ingress_open_to_the_internet_answers_a_public_certificate_to_wireguard_alone() {
+    let (world, caddies) = (World::new(TOKEN, "example.com"), Caddies::default());
+    let app = nodes(&world, &caddies, &Outdated::default());
+    laravel::testing::__run(app.scope(async || {
+        world.serve();
+        let s = state(&app).await;
+        // A Cluster's Router keeps the rules it has. `edge` is in no Cluster.
+        public_route(&s).await;
+        let now = Utc::now();
+        node("edge", None).await;
+        db::vpn::set_wireguard_ip("edge", Some("10.44.0.20".parse().unwrap())).await.unwrap();
+        db::set_role("edge", "ingress", "active", now).await.unwrap();
+        db::record_seal_key("edge", &s.bus.agent().unwrap().seal_key("edge")).await.unwrap();
+        crate::presence::test_seen("edge", "0.1.0", now).await.unwrap();
+        let routed = issuer(&s, 1, "orbit").await;
+        assert_eq!(routed["status"], "succeeded", "{routed}");
+        db::sql("UPDATE routes SET domain = 'moved.orbit' WHERE id = 1").unwrap().update().await.unwrap();
+
+        let mut routes = Vec::new();
+        for (domain, publication) in [(DOMAIN, "private"), ("docs.orbit", "private"), ("www.example.com", "public")] {
+            let body = json!({"domain": domain, "publication": publication, "node": "edge", "upstream": "http://127.0.0.1:9000"});
+            let made = router_operation(&s, Method::POST, "/api/v1/routes", Some(body), "route.create").await;
+            assert_eq!(made["status"], "succeeded", "{made}");
+            routes.push(made["input"]["route_id"].as_i64().unwrap());
+        }
+        let site = |route: i64| caddies.site("edge", route).pop().unwrap().unwrap();
+        let before = routes.iter().map(|route| site(*route)).collect::<Vec<_>>();
+        let set = issuer(&s, routes[0], "lets_encrypt").await;
+        assert_eq!(set["status"], "succeeded", "{set}");
+        assert_eq!(set["result"]["served_by"], "edge");
+
+        // The first thing the site does is to close every connection from outside WireGuard, and only then comes the upstream.
+        let guarded = site(routes[0]);
+        let wireguard = crate::access::WireGuardNetwork::configured().cidr();
+        let inside = guarded["handle"][0]["routes"].as_array().unwrap();
+        assert_eq!(
+            inside[0]["match"],
+            json!([{"not": [{"client_ip": {"ranges": [wireguard]}}]}])
+        );
+        assert_eq!(inside[0]["handle"], json!([{"handler": "static_response", "abort": true}]));
+        assert_eq!(inside[0]["terminal"], true);
+        assert_eq!(inside[1..], before[0]["handle"][0]["routes"].as_array().unwrap()[..]);
+        assert_eq!([site(routes[1]), site(routes[2])], before[1..]);
+    }));
+}
+
 #[test]
 fn a_public_certificate_is_presented_by_whichever_node_answers_clients() {
     let world = World::new(TOKEN, "example.com");
     let caddies = Caddies::default();
-    let app = nodes(&world, &caddies);
+    let app = nodes(&world, &caddies, &Outdated::default());
     laravel::testing::__run(app.scope(async || {
         world.serve();
         let s = state(&app).await;
@@ -150,6 +408,7 @@ fn a_public_certificate_is_presented_by_whichever_node_answers_clients() {
             .await
             .unwrap()
             .unwrap()
+            .certificate
             .leaf_sha256;
         assert_eq!(presents(&caddies, "router"), Ok(Some(public.clone())));
         assert_eq!(presents(&caddies, "source"), Ok(None));
@@ -167,23 +426,6 @@ fn a_public_certificate_is_presented_by_whichever_node_answers_clients() {
         served_by(&s, route, "destination").await;
         assert_eq!(presents(&caddies, "destination"), Ok(Some(public.clone())));
         assert_eq!(presents(&caddies, "source"), Ok(None));
-        let direct = Some(json!({"mode": "direct"}));
-        cluster_change(&s, Method::PUT, MODE, direct, "cluster.mode_set").await;
-        served_by(&s, route, "source").await;
-        assert_eq!(presents(&caddies, "source"), Ok(Some(public)));
-        assert_eq!(world.inner().issued, 1);
-
-        // A Router would not trust what the node presents now, so the way back takes the node's own certificate first.
-        let routed = json!({"mode": "router", "router": "router"});
-        let (status, refused) = call(&s, Method::PUT, MODE, Some(routed.clone())).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(refused["error"]["code"], "cluster.public_certificate");
-        let set = issuer(&s, route, "orbit").await;
-        assert_eq!(set["status"], "succeeded", "{set}");
-        assert_eq!(presents(&caddies, "source"), Ok(None));
-        cluster_change(&s, Method::PUT, MODE, Some(routed), "cluster.mode_set").await;
-        let set = issuer(&s, route, "lets_encrypt").await;
-        assert_eq!(set["result"]["served_by"], "router", "{set}");
         assert_eq!(world.inner().issued, 1);
         timer.abort();
     }));

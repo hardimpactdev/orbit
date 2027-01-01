@@ -1048,7 +1048,7 @@ async fn start_update_with_cache(
             .ok_or_else(|| ApiError::not_found(format!("route {} not found", route.id)))?;
         assert_user_managed(&route)?;
         require_active(&route)?;
-        if route.certificate.is_some()
+        if route.has_public_certificate()
             && (route.domain != domain || route.publication != publication)
         {
             return Err(ApiError::conflict(
@@ -2175,9 +2175,14 @@ async fn send_sites(
                     });
                 }
                 // Behind a Cluster Router the clients get it from there, and the Router a certificate under the Fleet Root CA.
-                if answers && r.certificate.is_some() {
-                    let certificate = Box::pin(certificate::of(r)).await.map_err(db_err)?;
+                if answers
+                    && r.has_public_certificate()
+                    && let Some(certificate) = Box::pin(certificate::of(r)).await.map_err(db_err)?
+                {
                     site["certificate"] = json!(certificate);
+                    // The node's web ports can be open to the internet, where a trusted certificate would pass for a public
+                    // site. A Router has the same rule for what it proxies.
+                    site["clients"] = json!([crate::access::WireGuardNetwork::configured().cidr()]);
                 }
                 // The fleet's inbox is for WireGuard peers only, whatever else opens the holder's Caddy ports. Behind a
                 // Cluster Router the holder's Caddy admits the Router instead, for as long as it holds that rule.

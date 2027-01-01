@@ -102,8 +102,8 @@ struct Plan {
     routes: Vec<(String, String)>,
     /// The ID of each of them, by its domain, and of the private Routes on other nodes.
     ids: BTreeMap<String, i64>,
-    /// The public certificate that the clients of some of them get, by domain.
-    certificates: BTreeMap<String, PublicCertificate>,
+    /// The public certificate that the clients of some of them get, and the SHA-256 of its leaf, by domain.
+    certificates: BTreeMap<String, (PublicCertificate, String)>,
     /// Earlier LAN addresses of members whose LAN change the Cluster has not converged on yet, by member. Only a live
     /// change of an active Router ([`Plan::load_live`]) keeps admitting them until that member's refresh succeeds; a
     /// full Router apply converges every member and leaves them out.
@@ -424,7 +424,7 @@ impl Plan {
                     domain: domain.clone(),
                     upstream: upstream.clone(),
                     route: self.ids.get(domain).copied(),
-                    certificate: self.certificates.get(domain).cloned(),
+                    certificate: self.certificates.get(domain).map(|(one, _)| one.clone()),
                 });
                 probes.push(probe(domain, &upstream, &allowed_sources));
             }
@@ -433,18 +433,25 @@ impl Plan {
         Ok((proxies, probes))
     }
 
-    /// The probe of what clients of `domain` get at `listener`. While the node that answers them changes, that can be either
-    /// certificate of a Route with a public one.
+    /// The probe of what clients of `domain` get at `listener`: the public certificate that is on record for it, and no other, or
+    /// else one under the Fleet Root CA.
     fn client_probe(&self, domain: &str, listener: &str) -> Probe {
-        let trust = if self.certificates.contains_key(domain) {
-            Trust::Either
-        } else {
-            Trust::Fleet
-        };
-        Probe {
-            trust,
-            ..probe(domain, listener, &[])
+        let fleet = probe(domain, listener, &[]);
+        match self.certificates.get(domain) {
+            Some((_, leaf)) => Probe {
+                trust: Trust::Public,
+                leaf_sha256: Some(leaf.clone()),
+                ..fleet
+            },
+            None => fleet,
         }
+    }
+
+    /// Whether clients of a Route of the Cluster get a public certificate.
+    fn has_public_certificates(&self) -> bool {
+        self.routes
+            .iter()
+            .any(|(domain, _)| self.certificates.contains_key(domain))
     }
 
     /// The direct-client policy of each private site `owner` serves.
@@ -514,11 +521,11 @@ impl Plan {
 }
 
 /// The public certificates that clients of private Routes get, by domain.
-async fn public_certificates() -> Result<BTreeMap<String, PublicCertificate>, JobError> {
+async fn public_certificates() -> Result<BTreeMap<String, (PublicCertificate, String)>, JobError> {
     let stored = db::certificates::enabled().await.map_err(db_error)?;
-    Ok(stored
-        .iter()
-        .map(|stored| (stored.hostname.clone(), stored.public()))
+    let certificates = stored.into_iter().map(|stored| stored.certificate);
+    Ok(certificates
+        .map(|one| (one.hostname.clone(), (one.public(), one.leaf_sha256)))
         .collect())
 }
 
@@ -1589,17 +1596,34 @@ async fn old_router_config(plan: &Plan, old: &Node) -> Result<Config, JobError> 
 
 async fn probe_router(state: &AppState, router: &str, probes: &[Probe]) -> Result<(), JobError> {
     for chunk in probes.chunks(32) {
-        send_action(
-            state,
-            router,
-            action::CLUSTER_ROUTER_PROBE,
-            json!(Probes {
-                probes: chunk.to_vec()
-            }),
-        )
-        .await?;
+        let reply = send_probes(state, router, chunk).await?;
+        if chunk.iter().any(|probe| !probe.trust.is_fleet()) {
+            require_public_certificates(router, &reply)?;
+        }
     }
     Ok(())
+}
+
+async fn send_probes(state: &AppState, node: &str, probes: &[Probe]) -> JobResult {
+    let probes = json!(Probes {
+        probes: probes.to_vec()
+    });
+    send_action(state, node, action::CLUSTER_ROUTER_PROBE, probes).await
+}
+
+/// Whether a `cluster.router_probe` reply is of an Orbit Agent that presents public certificates and proves them. An older one
+/// presents its own, and passes a probe of it, whatever it was asked.
+fn require_public_certificates(node: &str, reply: &Value) -> Result<(), JobError> {
+    let report = serde_json::from_value::<ProbeReport>(reply.clone());
+    if report.is_ok_and(|report| report.public_certificates) {
+        return Ok(());
+    }
+    Err(JobError::coded(
+        "route.certificate_unsupported",
+        format_args!(
+            "The Orbit Agent of node {node} cannot present the public certificate of a Route in the Cluster. Update it first."
+        ),
+    ))
 }
 
 async fn restore(
@@ -1745,6 +1769,11 @@ async fn serve(state: &AppState, plan: &Plan, router: &Node, change: Change) -> 
     if plan.uses_dns() {
         vpn::cluster_dns_ready().await?;
     }
+    if plan.has_public_certificates() {
+        // Before anything of the working Router changes. [`stage`] has the candidate prove each certificate before DNS leads to it.
+        let reply = send_probes(state, &router.name, &[]).await?;
+        require_public_certificates(&router.name, &reply)?;
+    }
     if !retry {
         if let Some(old) = old.filter(|old| state.presence.is_online(&old.name)) {
             settle(state, c.id, &old.name).await?;
@@ -1793,6 +1822,10 @@ async fn serve(state: &AppState, plan: &Plan, router: &Node, change: Change) -> 
         .await;
     }
     cancel::settling(async {
+        if plan.has_public_certificates() {
+            // Its proof is from the attempt before.
+            probe_router(state, &router.name, &plan.router_config(router)?.1).await?;
+        }
         let dns = publish(state, plan, router).await?;
         finish_cutover(state, plan, router, old, dns).await
     })
@@ -2783,16 +2816,11 @@ async fn probe_capable(state: &AppState, node: &str, probes: &[Probe]) -> Result
         probes.chunks(32).collect()
     };
     for batch in batches {
-        let reply = send_action(
-            state,
-            node,
-            action::CLUSTER_ROUTER_PROBE,
-            json!(Probes {
-                probes: batch.to_vec()
-            }),
-        )
-        .await?;
+        let reply = send_probes(state, node, batch).await?;
         require_capability(node, &reply)?;
+        if batch.iter().any(|probe| !probe.trust.is_fleet()) {
+            require_public_certificates(node, &reply)?;
+        }
     }
     Ok(())
 }

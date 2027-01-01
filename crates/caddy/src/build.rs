@@ -73,6 +73,31 @@ impl Base {
     }
 }
 
+/// The name of the authority of private sites in the configuration.
+fn authority_name(base: &Base) -> String {
+    base.root_sha256.as_ref().map_or_else(
+        || AUTHORITY.to_owned(),
+        |hash| format!("{AUTHORITY}-{hash}"),
+    )
+}
+
+/// Deletes the certificate that Caddy made for `domain` under its own authority and keeps in its storage. It has no use for it while
+/// it presents another one. Back on its own authority, it would present that old one until it ends, also when the node's CA was
+/// renewed since to cover the name.
+pub(crate) fn forget_own_leaf(base: &Base, domain: &str) {
+    if !super::site::valid_domain(domain) {
+        return;
+    }
+    let authority = authority_name(base);
+    let kept = std::path::Path::new(&base.storage).join("certificates");
+    let kept = kept.join(authority).join(domain);
+    if let Err(error) = std::fs::remove_dir_all(&kept)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, path = %kept.display(), "an unused certificate stays in Caddy's storage");
+    }
+}
+
 /// The `@id` of a Route's site on the HTTPS server.
 pub fn route_id(id: i64) -> String {
     format!("route-{id}")
@@ -119,10 +144,7 @@ pub fn config(base: &Base, state: &State) -> Config {
         }),
         None => private.push(domain.to_owned()),
     };
-    let authority = base.root_sha256.as_ref().map_or_else(
-        || AUTHORITY.to_owned(),
-        |hash| format!("{AUTHORITY}-{hash}"),
-    );
+    let authority = authority_name(base);
     for site in &sites {
         let inner = site_routes(base, state, site);
         https.push(Route {

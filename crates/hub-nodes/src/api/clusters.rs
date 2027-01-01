@@ -377,21 +377,37 @@ async fn skip_with_receipt(
     Ok(reply.into_response())
 }
 
-/// Refuses `router` as the one that answers for `members` while it would come before a node that presents a public certificate to
-/// its clients itself, or would begin to present one that another Router brought so far. A Router checks each member against the
-/// Fleet Root CA, which did not sign that certificate. Any other change is fine: the certificate follows the node that answers.
+/// Who answers the clients of a member's private Routes after a Cluster change.
+#[derive(Clone, Copy)]
+enum Answers<'a> {
+    Router(&'a str),
+    /// Each member its own.
+    Members,
+}
+
+/// Refuses a change after which clients of a public certificate come to a member that did not answer them so far, or come from one to
+/// a Router. A Router takes a member only for its certificate under the Fleet Root CA, so none can show its clients the public one
+/// while the Router still leads to it: clients would lose the connection, or be led to a certificate that they do not trust. Another
+/// Router is fine: it proves the certificate before any client comes ([`jobs::job`]).
 async fn refuse_public_certificates(
     cluster: Option<&Cluster>,
     members: &[String],
-    router: &str,
+    after: Answers<'_>,
 ) -> ApiResult<()> {
     for (route, owner) in db::certificates::owners().await? {
-        let answers = cluster.map_or(Some(owner.as_str()), |cluster| cluster.answering(&owner));
-        if members.contains(&owner) && (answers == Some(owner.as_str())) != (owner == router) {
+        if !members.contains(&owner) {
+            continue;
+        }
+        let before = cluster.map_or(Some(owner.as_str()), |cluster| cluster.answering(&owner));
+        let after = match after {
+            Answers::Router(router) => router,
+            Answers::Members => &owner,
+        };
+        if before != Some(after) && (before == Some(&owner) || after == owner) {
             return Err(ApiError::conflict(
                 "cluster.public_certificate",
                 format!(
-                    "Set the certificate issuer of Route {route} back to orbit before {router} becomes the Router for it."
+                    "Set the certificate issuer of Route {route} back to orbit first. Node {after} would answer its clients without the public certificate."
                 ),
             ));
         }
@@ -524,12 +540,22 @@ async fn start_router(
     }
     let id = cluster.id;
     let params = json!({"cluster_id": id, "node": node});
-    let router = matches!(change, jobs::Change::Set | jobs::Change::Activate).then_some(&*node);
+    // A Router of an inactive Cluster answers nobody yet.
+    let serves = match change {
+        jobs::Change::Set => cluster.state == State::Active,
+        jobs::Change::Activate => true,
+        jobs::Change::Unset | jobs::Change::Deactivate => false,
+    };
+    let after = if serves {
+        Answers::Router(&node)
+    } else {
+        Answers::Members
+    };
     let op = admit(
         state,
         claim,
         &cluster,
-        (&node, router),
+        (&node, after),
         change.kind(),
         params,
         receipt,
@@ -544,13 +570,13 @@ async fn start_router(
 
 type Held = (Claim, Claim, db::certificates::Follow);
 
-/// Records a Cluster-wide Operation on `node` once every member is free, holding the Cluster and its members. `router` is the one
-/// that the members' clients come through afterwards, when the change brings one.
+/// Records a Cluster-wide Operation on `node` once every member is free, holding the Cluster and its members. `after` is who answers
+/// the clients of their private Routes once it ended.
 async fn admit(
     state: &AppState,
     claim: Claim,
     cluster: &Cluster,
-    (node, router): (&str, Option<&str>),
+    (node, after): (&str, Answers<'_>),
     kind: &str,
     params: Value,
     receipt: Option<Extension<ClusterKey>>,
@@ -573,14 +599,12 @@ async fn admit(
                 "A member's private Route publication is in progress.",
             ));
         }
-        if let Some(router) = router {
-            Box::pin(refuse_public_certificates(
-                Some(cluster),
-                &cluster.nodes,
-                router,
-            ))
-            .await?;
-        }
+        Box::pin(refuse_public_certificates(
+            Some(cluster),
+            &cluster.nodes,
+            after,
+        ))
+        .await?;
         let op = operations::record(node, kind, params.clone()).await?;
         if let Some(Extension(key)) = receipt {
             key.save(&json!({"data": super::operations::view(op.clone())}))
@@ -705,12 +729,15 @@ async fn mode_set(
         "mode": match &target { jobs::Target::Direct => "direct", jobs::Target::Router(_) => "router" },
         "router": match &target { jobs::Target::Router(r) => Some(r.clone()), jobs::Target::Direct => None },
     });
-    let router = matches!(target, jobs::Target::Router(_)).then_some(&*node);
+    let after = match &target {
+        jobs::Target::Router(router) => Answers::Router(router),
+        jobs::Target::Direct => Answers::Members,
+    };
     let (op, held) = admit(
         &state,
         claim,
         &cluster,
-        (&node, router),
+        (&node, after),
         jobs::MODE_SET,
         params,
         receipt,
@@ -870,10 +897,13 @@ async fn start_membership(
                 "A Cluster or private Route change is in progress.",
             ));
         }
-        if matches!(change, jobs::MembershipChange::Add) {
-            let members = std::slice::from_ref(&node);
-            Box::pin(refuse_public_certificates(None, members, &router)).await?;
-        }
+        let members = std::slice::from_ref(&node);
+        let cluster = find(id).await?;
+        let (before, after) = match change {
+            jobs::MembershipChange::Add => (None, Answers::Router(&router)),
+            jobs::MembershipChange::Remove => (Some(&cluster), Answers::Members),
+        };
+        Box::pin(refuse_public_certificates(before, members, after)).await?;
         if !clusters::node_private_routes(&node).await?.is_empty() {
             let member = super::nodes::find_node(&node).await?;
             super::require_online_at_request(state, &member, || {

@@ -3127,7 +3127,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes include `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. Activation without an assigned Router can return `cluster.router_required` or `route.router_required`.",
+            "description": "Conflict codes include `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. Activation without an assigned Router can return `cluster.router_required` or `route.router_required`. A change after which another node would answer clients of a Route without its public certificate returns `cluster.public_certificate`. The Operation fails with `route.certificate_unsupported` when the Router's Orbit Agent cannot present the public certificate of a Route.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3202,7 +3202,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes include `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. A Cluster in `direct` mode returns `cluster.direct_mode_active`.",
+            "description": "Conflict codes include `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. A Cluster in `direct` mode returns `cluster.direct_mode_active`. A change after which another node would answer clients of a Route without its public certificate returns `cluster.public_certificate`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3272,7 +3272,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `node.removing`, `cluster.membership_conflict`, `cluster.lan_ip_conflict`, `cluster.router_required`, `route.router_required`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`. A Cluster in `direct` mode returns `cluster.direct_mode_active`.",
+            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `node.removing`, `cluster.membership_conflict`, `cluster.lan_ip_conflict`, `cluster.router_required`, `route.router_required`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`. A Cluster in `direct` mode returns `cluster.direct_mode_active`. A change after which another node would answer clients of a Route without its public certificate returns `cluster.public_certificate`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3361,7 +3361,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `cluster.membership_missing`, `cluster.router_detach_forbidden`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`. A Cluster in `direct` mode returns `cluster.direct_mode_active`.",
+            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `cluster.membership_missing`, `cluster.router_detach_forbidden`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`. A Cluster in `direct` mode returns `cluster.direct_mode_active`. A change after which another node would answer clients of a Route without its public certificate returns `cluster.public_certificate`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3439,7 +3439,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes include `cluster.router_node_invalid`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. A Cluster in `direct` mode returns `cluster.direct_mode_active`.",
+            "description": "Conflict codes include `cluster.router_node_invalid`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. A Cluster in `direct` mode returns `cluster.direct_mode_active`. A change after which another node would answer clients of a Route without its public certificate returns `cluster.public_certificate`. The Operation fails with `route.certificate_unsupported` when the Router's Orbit Agent cannot present the public certificate of a Route.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3535,7 +3535,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes include `cluster.active_router_required` or `cluster.routes_require_router`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`.",
+            "description": "Conflict codes include `cluster.active_router_required` or `cluster.routes_require_router`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. A change after which another node would answer clients of a Route without its public certificate returns `cluster.public_certificate`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3638,7 +3638,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes include `cluster.inactive`, `cluster.direct_tld_ambiguous`, `cluster.router_node_invalid`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. The Operation fails with `cluster.direct_capability_missing` when a member's Orbit Agent lacks the direct-client capability, `route.probe_failed` when a name fails its TLS or HTTP access probe, and `cluster.direct_owner_invalid` or `cluster.direct_owner_ambiguous` when a name has no single identifiable owner.",
+            "description": "Conflict codes include `cluster.inactive`, `cluster.direct_tld_ambiguous`, `cluster.router_node_invalid`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. The Operation fails with `cluster.direct_capability_missing` when a member's Orbit Agent lacks the direct-client capability, `route.probe_failed` when a name fails its TLS or HTTP access probe, and `cluster.direct_owner_invalid` or `cluster.direct_owner_ambiguous` when a name has no single identifiable owner. A change after which another node would answer clients of a Route without its public certificate returns `cluster.public_certificate`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -32241,7 +32241,7 @@
         "tags": [
           "Routes"
         ],
-        "description": "Starts a `route.certificate_set` Operation. With `lets_encrypt`, the Hub orders a publicly trusted certificate for the one domain with a DNS-01 challenge in an authorized zone (`acme:zone:set`), and the node that answers clients presents it. The Route stays private: its publication, upstream and visitors do not change. With `orbit`, clients get a certificate from the node's own authority again. The Operation succeeds once the node proved over TLS what clients get, and a failed one puts back what they got before. Orbit renews the certificate on its own (`route.certificate_renew`).",
+        "description": "Starts a `route.certificate_set` Operation. With `lets_encrypt`, the Hub orders a publicly trusted certificate for the one domain with a DNS-01 challenge in an authorized zone (`acme:zone:set`), and the node that answers clients presents it. The Route stays private: its publication and upstream do not change, and the node answers it to WireGuard visitors only. With `orbit`, clients get a certificate from the node's own authority again. The Operation succeeds once the node proved over TLS what clients get, and a failed one puts back what they got before. Orbit renews the certificate on its own, and has every record proved that no node proved yet (`route.certificate_renew`). With `orbit` and a Cluster Router that is offline, the issuer is recorded and proved later: `served_by` in the result is null then.",
         "parameters": [
           {
             "$ref": "#/components/parameters/RouteId"
@@ -32293,7 +32293,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.certificate_unsupported` unless the Route is a private custom proxy, `acme.zone_missing` when no authorized DNS zone covers its domain, `route.extension_managed` or `route.target_conflict` for a Route that a service or role manages or that is not `active`, `route.executor_unavailable` when the serving node or the Cluster Router is offline, `cluster.router_busy`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`route.certificate_unsupported` unless the Route is a private custom proxy, `acme.zone_missing` when no authorized DNS zone covers its domain, `route.extension_managed` or `route.target_conflict` for a Route that a service or role manages or that is not `active`, `route.executor_unavailable` when the serving node is offline, or for `lets_encrypt` the Cluster Router, `cluster.router_busy`, `operation.target_busy`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -39325,7 +39325,7 @@
               "object",
               "null"
             ],
-            "description": "The publicly trusted certificate that clients of this private Route get (`route:certificate:set`), or null when the node's own authority or, for a public Route, ACME on the node issues it.",
+            "description": "The publicly trusted certificate that clients of this private Route get (`route:certificate:set`), or the way back from one until a node proved it. Null when the node's own authority or, for a public Route, ACME on the node issues it.",
             "required": [
               "issuer",
               "not_after",
@@ -39338,33 +39338,40 @@
               "issuer": {
                 "type": "string",
                 "enum": [
-                  "lets_encrypt"
+                  "lets_encrypt",
+                  "orbit"
                 ],
-                "description": "Who issued it."
+                "description": "Who issues what clients get. `orbit` shows only until a node proved that they get its own certificate again."
               },
               "not_after": {
-                "type": "string",
+                "type": [
+                  "string",
+                  "null"
+                ],
                 "format": "date-time",
-                "description": "When the certificate ends."
+                "description": "When the public certificate ends. Null with `orbit`."
               },
               "renews_at": {
-                "type": "string",
+                "type": [
+                  "string",
+                  "null"
+                ],
                 "format": "date-time",
-                "description": "When Orbit renews it, with a third of its lifetime left."
+                "description": "When Orbit renews it, with a third of its lifetime left. Null with `orbit`."
               },
               "served_by": {
                 "type": [
                   "string",
                   "null"
                 ],
-                "description": "The node that proved it to clients last, or null while it is on its way to the node that answers them."
+                "description": "The node that proved to clients what this says, or null until one did."
               },
               "error_code": {
                 "type": [
                   "string",
                   "null"
                 ],
-                "description": "Why the last attempt to renew or send it failed, or null."
+                "description": "Why the last attempt to renew, send or prove it failed, or null."
               },
               "retry_at": {
                 "type": [

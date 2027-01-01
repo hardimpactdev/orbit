@@ -264,13 +264,7 @@ async fn a_public_certificate_is_proved_without_the_fleet_root_and_by_its_leaf()
     };
     let report = check(&public, Trust::Public, Some(&public)).await.unwrap();
     assert!(report.public_certificates);
-    for (served, trust) in [
-        (&public, Trust::Either),
-        (&fleet, Trust::Either),
-        (&fleet, Trust::Fleet),
-    ] {
-        check(served, trust, None).await.unwrap();
-    }
+    check(&fleet, Trust::Fleet, None).await.unwrap();
     for (served, trust) in [(&fleet, Trust::Public), (&public, Trust::Fleet)] {
         let error = check(served, trust, None).await.unwrap_err();
         assert_eq!(error.code(), "route.probe_failed", "{error}");

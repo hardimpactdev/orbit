@@ -52,7 +52,7 @@ curl -X PUT -H "Content-Type: application/json" \
   -d '{"issuer": "lets_encrypt"}' https://hub.example/api/v1/routes/4/certificate
 ```
 
-The Route stays private. Its name still leads only to WireGuard addresses, no port opens, and its upstream and visitors stay the same. The one thing that becomes public is the name itself: Let's Encrypt, like every public authority, lists each certificate in public logs.
+The Route stays private. Its name still leads only to WireGuard addresses, no port opens and its upstream stays the same. The node that answers clients closes every connection for this site that does not come from the WireGuard network. That matters on a node with the `ingress` role, whose web ports are open to the internet. The one thing that becomes public is the name itself: Let's Encrypt, like every public authority, lists each certificate in public logs.
 
 Only a custom proxy Route can have one, and every other Route keeps its certificate from the node CA.
 
@@ -64,11 +64,11 @@ Create a token with **Zone Read** and **DNS Edit** for that one zone. The Hub re
 
 ### Who presents it
 
-The Hub orders the certificate and sends it, sealed, to the node that answers clients: the [Router](/concepts/clusters) of an active Cluster, or else the node that serves the Route. That node then opens a connection to itself, as a client would, and accepts only this certificate under a public authority. The Operation succeeds after that proof. If a step fails, clients keep the certificate they had.
+The Hub orders the certificate and sends it, sealed, to the node that answers clients: the [Router](/concepts/clusters) of an active Cluster, or else the node that serves the Route. That node then opens a connection to itself, as a client would, and accepts only this certificate under a public authority. The Operation succeeds after that proof. If a step fails, the Hub puts back what clients had and has the node prove that as well. When the node is lost halfway, [`route:show`](/api/route/show) shows `served_by` as `null`, and the Hub finishes the job as soon as the node is back.
 
 ### Renewal of public certificates
 
-The Hub renews a public certificate when a third of its lifetime is left, in an Operation of its own (`route.certificate_renew`). Clients keep the current certificate until the new one is proved. [`route:show`](/api/route/show) has the end and the renewal date in `certificate`. After a failed attempt it also has an `error_code`, and the Hub tries again after 6 hours. When the node is offline, the renewal waits until it is back.
+The Hub renews a public certificate when a third of its lifetime is left, in an Operation of its own (`route.certificate_renew`). Clients keep the current certificate until the new one is proved. [`route:show`](/api/route/show) has the end and the renewal date in `certificate`. After a failed attempt it also has an `error_code`, and the Hub tries again after 6 hours. A certificate that was issued but did not reach its node is kept and sent again, so a delivery problem orders no further certificates. When the node is offline, the renewal waits until it is back.
 
 ## Trust inside Instances
 

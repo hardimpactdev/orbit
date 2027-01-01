@@ -46,7 +46,7 @@ const CORE_TABLES: &[EncryptedTable] = &[
     EncryptedTable::new("route_edge_caches", &[Text("purge_token")]),
     EncryptedTable::new("acme_zones", &[Text("token")]),
     EncryptedTable::new("acme_accounts", &[Text("credentials")]),
-    EncryptedTable::new("route_certificates", &[Text("private_key")]),
+    EncryptedTable::new("issued_certificates", &[Text("private_key")]),
     EncryptedTable::new(
         "release_artifact_storage",
         &[Text("access_key_id"), Text("secret_access_key_ciphertext")],

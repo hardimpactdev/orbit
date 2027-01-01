@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use axum::http::{Method, StatusCode};
 use laravel::Application;
 use orbit_hub_core::acme::fake::World;
+use orbit_hub_core::presence::ConnId;
 use orbit_hub_test_support::{assert_operations_hold_none_of, online_node};
 use orbit_proto::{ActionError, pki};
 use serde_json::Value;
@@ -24,15 +25,32 @@ struct Node {
     outdated: bool,
     /// Caddy refuses a configuration with a public certificate.
     refuses: bool,
-    /// Clients do not get what Caddy took.
-    unproved: bool,
+    /// Clients go on getting this, whatever Caddy took.
+    stuck: Option<Option<String>>,
+    /// The connection ends with the next configuration: Caddy applies it, and nobody hears of it or of a later order.
+    drops: bool,
+    gone: bool,
+    /// The networks whose visitors each site answers, where it names any.
+    clients: BTreeMap<String, Value>,
 }
 
 impl Node {
     fn answer(&mut self, kind: &str, params: &Value) -> Result<Value, ActionError> {
+        if self.gone {
+            return Err(ActionError::coded("node.unreachable", "synthetic loss"));
+        }
         match kind {
             action::ROUTE_CADDY_CONVERGE => {
                 let sites = params["sites"].as_array().unwrap();
+                let named = sites.iter().filter(|site| !site["clients"].is_null());
+                self.clients = named
+                    .map(|site| {
+                        (
+                            site["domain"].as_str().unwrap().to_owned(),
+                            site["clients"].clone(),
+                        )
+                    })
+                    .collect();
                 let leaf = |site: &Value| {
                     site["certificate"]["chain"].as_str().map(|chain| {
                         let leaf = ::pem::parse_many(chain).unwrap().remove(0);
@@ -47,6 +65,10 @@ impl Node {
                     return Err(ActionError::coded("caddy.load_failed", "synthetic refusal"));
                 }
                 self.sites = sites;
+                if std::mem::take(&mut self.drops) {
+                    self.gone = true;
+                    return Err(ActionError::coded("node.unreachable", "synthetic loss"));
+                }
                 Ok(json!({"applied": "loaded"}))
             }
             action::CLUSTER_ROUTER_PROBE => {
@@ -57,14 +79,14 @@ impl Node {
                 for probe in &probes {
                     assert_eq!(probe.address, "10.44.0.9:443");
                     let presents = self.sites.get(&probe.domain).cloned().flatten();
+                    let presents = self.stuck.clone().unwrap_or(presents);
                     let proved = match probe.trust {
                         Trust::Public => {
                             probe.leaf_sha256.is_some() && probe.leaf_sha256 == presents
                         }
                         Trust::Fleet => presents.is_none(),
-                        Trust::Either => false,
                     };
-                    if !proved || self.unproved {
+                    if !proved {
                         return Err(ActionError::coded("route.probe_failed", "synthetic proof"));
                     }
                 }
@@ -133,7 +155,7 @@ impl Fixture {
 
     async fn leaf(&self) -> String {
         let stored = certificates::get(self.route).await.unwrap();
-        stored.unwrap().leaf_sha256
+        stored.unwrap().certificate.leaf_sha256
     }
 }
 
@@ -242,7 +264,7 @@ fn a_private_route_gets_a_public_certificate_and_gives_it_back() {
         assert!(wire.into_iter().all(|order| !order.contains("PRIVATE KEY")));
         assert_operations_hold_none_of(&[TOKEN, "PRIVATE KEY", "BEGIN CERTIFICATE"]).await;
         for column in [
-            "SELECT private_key FROM route_certificates",
+            "SELECT private_key FROM issued_certificates",
             "SELECT token FROM acme_zones",
         ] {
             let stored: String = db::sql(column).unwrap().scalar().await.unwrap().unwrap();
@@ -341,12 +363,12 @@ fn a_failed_attempt_leaves_the_node_with_what_it_had() {
             "caddy.load_failed"
         );
         f.node().refuses = false;
-        f.node().unproved = true;
+        f.node().stuck = Some(None);
         assert_eq!(
             f.set("lets_encrypt").await["error_code"],
             "route.probe_failed"
         );
-        f.node().unproved = false;
+        f.node().stuck = None;
         assert_eq!(f.presents(), None);
         assert_eq!(f.shown().await["certificate"], Value::Null);
         assert_operations_hold_none_of(&[TOKEN, "PRIVATE KEY"]).await;
@@ -357,7 +379,8 @@ fn a_failed_attempt_leaves_the_node_with_what_it_had() {
         assert_eq!(f.world.inner().issued, 1);
 
         // Giving it back can fail as well, and then clients go on getting it.
-        f.node().unproved = true;
+        let now = f.presents();
+        f.node().stuck = Some(now);
         assert_eq!(f.set("orbit").await["error_code"], "route.probe_failed");
         assert_eq!(f.presents(), Some(f.leaf().await));
         assert_eq!(f.shown().await["certificate"]["served_by"], "edge");
@@ -379,11 +402,17 @@ async fn until(f: &Fixture, done: impl Fn(&Value) -> bool) -> Value {
 /// Has the timer see the stored certificate with `days` of its 90 left and no wait after a failure.
 async fn age(f: &Fixture, days: i64) {
     let now = Utc::now();
-    db::sql("UPDATE route_certificates SET not_before = ?2, not_after = ?3, retry_at = NULL WHERE route_id = ?1")
+    db::sql("UPDATE issued_certificates SET not_before = ?2, not_after = ?3 WHERE leaf_sha256 = (SELECT leaf_sha256 FROM route_certificates WHERE route_id = ?1)")
         .unwrap()
         .bind(f.route)
         .bind(db::ts(now - TimeDelta::days(90 - days)))
         .bind(db::ts(now + TimeDelta::days(days)))
+        .update()
+        .await
+        .unwrap();
+    db::sql("UPDATE route_certificates SET retry_at = NULL WHERE route_id = ?1")
+        .unwrap()
+        .bind(f.route)
         .update()
         .await
         .unwrap();
@@ -410,13 +439,22 @@ fn the_hub_renews_on_its_own_and_a_failed_renewal_keeps_the_certificate() {
         f.world.inner().refuses_proofs = false;
 
         // The node does not take the new one: the first comes back, also in the records.
-        f.node().unproved = true;
+        let now = f.presents();
+        f.node().stuck = Some(now);
         age(&f, 28).await;
         let shown = until(&f, |shown| shown["error_code"] == "route.probe_failed").await;
         assert_eq!(shown["served_by"], "edge");
         assert_eq!(f.leaf().await, first);
         assert_eq!(f.presents().as_deref(), Some(&*first));
-        f.node().unproved = false;
+        assert_eq!(f.world.inner().issued, 2);
+        let kept = certificates::issued(f.route).await.unwrap();
+        assert_eq!(
+            kept.len(),
+            2,
+            "the renewal is kept beside the one that serves"
+        );
+        assert_eq!(kept[1].leaf_sha256, first);
+        f.node().stuck = None;
 
         age(&f, 27).await;
         let renewed = until(&f, |shown| {
@@ -429,8 +467,11 @@ fn the_hub_renews_on_its_own_and_a_failed_renewal_keeps_the_certificate() {
         .await;
         assert_eq!(renewed["issuer"], "lets_encrypt");
         let second = f.leaf().await;
-        assert_ne!(second, first);
+        assert_eq!(second, kept[0].leaf_sha256);
         assert_eq!(f.presents(), Some(second));
+        // The one that failed to get there is the one that did: nobody ordered a third.
+        assert_eq!(f.world.inner().issued, 2);
+        assert_eq!(certificates::issued(f.route).await.unwrap().len(), 1);
         let kinds =
             db::sql("SELECT COUNT(*) FROM operations WHERE kind = 'route.certificate_renew'");
         let renewals: i64 = kinds.unwrap().scalar().await.unwrap().unwrap();
@@ -489,44 +530,245 @@ async fn the_timer_renews_with_a_third_left_and_follows_the_answering_node(
     _app: laravel::Application,
 ) {
     let now = Utc::now();
-    let stored = |left: i64, served_by: Option<&str>, retry: Option<i64>| {
-        let key = db::encrypt("K".to_owned());
-        let served_by = served_by.map(str::to_owned);
-        async move {
-            Stored {
-                route_id: 1,
-                hostname: "tool.example.com".into(),
-                enabled: true,
-                chain: "C".into(),
-                key: key.await.unwrap(),
-                leaf_sha256: "L".into(),
-                not_before: now - TimeDelta::days(90 - left),
-                not_after: now + TimeDelta::days(left),
-                served_by,
-                error_code: None,
-                retry_at: retry.map(|hours| now + TimeDelta::hours(hours)),
+    let key = db::encrypt("K".to_owned()).await.unwrap();
+    let stored = |left: i64, served_by: Option<&str>, retry: Option<i64>| Stored {
+        route_id: 1,
+        enabled: true,
+        certificate: Certificate {
+            leaf_sha256: "L".into(),
+            hostname: DOMAIN.into(),
+            chain: "C".into(),
+            key: key.clone(),
+            not_before: now - TimeDelta::days(90 - left),
+            not_after: now + TimeDelta::days(left),
+        },
+        served_by: served_by.map(str::to_owned),
+        retry_at: retry.map(|hours| now + TimeDelta::hours(hours)),
+    };
+    let edge = Some("edge");
+    let at = |node: &str| Answering::Node(node.to_owned());
+    let connection = |id| Connection::Nats(ConnId::new("test", id));
+    let (one, two) = (connection(1), connection(2));
+    let ask = |stored: &Stored, node: &str| due(stored, &at(node), now, Some(&one), Some(&one));
+    let fresh = stored(80, edge, None);
+    assert_eq!(ask(&fresh, "edge"), Due::At(now + TimeDelta::days(50)));
+    assert_eq!(ask(&stored(30, edge, None), "edge"), Due::Now);
+    // Another node answers clients now, or nobody proved it yet.
+    assert_eq!(ask(&fresh, "router"), Due::Now);
+    assert_eq!(ask(&stored(80, None, None), "edge"), Due::Now);
+    // A failed attempt waits, a node without a connection is waited for, and a Cluster change goes first.
+    let (failed, unproved) = (stored(20, edge, Some(6)), stored(80, None, Some(6)));
+    let later = Due::At(now + TimeDelta::hours(6));
+    assert_eq!(ask(&failed, "edge"), later);
+    assert_eq!(ask(&unproved, "edge"), later);
+    for stored in [&failed, &unproved] {
+        let waits = due(stored, &at("edge"), now, None, Some(&one));
+        assert_eq!(waits, Due::WhenOnline);
+    }
+    for unknown in [Answering::Changing, Answering::Nobody] {
+        let busy = due(&fresh, &unknown, now, Some(&one), None);
+        assert_eq!(busy, Due::At(now + SOON));
+    }
+    // A node that is there over another connection proves at once. The authority is not asked sooner for that.
+    assert_eq!(
+        due(&unproved, &at("edge"), now, Some(&two), Some(&one)),
+        Due::Now
+    );
+    assert_eq!(
+        due(&failed, &at("edge"), now, Some(&two), Some(&one)),
+        later
+    );
+    // The way back to the node's own authority is followed until it is proved, and no longer.
+    let own = |served_by| Stored {
+        enabled: false,
+        ..stored(80, served_by, None)
+    };
+    assert_eq!(ask(&own(None), "edge"), Due::Now);
+    assert_eq!(ask(&own(edge), "edge"), Due::Never);
+    assert_eq!(ask(&own(edge), "router"), Due::Never);
+}
+
+/// An ingress answers the whole internet on its web ports, and a trusted certificate makes a private name there look public.
+#[test]
+fn a_public_certificate_keeps_everyone_outside_wireguard_out() {
+    with_route(async |f| {
+        f.authorize().await;
+        assert_eq!(f.set("lets_encrypt").await["status"], "succeeded");
+        let wireguard = crate::access::WireGuardNetwork::configured().cidr();
+        let only = BTreeMap::from([(DOMAIN.to_owned(), json!([wireguard]))]);
+        assert_eq!(f.node().clients, only);
+        // Another converge of the node keeps it, and no other Route gets such a rule.
+        let body = json!({"node": "edge"});
+        let (_, reply) = call(
+            &f.state,
+            Method::POST,
+            "/api/v1/routes/converge",
+            Some(body),
+        )
+        .await;
+        let done = finished(&f.state, reply["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(f.node().clients, only);
+        assert_eq!(f.set("orbit").await["status"], "succeeded");
+        assert_eq!(f.node().clients, BTreeMap::new());
+    });
+}
+
+#[test]
+fn a_reset_is_refused_for_a_route_that_can_have_no_public_certificate() {
+    with_route(async |f| {
+        let open = proxy("www.example.com", "public").await;
+        let instance =
+            orbit_hub_test_support::instance_on("edge", "shop", "laravel-app", "active").await;
+        let new = rdb::NewRoute {
+            domain: "shop.orbit".into(),
+            publication: "private".into(),
+            node: "edge".into(),
+            instance_id: Some(instance),
+            web_root: None,
+            upstream: None,
+        };
+        let app = rdb::insert(&new, Utc::now()).await.unwrap().unwrap();
+        rdb::set_status(app, "active", Utc::now()).await.unwrap();
+        let before = crate::api::tests::operation_count().await;
+        for route in [open, app] {
+            for issuer in ["orbit", "lets_encrypt"] {
+                let path = format!("/api/v1/routes/{route}/certificate");
+                let code = f
+                    .refused(Method::PUT, &path, json!({"issuer": issuer}))
+                    .await;
+                assert_eq!(code, UNSUPPORTED, "{route} {issuer}");
             }
         }
-    };
-    let up = |_: &str| true;
-    let edge = Some("edge");
-    let fresh = stored(80, edge, None).await;
-    assert_eq!(
-        due(&fresh, edge, now, up),
-        Due::At(now + TimeDelta::days(50))
-    );
-    assert_eq!(due(&stored(30, edge, None).await, edge, now, up), Due::Now);
-    // Another node answers clients now, or nobody proved it yet.
-    assert_eq!(due(&fresh, Some("router"), now, up), Due::Now);
-    assert_eq!(due(&stored(80, None, None).await, edge, now, up), Due::Now);
-    // A failed attempt waits, an offline node is waited for, and a Cluster change goes first.
-    assert_eq!(
-        due(&stored(20, edge, Some(6)).await, edge, now, up),
-        Due::At(now + TimeDelta::hours(6))
-    );
-    assert_eq!(
-        due(&stored(20, edge, None).await, edge, now, |_| false),
-        Due::WhenOnline("edge".into())
-    );
-    assert_eq!(due(&fresh, None, now, up), Due::At(now + BUSY));
+        assert_eq!(crate::api::tests::operation_count().await, before);
+        assert!(f.agent.runs().is_empty());
+        // A private proxy takes a reset at any time and without a zone, and its node proves it.
+        let done = f.set("orbit").await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(f.orders(action::CLUSTER_ROUTER_PROBE) > 0);
+        assert_eq!(f.presents(), None);
+    });
+}
+
+/// Loses the connection in the middle of `issuer`, right after the node's Caddy applied it, and waits until the Hub gave up over
+/// that one. Answers what the Route showed.
+async fn lose_during(f: &Fixture, issuer: &str) -> Value {
+    f.node().drops = true;
+    assert_eq!(f.set(issuer).await["status"], "failed");
+    let shown = until(f, |shown| !shown["retry_at"].is_null()).await;
+    assert_eq!(shown["served_by"], Value::Null, "{shown}");
+    shown
+}
+
+/// Brings the node back over another connection. With `noticed` it was offline for the Hub. Otherwise it is back within the grace
+/// of a disconnect, and was online all along.
+async fn reconnect(f: &Fixture, noticed: bool) {
+    let (before, after) = (ConnId::new("test", 1), ConnId::new("test", 2));
+    if noticed {
+        crate::presence::test_go_offline(&f.state, "edge", Utc::now()).await;
+    } else {
+        crate::presence::test_disconnect(&f.state, "edge", &before);
+    }
+    f.node().gone = false;
+    crate::presence::test_connect(&f.state, "edge", after, Utc::now()).await;
+}
+
+/// Waits until the node presents `leaf`.
+async fn presented(f: &Fixture, leaf: Option<&str>) {
+    for _ in 0..200 {
+        if f.presents().as_deref() == leaf {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the node presents {:?}, not {leaf:?}", f.presents());
+}
+
+#[test]
+fn a_connection_lost_during_a_reset_is_made_good_when_the_node_is_back() {
+    for noticed in [true, false] {
+        with_route(async |f| {
+            f.authorize().await;
+            assert_eq!(f.set("lets_encrypt").await["status"], "succeeded");
+            let leaf = f.leaf().await;
+            let timer = laravel::task::spawn(run((*f.state).clone()));
+            // Caddy took the reset, and the way back never arrived. The Hub does not claim otherwise meanwhile.
+            let between = lose_during(&f, "orbit").await;
+            assert_eq!(between["issuer"], "lets_encrypt");
+            assert_eq!(f.presents(), None);
+            reconnect(&f, noticed).await;
+            presented(&f, Some(&leaf)).await;
+            let shown = until(&f, |shown| shown["served_by"] == "edge").await;
+            assert_eq!(shown["error_code"], Value::Null);
+            assert_eq!(f.world.inner().issued, 1);
+            timer.abort();
+        });
+    }
+}
+
+#[test]
+fn a_connection_lost_during_an_activation_leaves_no_public_certificate_behind() {
+    for noticed in [true, false] {
+        with_route(async |f| {
+            f.authorize().await;
+            let timer = laravel::task::spawn(run((*f.state).clone()));
+            // The Route is on its node's own certificate by the records, and nobody proved that yet.
+            let between = lose_during(&f, "lets_encrypt").await;
+            assert_eq!(between["issuer"], "orbit", "{between}");
+            assert!(f.presents().is_some());
+            reconnect(&f, noticed).await;
+            presented(&f, None).await;
+            assert_eq!(until(&f, Value::is_null).await, Value::Null);
+            timer.abort();
+        });
+    }
+}
+
+/// The CA of a node is from before the Route and permits no name outside the fleet's suffix. Without a new one, no client would
+/// accept what the node presents after a reset.
+#[test]
+fn a_reset_has_the_node_ca_cover_the_name_first() {
+    with_route(async |f| {
+        orbit_hub_core::pki::generate(true).await.unwrap();
+        db::sql("UPDATE routes SET status = 'pending' WHERE id = ?1")
+            .unwrap()
+            .bind(f.route)
+            .update()
+            .await
+            .unwrap();
+        orbit_hub_core::pki::for_node("edge", "orbit")
+            .await
+            .unwrap();
+        rdb::set_status(f.route, "active", Utc::now())
+            .await
+            .unwrap();
+        let names = async || db::pki::intermediate("edge").await.unwrap().unwrap().domain;
+        assert_eq!(names().await, "orbit");
+        f.authorize().await;
+        assert_eq!(f.set("lets_encrypt").await["status"], "succeeded");
+        assert_eq!(names().await, "orbit");
+
+        let before = f.agent.runs().len();
+        assert_eq!(f.set("orbit").await["status"], "succeeded");
+        assert_eq!(names().await, format!("orbit,{DOMAIN}"));
+        let runs = f.agent.runs().split_off(before);
+        let kinds: Vec<_> = runs.iter().map(|run| &*run.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                action::PKI_RENEW,
+                action::ROUTE_CADDY_CONVERGE,
+                action::CLUSTER_ROUTER_PROBE
+            ]
+        );
+        // The next reset finds it covered.
+        let before = f.agent.runs().len();
+        assert_eq!(f.set("orbit").await["status"], "succeeded");
+        assert!(
+            f.agent.runs()[before..]
+                .iter()
+                .all(|run| run.kind != action::PKI_RENEW)
+        );
+        assert_operations_hold_none_of(&["PRIVATE KEY"]).await;
+    });
 }

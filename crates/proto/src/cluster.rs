@@ -209,8 +209,6 @@ pub enum Trust {
     Fleet,
     /// The public authorities that browsers trust, and never the Fleet Root CA.
     Public,
-    /// Either: a site that is to present a public certificate, while the node that answers for it changes.
-    Either,
 }
 
 impl Trust {
