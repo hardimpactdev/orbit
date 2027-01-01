@@ -258,7 +258,7 @@ struct Workflow {
     /// True when the active conflict round started from an already-approved published head.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     conflict_prior_approved: bool,
-    /// Keep the published description through every repair of an approved head's CI or merge conflict.
+    /// Keep the published description through maintenance (CI fix or conflict repair) of an already-Ready pull request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     preserve_pr_body: bool,
     /// True once a candidate in the active conflict round passed `tasks.check` (proving `merge_round` ancestry),
@@ -2298,7 +2298,8 @@ pub(crate) async fn begin_merge_round(
     next.review.guidance = guidance;
     next.merge_round = Some(round);
     next.conflict_prior_approved = prior_approved;
-    next.preserve_pr_body = prior_approved || current.preserve_pr_body;
+    let approved_ready = prior_approved && draft.as_ref().is_none_or(|d| d.ready);
+    next.preserve_pr_body = approved_ready || current.preserve_pr_body;
     next.conflict_implementer = Some(implementer);
     next.review.restore = draft.map(|draft| draft.head);
     next.interactive = current.interactive;
@@ -4196,6 +4197,7 @@ fn format_findings(findings: &[Finding], history: Option<&History>) -> String {
             );
         }
         if let Some(evidence) = history.and_then(|h| h.still_blocking_evidence(finding.id?)) {
+            let evidence = orbit_redact::redact_credentials(evidence);
             let _ = writeln!(list, "  Latest review (still_blocking): {evidence}");
         }
     }

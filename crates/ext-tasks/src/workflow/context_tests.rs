@@ -119,9 +119,14 @@ fn latest_blocking_evidence_reaches_only_the_implementer_and_redacted_stop_messa
     let prompt = findings_prompt(&sha(2), history.open(&repair), &history);
     assert!(!prompt.contains("Totals are wrong."));
     assert_eq!(prompt.matches("Latest review").count(), 1);
-    assert!(prompt.contains(&format!(
-        "  Resolved when: Empty carts crash. no longer happens.\n  Latest review (still_blocking): {evidence}\n- F3 [regression]"
-    )), "{prompt}");
+    assert!(
+        prompt.contains(
+            "  Resolved when: Empty carts crash. no longer happens.\n  Latest review (still_blocking): Cart::load still panics at src/cart.rs:57."
+        ),
+        "{prompt}"
+    );
+    assert!(prompt.contains("[REDACTED]\n- F3 [regression]"), "{prompt}");
+    assert!(!prompt.contains("synthetic-value"), "{prompt}");
     let reviewer = unresolved_of(&history);
     assert!(reviewer.contains("Empty carts crash.") && reviewer.contains("Coupons are ignored."));
     assert!(!reviewer.contains("Cart::load"));
@@ -134,7 +139,13 @@ fn latest_blocking_evidence_reaches_only_the_implementer_and_redacted_stop_messa
         assert!(!message.contains("synthetic-value"));
     }
     history.begin_loop();
-    assert!(findings_prompt(&sha(2), history.open(&repair), &history).contains(evidence));
+    let restarted = findings_prompt(&sha(2), history.open(&repair), &history);
+    assert!(
+        restarted
+            .contains("Latest review (still_blocking): Cart::load still panics at src/cart.rs:57."),
+        "{restarted}"
+    );
+    assert!(!restarted.contains("synthetic-value"), "{restarted}");
 
     let mut latest = blocked(
         &sha(3),

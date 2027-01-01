@@ -61,7 +61,7 @@
       "  else blocking findings with CI pending or green",
       "    G->>I: Return findings immediately · keep the pull request in draft",
       "    %%> - Ignore later CI for the rejected head.",
-      "    %%> - Every repair request lists each open finding ID with its condition and any still_blocking evidence from the latest review. Only the implementer and the stop message get that evidence. The implementer answers each one with what changed and the evidence that its condition holds. A new reviewer still decides each on its own evidence.",
+      "    %%> - Every repair request lists each open finding ID with its condition and any still_blocking evidence from the latest review, with credentials redacted. Only the implementer and the stop message get that evidence. The implementer answers each one with what changed and the evidence that its condition holds. A new reviewer still decides each on its own evidence.",
       "    %%> - Every repair request with findings also asks the implementer to reproduce each behavioral finding with a failing test before it edits production code, and to confirm that the test passes after the fix.",
       "    %%> - The repair prompt goes by how the reviews went. A first review with five or more blockers asks the implementer to group them by shared root invariant before it patches. After a repair that did not pass, it asks for the acceptance criteria again and for each original case tested with its neighbors, or for a question when the brief is ambiguous",
       "  else CI already red or turns red after approval",
