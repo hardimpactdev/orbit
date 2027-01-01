@@ -74,13 +74,13 @@ impl Host {
 struct Guest(Arc<Host>);
 
 impl GuestPages for Guest {
-    fn promote(&mut self, pages: &[u64]) -> bool {
+    fn promote(&mut self, pages: &[u64]) -> Vec<u64> {
         self.0
             .promoted
             .lock()
             .expect("promoted")
             .extend_from_slice(pages);
-        true
+        pages.to_vec()
     }
     fn give_back(&mut self) {
         self.0.promoted.lock().expect("promoted").clear();
@@ -530,9 +530,6 @@ impl conn_panel_browser::handover_observer::ObservedPage for HostPage {
     fn is_open(&self) -> bool {
         !self.1.closed.lock().expect("closed").contains(&self.0)
     }
-    fn confirm(&self) -> bool {
-        true
-    }
     fn finalize(&self, _nonce: u64) -> Result<(), String> {
         Ok(())
     }
@@ -688,29 +685,4 @@ fn a_lost_cutover_gives_every_page_back() {
     assert!(left.promoted_pages().is_empty() && left.observed_pages().is_empty());
     assert!(give_back(&dir, &OldCopy(Arc::clone(&host)), NONCE, POLL));
     assert_eq!(controllers(&host), ["old"; 3]);
-}
-
-/// GO came while the new copy had no session yet: with pages to take over it cannot commit.
-#[test]
-fn a_commit_without_a_connection_to_the_host_is_refused() {
-    let (_temp, dir) = channel();
-    write_message(&dir, GO, &go_with_pages(&[1])).expect("go");
-    for session in [None, Some(Arc::new(Mutex::new(None)))] {
-        assert_eq!(
-            guest_commit(&dir, &mut SessionPages(session)),
-            CommitStep::Refused
-        );
-        assert!(read_file(&dir, DONE).is_none());
-        assert_eq!(
-            read_outcome(&dir).map(|outcome| outcome.kind),
-            Some(OutcomeKind::Cancel)
-        );
-        let _ = std::fs::remove_file(dir.join(OUTCOME));
-    }
-    // Without a live page there is nothing to take over.
-    write_message(&dir, GO, &go_with_pages(&[])).expect("go");
-    assert_eq!(
-        guest_commit(&dir, &mut SessionPages(None)),
-        CommitStep::Done
-    );
 }

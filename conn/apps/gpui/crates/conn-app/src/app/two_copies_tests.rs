@@ -38,6 +38,8 @@ const NEW: usize = 1;
 /// How long a step may take. Nothing waits for it: a step ends when it is done.
 const LIMIT: Duration = Duration::from_secs(30);
 const STEP: Duration = Duration::from_secs(5);
+/// How long a browser host that stalls answers nothing.
+const STALL: Duration = Duration::from_secs(11);
 
 /// What both copies share: the state folder, the browser host, and what a test does to them.
 #[derive(Clone)]
@@ -509,11 +511,12 @@ fn two_copies_hand_a_window_and_its_text_over(cx: &mut TestAppContext) {
     assert_eq!(stage.host.pages(), 1, "no page was made again");
 }
 
-/// The browser host does not answer the new copy: its pages are not gone, so nothing changes over.
-/// Once it answers, though late, the update goes through.
+/// The new copy cannot ask the browser host, or loses its connection once it is READY: the pages
+/// are not gone, so nothing changes over. Once the host answers, though late, the update goes
+/// through.
 #[gpui_kit::test]
 fn a_browser_host_that_cannot_be_asked_costs_no_page(cx: &mut TestAppContext) {
-    for busy in [usize::MAX, 3] {
+    for (busy, evicted) in [(usize::MAX, false), (3, false), (0, true)] {
         let temp = tempfile::tempdir().expect("tempdir");
         let stage = Stage {
             busy,
@@ -526,6 +529,9 @@ fn a_browser_host_that_cannot_be_asked_costs_no_page(cx: &mut TestAppContext) {
         let channel = old.prewarm();
         let new = launch(&stage, &channel, |_| {}, |new| new.pages().len());
         old.ready();
+        if evicted {
+            stage.host.evict(NEW);
+        }
         old.click();
         let mut done = false;
         let took_over = old.finish(|old| {
@@ -534,7 +540,7 @@ fn a_browser_host_that_cannot_be_asked_costs_no_page(cx: &mut TestAppContext) {
                 old.press(&group);
             }
         });
-        let answers = busy != usize::MAX;
+        let answers = busy != usize::MAX && !evicted;
         assert_eq!(took_over, answers);
         assert_eq!(new.join().expect("the new copy"), answers.then_some(1));
         let owner = if answers { NEW } else { OLD };
@@ -793,7 +799,8 @@ fn keys_typed_before_the_update_gives_up_come_back(cx: &mut TestAppContext) {
 }
 
 /// A page cannot be promoted, and the user goes on typing while the new copy leaves and the pages
-/// come back: every key arrives once and in order, from before, during and after.
+/// come back: every key arrives once and in order, from before, during and after. The host may take
+/// longer to answer than anything waits for it: meanwhile the windows work, and then so do the pages.
 #[gpui_kit::test]
 fn keys_typed_while_the_pages_come_back_keep_their_order(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -811,7 +818,7 @@ fn keys_typed_while_the_pages_come_back_keep_their_order(cx: &mut TestAppContext
     let new = launch(&stage, &channel, |_| {}, |_| ());
     old.ready();
     old.click();
-    let (mut leaving, mut held) = (0, 0);
+    let (mut leaving, mut held, mut worked) = (0, None, false);
     let took_over = old.finish(|old| {
         old.press(&typing);
         if cutover::outcome_exists(&channel) && leaving == 0 {
@@ -823,14 +830,19 @@ fn keys_typed_while_the_pages_come_back_keep_their_order(cx: &mut TestAppContext
             stage.may_exit.store(true, Ordering::Release);
         }
         if stage.exited.load(Ordering::Acquire) {
-            held += 1;
-            if held == 8 {
+            let since = *held.get_or_insert_with(Instant::now);
+            if since.elapsed() > STALL {
                 stage.host.hold_control(false);
+            } else if since.elapsed() > STALL / 2 && !worked {
+                // Giving a frozen page the focus waits for nothing, and it has it afterwards.
+                old.focus(&other);
+                worked = since.elapsed() < STALL && !handover::handed_over();
             }
         }
     });
     assert!(!took_over);
-    assert!(leaving > 0 && held >= 8, "typed through all of it");
+    assert!(leaving > 0 && held.is_some(), "typed through all of it");
+    assert!(worked, "the windows did not wait for the host");
     old.press(&typing);
     old.turn();
     assert_eq!(
@@ -840,6 +852,7 @@ fn keys_typed_while_the_pages_come_back_keep_their_order(cx: &mut TestAppContext
     );
     assert_eq!(stage.host.controller(page), Some(OLD));
     assert_eq!(stage.host.controller(refused), Some(OLD));
+    assert_eq!(stage.host.focused(refused), Some(true));
     assert_eq!(new.join().expect("the new copy"), None);
 }
 

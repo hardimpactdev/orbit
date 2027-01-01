@@ -22,7 +22,7 @@ use crate::handover::cutover::{
     OutgoingEnd, PagePlace, SharedSession,
 };
 use crate::handover::prewarm::{self, RetireReason};
-use crate::handover::{self, Blocking as _, Go, LeftBehind, Ready, Started};
+use crate::handover::{self, Blocking as _, Go, Ready, Started};
 use crate::session_state::SessionState;
 use crate::update_check::WarmCheck;
 
@@ -31,9 +31,6 @@ const PREWARM_POLL: Duration = Duration::from_millis(100);
 
 /// How often the new copy reads the visible pages' Observer frames.
 const OBSERVER_PAINT_POLL: Duration = Duration::from_millis(33);
-
-/// How long the new copy tries to deliver the last keys before it goes on without them.
-const LAST_KEYS_LIMIT: Duration = Duration::from_secs(3);
 
 /// How long the new copy waits before it asks a browser host again that did not answer.
 const OBSERVER_RETRY: Duration = Duration::from_millis(250);
@@ -102,9 +99,9 @@ pub(super) struct HandoverSlot {
     observer_no_host: bool,
     /// The running browser host is of another version ([`handover::Ready::observer_other_build`]).
     observer_other_build: bool,
-    /// The pages this copy won, and the channel their input comes through until the old process is
+    /// The channel that input comes through for the pages this copy won, until the old process is
     /// gone.
-    taking: Option<Taking>,
+    input_from: Option<PathBuf>,
     /// The new copy won `outcome.json`.
     won: bool,
     /// The outgoing app's panel window that had the keyboard at GO.
@@ -133,13 +130,6 @@ pub(super) struct HandoverSlot {
     /// How many handovers started (tests).
     #[cfg(test)]
     pub(super) starts: usize,
-}
-
-/// What the new copy takes over once the old process is gone.
-#[derive(Clone)]
-struct Taking {
-    dir: PathBuf,
-    pages: Vec<u64>,
 }
 
 /// A pre-warmed guest of the installed update, as the outgoing app tracks it.
@@ -759,9 +749,9 @@ impl ConnMacApp {
         self.preview_host.detach_all()
     }
 
-    /// The handover was called off, and its pages and keys are back ([`cutover::give_back`]): this
-    /// app takes clicks and writes again (what changed while it had handed over, too), and stays.
-    pub(crate) fn fail_handover(&mut self, cx: &mut Context<'_, Self>) {
+    /// The handover was called off: this app takes clicks and writes again (what changed while it
+    /// had handed over, too), and stays.
+    fn go_on(&mut self, cx: &mut Context<'_, Self>) {
         handover::take_clicks_again();
         handover::set_handed_over(false);
         // Agents may call again, and the tabs register again under the records they had.
@@ -769,6 +759,12 @@ impl ConnMacApp {
         self.preview_detached_for_handover = false;
         self.sync_preview_host(cx);
         self.flush_all_state_now(None, cx);
+    }
+
+    /// The handover was called off, and its pages and keys are back ([`cutover::give_back`]):
+    /// another one may start.
+    pub(crate) fn fail_handover(&mut self, cx: &mut Context<'_, Self>) {
+        self.go_on(cx);
         self.handover.outgoing_lock = None;
         self.handover.channel = None;
         self.handover.state = HandoverUiState::Failed;
@@ -1455,7 +1451,7 @@ impl ConnMacApp {
                     waited.as_millis(),
                     handover::window_state(window),
                 ));
-                app.commit_go(&go, dir, cx);
+                app.commit_go(dir, cx);
             });
         }));
     }
@@ -1505,7 +1501,8 @@ impl ConnMacApp {
                     .run_blocking(move || ObserverSession::open(browser, host.to_web(), &pages))
                     .await;
                 match opened {
-                    Err(why) if why.may_answer_later() && handover::waiting() => {
+                    // The host was busy, starting or leaving. It may answer the next time.
+                    Err(why @ ObserverFallback::Failed(_)) if handover::waiting() => {
                         if asked == 0 {
                             handover::note(format_args!("observer waits reason={why:?}"));
                         }
@@ -1847,12 +1844,7 @@ impl ConnMacApp {
                         app.reload_persisted_state(window, cx);
                         app.take_file_windows(offer.as_ref(), cx);
                     }
-                    let pages = go.as_ref().map(Go::page_ids);
-                    let pages = pages.or_else(|| offer.as_ref().map(Offer::page_ids));
-                    app.handover.taking = Some(Taking {
-                        dir: dir.clone(),
-                        pages: pages.unwrap_or_default(),
-                    });
+                    app.handover.input_from = Some(dir.clone());
                     app.take_over(go.as_ref(), window, cx);
                     app.start_exclusive(cx);
                 }
@@ -1928,8 +1920,7 @@ impl ConnMacApp {
     /// makes this copy the one that writes state and takes input; it then waits for the old process
     /// to exit before it starts what one process at a time may hold. Losing (or a refused commit)
     /// quits, detaching, without ever taking input.
-    pub(super) fn commit_go(&mut self, go: &Go, dir: &Path, cx: &mut Context<'_, Self>) {
-        let pages = go.page_ids();
+    pub(super) fn commit_go(&mut self, dir: &Path, cx: &mut Context<'_, Self>) {
         let executor = cx.background_executor().clone();
         let dir = dir.to_owned();
         // Opened now, while the folder surely exists, so a cleaner removing it later cannot
@@ -1989,10 +1980,7 @@ impl ConnMacApp {
             handover::note("cutover outcome=cutover_complete");
             let enabled = this.update(cx, |app, cx| {
                 app.handover.won = true;
-                app.handover.taking = Some(Taking {
-                    dir: dir.clone(),
-                    pages,
-                });
+                app.handover.input_from = Some(dir.clone());
                 handover::mark_taken_over();
                 handover::take_clicks_again();
                 app.save_handed_over_groups(cx);
@@ -2343,7 +2331,7 @@ impl ConnMacApp {
             });
         self.handover.observer_task = None;
         self.handover.observed.clear();
-        let taking = self.handover.taking.take();
+        let input_from = self.handover.input_from.take();
         let Some(session) = self.handover.observer.take() else {
             // Without a session this copy won no page, so nothing was captured for one.
             handover_queue::give_up();
@@ -2356,7 +2344,7 @@ impl ConnMacApp {
             let Some(mut session) = taken else {
                 return true;
             };
-            let delivered = taking.is_none_or(|taking| deliver_last_keys(&taking, &mut session));
+            let delivered = input_from.is_none_or(|dir| deliver_last_keys(&dir, &mut session));
             session.finalize(nonce);
             session.publish_promoted_views();
             delivered
@@ -2606,14 +2594,21 @@ pub(super) async fn hand_over_ready(
                 }
             });
             let (pages, may_signal) = (attempt.pages, attempt.may_signal);
+            let guest_dir = dir.clone();
+            let gone = executor
+                .run_blocking(move || {
+                    if retire_guest {
+                        cutover::retire_guest(&guest_dir, started, may_signal, handover::POLL)
+                    } else {
+                        handover::lock_free(&guest_dir, handover::INCOMING_LOCK)
+                    }
+                })
+                .await;
+            // The windows work again now. Their pages do once the host answers, and keys go on
+            // being queued for them until then.
+            let _ = this.update(cx, |app, cx| app.go_on(cx));
             executor
                 .run_blocking(move || {
-                    // Keys go on being queued, in both copies, until the pages are back.
-                    let gone = if retire_guest {
-                        cutover::retire_guest(&dir, started, may_signal, handover::POLL)
-                    } else {
-                        handover::lock_free(&dir, handover::INCOMING_LOCK)
-                    };
                     let delivered =
                         cutover::give_back(&dir, &pages, handover_nonce, handover::POLL);
                     if gone && delivered {
@@ -2671,12 +2666,9 @@ async fn try_hand_over(
     }
     gate(cx)?;
     let prepared = this.update_in(cx, |app, window, cx| {
-        let live = app.live_page_count(cx);
-        if let Some(why) = ready.leaves_behind(live) {
-            handover::note(format_args!("abort reason={why:?} pages={live}"));
-            return Err(Off::Cancelled(
-                (why == LeftBehind::OtherBrowser).then_some(Say::OtherBrowser),
-            ));
+        if ready.observer_other_build == Some(true) && app.live_page_count(cx) > 0 {
+            handover::note("abort reason=other_browser sealed=false");
+            return Err(Off::Cancelled(Some(Say::OtherBrowser)));
         }
         app.prepare_go(dir, window, cx).map_err(|why| match why {
             NotPrepared::NotSaved if auto.is_some() => {
@@ -2765,31 +2757,20 @@ fn observer_host() -> Arc<dyn observer::ObserverHost> {
 
 /// The old process is gone, and this copy has its pages: delivers the last queued keys, and holds
 /// what comes from now on until the surface of its page is there. Whether they all arrived.
-fn deliver_last_keys(taking: &Taking, session: &mut ObserverSession) -> bool {
-    let since = Instant::now();
-    loop {
-        let delivered = handover_queue::deliver_and_hold(
-            &taking.dir,
-            taking.pages.iter().copied(),
-            |records| {
-                session.replay(records);
-                session.delivered(records)
-            },
-        );
-        match delivered {
-            Ok(count) => {
-                handover::note(format_args!("last_keys delivered={count}"));
-                return true;
-            }
-            Err(err) => log::warn!("handover: the last keys wait: {err}"),
-        }
-        if since.elapsed() >= LAST_KEYS_LIMIT {
-            handover::note("last_keys gave_up=true");
+fn deliver_last_keys(dir: &Path, session: &mut ObserverSession) -> bool {
+    let pages = session.promoted_pages().into_iter().map(|page| page.0);
+    let delivered = handover_queue::deliver_and_hold(dir, pages, |records| {
+        session.replay(records);
+        session.delivered(records)
+    });
+    match &delivered {
+        Ok(count) => handover::note(format_args!("last_keys delivered={count}")),
+        Err(err) => {
+            log::warn!("handover: the last keys are lost: {err}");
             handover_queue::give_up();
-            return false;
         }
-        std::thread::sleep(handover::POLL);
     }
+    delivered.is_ok()
 }
 
 /// Queues the input of `pages` for whoever ends up controlling them.

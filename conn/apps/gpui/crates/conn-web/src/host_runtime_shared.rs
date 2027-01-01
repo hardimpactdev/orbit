@@ -4,13 +4,13 @@
 //! (`conn-cef-host`'s registry) for what a handover asks of it, and answers nothing else.
 
 use super::testing::{INCARNATION, hello, snapshot};
-use super::{HostView, Live, ProcessIncarnation, ReattachError, Router, ViewRequest};
+use super::{HostView, Live, ProcessIncarnation, QuitMode, ReattachError, Router, ViewRequest};
 use crate::BrowserProfile;
 use crate::ipc::{Connection, IpcServer, PeerRequirement};
 use crate::proxy::HostProxy;
 use conn_web_proto::{
-    ClientToHost, ControllerEpoch, EditCommand, HostToClient, InputEvent, InputSeq, PageId,
-    RejectReason, ReplayId, RequestId, Role,
+    ClientToHost, CloseReason, ControllerEpoch, EditCommand, HostToClient, InputEvent, InputSeq,
+    PageId, RejectReason, ReplayId, RequestId, Role,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -19,6 +19,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 const STEP: Duration = Duration::from_secs(10);
+/// How long a copy waits for an answer: shorter than the stalls of a test.
+const REPLY: Duration = Duration::from_secs(2);
 
 /// What a page took, in order.
 #[derive(Clone, Debug, PartialEq)]
@@ -134,7 +136,8 @@ impl SharedHost {
     pub fn connect(&self) -> HostCopy {
         let copy = self.0.state().connections.len();
         let proxy = HostProxy::connect(&self.0.dir, &PeerRequirement::SameUser, &hello())
-            .unwrap_or_else(|err| panic!("connect: {err}"));
+            .unwrap_or_else(|err| panic!("connect: {err}"))
+            .with_reply_timeout(REPLY);
         let mut state = self.0.state();
         while state.connections.len() <= copy {
             state = self
@@ -160,7 +163,7 @@ impl SharedHost {
                 match proxy.next_event(Duration::from_millis(20)) {
                     Ok(event) => live.router.route(event),
                     Err(crate::proxy::ProxyError::Timeout) => {}
-                    Err(_) => return,
+                    Err(_) => return live.stop(CloseReason::Crashed, QuitMode::Detach),
                 }
             }
         });
@@ -183,6 +186,16 @@ impl SharedHost {
             _ => None,
         };
         self.applied(page).into_iter().filter_map(text).collect()
+    }
+
+    /// Whether `page` was given the focus last, or lost it.
+    #[must_use]
+    pub fn focused(&self, page: PageId) -> Option<bool> {
+        let focus = |applied| match applied {
+            Applied::Event(InputEvent::Focus { focused }) => Some(focused),
+            _ => None,
+        };
+        self.applied(page).into_iter().filter_map(focus).next_back()
     }
 
     /// The copy that controls `page`, or did last: a test asks once a copy is gone.
@@ -210,6 +223,11 @@ impl SharedHost {
     /// Refuses `copy` the control of `page` from now on.
     pub fn refuse(&self, copy: usize, page: PageId) {
         self.0.state().refuses.insert((copy, page.0));
+    }
+
+    /// Drops the connection of `copy`, as the host does with a client that reads nothing.
+    pub fn evict(&self, copy: usize) {
+        self.0.state().connections[copy].shutdown();
     }
 
     /// Keeps every request for a page's control waiting (`true`), or answers them (`false`).

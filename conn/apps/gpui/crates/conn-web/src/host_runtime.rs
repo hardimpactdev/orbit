@@ -705,7 +705,8 @@ impl HostRuntime {
     }
 
     /// Connects read-only to a compatible host that already runs, through `connect`, and returns
-    /// the new session's generation, or what is there instead (the runtime stays as it was). The connection is read-only before this returns: the host refuses its page
+    /// the new session's generation, or what is there instead (the runtime stays as it was). The
+    /// connection is read-only before this returns: the host refuses its page
     /// creation, controller attaches, shutdown and every mutation. Nothing is spawned, replaced
     /// or shut down, and dropping or quitting the session only closes its socket until
     /// [`HostRuntime::end_read_only_for_commit`]. Blocking: call it off the UI thread.
@@ -2359,12 +2360,7 @@ impl HostView {
         if *focus == Some(focused) {
             return;
         }
-        if self
-            .sink
-            .client
-            .input(InputEvent::Focus { focused })
-            .is_ok()
-        {
+        if self.sink.client.set_focus(focused).is_ok() {
             *focus = Some(focused);
         }
     }
@@ -2380,12 +2376,9 @@ impl HostView {
     ///
     /// # Errors
     ///
-    /// [`ReattachError::UnknownPage`] when the host no longer holds the page, else the host's
-    /// refusal (a read-only session: `NotController`) or a transport error.
+    /// [`ReattachError::UnknownPage`] when the host answers that it no longer holds the page, else
+    /// its refusal (a read-only session: `NotController`) or a transport error.
     pub fn promote_to_controller(&self) -> Result<conn_web_proto::ControllerEpoch, ReattachError> {
-        if self.closed().is_some() {
-            return Err(ReattachError::UnknownPage);
-        }
         let epoch = self.sink.client.promote_to_controller()?;
         // The view is the page's controller now: dropping it closes the page, as for any
         // controller's view, unless it is detached.

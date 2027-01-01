@@ -48,11 +48,6 @@ pub(crate) const SEAL_TIMEOUT: Duration = Duration::from_millis(500);
 /// regardless (keeping the channel for it).
 pub(crate) const RETIRE_LIMIT: Duration = Duration::from_secs(5);
 
-/// How long the outgoing app tries to get its pages back and to deliver what was typed.
-pub(crate) const GIVE_BACK_LIMIT: Duration = Duration::from_secs(10);
-/// How long the host may take to resolve the input delivered to one page.
-const CONFIRM_WAIT: Duration = Duration::from_millis(500);
-
 /// The CEF host process: pid and start time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -267,10 +262,10 @@ impl CommitLock {
 
 /// The pages the new copy observes and takes over.
 pub(crate) trait GuestPages {
-    /// Lifts read-only mode once and takes control of `pages`. Whether none failed: a page the
-    /// host no longer holds is skipped, and is no failure.
+    /// Lifts read-only mode once and takes control of `pages`. Returns those the host answered
+    /// for: this copy controls it now, or it is closed.
     #[must_use]
-    fn promote(&mut self, pages: &[u64]) -> bool;
+    fn promote(&mut self, pages: &[u64]) -> Vec<u64>;
     /// Lets go of the pages promoted so far without closing one: the outgoing app takes them
     /// back.
     fn give_back(&mut self);
@@ -279,7 +274,7 @@ pub(crate) trait GuestPages {
 }
 
 impl GuestPages for conn_panel_browser::handover_observer::ObserverSession {
-    fn promote(&mut self, pages: &[u64]) -> bool {
+    fn promote(&mut self, pages: &[u64]) -> Vec<u64> {
         let ids: Vec<_> = pages
             .iter()
             .map(|page| conn_panel_browser::handover_observer::PageId(*page))
@@ -291,7 +286,8 @@ impl GuestPages for conn_panel_browser::handover_observer::ObserverSession {
             report.unknown.len(),
             report.failed.len()
         ));
-        report.failed.is_empty()
+        let settled = report.promoted.iter().chain(&report.unknown);
+        settled.map(|page| page.0).collect()
     }
 
     fn give_back(&mut self) {
@@ -311,18 +307,14 @@ pub(crate) type SharedSession = std::sync::Arc<
     std::sync::Mutex<Option<conn_panel_browser::handover_observer::ObserverSession>>,
 >;
 
-/// The new copy's pages through its shared session. Without one, whatever the reason, it can
-/// promote no page: only an offer without live pages goes through. That the host says a page is
-/// closed is the one exception, and only a session hears it.
+/// The new copy's pages through its shared session. Without one the host answers for none.
 pub(crate) struct SessionPages(pub(crate) Option<SharedSession>);
 
 impl GuestPages for SessionPages {
-    fn promote(&mut self, pages: &[u64]) -> bool {
+    fn promote(&mut self, pages: &[u64]) -> Vec<u64> {
         let mut session = self.0.as_ref().and_then(|session| session.lock().ok());
-        match session.as_mut().and_then(|session| session.as_mut()) {
-            Some(session) => GuestPages::promote(session, pages),
-            None => pages.is_empty(),
-        }
+        let session = session.as_mut().and_then(|session| session.as_mut());
+        session.map_or_else(Vec::new, |session| GuestPages::promote(session, pages))
     }
 
     fn give_back(&mut self) {
@@ -356,8 +348,10 @@ pub(crate) enum CommitStep {
 
 /// The new copy commits: under [`COMMIT_LOCK`] it checks GO and that no outcome exists,
 /// promotes GO's pages, replays what the queue holds so far, writes DONE and lets go of the
-/// lock at once. All pages change over or none: when one cannot be promoted, no input is replayed,
-/// the others go back and `cancel` is published, so the outgoing app takes over again at once.
+/// lock at once. All pages change over or none. This is the one place that decides it: the host has
+/// answered for every page of GO, that this copy controls it or that it is closed. Anything else, in
+/// whatever state the connection is, replays no input, gives the others back and publishes `cancel`,
+/// so the outgoing app takes over again at once.
 pub(crate) fn guest_commit(dir: &Path, pages: &mut dyn GuestPages) -> CommitStep {
     let Ok(lock) = CommitLock::take(dir, COMMIT_LOCK_WAIT) else {
         return CommitStep::Refused;
@@ -376,7 +370,8 @@ pub(crate) fn guest_commit(dir: &Path, pages: &mut dyn GuestPages) -> CommitStep
         }
         CommitStep::Refused
     };
-    if !pages.promote(&go.page_ids()) {
+    let settled = pages.promote(&go.page_ids());
+    if !go.page_ids().iter().all(|page| settled.contains(page)) {
         return call_off(pages, "page_not_promoted");
     }
     replay_queue(lock.lock_queue(), pages);
@@ -618,43 +613,41 @@ pub(crate) trait OutgoingPages {
     /// Takes control of each sealed page again and reopens its input. Whether all are back: a page
     /// that closed is no loss.
     fn take_back(&self) -> bool;
-    /// Sends queued input with its replay ids, in order. Whether the host resolved all of it.
+    /// Sends queued input with its replay ids, in order. Whether all of it went out.
     fn deliver(&self, records: &[QueuedRecord]) -> bool;
     /// Lets the host forget the handover's replay ids.
     fn finalize(&self, handover_nonce: u64);
 }
 
-/// The one way back: this app keeps its pages. Takes them back and delivers everything typed since
-/// the capture began, into whichever copy; from then on its input goes straight to them again.
-/// Until that succeeds keys go on being queued. The new copy is gone by now, or waits, warm, for a
-/// later GO. Returns whether everything was delivered, so the channel may go.
+/// The one way back: this app keeps its pages. Takes them back, however long the host needs to
+/// answer: a page left frozen would stay so for good. Keys go on being queued until then. Then
+/// delivers everything typed since the capture began, into whichever copy; from there on input goes
+/// straight to the pages again. The new copy is gone by now, or waits, warm, for a later GO. Returns
+/// whether everything was delivered, so the channel may go.
 pub(crate) fn give_back(
     dir: &Path,
     pages: &dyn OutgoingPages,
     handover_nonce: u64,
     poll: Duration,
 ) -> bool {
-    let since = Instant::now();
-    loop {
-        if pages.take_back() {
-            // Before the queue's lock, as everywhere. A new copy that hangs while it holds this one
-            // reads nothing any more.
-            let _lock = CommitLock::take(dir, COMMIT_LOCK_WAIT);
-            match handover_queue::deliver_and_end(dir, |records| pages.deliver(records)) {
-                Ok(count) => {
-                    pages.finalize(handover_nonce);
-                    super::note(format_args!("give_back delivered={count}"));
-                    return true;
-                }
-                Err(err) => log::warn!("handover: the queued input waits: {err}"),
-            }
+    while !pages.take_back() {
+        std::thread::sleep(poll);
+    }
+    // Before the queue's lock, as everywhere. A new copy that hangs while it holds this one reads
+    // nothing any more.
+    let _lock = CommitLock::take(dir, COMMIT_LOCK_WAIT);
+    match handover_queue::deliver_and_end(dir, |records| pages.deliver(records)) {
+        Ok(count) => {
+            pages.finalize(handover_nonce);
+            super::note(format_args!("give_back delivered={count}"));
+            true
         }
-        if since.elapsed() >= GIVE_BACK_LIMIT {
+        Err(err) => {
+            log::warn!("handover: the queued input is lost: {err}");
             super::note("give_back gave_up=true");
             handover_queue::give_up();
-            return false;
+            false
         }
-        std::thread::sleep(poll);
     }
 }
 
@@ -727,9 +720,11 @@ impl OutgoingPages for ClientPages {
                 return false;
             }
         }
-        self.0
-            .iter()
-            .all(|(_, client)| client.wait_resolved(CONFIRM_WAIT).is_ok() || !client.is_open())
+        // Behind the keys, which were typed before the page lost the focus.
+        for (_, client) in &self.0 {
+            let _ = client.send_kept_focus();
+        }
+        true
     }
 
     fn finalize(&self, handover_nonce: u64) {

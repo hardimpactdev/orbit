@@ -29,8 +29,6 @@ use crate::handover_queue::{QueuedInput, QueuedRecord};
 
 /// How long READY waits for an observed page's first rendered frame before it goes without one.
 pub const OBSERVER_FRAME_WAIT: Duration = Duration::from_secs(2);
-/// How long the host may take to resolve replayed input.
-const CONFIRM_WAIT: Duration = Duration::from_millis(500);
 /// The poll of that wait.
 pub const OBSERVER_FRAME_POLL: Duration = Duration::from_millis(15);
 
@@ -92,8 +90,6 @@ pub trait ObservedPage: Send {
     fn replay(&self, input: &QueuedInput, replay: ReplayId) -> Result<(), String>;
     /// Whether the host still has the page.
     fn is_open(&self) -> bool;
-    /// Whether the host applied or refused everything replayed so far.
-    fn confirm(&self) -> bool;
     /// Lets the host forget the handover's replay ids.
     ///
     /// # Errors
@@ -110,8 +106,7 @@ pub trait ObserverHost: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Why there is no connection. [`ObserverFallback::may_answer_later`] says whether the host
-    /// only could not be asked now.
+    /// Why there is no connection.
     fn connect_read_only(&self) -> Result<ProcessIncarnation, ObserverFallback>;
     /// Observes `page`, only in the host `expected`.
     ///
@@ -198,10 +193,6 @@ impl ObservedPage for HostView {
         self.client().is_open()
     }
 
-    fn confirm(&self) -> bool {
-        self.client().wait_resolved(CONFIRM_WAIT).is_ok()
-    }
-
     fn finalize(&self, handover_nonce: u64) -> Result<(), String> {
         self.finalize_handover_replay(handover_nonce)
             .map_err(|err| err.to_string())
@@ -233,14 +224,6 @@ pub enum ObserverFallback {
     OtherBuild,
     /// The host could not be asked: it is busy, starting or leaving, or the connection failed.
     Failed(String),
-}
-
-impl ObserverFallback {
-    /// Whether the host may answer when it is asked again. It says nothing about its pages.
-    #[must_use]
-    pub fn may_answer_later(&self) -> bool {
-        matches!(self, Self::Failed(_))
-    }
 }
 
 /// What a commit did with the handed-over pages.
@@ -458,25 +441,17 @@ impl ObserverSession {
         sent
     }
 
-    /// Whether every one of `records` for a promoted page that is still open reached the host,
-    /// which resolved it.
+    /// Whether every one of `records` for a promoted page that is still open was sent to it.
     #[must_use]
     pub fn delivered(&self, records: &[QueuedRecord]) -> bool {
-        let open = |page: &PageId| {
+        records.iter().all(|record| {
             let observed = self
                 .pages
-                .get(page)
-                .filter(|_| self.promoted.contains(page));
-            observed.filter(|observed| observed.is_open())
-        };
-        let sent = records.iter().all(|record| {
-            open(&record.page_id()).is_none() || self.replayed.contains(&record.replay)
-        });
-        sent && self
-            .promoted
-            .iter()
-            .filter_map(open)
-            .all(|page| page.confirm() || !page.is_open())
+                .get(&record.page_id())
+                .filter(|_| self.promoted.contains(&record.page_id()));
+            self.replayed.contains(&record.replay)
+                || observed.is_none_or(|observed| !observed.is_open())
+        })
     }
 
     /// Lets the host forget the handover's replay ids on every promoted page. Called once the
@@ -624,8 +599,6 @@ mod tests {
         seen: Mutex<HashSet<(u64, ReplayId)>>,
         finalized: Mutex<Vec<u64>>,
         read_only_ended: AtomicBool,
-        /// Pages that closed after they were observed.
-        closed: Mutex<HashSet<u64>>,
     }
 
     struct FakeHost {
@@ -649,9 +622,6 @@ mod tests {
                 .cloned()
         }
         fn promote(&self) -> Result<(), ObserveError> {
-            if self.log.closed.lock().expect("closed").contains(&self.page) {
-                return Err(ObserveError::UnknownPage);
-            }
             if !self.log.read_only_ended.load(Ordering::Acquire) {
                 return Err(ObserveError::Failed("NotController".into()));
             }
@@ -675,9 +645,6 @@ mod tests {
             Ok(())
         }
         fn is_open(&self) -> bool {
-            true
-        }
-        fn confirm(&self) -> bool {
             true
         }
         fn finalize(&self, _nonce: u64) -> Result<(), String> {
@@ -949,22 +916,6 @@ mod tests {
             vec![1, 2, 3, 4],
             "every input applied exactly once"
         );
-    }
-
-    #[test]
-    fn a_page_that_closes_after_it_was_observed_is_unknown_not_failed() {
-        let (host, log) = host(&[1, 2]);
-        let mut session =
-            ObserverSession::open(host, HOST, &[PageId(1), PageId(2)]).expect("observed");
-        log.closed.lock().expect("closed").insert(1);
-        let report = session.promote(&[PageId(1), PageId(2)]);
-        assert_eq!(report.promoted, vec![PageId(2)]);
-        assert_eq!(report.unknown, vec![PageId(1)]);
-        assert!(report.failed.is_empty());
-        // Given back, the session holds and replays nothing.
-        session.give_back();
-        assert!(session.promoted_pages().is_empty() && session.observed_pages().is_empty());
-        assert_eq!(session.replay(&[record(2, 1)]), 0);
     }
 
     #[test]

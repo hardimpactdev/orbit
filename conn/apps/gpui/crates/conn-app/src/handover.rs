@@ -192,28 +192,6 @@ pub(crate) struct Ready {
     pub(crate) observer_other_build: Option<bool>,
 }
 
-impl Ready {
-    /// Why this copy cannot take over `pages` pages, when it said so.
-    pub(crate) fn leaves_behind(&self, pages: usize) -> Option<LeftBehind> {
-        if pages == 0 {
-            return None;
-        }
-        if self.observer_other_build == Some(true) {
-            return Some(LeftBehind::OtherBrowser);
-        }
-        (self.observer == Some(ObserverReport::Unavailable)).then_some(LeftBehind::NotConnected)
-    }
-}
-
-/// Why the new copy cannot take over the live pages.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LeftBehind {
-    /// It brings another browser version, which cannot hold them: it never can.
-    OtherBrowser,
-    /// It is not connected to the browser host. Another one may be.
-    NotConnected,
-}
-
 /// A process's OS-verified identity: its id and start time, which tell it apart from a later
 /// process that reuses the id. `started.json` is the new copy's, written by it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1958,25 +1936,6 @@ mod tests {
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| (*arg).to_owned()).collect()
-    }
-
-    #[test]
-    fn a_copy_that_cannot_ask_the_browser_host_leaves_live_pages_behind() {
-        let said = |observer, other_build| Ready {
-            observer: Some(observer),
-            observer_other_build: Some(other_build),
-            ..Ready::default()
-        };
-        let unavailable = said(ObserverReport::Unavailable, false);
-        assert_eq!(unavailable.leaves_behind(1), Some(LeftBehind::NotConnected));
-        assert_eq!(unavailable.leaves_behind(0), None, "nothing to leave");
-        let other = said(ObserverReport::Unavailable, true);
-        assert_eq!(other.leaves_behind(2), Some(LeftBehind::OtherBrowser));
-        assert_eq!(said(ObserverReport::Painted, false).leaves_behind(2), None);
-        // Connected, and the page has not painted yet or closed: the commit decides that.
-        assert_eq!(said(ObserverReport::NoFrame, false).leaves_behind(2), None);
-        // A copy too old to say it: the commit refuses what it cannot promote.
-        assert_eq!(Ready::default().leaves_behind(2), None);
     }
 
     #[test]

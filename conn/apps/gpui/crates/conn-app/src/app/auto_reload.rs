@@ -1286,8 +1286,8 @@ mod tests {
     struct LaterGuest(Arc<Mutex<Vec<u64>>>);
 
     impl GuestPages for LaterGuest {
-        fn promote(&mut self, _pages: &[u64]) -> bool {
-            true
+        fn promote(&mut self, pages: &[u64]) -> Vec<u64> {
+            pages.to_vec()
         }
         fn give_back(&mut self) {}
         fn replay(&mut self, records: &[QueuedRecord]) {

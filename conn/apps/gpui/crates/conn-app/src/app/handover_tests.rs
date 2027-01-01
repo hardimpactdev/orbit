@@ -485,9 +485,6 @@ impl conn_panel_browser::handover_observer::ObservedPage for FakePage {
     fn is_open(&self) -> bool {
         true
     }
-    fn confirm(&self) -> bool {
-        true
-    }
     fn finalize(&self, _nonce: u64) -> Result<(), String> {
         self.0
             .finalized
@@ -818,9 +815,6 @@ mod windows {
         fn is_open(&self) -> bool {
             true
         }
-        fn confirm(&self) -> bool {
-            true
-        }
         fn finalize(&self, _nonce: u64) -> Result<(), String> {
             Ok(())
         }
@@ -1035,11 +1029,11 @@ mod windows {
         }
 
         /// Commits, with an outgoing app that is quiesced and exits.
-        fn commit(&mut self, go: &Go, channel: &Path) {
+        fn commit(&mut self, channel: &Path) {
             let quiesced = handover::Pid { pid: 1 };
             handover::write_message(channel, cutover::OUTGOING_QUIESCED, &quiesced)
                 .expect("quiesced");
-            self.update(|app, _, cx| app.commit_go(go, channel, cx));
+            self.update(|app, _, cx| app.commit_go(channel, cx));
             self.wait(Duration::from_millis(200));
         }
 
@@ -1149,7 +1143,7 @@ mod windows {
         );
         new.observe(&browser);
         new.reveal(&go, &world.channel);
-        new.commit(&go, &world.channel);
+        new.commit(&world.channel);
         assert_eq!(
             *browser.promoted.lock().expect("promoted"),
             go.page_ids(),
@@ -1271,7 +1265,7 @@ mod windows {
             ],
             "it opens under its counterpart too"
         );
-        new.commit(&go, &world.channel);
+        new.commit(&world.channel);
         new.draw();
         new.wait(Duration::from_millis(100));
         let active = |groups: &WindowGroups| {
@@ -1307,7 +1301,7 @@ mod windows {
         handover::write_message(&world.channel, handover::GO, &go).expect("GO");
         let mut new = Copy::incoming(cx, world.dir(), &world.channel);
         new.reveal(&go, &world.channel);
-        new.commit(&go, &world.channel);
+        new.commit(&world.channel);
         assert!(!handover::outgoing_alive(), "it took over");
         assert_eq!(new.window_count(), 1);
         let groups = new.groups();
@@ -1453,7 +1447,7 @@ mod windows {
             );
             // The outgoing app is slow to exit: what is typed until then is kept, too.
             let exiting = handover::hold_lock(&world.channel, handover::OUTGOING_LOCK).ok();
-            new.commit(&go, &world.channel);
+            new.commit(&world.channel);
             assert!(handover::outgoing_alive() && !handover::waiting());
             assert_eq!(
                 *browser.applied.lock().expect("applied"),
@@ -1507,7 +1501,7 @@ mod windows {
         new.observe(&Arc::default());
         in_front(false);
         new.reveal(&go, &world.channel);
-        new.commit(&go, &world.channel);
+        new.commit(&world.channel);
         assert!(!handover::outgoing_alive(), "it took over all the same");
         TEST_WINDOWS.with_borrow(|windows| {
             for (window, placed) in &windows.placed {
@@ -1559,7 +1553,7 @@ mod windows {
         let mut new = Copy::incoming(new_cx, world.dir(), &world.channel);
         new.observe(&browser);
         new.reveal(&go, &world.channel);
-        new.commit(&go, &world.channel);
+        new.commit(&world.channel);
         assert_eq!(
             cutover::read_outcome(&world.channel).map(|outcome| outcome.kind),
             Some(OutcomeKind::Cancel)
