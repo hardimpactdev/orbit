@@ -12,8 +12,12 @@ use super::{super::databases::answer, *};
 const CONNECTIONS: &str = "orbit_database_connections";
 const LIMIT: &str = "orbit_database_connections_max";
 const SLOW: &str = "orbit_database_slow_queries_total";
+const BEGAN: &str = "orbit_database_slow_queries_start_timestamp_seconds";
 const START: &str = "2026-12-28T10:30:00Z";
 const LONG_AGO: &str = "2026-10-01T00:00:00Z";
+
+/// Makes a number of the samples of a counter and of the time at which it began.
+type FromStart<'a> = &'a dyn Fn(&[(i64, f64)], f64) -> Option<f64>;
 
 /// What the fixed queries about database servers find at `t`.
 pub(super) fn evaluate(
@@ -110,63 +114,70 @@ pub(super) fn evaluate(
     if let Some(p) = form("max by (LABEL) (last_over_time(SERIES[Nms]))") {
         return Some(by(&p[0], &p[1], f64::max, &|s| last(s, t, number(&p[2]))));
     }
-    // The last number of a series up to `t`, looked for every five minutes of the hour before that.
-    let before = |samples: &[(i64, f64)], t: i64| {
-        let times = (t - 3_600_000).div_euclid(300_000) + 1..=t.div_euclid(300_000);
-        times
-            .rev()
-            .find_map(|at| last(samples, at * 300_000, 300_000))
-    };
-    for form in [
-        "sum by (LABEL) (last_over_time(SERIES[3600000ms:300000ms]) - last_over_time(SERIES[3600000ms:300000ms] offset Nms)) != 0",
-        "sum by (LABEL) (last_over_time(SERIES[Nms]) - last_over_time(SERIES[3600000ms:300000ms] offset Nms)) != 0",
-    ] {
-        let Some(p) = parts(expression, form) else {
-            continue;
-        };
-        let (own, length) = (p.len() == 5, number(p.last().unwrap()));
-        let mut found = by(&p[0], &p[1], add, &|samples| {
-            let now = if own {
-                last(samples, t, number(&p[2]))
-            } else {
-                before(samples, t)
+    // Finds by server and database what `of` makes of the samples of a counter and of the time at which it began.
+    let with_start = |p: &[String], start: &str, of: FromStart| {
+        let starts = world.select(start);
+        let labels = |series: &str| series.split_once('{').unwrap().1.to_owned();
+        let length = number(&p[2]);
+        let mut all: BTreeMap<String, f64> = BTreeMap::new();
+        for (series, samples) in world.select(&p[1]) {
+            let own = starts.iter().find(|(one, _)| labels(one) == labels(series));
+            let Some(start) = own.and_then(|(_, samples)| last(samples, t, length)) else {
+                continue;
             };
-            Some(now? - before(samples, t - length)?)
+            if last(samples, t - length, 3_600_000).is_none()
+                && let Some(value) = of(samples, start)
+            {
+                let own: Vec<_> = p[0].split(", ").map(|name| label(series, name)).collect();
+                *all.entry(own.join("\n")).or_default() += value;
+            }
+        }
+        let all = all.into_iter().filter(|(_, value)| *value > 0.0);
+        all.map(|(own, value)| (p[0].clone(), own, value))
+            .collect::<Vec<_>>()
+    };
+    let long_ago = |start: f64, before: &str| start < t as f64 / 1000.0 - number(before) as f64;
+    if let Some(p) = form(
+        "sum by (LABEL) (last_over_time(SERIES[Nms]) - last_over_time(SERIES[3600000ms] offset Nms)) != 0",
+    ) {
+        let length = number(&p[2]);
+        let mut found = by(&p[0], &p[1], add, &|samples| {
+            Some(last(samples, t, length)? - last(samples, t - length, 3_600_000)?)
         });
         found.retain(|(.., new)| *new != 0.0);
         return Some(found);
     }
     if let Some(p) = form(
-        "sum by (LABEL) (last_over_time(SERIES[Nms]) - min_over_time(SERIES[Nms]) unless last_over_time(SERIES[3600000ms:300000ms] offset Nms)) > 0",
+        "sum by (LABEL) (last_over_time(SERIES[Nms]) - min_over_time(SERIES[Nms]) * (last_over_time(SERIES[Nms]) < bool (time() - N)) unless last_over_time(SERIES[3600000ms] offset Nms)) > 0",
     ) {
-        let length = number(&p[2]);
-        let mut found = by(&p[0], &p[1], add, &|samples| {
-            let new = last(samples, t, length)? - least(samples, t, length)?;
-            before(samples, t - length).is_none().then_some(new)
-        });
-        found.retain(|(.., new)| *new > 0.0);
-        return Some(found);
+        return Some(with_start(&p, &p[5], &|samples, start| {
+            let length = number(&p[2]);
+            let first = least(samples, t, length)?;
+            let base = if long_ago(start, &p[7]) { first } else { 0.0 };
+            Some(last(samples, t, length)? - base)
+        }));
     }
     if let Some(p) = form(
-        "count by (LABEL) (min_over_time(SERIES[Nms]) > 0 unless last_over_time(SERIES[3600000ms:300000ms] offset Nms))",
+        "count by (LABEL) (min_over_time(SERIES[Nms]) > 0 and last_over_time(SERIES[Nms]) < (time() - N) unless last_over_time(SERIES[3600000ms] offset Nms))",
+    ) {
+        return Some(with_start(&p, &p[3], &|samples, start| {
+            let first = least(samples, t, number(&p[2]))?;
+            (first > 0.0 && long_ago(start, &p[5])).then_some(1.0)
+        }));
+    }
+    if let Some(p) = form(
+        "count by (LABEL) (last_over_time(SERIES[Nms]) unless last_over_time(SERIES[3600000ms] offset Nms))",
     ) {
         let length = number(&p[2]);
         return Some(by(&p[0], &p[1], add, &|samples| {
-            let first = least(samples, t, length)?;
-            (first > 0.0 && before(samples, t - length).is_none()).then_some(1.0)
+            last(samples, t, length)?;
+            last(samples, t - length, 3_600_000)
+                .is_none()
+                .then_some(1.0)
         }));
     }
-    let p =
-        form("min by (LABEL) (min_over_time(timestamp(SERIES)[Nms:Nms]) or timestamp(SERIES))")?;
-    let step = number(&p[3]);
-    Some(by(&p[0], &p[1], f64::min, &|samples| {
-        let seen = |t| Some(within(samples, t, 300_000).last()?.0 as f64);
-        let steps = (t - number(&p[2])).div_euclid(step) + 1..=t.div_euclid(step);
-        steps
-            .filter_map(|at| seen(at * step))
-            .reduce(f64::min)
-            .or_else(|| seen(t))
-    }))
+    let p = form("min by (LABEL) (min_over_time(SERIES[Nms]))")?;
+    Some(by(&p[0], &p[1], f64::min, &|s| least(s, t, number(&p[2]))))
 }
 
 /// A server as its agent shows it.
@@ -183,6 +194,8 @@ struct Shown {
     tells: Option<i64>,
     /// The databases that it tells them by, and since when it does.
     databases: Vec<(i64, i64)>,
+    /// When it did not say in which database they were.
+    unplaced: Option<Range<i64>>,
     /// When how many queries were slow in a database, or in one that the Hub does not have.
     slow: Vec<(i64, Option<i64>, u64)>,
     /// When the agent lost its counts.
@@ -205,6 +218,7 @@ impl Shown {
             unmeasured: Vec::new(),
             tells: Some(at(LONG_AGO)),
             databases: Vec::new(),
+            unplaced: None,
             slow: Vec::new(),
             lost: None,
         }
@@ -303,13 +317,16 @@ impl Fleet {
                     let first = new.partition_point(|one| one.0 < from);
                     (sums[new.partition_point(|one| one.0 <= t).max(first)] - sums[first]) as f64
                 };
-                let samples = times.iter().filter(|t| **t >= since.max(tells));
-                add(
-                    SLOW,
-                    server.machine,
-                    &own,
-                    samples.map(|&t| (t, total(t))).collect(),
-                );
+                let shown = |t: &i64| {
+                    let hidden = server.unplaced.iter().any(|when| when.contains(t));
+                    *t >= since.max(tells) && !(hidden && database.is_some())
+                };
+                let times: Vec<_> = times.iter().copied().filter(shown).collect();
+                let samples = times.iter().map(|&t| (t, total(t)));
+                add(SLOW, server.machine, &own, samples.collect());
+                let began = |t: i64| server.lost.filter(|lost| t >= *lost).unwrap_or(since);
+                let samples = times.iter().map(|&t| (t, began(t) as f64));
+                add(BEGAN, server.machine, &own, samples.collect());
             }
         }
         world
@@ -711,6 +728,125 @@ async fn lost_counts(backend: Backend) {
     );
 }
 
+/// A database that came, had a slow query and was no longer scraped between two full hours, on a server that was there all along: what
+/// was seen counts once, and the hour says that it is not all.
+async fn between_hours(backend: Backend) {
+    let came = "2026-12-30T08:10:05Z";
+    let old = Shown::new(1, "database-1", 100.0, |_| 10.0)
+        .with([11])
+        .slow("2026-12-30T08:20:30Z", Some(12), 1);
+    let old = Shown {
+        databases: vec![(11, at(LONG_AGO)), (12, at(came))],
+        ..old
+    };
+    let fleet = Fleet::default().with(old).down(
+        "database-1",
+        "2026-12-30T08:45:00Z",
+        "2026-12-30T10:45:00Z",
+    );
+    let source = backend.store(fleet.world(START)).await;
+    let mut query = fleet.ask(Period::Day, &[(11, 1), (12, 1)]);
+    query.databases[1].since = time(came);
+    query.end = time("2026-12-30T09:10:00Z");
+    let reply = asked(&source, &query).await;
+    let counts = [
+        &database(&reply, 12).slow_queries.current,
+        &server(&reply, 1).slow_queries.current,
+        &reply.series[0].current,
+    ];
+    for count in counts {
+        assert_eq!(
+            (count.value, count.coverage),
+            (Some(1.0), Coverage::Incomplete),
+            "{count:?}"
+        );
+        assert!(count.reasons.contains(&Reason::MissedScrapes), "{count:?}");
+    }
+    let hour = bucket(&reply.series[0], "2026-12-30T08:00:00Z");
+    assert_eq!(
+        hour,
+        (Some(1.0), Coverage::Incomplete, vec![Reason::MissedScrapes])
+    );
+    assert_eq!(bucket(&reply.series[0], "2026-12-30T09:00:00Z").0, None);
+    assert_eq!(database(&reply, 11).slow_queries.current.value, Some(0.0));
+}
+
+#[tokio::test]
+async fn a_slow_query_seen_between_two_hours_is_kept() {
+    between_hours(Backend::StandIn).await;
+}
+
+/// MySQL does not say where a prepared statement ran. The server has it, and from then on no database has a number, which is not zero.
+/// A day later they have their counters again, of which nobody knows when they grew.
+async fn unplaced(backend: Backend) {
+    let hidden = at("2026-12-29T14:30:00Z")..at("2026-12-30T07:30:00Z");
+    let fleet = Fleet::default().with(Shown {
+        unplaced: Some(hidden),
+        ..Shown::new(1, "database-1", 100.0, |_| 10.0)
+            .with([11])
+            .slow("2026-12-29T12:10:30Z", Some(11), 2)
+            .slow("2026-12-29T14:29:30Z", None, 1)
+            // The agent counts those of the database for the server meanwhile.
+            .slow("2026-12-29T20:10:30Z", None, 4)
+            .slow("2026-12-30T07:40:30Z", Some(11), 1)
+            .slow("2026-12-30T09:10:30Z", Some(11), 1)
+    });
+    let source = backend.store(fleet.world(START)).await;
+    let reply = asked(&source, &fleet.ask(Period::Day, &[(11, 1)])).await;
+    let all = &server(&reply, 1).slow_queries.current;
+    assert_eq!(all.value, Some(9.0), "{all:?}");
+    let own = &database(&reply, 11).slow_queries;
+    assert_eq!(own.current.value, Some(4.0));
+    assert_eq!(
+        reasons(&own.current),
+        [Reason::UnknownStart, Reason::NotTold]
+    );
+    assert_eq!(own.previous.coverage, Coverage::Complete);
+}
+
+#[tokio::test]
+async fn a_server_that_does_not_say_where_a_slow_query_was_has_no_zero_for_its_databases() {
+    unplaced(Backend::StandIn).await;
+}
+
+/// A server that took the place of a deleted one, on another machine, has none of its numbers.
+async fn replaced(backend: Backend) {
+    let came = "2026-12-30T07:20:00Z";
+    let former = Shown {
+        there: at(LONG_AGO)..at("2026-12-30T07:10:00Z"),
+        ..Shown::new(3, "database-1", 100.0, |_| 99.0)
+            .with([12])
+            .slow("2026-12-30T05:10:30Z", Some(12), 7)
+    };
+    let new = Shown {
+        there: at(came)..i64::MAX,
+        tells: Some(at(came)),
+        databases: vec![(13, at(came))],
+        ..Shown::new(4, "database-2", 50.0, |_| 10.0).slow("2026-12-30T09:10:30Z", Some(13), 1)
+    };
+    let fleet = Fleet::default().with(former).with(new);
+    let source = backend.store(fleet.world(START)).await;
+    let mut query = fleet.ask(Period::Day, &[(13, 4)]);
+    query.servers.remove(0);
+    query.servers[0].since = time(came);
+    query.databases[0].since = time(came);
+    let reply = asked(&source, &query).await;
+    let own = server(&reply, 4);
+    assert_eq!(own.connections.current.value, Some(0.2));
+    assert_eq!((own.highest.unwrap().value, own.limit), (0.2, Some(50.0)));
+    assert_eq!(values(&own.slow_queries), [None, Some(1.0)]);
+    assert_eq!(reply.series[0].current.value, Some(1.0));
+    assert_eq!(
+        values(&database(&reply, 13).slow_queries),
+        [None, Some(1.0)]
+    );
+}
+
+#[tokio::test]
+async fn a_server_in_the_place_of_another_has_its_own_numbers() {
+    replaced(Backend::StandIn).await;
+}
+
 #[tokio::test]
 async fn database_servers_show_their_share_and_their_slow_queries() {
     shares_and_sums(Backend::StandIn).await;
@@ -746,7 +882,10 @@ async fn database_servers_are_the_same_from_a_real_prometheus() {
         gaps(real),
         untold(real),
         young(real),
-        lost_counts(real)
+        lost_counts(real),
+        between_hours(real),
+        unplaced(real),
+        replaced(real)
     );
 }
 

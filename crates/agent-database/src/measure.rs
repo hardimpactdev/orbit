@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use orbit_proto::dashboard::databases::SLOW_SECONDS;
 use serde::{Deserialize, Serialize};
-use sqlx::{Connection as _, Row as _};
+use sqlx::{AssertSqlSafe, Connection as _, Row as _};
 use tokio::time::{Instant, timeout, timeout_at};
 use zeroize::Zeroizing;
 
@@ -30,7 +30,7 @@ const SIZES: Duration = Duration::from_secs(20);
 /// [`QUESTION`] as the servers take it, in milliseconds. The server ends a question by itself before nobody waits for it.
 const QUESTION_MS: &str = "2500";
 const SLOW_MS: f64 = SLOW_SECONDS as f64 * 1000.0;
-/// The most slow statements that are followed on a PostgreSQL server: as many as `pg_stat_statements` keeps by default.
+/// The most statements that are followed on a PostgreSQL server, the slowest ones first: as many as `pg_stat_statements` keeps by default.
 const MAX_STATEMENTS: usize = 5000;
 
 /// A server and Orbit's own login there.
@@ -50,10 +50,17 @@ pub enum Seen {
         at: f64,
         /// The statements that were ever slow, by their IDs.
         statements: BTreeMap<String, Sums>,
+        /// The others. There are many, and they change all the time, so they do not outlive the agent.
+        #[serde(skip)]
+        quick: BTreeMap<String, Sums>,
     },
     Mysql {
         /// How many were slow in each database, or in none.
         databases: BTreeMap<String, u64>,
+        /// How many were slow in all.
+        all: u64,
+        /// The most that there ever were beside those of the databases.
+        beside: u64,
     },
     Redis {
         /// This run of the server. Each begins with an empty log.
@@ -81,25 +88,82 @@ impl Sums {
         longest: 0.0,
     };
 
+    /// What the calls since `before` add up to.
+    fn since(&self, before: &Self) -> Self {
+        Self {
+            calls: self.calls - before.calls,
+            total: self.total - before.total,
+            squares: self.squares - before.squares,
+            longest: self.longest.max(before.longest),
+        }
+    }
+
     /// How many of the calls since `before` were slow.
     ///
-    /// A single one is known exactly. Of several only the sums are. When slow calls make up most of the time, that many calls of the same
-    /// length give these sums. Otherwise a call that took longer than any before is one, and others can hide among quick ones: the
-    /// sums then say as much of many calls just below a second, so nothing is counted that may not have been.
+    /// Of one or two calls the sums tell each. Of more only the sums are known, and a call that took longer than any before. What these do
+    /// not prove to be slow is not counted.
     fn slow_since(&self, before: &Self) -> u64 {
-        let calls = self.calls - before.calls;
-        let (total, squares) = (self.total - before.total, self.squares - before.squares);
-        if calls <= 0 || total < SLOW_MS {
+        let mut new = self.since(before);
+        if new.calls > 0 && self.longest > before.longest {
+            // That one is known exactly. The rest is what remains.
+            new.calls -= 1;
+            new.total -= self.longest;
+            new.squares -= self.longest * self.longest;
+            return u64::from(self.longest >= SLOW_MS) + new.slow();
+        }
+        new.slow()
+    }
+
+    /// How many calls were slow at least, when these are the sums of `calls` of which none took longer than `longest`.
+    ///
+    /// So many calls at most `longest` long, of which so many took a second and the rest less, can have squares between two bounds. The
+    /// smallest number of slow ones for which these sums are within them counts. Two calls follow from their sums.
+    fn slow(&self) -> u64 {
+        // The server adds up fractions, so a limit is not met exactly.
+        const NEAR: f64 = 1e-6;
+        let (calls, total, squares) = (self.calls as f64, self.total, self.squares);
+        if self.calls <= 0 {
             return 0;
         }
-        if calls == 1 {
-            return 1;
+        let mean = total / calls;
+        if self.calls <= 2 {
+            let apart = (squares / calls - mean * mean).max(0.0).sqrt();
+            let both = [mean + apart, mean - apart].into_iter();
+            let both = both.take(self.calls as usize);
+            return both.filter(|time| *time >= SLOW_MS * (1.0 - NEAR)).count() as u64;
         }
-        let most = (total / SLOW_MS).floor().min(calls as f64);
-        if squares / total >= SLOW_MS {
-            return (total * total / squares).round().clamp(1.0, most) as u64;
+        if squares <= SLOW_MS * total * (1.0 - NEAR) {
+            // Each of them can have been quick.
+            return 0;
         }
-        u64::from(self.longest >= SLOW_MS && self.longest > before.longest)
+        let most = (total / SLOW_MS + NEAR).floor().min(calls) as i64;
+        let fits = |slow: &i64| {
+            let (slow, quick) = (*slow as f64, calls - *slow as f64);
+            // The squares are least when the calls are as equal as they can be, each on its side of a second.
+            let (long, short) = if mean < SLOW_MS {
+                (SLOW_MS, (total - slow * SLOW_MS) / quick)
+            } else {
+                ((total - quick * SLOW_MS) / slow, SLOW_MS)
+            };
+            let least = slow * long * long + quick * short * short;
+            // They are most when as many as possible are at the ends, the slow ones first.
+            let (left, span) = (total - slow * SLOW_MS, self.longest - SLOW_MS);
+            let full = if span > 0.0 {
+                (left / span).floor().min(slow)
+            } else {
+                slow
+            };
+            let rest = left - full * span;
+            let one = if full < slow { SLOW_MS + rest } else { 0.0 };
+            let others = if full < slow { 0.0 } else { rest * SLOW_MS };
+            let even = (slow - full - 1.0).max(0.0);
+            let greatest =
+                full * self.longest * self.longest + one * one + even * SLOW_MS * SLOW_MS + others;
+            long <= self.longest * (1.0 + NEAR)
+                && least <= squares * (1.0 + NEAR)
+                && greatest >= squares * (1.0 - NEAR)
+        };
+        (1..=most).find(fits).unwrap_or(1) as u64
     }
 }
 
@@ -110,6 +174,8 @@ pub struct Slow {
     pub new: BTreeMap<String, u64>,
     /// Whether it tells them by database at all.
     pub by_database: bool,
+    /// Whether it does not say of some of them in which database they were.
+    pub unplaced: bool,
     /// Whether it may have lost some of them.
     pub lost: bool,
     pub seen: Seen,
@@ -128,11 +194,24 @@ pub struct Look {
     pub sizes: BTreeMap<String, Option<u64>>,
 }
 
+impl Look {
+    /// Ends the look at a server that has no slot left for a client, apart from `reserved` ones for administrators. Orbit's own login still
+    /// gets in then, and would only be in the way.
+    fn takes_clients(&self, reserved: u64) -> Result<(), Fault> {
+        if self.connections >= self.limit.saturating_sub(reserved) {
+            return Err(Fault::Full);
+        }
+        Ok(())
+    }
+}
+
 /// Why a look found nothing. It never has the text of an error, which could quote a query or a login.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
-    /// The server refused the connection, or has none left.
+    /// The server refused the connection.
     Refused,
+    /// Every slot for a client is taken.
+    Full,
     TimedOut,
     /// It gave no answer that can be read.
     Unreadable,
@@ -142,6 +221,7 @@ impl std::fmt::Display for Fault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Refused => "the server refused the connection",
+            Self::Full => "the server takes no more clients",
             Self::TimedOut => "the server took too long",
             Self::Unreadable => "the server gave no answer that can be read",
         })
@@ -217,21 +297,24 @@ async fn sizes<C>(
 
 // ---- PostgreSQL ----
 
-/// The clients, the limit, the time, and whether the server tells slow queries: `pg_stat_statements` has to be loaded at its start, and
-/// its extension be there to read it.
+/// The clients, the limit, how much of it is kept for administrators, the time, whether the server tells slow queries, and since when it
+/// counts each: `pg_stat_statements` has to be loaded at its start, and its extension be there to read it.
 const PG_CONNECTIONS: &str = "SELECT (SELECT count(*) FROM pg_catalog.pg_stat_activity \
         WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()), \
     current_setting('max_connections')::int8, \
+    current_setting('superuser_reserved_connections')::int8 + coalesce(current_setting('reserved_connections', true), '0')::int8, \
     extract(epoch FROM statement_timestamp())::float8, \
     current_setting('shared_preload_libraries') ~ 'pg_stat_statements' \
-        AND EXISTS (SELECT FROM pg_catalog.pg_extension WHERE extname = 'pg_stat_statements')";
+        AND EXISTS (SELECT FROM pg_catalog.pg_extension WHERE extname = 'pg_stat_statements'), \
+    current_setting('server_version_num')::int8 >= 170000";
 
-/// Every statement that was ever slow, without its text: `false` leaves that in its file. `stats_since` is there from version 17 on.
+/// Every statement without its text, which `false` leaves in its file. Also those that were never slow: once one is, what it took before
+/// is no part of that. The column with the time since which a statement is counted is there from version 17 on.
 const PG_STATEMENTS: &str = "SELECT concat_ws(':', s.userid, s.dbid, s.toplevel, s.queryid), \
     coalesce(d.datname::text, ''), s.calls, s.total_exec_time, s.max_exec_time, s.stddev_exec_time, \
-    extract(epoch FROM (to_jsonb(s) ->> 'stats_since')::timestamptz)::float8 \
+    extract(epoch FROM stats_since)::float8 \
     FROM pg_stat_statements(false) s LEFT JOIN pg_catalog.pg_database d ON d.oid = s.dbid \
-    WHERE s.max_exec_time >= $1 ORDER BY s.max_exec_time DESC LIMIT $2";
+    ORDER BY s.max_exec_time DESC LIMIT $1";
 
 const PG_SIZE: &str =
     "SELECT pg_database_size(oid) FROM pg_catalog.pg_database WHERE datname = $1::name";
@@ -256,10 +339,12 @@ async fn pgsql(target: &Target, seen: Option<&Seen>, names: &[String]) -> Result
         slow: None,
         sizes: BTreeMap::new(),
     };
-    let now: f64 = row.try_get(2).map_err(unreadable)?;
+    look.takes_clients(number(2)?)?;
+    let now: f64 = row.try_get(3).map_err(unreadable)?;
     let mut answered = true;
-    if row.try_get(3).map_err(unreadable)? {
-        match pg_slow(&mut connection, seen, now).await {
+    if row.try_get(4).map_err(unreadable)? {
+        let dated = row.try_get(5).map_err(unreadable)?;
+        match pg_slow(&mut connection, seen, now, dated).await {
             Ok(slow) => look.slow = Some(slow),
             Err(fault) => answered = fault != Fault::TimedOut,
         }
@@ -275,17 +360,21 @@ async fn pgsql(target: &Target, seen: Option<&Seen>, names: &[String]) -> Result
     Ok(look)
 }
 
-/// A statement that was ever slow: its database, its sums, and since when it has them.
+/// A statement: its database, its sums, and since when it has them.
 type Statement = (String, Sums, Option<f64>);
 
 async fn pg_slow(
     connection: &mut sqlx::PgConnection,
     seen: Option<&Seen>,
     now: f64,
+    dated: bool,
 ) -> Result<Slow, Fault> {
-    let rows = sqlx::query(PG_STATEMENTS)
-        .bind(SLOW_MS)
-        .bind(MAX_STATEMENTS as i64);
+    let statements = if dated {
+        PG_STATEMENTS.to_owned()
+    } else {
+        PG_STATEMENTS.replace("stats_since", "NULL::timestamptz")
+    };
+    let rows = sqlx::query(AssertSqlSafe(statements)).bind(MAX_STATEMENTS as i64);
     let rows = answer(rows.fetch_all(connection)).await?;
     let read = |row: &sqlx::postgres::PgRow| -> Result<(String, Statement), sqlx::Error> {
         let (calls, total): (i64, f64) = (row.try_get(2)?, row.try_get(3)?);
@@ -303,35 +392,47 @@ async fn pg_slow(
     Ok(pg_new(statements, seen, now))
 }
 
-/// What is new in `statements` since `seen`. One that was not there then was never slow before, or is new itself.
+/// What is new in `statements` since `seen`.
 fn pg_new(statements: BTreeMap<String, Statement>, seen: Option<&Seen>, now: f64) -> Slow {
     let before = match seen {
-        Some(Seen::Pgsql { at, statements }) => Some((*at, statements)),
+        Some(Seen::Pgsql {
+            at,
+            statements,
+            quick,
+        }) => Some((*at, statements, quick)),
         _ => None,
     };
     let mut new = BTreeMap::new();
     for (id, (database, sums, since)) in &statements {
-        let Some((at, before)) = before else { break };
-        let own = before.get(id).filter(|own| own.calls <= sums.calls);
+        let Some((at, slow, quick)) = before else {
+            break;
+        };
+        let own = slow.get(id).or_else(|| quick.get(id));
+        let own = own.filter(|own| own.calls <= sums.calls);
         // A statement begins again when its numbers were reset, or when it was forgotten for a while.
         let again = since.is_some_and(|since| since >= at);
         let slow = match own.filter(|_| !again) {
             Some(own) => sums.slow_since(own),
-            // It has at least the one that made it slow, also among so many quick ones that the sums do not show it.
-            None => sums.slow_since(&Sums::NONE).max(1),
+            None if again => sums.slow_since(&Sums::NONE),
+            // What it stood at is not known, as after a restart of the agent, but that it was never slow. So it has one at least, and
+            // what it took before could make others look slow.
+            None => u64::from(sums.longest >= SLOW_MS),
         };
         if slow > 0 {
             *new.entry(database.clone()).or_default() += slow;
         }
     }
     let kept = statements.into_iter().map(|(id, (_, sums, _))| (id, sums));
+    let (statements, quick) = kept.partition(|(_, sums)| sums.longest >= SLOW_MS);
     Slow {
         new,
         by_database: true,
+        unplaced: false,
         lost: false,
         seen: Seen::Pgsql {
             at: now,
-            statements: kept.collect(),
+            statements,
+            quick,
         },
     }
 }
@@ -350,26 +451,48 @@ const MY_CONNECTIONS: &str = "SELECT (SELECT CAST(VARIABLE_VALUE AS SIGNED) FROM
     CAST(@@GLOBAL.performance_schema AND EXISTS (SELECT 1 FROM performance_schema.setup_consumers \
         WHERE NAME = 'statements_digest' AND ENABLED = 'YES') AS SIGNED)";
 
-/// How many statements of each schema took a second or longer. The histogram has a step at exactly that, and is read only for the digests
-/// that were ever slow: it has 450 steps for each.
-const MY_STATEMENTS: &str = "SELECT CAST(COALESCE(s.SCHEMA_NAME, '') AS CHAR), CAST(SUM(h.COUNT_BUCKET) AS SIGNED) \
-    FROM performance_schema.events_statements_summary_by_digest s \
-    STRAIGHT_JOIN performance_schema.events_statements_histogram_by_digest h \
-        ON h.SCHEMA_NAME <=> s.SCHEMA_NAME AND h.DIGEST <=> s.DIGEST \
-    WHERE s.MAX_TIMER_WAIT >= ? AND h.BUCKET_TIMER_LOW >= ? \
-        AND NOT (s.SCHEMA_NAME <=> 'performance_schema') GROUP BY 1";
+/// How many statements of each schema took a second or longer, and of all. The histograms have a step at exactly that. The one by digest is
+/// read only for the digests that were ever slow: it has 450 steps for each. MySQL makes no digest of a prepared statement that a client
+/// executes, so only the first row has these. It comes first: a statement that ends meanwhile is then missing there, and not counted twice.
+fn my_statements() -> String {
+    let slow = u64::from(SLOW_SECONDS) * 1_000_000_000_000;
+    format!(
+        "SELECT CAST(NULL AS CHAR), CAST(COALESCE(SUM(COUNT_BUCKET), 0) AS SIGNED) \
+            FROM performance_schema.events_statements_histogram_global WHERE BUCKET_TIMER_LOW >= {slow} \
+        UNION ALL SELECT CAST(COALESCE(s.SCHEMA_NAME, '') AS CHAR), CAST(SUM(h.COUNT_BUCKET) AS SIGNED) \
+            FROM performance_schema.events_statements_summary_by_digest s \
+            STRAIGHT_JOIN performance_schema.events_statements_histogram_by_digest h \
+                ON h.SCHEMA_NAME <=> s.SCHEMA_NAME AND h.DIGEST <=> s.DIGEST \
+            WHERE s.MAX_TIMER_WAIT >= {slow} AND h.BUCKET_TIMER_LOW >= {slow} GROUP BY 1"
+    )
+}
 
-/// The files of a schema's tables. Its name has only characters that stand for themselves in them.
-const MY_SIZE: &str = "SELECT CAST((SELECT COALESCE(SUM(FILE_SIZE), 0) FROM information_schema.INNODB_TABLESPACES \
-        WHERE SUBSTRING_INDEX(NAME, '/', 1) = ?) AS SIGNED) \
-    FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?";
+/// The size of the files of the tables of schema `name`, which has only characters that stand for themselves there and here.
+fn my_size(name: &str) -> String {
+    format!(
+        "SELECT CAST((SELECT COALESCE(SUM(FILE_SIZE), 0) FROM information_schema.INNODB_TABLESPACES \
+            WHERE SUBSTRING_INDEX(NAME, '/', 1) = '{name}') AS SIGNED) \
+        FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '{name}'"
+    )
+}
+
+/// The rows that `question` has. It goes as text, so the server has a digest of it in the schema of the looks, and it can be told from what
+/// others ask.
+async fn my_rows(
+    connection: &mut sqlx::MySqlConnection,
+    question: String,
+) -> Result<Vec<sqlx::mysql::MySqlRow>, Fault> {
+    answer(sqlx::raw_sql(AssertSqlSafe(question)).fetch_all(connection)).await
+}
 
 async fn mysql(target: &Target, seen: Option<&Seen>, names: &[String]) -> Result<Look, Fault> {
     let admin = session::Admin::new(target.address, target.port, &target.password);
     let mut connection = login(&admin.my_options(MY_OWN)).await?;
     answer(sqlx::raw_sql(MY_LIMITS).execute(&mut connection)).await?;
-    let row = sqlx::query_as::<_, (i64, i64, i64)>(MY_CONNECTIONS);
-    let (connected, limit, tells) = answer(row.fetch_one(&mut connection)).await?;
+    let rows = my_rows(&mut connection, MY_CONNECTIONS.to_owned()).await?;
+    let row = rows.first().ok_or(Fault::Unreadable)?;
+    let column = |at| row.try_get::<i64, usize>(at).map_err(|_| Fault::Unreadable);
+    let (connected, limit, tells) = (column(0)?, column(1)?, column(2)?);
     let number = |number: i64| u64::try_from(number).map_err(|_| Fault::Unreadable);
     let mut look = Look {
         connections: number(connected)?.saturating_sub(1),
@@ -377,25 +500,19 @@ async fn mysql(target: &Target, seen: Option<&Seen>, names: &[String]) -> Result
         slow: None,
         sizes: BTreeMap::new(),
     };
+    look.takes_clients(0)?;
     let mut answered = true;
     if tells != 0 {
-        let picoseconds = i64::from(SLOW_SECONDS) * 1_000_000_000_000;
-        let rows = sqlx::query_as::<_, (String, i64)>(MY_STATEMENTS)
-            .bind(picoseconds)
-            .bind(picoseconds);
-        match answer(rows.fetch_all(&mut connection)).await {
-            Ok(rows) => {
-                let rows = rows.into_iter();
-                let all = rows.filter_map(|(name, all)| Some((name, u64::try_from(all).ok()?)));
-                look.slow = Some(my_new(all.collect(), seen));
-            }
+        match my_slow(&mut connection, seen).await {
+            Ok(slow) => look.slow = Some(slow),
             Err(fault) => answered = fault != Fault::TimedOut,
         }
     }
     if answered {
         look.sizes = sizes(&mut connection, names, async |connection, name| {
-            let size = sqlx::query_scalar(MY_SIZE).bind(name).bind(name);
-            answer(size.fetch_optional(connection)).await
+            let rows = my_rows(connection, my_size(name)).await?;
+            let size = rows.first().map(|row| row.try_get(0));
+            size.transpose().map_err(|_| Fault::Unreadable)
         })
         .await;
     }
@@ -403,22 +520,63 @@ async fn mysql(target: &Target, seen: Option<&Seen>, names: &[String]) -> Result
     Ok(look)
 }
 
-/// What is new in `databases` since `seen`. A server that started again counts from zero.
-fn my_new(databases: BTreeMap<String, u64>, seen: Option<&Seen>) -> Slow {
+async fn my_slow(
+    connection: &mut sqlx::MySqlConnection,
+    seen: Option<&Seen>,
+) -> Result<Slow, Fault> {
+    let (mut all, mut databases) = (0, BTreeMap::new());
+    for row in my_rows(connection, my_statements()).await? {
+        let read = || Ok::<_, sqlx::Error>((row.try_get(0)?, row.try_get(1)?));
+        let (name, count): (Option<String>, i64) = read().map_err(|_| Fault::Unreadable)?;
+        let count = u64::try_from(count).map_err(|_| Fault::Unreadable)?;
+        match name {
+            None => all = count,
+            Some(name) => drop(databases.insert(name, count)),
+        }
+    }
+    Ok(my_new(databases, all, seen))
+}
+
+/// What is new in `databases` and in `all` since `seen`. A server that started again counts from zero.
+fn my_new(databases: BTreeMap<String, u64>, all: u64, seen: Option<&Seen>) -> Slow {
+    let none = BTreeMap::new();
     let before = match seen {
-        Some(Seen::Mysql { databases }) => Some(databases),
+        Some(Seen::Mysql { all: before, .. }) if *before > all => Some((&none, 0)),
+        Some(Seen::Mysql {
+            databases, beside, ..
+        }) => Some((databases, *beside)),
         _ => None,
     };
-    let new = databases.iter().filter_map(|(name, all)| {
-        let before = before?.get(name).copied().unwrap_or(0);
-        let new = if before <= *all { all - before } else { *all };
-        (new > 0).then(|| (name.clone(), new))
-    });
+    let mut new = BTreeMap::new();
+    // A statement that ended between the two counts is not in all of them yet, so this can fall for a moment.
+    let beside = all.saturating_sub(databases.values().sum());
+    if let Some((before, _)) = before {
+        for (name, count) in databases.iter().filter(|(name, _)| *name != MY_OWN) {
+            let before = before.get(name).copied().unwrap_or(0);
+            let grown = if before <= *count {
+                count - before
+            } else {
+                *count
+            };
+            if grown > 0 {
+                new.insert(name.clone(), grown);
+            }
+        }
+    }
+    let unplaced = before.map_or(0, |(_, before)| beside.saturating_sub(before));
+    if unplaced > 0 {
+        *new.entry(String::new()).or_default() += unplaced;
+    }
     Slow {
-        new: new.collect(),
+        new,
         by_database: true,
+        unplaced: unplaced > 0,
         lost: false,
-        seen: Seen::Mysql { databases },
+        seen: Seen::Mysql {
+            databases,
+            all,
+            beside: beside.max(before.map_or(0, |(_, before)| before)),
+        },
     }
 }
 
@@ -468,6 +626,7 @@ fn redis(at: SocketAddr, password: &str, seen: Option<&Seen>) -> Result<Look, Fa
         slow: None,
         sizes: BTreeMap::new(),
     };
+    look.takes_clients(0)?;
     let slow = i64::from(SLOW_SECONDS) * 1_000_000;
     let logs = setting("slowlog-log-slower-than").is_some_and(|from| (0..=slow).contains(&from));
     let room = setting("slowlog-max-len").unwrap_or(0);
@@ -504,6 +663,7 @@ fn redis_new(entries: &[(i64, i64)], run: String, seen: Option<&Seen>) -> Slow {
     let mut slow = Slow {
         new: BTreeMap::new(),
         by_database: false,
+        unplaced: false,
         lost: false,
         seen: Seen::Redis {
             run,

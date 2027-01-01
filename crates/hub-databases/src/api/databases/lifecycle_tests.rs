@@ -357,3 +357,115 @@ async fn charter_interrupted_destroy_leaves_the_database_retryable(app: Applicat
     );
     assert_eq!(destroy(&s, "retry-drop").await["status"], "succeeded");
 }
+
+/// A person restarts a server, whose container is then made anew. Nothing else of the Hub asks for that, and a failure leaves the server
+/// active, as the node has the container from before run again.
+#[laravel::test(app = scripted_app)]
+async fn only_a_person_restarts_a_server(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let server = orbit_hub_test_support::databases::active_agent_pg_server(&agent).await;
+    let path = "/api/v1/database-servers/pg/restart";
+    let (status, res) = call(&s, Method::POST, path, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["data"]["kind"], "database_server.restart");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(!done.to_string().contains("pg-admin-secret"));
+    let params = last(&s, action::DATABASE_SERVER_CREATE);
+    assert_eq!(
+        (&params["restart"], &params["slug"]),
+        (&json!(true), &json!("pg"))
+    );
+    assert_eq!(
+        (&params["address"], &params["tag"]),
+        (&json!("10.0.0.5"), &json!("18"))
+    );
+    let now = async || ddb::get_server("pg").await.unwrap().unwrap();
+    assert_eq!(now().await.status, "active");
+
+    // What Orbit does by itself when the bridge of the node changes is no restart.
+    super::rebind_server(&s, &now().await).await.unwrap();
+    let params = last(&s, action::DATABASE_SERVER_CREATE);
+    assert_eq!(
+        (&params["rebind"], &params["restart"]),
+        (&json!(true), &Value::Null)
+    );
+
+    let orders = agent.runs().len();
+    for (status, code) in [
+        ("failed", "database.server_inactive"),
+        ("transferring", "database.server_inactive"),
+    ] {
+        ddb::set_server_status(server, status, None, chrono::Utc::now())
+            .await
+            .unwrap();
+        let (refused, res) = call(&s, Method::POST, path, None).await;
+        assert_eq!(
+            (refused, &res["error"]["code"]),
+            (StatusCode::CONFLICT, &json!(code))
+        );
+    }
+    ddb::set_server_status(server, "active", None, chrono::Utc::now())
+        .await
+        .unwrap();
+    let held = s.locks.try_claim([crate::locks::Key::new(
+        crate::locks::ResourceKind::DatabaseServer,
+        server.to_string(),
+    )]);
+    let (refused, res) = call(&s, Method::POST, path, None).await;
+    assert_eq!(
+        (refused, &res["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("operation.target_busy"))
+    );
+    drop(held);
+    let (missing, _) = call(
+        &s,
+        Method::POST,
+        "/api/v1/database-servers/none/restart",
+        None,
+    )
+    .await;
+    assert_eq!(missing, StatusCode::NOT_FOUND);
+    assert_eq!(agent.runs().len(), orders);
+}
+
+fn without_a_container() -> Application {
+    crate::app::testing_with(|s| {
+        let missing = |_: &str, _: &Value| {
+            let why = "there is no container to restart";
+            let code = "database.server_container_missing";
+            Err(orbit_proto::ActionError::coded(code, why))
+        };
+        let agent = crate::bus::fake::Agent::new(missing);
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// The node has no container of Orbit to restart, or could not get a new one to answer.
+#[laravel::test(app = without_a_container)]
+async fn a_restart_that_fails_leaves_the_server_active(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    orbit_hub_test_support::databases::active_agent_pg_server(&agent).await;
+    let (_, res) = call(
+        &s,
+        Method::POST,
+        "/api/v1/database-servers/pg/restart",
+        None,
+    )
+    .await;
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(
+        done["error_code"], "database.server_container_missing",
+        "{done}"
+    );
+    let server = ddb::get_server("pg").await.unwrap().unwrap();
+    assert_eq!(
+        (&*server.status, server.address.as_deref()),
+        ("active", Some("10.0.0.5"))
+    );
+}

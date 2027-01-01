@@ -400,6 +400,7 @@
               "api/database/server-show",
               "api/database/server-update",
               "api/database/server-transfer",
+              "api/database/server-restart",
               "api/database/server-destroy",
               "api/database/create",
               "api/database/register",

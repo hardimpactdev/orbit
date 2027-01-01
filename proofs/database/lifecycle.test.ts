@@ -362,6 +362,22 @@ test(
         // A server that Orbit creates can tell its slow queries.
         expect(superuser(w, "proof-pg", "SHOW shared_preload_libraries; SELECT extname FROM pg_extension WHERE extname LIKE 'pg_stat%';")).toBe("pg_stat_statements\npg_stat_statements");
         expect(runs()).toEqual(before);
+        // The list says how large a database is and how many users it has, and names no login.
+        for (const row of ok("GET", databases).data) for (const hidden of ["username", "users", "password"]) expect(row).not.toHaveProperty(hidden);
+      }
+
+      // Only a person restarts a server. It gets a new container on the same data, and the others keep running.
+      async function restarted() {
+        const runs = (slug: string) => exec(w, node, ["docker", "inspect", "-f", "{{.Id}} {{.State.StartedAt}}", container(slug)]);
+        const others = () => ["proof-my", "proof-vk"].map(runs);
+        refuse([[404, "not_found", "POST", servers + "/none/restart"]], others);
+        const [before, kept] = [runs("proof-pg"), others()];
+        await run("POST", servers + "/proof-pg/restart", undefined, { kind: "database_server.restart", node, seconds: 180 });
+        expect(runs("proof-pg")).not.toBe(before);
+        expect(others()).toEqual(kept);
+        expect(server("proof-pg")).toMatchObject({ status: "active" });
+        expect(query("proof-app", "SELECT count(*) AS n FROM proof_items").rows).toEqual([{ n: "2" }]);
+        expect(superuser(w, "proof-pg", "SHOW shared_preload_libraries;")).toBe("pg_stat_statements");
       }
 
       async function gone() {
@@ -382,7 +398,7 @@ test(
         outcomes.push({ id: "destroyed", lane: "D", status: "succeeded", code: "volumes_kept" });
       }
 
-      for (const part of [nothingYet, serve, postgres, imports, registered, mysql, owner, valkey, pool, keptVolume, measured, gone]) await section(observations, part.name, part);
+      for (const part of [nothingYet, serve, postgres, imports, registered, mysql, owner, valkey, pool, keptVolume, measured, restarted, gone]) await section(observations, part.name, part);
     }),
   900000,
 );

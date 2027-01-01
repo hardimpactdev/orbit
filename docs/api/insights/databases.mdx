@@ -183,21 +183,22 @@ This caller reaches one PostgreSQL server with two databases, and one Valkey ser
 
 ## How it is measured
 
-Once a minute the `orbit-agent` of each machine asks the managed database servers that run on it, each over one connection and for a few seconds at most. It asks nothing of a server that is stopped, and never starts, restarts or changes one. A server that refuses the connection, such as a full one, or that takes too long is a gap in that minute, and is asked again in the next.
+Once a minute the `orbit-agent` of each machine asks the managed database servers that run on it, each over one connection and for a few seconds at most. It asks nothing of a server that is stopped, and never starts, restarts or changes one. A server that takes too long, or on which every slot for an ordinary client is taken, is asked nothing more. It is a gap in that minute, and is asked again in the next.
 
 | Server | Connections | Slow queries |
 | --- | --- | --- |
-| PostgreSQL | Client connections, of `max_connections`. | By database, from the extension `pg_stat_statements`. Only a server that has it loaded tells them. |
-| MySQL | `Threads_connected`, of `max_connections`. | By database, from the statement histograms of the Performance Schema. That also has the queries that failed. |
+| PostgreSQL | Client connections, of `max_connections`. It is full when only the slots kept for administrators are left. | By database, from the extension `pg_stat_statements`. Only a server that has it loaded tells them. |
+| MySQL | `Threads_connected`, of `max_connections`. | From the statement histograms of the Performance Schema, also of queries that failed. By database unless they are prepared statements. |
 | Valkey | `connected_clients`, of `maxclients`. | For the server only, from its slow log. |
 
 The agent's own connection is not counted. A query is slow when it took `slow_seconds` or longer.
 
-- PostgreSQL keeps sums for each statement, and no list of its runs. A statement that ran once within the minute is counted exactly. When it ran several times, the number of slow runs is estimated from how the sums grew. A few slow runs can hide among many quick ones of the same statement, and are not counted then. A query that failed or was cancelled is in no sum.
+- PostgreSQL keeps sums for each statement, and no list of its runs. A statement that ran once or twice within the minute is counted exactly. When it ran more often, the smallest number of slow runs counts that the sums allow: it is never too high, and can be too low when slow runs are among many quick ones of the same statement. A query that failed or was cancelled is in no sum.
+- MySQL does not say in which database a client executed a prepared statement, as Laravel and others do. The server has these queries. From the first one until a day after the last one its databases are `not_told`, as their numbers would be too low.
 - A Valkey slow log that is off, or that only takes commands above one second, tells nothing. Neither does one that overflowed within the minute.
 - A query counts when it ended, and appears up to two minutes later.
 
-Every PostgreSQL server that Orbit creates has `pg_stat_statements`. [Slow queries of an older server](/concepts/databases#slow-queries-of-an-older-server) says how to add it to one that was there before.
+Every PostgreSQL server that Orbit creates has `pg_stat_statements`. One that was there before gets it when you restart it with [`database:server:restart`](/api/database/server-restart).
 
 No text of a query and no name of a login or a database user leaves the server.
 
@@ -226,7 +227,7 @@ What was not measured is `null`, never `0`. `coverage` says how much of a span a
 | --- | --- |
 | `absent` | The machine was scraped, and has no measurement: the server was stopped, full or too slow, or it was not there yet. |
 | `missed_scrapes` | Prometheus lacks scrapes of the machine. |
-| `not_told` | The server was measured and does not tell this: PostgreSQL without `pg_stat_statements`, and Valkey by database. |
+| `not_told` | The server was measured and does not tell this: PostgreSQL without `pg_stat_statements`, Valkey by database, and MySQL by database while it gets prepared statements. |
 | `unknown_start` | The counter already stood above zero when it was first seen, such as after an outage of more than an hour. What it had then is in no number. |
 | `reset` | The machine lost its counts and began at zero. |
 | `pending` | The hour began, or the server or database was added, less than five minutes ago. |
@@ -234,7 +235,7 @@ What was not measured is `null`, never `0`. `coverage` says how much of a span a
 
 `sources.metrics` has the state of the whole answer, as on the [Dashboard](/api/insights/dashboard#what-is-not-known). It is `unavailable` with a reason when Metrics is off, not set up or does not answer. That includes a Metrics node whose `orbit-agent` is older than this read: update the agent there. A server on a machine with an older agent is a gap.
 
-The numbers begin with the release that brought them, and Prometheus keeps 32 days. So `30d` has hardly any previous window to compare with. Databases that Orbit only knows by their address are not measured.
+The numbers begin with the release that brought them, and Prometheus keeps 32 days. So `30d` has hardly any previous window to compare with. Databases that Orbit only knows by their address are not measured. After the Hub's database was restored from a backup, a new server or database can get an ID that was used since that backup, with the numbers of that time.
 
 ## Flow
 

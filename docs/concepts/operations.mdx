@@ -76,7 +76,7 @@ For each step of an Operation, the Hub sends one whole-action order to the targe
 | 6 minutes | `instance.sleep`, `instance.wake` |
 | 62 minutes | `database.import` (the load's 60-minute hard limit and 2 minutes to pull the order and send the receipt) |
 | 10 minutes | `database_user.create` |
-| 15 minutes | `database_server.create` |
+| 15 minutes | `database_server.create`, also for `database_server.restart` |
 | 16 minutes 30 seconds | `macos.app_sign` (600-second signing budget, two 180-second transfers, and 30-second delivery margin; see [macOS release signing](/concepts/macos-release-signing)) |
 | 13 minutes 30 seconds (`prepare`) or 18 minutes 30 seconds (`deliver`) | `macos.ios_delivery` (10 minutes to prepare or 15 minutes to deliver, plus 3 minutes for cleanup and 30 seconds for delivery of the order) |
 | 15 minutes plus 5 per database and login | `database.create`, `database.register`, `database.test_clean`, `database.destroy` |

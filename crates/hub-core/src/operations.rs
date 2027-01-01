@@ -752,6 +752,7 @@ pub fn node_ownership(op: &Operation) -> Option<(crate::locks::Mode, Vec<String>
         | kinds::databases::IMPORT
         | kinds::databases::SERVER_CREATE
         | kinds::databases::SERVER_DESTROY
+        | kinds::databases::SERVER_RESTART
         | kinds::databases::CREATE
         | kinds::databases::REGISTER
         | kinds::databases::DESTROY

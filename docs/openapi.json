@@ -9669,6 +9669,55 @@
         }
       }
     },
+    "/api/v1/database-servers/{database_server}/restart": {
+      "post": {
+        "operationId": "database-server-restart",
+        "summary": "Restart a database server",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Starts a `database_server.restart` Operation by which a person restarts a server: the node makes its container anew on the same data volume, with the command that servers have now, and checks the login. A PostgreSQL server from before Orbit counted slow queries does so from then on. All connections to the server end. When the new container does not answer, the one from before runs again and the Operation fails. Orbit restarts no server by itself.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DatabaseServerSlug"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `database_server.restart` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `operation.target_busy`, also while a `database` role relocation moves the servers of the node, or `operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/database-connections": {
       "get": {
         "operationId": "database-list",
@@ -9676,7 +9725,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Lists the managed database connections that the caller reaches, ordered by slug, with optional server filter and cursor pagination: those whose server is on its own node or on a node it has a grant to, or all of them with Hub access. Each has its size and when the server said so. Passwords are never returned.",
+        "description": "Lists the managed database connections that the caller reaches, ordered by slug, with optional server filter and cursor pagination: those whose server is on its own node or on a node it has a grant to, or all of them with Hub access. Each has its size and when the server said so. No login name and no password is returned.",
         "parameters": [
           {
             "name": "server",
@@ -9711,7 +9760,7 @@
                     "data": {
                       "type": "array",
                       "items": {
-                        "$ref": "#/components/schemas/DatabaseConnectionListed"
+                        "$ref": "#/components/schemas/DatabaseListed"
                       }
                     },
                     "meta": {
@@ -39468,23 +39517,139 @@
           }
         }
       },
-      "DatabaseConnectionListed": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/DatabaseConnection"
+      "DatabaseListed": {
+        "type": "object",
+        "description": "A database in a list, with its size. It names no login: `database:show` and `database:user:list` do.",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "slug",
+          "driver",
+          "server_id",
+          "owner_instance_id",
+          "database",
+          "locale",
+          "status",
+          "created_at",
+          "updated_at",
+          "server",
+          "node",
+          "port",
+          "has_password",
+          "users_count",
+          "size"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Numeric database connection ID."
           },
-          {
-            "type": "object",
-            "required": [
-              "size"
+          "slug": {
+            "type": "string",
+            "description": "Unique database connection slug."
+          },
+          "driver": {
+            "type": "string",
+            "enum": [
+              "pgsql",
+              "mysql",
+              "redis"
             ],
-            "properties": {
-              "size": {
-                "$ref": "#/components/schemas/DatabaseSize"
-              }
-            }
+            "description": "Database driver (`pgsql`, `mysql`, or `redis`)."
+          },
+          "server_id": {
+            "type": "integer",
+            "description": "Hosting database server ID."
+          },
+          "owner_instance_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Owning Instance ID, or null."
+          },
+          "database": {
+            "type": "string",
+            "description": "Database name (or Valkey logical DB index)."
+          },
+          "locale": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "PostgreSQL builtin locale selected at creation (`C` or `C.UTF-8`), or null."
+          },
+          "acl_rules": {
+            "type": "string",
+            "description": "Rendered Valkey ACL rule string (present only on `redis` connections)."
+          },
+          "test_database": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Base test database name (`<database>_test`) when a parallel test database pool is provisioned."
+          },
+          "test_processes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Number of parallel test worker databases (`1` to `32`) when a test database pool is provisioned."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "active",
+              "removing",
+              "failed"
+            ],
+            "description": "Database lifecycle status."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "ISO 8601 UTC creation timestamp."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "ISO 8601 UTC last update timestamp."
+          },
+          "server": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Backing managed database server slug."
+          },
+          "node": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name of the node hosting the database server."
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Published PostgreSQL TCP port on the server."
+          },
+          "has_password": {
+            "type": "boolean",
+            "description": "True when an owner password is stored encrypted in the Hub."
+          },
+          "users_count": {
+            "type": "integer",
+            "description": "Number of additional scoped users recorded on this database."
+          },
+          "size": {
+            "$ref": "#/components/schemas/DatabaseSize"
           }
-        ]
+        }
       },
       "DatabaseTestLease": {
         "type": "object",

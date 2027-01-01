@@ -23,7 +23,7 @@ fn slow_in(before: &[f64], since: &[f64]) -> u64 {
     sums(&[before, since].concat()).slow_since(&sums(before))
 }
 
-/// PostgreSQL keeps only sums of a statement. One call is known from these, and so are a few slow ones among many quick ones.
+/// PostgreSQL keeps only sums of a statement. They say of every call whether it was slow as far as that is certain, and never more.
 #[test]
 fn slow_calls_follow_from_the_sums_of_a_statement() {
     let quick = vec![2.0; 5000];
@@ -31,11 +31,35 @@ fn slow_calls_follow_from_the_sums_of_a_statement() {
     for (name, before, since, slow) in [
         ("none", vec![1500.0], vec![], 0),
         ("a slow one", vec![], vec![1500.0], 1),
-        ("exactly a second", vec![], vec![1000.0], 1),
-        ("just below", vec![], vec![999.9], 0),
+        ("exactly a second", vec![1500.0], vec![1000.0], 1),
+        ("just below", vec![1500.0], vec![999.9], 0),
         ("another slow one", vec![1500.0, 2000.0], vec![1200.0], 1),
         ("a quick one after a slow one", vec![1500.0], vec![20.0], 0),
+        ("the first slow one", vec![900.0], vec![1500.0], 1),
+        ("one of two", vec![1500.0], vec![900.0, 1500.0], 1),
+        (
+            "one of two, the longest so far",
+            vec![950.0],
+            vec![900.0, 1500.0],
+            1,
+        ),
+        ("one of three", vec![1500.0], vec![900.0, 900.0, 1500.0], 1),
+        (
+            "one and uneven quick ones",
+            vec![1500.0],
+            vec![1.0, 300.0, 1500.0],
+            1,
+        ),
+        ("both of two", vec![1500.0], vec![1100.0, 1400.0], 2),
         ("five slow ones", vec![1500.0], vec![1400.0; 5], 5),
+        ("five that grow", vec![900.0], vec![1400.0; 5], 5),
+        (
+            // One of 1500 and others below a second have the same sums.
+            "two among quick ones, of which one is certain",
+            vec![1500.0],
+            [vec![1.0; 40], vec![1100.0; 2]].concat(),
+            1,
+        ),
         ("many quick ones together", vec![1500.0], vec![400.0; 30], 0),
         (
             "one among quick ones",
@@ -62,6 +86,38 @@ fn slow_calls_follow_from_the_sums_of_a_statement() {
     }
 }
 
+/// Whatever the calls took, no more are counted than were slow, and one or two are counted exactly.
+#[test]
+fn no_slow_call_is_made_up() {
+    let times = [1.0, 300.0, 700.0, 990.0, 1000.0, 1010.0, 1500.0, 4000.0];
+    let slow = |calls: &[f64]| calls.iter().filter(|time| **time >= 1000.0).count() as u64;
+    for before in [
+        vec![],
+        vec![5.0; 3],
+        vec![990.0],
+        vec![1200.0],
+        vec![700.0, 9000.0],
+    ] {
+        for a in times {
+            assert_eq!(slow_in(&before, &[a]), slow(&[a]), "{before:?} {a}");
+            for b in times {
+                let two = [a, b];
+                assert_eq!(slow_in(&before, &two), slow(&two), "{before:?} {two:?}");
+                for c in times {
+                    for more in [
+                        vec![a, b, c],
+                        vec![a, a, b, c, c],
+                        [vec![a; 20], vec![b, c]].concat(),
+                    ] {
+                        let (found, were) = (slow_in(&before, &more), slow(&more));
+                        assert!(found <= were, "{before:?} {more:?}: {found} of {were}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn statement(database: &str, times: &[f64], since: Option<f64>) -> Statement {
     (database.into(), sums(times), since)
 }
@@ -70,6 +126,7 @@ fn statement(database: &str, times: &[f64], since: Option<f64>) -> Statement {
 #[test]
 fn a_statement_counts_from_the_look_that_saw_it_last() {
     let at = |statements: &[(&str, &[f64])]| Seen::Pgsql {
+        quick: BTreeMap::new(),
         at: 100.0,
         statements: statements
             .iter()
@@ -93,12 +150,20 @@ fn a_statement_counts_from_the_look_that_saw_it_last() {
             Some(&other),
             2,
         ),
+        // An agent that started again does not know what it took before.
         (
             "never slow before",
-            [vec![300.0; 900], vec![1500.0]].concat(),
+            [vec![900.0; 900], vec![1500.0]].concat(),
             Some(50.0),
             Some(&other),
             1,
+        ),
+        (
+            "still not slow",
+            vec![900.0; 2],
+            Some(50.0),
+            Some(&other),
+            0,
         ),
         (
             "reset since",
@@ -120,20 +185,32 @@ fn a_statement_counts_from_the_look_that_saw_it_last() {
     }
 }
 
+/// MySQL tells what was slow in each database, and in all. What is in no database for it is told apart, and counts once whatever ends
+/// between the two counts.
 #[test]
 fn mysql_counts_what_each_database_has_more_than_before() {
     let of = |all: &[(&str, u64)]| -> BTreeMap<String, u64> {
         all.iter().map(|(name, n)| ((*name).into(), *n)).collect()
     };
-    let seen = Seen::Mysql {
-        databases: of(&[("shop", 4), ("blog", 7)]),
+    let first = my_new(of(&[("shop", 4), ("blog", 7)]), 13, None);
+    assert_eq!((first.new, first.unplaced), (of(&[]), false));
+    let mut seen = first.seen;
+    let mut next = |databases: &[(&str, u64)], all| {
+        let slow = my_new(of(databases), all, Some(&seen));
+        seen = slow.seen.clone();
+        (slow.new, slow.unplaced)
     };
-    assert_eq!(my_new(of(&[("shop", 4)]), None).new, of(&[]));
-    let now = of(&[("shop", 6), ("blog", 7), ("new", 1)]);
-    assert_eq!(my_new(now, Some(&seen)).new, of(&[("shop", 2), ("new", 1)]));
+    let now = [("shop", 6), ("blog", 7), ("new", 1), (MY_OWN, 1)];
+    assert_eq!(next(&now, 17), (of(&[("shop", 2), ("new", 1)]), false));
+    // A prepared one.
+    assert_eq!(next(&now, 18), (of(&[("", 1)]), true));
+    assert_eq!(next(&now, 18), (of(&[]), false));
+    // One of the shop that ended after all were counted.
+    let now = [("shop", 7), ("blog", 7), ("new", 1), (MY_OWN, 1)];
+    assert_eq!(next(&now, 18), (of(&[("shop", 1)]), false));
+    assert_eq!(next(&now, 19), (of(&[]), false));
     // It started again meanwhile.
-    let now = of(&[("blog", 2)]);
-    assert_eq!(my_new(now, Some(&seen)).new, of(&[("blog", 2)]));
+    assert_eq!(next(&[("blog", 2)], 3), (of(&[("", 1), ("blog", 2)]), true));
 }
 
 /// Valkey numbers what it logs, and drops the oldest when its log is full.
@@ -232,7 +309,7 @@ fn keeps_secrets(look: &Look) {
 struct Real {
     server: Throwaway,
     target: Target,
-    _state: tempfile::TempDir,
+    state: tempfile::TempDir,
 }
 
 impl Real {
@@ -263,7 +340,7 @@ impl Real {
         Self {
             target: target(driver, address, port, &password),
             server,
-            _state: state,
+            state,
         }
     }
 
@@ -359,16 +436,43 @@ fn a_real_postgresql_tells_its_connections_slow_queries_and_sizes() {
     assert_eq!(real.slow(&mut seen), shop(1));
     assert_eq!(real.slow(&mut seen), BTreeMap::new());
     // The same statement, now mostly quick.
-    let mixed = [vec![0.001; 40], vec![1.1; 2]].concat();
+    let mixed = [vec![0.001; 40], vec![1.4; 2]].concat();
     run("SELECT pg_sleep($1) /* hunter2 */", &mixed);
     assert_eq!(real.slow(&mut seen), shop(2));
     run("SELECT pg_sleep($1), 'hunter2'", &[0.9]);
+    assert_eq!(real.slow(&mut seen), BTreeMap::new());
+    // The same statement slows down for the first time. What it took before is no part of that.
+    run("SELECT pg_sleep($1), 'hunter2'", &[1.5]);
+    assert_eq!(real.slow(&mut seen), shop(1));
+    assert_eq!(real.slow(&mut seen), BTreeMap::new());
+    // One of two in the same minute.
+    run("SELECT pg_sleep($1), 'hunter2'", &[0.9, 1.4]);
+    assert_eq!(real.slow(&mut seen), shop(1));
+    // An agent that starts again knows only the slow ones from before.
+    let kept = json!(seen).to_string();
+    run("SELECT pg_sleep($1), 2", &[0.9]);
+    assert_eq!(real.slow(&mut seen), BTreeMap::new());
+    run("SELECT pg_sleep($1), 2", &[1.5]);
+    seen = serde_json::from_str(&kept).unwrap();
+    assert_eq!(real.slow(&mut seen), shop(1));
     assert_eq!(real.slow(&mut seen), BTreeMap::new());
     unchanged(&container, &inspect(&real.server.0));
 
     // What a server was asked about by Orbit is no query of anybody: even a slow look would not count.
     let kept = restart_keeps(&real, &mut seen);
     assert_eq!(kept, BTreeMap::new());
+
+    // No client gets in any more but an administrator. That one asks nothing else then.
+    session::block_on(async {
+        let mut held = Vec::new();
+        while let Ok(one) = session::pg_connect(&owner).await {
+            held.push(one);
+        }
+        assert_eq!(held.len(), 97);
+        let full = look(&real.target, Some(&seen), vec!["shop".into()]).await;
+        assert!(full.is_err(), "{full:?}");
+    })
+    .unwrap();
 
     // As many connections as it takes, those for administrators included.
     session::block_on(async {
@@ -393,7 +497,7 @@ fn restart_keeps(real: &Real, seen: &mut Seen) -> BTreeMap<String, u64> {
 }
 
 /// A server from before this release has no `pg_stat_statements`. It tells the rest, Orbit's next converge leaves it running as it is,
-/// and it counts once a person followed the documented steps.
+/// and it counts once a person restarted it, without anything else done by hand.
 #[test]
 #[ignore = "runs a real PostgreSQL in Docker"]
 fn a_real_postgresql_from_before_is_left_as_it_is_until_a_person_restarts_it() {
@@ -432,21 +536,41 @@ fn a_real_postgresql_from_before_is_left_as_it_is_until_a_person_restarts_it() {
     assert_eq!((untold.limit, untold.slow), (100, None));
     assert!(untold.sizes["shop"] > Some(1_000_000));
 
-    // docs/concepts/databases.mdx, "Slow queries of an older server".
-    run("ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'");
-    run("CREATE EXTENSION IF NOT EXISTS pg_stat_statements");
-    assert_eq!(
-        real.look(None, &[]).unwrap().slow,
-        None,
-        "before the restart"
-    );
-    restart(server, address);
+    // A person restarts it with `database:server:restart`.
+    let settings = Settings {
+        prefix: &server.prefix,
+        state: real.state.path().to_str().unwrap(),
+        ..crate::test_settings()
+    };
+    let order = |more: serde_json::Value| {
+        let mut params = json!({
+            "driver": "pgsql", "slug": server.slug, "tag": "18", "port": server.port, "address": address,
+            "password": *real.target.password,
+        });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        crate::server_create(&settings, &params, || Ok(None), |_, _| Ok(None))
+    };
+    order(json!({"rebind": true})).unwrap();
+    unchanged(&container, &inspect(server));
+    run("CREATE TABLE kept (id int); INSERT INTO kept VALUES (7)");
+    let done = order(json!({"restart": true})).unwrap();
+    assert_eq!(done["changed"], true);
+    assert_eq!(inspect(server).status, "running");
+    // What Orbit does by itself afterwards leaves it as it is again.
+    let restarted = inspect(server);
+    order(json!({"rebind": true})).unwrap();
+    unchanged(&restarted, &inspect(server));
+    run("INSERT INTO kept SELECT 1 / (count(*) = 1)::int FROM kept WHERE id = 7");
     let mut seen = real.look(None, &[]).unwrap().slow.unwrap().seen;
     run("SELECT pg_sleep(1.2)");
     assert_eq!(
         real.slow(&mut seen),
         BTreeMap::from([("postgres".to_owned(), 1)])
     );
+    assert_eq!(real.slow(&mut seen), BTreeMap::new());
 }
 
 #[test]
@@ -504,6 +628,52 @@ fn a_real_mysql_tells_its_connections_slow_queries_and_sizes() {
     assert_eq!(restart_keeps(&real, &mut seen), BTreeMap::new());
     run(&["SELECT SLEEP(1.2)"]);
     assert_eq!(real.slow(&mut seen), shop(1));
+    // MySQL does not say in which database a client executed a prepared statement, as many frameworks do.
+    session::block_on(async {
+        let mut connection = session::my_connect(&owner).await.unwrap();
+        for seconds in [0.1, 1.2] {
+            let query = sqlx::query("SELECT SLEEP(?), 'hunter2'").bind(seconds);
+            query.execute(&mut connection).await.unwrap();
+        }
+        connection.close().await.unwrap();
+    })
+    .unwrap();
+    let prepared = real.look(Some(&seen), &[]).unwrap().slow.unwrap();
+    assert_eq!(prepared.new, BTreeMap::from([(String::new(), 1)]));
+    assert!(prepared.unplaced);
+    seen = prepared.seen;
+    assert_eq!(real.slow(&mut seen), BTreeMap::new());
+
+    // Every client slot is taken. MySQL keeps one more for an administrator, who learns that it is full and asks nothing else.
+    session::block_on(async {
+        let mut held = Vec::new();
+        while let Ok(one) = session::my_connect(&owner).await {
+            held.push(one);
+        }
+        assert_eq!(held.len(), 151);
+        let admin = session::Admin::new(address, port, &real.target.password);
+        let asked = async || -> (i64, i64) {
+            let mut connection = session::my_connect(&admin.my_options("mysql")).await.unwrap();
+            let asked = sqlx::query_as(
+                "SELECT (SELECT CAST(VARIABLE_VALUE AS SIGNED) FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Connections'), \
+                 (SELECT CAST(COALESCE(SUM(COUNT_STAR), 0) AS SIGNED) FROM performance_schema.events_statements_summary_by_digest \
+                  WHERE SCHEMA_NAME = 'performance_schema' AND (DIGEST_TEXT LIKE '%INNODB_TABLESPACES%' OR DIGEST_TEXT LIKE '%histogram_by_digest%'))",
+            );
+            let asked = asked.fetch_one(&mut connection).await.unwrap();
+            connection.close().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            asked
+        };
+        let before = asked().await;
+        assert!(before.1 > 0, "the looks before asked for both");
+        let full = look(&real.target, Some(&seen), vec!["shop".into()]).await;
+        assert!(full.is_err(), "{full:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after = asked().await;
+        // The look came once, and so did this question.
+        assert_eq!((after.0 - before.0, after.1), (2, before.1));
+    })
+    .unwrap();
     real.stopped();
 }
 

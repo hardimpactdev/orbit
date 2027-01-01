@@ -1,0 +1,45 @@
+sequenceDiagram
+  %% command: database:server:restart
+  %% kind: database_server.restart
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=hub pill=intent tone=blue
+  %% lane A icon=server pill=executes tone=amber
+  %% lane D icon=database pill=service tone=indigo
+  participant C as Person<br/>HTTP / MCP
+  participant G as Hub<br/>orbit-hub
+  participant A as Database node<br/>orbit-agent
+  participant D as Docker<br/>server container · data volume
+  Note over C,D: Orbit restarts no server by itself
+  C->>G: POST /api/v1/database-servers/{server}/restart
+  alt Request is refused
+    G--xC: Error with the reason<br/>403 · 404 · 409 · 422
+    %%> - `409 database.server_inactive` for a server that is being created, moved or removed, or failed. `409 operation.target_busy` while another Operation changes it, or while a relocation of the `database` role moves the servers of its node
+  else Request is accepted
+    Note over G: Claim the server
+    G-->>C: 202 Accepted · Operation ID
+    G->>A: Sealed database_server.create order with restart
+    alt There is no container of Orbit for the server
+      A--xG: database.server_container_missing
+      %%> A new container would begin with an empty volume
+    else There is one
+      A->>D: Create a new container on the same data volume<br/>with the command that servers have now
+      %%> PostgreSQL then loads `pg_stat_statements`, which counts slow queries. A container is only ever given that by a restart or when it is made
+      A->>D: Stop the one from before, and start the new one
+      %%> All connections to the server end
+      A->>D: Verify the admin login and engine version
+      opt PostgreSQL
+        A->>D: Create the extension pg_stat_statements
+      end
+      alt The new container answers
+        A->>D: Remove the one from before
+        A-->>G: Journaled result
+      else It does not
+        A->>D: Remove it, and run the one from before again
+        A--xG: Error
+      end
+    end
+    Note over G: The server stays active
+    C->>G: Read the Operation
+    G-->>C: Operation status and result
+  end

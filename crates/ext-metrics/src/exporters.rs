@@ -11,10 +11,10 @@ use futures::future::join_all;
 use laravel::{container::Inject, db::Connection};
 use orbit_extension::{
     CADDY_METRICS_PORT, CaddyMetricsListener, CadvisorConverge, CadvisorReads, DockerProcess,
-    DockerRestart, DockerStartup, DockerVolume, ExporterConverge, ExporterUnit, HOST_ROOT, Host,
+    DockerRestart, DockerStartup, DockerVolume, ExporterConverge, ExporterUnit, Host,
     HostInspection, HostLock, HostResult, NATIVE_CADVISOR_PORT, NODE_EXPORTER_JOB,
     NODE_EXPORTER_PORT, NodeExposure, NodeFacts, OpenPorts, Refusal, StartProcess,
-    cadvisor_arguments, reads_instances,
+    cadvisor_arguments, node_exporter_arguments, reads_instances,
 };
 use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize};
@@ -83,10 +83,7 @@ impl Exporter {
         let (image, command, inspection, volumes, healthcheck_command) = match self {
             Self::Node => (
                 "prom/node-exporter@sha256:3ac34ce007accad95afed72149e0d2b927b7e42fd1c866149b945b84737c62c3",
-                vec![
-                    format!("--path.rootfs={HOST_ROOT}"),
-                    format!("--web.listen-address={address}"),
-                ],
+                node_exporter_arguments(address),
                 HostInspection::Filesystem,
                 vec![],
                 None,
@@ -789,11 +786,7 @@ async fn install_docker(
         store::select_exporters(db, &started).await?;
     }
     for exporter in Exporter::ALL {
-        let running = match exporter {
-            Exporter::Node => RunningProcess::Keep,
-            Exporter::Cadvisor => RunningProcess::ReconcileSpec,
-        };
-        ensure_process(host, db, &selected, exporter, running).await?;
+        ensure_process(host, db, &selected, exporter, RunningProcess::ReconcileSpec).await?;
     }
     // The native exporter has a port of its own, so it serves until its successors do.
     match &existing {
@@ -1184,6 +1177,12 @@ pub(super) async fn auto_enroll(host: &dyn Host, node: &str) -> HostResult<()> {
     let db = host.database()?;
     let _lock = host.try_lock(SLUG, &format!("exporter:{node}"))?;
     let existing = store::node_exporters(&db, node).await?;
+    if let Some(row) = existing
+        .as_ref()
+        .filter(|row| row.enabled && row.mode == ExporterMode::Docker)
+    {
+        return update_node_exporter(host, &db, row).await;
+    }
     if existing
         .as_ref()
         .is_some_and(|row| !row.enabled || row.mode != ExporterMode::Host)
@@ -1276,6 +1275,29 @@ async fn ensure_process(
         ));
     }
     answers().await
+}
+
+/// Gives the `node_exporter` that runs in Docker the arguments of this release, such as the folder with what the agent measures. One that
+/// does not run is somebody's choice or has a fault, and stays as it is.
+async fn update_node_exporter(
+    host: &dyn Host,
+    db: &Connection,
+    placement: &Exporters,
+) -> HostResult<()> {
+    let facts = host.node(&placement.node).await?;
+    let here = facts
+        .is_some_and(|facts| facts.online && facts.wireguard_address == Some(placement.address));
+    if !here || !is_registered(host, placement, Exporter::Node).await? {
+        return Ok(());
+    }
+    ensure_process(
+        host,
+        db,
+        placement,
+        Exporter::Node,
+        RunningProcess::ReconcileSpec,
+    )
+    .await
 }
 
 async fn remove_process(
@@ -1719,6 +1741,16 @@ mod tests {
             caddy_metrics_port: None,
             native_cadvisor: None,
         };
+        let node = Exporter::Node.spec(&placement, CadvisorReads::Docker);
+        let node = node.startup.and_then(|startup| startup.command).unwrap();
+        // What the agent measures itself is in files that only this option has the exporter read.
+        assert!(
+            node.contains(
+                &"--collector.textfile.directory=/rootfs/var/lib/prometheus/node-exporter"
+                    .to_owned()
+            ),
+            "{node:?}"
+        );
         let cadvisor = Exporter::Cadvisor.spec(&placement, CadvisorReads::Docker);
         assert_eq!(
             cadvisor.image,

@@ -360,3 +360,98 @@ async fn the_database_servers_are_unavailable_while_the_agent_does_not_know_the_
     assert_eq!(nothing["databases"], empty);
     assert_eq!(nothing["sources"]["metrics"]["status"], "available");
 }
+
+/// A server and a database that take the place of deleted ones get no number of these, by the name, the node or the ID. A reader of the
+/// new node alone could not know of them either.
+#[laravel::test(app = testing_routes)]
+async fn a_replacement_inherits_no_measurement(app: Application) {
+    seed_metrics_node(&app).await;
+    place_metrics().await;
+    for (host, node) in [(12, "database-1"), (14, "database-2")] {
+        seed_node(&app, node, Ipv4Addr::new(10, 44, 0, host)).await;
+    }
+    seed_node(&app, READER, READER_IP).await;
+    grant("database-2").await;
+    let mut known = BTreeSet::new();
+    let (mut servers, mut databases) = (BTreeSet::new(), BTreeSet::new());
+    for node in ["database-1", "database-2", "database-2"] {
+        let (server, own) = add("main", node, "pgsql", &["shop", "blog"]).await;
+        assert!(servers.insert(server), "server {server} was another one");
+        for id in &own {
+            assert!(databases.insert(*id), "database {id} was another one");
+        }
+        // The node still reports what it read of the ones before.
+        let sizes = known.iter().map(|id: &i64| {
+            let size = json!({"bytes": 777, "observed_at": "2026-12-30T10:12:00Z"});
+            (id.to_string(), size)
+        });
+        report(&app, node, Some(Value::Object(sizes.collect()))).await;
+        let list = show(&app, LIST, SERVING_IP).await;
+        for row in list["data"].as_array().unwrap() {
+            assert_eq!(row["size"]["reason"], "pending", "{row}");
+        }
+        known.extend(own.iter().copied());
+        if node == "database-2" {
+            show(&app, &format!("{PATH}?period=30d"), READER_IP).await;
+            let asked = state(&app).await.bus.agent().unwrap().runs().pop().unwrap();
+            let query: Query = serde_json::from_value(asked.params.clone()).unwrap();
+            let asked: Vec<_> = query.servers.iter().map(|one| one.id).collect();
+            assert_eq!(asked, [server]);
+        }
+        // The newest one of each goes, as a destroy or the end of the server takes it.
+        ddb::delete_database(own[1]).await.unwrap();
+        ddb::delete_server(server).await.unwrap();
+    }
+}
+
+/// The list that has the sizes names no login, whoever asks and however. What is beside them stays.
+#[laravel::test(app = testing_routes)]
+async fn the_list_of_databases_names_no_login(app: Application) {
+    seed_node(&app, "database-1", Ipv4Addr::new(10, 44, 0, 12)).await;
+    seed_node(&app, READER, READER_IP).await;
+    grant("database-1").await;
+    let (_, ids) = add("main", "database-1", "pgsql", &["shop"]).await;
+    db::sql("UPDATE database_connections SET username = 'synthetic_owner_marker'")
+        .unwrap()
+        .update()
+        .await
+        .unwrap();
+    for user in ["synthetic_reader_marker", "synthetic_writer_marker"] {
+        let user = ddb::User {
+            username: user.into(),
+            password: db::encrypt("synthetic_password_marker".to_owned())
+                .await
+                .unwrap(),
+            read_only: true,
+            replication: false,
+            created_at: Utc::now(),
+        };
+        ddb::upsert_user(ids[0], &user).await.unwrap();
+    }
+    let size = json!({"bytes": 4096, "observed_at": "2026-12-30T10:12:00Z"});
+    let sizes = [(ids[0].to_string(), size)].into_iter().collect();
+    report(&app, "database-1", Some(Value::Object(sizes))).await;
+    let over_http = show(&app, LIST, SERVING_IP).await;
+    let of_reader = show(&app, LIST, READER_IP).await;
+    let over_mcp = tool(&app, "database-list", json!({})).await;
+    for answer in [over_http, of_reader, over_mcp] {
+        let text = answer.to_string();
+        assert!(!text.contains("marker"), "{text}");
+        let row = &answer["data"][0];
+        assert_eq!(
+            (&row["slug"], &row["users_count"]),
+            (&json!("shop"), &json!(2))
+        );
+        assert_eq!(
+            (&row["size"]["bytes"], &row["has_password"]),
+            (&json!(4096), &json!(true))
+        );
+        for name in ["username", "users", "password"] {
+            assert!(row.get(name).is_none(), "{name}");
+        }
+        crate::api::insights::tests::assert_fits("DatabaseListed", row);
+    }
+    // Who asks for one database by its name still gets its logins.
+    let one = show(&app, &format!("{LIST}/shop"), SERVING_IP).await;
+    assert_eq!(one["data"]["username"], "synthetic_owner_marker");
+}

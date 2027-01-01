@@ -599,7 +599,8 @@ pub mod action {
     pub const CLUSTER_CADDY_CONFIGURE: &str = "cluster.caddy_configure";
     /// Checks the candidate's and the members' HTTPS listeners under the Fleet Root CA.
     pub const CLUSTER_ROUTER_PROBE: &str = "cluster.router_probe";
-    /// Params `{"driver", "slug", "tag", "port", "address", "password", ...}`. Runs a managed PostgreSQL, MySQL or Valkey server.
+    /// Params `{"driver", "slug", "tag", "port", "address", "password", ...}`. Runs a managed PostgreSQL, MySQL or Valkey server. One that
+    /// runs is left as it is, unless its addresses change or `restart` says that a person restarts it.
     pub const DATABASE_SERVER_CREATE: &str = "database_server.create";
     /// Params `{"driver", "slug", ...}`. Creates a database and its owner (SQL) or ACL user (Valkey).
     pub const DATABASE_CREATE: &str = "database.create";

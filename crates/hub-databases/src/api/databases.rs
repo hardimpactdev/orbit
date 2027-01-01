@@ -105,6 +105,11 @@ pub fn routes(route: &mut super::Api<'_>) {
         server_destroy,
     );
     route.post(
+        "database:server:restart",
+        "/database-servers/{server}/restart",
+        server_restart,
+    );
+    route.post(
         "database:server:transfer",
         "/database-servers/{server}/transfer",
         transfer::start,
@@ -924,6 +929,51 @@ async fn server_destroy(state: Inject<AppState>, Path(slug): Path<String>) -> Ap
     Ok(accepted(op))
 }
 
+/// A person restarts a server: its container is made anew on its data, with the command that servers have now. Orbit restarts none by
+/// itself, so this is how one from before gets what only a start can bring, such as the library that counts slow queries.
+async fn server_restart(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult<Response> {
+    let server = find_server(&slug).await?;
+    database_node(&state, &server.node).await?;
+    let (server, op, claim) = super::transaction(async || {
+        let claim = claim_server(&state, server.id)?;
+        ensure_no_running_server_op(server.id).await?;
+        refuse_during_relocation(&server.node).await?;
+        // An Operation that ended since may have closed or moved it.
+        let server = ddb::get_server_by_id(server.id)
+            .await?
+            .filter(|now| now.status == "active" && now.node == server.node)
+            .ok_or_else(|| {
+                ApiError::conflict(
+                    "database.server_inactive",
+                    format!("database server {slug} is not active"),
+                )
+            })?;
+        let input = json!({"server_id": server.id, "slug": server.slug, "node": server.node, "driver": server.driver});
+        let op = operations::record(&server.node, kind::SERVER_RESTART, input).await?;
+        Ok((server, op, claim))
+    })
+    .await?;
+    operations::run_held(&state, op.clone(), claim, move |s| async move {
+        server_restart_job(&s, &server).await
+    });
+    Ok(accepted(op))
+}
+
+/// The server stays active whatever happens: when the new container does not answer, the node has the one from before run again.
+async fn server_restart_job(state: &AppState, server: &Server) -> JobResult {
+    let (server, address, password) = server_admin(server.id).await?;
+    let mut params = server_create_params(&server, &address, password.as_str()).await?;
+    params["restart"] = json!(true);
+    let out = operations::send_action(state, &server.node, action::DATABASE_SERVER_CREATE, params)
+        .await?;
+    let bound = out["addresses"][0].as_str().unwrap_or(&address);
+    let (bridge, lan) = (out["bridge_address"].as_str(), out["lan_address"].as_str());
+    ddb::set_server_bindings(server.id, bound, bridge, lan, Utc::now())
+        .await
+        .map_err(db_err)?;
+    Ok(out)
+}
+
 async fn server_destroy_job(state: &AppState, server: &Server, previous: &str) -> JobResult {
     let params = json!({"driver": server.driver, "slug": server.slug});
     let result =
@@ -1732,7 +1782,11 @@ async fn list(
         let server = ddb::get_server_by_id(d.server_id).await?;
         let size = measured::size(&state, server.as_ref(), &d);
         let mut row = view_on(d, server.as_ref()).await?;
-        row["size"] = json!(size);
+        if let Some(row) = row.as_object_mut() {
+            // No answer with measurements names a login. `database:show` and `database:user:list` do.
+            row.retain(|field, _| !["username", "users"].contains(&field.as_str()));
+            row.insert("size".into(), json!(size));
+        }
         views.push(row);
     }
     let items = views;
@@ -2237,6 +2291,7 @@ mod tests {
             kind::DESTROY,
             kind::USER_CREATE,
             kind::SERVER_DESTROY,
+            kind::SERVER_RESTART,
             kind::SERVER_TRANSFER,
             kind::WRITE,
             kind::IMPORT,
@@ -2857,7 +2912,9 @@ mod tests {
             ("server", json!("pg")),
             ("node", json!("db")),
             ("database", json!("shop_main")),
-            ("username", json!("shop_owner")),
+            // The list names no login.
+            ("username", Value::Null),
+            ("users", Value::Null),
             ("status", json!("active")),
             ("has_password", json!(true)),
             ("users_count", json!(0)),

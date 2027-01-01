@@ -39,9 +39,12 @@ fn look(connections: u64, new: &[(&str, u64)], sizes: &[(&str, Option<u64>)]) ->
         slow: Some(Slow {
             new: new.iter().map(named).collect(),
             by_database: true,
+            unplaced: false,
             lost: false,
             seen: Seen::Mysql {
                 databases: BTreeMap::new(),
+                all: 0,
+                beside: 0,
             },
         }),
         sizes: sizes
@@ -60,7 +63,8 @@ fn lines(text: &str) -> Vec<&str> {
     text.lines().filter(|line| !line.starts_with('#')).collect()
 }
 
-/// A new counter shows zero until Prometheus saw it. What the Hub does not have counts for the server alone, and no name is shown.
+/// A counter says since when it counts, so that what it has when it is first scraped is known to be new. What the Hub does not have counts
+/// for the server alone, and no name is shown.
 #[test]
 fn a_server_shows_what_was_measured_by_the_ids_of_the_hub() {
     let (mut ledger, server) = (
@@ -83,8 +87,11 @@ fn a_server_shows_what_was_measured_by_the_ids_of_the_hub() {
         "orbit_database_connections{server=\"3\"} 7",
         "orbit_database_connections_max{server=\"3\"} 100",
         "orbit_database_slow_queries_total{server=\"3\"} 0",
-        "orbit_database_slow_queries_total{server=\"3\",database=\"12\"} 0",
+        "orbit_database_slow_queries_total{server=\"3\",database=\"12\"} 1",
         "orbit_database_slow_queries_total{server=\"3\",database=\"15\"} 0",
+        "orbit_database_slow_queries_start_timestamp_seconds{server=\"3\"} 1798600000",
+        "orbit_database_slow_queries_start_timestamp_seconds{server=\"3\",database=\"12\"} 1798600000",
+        "orbit_database_slow_queries_start_timestamp_seconds{server=\"3\",database=\"15\"} 1798600000",
         "orbit_database_size_bytes{server=\"3\",database=\"12\"} 4096",
     ];
     assert_eq!(lines(&first), expected);
@@ -92,6 +99,7 @@ fn a_server_shows_what_was_measured_by_the_ids_of_the_hub() {
         ("connections", "gauge"),
         ("connections_max", "gauge"),
         ("slow_queries_total", "counter"),
+        ("slow_queries_start_timestamp_seconds", "gauge"),
         ("size_bytes", "gauge"),
     ] {
         let family = format!("# TYPE orbit_database_{family} {kind}\n");
@@ -100,7 +108,7 @@ fn a_server_shows_what_was_measured_by_the_ids_of_the_hub() {
     let later = round(120, look(9, &[("shop", 2), ("shop_test", 4)], &[]));
     let slow: Vec<_> = lines(&later)
         .into_iter()
-        .filter(|line| line.contains("slow"))
+        .filter(|line| line.contains("slow_queries_total"))
         .collect();
     assert_eq!(
         slow,
@@ -129,8 +137,26 @@ fn a_server_shows_what_was_measured_by_the_ids_of_the_hub() {
         assert!(!text.contains("slow_queries"), "{text}");
         assert!(text.contains("connections{server=\"3\"} 5"), "{text}");
     }
+    // One of which it does not say where it was: no database has a number until a day after the last one.
+    let mut unplaced = look(5, &[("", 1)], &[]);
+    unplaced.slow.as_mut().unwrap().unplaced = true;
+    let (none, one) = (
+        "_total{server=\"3\"} ",
+        "_total{server=\"3\",database=\"12\"} ",
+    );
+    for (seconds, look, told) in [
+        (200, unplaced, false),
+        (200 + UNPLACED - 1, look(5, &[("shop", 2)], &[]), false),
+        (200 + UNPLACED, look(5, &[], &[]), true),
+    ] {
+        // Meanwhile the server has those of the databases too.
+        let all = if told || seconds > 200 { 7 } else { 5 };
+        let text = round(seconds, look);
+        assert!(text.contains(&format!("{none}{all}")), "{text}");
+        assert_eq!(text.contains(one), told, "{text}");
+    }
     // What was still in the log counts.
-    let text = round(240, look(5, &[], &[]));
+    let text = round(300 + UNPLACED, look(5, &[], &[]));
     assert!(
         text.contains("slow_queries_total{server=\"3\",database=\"12\"} 4"),
         "{text}"
@@ -303,7 +329,7 @@ async fn each_round_shows_the_servers_that_answer_and_an_agent_that_starts_again
         "orbit_database_connections_max{server=\"4\"} 10000",
         "orbit_database_slow_queries_total{server=\"4\"} 0",
     ];
-    assert_eq!(lines(&text), first);
+    assert_eq!(lines(&text)[..3], first);
     // Each was asked once in that round.
     assert_eq!(valkey.came.load(Ordering::SeqCst), 1);
     assert_eq!(rounds.faults.keys().collect::<Vec<_>>(), [&5]);
@@ -335,10 +361,10 @@ async fn each_round_shows_the_servers_that_answer_and_an_agent_that_starts_again
     }
     assert!(shown.exists());
 
-    // Nobody reads the numbers without the host exporter.
+    // No package made the folder, as where the exporter runs in Docker.
     std::fs::remove_dir_all(&exported).unwrap();
     rounds.round(&uplink, &key).await.unwrap();
-    assert!(!exported.exists());
+    assert!(shown.exists());
 
     // The login is in no file and in no log, and neither is what a server said.
     let ledger = std::fs::read_to_string(&rounds.ledger_file).unwrap();
@@ -356,4 +382,302 @@ async fn each_round_shows_the_servers_that_answer_and_an_agent_that_starts_again
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
+}
+
+/// Every moment after the first look at which a slow query ends, how long after a round Prometheus comes, and whether the database is new in
+/// the second round.
+fn moments() -> impl Iterator<Item = (i64, i64, bool)> {
+    let ends = [0, 1, 10, 30, 59, 60, 61, 119].into_iter();
+    ends.flat_map(|after| {
+        let offsets = [0, 1, 10, 29, 50, 59].into_iter();
+        offsets.flat_map(move |offset| [false, true].map(|came| (after, offset, came)))
+    })
+}
+
+/// What the exporter shows of server `id` and its one database, which has the same ID, in rounds at every full minute from `start`. A slow
+/// query ends `after` seconds after the first. With `came` the database is new in the round after the first.
+fn shows(id: i64, start: i64, after: i64, came: bool) -> Vec<String> {
+    let server = known(id, Driver::Pgsql, &[(id, "shop")]);
+    let before = known(id, Driver::Pgsql, &[]);
+    let mut ledger = Ledger::default();
+    let rounds = (0..6).map(|round| {
+        let seconds = round * 60;
+        let ended = (seconds - 60..seconds).contains(&after) && round > 0;
+        let server = if came && round == 0 { &before } else { &server };
+        let measured = [Measured {
+            server,
+            look: look(1, if ended { &[("shop", 1)] } else { &[] }, &[]),
+        }];
+        let now = at(start + seconds);
+        ledger.add(&measured[0], now);
+        ledger.render(&measured, now.timestamp())
+    });
+    rounds.collect()
+}
+
+/// The values of the counter of the database at each scrape, `offset` seconds after each round.
+fn scraped(after: i64, offset: i64, came: bool) -> Vec<(i64, Option<u64>)> {
+    let name = "orbit_database_slow_queries_total{server=\"3\",database=\"3\"} ";
+    let texts = shows(3, 0, after, came).into_iter();
+    let scrapes = texts.enumerate().map(|(round, text)| {
+        let mut all = lines(&text).into_iter();
+        let value = all.find_map(|line| line.strip_prefix(name));
+        (
+            round as i64 * 60 + offset,
+            value.map(|value| value.parse().unwrap()),
+        )
+    });
+    scrapes.collect()
+}
+
+/// Whenever a slow query ends and whenever Prometheus comes, it has the query within two minutes, and once.
+#[test]
+fn a_slow_query_is_scraped_within_two_minutes() {
+    for (after, offset, came) in moments() {
+        let scrapes = scraped(after, offset, came);
+        let first = scrapes.iter().find(|(_, value)| *value == Some(1)).unwrap();
+        assert!(
+            first.0 - after <= 120,
+            "after {after}, offset {offset}: {scrapes:?}"
+        );
+        assert_eq!(scrapes.last().unwrap().1, Some(1));
+    }
+}
+
+/// The same of the read: two minutes after the query ended it has one for the server, the database and all together, and so it has hours
+/// later. Also where an hour ends between two rounds.
+#[tokio::test]
+#[ignore = "runs a real Prometheus"]
+async fn a_slow_query_is_read_once_within_two_minutes() {
+    use orbit_proto::dashboard::{Period, databases as read};
+
+    // The first round is at 400 seconds into an hour. The others are 90 and 150 seconds before the end of it.
+    let starts = [0, 3110, 3050];
+    let cases: Vec<_> = starts
+        .into_iter()
+        .flat_map(|start| moments().map(move |(after, offset, came)| (start, after, offset, came)))
+        .zip(1..)
+        .collect();
+    let mut families: BTreeMap<String, String> = BTreeMap::new();
+    for ((start, after, offset, came), id) in &cases {
+        for (round, text) in shows(*id, *start, *after, *came).iter().enumerate() {
+            let time = at(start + round as i64 * 60 + offset).timestamp();
+            let exporter = format!("node_exporter_build_info{{server=\"{id}\"}} 1");
+            for line in lines(text).into_iter().chain([exporter.as_str()]) {
+                let (name, rest) = line.split_once('{').unwrap();
+                let (labels, value) = rest.split_once("} ").unwrap();
+                let samples = families.entry(name.to_owned()).or_default();
+                writeln!(
+                    samples,
+                    "{name}{{job=\"node_exporter\",node=\"database-{id}\",{labels}}} {value} {time}"
+                )
+                .unwrap();
+            }
+        }
+    }
+    let mut samples = String::new();
+    for (name, lines) in families {
+        writeln!(samples, "# TYPE {name} unknown\n{lines}").unwrap();
+    }
+    let samples = samples.replace("\n\n", "\n") + "# EOF\n";
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).display().to_string();
+    std::fs::write(path("samples"), samples).unwrap();
+    std::fs::write(path("config"), "global: {}\n").unwrap();
+    let bin = std::env::var("ORBIT_TEST_PROMETHEUS").expect("a Prometheus release folder");
+    let made = std::process::Command::new(format!("{bin}/promtool"))
+        .args(["tsdb", "create-blocks-from", "openmetrics", "--quiet"])
+        .args([path("samples"), path("data")])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = free.local_addr().unwrap();
+    drop(free);
+    struct Stopped(std::process::Child);
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let server = std::process::Command::new(format!("{bin}/prometheus"))
+        .arg(format!("--config.file={}", path("config")))
+        .arg(format!("--storage.tsdb.path={}", path("data")))
+        .arg("--storage.tsdb.retention.time=3650d")
+        .arg(format!("--web.listen-address={address}"))
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let _server = Stopped(server.unwrap());
+    for _ in 0..300 {
+        if tokio::net::TcpStream::connect(address).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let url = format!("http://{address}");
+    // Those with a query that ended at the same moment are asked about at once.
+    for same in cases.chunk_by(|((a, b, ..), _), ((c, d, ..), _)| (a, b) == (c, d)) {
+        let ((start, after, ..), _) = same[0];
+        for later in [120, 1800, 2 * 3600] {
+            let since = at(start);
+            let servers = same.iter().map(|(_, id)| read::Server {
+                id: *id,
+                node: format!("database-{id}"),
+                since,
+            });
+            let databases = same.iter().map(|(_, id)| read::Database {
+                id: *id,
+                server: *id,
+                since,
+            });
+            let query = read::Query {
+                servers: servers.collect(),
+                databases: databases.collect(),
+                end: at(start + after + later),
+                period: Period::Day,
+            };
+            let found = orbit_agent::dashboard::databases::answer(&url, &query, ANSWER).await;
+            assert_eq!(found.fault(&query), None);
+            let total = found.series[0].current.value;
+            assert_eq!(total, Some(same.len() as f64), "{start} {after} {later}");
+            for (case, id) in same {
+                let server = found.servers.found.iter().find(|one| one.id == *id);
+                let database = found.databases.found.iter().find(|one| one.id == *id);
+                let (server, database) = (server.unwrap(), database.unwrap());
+                for one in [&server.slow_queries, &database.slow_queries] {
+                    assert_eq!(one.current.value, Some(1.0), "{case:?} {later}: {one:?}");
+                }
+            }
+        }
+    }
+}
+
+/// What a node measures arrives in the read, through the exporter that Orbit runs in Docker where the node has no native one. Needs Docker,
+/// root for the folder of the exporter and the file systems it sees, and the Prometheus in `ORBIT_TEST_PROMETHEUS`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs a real node_exporter in Docker and a real Prometheus"]
+async fn the_docker_exporter_brings_what_was_measured_into_the_read() {
+    use orbit_docker::{Client, Spec};
+    use orbit_proto::{
+        dashboard::{Period, databases as read},
+        docker::HostInspection,
+    };
+    use std::net::SocketAddrV4;
+
+    const IMAGE: &str = "prom/node-exporter@sha256:3ac34ce007accad95afed72149e0d2b927b7e42fd1c866149b945b84737c62c3";
+    let port = || {
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        free.local_addr().unwrap().port()
+    };
+    let (exporter, prometheus) = (port(), port());
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = format!("orbit-look-{exporter}");
+    let (valkey, key) = (Valkey::start(), Arc::new(SealKey::generate()));
+    let servers = Servers {
+        servers: vec![Server {
+            id: 4,
+            slug: "cache".into(),
+            driver: "redis".into(),
+            address: Ipv4Addr::LOCALHOST,
+            port: valkey.port,
+            sealed_password: orbit_proto::seal::seal(&key.public(), PASSWORD.as_bytes()).unwrap(),
+            databases: Vec::new(),
+        }],
+    };
+    let answer = serde_json::to_vec(&servers).unwrap();
+    let mut line = Line::start().await;
+    line.answer(ask::DATABASE_SERVERS, move |_| Ok(answer.clone()))
+        .await;
+    let uplink = line.uplink();
+    // The folder that the agent uses on every node. Its file goes with this test.
+    struct Gone(PathBuf, String, Option<std::process::Child>);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = remove(&self.0);
+            let _ = std::process::Command::new("docker")
+                .args(["rm", "-f", &self.1])
+                .output();
+            if let Some(server) = &mut self.2 {
+                let _ = server.kill();
+                let _ = server.wait();
+            }
+        }
+    }
+    let mut gone = Gone(shown(&prefix), prefix.clone(), None);
+    let mut rounds = Rounds::new(&prefix, dir.path().to_str().unwrap(), shown(&prefix));
+    server::update_active(&rounds.active, |all| {
+        all.insert("cache".into());
+    })
+    .unwrap();
+    rounds.round(&uplink, &key).await.unwrap();
+
+    let docker = Client::new(orbit_docker::SOCKET, Duration::from_secs(60)).unwrap();
+    docker.ensure_image(IMAGE).await.unwrap();
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, exporter);
+    let spec = Spec {
+        image: IMAGE.into(),
+        command: Some(orbit_proto::metrics::node_exporter_arguments(address)),
+        host_network: true,
+        host_inspection: Some(HostInspection::Filesystem),
+        ..Default::default()
+    };
+    let id = docker.create(&prefix, spec).await.unwrap();
+    docker.start(&id).await.unwrap();
+
+    let config = format!(
+        "global:\n  scrape_interval: 1s\nscrape_configs:\n  - job_name: node_exporter\n    static_configs:\n      - targets: ['{address}']\n        labels: {{node: database-1}}\n"
+    );
+    std::fs::write(dir.path().join("prometheus.yml"), config).unwrap();
+    let bin = std::env::var("ORBIT_TEST_PROMETHEUS").expect("a Prometheus release folder");
+    let server = std::process::Command::new(format!("{bin}/prometheus"))
+        .arg(format!(
+            "--config.file={}",
+            dir.path().join("prometheus.yml").display()
+        ))
+        .arg(format!(
+            "--storage.tsdb.path={}",
+            dir.path().join("data").display()
+        ))
+        .arg(format!("--web.listen-address=127.0.0.1:{prometheus}"))
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    gone.2 = Some(server.unwrap());
+    let url = format!("http://127.0.0.1:{prometheus}");
+    // What the read has, once `enough` of it is there.
+    let asked = async |enough: &dyn Fn(&read::Reply) -> bool| {
+        let mut reply = None;
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let query = read::Query {
+                servers: vec![read::Server {
+                    id: 4,
+                    node: "database-1".into(),
+                    since: chrono::Utc::now() - chrono::TimeDelta::minutes(3),
+                }],
+                databases: Vec::new(),
+                end: chrono::Utc::now(),
+                period: Period::Day,
+            };
+            let found = orbit_agent::dashboard::databases::answer(&url, &query, ANSWER).await;
+            assert_eq!(found.fault(&query), None);
+            if enough(&found) {
+                return found;
+            }
+            reply = Some(found);
+        }
+        panic!("the read never had it: {reply:?}")
+    };
+    let slow = |reply: &read::Reply| reply.series[0].current.value;
+    let first = asked(&|reply| slow(reply) == Some(0.0)).await;
+    let own = &first.servers.found[0];
+    assert_eq!(
+        (own.connections.current.value, own.limit),
+        (Some(0.0004), Some(10_000.0))
+    );
+    valkey.slow.store(2, Ordering::SeqCst);
+    rounds.round(&uplink, &key).await.unwrap();
+    asked(&|reply| slow(reply) == Some(2.0)).await;
 }

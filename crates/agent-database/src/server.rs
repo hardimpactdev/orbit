@@ -32,8 +32,8 @@ const VALKEY_IMAGE: &str =
 /// The release tag [`VALKEY_IMAGE`] runs.
 const VALKEY_TAG: &str = "8.1";
 
-/// PostgreSQL's. Only what it loads at its start can count its statements. A container that was made with another command keeps that:
-/// a converge compares the image and the labels, and restarts no server for this.
+/// PostgreSQL's. Only what it loads at its start can count its statements. A container that was made with another command keeps that
+/// until a person restarts it: a converge compares the image and the labels, and restarts no server for this.
 const POSTGRES_COMMAND: &[&str] = &[
     "postgres",
     "-c",
@@ -374,6 +374,9 @@ pub struct Server {
     pub slug: String,
     pub image: String,
     pub port: u16,
+    /// Names the restart by a person that the container is made anew for. Without one, a container that has the right image and labels
+    /// stays as it is.
+    pub restart: Option<String>,
 }
 
 pub fn server(prefix: &str, driver: Driver, slug: &str, port: u16) -> Server {
@@ -385,6 +388,7 @@ pub fn server(prefix: &str, driver: Driver, slug: &str, port: u16) -> Server {
         slug: slug.into(),
         image: driver.image().into(),
         port,
+        restart: None,
     }
 }
 
@@ -427,6 +431,9 @@ pub(crate) fn spec(server: &Server, binds: &[Ipv4Addr]) -> Spec {
         .map(|ip| format!("{ip}:{}", server.port))
         .collect::<Vec<_>>();
     labels.insert("orbit.database.binds".into(), layout.join(","));
+    if let Some(restart) = &server.restart {
+        labels.insert("orbit.database.restart".into(), restart.clone());
+    }
     Spec {
         image: server.image.clone(),
         command: server

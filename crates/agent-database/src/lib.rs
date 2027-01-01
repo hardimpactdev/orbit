@@ -170,7 +170,8 @@ fn salt() -> Result<[u8; 16], String> {
 ///
 /// A server that runs and answers is recorded active on the node ([`database::update_active`]). A first create that
 /// fails is not, so the database role never starts its container. The Hub rebinds an active server with this
-/// action too; when that fails the server stays active on the node, as it does in the Hub's record, so it stays
+/// action too, and a person restarts one with it: with `restart` its container is made anew on the same volume, with the command that
+/// servers have now. The container from before comes back when the new one does not answer. When that fails the server stays active on the node, as it does in the Hub's record, so it stays
 /// watched and reachable.
 pub fn server_create(
     settings: &Settings<'_>,
@@ -239,7 +240,17 @@ fn create_server(
     if !admin_password_ok(password) {
         return Err(session::PASSWORD_ERROR.into());
     }
-    let server = database::server(settings.prefix, driver, slug, port.get());
+    let mut server = database::server(settings.prefix, driver, slug, port.get());
+    if bool_param(params, "restart")? {
+        // Only Orbit's own container holds the data that a new one goes on with.
+        if !database::container_exists(&server.container)? {
+            return Err(
+                "database.server_container_missing: there is no container to restart".into(),
+            );
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        server.restart = Some(now.map_or(0, |now| now.as_nanos()).to_string());
+    }
     if bool_param(params, "rebind")?
         && !database::container_exists(&server.container)?
         && std::net::TcpStream::connect_timeout(

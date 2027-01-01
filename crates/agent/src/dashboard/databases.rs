@@ -3,11 +3,11 @@
 //! Each agent measures once a minute, and its exporter has a server's numbers only while that was measured. So the minutes of an hour
 //! that have a number say how much of it is known, and the scrapes of the exporter itself say why the others have none.
 //!
-//! The counters of slow queries go on while nobody measures. Each hour is what they stood at as it ended, less what they stood at before it
-//! began, also when that is up to an hour older. They are read at those times, and not each of their samples. Only for the few hours in which a
-//! counter began, its first sample is looked for. An hour without a slow query is left out of an answer, so a month of every database fits into
-//! one. Each query has all servers, and how many are made does not depend on how many there are. One that cannot be read takes only its own
-//! numbers along.
+//! The counters of slow queries go on while nobody measures. Each hour is what the last sample of them stands at, less what the last one
+//! before the hour did, also when that is up to an hour older. Every sample counts, wherever in the hour it is. Each counter says when it
+//! began at zero. So what it has when it is first seen is new, unless it began long before. An hour without a slow query is left out of an
+//! answer, so a month of every database fits into one. Each query has all servers, and how many are made does not depend on how many there
+//! are. One that cannot be read takes only its own numbers along.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -30,15 +30,16 @@ use super::{HOUR, Line, Load, Prometheus, Run, SCRAPE, number, one_of, runs};
 const CONNECTIONS: &str = "orbit_database_connections";
 const LIMIT: &str = "orbit_database_connections_max";
 const SLOW: &str = "orbit_database_slow_queries_total";
+/// When each of these counters began, in seconds.
+const START: &str = "orbit_database_slow_queries_start_timestamp_seconds";
 /// The most series of slow queries. A server has one for each database on each machine that it was on.
 const MAX_SERIES: usize = 3000;
 /// The most bytes of one answer of Prometheus: a number for each hour of two months and each server.
 const MAX_BODY: usize = 12 * 1024 * 1024;
 /// How many minutes of an hour may be missing. What is there stands for these, so the hour is taken for complete.
 const MISSING: i64 = 5;
-/// How long before an hour the last number of a counter may be from, and how far apart the times are at which that is looked for. A
-/// number counts for five minutes.
-const BEFORE: &str = "3600000ms:300000ms";
+/// How long before an hour the last number of a counter may be from, in milliseconds.
+const BEFORE: i64 = HOUR.num_milliseconds();
 /// The most spans of hours in which counters began. With more, all hours from the first of these to the last are read.
 const MAX_BEGINNINGS: usize = 12;
 
@@ -117,12 +118,16 @@ enum Ask {
     /// By how many slow queries the counters grew, by server and database, where they changed. A counter that went back has a negative
     /// number. One that began in the hour has none.
     Slow,
-    /// The same of those that began in the hour.
+    /// The same of those that no sample of the hour before has: what they have since they began, or since they were first seen.
     Began,
     /// How many of these stood above zero when they were first seen.
     UnknownStart,
+    /// In which hours a counter of each server has no sample of the hour before.
+    Fresh,
     /// In how many minutes each server told its slow queries.
     Told,
+    /// In how many of these it told them by database.
+    Placed,
 }
 
 /// The series `name` of the servers of `query`.
@@ -153,7 +158,7 @@ impl Ask {
 
     const fn load(self) -> Load {
         match self {
-            Self::Peak | Self::Slow => Load::Heavy,
+            Self::Peak | Self::Slow | Self::Placed => Load::Heavy,
             _ => Load::Light,
         }
     }
@@ -162,7 +167,15 @@ impl Ask {
     fn expression(self, query: &Query, length: i64) -> String {
         let by = self.labels().join(", ");
         let slow = selector(SLOW, query);
-        let before = format!("last_over_time({slow}[{BEFORE}] offset {length}ms)");
+        let before = |slow: &str| format!("last_over_time({slow}[{BEFORE}ms] offset {length}ms)");
+        // The counters of what is in no database. Every server that tells slow queries has one.
+        let own = format!("{},database=\"\"}}", slow.trim_end_matches('}'));
+        // When a counter began, where that is so long ago that it could have been seen before.
+        let long_ago = format!(
+            "last_over_time({}[{length}ms]) < {{bool}}(time() - {})",
+            selector(START, query),
+            (length + BEFORE) as f64 / 1000.0
+        );
         match self {
             Self::Share => {
                 let sum = |name| {
@@ -190,25 +203,28 @@ impl Ask {
                     nodes.join("|")
                 )
             }
-            Self::Slow => {
-                // The last of the times within a whole hour is its end. The hour in progress ends with its last sample.
-                let last = if length == HOUR.num_milliseconds() {
-                    BEFORE.to_owned()
-                } else {
-                    format!("{length}ms")
-                };
-                format!("sum by ({by}) (last_over_time({slow}[{last}]) - {before}) != 0")
-            }
-            Self::Began => format!(
-                "sum by ({by}) (last_over_time({slow}[{length}ms]) - min_over_time({slow}[{length}ms]) unless {before}) > 0"
+            Self::Slow => format!(
+                "sum by ({by}) (last_over_time({slow}[{length}ms]) - {}) != 0",
+                before(&slow)
             ),
-            Self::UnknownStart => {
-                format!("count by ({by}) (min_over_time({slow}[{length}ms]) > 0 unless {before})")
-            }
-            // A server that tells them always has the counter of those in no database.
-            Self::Told => {
-                let own = slow.trim_end_matches('}');
-                format!("max by ({by}) (count_over_time({own},database=\"\"}}[{length}ms]))")
+            Self::Began => format!(
+                "sum by ({by}) (last_over_time({slow}[{length}ms]) - min_over_time({slow}[{length}ms]) * ({}) unless {}) > 0",
+                long_ago.replace("{bool}", "bool "),
+                before(&slow)
+            ),
+            Self::UnknownStart => format!(
+                "count by ({by}) (min_over_time({slow}[{length}ms]) > 0 and {} unless {})",
+                long_ago.replace("{bool}", ""),
+                before(&slow)
+            ),
+            Self::Fresh => format!(
+                "count by ({by}) (last_over_time({own}[{length}ms]) unless {})",
+                before(&own)
+            ),
+            Self::Told => format!("max by ({by}) (count_over_time({own}[{length}ms]))"),
+            Self::Placed => {
+                let named = format!("{},database!=\"\"}}", slow.trim_end_matches('}'));
+                format!("max by ({by}) (count_over_time({named}[{length}ms]))")
             }
         }
     }
@@ -276,14 +292,16 @@ async fn slow(prometheus: &Prometheus<'_>, query: &Query) -> Result<Slow, Reason
     prometheus
         .check_size(&selector(SLOW, query), MAX_SERIES, both(query))
         .await?;
-    let (mut new, told, first) = try_join!(
+    let (mut new, told, placed, fresh, started) = try_join!(
         hours(prometheus, query, Ask::Slow),
         hours(prometheus, query, Ask::Told),
-        first(prometheus, query),
+        hours(prometheus, query, Ask::Placed),
+        hours(prometheus, query, Ask::Fresh),
+        started(prometheus, query),
     )?;
     let back = new.extract_if(|_, grown| *grown < 0.0);
     let back = back.map(|((server, _, at), _)| (server, at)).collect();
-    let began = beginnings(query, &told, &first);
+    let began = beginnings(query, &told, &placed, &fresh, &started);
     let (began, unknown) = try_join!(
         read(prometheus, query, Ask::Began, began.clone()),
         read(prometheus, query, Ask::UnknownStart, began),
@@ -299,32 +317,52 @@ async fn slow(prometheus: &Prometheus<'_>, query: &Query) -> Result<Slow, Reason
         back,
         unknown: unknown.into_keys().map(|(id, _, at)| (id, at)).collect(),
         told,
-        first,
+        placed,
+        started,
     })
 }
 
-/// The hours in which a counter can have begun: a server did not tell them in the hour before, or a database came. Nothing is known of the
-/// hour before a window, so its first one is always there.
-fn beginnings(query: &Query, told: &Found, first: &HashMap<(i64, i64), i64>) -> Vec<Run> {
-    let mut began: Vec<Run> = Vec::new();
-    for window in [query.previous(), query.current()] {
-        let (mut before, mut own) = (None, Vec::new());
-        for hour in window.split(HOUR) {
-            let (start, end) = (hour.start.timestamp_millis(), hour.end.timestamp_millis());
-            let tell = |one: &&Server| told.contains_key(&(one.id, NONE, end));
-            let now: BTreeSet<_> = query
-                .servers
-                .iter()
-                .filter(tell)
-                .map(|one| one.id)
+/// The hours in which a counter can be new: no counter of a server has a sample of the hour before, or a server tells by database what it
+/// did not in that hour, or one of a database began. That one is first seen in the same hour, or in the next one in which the server told
+/// anything.
+fn beginnings(
+    query: &Query,
+    told: &Found,
+    placed: &Found,
+    fresh: &Found,
+    started: &HashMap<(i64, i64), i64>,
+) -> Vec<Run> {
+    let fresh: HashSet<i64> = fresh.keys().map(|(_, _, end)| *end).collect();
+    let told: HashSet<(i64, i64)> = told.keys().map(|(id, _, end)| (*id, *end)).collect();
+    let hours = [query.previous(), query.current()].map(|window| window.split(HOUR));
+    let mut new = fresh;
+    for window in &hours {
+        // Nothing is known of the hour before a window.
+        let mut before: HashSet<i64> = HashSet::new();
+        for hour in window {
+            let end = hour.end.timestamp_millis();
+            let own = query.servers.iter().map(|one| one.id);
+            let own: HashSet<i64> = own
+                .filter(|id| placed.contains_key(&(*id, NONE, end)))
                 .collect();
-            let fresh = before.is_none_or(|before: BTreeSet<i64>| !now.is_subset(&before));
-            let came = first.values().any(|at| (start..=end).contains(at));
-            if fresh || came {
-                own.push(hour);
+            if !own.is_subset(&before) {
+                new.insert(end);
             }
-            before = Some(now);
+            before = own;
         }
+    }
+    for ((server, _), start) in started {
+        let ends = hours
+            .iter()
+            .flatten()
+            .map(|hour| hour.end.timestamp_millis());
+        let mut later = ends.filter(|end| end >= start && told.contains(&(*server, *end)));
+        new.extend(later.by_ref().take(2));
+    }
+    let mut began: Vec<Run> = Vec::new();
+    for window in hours {
+        let own = window.into_iter();
+        let own = own.filter(|hour| new.contains(&hour.end.timestamp_millis()));
         // Hours that follow each other are read at once.
         for hour in own {
             let run = Run::whole(hour);
@@ -390,20 +428,20 @@ async fn limits(
     at_end(prometheus, query, limit).await
 }
 
-/// When each counter was first scraped, as the hours ended, by server and database, in milliseconds.
-async fn first(
+/// When each counter began, by server and database, in milliseconds: the first time, if the machine lost its counts since.
+async fn started(
     prometheus: &Prometheus<'_>,
     query: &Query,
 ) -> Result<HashMap<(i64, i64), i64>, Reason> {
     let window = both(query);
     let length = (window.end - window.start).num_milliseconds();
-    let (slow, hour) = (selector(SLOW, query), HOUR.num_milliseconds());
-    let first = format!(
-        "min by (server, database) (min_over_time(timestamp({slow})[{length}ms:{hour}ms]) or timestamp({slow}))"
+    let started = format!(
+        "min by (server, database) (min_over_time({}[{length}ms]))",
+        selector(START, query)
     );
-    let first = at_end(prometheus, query, first).await?;
-    let first = first.into_iter();
-    Ok(first.map(|(own, at)| (own, millis(at))).collect())
+    let started = at_end(prometheus, query, started).await?;
+    let started = started.into_iter();
+    Ok(started.map(|(own, at)| (own, millis(at))).collect())
 }
 
 /// The highest share of each of the servers `listed`, and the minute in which it was. `peaks` has the highest of each hour.
@@ -482,7 +520,8 @@ struct Slow {
     /// Those of which one stood above zero when it was first seen.
     unknown: HashSet<(i64, i64)>,
     told: Found,
-    first: HashMap<(i64, i64), i64>,
+    placed: Found,
+    started: HashMap<(i64, i64), i64>,
 }
 
 struct Read<'a> {
@@ -586,14 +625,18 @@ impl Read<'_> {
         }
         reasons.extend((told < measured - MISSING).then_some(Reason::NotTold));
         if let Some(database) = database {
-            let first = slow.first.get(&(server.id, database.id));
-            match first {
+            let started = slow.started.get(&(server.id, database.id));
+            let placed = slow.placed.get(&(server.id, NONE, at));
+            let placed = placed.copied().unwrap_or(0.0) as i64;
+            match started {
                 _ if hour.end <= database.since => return gap(Reason::Absent),
                 None if due(hour, database.since) <= MISSING => return gap(Reason::Pending),
                 None => return gap(Reason::NotTold),
-                Some(first) if at < *first => return gap(Reason::Absent),
+                _ if placed == 0 => return gap(Reason::NotTold),
+                Some(started) if at < *started => return gap(Reason::Absent),
                 Some(_) => {}
             }
+            reasons.extend((placed < told - MISSING).then_some(Reason::NotTold));
         }
         let place = (server.id, at);
         reasons.extend(slow.back.contains(&place).then_some(Reason::Reset));

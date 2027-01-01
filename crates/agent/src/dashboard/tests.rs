@@ -141,8 +141,15 @@ impl World {
             let own_labels: Vec<_> = rest.trim_end_matches('}').split(',').collect();
             labels.iter().all(|(label, pattern)| match pattern {
                 // An empty value is that of a label that is not there.
-                None => match label.strip_suffix("\"\"") {
-                    Some(name) => !own_labels.iter().any(|own| own.starts_with(name)),
+                None => match label.strip_suffix("=\"\"") {
+                    Some(name) => {
+                        let (name, is) = match name.strip_suffix('!') {
+                            Some(name) => (name, true),
+                            None => (name, false),
+                        };
+                        let name = format!("{name}=");
+                        own_labels.iter().any(|own| own.starts_with(&name)) == is
+                    }
                     None => own_labels.contains(label),
                 },
                 Some((pattern, is)) => {

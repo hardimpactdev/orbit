@@ -854,6 +854,7 @@ orbit.container.kind
 orbit.database.binds
 orbit.database.driver
 orbit.database.init
+orbit.database.restart
 orbit.database.restore
 orbit.database.server
 orbit.managed

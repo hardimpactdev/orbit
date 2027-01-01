@@ -37,8 +37,9 @@ use crate::executor::roles;
 const EVERY: Duration = Duration::from_secs(60);
 /// How long the Hub may take to say what runs here.
 const ANSWER: Duration = Duration::from_secs(10);
-/// For how many seconds a counter that is new shows zero. Prometheus has to see it begin to know its first queries.
-const BEGIN: i64 = 90;
+/// For how many seconds a server does not tell slow queries by database after one for which it did not say where it was. The numbers of the
+/// databases could be too low then.
+const UNPLACED: i64 = 24 * 3600;
 /// After how many seconds the size of a database is read again. The rounds are not exactly a minute apart.
 const SIZE_EVERY: i64 = 3600 - 30;
 /// What is counted for no database that the Hub knows. No record has this ID.
@@ -48,14 +49,23 @@ const NONE: i64 = 0;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Tally {
     total: u64,
-    /// When it was first counted, in seconds.
+    /// When it began at zero, in seconds.
     since: i64,
+}
+
+impl Counted {
+    /// Whether the server tells at `now` in which database its slow queries were.
+    fn places(&self, now: i64) -> bool {
+        self.unplaced.is_none_or(|last| now - last >= UNPLACED)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Counted {
     databases: BTreeMap<i64, Tally>,
     seen: Option<Seen>,
+    /// When the last slow query came for which the server did not say where it was, in seconds.
+    unplaced: Option<i64>,
 }
 
 /// When the size of a database was last asked for, and what the server last said.
@@ -145,6 +155,11 @@ impl Ledger {
         let seconds = now.timestamp();
         if let Some(slow) = &look.slow {
             let counted = self.servers.entry(server.id).or_default();
+            if slow.unplaced {
+                counted.unplaced = Some(seconds);
+            }
+            // While no database shows its own, they are the server's alone, which has all of them in any case.
+            let places = slow.by_database && counted.places(seconds);
             let named = server.databases.iter().filter(|_| slow.by_database);
             for id in named.map(|one| one.id).chain([NONE]) {
                 counted.databases.entry(id).or_insert(Tally {
@@ -154,7 +169,7 @@ impl Ledger {
             }
             for (name, new) in &slow.new {
                 let own = server.databases.iter().find(|one| one.name == *name);
-                let id = own.filter(|_| slow.by_database).map_or(NONE, |one| one.id);
+                let id = own.filter(|_| places).map_or(NONE, |one| one.id);
                 if let Some(tally) = counted.databases.get_mut(&id) {
                     tally.total += new;
                 }
@@ -183,7 +198,7 @@ impl Ledger {
     /// What the exporter shows of the servers that were `measured` in this round, and of no other.
     fn render(&self, measured: &[Measured<'_>], now: i64) -> String {
         let (mut connections, mut limits) = (String::new(), String::new());
-        let (mut queries, mut sizes) = (String::new(), String::new());
+        let (mut queries, mut starts, mut sizes) = (String::new(), String::new(), String::new());
         for Measured { server, look } in measured {
             let id = server.id;
             let labels = |database: i64| match database {
@@ -200,14 +215,19 @@ impl Ledger {
             // Without all that happened since the last look the number would say too little.
             let told = look.slow.as_ref().is_some_and(|slow| !slow.lost);
             let counted = self.servers.get(&id).filter(|_| told);
-            for (database, tally) in counted.iter().flat_map(|counted| &counted.databases) {
-                let begins = now - tally.since < BEGIN;
-                let total = if begins { 0 } else { tally.total };
+            // The one that counts what is in no database first: it says whether the server tells slow queries at all.
+            let places = counted.is_some_and(|counted| counted.places(now));
+            let tallies = counted.iter().flat_map(|counted| &counted.databases);
+            for (database, tally) in tallies.filter(|(id, _)| places || **id == NONE) {
+                let labels = labels(*database);
+                line(&mut queries, "slow_queries_total", &labels, tally.total);
+                // What a counter has when it is first scraped came since then.
+                let since = u64::try_from(tally.since).unwrap_or(0);
                 line(
-                    &mut queries,
-                    "slow_queries_total",
-                    &labels(*database),
-                    total,
+                    &mut starts,
+                    "slow_queries_start_timestamp_seconds",
+                    &labels,
+                    since,
                 );
             }
             for database in &server.databases {
@@ -221,6 +241,7 @@ impl Ledger {
             ("connections gauge", connections),
             ("connections_max gauge", limits),
             ("slow_queries_total counter", queries),
+            ("slow_queries_start_timestamp_seconds gauge", starts),
             ("size_bytes gauge", sizes),
         ];
         let families = families.into_iter().filter(|(_, lines)| !lines.is_empty());
@@ -229,12 +250,13 @@ impl Ledger {
             .collect()
     }
 
-    /// Without the time of the last look, which alone is no reason to write.
+    /// Without what changes with every look and is not kept, or alone is no reason to write.
     fn facts(&self) -> Self {
         let mut facts = self.clone();
         for counted in facts.servers.values_mut() {
-            if let Some(Seen::Pgsql { at, .. }) = &mut counted.seen {
+            if let Some(Seen::Pgsql { at, quick, .. }) = &mut counted.seen {
                 *at = 0.0;
+                quick.clear();
             }
         }
         facts
@@ -365,9 +387,14 @@ impl Rounds {
             let ledger = serde_json::to_vec(&self.ledger)?;
             orbit_atomic_file::publish_file(&self.ledger_file, &ledger, 0o600)?;
         }
-        // Without the host exporter nobody reads it.
-        if text.is_empty() || !self.shown.parent().is_some_and(Path::is_dir) {
+        if text.is_empty() {
             return remove(&self.shown);
+        }
+        // The native exporter's package makes the folder. The one in Docker reads it too, and brings none.
+        if let Some(folder) = self.shown.parent() {
+            use std::os::unix::fs::DirBuilderExt as _;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o755).create(folder)?;
         }
         orbit_atomic_file::publish_file_if_changed(&self.shown, text.as_bytes(), 0o644).map(drop)
     }
