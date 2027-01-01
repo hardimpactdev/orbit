@@ -2726,7 +2726,9 @@ async fn queue_fixup(
     next.review.restore = match draft {
         Some(draft) if !draft.ready => None,
         Some(draft) => Some(draft.head),
-        None if uses_draft => Some(published.clone()),
+        None if uses_draft && publish::already_published(group.id, &published).await? => {
+            Some(published.clone())
+        }
         None => None,
     };
     let checks_fix = source == FeedbackSource::Checks(base.clone()).key();
