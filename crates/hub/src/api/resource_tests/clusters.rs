@@ -341,7 +341,94 @@ async fn an_active_cluster_without_a_router_refuses_private_routes(app: Applicat
     .await;
 }
 
-static FAIL_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The faults a test switches on in its own Hub, and the revocations that Hub asked for. Concurrent tests use the same node names
+/// and addresses, so each Application has its own.
+#[derive(Default)]
+struct Faults {
+    /// The next probe of `shop.prod` at its member's WireGuard address fails once.
+    fail_probe: std::sync::atomic::AtomicBool,
+    /// The hub refuses the next DNS answer naming this Router address once.
+    refuse_dns_for: std::sync::Mutex<Option<&'static str>>,
+    /// Nodes whose Orbit Agent predates the direct-client capability: its probe answer omits `direct_client_policy`.
+    legacy_agents: std::sync::Mutex<Vec<&'static str>>,
+    /// The hub refuses the next DNS answer naming one of these domains at its owner's WireGuard address, once each.
+    refuse_direct_dns: std::sync::Mutex<Vec<&'static str>>,
+    /// The Router's next Caddy configure containing this proxy upstream (`address:port`) fails once.
+    refuse_router_configure_for_upstream: std::sync::Mutex<Option<&'static str>>,
+    /// While set, the hub refuses every `vpn.converge` that names a peer at this address.
+    refuse_hub_peer: std::sync::Mutex<Option<&'static str>>,
+    /// A Route owner refuses its next Cluster configuration admitting exactly this many Router sources, once.
+    refuse_member_sources: std::sync::Mutex<Option<(&'static str, usize)>>,
+    /// The node of each identity revocation, in order.
+    revocations: std::sync::Mutex<Vec<String>>,
+    /// While set, every identity revocation fails.
+    fail_revoke: std::sync::atomic::AtomicBool,
+    /// Nodes whose agent never answers again.
+    dead: std::sync::Mutex<Vec<&'static str>>,
+}
+
+impl Faults {
+    fn refuses_dns_for(&self, router: &str) -> bool {
+        let mut refused = self.refuse_dns_for.lock().unwrap();
+        *refused == Some(router) && refused.take().is_some()
+    }
+
+    /// Whether the hub refuses `dns` once: it answers a listed domain with its owner's WireGuard address.
+    fn refuses_direct_dns(&self, dns: &Value) -> bool {
+        let mut refused = self.refuse_direct_dns.lock().unwrap();
+        let Some(at) = refused
+            .iter()
+            .position(|domain| dns["records"][*domain] == "10.44.0.11")
+        else {
+            return false;
+        };
+        refused.remove(at);
+        true
+    }
+
+    /// An Orbit Agent's `route.cluster_probe` answer, with the direct-client capability unless it is a legacy one.
+    fn probe_report(&self, node: &str, probes: &[Value]) -> Value {
+        if self.legacy_agents.lock().unwrap().contains(&node) {
+            json!({"probed": probes.len()})
+        } else {
+            json!({"probed": probes.len(), "direct_client_policy": true})
+        }
+    }
+
+    fn refuses_router_configure(&self, config: &Value) -> bool {
+        let mut refused = self.refuse_router_configure_for_upstream.lock().unwrap();
+        let hit = refused.is_some_and(|target| {
+            config["proxies"]
+                .as_array()
+                .is_some_and(|proxies| proxies.iter().any(|p| p["upstream"] == target))
+        });
+        hit && refused.take().is_some()
+    }
+
+    fn refuses_hub_peer(&self, params: &Value) -> bool {
+        self.refuse_hub_peer.lock().unwrap().is_some_and(|address| {
+            params["peers"]
+                .as_array()
+                .is_some_and(|peers| peers.iter().any(|p| p["address"] == address))
+        })
+    }
+
+    fn refuses_member_sources(&self, node: &str, config: &Value) -> bool {
+        let mut refused = self.refuse_member_sources.lock().unwrap();
+        let hit = refused.is_some_and(|(owner, count)| {
+            owner == node
+                && config["member_sources"]
+                    .as_array()
+                    .is_some_and(|sources| sources.len() == count)
+        });
+        hit && refused.take().is_some()
+    }
+
+    fn revocations(&self, node: &str) -> usize {
+        let revoked = self.revocations.lock().unwrap();
+        revoked.iter().filter(|n| *n == node).count()
+    }
+}
 
 /// What a candidate Router's client-facing address answers to a TLS probe.
 #[derive(Clone, Copy, Debug)]
@@ -565,11 +652,10 @@ fn hits_closed_door(door: &LanDoor, router: &str, probes: &[Value]) -> bool {
         .any(|probe| probe["address"] == "192.168.6.12:443");
     over_lan && !door.lock().unwrap().iter().any(|open| open == source)
 }
-/// The hub refuses the next DNS answer naming this Router address once.
-static REFUSE_DNS_FOR: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
 
 /// The candidate's answer to one probe batch, matched on each probe's exact address.
 fn probe_listeners(
+    faults: &Faults,
     listeners: &Listeners,
     node: &str,
     probes: &[Value],
@@ -604,37 +690,8 @@ fn probe_listeners(
             format_args!("{domain} at {address}: {why}"),
         )));
     }
-    Some(Ok(probe_report(node, probes)))
+    Some(Ok(faults.probe_report(node, probes)))
 }
-/// Nodes whose Orbit Agent predates the direct-client capability: its probe answer omits `direct_client_policy`.
-static LEGACY_AGENTS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-/// The hub refuses the next DNS answer naming one of these domains at its owner's WireGuard address, once each.
-static REFUSE_DIRECT_DNS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-
-/// Whether the hub refuses `dns` once: it answers a listed domain with its owner's WireGuard address.
-fn refuses_direct_dns(dns: &Value) -> bool {
-    let mut refused = REFUSE_DIRECT_DNS.lock().unwrap();
-    let Some(at) = refused
-        .iter()
-        .position(|domain| dns["records"][*domain] == "10.44.0.11")
-    else {
-        return false;
-    };
-    refused.remove(at);
-    true
-}
-
-/// An Orbit Agent's `route.cluster_probe` answer, with the direct-client capability unless it is a legacy one.
-fn probe_report(node: &str, probes: &[Value]) -> Value {
-    if LEGACY_AGENTS.lock().unwrap().contains(&node) {
-        json!({"probed": probes.len()})
-    } else {
-        json!({"probed": probes.len(), "direct_client_policy": true})
-    }
-}
-
-/// Serializes the live LAN change tests: they share the fault switches below.
-static LAN_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The Router's next probe of this member upstream (`address:port`) fails once.
 #[derive(Clone, Default)]
@@ -652,51 +709,8 @@ impl RefusedUpstream {
     }
 }
 
-/// The Router's next Caddy configure containing this proxy upstream (`address:port`) fails once.
-static REFUSE_ROUTER_CONFIGURE_FOR_UPSTREAM: std::sync::Mutex<Option<&'static str>> =
-    std::sync::Mutex::new(None);
-
-fn refuses_router_configure(config: &Value) -> bool {
-    let mut refused = REFUSE_ROUTER_CONFIGURE_FOR_UPSTREAM.lock().unwrap();
-    let hit = refused.is_some_and(|target| {
-        config["proxies"]
-            .as_array()
-            .is_some_and(|proxies| proxies.iter().any(|p| p["upstream"] == target))
-    });
-    hit && refused.take().is_some()
-}
-
-/// While set, the hub refuses every `vpn.converge` that names a peer at this address.
-static REFUSE_HUB_PEER: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
-
-fn refuses_hub_peer(params: &Value) -> bool {
-    REFUSE_HUB_PEER.lock().unwrap().is_some_and(|address| {
-        params["peers"]
-            .as_array()
-            .is_some_and(|peers| peers.iter().any(|p| p["address"] == address))
-    })
-}
-
-/// A Route owner refuses its next Cluster configuration admitting exactly this many Router sources, once.
-static REFUSE_MEMBER_SOURCES: std::sync::Mutex<Option<(&'static str, usize)>> =
-    std::sync::Mutex::new(None);
-
-fn refuses_member_sources(node: &str, config: &Value) -> bool {
-    let mut refused = REFUSE_MEMBER_SOURCES.lock().unwrap();
-    let hit = refused.is_some_and(|(owner, count)| {
-        owner == node
-            && config["member_sources"]
-                .as_array()
-                .is_some_and(|sources| sources.len() == count)
-    });
-    hit && refused.take().is_some()
-}
-
-/// Identity revocations of each node, and whether the next ones fail. Only the live WireGuard tests read them.
-static REVOCATIONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-static FAIL_REVOKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-struct CountingRevoke;
+/// Records each identity revocation, and fails it while the test wants that.
+struct CountingRevoke(std::sync::Arc<Faults>);
 
 impl crate::access::AccessRemovalHook for CountingRevoke {
     fn removed<'a>(&'a self, _: &'a str, _: &'a str) -> crate::access::HookFuture<'a> {
@@ -709,9 +723,9 @@ impl crate::access::AccessRemovalHook for CountingRevoke {
         node: &'a str,
         _: crate::access::Revocation<'a>,
     ) -> crate::access::RevokeFuture<'a> {
-        REVOCATIONS.lock().unwrap().push(node.to_owned());
+        self.0.revocations.lock().unwrap().push(node.to_owned());
         Box::pin(ready(
-            if FAIL_REVOKE.load(std::sync::atomic::Ordering::SeqCst) {
+            if self.0.fail_revoke.load(std::sync::atomic::Ordering::SeqCst) {
                 Err(vec![crate::access::RevokeFailure::new(
                     crate::access::RevokeTargetKind::Nats,
                     node,
@@ -725,18 +739,6 @@ impl crate::access::AccessRemovalHook for CountingRevoke {
     }
 }
 
-fn revocations(node: &str) -> usize {
-    REVOCATIONS
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|n| *n == node)
-        .count()
-}
-
-/// Nodes whose agent never answers again. Only `dead_routers_never_wedge_the_cluster` names its own nodes here.
-static DEAD: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-
 fn router_agent() -> Application {
     use crate::bus::{Bus, fake::Agent};
     use orbit_proto::action;
@@ -745,6 +747,8 @@ fn router_agent() -> Application {
         atomic::{AtomicBool, Ordering},
     };
 
+    let faults = Arc::<Faults>::default();
+    let faults_fixture = faults.clone();
     let listeners = Listeners::default();
     let fixture = listeners.clone();
     let refuses = Refuses::default();
@@ -756,6 +760,8 @@ fn router_agent() -> Application {
     let zone = HeldZone::default();
     let zone_fixture = zone.clone();
     crate::app::testing_builder(move |state| {
+        let faults = faults.clone();
+        let revoke = CountingRevoke(faults.clone());
         let listeners = listeners.clone();
         let refuses = refuses.clone();
         let refused_upstream = refused_upstream.clone();
@@ -766,10 +772,9 @@ fn router_agent() -> Application {
         let fail_join = AtomicBool::new(true);
         let fail_detach = AtomicBool::new(true);
         let answers = move |node: &str, kind: &str, params: &Value| match kind {
-            _ if DEAD.lock().unwrap().contains(&node) => Err(orbit_proto::ActionError::coded(
-                "node.unreachable",
-                "test Node is gone",
-            )),
+            _ if faults.dead.lock().unwrap().contains(&node) => Err(
+                orbit_proto::ActionError::coded("node.unreachable", "test Node is gone"),
+            ),
             action::VPN_CONVERGE
                 if params["dns"]["records"]["detach.prod"] == "10.44.0.12"
                     && fail_detach.swap(false, Ordering::SeqCst) =>
@@ -782,10 +787,7 @@ fn router_agent() -> Application {
             action::VPN_CONVERGE
                 if params["dns"]["suffixes"]["prod"]
                     .as_str()
-                    .is_some_and(|address| {
-                        let mut refused = REFUSE_DNS_FOR.lock().unwrap();
-                        *refused == Some(address) && refused.take().is_some()
-                    }) =>
+                    .is_some_and(|address| faults.refuses_dns_for(address)) =>
             {
                 Err(orbit_proto::ActionError::coded(
                     "vpn.apply_failed",
@@ -806,16 +808,18 @@ fn router_agent() -> Application {
             action::NODE_WIREGUARD_CONVERGE if ["mmail", "router"].contains(&node) => {
                 Ok(json!({"public_key": MAIL_KEY}))
             }
-            action::CLUSTER_CADDY_CONFIGURE if refuses_member_sources(node, &params["config"]) => {
+            action::CLUSTER_CADDY_CONFIGURE
+                if faults.refuses_member_sources(node, &params["config"]) =>
+            {
                 Err(orbit_proto::ActionError::coded(
                     "caddy.apply_failed",
                     "test refused member Caddy configure",
                 ))
             }
-            action::VPN_CONVERGE if refuses_hub_peer(params) => Err(
+            action::VPN_CONVERGE if faults.refuses_hub_peer(params) => Err(
                 orbit_proto::ActionError::coded("vpn.apply_failed", "test hub refused the peer"),
             ),
-            action::VPN_CONVERGE if refuses_direct_dns(&params["dns"]) => Err(
+            action::VPN_CONVERGE if faults.refuses_direct_dns(&params["dns"]) => Err(
                 orbit_proto::ActionError::coded("vpn.apply_failed", "test refused DNS"),
             ),
             action::VPN_CONVERGE => Ok(json!({
@@ -823,7 +827,7 @@ fn router_agent() -> Application {
                 "dns": {"digest": orbit_hub_core::vpn_zone::expected_digest(kind, params).unwrap_or_default()}
             })),
             action::CLUSTER_CADDY_CONFIGURE
-                if node == "router" && refuses_router_configure(&params["config"]) =>
+                if node == "router" && faults.refuses_router_configure(&params["config"]) =>
             {
                 Err(orbit_proto::ActionError::coded(
                     "caddy.apply_failed",
@@ -832,7 +836,7 @@ fn router_agent() -> Application {
             }
             action::CLUSTER_ROUTER_PROBE => {
                 let probes = params["probes"].as_array().unwrap();
-                if let Some(answer) = probe_listeners(&listeners, node, probes) {
+                if let Some(answer) = probe_listeners(&faults, &listeners, node, probes) {
                     return answer;
                 }
                 if refused_upstream.refuses(probes) || hits_closed_door(&door, node, probes) {
@@ -848,7 +852,7 @@ fn router_agent() -> Application {
                 };
                 // Each fault fires at the Router's client-facing WireGuard listener, never its loopback.
                 if (probes_at("shop.prod", "10.44.0.11:443")
-                    && FAIL_PROBE.swap(false, Ordering::SeqCst))
+                    && faults.fail_probe.swap(false, Ordering::SeqCst))
                     || (probes_at("join.orbit", "10.44.0.10:443")
                         && fail_join.swap(false, Ordering::SeqCst))
                 {
@@ -857,7 +861,7 @@ fn router_agent() -> Application {
                         "test refused TLS",
                     ))
                 } else {
-                    Ok(probe_report(node, probes))
+                    Ok(faults.probe_report(node, probes))
                 }
             }
             action::INSTANCE_CREATE => Ok(json!({
@@ -891,9 +895,10 @@ fn router_agent() -> Application {
             answer
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
-        Arc::make_mut(&mut state.access_hooks).insert(0, Arc::new(CountingRevoke));
+        Arc::make_mut(&mut state.access_hooks).insert(0, Arc::new(revoke));
     })
     .with_services(move |services| {
+        services.instance(faults_fixture);
         services.instance(fixture);
         services.instance(refuses_fixture);
         services.instance(refused_upstream_fixture);
@@ -1565,6 +1570,7 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
     use orbit_proto::{action, cluster::Configure, pki::NodePki};
     use std::sync::atomic::Ordering;
 
+    let faults = app.resolve::<std::sync::Arc<Faults>>().await;
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap();
     let now = Utc::now();
@@ -1672,7 +1678,7 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
     )
     .await;
 
-    FAIL_PROBE.store(true, Ordering::SeqCst);
+    faults.fail_probe.store(true, Ordering::SeqCst);
     let before = agent.runs().len();
     let refused = router_operation(&s, Method::PUT, b, None, "cluster.router_set").await;
     assert_eq!(refused["error_code"], "route.probe_failed", "{refused}");
@@ -1855,6 +1861,7 @@ async fn router_set_requires_the_candidate_on_client_facing_port_443(app: Applic
     use orbit_proto::action;
 
     let listeners = app.resolve::<Listeners>().await;
+    let faults = app.resolve::<std::sync::Arc<Faults>>().await;
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap();
     let now = Utc::now();
@@ -2020,12 +2027,12 @@ async fn router_set_requires_the_candidate_on_client_facing_port_443(app: Applic
         ("edge", "10.44.0.31:443", Listener::Serves),
         ("edge", "192.168.6.31:443", Listener::Unavailable),
     ];
-    *REFUSE_DNS_FOR.lock().unwrap() = Some("10.44.0.31");
+    *faults.refuse_dns_for.lock().unwrap() = Some("10.44.0.31");
     let before = agent.runs().len();
     let refused = router_operation(&s, Method::PUT, candidate, None, "cluster.router_set").await;
     assert_eq!(refused["status"], "failed", "{refused}");
     assert_eq!(refused["error_code"], "vpn.apply_failed", "{refused}");
-    assert!(REFUSE_DNS_FOR.lock().unwrap().is_none());
+    assert!(faults.refuse_dns_for.lock().unwrap().is_none());
     let hub: Vec<_> = agent.runs()[before..]
         .iter()
         .filter(|run| run.kind == action::VPN_CONVERGE)
@@ -2086,6 +2093,7 @@ async fn router_set_requires_the_candidate_on_client_facing_port_443(app: Applic
 async fn dead_routers_never_wedge_the_cluster(app: Application) {
     use crate::db::clusters::State;
 
+    let faults = app.resolve::<std::sync::Arc<Faults>>().await;
     let s = state(&app).await;
     let now = Utc::now();
     for (name, wg, lan) in [
@@ -2157,7 +2165,7 @@ async fn dead_routers_never_wedge_the_cluster(app: Application) {
     assert_eq!(op["status"], "succeeded", "{op}");
 
     // The Router dies for good. Replacing it finishes once DNS and the member point at the new Router.
-    DEAD.lock().unwrap().push("doomed");
+    faults.dead.lock().unwrap().push("doomed");
     let op = router_operation(
         &s,
         Method::PUT,
@@ -2178,7 +2186,7 @@ async fn dead_routers_never_wedge_the_cluster(app: Application) {
     assert!(cluster.retiring_router.is_none());
 
     // The new Router dies too and goes offline: deactivation still withdraws DNS and opens the member.
-    DEAD.lock().unwrap().push("spare");
+    faults.dead.lock().unwrap().push("spare");
     crate::presence::test_seen("spare", "0.1.0", now - chrono::TimeDelta::hours(1))
         .await
         .unwrap();
@@ -3332,10 +3340,11 @@ async fn cluster_mode_round_trips_router_direct_router_with_proved_dns(app: Appl
 async fn cluster_mode_refuses_legacy_agents_and_rolls_back_refused_dns(app: Application) {
     use orbit_proto::action;
 
+    let faults = app.resolve::<std::sync::Arc<Faults>>().await;
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap();
     routed_cluster(&s, "refused-shop.orbit").await;
-    // A member only this test names, so its legacy Orbit Agent never meets another test's probes.
+    // The member whose Orbit Agent becomes a legacy one.
     node("legacy", None).await;
     db::vpn::set_wireguard_ip("legacy", Some("10.44.0.12".parse().unwrap()))
         .await
@@ -3378,10 +3387,14 @@ async fn cluster_mode_refuses_legacy_agents_and_rolls_back_refused_dns(app: Appl
     assert_eq!(same["meta"]["skipped"], "cluster.mode_unchanged");
 
     // An Orbit Agent without the capability flag is refused before any member changes.
-    LEGACY_AGENTS.lock().unwrap().push("legacy");
+    faults.legacy_agents.lock().unwrap().push("legacy");
     let before = agent.runs().len();
     let refused = mode_set(&s, json!({"mode": "direct"})).await;
-    LEGACY_AGENTS.lock().unwrap().retain(|n| *n != "legacy");
+    faults
+        .legacy_agents
+        .lock()
+        .unwrap()
+        .retain(|n| *n != "legacy");
     assert_eq!(refused["status"], "failed", "{refused}");
     assert_eq!(refused["error_code"], "cluster.direct_capability_missing");
     assert!(
@@ -3393,7 +3406,11 @@ async fn cluster_mode_refuses_legacy_agents_and_rolls_back_refused_dns(app: Appl
     assert_router_mode(&s, "refused-shop.orbit").await;
 
     // The hub refuses the direct answers: prior DNS, policy and Router selection come back.
-    REFUSE_DIRECT_DNS.lock().unwrap().push("refused-shop.orbit");
+    faults
+        .refuse_direct_dns
+        .lock()
+        .unwrap()
+        .push("refused-shop.orbit");
     let refused = mode_set(&s, json!({"mode": "direct"})).await;
     assert_eq!(refused["status"], "failed", "{refused}");
     assert_eq!(refused["error_code"], "vpn.apply_failed");
@@ -3495,6 +3512,7 @@ async fn cluster_mode_never_follows_router_loss(app: Application) {
 async fn cluster_mode_retry_proves_and_republishes_before_withdrawing_the_router(app: Application) {
     use orbit_proto::action;
 
+    let faults = app.resolve::<std::sync::Arc<Faults>>().await;
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap();
     routed_cluster(&s, "retry-shop.orbit").await;
@@ -3518,7 +3536,11 @@ async fn cluster_mode_retry_proves_and_republishes_before_withdrawing_the_router
     );
 
     // A retry whose publication fails keeps the Router serving and members admitting it.
-    REFUSE_DIRECT_DNS.lock().unwrap().push("retry-shop.orbit");
+    faults
+        .refuse_direct_dns
+        .lock()
+        .unwrap()
+        .push("retry-shop.orbit");
     let refused = mode_set(&s, json!({"mode": "direct"})).await;
     assert_eq!(refused["status"], "failed", "{refused}");
     assert_eq!(refused["error_code"], "vpn.apply_failed");
@@ -3683,7 +3705,6 @@ fn sources(config: &Value) -> Vec<&str> {
 async fn a_member_changes_its_lan_address_while_the_router_cluster_stays_active(app: Application) {
     use orbit_proto::action;
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let agent = s.bus.agent().unwrap();
@@ -3816,7 +3837,6 @@ async fn a_member_changes_its_lan_address_while_the_router_cluster_stays_active(
 async fn live_lan_changes_leave_other_members_untouched(app: Application) {
     use orbit_proto::action;
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let agent = s.bus.agent().unwrap();
@@ -3854,7 +3874,6 @@ async fn live_lan_changes_leave_other_members_untouched(app: Application) {
 
 #[laravel::test(app = router_agent)]
 async fn live_lan_changes_refuse_what_needs_a_router_change(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let lan = |node: &'static str| async move { db::get_node(node).await.unwrap().unwrap().lan_ip };
@@ -3949,7 +3968,7 @@ async fn live_lan_changes_refuse_what_needs_a_router_change(app: Application) {
 async fn a_failed_live_lan_refresh_is_reported_and_the_same_request_retries_it(app: Application) {
     use orbit_proto::action;
 
-    let _serial = LAN_TESTS.lock().await;
+    let faults = app.resolve::<std::sync::Arc<Faults>>().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let agent = s.bus.agent().unwrap();
@@ -4013,7 +4032,7 @@ async fn a_failed_live_lan_refresh_is_reported_and_the_same_request_retries_it(a
     );
 
     // The Router refuses the staged Caddy configure of a clear: reported, then completed by the retry.
-    *REFUSE_ROUTER_CONFIGURE_FOR_UPSTREAM.lock().unwrap() = Some("10.44.0.11:443");
+    *faults.refuse_router_configure_for_upstream.lock().unwrap() = Some("10.44.0.11:443");
     let body = json!({"lan_ip": null});
     let (status, reply) = patch_node(&s, "existing", body.clone()).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
@@ -4052,7 +4071,7 @@ async fn a_failed_live_lan_refresh_is_reported_and_the_same_request_retries_it(a
 
 #[laravel::test(app = router_agent)]
 async fn a_full_router_apply_ends_an_unfinished_lan_refresh(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
+    let faults = app.resolve::<std::sync::Arc<Faults>>().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let cycle = async || {
@@ -4067,7 +4086,7 @@ async fn a_full_router_apply_ends_an_unfinished_lan_refresh(app: Application) {
 
     // A failed post-commit refresh (Router Caddy configure refuses after probe passed), then the old procedure:
     // deactivate and activate. The reactivated Router converges on the new address and no longer admits the old one.
-    *REFUSE_ROUTER_CONFIGURE_FOR_UPSTREAM.lock().unwrap() = Some("10.44.0.11:443");
+    *faults.refuse_router_configure_for_upstream.lock().unwrap() = Some("10.44.0.11:443");
     let (status, reply) = patch_node(&s, "existing", json!({"lan_ip": null})).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
     assert!(sources(&last_config(&s, "router")).contains(&"192.168.6.11"));
@@ -4085,7 +4104,7 @@ async fn a_full_router_apply_ends_an_unfinished_lan_refresh(app: Application) {
     // Restore LAN address, then fail a second post-commit refresh so a live Route publication keeps the old address.
     let (status, reply) = patch_node(&s, "existing", json!({"lan_ip": "192.168.6.41"})).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    *REFUSE_ROUTER_CONFIGURE_FOR_UPSTREAM.lock().unwrap() = Some("10.44.0.11:443");
+    *faults.refuse_router_configure_for_upstream.lock().unwrap() = Some("10.44.0.11:443");
     let body = json!({"lan_ip": null});
     let (status, reply) = patch_node(&s, "existing", body.clone()).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
@@ -4189,7 +4208,6 @@ async fn a_member_without_routes_changes_its_wireguard_address_without_a_router_
 ) {
     use orbit_proto::action;
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     // `mac` is a macOS member on the LAN without private Routes.
@@ -4252,7 +4270,6 @@ async fn the_router_follows_a_route_owners_new_wireguard_address_after_the_hub_a
 ) {
     use orbit_proto::action;
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     wireguard_owner_cluster(&s).await;
     let agent = s.bus.agent().unwrap();
@@ -4342,24 +4359,24 @@ async fn the_router_follows_a_route_owners_new_wireguard_address_after_the_hub_a
 async fn a_failed_hub_update_keeps_the_router_and_the_same_request_retries_it(app: Application) {
     use orbit_proto::action;
 
-    let _serial = LAN_TESTS.lock().await;
+    let faults = app.resolve::<std::sync::Arc<Faults>>().await;
     let s = state(&app).await;
     wireguard_owner_cluster(&s).await;
     let agent = s.bus.agent().unwrap();
     let initial = last_config(&s, "router");
 
     // The hub refuses the new address: the address stays saved, the Router keeps its upstream and is not probed.
-    *REFUSE_HUB_PEER.lock().unwrap() = Some("10.44.0.23");
+    *faults.refuse_hub_peer.lock().unwrap() = Some("10.44.0.23");
     let body = json!({"wireguard_ip": "10.44.0.23"});
     let before = agent.runs().len();
-    let revoked = revocations("joining");
+    let revoked = faults.revocations("joining");
     let (status, reply) = patch_node(&s, "joining", body.clone()).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
     assert_eq!(
         reply["error"]["code"], "cluster.member_refresh_failed",
         "{reply}"
     );
-    assert_eq!(revocations("joining"), revoked + 1);
+    assert_eq!(faults.revocations("joining"), revoked + 1);
     let node = db::get_node("joining").await.unwrap().unwrap();
     assert_eq!(node.wireguard_ip.as_deref(), Some("10.44.0.23"));
     let pending = db::clusters::lan_refresh("joining").await.unwrap().unwrap();
@@ -4374,12 +4391,12 @@ async fn a_failed_hub_update_keeps_the_router_and_the_same_request_retries_it(ap
     assert_eq!(last_config(&s, "router"), initial);
 
     // The hub recovers: the same request converges without revoking the identity again.
-    *REFUSE_HUB_PEER.lock().unwrap() = None;
+    *faults.refuse_hub_peer.lock().unwrap() = None;
     let (status, reply) = patch_node(&s, "joining", body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["meta"]["skipped"], "node.unchanged");
     assert_eq!(reply["meta"]["cluster_refresh"]["probed"], 1);
-    assert_eq!(revocations("joining"), revoked + 1);
+    assert_eq!(faults.revocations("joining"), revoked + 1);
     let config = last_config(&s, "router");
     assert_eq!(upstream(&config, "joining.prod"), "10.44.0.23:443");
     assert_eq!(upstream(&config, "existing.prod"), "192.168.6.11:443");
@@ -4400,7 +4417,6 @@ async fn a_failed_hub_update_keeps_the_router_and_the_same_request_retries_it(ap
 
 #[laravel::test(app = router_agent)]
 async fn wireguard_and_lan_changes_converge_together(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     macos("existing", 5).await;
@@ -4482,15 +4498,19 @@ async fn wireguard_and_lan_changes_converge_together(app: Application) {
 async fn a_revocation_failure_saves_nothing_and_a_refresh_failure_retries_without_revoking_again(
     app: Application,
 ) {
-    let _serial = LAN_TESTS.lock().await;
+    let faults = app.resolve::<std::sync::Arc<Faults>>().await;
     let s = state(&app).await;
     wireguard_owner_cluster(&s).await;
     let initial = last_config(&s, "router");
 
     // Revocation fails before the transaction: nothing is saved and no refresh is recorded.
-    FAIL_REVOKE.store(true, std::sync::atomic::Ordering::SeqCst);
+    faults
+        .fail_revoke
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let (status, reply) = patch_node(&s, "joining", json!({"wireguard_ip": "10.44.0.25"})).await;
-    FAIL_REVOKE.store(false, std::sync::atomic::Ordering::SeqCst);
+    faults
+        .fail_revoke
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
     assert_eq!(
         reply["error"]["code"], "node_access.revoke_failed",
@@ -4510,14 +4530,14 @@ async fn a_revocation_failure_saves_nothing_and_a_refresh_failure_retries_withou
     // The Router cannot reach the new upstream: the address stays saved and the refresh pending.
     app.resolve::<RefusedUpstream>().await.set("10.44.0.25:443");
     let body = json!({"wireguard_ip": "10.44.0.25"});
-    let revoked = revocations("joining");
+    let revoked = faults.revocations("joining");
     let (status, reply) = patch_node(&s, "joining", body.clone()).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
     assert_eq!(
         reply["error"]["code"], "cluster.member_refresh_failed",
         "{reply}"
     );
-    assert_eq!(revocations("joining"), revoked + 1);
+    assert_eq!(faults.revocations("joining"), revoked + 1);
     assert_eq!(
         db::get_node("joining")
             .await
@@ -4542,7 +4562,7 @@ async fn a_revocation_failure_saves_nothing_and_a_refresh_failure_retries_withou
     let (status, reply) = patch_node(&s, "joining", body).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["meta"]["cluster_refresh"]["probed"], 1);
-    assert_eq!(revocations("joining"), revoked + 1);
+    assert_eq!(faults.revocations("joining"), revoked + 1);
     assert_eq!(
         upstream(&last_config(&s, "router"), "joining.prod"),
         "10.44.0.25:443"
@@ -4572,7 +4592,6 @@ async fn a_failed_upstream_probe_keeps_the_previous_upstream_through_live_rebuil
 ) {
     use orbit_proto::action;
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     wireguard_owner_cluster(&s).await;
     let agent = s.bus.agent().unwrap();
@@ -4700,14 +4719,14 @@ async fn a_failed_upstream_probe_keeps_the_previous_upstream_through_live_rebuil
 async fn a_lan_retry_probes_before_it_configures_the_router(app: Application) {
     use orbit_proto::action;
 
-    let _serial = LAN_TESTS.lock().await;
+    let faults = app.resolve::<std::sync::Arc<Faults>>().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let agent = s.bus.agent().unwrap();
 
     // The new address passes its pre-commit probe and is saved, but the Router refuses its configuration: the
     // refresh stays pending with the upstream the Router last applied.
-    *REFUSE_ROUTER_CONFIGURE_FOR_UPSTREAM.lock().unwrap() = Some("192.168.6.51:443");
+    *faults.refuse_router_configure_for_upstream.lock().unwrap() = Some("192.168.6.51:443");
     let body = json!({"lan_ip": "192.168.6.51"});
     let (status, reply) = patch_node(&s, "existing", body.clone()).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
@@ -4837,7 +4856,6 @@ async fn a_lan_retry_probes_before_it_configures_the_router(app: Application) {
 
 #[laravel::test(app = router_agent)]
 async fn live_wireguard_changes_keep_every_other_refusal(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     crate::api::tests::record_serving().await;
     wireguard_owner_cluster(&s).await;
@@ -4916,7 +4934,7 @@ async fn failed_post_commit_lan_refresh_still_queues_vpn_converge_and_retry_conv
 ) {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-    let _serial = LAN_TESTS.lock().await;
+    let faults = app.resolve::<std::sync::Arc<Faults>>().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     for (name, byte) in [("router", 10u8), ("existing", 11u8), ("joining", 12u8)] {
@@ -4940,7 +4958,7 @@ async fn failed_post_commit_lan_refresh_still_queues_vpn_converge_and_retry_conv
     };
 
     let before_ops = vpn_ops().await;
-    *REFUSE_ROUTER_CONFIGURE_FOR_UPSTREAM.lock().unwrap() = Some("192.168.6.51:443");
+    *faults.refuse_router_configure_for_upstream.lock().unwrap() = Some("192.168.6.51:443");
     let body = json!({"lan_ip": "192.168.6.51"});
     let (status, reply) = patch_node(&s, "existing", body.clone()).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
@@ -4991,7 +5009,6 @@ async fn failed_post_commit_lan_refresh_still_queues_vpn_converge_and_retry_conv
 async fn removing_app_prod_member_from_no_dns_cluster_republishes_zone_suffix(app: Application) {
     use orbit_proto::action;
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap();
     let now = Utc::now();
@@ -5153,7 +5170,6 @@ fn assert_router_upstreams(config: &Value, upstreams: [&str; 2]) {
 
 #[laravel::test(app = router_agent)]
 async fn lan_dns_override_gone_router_updates_upstreams_without_dns_or_grace(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     router_lan_cluster(&s).await;
     let before = s.bus.agent().unwrap().runs().len();
@@ -5178,7 +5194,6 @@ async fn lan_dns_override_gone_router_updates_upstreams_without_dns_or_grace(app
 
 #[laravel::test(app = router_agent)]
 async fn lan_dns_override_gone_zone_matches_wireguard_answers(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     router_lan_cluster(&s).await;
     let zone = zone_answer(&s).await;
@@ -5198,7 +5213,6 @@ async fn lan_dns_override_gone_zone_matches_wireguard_answers(app: Application) 
 
 #[laravel::test(app = router_agent)]
 async fn lan_dns_override_gone_pending_dns_cutover_does_not_block_next_change(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     router_lan_cluster(&s).await;
     db::sql(
@@ -5231,7 +5245,6 @@ async fn the_active_router_replaces_its_lan_address_while_the_cluster_stays_acti
 ) {
     use orbit_proto::action;
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     router_lan_cluster(&s).await;
     let agent = s.bus.agent().unwrap();
@@ -5319,7 +5332,6 @@ async fn the_active_router_replaces_its_lan_address_while_the_cluster_stays_acti
 async fn the_active_router_clears_and_sets_its_lan_address(app: Application) {
     use orbit_proto::action;
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     router_lan_cluster(&s).await;
     let agent = s.bus.agent().unwrap();
@@ -5404,7 +5416,6 @@ async fn the_active_router_clears_and_sets_its_lan_address(app: Application) {
 async fn the_router_keeps_its_lan_address_while_an_owner_has_no_wireguard_fallback(
     app: Application,
 ) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     router_lan_cluster(&s).await;
     db::vpn::set_wireguard_ip("joining", None).await.unwrap();
@@ -5433,8 +5444,8 @@ async fn the_router_keeps_its_lan_address_while_an_owner_has_no_wireguard_fallba
 async fn failed_router_lan_cutovers_restore_and_the_same_request_retries_them(app: Application) {
     use orbit_proto::action;
 
-    let _serial = LAN_TESTS.lock().await;
     let listeners = app.resolve::<Listeners>().await;
+    let faults = app.resolve::<std::sync::Arc<Faults>>().await;
     let s = state(&app).await;
     router_lan_cluster(&s).await;
     let agent = s.bus.agent().unwrap();
@@ -5448,7 +5459,7 @@ async fn failed_router_lan_cutovers_restore_and_the_same_request_retries_them(ap
 
     // Partial staging: one owner refuses the staged sources. The address stays saved, nothing is published, no owner
     // is opened, and the retry finishes.
-    *REFUSE_MEMBER_SOURCES.lock().unwrap() = Some(("joining", 3));
+    *faults.refuse_member_sources.lock().unwrap() = Some(("joining", 3));
     let body = json!({"lan_ip": "192.168.7.10"});
     let before = agent.runs().len();
     let (status, reply) = patch_node(&s, "router", body.clone()).await;
@@ -5515,7 +5526,7 @@ async fn failed_router_lan_cutovers_restore_and_the_same_request_retries_them(ap
     assert_eq!(owner_sources(&s), both(&["10.44.0.10", "192.168.7.20"]));
 
     // A partial cleanup leaves the whole refresh retryable.
-    *REFUSE_MEMBER_SOURCES.lock().unwrap() = Some(("joining", 2));
+    *faults.refuse_member_sources.lock().unwrap() = Some(("joining", 2));
     let body = json!({"lan_ip": "192.168.7.40"});
     let (status, reply) = patch_node(&s, "router", body.clone()).await;
     refresh_failed(status, &reply);
@@ -5545,7 +5556,6 @@ async fn failed_router_lan_cutovers_restore_and_the_same_request_retries_them(ap
 async fn a_hub_restart_finishes_an_interrupted_router_lan_cutover(app: Application) {
     use orbit_proto::action;
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     router_lan_cluster(&s).await;
     let agent = s.bus.agent().unwrap();
@@ -5624,7 +5634,6 @@ async fn a_hub_restart_finishes_an_interrupted_router_lan_cutover(app: Applicati
 
 #[laravel::test(app = router_agent)]
 async fn a_full_router_apply_ends_an_unfinished_router_lan_change(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let listeners = app.resolve::<Listeners>().await;
     let s = state(&app).await;
     router_lan_cluster(&s).await;
@@ -5657,7 +5666,6 @@ async fn a_full_router_apply_ends_an_unfinished_router_lan_change(app: Applicati
 
 #[laravel::test(app = router_agent)]
 async fn router_lan_changes_refuse_what_needs_a_router_change(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     router_lan_cluster(&s).await;
     let refused = async |body: Value, code: &str| {
@@ -5856,7 +5864,6 @@ fn carries_zone(run: &crate::bus::fake::Run) -> bool {
 async fn an_interrupted_detach_keeps_the_proxy_until_dns_answers_directly(app: Application) {
     use crate::locks::{Key, ResourceKind};
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -5981,7 +5988,6 @@ fn assert_restricted(admits: &[Option<Vec<String>>]) {
 async fn a_former_routers_private_sites_stay_restricted_until_they_are_gone(app: Application) {
     use orbit_proto::action;
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -6068,7 +6074,6 @@ async fn a_former_routers_private_sites_stay_restricted_until_they_are_gone(app:
 /// A Router that does not take the configuration after a Route change is on record, and gets it with the DNS answer after a restart.
 #[laravel::test(app = router_agent)]
 async fn a_router_that_missed_a_route_change_gets_it_after_a_restart(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let refuses = app.resolve::<Refuses>().await;
@@ -6095,7 +6100,6 @@ async fn admitted(caddies: &Caddies, node: &str, domain: &str) -> Vec<String> {
 /// Router's own site and for everyone else: no detach, and no recovery of a Router that kept the proxy.
 #[laravel::test(app = router_agent)]
 async fn a_lan_only_member_keeps_its_proxy_while_dns_leads_back_to_the_router(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -6167,7 +6171,6 @@ async fn withdrawal_refused(
 /// in every configuration, until the site has its new way.
 #[laravel::test(app = router_agent)]
 async fn a_member_admits_a_replaced_router_until_its_site_dials_the_new_way(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -6210,7 +6213,6 @@ async fn a_member_admits_a_replaced_router_until_its_site_dials_the_new_way(app:
 async fn a_direct_member_admits_the_former_router_until_its_site_dials_the_new_way(
     app: Application,
 ) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     without_tld().await;
@@ -6249,7 +6251,6 @@ async fn without_tld() {
 /// it was staged goes back to a configuration that still keeps strangers out, whichever node was to be the Router.
 #[laravel::test(app = router_agent)]
 async fn a_failed_activation_never_opens_the_private_site_of_an_ingress_node(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let listeners = app.resolve::<Listeners>().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
@@ -6304,7 +6305,6 @@ async fn a_failed_activation_never_opens_the_private_site_of_an_ingress_node(app
 /// recovery, and holds nobody else up.
 #[laravel::test(app = router_agent)]
 async fn a_member_rule_stays_pending_until_the_member_confirms_it(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     live_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -6337,7 +6337,6 @@ async fn a_member_rule_stays_pending_until_the_member_confirms_it(app: Applicati
 /// can be led to both sides, so the rollback takes nothing away: that waits for a recovery the holder confirmed.
 #[laravel::test(app = router_agent)]
 async fn a_rolled_back_cutover_keeps_both_ways_until_dns_is_confirmed(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     without_tld().await;
@@ -6432,7 +6431,6 @@ async fn join(s: &TestState, node: &str) -> Value {
 /// and must not take the member's rule for confirmed.
 #[laravel::test(app = router_agent)]
 async fn a_later_join_leaves_a_refused_member_rule_owed(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     live_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -6462,7 +6460,6 @@ async fn a_later_join_leaves_a_refused_member_rule_owed(app: Application) {
 /// and that fails or is cancelled: the private production site stays as closed as the deactivation left it.
 #[laravel::test(app = router_agent)]
 async fn a_failed_activation_of_another_router_keeps_the_former_ones_site_closed(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let listeners = app.resolve::<Listeners>().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
@@ -6581,7 +6578,6 @@ async fn make_ingress(node: &str) {
 /// along and nobody else from outside, and closes that way too once the old Router let go.
 #[laravel::test(app = router_agent)]
 async fn a_failed_activation_keeps_the_way_of_a_former_routers_site(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let listeners = app.resolve::<Listeners>().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
@@ -6828,13 +6824,11 @@ async fn rejoined_after_it_was_closed(app: &Application, facing: Facing) {
 
 #[laravel::test(app = router_agent)]
 async fn a_rejoining_ingress_owner_admits_the_router_before_it_dials(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     rejoined_after_it_was_closed(&app, Facing::Ingress).await;
 }
 
 #[laravel::test(app = router_agent)]
 async fn a_rejoining_public_owner_admits_the_router_before_it_dials(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     rejoined_after_it_was_closed(&app, Facing::PublicRoute).await;
 }
 
@@ -6842,7 +6836,6 @@ async fn a_rejoining_public_owner_admits_the_router_before_it_dials(app: Applica
 /// join that fails leaves it as closed as it was.
 #[laravel::test(app = router_agent)]
 async fn a_former_router_admits_the_next_one_before_it_dials(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -6901,7 +6894,6 @@ async fn a_former_router_admits_the_next_one_before_it_dials(app: Application) {
 /// before that gets its proxies, and it gets none while one refuses.
 #[laravel::test(app = router_agent)]
 async fn a_mode_change_opens_the_owners_before_the_router_dials(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     without_tld().await;
@@ -7042,20 +7034,17 @@ async fn closed_through_failed_joins(app: &Application, facing: Facing) {
 
 #[laravel::test(app = router_agent)]
 async fn a_failed_join_keeps_an_owner_closed_after_its_public_route_went(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     closed_through_failed_joins(&app, Facing::PublicRoute).await;
 }
 
 #[laravel::test(app = router_agent)]
 async fn a_failed_join_keeps_an_owner_closed_after_its_ingress_role_went(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     closed_through_failed_joins(&app, Facing::Ingress).await;
 }
 
 /// The same facts can go before the owner took the last rule of its detach.
 #[laravel::test(app = router_agent)]
 async fn a_missed_last_rule_still_closes_an_owner_whose_public_route_went(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     for facing in [Facing::PublicRoute, Facing::Ingress] {
         let s = state(&app).await;
         if clusters::get(1).await.unwrap().is_none() {
@@ -7084,7 +7073,6 @@ async fn a_missed_last_rule_still_closes_an_owner_whose_public_route_went(app: A
 /// visitors their way in back.
 #[laravel::test(app = router_agent)]
 async fn a_failed_join_opens_an_owner_again_that_was_open(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -7108,7 +7096,6 @@ async fn a_failed_join_opens_an_owner_again_that_was_open(app: Application) {
 /// The holder of the fleet Mailpit serves both ways while it leaves, by a rule of another form. It is closed all the same.
 #[laravel::test(app = router_agent)]
 async fn a_failed_join_keeps_a_mailpit_holder_closed_after_its_public_route_went(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     super::mailpit::seed_fleet_route(&s, "existing").await;
@@ -7152,7 +7139,6 @@ async fn a_failed_join_keeps_a_mailpit_holder_closed_after_its_public_route_went
 /// A deactivation closed the owner, and the Router was away. The owner gets its last rule after the reason for it went.
 #[laravel::test(app = router_agent)]
 async fn a_deactivation_closes_an_owner_whose_public_route_went(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -7192,7 +7178,6 @@ async fn a_deactivation_closes_an_owner_whose_public_route_went(app: Application
 /// The rule is the node's, not that of the site it had: one that comes later is as closed, also after a join that failed meanwhile.
 #[laravel::test(app = router_agent)]
 async fn a_closed_owner_keeps_its_rule_for_a_later_site(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
