@@ -19,7 +19,7 @@
       "  opt unowned manual task at slot claim",
       "    G->>D: Save a request UUID for this task and configured host environment",
       "    G->>T: task.owner_thread · resolved model and task title",
-      "    T->>F: POST /api/orbit/owner-threads",
+      "    T->>F: POST /api/orbit/tasks/owner-thread",
       "    F-->>G: New or replayed idle thread",
       "    G->>D: Bind and file in the Project, consume the request and record silent state_changed",
       "    %%> What it does:",

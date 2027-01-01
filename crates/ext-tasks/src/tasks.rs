@@ -1457,6 +1457,7 @@ async fn update_task(mut task: Row, mut c: Changes) -> Result<i64, Refusal> {
         // A pending owner RPC has not admitted a copy yet. Its fenced reply checks
         // the winning owner's slot and parks the start if that owner is busy.
         let claiming = current == TaskStatus::Todo
+            && task.mode.is_manual()
             && task.owner.is_none()
             && owner.is_some()
             && store::sql("SELECT EXISTS (SELECT 1 FROM task_owner_spawns WHERE task_id = ?1)")?

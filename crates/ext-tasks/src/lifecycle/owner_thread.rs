@@ -49,6 +49,7 @@ async fn park(id: i64, code: &'static str, message: &str) -> HostResult<Decision
 async fn prepare(id: i64) -> HostResult<Decision> {
     let task = tasks::find(id).await?;
     if task.owner.is_some() {
+        owner::forget_spawn(id).await?;
         return check_owner(&task).await;
     }
     let Some(config) = orchestrator::config().await? else {
@@ -172,7 +173,7 @@ pub(super) async fn ensure_owner(
     task: &Row,
     attempt: &Attempt,
 ) -> HostResult<Option<Provisioned>> {
-    if !task.mode.is_manual() || task.owner.is_some() {
+    if !task.mode.is_manual() {
         return Ok(None);
     }
     let id = task.id;
@@ -185,6 +186,7 @@ pub(super) async fn ensure_owner(
             Ok(Some(Provisioned::Waiting(wait)))
         }
         Ok(Decision::Call(_)) => unreachable!("the owner call has been settled"),
+        Err(error) if error.code == super::ATTEMPT_SUPERSEDED => Err(error),
         Err(error) => {
             // Commit cleanup separately: returning the refusal from settle rolled its transaction back.
             let freed = fenced(id, attempt, async {
@@ -197,15 +199,20 @@ pub(super) async fn ensure_owner(
             if freed {
                 queue::wake(host).await;
             }
+            if error.status < 500 {
+                return Ok(Some(Provisioned::Stopped(error)));
+            }
             Err(error)
         }
     }
 }
 
+pub(super) const OWNER_REQUIRED: &str = "tasks.owner_required";
+
 pub(super) fn require_owner(task: &Row) -> HostResult<()> {
     if task.mode.is_manual() && task.owner.is_none() {
         return Err(Refusal::conflict(
-            "tasks.owner_required",
+            OWNER_REQUIRED,
             "Bind an owner before running a manual task.",
         ));
     }

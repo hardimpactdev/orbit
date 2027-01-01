@@ -239,10 +239,10 @@ async fn permanent_refusals_end_the_request_and_only_archival_forgets_the_uuid(_
             });
         let id = mac(&fake, 1).await;
         settled(&fake).await;
-        let record = store::start_record(id).await.unwrap().unwrap();
-        assert!(!record.requested && !record.slot_held && record.waiting.is_none());
+        assert!(store::start_record(id).await.unwrap().is_none());
         let shown = tasks::show(id).await.unwrap();
         assert_eq!(shown["attention"]["reason"], "start_failed");
+        assert!(!store::unqueued_todo().await.unwrap().contains(&id));
         assert_eq!(pending(id).await.is_none(), code == rpc::THREAD_ARCHIVED);
         assert_eq!(fake.clone_calls(), 0);
         if code == rpc::THREAD_ARCHIVED {
@@ -254,6 +254,28 @@ async fn permanent_refusals_end_the_request_and_only_archival_forgets_the_uuid(_
             assert_ne!(calls[3].request_id, calls[4].request_id);
         }
     }
+
+    // An explicit task:start permanent refusal also flags start_failed, drops its reservation,
+    // and is not retried automatically on Hub restart.
+    fake.owner_replies
+        .lock()
+        .unwrap()
+        .push_back(TaskOwnerThreadReply::Permanent {
+            code: rpc::ENVIRONMENT_MISSING.into(),
+            message: "Missing host".into(),
+        });
+    let explicit = create(json!({})).await;
+    run("UPDATE tasks SET status = 'todo' WHERE id = ?1", explicit).await;
+    lifecycle::start(fake.host(), explicit, lifecycle::Start::default())
+        .await
+        .unwrap();
+    settled(&fake).await;
+    assert!(store::start_record(explicit).await.unwrap().is_none());
+    assert_eq!(
+        tasks::show(explicit).await.unwrap()["attention"]["reason"],
+        "start_failed"
+    );
+    assert!(!store::unqueued_todo().await.unwrap().contains(&explicit));
 }
 
 #[laravel::test(app = app)]
@@ -347,4 +369,67 @@ async fn a_bound_owner_is_silent_before_the_clone_and_survives_retry(_app: Appli
     gate.notify_one();
     settled(&fake).await;
     assert_eq!(fake.owner_calls.lock().unwrap().len(), 1);
+}
+
+#[laravel::test(app = app)]
+async fn busy_owner_bound_with_pending_spawn_row_parks_instead_of_cloning(_app: Application) {
+    let fake = fake("awake").await;
+    configure(&fake, selection("host-a")).await.unwrap();
+    let other = create(json!({"owner": thread("busy")})).await;
+    running(other, 91).await;
+    retry(&fake);
+    let id = mac(&fake, 1).await;
+    settled(&fake).await;
+    assert_parked(id, UNAVAILABLE).await;
+    assert!(pending(id).await.is_some());
+
+    // Simulate a busy owner binding after admission (with the persisted spawn row still present).
+    let attempt = store::claim_attempt(id).await.unwrap().unwrap();
+    tasks::update(id, &json!({"owner": thread("busy")}))
+        .await
+        .unwrap();
+    let task = tasks::find(id).await.unwrap();
+    assert!(task.owner.is_some());
+    assert!(store::fence(id, &attempt).await.unwrap());
+    lifecycle::resume_task(fake.host(), id, lifecycle::Claim::Wait).await;
+    settled(&fake).await;
+    assert_eq!(waits(id).await, BUSY);
+    assert_eq!(pending(id).await, None);
+    assert_eq!(fake.clone_calls(), 0);
+    assert!(!store::start_record(id).await.unwrap().unwrap().slot_held);
+}
+
+#[laravel::test(app = app)]
+async fn unbinding_during_clone_removes_the_copy_and_releases_the_reservation(_app: Application) {
+    let fake = fake("awake").await;
+    configure(&fake, selection("host-a")).await.unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.clone_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    fake.clone_succeeds.store(true, Ordering::SeqCst);
+    let id = mac(&fake, 1).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fake.clone_entered.notified(),
+    )
+    .await
+    .unwrap();
+    tasks::update(id, &json!({"owner": Value::Null}))
+        .await
+        .unwrap();
+    gate.notify_one();
+    settled(&fake).await;
+
+    assert!(
+        fake.calls().contains(&"instance_destroy"),
+        "{:?}",
+        fake.calls()
+    );
+    assert!(store::start_record(id).await.unwrap().is_none());
+    let task = tasks::find(id).await.unwrap();
+    assert_eq!(task.status, "todo");
+    assert_eq!(
+        task.attention.map(|a| a.reason),
+        Some(crate::model::AttentionReason::StartFailed)
+    );
+    assert!(!store::unqueued_todo().await.unwrap().contains(&id));
 }

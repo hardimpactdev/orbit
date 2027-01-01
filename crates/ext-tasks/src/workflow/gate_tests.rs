@@ -25,7 +25,11 @@ async fn set(sql: &'static str, task: i64) {
 /// A manual task on its awake Linux copy of a Project that serves no web, with its first turn queued.
 pub(super) async fn manual() -> i64 {
     let id = task_with_instance().await.id;
-    set("UPDATE tasks SET mode = 'interactive' WHERE id = ?1", id).await;
+    set(
+        "UPDATE tasks SET mode = 'interactive', owner_environment_id = 'env', owner_thread_id = 'thread-gate' WHERE id = ?1",
+        id,
+    )
+    .await;
     assert!(prepare_start(id).await.unwrap());
     id
 }
@@ -1856,4 +1860,35 @@ async fn a_replayed_follow_up_that_had_delivered_starts_its_check(_app: Applicat
 #[laravel::test(app = app)]
 async fn a_replayed_follow_up_that_delivers_later_starts_its_check(_app: Application) {
     replayed_follow_up(Ended::AfterReplay).await;
+}
+
+#[laravel::test(app = app)]
+async fn unbinding_at_a_review_gate_refuses_implement_step(_app: Application) {
+    let task = manual().await;
+    let fake = fake("awake").await;
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+    answer(task, &delivery_of(&sha(1))).await;
+    assert!(run_check(task).await.is_none());
+    step(&fake, task, json!({"action": "review"}))
+        .await
+        .unwrap();
+    answer(task, &approval_of(&sha(1))).await;
+    assert_eq!(gate_of(task).await, "review_finished");
+    assert_eq!(
+        tasks::find(task).await.unwrap().status,
+        "waiting_for_review"
+    );
+
+    tasks::update(task, &json!({"owner": Value::Null}))
+        .await
+        .unwrap();
+    assert_eq!(
+        refused(&fake, task, json!({"action": "implement"})).await,
+        (409, "tasks.owner_required")
+    );
+    assert_eq!(gate_of(task).await, "review_finished");
+    assert_eq!(
+        tasks::find(task).await.unwrap().status,
+        "waiting_for_review"
+    );
 }

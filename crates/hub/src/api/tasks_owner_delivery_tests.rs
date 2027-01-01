@@ -301,8 +301,6 @@ async fn task_orchestrator_http_mcp_and_owner_thread_relay() {
         db::insert_node("host", "10.44.0.50", &[], now)
             .await
             .unwrap();
-        let seal = app_state.bus.agent().unwrap().seal_key("host");
-        db::record_seal_key("host", &seal).await.unwrap();
         db::conn::upsert_node_env(
             "host",
             "env-host",
@@ -403,6 +401,8 @@ async fn task_orchestrator_http_mcp_and_owner_thread_relay() {
         );
         assert!(rx.try_recv().is_err());
 
+        let seal = app_state.bus.agent().unwrap().seal_key("host");
+        db::record_seal_key("host", &seal).await.unwrap();
         crate::presence::test_connect(&app_state, "host", ConnId::new("S2", 1), now).await;
         let online_reply = host.task_owner_thread(make_call("env-host")).await.unwrap();
         assert_eq!(

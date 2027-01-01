@@ -1983,6 +1983,13 @@ async fn ready(
                 None => Err(refusal),
             };
         }
+        // A manual task whose owner was unbound while the copy was made: remove the copy and release its slot.
+        Err(refusal) if refusal.code == owner_thread::OWNER_REQUIRED => {
+            if refuse_base(host, id, copy.instance, copy.runner, &attempt, &refusal).await? {
+                *owner = Owner::Released;
+            }
+            return Err(refusal);
+        }
         Err(refusal) => return Err(refusal),
     }
     crate::relay::changed(&**host).await;
@@ -2400,6 +2407,10 @@ fn reserved_mismatch(name: &str) -> Refusal {
 /// and meets the complete todo contract ([`check_start`]).
 /// Only `attempt`, while it still owns the task's start, binds: a stale one fails with [`ATTEMPT_SUPERSEDED`] and
 /// binds, flags and queues nothing.
+pub(crate) fn require_owner(task: &Row) -> HostResult<()> {
+    owner_thread::require_owner(task)
+}
+
 pub(crate) async fn bind_base(
     id: i64,
     instance: i64,

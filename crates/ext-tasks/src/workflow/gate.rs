@@ -875,6 +875,9 @@ pub(crate) fn require_manual(task: &Row) -> HostResult<()> {
 /// Reads and checks everything a step needs, under the task lock. It changes nothing.
 async fn plan(host: &dyn Host, task: &Row, input: &StepInput) -> HostResult<Plan> {
     require_manual(task)?;
+    if input.action == Action::Implement {
+        crate::lifecycle::require_owner(task)?;
+    }
     let not_paused = || {
         Refusal::conflict(
             "tasks.not_at_gate",
