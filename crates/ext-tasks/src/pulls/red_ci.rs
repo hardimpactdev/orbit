@@ -339,10 +339,9 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
     }
     let round = if draft.is_some() {
         let lock = host.lock(TASKS, &red.task.to_string()).await?;
-        if !crate::workflow::draft(red.task)
-            .await?
-            .is_some_and(|d| d.head == *red.head && !d.ready && !d.return_findings())
-        {
+        if !crate::workflow::draft(red.task).await?.is_some_and(|d| {
+            d.head == *red.head && !d.ready && !d.return_findings() && !d.update_body
+        }) {
             return Ok(Red::Not);
         }
         let group = crate::tasks::find(red.task).await?;

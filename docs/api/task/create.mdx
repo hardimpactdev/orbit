@@ -80,7 +80,7 @@ Report only what you verified. Identify any skipped commands. Accepted delivery 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Create in `todo`.** Supply a complete [brief and acceptance criteria](/api/task/update#behavior). Orbit checks readiness and runner admission before it saves anything. A valid task queues its start immediately with `brief_review.state` set to `pending`.
-- **Mode.** `manual` pauses at a gate after each step and `autopilot` does not. See [Manual and autopilot](/concepts/tasks#manual-and-autopilot). The default is the Project's `task_mode`.
+- **Mode.** `manual` runs clean steps automatically (opening a managed draft pull request alongside independent review) and pauses at a gate only on exceptions (`unconfigured`/failed check, `changes_requested` review, or `post_publish_attention`); `autopilot` never pauses at gates. See [Manual and autopilot](/concepts/tasks#manual-and-autopilot). The default is the Project's `task_mode`.
 - **Owner.** `owner` names the Conn thread that steers the task: `{"environment_id": "...", "thread_id": "..."}`, or `null`. At most one task of an owner holds a task slot at a time.
 - **Legacy fields.** Sending `parent_id`, `subtasks` or `deliverables` returns `422 validation_failed`, even with a valid checklist or an empty or null value. Earlier tasks remain [readable](/api/task/show).
 - **MCP.** Use `task-create` on [POST /mcp](/api/mcp/tools) when `tasks` is enabled.

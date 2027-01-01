@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::{
     SLUG, correction, database_error, feedback,
-    model::{AttentionReason, HoldReason, TaskMode, TaskStatus},
+    model::{AttentionReason, HoldReason, TaskStatus},
     problem::{self, Decision},
     publish,
     store::{self, Row},
@@ -476,7 +476,7 @@ async fn admissible(
         return Err(unavailable().into());
     }
     let head = publication.commit;
-    let managed = task.mode == TaskMode::Autopilot && view.draft.as_ref() == Some(&head);
+    let managed = view.draft.as_ref() == Some(&head);
     // Only the managed draft can proceed before approval. A Ready PR still
     // needs its verified receipt, including when a human changed draft state.
     let approved = status == TaskStatus::WaitingForReview

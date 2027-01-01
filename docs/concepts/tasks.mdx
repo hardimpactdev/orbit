@@ -3,7 +3,7 @@ title: "Tasks"
 description: "Queue a task, verify the delivered commit, review it independently and follow its pull request through merge or recovery."
 ---
 
-The **Tasks** [extension](/concepts/extensions) runs coding work in an isolated development Instance. [Create a task](/api/task/create) with a brief and ordered objectives. When the task enters `todo`, Orbit requests a start. The implementer commits locally. After the local checks pass, the Hub publishes an autopilot task’s commit as a draft pull request through its GitHub App.
+The **Tasks** [extension](/concepts/extensions) runs coding work in an isolated development Instance. [Create a task](/api/task/create) with a brief and ordered objectives. When the task enters `todo`, Orbit requests a start. The implementer commits locally. After the local checks pass, the Hub publishes the commit as a draft pull request through its GitHub App so hosted checks run alongside independent review.
 
 ## Ordered objectives
 
@@ -95,7 +95,7 @@ A task that builds on another task's work waits for it with `blocked_by`: a list
 
 ### Review rounds have a limit
 
-Orbit starts a fresh read-only review alongside hosted checks for each published autopilot candidate. If any objective sets `requires_hosted_ci`, the review still starts at once, but the pull request becomes Ready only after Orbit verifies green GitHub Actions jobs on that commit. A commit status or a missing check never counts for them. Objective commands still run locally.
+Orbit starts a fresh read-only review alongside hosted checks for each published draft candidate (both `autopilot` and `manual` tasks outside annotation edit loops). If any objective sets `requires_hosted_ci`, the review still starts at once, but the pull request becomes Ready only after Orbit verifies green GitHub Actions jobs on that commit. A commit status or a missing check never counts for them. Objective commands still run locally.
 
 The first review covers the whole change and numbers each blocker (`F1`, `F2`), with a condition that shows when it is resolved. Each later review gets only the unresolved findings and the changes since the last reviewed commit. It decides every listed finding and can add only regressions that the repair introduced or exposed, each with the changed location, the cause and the failure. The implementer reproduces each behavioral finding with a failing test before the fix, and answers every open finding with evidence. Changes that a merge brought in from the base branch alone are left out.
 
@@ -382,15 +382,15 @@ The receipt reminder lists the task objectives in order and explains what eviden
 
 ## Manual and autopilot
 
-Both modes run the same implementer and reviewer turns, Project check, publication and merge queue. `autopilot` takes every step by itself. `manual` starts the first implementer turn and then pauses at a gate after each step, so the thread that owns the task can look, steer or go on.
+Both modes run the same implementer and reviewer turns, Project check, managed draft pull request, hosted checks, publication and merge queue. `autopilot` takes every step by itself. `manual` runs clean steps automatically — opening the managed draft pull request and starting independent review alongside hosted CI when local checks pass, and advancing to Ready when the review approves and CI is green — and pauses at a gate only on exceptions, so the owning thread only has to step in when something needs a decision.
 
 A Project's `task_mode` ([`project:update`](/api/project/update)) is the mode of its new tasks. It is `manual` until you set `autopilot`. A task can name its own `mode` while it is in `backlog`. Scheduled tasks run on `autopilot`.
 
 | `manual_gate` | When | Actions of [`task:step`](/api/task/step) |
 | --- | --- | --- |
-| `implement_finished` | The implementer's turn ended and its check settled. | `implement`, and `review` once the check passed or is `unconfigured`. |
-| `review_finished` | The independent reviewer approved the commit or requested changes. | `implement`, and `publish` while the check covers the objectives. |
-| `post_publish_attention` | Red CI, a merge conflict or requested changes reached the published pull request. The task instance is woken first. | `implement`. |
+| `implement_finished` | The local check failed or is `unconfigured`. Passing checks advance directly to draft pull request and review. | `implement`, and `review` when the check is `unconfigured` (or passed on an adopted gate). |
+| `review_finished` | The independent reviewer requested changes. Approvals advance without pausing. | `implement`, and `publish` (with `override_reason`) while the check covers the objectives. |
+| `post_publish_attention` | Red hosted CI on an approved or overridden draft or ready pull request, a merge conflict or requested changes on the pull request. The task instance is woken first. | `implement`. |
 
 Every new candidate commit needs an independent review before `publish`, including a commit that fixes earlier findings. At `implement_finished`, the check must pass before you can choose `review`. Only at `review_finished` can the owner use `override_reason` to publish over the reviewer's verdict on that commit.
 
