@@ -117,17 +117,32 @@ class DirectTestReportTests(unittest.TestCase):
         return steps, [call.args[1] for call in run.call_args_list]
 
     def test_direct_tests_pass_and_the_workspace_suite_is_skipped(self):
-        steps, ran = self.report("crates/redact/src/lib.rs")
+        steps, ran = self.report("crates/ext-tasks/src/lib.rs")
         self.assertEqual(steps[check.DIRECT_TEST_LABEL]["result"], "passed")
+        self.assertNotIn(check.ACTION_CODES_LABEL, steps)
         self.assertEqual((steps["test"]["result"], steps["test"]["reason"]), ("skipped", check.DEFERRED_REASON))
         self.assertEqual([argv for argv in ran if "test" in argv or "nextest" in argv],
-                         [["dev/cargo.sh", "test", "--locked", "-p", "orbit-redact", "--lib", "--bins"]])
+                         [["dev/cargo.sh", "test", "--locked", "-p", "orbit-ext-tasks", "--lib", "--bins"]])
+
+        steps, ran = self.report("crates/redact/src/lib.rs")
+        self.assertEqual(steps[check.DIRECT_TEST_LABEL]["result"], "passed")
+        self.assertEqual(steps[check.ACTION_CODES_LABEL]["result"], "passed")
+        self.assertEqual([argv for argv in ran if "test" in argv or "nextest" in argv], [
+            ["dev/cargo.sh", "test", "--locked", "-p", "orbit-redact", "--lib", "--bins"],
+            ["dev/cargo.sh", "test", "--locked", "-p", "orbit-agent", "--test", "action_codes"],
+        ])
 
     def test_a_change_over_the_limit_reports_why_no_test_ran(self):
-        steps, ran = self.report(*(f"crates/{name}/src/lib.rs" for name in ("redact", "git", "host", "power", "http")))
+        crates = (
+            "ext-ai-router", "ext-analytics", "ext-conn", "ext-documents", "ext-metrics", "ext-tasks",
+            "ext-upcloud", "ext-vault", "extension", "github-api", "github-repository", "hub-databases", "orbit-bus",
+        )
+        steps, ran = self.report(*(f"crates/{name}/src/lib.rs" for name in crates))
         self.assertNotIn(check.DIRECT_TEST_LABEL, steps)
-        self.assertEqual((steps["test"]["result"], steps["test"]["reason"]),
-                         ("skipped", f"{check.DEFERRED_REASON}: 5 directly changed crates, over the limit of 4"))
+        self.assertEqual(
+            (steps["test"]["result"], steps["test"]["reason"]),
+            ("skipped", f"{check.DEFERRED_REASON}: 13 directly changed crates, over the limit of {check.DIRECT_TEST_LIMIT}"),
+        )
         self.assertFalse([argv for argv in ran if argv[0] == "dev/cargo.sh" and argv[1] != "clippy"])
 
 
@@ -788,6 +803,56 @@ class TaskCheckTests(unittest.TestCase):
         self.assertEqual((code, seen), (2, None), out)
         self.assertIn("is already in TASK_CHECK_BASE", out)
         self.assertIn("the working tree is clean: nothing to check", out)
+
+    def test_stale_base_fails_as_check_failure_before_check_py(self):
+        # Create two newer commits on a separate main branch so `work` (at self.second) is diverged behind main.
+        self.git("checkout", "-q", "-b", "main", self.first)
+        self.commit("docs/m1.md", "m1")
+        main_tip = self.commit("docs/m2.md", "m2")
+        self.git("checkout", "-q", "work")
+        self.git("update-ref", "refs/remotes/origin/main", main_tip)
+
+        report = self.tmp / "stale-report.json"
+        for mac in (False, True):
+            with self.subTest(case="diverged-origin-main", mac=mac):
+                code, out, seen = self.run_check("--report", str(report), mac=mac)
+                self.assertEqual((code, seen), (1, None), out)
+                self.assertIn(f"is 2 commit(s) behind refs/remotes/origin/main ({main_tip}; merge base {self.first})", out)
+                document = json.loads(report.read_text())
+                self.assertEqual({k: document[k] for k in ("head", "status", "exit_code", "failures")},
+                                 {"head": self.second, "status": "check_failure", "exit_code": 1,
+                                  "failures": {"check": 1, "setup": 0}})
+                (step,) = document["steps"]
+                self.assertEqual((step["group"], step["step"], step["result"], step["failure"]),
+                                 ("task-check", "base current", "failed", "check"))
+                self.assertIn("merge refs/remotes/origin/main into this branch and re-run", step["message"])
+
+        # `--plan` also refuses a stale base before invoking check.py.
+        code, out, seen = self.run_check("--plan")
+        self.assertEqual((code, seen), (1, None), out)
+        self.assertIn("is 2 commit(s) behind refs/remotes/origin/main", out)
+
+        # Pinned TASK_CHECK_BASE catches the same drift and names TASK_CHECK_BASE.
+        code, out, seen = self.run_check("--report", str(report), base=main_tip)
+        self.assertEqual((code, seen), (1, None), out)
+        self.assertIn(f"is 2 commit(s) behind TASK_CHECK_BASE ({main_tip}; merge base {self.first})", out)
+        self.assertEqual(json.loads(report.read_text())["status"], "check_failure")
+
+        # Uncommitted edits on a commit strictly behind base also fail fast before compiling.
+        self.git("checkout", "-q", "-b", "behind", self.first)
+        (self.repo / "docs/uncommitted.md").write_text("dirty")
+        code, out, seen = self.run_check("--report", str(report))
+        self.assertEqual((code, seen), (1, None), out)
+        self.assertIn(f"is 2 commit(s) behind refs/remotes/origin/main ({main_tip}; merge base {self.first})", out)
+        self.assertEqual(json.loads(report.read_text())["status"], "check_failure")
+        (self.repo / "docs/uncommitted.md").unlink()
+        self.git("checkout", "-q", "work")
+
+        # Merging origin/main into the branch brings HEAD current and passes through to check.py with --since main_tip.
+        self.git("merge", "-q", "--no-edit", main_tip)
+        code, out, seen = self.run_check("--report", str(report))
+        self.assertEqual((code, seen), (0, f"run --strict --task-check --since {main_tip} --report {report}"), out)
+        self.assertEqual(json.loads(report.read_text()), {"stub": 0})
 
     def test_a_pinned_base_must_be_a_full_known_commit_id(self):
         code, out, seen = self.run_check(base=self.first)
