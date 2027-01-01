@@ -25,6 +25,13 @@ pub fn is_label(label: &str) -> bool {
 
 /// The Prometheus job that scrapes the `node_exporter` of every node.
 pub const NODE_EXPORTER_JOB: &str = "node_exporter";
+/// The Prometheus job that scrapes the cAdvisor of every node.
+pub const CADVISOR_JOB: &str = "cadvisor";
+/// The metrics of cAdvisor that the CPU and memory of a Process are read from.
+pub const PROCESS_CPU: &str = "container_cpu_usage_seconds_total";
+pub const PROCESS_MEMORY: &str = "container_memory_working_set_bytes";
+/// The cgroup of the service of an Orbit Process, below that of the Instance it is in. `<id>` follows.
+pub const PROCESS_UNIT: &str = "/system[.]slice/orbit-process-";
 /// The port of the native cAdvisor, or the first free one after it when node_exporter is there. The one that runs in Docker has
 /// another, so both can run while one takes over.
 pub const NATIVE_CADVISOR_PORT: u16 = 19104;

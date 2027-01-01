@@ -157,6 +157,14 @@ impl rpc::Handler for Desk {
         let reason = dashboard::Reason::TimedOut;
         Ok(dashboard::runs::Reply::gap(&call, reason))
     }
+    async fn metrics_processes(
+        &self,
+        call: dashboard::processes::Query,
+    ) -> Result<dashboard::processes::Reply, String> {
+        self.note(&call);
+        let reason = dashboard::Reason::TimedOut;
+        Ok(dashboard::processes::Reply::gap(&call, reason))
+    }
     fn metrics_task_facts(
         &self,
         call: task_insights::FactsCall,
@@ -456,8 +464,20 @@ fn valid_calls() -> Vec<Case> {
         period: counted.period,
     };
     let unread_runs = dashboard::runs::Reply::gap(&runs, dashboard::Reason::TimedOut);
+    let processes = dashboard::processes::Query {
+        processes: vec![dashboard::processes::Process {
+            id: 7,
+            instance: Some(3),
+            since: counted.end,
+        }],
+        end: counted.end,
+        period: counted.period,
+    };
+    let unread_processes =
+        dashboard::processes::Reply::gap(&processes, dashboard::Reason::TimedOut);
     vec![
         valid(&routes, Ok(unread)),
+        valid(&processes, Ok(unread_processes)),
         valid(&runs, Ok(unread_runs)),
         valid(
             &rpc::ModelCatalogDeliver {

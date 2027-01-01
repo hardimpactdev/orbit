@@ -254,6 +254,7 @@ core.hookspath
 core.https_address
 core.sshcommand
 core.worktree
+cpu.stat
 cut.bin
 database.connect_failed
 database.create
@@ -802,6 +803,7 @@ metrics.exporter_action_failed
 metrics.exporter_converge
 metrics.exporter_remove
 metrics.input_invalid
+metrics.processes
 metrics.routes
 metrics.runs
 metrics.task_facts

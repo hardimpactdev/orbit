@@ -31,6 +31,8 @@ fn observed(process: u64, state: State, restarts: u64) -> Observed {
         since: None,
         restarts,
         exit_code: None,
+        cpu_millis: None,
+        memory_bytes: None,
     }
 }
 
@@ -409,6 +411,88 @@ fn restarts_by_themselves_add_up_over_starts_by_orbit_a_reboot_and_a_new_agent()
     shows(&record(840, "b", &[observed(1, up, 4)]), 1, 1, 7);
 }
 
+/// What a Process uses is read from its own cgroup, wherever that is. Without one, or a look before, nothing says zero.
+#[test]
+fn a_process_uses_what_its_own_cgroup_says() {
+    let root = tempfile::tempdir().unwrap();
+    let group = |path: &str, usec: u64, memory: u64| {
+        let path = root.path().join(path);
+        fs::create_dir_all(&path).unwrap();
+        let cpu = format!("usage_usec {usec}\nuser_usec 1\n");
+        fs::write(path.join("cpu.stat"), cpu).unwrap();
+        fs::write(path.join("memory.current"), format!("{memory}\n")).unwrap();
+        fs::write(path.join("memory.stat"), "anon 5\ninactive_file 1000\n").unwrap();
+    };
+    let guest = |release: &str, life: &str| Guest {
+        caller: runs::caller(&settings("orbit"), release).unwrap(),
+        life: life.into(),
+        group: root.path().join(release),
+    };
+    let production = instances::project(&settings("orbit"), Flavor::Production);
+    let release = |hash: &str| format!("lxc.payload.{production}_instance-7-{hash}");
+    let (old, new) = (release("aaaaaaaaaaaa"), release("bbbbbbbbbbbb"));
+    let guests = [guest(&old, "boot/1"), guest(&new, "boot/2")];
+    let unit = |id: u64| format!("system.slice/orbit-process-{id}-web.service");
+    let (scope, plain) = ("system.slice/docker-c3.scope", "docker/d4");
+    let write = |usec: u64| {
+        group(&unit(1), usec, 5000);
+        // Both releases have it while a deploy changes over. The new one is up.
+        group(&format!("{old}/{}", unit(2)), 9 * usec, 90_000);
+        group(&format!("{new}/{}", unit(2)), 2 * usec, 7000);
+        group(scope, usec / 2, 3000);
+        group(plain, 0, 1000);
+    };
+    let seen = |process, instance, life: &str| {
+        let observed = Observed {
+            instance,
+            ..observed(process, State::Running, 0)
+        };
+        let life = life.to_owned();
+        (observed.key(), Seen { observed, life })
+    };
+    let now = Instant::now();
+    let mut usage = Usage::default();
+    let mut look = |seconds: u64| {
+        let mut look = saw(0, "", &[]);
+        look.seen.extend([
+            seen(1, None, "boot"),
+            seen(2, Some(7), "boot/2"),
+            seen(3, None, "c3"),
+            seen(4, None, "d4"),
+            // It does not run, and so has no group.
+            seen(5, None, "boot"),
+        ]);
+        let now = now + Duration::from_secs(seconds);
+        usage.add(root.path(), "orbit", &guests, &mut look, now);
+        let used = look.seen.into_values().map(|one| one.observed);
+        let mut used: Vec<_> = used
+            .map(|one| (one.process, one.cpu_millis, one.memory_bytes))
+            .collect();
+        used.sort_unstable();
+        used
+    };
+    write(1_000_000);
+    let memory = [Some(4000), Some(6000), Some(2000), Some(0), None];
+    let expect = |cpu: [Option<u64>; 5]| -> Vec<_> {
+        let all = (1..).zip(cpu).zip(memory);
+        all.map(|((id, cpu), memory)| (id, cpu, memory)).collect()
+    };
+    assert_eq!(look(0), expect([None; 5]));
+    write(31_000_000);
+    let second = look(60);
+    assert_eq!(
+        second,
+        expect([Some(500), Some(1000), Some(250), Some(0), None])
+    );
+    // systemd made the group of a new run anew.
+    fs::rename(root.path().join(unit(1)), root.path().join("ended")).unwrap();
+    write(91_000_000);
+    assert_eq!(
+        look(120),
+        expect([None, Some(2000), Some(500), Some(0), None])
+    );
+}
+
 /// Two series with the same labels make the exporter refuse the whole file.
 #[test]
 fn an_instance_cannot_speak_for_a_process_that_is_not_its_own() {
@@ -469,7 +553,7 @@ fn a_look_at_the_units_of_this_machine() {
     systemctl(&["disable", "--now", &name(stopped)]);
     std::thread::sleep(Duration::from_secs(4));
 
-    let usage = || {
+    let spent = || {
         // SAFETY: getrusage fills the zeroed struct that it gets.
         let used = unsafe {
             let mut used: libc::rusage = std::mem::zeroed();
@@ -479,11 +563,12 @@ fn a_look_at_the_units_of_this_machine() {
         let micros = |time: libc::timeval| time.tv_sec * 1_000_000 + time.tv_usec;
         micros(used.ru_utime) + micros(used.ru_stime)
     };
-    let (began, used) = (Instant::now(), usage());
-    let found = look(&s);
-    let (took, used) = (began.elapsed(), usage() - used);
+    let (began, used) = (Instant::now(), spent());
+    let mut usage = Usage::default();
+    let found = look(&s, &mut usage);
+    let (took, used) = (began.elapsed(), spent() - used);
     systemctl(&[&["disable", "--now"][..], &all].concat());
-    let none_enabled = look(&s);
+    let none_enabled = look(&s, &mut usage);
     for id in 1..=count {
         fs::remove_file(path(id)).unwrap();
     }

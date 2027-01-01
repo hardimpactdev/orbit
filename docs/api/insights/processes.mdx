@@ -1,0 +1,180 @@
+---
+title: "insights:processes"
+sidebarTitle: "insights:processes"
+openapi: "/openapi.json GET /api/v1/insights/processes"
+description: "Read the restarts, CPU and memory of Processes over time, and which of them lead."
+---
+
+Reads how often your [Processes](/concepts/processes) were started again after they ended by themselves, which of them used most CPU and which most memory, next to the period before. Use [`process:list`](/api/process/list#whether-a-process-runs) for what each does and uses now.
+
+```bash
+curl -s "$HUB/api/v1/insights/processes?period=24h"
+```
+
+This caller reaches a Process in an Instance, and one with the same name in an Instance that slept all the time.
+
+```json
+{
+  "data": {
+    "period": "24h",
+    "scope": "granted",
+    "start": "2026-12-29T11:00:00Z",
+    "end": "2026-12-30T10:42:05Z",
+    "step_seconds": 3600,
+    "buckets": 24,
+    "last_partial": true,
+    "previous": {"start": "2026-12-28T11:00:00Z", "end": "2026-12-29T10:42:05Z"},
+    "sources": {"metrics": {"status": "partial", "reason": null, "observed_at": "2026-12-30T10:41:48Z"}},
+    "series": [
+      {
+        "metric": "process_restarts",
+        "group": "total",
+        "estimated": true,
+        "current": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 3.0,
+          "coverage": "incomplete",
+          "reasons": ["absent"],
+          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["absent"]}]
+        },
+        "previous": {
+          "values": [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 1.0,
+          "coverage": "incomplete",
+          "reasons": ["absent"],
+          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["absent"]}]
+        },
+        "change": {"difference": 2.0, "ratio": 2.0}
+      }
+    ],
+    "cpu": [
+      {
+        "ref": {"type": "process", "id": 12},
+        "name": "queue",
+        "target": {"type": "instance", "id": 42},
+        "target_name": "checkout",
+        "place": "shop",
+        "series": {
+          "metric": "process_cpu",
+          "group": "highest",
+          "estimated": true,
+          "current": {"values": [0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.94, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12], "value": 0.94, "coverage": "complete", "reasons": [], "incomplete": []},
+          "previous": {"values": [0.12, 0.12, 0.12, 0.12, 0.47, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12], "value": 0.47, "coverage": "complete", "reasons": [], "incomplete": []},
+          "change": {"difference": 0.47, "ratio": 1.0}
+        }
+      }
+    ],
+    "memory": [
+      {
+        "ref": {"type": "process", "id": 12},
+        "name": "queue",
+        "target": {"type": "instance", "id": 42},
+        "target_name": "checkout",
+        "place": "shop",
+        "series": {
+          "metric": "process_memory",
+          "group": "highest",
+          "estimated": true,
+          "current": {
+            "values": [100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 201326592.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0],
+            "value": 201326592.0,
+            "coverage": "complete",
+            "reasons": [],
+            "incomplete": []
+          },
+          "previous": {
+            "values": [100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0],
+            "value": 100663296.0,
+            "coverage": "complete",
+            "reasons": [],
+            "incomplete": []
+          },
+          "change": {"difference": 100663296.0, "ratio": 1.0}
+        }
+      }
+    ],
+    "processes": {
+      "found": [
+        {
+          "ref": {"type": "process", "id": 12},
+          "name": "queue",
+          "target": {"type": "instance", "id": 42},
+          "target_name": "checkout",
+          "place": "shop",
+          "restarts": {"current": {"value": 3.0, "coverage": "complete", "reasons": []}, "previous": {"value": 1.0, "coverage": "complete", "reasons": []}, "change": {"difference": 2.0, "ratio": 2.0}},
+          "cpu": {"current": {"value": 0.94, "coverage": "complete", "reasons": []}, "previous": {"value": 0.47, "coverage": "complete", "reasons": []}, "change": {"difference": 0.47, "ratio": 1.0}, "at": "2026-12-30T02:00:00Z"},
+          "memory": {"current": {"value": 201326592.0, "coverage": "complete", "reasons": []}, "previous": {"value": 100663296.0, "coverage": "complete", "reasons": []}, "change": {"difference": 100663296.0, "ratio": 1.0}, "at": "2026-12-30T02:00:00Z"}
+        },
+        {
+          "ref": {"type": "process", "id": 31},
+          "name": "queue",
+          "target": {"type": "instance", "id": 57},
+          "target_name": "search",
+          "place": "shop",
+          "restarts": {"current": {"value": null, "coverage": "gap", "reasons": ["absent"]}, "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]}, "change": null},
+          "cpu": {"current": {"value": null, "coverage": "gap", "reasons": ["absent"]}, "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]}, "change": null, "at": null},
+          "memory": {"current": {"value": null, "coverage": "gap", "reasons": ["absent"]}, "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]}, "change": null, "at": null}
+        }
+      ],
+      "more": false,
+      "reasons": []
+    }
+  }
+}
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)). A caller without access to any node gets `403`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `insights-processes`.
+- **Scope**: With Hub access it is the `fleet`. For any other caller it is `granted`: the Processes of the Instances it can read, which takes a grant to the Instance's node and to its worker's, and those on its own node and on the nodes it has a grant to. The Hub decides this before anything is read or cut, so no row, name, total or `more` speaks of another Process.
+- **Time**: `start`, `end`, `previous` and the buckets are those of [`insights:dashboard`](/api/insights/dashboard#behavior).
+- **Execution**: Reads only. The Hub asks the Metrics node one question, and the node makes the same number of queries for any number of Processes. Nothing is stored. A caller that reaches more than 1000 Processes gets gaps with `too_large`.
+
+## Numbers
+
+| Field | Meaning |
+| --- | --- |
+| `series` | `process_restarts` in the group `total`, for all Processes that the caller reaches. Without any it is empty. |
+| `cpu`, `memory` | The at most 5 Processes with the highest CPU and the most memory in the current window, each with its `series` over time: `process_cpu` or `process_memory` in the group `highest`. |
+| `processes.found` | At most 50 Processes, by the best place that each has among the most restarts, the highest CPU and the most memory. So the leaders of all three are in it. Those without a place come last, and of these the ones that were not measured. |
+| `processes.more` | Whether the caller reaches others. |
+| `ref`, `name` | The Process. Several can have the same name. |
+| `target`, `target_name`, `place` | The Instance or node that has it, its name, and the slug of the Instance's Project or the name of the node. |
+| `restarts` | How often systemd or Docker started it again after it ended by itself, with an error or without. A start, stop, restart, update or deploy by Orbit is not in it, as [no counter](/concepts/metrics#processes) tells these apart by Process. |
+| `process_cpu` | A share of one core: `1` is one core that is always busy, and more than `1` is more than one core. Each value is the highest mean of five minutes in the bucket. |
+| `process_memory` | Bytes in use that cannot be reclaimed easily, the highest of each bucket. |
+| `at` | The start of the hour that the highest value of the current window is in, or `null` without one. |
+| `change` | Windows compare when at least 95% of the hours of both have a number and lack no scrapes. An hour in which a Process was away for a part counts. The change is between those hours. |
+
+A Process keeps its numbers when it restarts, when its container or Instance is replaced, and when it gets another name. A removed Process is not listed, and its numbers are in no total. A new one with the same name has none of them.
+
+CPU and memory come from [cAdvisor](/concepts/metrics#container-metrics), for Docker Processes and for those inside Instances. Those inside Instances begin with the release that added this read, once Prometheus [has the rule](/concepts/metrics#apply-it-to-a-node) that keeps them. Nobody measures the systemd Processes that a node itself owns over time: they have restarts only. A program that Orbit does not manage is not here.
+
+## What is not known
+
+What was not measured is `null`, never `0`. `coverage` says how much of a span a number covers, `reasons` why it is not all, and `incomplete` in which buckets. Up to five missing scrapes in an hour change nothing.
+
+| Reason | Meaning |
+| --- | --- |
+| `absent` | The node was scraped, and had nothing of the Process: its Instance slept, it did not run or was not there yet, the node runs macOS, or its `orbit-agent` is older than the [Process metrics](/concepts/metrics#processes). [`process:list`](/api/process/list#whether-a-process-runs) says which it is now. |
+| `missed_scrapes` | Prometheus lacks scrapes of the node. Restarts go on meanwhile and count in the next hour that has a scrape. |
+| `unknown_start`, `reset` | The restarts already stood above zero when they were first seen, or went back. That balance is in no number. |
+| `pending` | The hour has just begun. CPU takes up to five minutes. |
+| `timed_out`, `too_large`, `unavailable` | These numbers could not be read. The others stay. `processes.reasons` has the reason too. |
+
+`sources.metrics` has the state of the whole answer, as on the [Dashboard](/api/insights/dashboard#what-is-not-known). It is `partial` while a Process is not measured, and `unavailable` with a reason when Metrics is off, not set up or does not answer. That includes a Metrics node whose `orbit-agent` is older than this read: update the agent there.
+
+The restarts began on 1 January 2027, and Prometheus keeps 32 days. So `30d` has hardly any previous window to compare with.
+
+## Flow
+
+<div className="flow-at" data-chart="insights/processes"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or no access to any node. |
+| `422` | `validation.failed` | `period` is missing or is not `24h`, `7d` or `30d`, or there is another parameter. |
+| `500` | `internal` | Internal database error. |

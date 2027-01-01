@@ -6,7 +6,7 @@ use std::{
 
 use regex::Regex;
 
-use super::{CGROUP_METRICS, MACHINE_METRICS, config, kept};
+use super::{CGROUP_METRICS, MACHINE_METRICS, PROCESS_CPU, PROCESS_MEMORY, config, kept};
 
 const SAMPLE: &str = include_str!("cadvisor.prom");
 const DOCS: &str = include_str!("../../../../docs/concepts/metrics.mdx");
@@ -91,6 +91,49 @@ fn only_whole_instances_docker_containers_and_the_node_are_kept() {
             "__name__ id job node".to_owned()
         ])
     );
+}
+
+/// Of all that is inside Instances only Orbit's own Processes stay, each with two series.
+#[test]
+fn a_process_inside_an_instance_keeps_its_cpu_and_memory_and_nothing_else_does() {
+    let instance = "/lxc.payload.orbit-instances_instance-42";
+    let release = "/lxc.payload.orbit-releases_instance-57-0a1b2c3";
+    let processes = [
+        format!("{instance}/system.slice/orbit-process-3-queue.service"),
+        format!("{instance}/system.slice/orbit-process-31-vite-2.service"),
+        format!("{release}/system.slice/orbit-process-8-queue.service"),
+    ];
+    let others = [
+        // Another service, what is inside a Process, and what only looks like one.
+        format!("{instance}/system.slice/orbit-agent.service"),
+        format!("{instance}/system.slice/orbit-process-3-queue.service/worker"),
+        format!("{instance}/system.slice/orbit-process-queue.service"),
+        format!("{instance}/system.slice/orbit-process-3-queue.scope"),
+        format!("{instance}/system.slice/orbit-process-3-a;b.service"),
+        format!("{instance}/user.slice/orbit-process-3-queue.service"),
+        format!("{instance}{instance}/system.slice/orbit-process-3-queue.service"),
+        // One of the node itself.
+        "/system.slice/orbit-process-5-worker.service".into(),
+    ];
+    let metrics = [
+        &CGROUP_METRICS[..],
+        &["container_last_seen", "container_memory_rss"],
+    ]
+    .concat();
+    let lines = metrics.iter().flat_map(|metric| {
+        let groups = processes.iter().chain(&others);
+        groups.map(move |group| format!("{metric}{{id=\"{group}\"}} 1\n"))
+    });
+    let after = stored(scraped(&lines.collect::<String>(), "cadvisor", "app-dev"));
+    assert_eq!(
+        values(&after, "id"),
+        processes.iter().map(String::as_str).collect()
+    );
+    assert_eq!(
+        values(&after, "__name__"),
+        BTreeSet::from([PROCESS_CPU, PROCESS_MEMORY])
+    );
+    assert_eq!(after.len(), 2 * processes.len());
 }
 
 /// The ID in the group's name is what an Instance keeps for life. The rule and the exporter know no Instance, so nothing has to

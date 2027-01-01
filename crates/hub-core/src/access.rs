@@ -654,6 +654,8 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         "insights/routes" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
         // And the read of the runs of schedules, which holds only the schedules that the caller reaches.
         "insights/schedules" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
+        // And the read of Processes over time, which holds only the Processes that the caller reaches.
+        "insights/processes" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
         // Nobody else may list all commands (`activity:list`), and a part of their counts would tell of the rest.
         "insights/activity" => Scope::Hub,
         // A host name names no Instance before the lookup: admission needs any access, then the handler checks the
@@ -913,6 +915,15 @@ pub async fn reached_schedules(
 ) -> db::Result<(bool, Vec<adb::Scheduled>)> {
     let fleet = admit(state, caller, &Scope::Hub).await?.is_ok();
     Ok((fleet, adb::schedules(caller.node_id, fleet).await?))
+}
+
+/// The Processes that `caller` may read, as a list of them has, and whether that is all of them ([`adb::processes`]).
+pub async fn reached_processes(
+    state: &AppState,
+    caller: &Caller,
+) -> db::Result<(bool, Vec<adb::ReachedProcess>)> {
+    let reader = process_reader(state, caller).await?;
+    Ok((reader.is_none(), adb::processes(reader).await?))
 }
 
 /// Whether `caller` is the node `serving` or holds a grant to it.

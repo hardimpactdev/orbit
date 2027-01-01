@@ -1774,6 +1774,14 @@ impl Host for Fake {
         unreachable!("metrics_runs")
     }
 
+    fn metrics_processes<'a>(
+        &'a self,
+        _node_id: &'a str,
+        _query: &'a orbit_extension::dashboard::processes::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::dashboard::processes::Reply>> {
+        unreachable!("metrics_processes")
+    }
+
     fn metrics_task_facts<'a>(
         &'a self,
         node_id: &'a str,

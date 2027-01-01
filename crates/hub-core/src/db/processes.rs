@@ -135,6 +135,23 @@ pub async fn list_all(
          ORDER BY id LIMIT ?3")?.bind(node).bind(after).bind(limit as i64).select().await?.iter().map(row).collect()
 }
 
+/// The condition that the node in the parameter `$reader` may read Process `p`, whose Instance is `i`, where `granted` has the nodes
+/// that it has a grant to. Without a node every Process is readable.
+macro_rules! readable {
+    ($reader:literal) => {
+        concat!(
+            "(",
+            $reader,
+            " IS NULL
+                OR (p.instance_id IS NULL AND (p.node = ",
+            $reader,
+            " OR p.node IN granted))
+                OR (i.node IN granted AND (i.worker_node IS NULL OR i.worker_node IN granted)))"
+        )
+    };
+}
+pub(crate) use readable;
+
 /// The Processes that a list answers, in id order after `after`: of `owner` or on `node` when given. `reader` is the node that
 /// asks, when it may not read the whole fleet: then only those on itself and on the nodes that it has a grant to, and those of the
 /// Instances that it has a grant to read, as for the requests to Routes ([`super::access::routes`]).
@@ -146,17 +163,15 @@ pub async fn list_readable(
     limit: usize,
 ) -> Result<Vec<Process>> {
     let (own, instance) = owner.map_or((None, None), owner_params);
-    sql("WITH granted AS (SELECT serving FROM node_access WHERE consumer = ?4)
+    sql(concat!("WITH granted AS (SELECT serving FROM node_access WHERE consumer = ?4)
          SELECT p.id, (SELECT name FROM nodes WHERE id = p.node), p.instance_id, p.project_process_id, p.name, p.runtime, p.spec, p.desired_state, p.status, p.runtime_status, p.created_at, p.updated_at, p.project_copy
          FROM processes p LEFT JOIN instances i ON i.id = p.instance_id
          WHERE (?1 IS NULL OR (p.instance_id IS NULL AND p.node = (SELECT id FROM nodes WHERE name = ?1)))
            AND (?2 IS NULL OR p.instance_id = ?2)
            AND (?3 IS NULL OR p.node = (SELECT id FROM nodes WHERE name = ?3))
-           AND (?4 IS NULL
-                OR (p.instance_id IS NULL AND (p.node = ?4 OR p.node IN granted))
-                OR (i.node IN granted AND (i.worker_node IS NULL OR i.worker_node IN granted)))
+           AND ", readable!("?4"), "
            AND (?5 IS NULL OR p.id > ?5)
-         ORDER BY p.id LIMIT ?6")?
+         ORDER BY p.id LIMIT ?6"))?
         .bind(own)
         .bind(instance)
         .bind(node)

@@ -39,7 +39,7 @@ On each Linux node with a managed host exporter, `orbit-agent` publishes what it
 
 `process` is the ID of the Process, which no other Process ever gets. Join it with [`process:list`](/api/process/list) for the name, the node and `desired_state`: a stopped Process has `0` too.
 
-Only restarts after a Process ended by itself count. A start, stop, restart, update or deploy by Orbit adds nothing. The total stays when `orbit-agent` or the node restarts. These limits apply:
+Only restarts after a Process ended by itself count, with an error or without. A start, stop, restart, update or deploy by Orbit adds nothing. Orbit's own restarts are [Operations](/concepts/operations) of the kind `process.restart`, which `orbit_operations_total` counts by node and not by Process. [`insights:processes`](/api/insights/processes) reads the restarts over time, without those. The total stays when `orbit-agent` or the node restarts. These limits apply:
 
 - Restarts from before the first look of a node do not count.
 - Restarts between a restart by Orbit and the next look, at most a minute, can be counted too low and never too high.
@@ -67,7 +67,7 @@ Every Linux node that hosts Instances, so every node with an active `app-dev` or
 - each Docker container of the node, with its `name` and `image`
 - the node itself, as `id="/"`
 
-It drops the groups inside an Instance, such as its services, user sessions and own Docker containers, and the node's systemd units. The rule does not touch nodes without Instances: there cAdvisor reports the Docker containers and the node, and Prometheus keeps every metric of it.
+Of what is inside an Instance, it keeps `container_cpu_usage_seconds_total` and `container_memory_working_set_bytes` of Orbit's own [Processes](/concepts/processes), as `id="/lxc.payload.<Incus project>_<container>/system.slice/orbit-process-<Process ID>-<name>.service"`. These are two series for each of them. It drops all other groups inside an Instance, such as its other services, user sessions and own Docker containers, and the node's systemd units. The rule does not touch nodes without Instances: there cAdvisor reports the Docker containers and the node, and Prometheus keeps every metric of it.
 
 | Metric | What it measures |
 | --- | --- |
@@ -80,6 +80,8 @@ It drops the groups inside an Instance, such as its services, user sessions and 
 
 There are no disk or network metrics per Instance. For the node, use `node_exporter`.
 
+A Docker Process is the container with `name="orbit-process-<Process ID>-<name>"`. [`insights:processes`](/api/insights/processes) reads the CPU and memory of both kinds over time, with the restarts.
+
 ### Find an Instance
 
 The container's name holds the ID of the Instance, which stays the same when the Instance is renamed, sleeps, moves to another node or is deployed again. Read the ID from the `id` label, never a display name. The Incus project is part of the label:
@@ -87,7 +89,7 @@ The container's name holds the ID of the Instance, which stays the same when the
 ```promql
 sum by (node, orbit_instance) (
   label_replace(
-    rate(container_cpu_usage_seconds_total{id=~"/lxc[.]payload[.].+"}[5m]),
+    rate(container_cpu_usage_seconds_total{id=~"/lxc[.]payload[.][^/]+"}[5m]),
     "orbit_instance", "$1", "id", "/lxc\\.payload\\.[^/_]+_instance-([0-9]+)(?:-[0-9a-f]+)?"
   )
 )
@@ -97,7 +99,7 @@ cAdvisor finds Instances by itself as they come and go. An Instance that sleeps 
 
 ### What a scrape costs
 
-cAdvisor can include cgroups by the start of their name, but cannot stop at whole Instances. So it still reads and sends every group inside them, and Prometheus drops those before it stores them. That saves storage and makes queries faster. It does not reduce the work of cAdvisor, the traffic of a scrape or the parsing in Prometheus: each group takes about 4 KB of every scrape. Compare `scrape_samples_scraped{job="cadvisor"}` with `scrape_samples_post_metric_relabeling{job="cadvisor"}` to see both sides on a node.
+cAdvisor can include cgroups by the start of their name, but cannot stop at whole Instances. So it still reads and sends every group inside them, and Prometheus drops all but the Processes before it stores them. That saves storage and makes queries faster. It does not reduce the work of cAdvisor, the traffic of a scrape or the parsing in Prometheus: each group takes about 4 KB of every scrape. Compare `scrape_samples_scraped{job="cadvisor"}` with `scrape_samples_post_metric_relabeling{job="cadvisor"}` to see both sides on a node.
 
 ### Apply it to a node
 

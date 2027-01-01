@@ -130,13 +130,16 @@ pub enum Unknown {
 }
 
 /// The `observed` of a Process.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct View {
     /// None when it is not known.
     pub state: Option<State>,
     pub since: Option<DateTime<Utc>>,
     pub restarts: Option<u64>,
     pub exit_code: Option<i32>,
+    /// The CPU time that it used in the minute before, as a share of one core. None also when only the state is known.
+    pub cpu: Option<f64>,
+    pub memory_bytes: Option<u64>,
     /// When the node saw the Process last.
     pub observed_at: Option<DateTime<Utc>>,
     pub unknown: Option<Unknown>,
@@ -167,6 +170,8 @@ pub fn view(state: &AppState, process: &Process, asleep: bool, now: DateTime<Utc
             since: seen.since,
             restarts: Some(seen.restarts),
             exit_code: seen.exit_code,
+            cpu: seen.cpu_millis.map(|millis| millis as f64 / 1000.0),
+            memory_bytes: seen.memory_bytes,
             observed_at,
             unknown: None,
         };
@@ -178,6 +183,8 @@ pub fn view(state: &AppState, process: &Process, asleep: bool, now: DateTime<Utc
         since: None,
         restarts: None,
         exit_code: None,
+        cpu: None,
+        memory_bytes: None,
         observed_at,
         unknown: Some(unknown),
     }
