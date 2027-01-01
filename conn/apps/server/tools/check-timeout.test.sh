@@ -25,25 +25,108 @@ for file in "$scratch/root" "$scratch/child"; do
 done
 printf 'PASS: timeout killed the process group; exit codes preserved\n'
 
-# The shared compiler cache starts outside the canary, whose folder it outlives, and before the check.
+# The compiler cache runs on a per-run private UDS started in the clean caller environment
+# before the canary rewrites HOME/TMPDIR/PATH, reused across checks, and stopped on exit.
 cat >"$scratch/sccache" <<'STUB'
 #!/bin/sh
-echo "$1 HOME=$HOME TMPDIR=${TMPDIR:-}" >>"$CACHE_LOG"
+path_ok=no
+if [ "$PATH" = "$OUTER_PATH" ]; then path_ok=yes; fi
+if [ "$1" = "--start-server" ]; then
+  printf '%s UDS=%s IDLE=%s HOME=%s TMPDIR=%s PATH_OK=%s CANARY=%s\n' \
+    "$1" "${SCCACHE_SERVER_UDS:-}" "${SCCACHE_IDLE_TIMEOUT:-}" "$HOME" "${TMPDIR-<unset>}" "$path_ok" "${CONN_CANARY:-}" \
+    >>"$CACHE_LOG"
+else
+  printf '%s UDS=%s HOME=%s TMPDIR=%s PATH_OK=%s\n' \
+    "$1" "${SCCACHE_SERVER_UDS:-}" "$HOME" "${TMPDIR-<unset>}" "$path_ok" \
+    >>"$CACHE_LOG"
+fi
 exit 2
 STUB
 chmod +x "$scratch/sccache"
-mkdir "$scratch/outer-home" "$scratch/outer-tmp"
+mkdir "$scratch/outer-home" "$scratch/outer tmp"
 CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
   CACHE_LOG="$scratch/cache.log" RUSTC_WRAPPER="$scratch/sccache" \
-  HOME="$scratch/outer-home" TMPDIR="$scratch/outer-tmp" bash -c '
+  SCCACHE_SERVER_UDS="$scratch/shared.sock" CONN_CANARY="" OUTER_PATH="$PATH" \
+  HOME="$scratch/outer-home" TMPDIR="$scratch/outer tmp" bash -eu -c '
   group=lint
   . tools/check-lib.sh
-  run lint 5 "a build" sh -c '\''echo "build TMPDIR=$TMPDIR" >>"$CACHE_LOG"'\''
+  run lint 5 "first build" sh -c '\''printf "build1 UDS=%s TMPDIR=%s\n" "$SCCACHE_SERVER_UDS" "$TMPDIR" >>"$CACHE_LOG"'\''
+  run lint 5 "second build" sh -c '\''printf "build2 UDS=%s TMPDIR=%s\n" "$SCCACHE_SERVER_UDS" "$TMPDIR" >>"$CACHE_LOG"'\''
+  [ "${#passed[@]}" -eq 2 ]
+' >/dev/null
+[ "$(wc -l <"$scratch/cache.log" | tr -d ' ')" -eq 4 ]
+start_line="$(sed -n 1p "$scratch/cache.log")"
+build1_line="$(sed -n 2p "$scratch/cache.log")"
+build2_line="$(sed -n 3p "$scratch/cache.log")"
+stop_line="$(sed -n 4p "$scratch/cache.log")"
+private_uds="$(printf '%s\n' "$start_line" | sed -n 's/^--start-server UDS=\([^ ]*\) .*/\1/p')"
+grep -Eq '^/tmp/conn-canary\.[^/]+/sccache\.sock$' <<<"$private_uds"
+[ "$private_uds" != "$scratch/shared.sock" ]
+canary_dir="${private_uds%/sccache.sock}"
+[ "$start_line" = "--start-server UDS=$private_uds IDLE=3600 HOME=$scratch/outer-home TMPDIR=$scratch/outer tmp PATH_OK=yes CANARY=" ]
+[ "$build1_line" = "build1 UDS=$private_uds TMPDIR=$canary_dir/tmp" ]
+[ "$build2_line" = "build2 UDS=$private_uds TMPDIR=$canary_dir/tmp" ]
+[ "$stop_line" = "--stop-server UDS=$private_uds HOME=$scratch/outer-home TMPDIR=$scratch/outer tmp PATH_OK=yes" ]
+
+# Unset outer TMPDIR (the container default) stays unset for start/stop under set -eu.
+: >"$scratch/cache-unset.log"
+env -u TMPDIR CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+  CACHE_LOG="$scratch/cache-unset.log" RUSTC_WRAPPER="$scratch/sccache" \
+  SCCACHE_SERVER_UDS="$scratch/shared.sock" CONN_CANARY="" OUTER_PATH="$PATH" \
+  HOME="$scratch/outer-home" bash -eu -c '
+  group=lint
+  . tools/check-lib.sh
+  run lint 5 "a build" true
   [ "${#passed[@]}" -eq 1 ]
 ' >/dev/null
-[ "$(sed -n 1p "$scratch/cache.log")" = "--start-server HOME=$scratch/outer-home TMPDIR=$scratch/outer-tmp" ]
-grep -Eq '^build TMPDIR=/tmp/conn-canary\.' <<<"$(sed -n 2p "$scratch/cache.log")"
-printf 'PASS: the compiler cache starts in the caller environment\n'
+[ "$(wc -l <"$scratch/cache-unset.log" | tr -d ' ')" -eq 2 ]
+unset_start="$(sed -n 1p "$scratch/cache-unset.log")"
+unset_stop="$(sed -n 2p "$scratch/cache-unset.log")"
+unset_uds="$(printf '%s\n' "$unset_start" | sed -n 's/^--start-server UDS=\([^ ]*\) .*/\1/p')"
+grep -Eq '^/tmp/conn-canary\.[^/]+/sccache\.sock$' <<<"$unset_uds"
+[ "$unset_start" = "--start-server UDS=$unset_uds IDLE=3600 HOME=$scratch/outer-home TMPDIR=<unset> PATH_OK=yes CANARY=" ]
+[ "$unset_stop" = "--stop-server UDS=$unset_uds HOME=$scratch/outer-home TMPDIR=<unset> PATH_OK=yes" ]
+
+# Standalone sealed-run helper isolates sccache on a private UDS outside the canary and is a no-op inside it.
+: >"$scratch/cache-node.log"
+CACHE_LOG="$scratch/cache-node.log" OUTER_PATH="$PATH" STUB_WRAPPER="$scratch/sccache" \
+  OUTER_HOME="$scratch/outer-home" OUTER_TMP="$scratch/outer tmp" SHARED_SOCK="$scratch/shared.sock" \
+  node --input-type=module -e '
+  import assert from "node:assert/strict";
+  import * as fs from "node:fs";
+  import * as path from "node:path";
+  import { isolateSccache } from "./tools/sealed-env.mjs";
+
+  const baseEnv = {
+    PATH: process.env.OUTER_PATH,
+    HOME: process.env.OUTER_HOME,
+    TMPDIR: process.env.OUTER_TMP,
+    CACHE_LOG: process.env.CACHE_LOG,
+    OUTER_PATH: process.env.OUTER_PATH,
+    RUSTC_WRAPPER: process.env.STUB_WRAPPER,
+    SCCACHE_SERVER_UDS: process.env.SHARED_SOCK,
+  };
+  const standalone = isolateSccache(baseEnv);
+  const sock = standalone.env.SCCACHE_SERVER_UDS;
+  assert.match(sock, /^\/tmp\/conn-sc-[^/]+\/s$/);
+  assert.notEqual(sock, process.env.SHARED_SOCK);
+  const sockDir = path.dirname(sock);
+  assert.equal(fs.existsSync(sockDir), true);
+  standalone.stop();
+  standalone.stop();
+  assert.equal(fs.existsSync(sockDir), false);
+
+  const inCanary = isolateSccache({ ...baseEnv, CONN_CANARY_ROOT: "/tmp/conn-canary.active" });
+  assert.deepEqual(inCanary.env, {});
+  inCanary.stop();
+
+  const lines = fs.readFileSync(process.env.CACHE_LOG, "utf8").trim().split("\n");
+  assert.deepEqual(lines, [
+    `--start-server UDS=${sock} IDLE=3600 HOME=${process.env.OUTER_HOME} TMPDIR=${process.env.OUTER_TMP} PATH_OK=yes CANARY=`,
+    `--stop-server UDS=${sock} HOME=${process.env.OUTER_HOME} TMPDIR=${process.env.OUTER_TMP} PATH_OK=yes`,
+  ]);
+'
+printf 'PASS: compiler cache runs on a per-run private UDS in the caller environment and stops on exit\n'
 
 # Capture the real script's commands without starting any nested checks or builds.
 cp tools/check.sh "$scratch/"
