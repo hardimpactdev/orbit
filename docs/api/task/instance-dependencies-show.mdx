@@ -17,7 +17,7 @@ curl -s "$HUB/api/v1/instances/12/dependencies"
 - **Extension switch**: Requires the [`tasks`](/concepts/tasks) extension to be enabled (`409 extension.disabled` when off).
 - **Source**: The lockfiles in the Instance's workspace, or in the live release of a production Instance.
 - **Advisories**: The node that runs [Metrics](/concepts/metrics#public-advisories) matches the packages in public feeds that it downloads whole. No package name or version leaves the fleet.
-- **Unknown is not clean**: `advisory_ids` is `[]` only when a current feed has no advisory for the version. It is `null` when the version cannot be compared, such as `dev-main`, when the feed is missing, or when a stale feed names none. `advisory_feeds` gives the state, revision and licences of each feed.
+- **Unknown is not clean**: `advisory_ids` is `[]` only when a current feed has no advisory for the version. It is `null` when the version cannot be compared, such as `dev-main`, when the lockfile does not prove that the package comes from the [public registry](/concepts/metrics#public-advisories), when the feed is missing, or when a stale feed names none. `advisory_feeds` gives the state, revision and licences of each feed.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `instance-dependencies-show` when `tasks` is enabled.
 
 ## Error codes

@@ -4530,7 +4530,7 @@
         "tags": [
           "Projects"
         ],
-        "description": "Scans the root lockfiles from the Project's default branch at one GitHub commit and matches locked versions in the public advisories that the Metrics node has downloaded. Without a GitHub App source, it scans the Project's default Instance. No package name or version leaves the fleet. Includes development and transitive packages.",
+        "description": "Scans the root lockfiles and matches locked versions in the public advisories that the Metrics node has downloaded. For a repository that GitHub's webhooks say is public, the lockfiles come from the Project's default branch at one GitHub commit. For any other, they come from the checkout of the Project's default Instance, and GitHub is not asked. No package name or version leaves the fleet. Includes development and transitive packages.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -4554,7 +4554,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Tasks extension is off (extension.disabled) or the Project has neither a GitHub App source nor a default Instance (source.github_app_required).",
+            "description": "The Tasks extension is off (extension.disabled) or the Project has no default Instance and either no GitHub App source (source.github_app_required) or a repository that is not known to be public (dependencies.checkout_required), or its default Instance has no readable workspace (instance.workspace_unavailable).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4574,7 +4574,7 @@
             }
           },
           "502": {
-            "description": "GitHub (github.unavailable) or the Metrics node (dependencies.advisories_unavailable) could not complete the read.",
+            "description": "GitHub (github.unavailable), the node of the default Instance (dependencies.agent_unavailable, dependencies.lockfile_unreadable) or the Metrics node (dependencies.advisories_unavailable) could not complete the read.",
             "content": {
               "application/json": {
                 "schema": {
@@ -33729,7 +33729,7 @@
               },
               "advisory_feeds": {
                 "type": "array",
-                "description": "The Metrics node's copy of the public feed of each ecosystem among the packages.",
+                "description": "The Metrics node's copy of the public feed of each ecosystem among the packages that come from its public registry.",
                 "items": {
                   "$ref": "#/components/schemas/AdvisoryFeed"
                 }
@@ -33765,7 +33765,7 @@
               "stale",
               "missing"
             ],
-            "description": "current: confirmed in the last 48 hours, and the last check did not fail. stale: the last good copy after a failed or overdue check. missing: no copy."
+            "description": "current: confirmed in the last 48 hours, and the last check neither failed nor was interrupted. stale: the last good copy after a failed, interrupted or overdue check. missing: no copy."
           },
           "source": {
             "type": "string",
@@ -33858,7 +33858,7 @@
               "type": "string"
             },
             "uniqueItems": true,
-            "description": "IDs of the public advisories that affect the locked version. An empty array means that a current feed has none. Null means unknown: the version cannot be compared, or the feed is missing, or it is stale and has none."
+            "description": "IDs of the public advisories that affect the locked version. An empty array means that a current feed has none. Null means unknown: the lockfile does not prove that the package comes from the public registry, the version or a range cannot be compared, the feed is missing, or it is stale and has none."
           }
         }
       },

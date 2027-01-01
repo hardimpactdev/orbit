@@ -328,6 +328,7 @@ fn inventory(instance: u64) -> Inventory {
     Inventory {
         lockfiles: vec![format!("{instance}/bun.lock")],
         packages: Vec::new(),
+        ..Inventory::default()
     }
 }
 

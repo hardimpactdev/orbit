@@ -4,11 +4,13 @@
 //! goes anywhere outside the fleet. This extension has no HTTP client to send one with. Without an answer there is a refusal and
 //! no other way to ask.
 
+use std::collections::BTreeMap;
+
 use futures::future::BoxFuture;
 use orbit_extension::{Host, HostResult, Refusal};
 use orbit_proto::{
     advisories::{Feed, FeedState, Match, PAGE_BYTES, Query, Reply},
-    dependencies::Package,
+    dependencies::{Ecosystem, Inventory, Package},
 };
 
 use super::insights;
@@ -16,37 +18,74 @@ use super::insights;
 /// How often the pages are asked again when the node got a new copy of a feed between them.
 const TRIES: usize = 3;
 
+/// The revision of each feed.
+pub(super) type Revisions = BTreeMap<Ecosystem, String>;
+
 /// What the node's feeds say about packages.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Matches {
-    /// The feed of every ecosystem among the packages.
+    /// The feed of every ecosystem among the packages that come from its public registry.
     pub(super) feeds: Vec<Feed>,
     /// One for each package, in their order.
     pub(super) packages: Vec<Match>,
 }
 
 impl Matches {
-    /// Whether the matches prove what is outdated and affected, and what is not.
-    pub(super) fn complete(&self) -> bool {
-        self.feeds
-            .iter()
-            .all(|feed| feed.state == FeedState::Current)
+    /// The feeds that prove the matches. `None` when one of them does not.
+    pub(super) fn evidence(&self) -> Option<Revisions> {
+        let current = current(&self.feeds);
+        (current.len() == self.feeds.len()).then_some(current)
     }
+}
+
+/// The revisions of those of `feeds` that are current.
+fn current(feeds: &[Feed]) -> Revisions {
+    feeds
+        .iter()
+        .filter(|feed| feed.state == FeedState::Current)
+        .filter_map(|feed| Some((feed.ecosystem, feed.revision.clone()?)))
+        .collect()
 }
 
 /// Has the Metrics node check its feeds if that is due. It does not depend on any Project, package or maintenance setting, so
 /// what the node downloads says nothing about them.
-pub(crate) async fn refresh() -> HostResult<()> {
+///
+/// Answers the feeds that are current now, which are none without a node.
+pub(crate) async fn refresh() -> HostResult<Revisions> {
     let host = laravel::resolve::<dyn Host>()
         .await
         .map_err(crate::database_error)?;
-    if let Some(node) = insights::node(&*host).await? {
-        host.metrics_advisories_refresh(&node).await?;
-    }
-    Ok(())
+    Ok(match insights::node(&*host).await? {
+        Some(node) => current(&host.metrics_advisories_refresh(&node).await?),
+        None => Revisions::new(),
+    })
 }
 
-pub(super) async fn lookup(host: &dyn Host, packages: &[Package]) -> HostResult<Matches> {
+/// What is known of each package of `inventory`. Of one that may come from another registry that is nothing, and the node is not
+/// asked: a public package with the same name can be another one.
+pub(super) async fn lookup(host: &dyn Host, inventory: &Inventory) -> HostResult<Matches> {
+    let public: Vec<_> = inventory
+        .packages
+        .iter()
+        .map(|package| inventory.is_public(package))
+        .collect();
+    let asked: Vec<_> = inventory
+        .packages
+        .iter()
+        .zip(&public)
+        .filter(|(_, public)| **public)
+        .map(|(package, _)| package.clone())
+        .collect();
+    let Matches { feeds, packages } = ask(host, &asked).await?;
+    let mut known = packages.into_iter();
+    let packages = public
+        .into_iter()
+        .map(|public| if public { known.next() } else { None }.unwrap_or_default())
+        .collect();
+    Ok(Matches { feeds, packages })
+}
+
+async fn ask(host: &dyn Host, packages: &[Package]) -> HostResult<Matches> {
     if packages.is_empty() {
         return Ok(Matches::default());
     }

@@ -495,9 +495,10 @@ If GitHub refuses a direct merge, Hub holds that head until you push a new commi
 
 - **Dependency inspection:** Inspect locked dependencies on a Project or Instance with [`project:dependencies:show`](/api/task/project-dependencies-show) and [`instance:dependencies:show`](/api/task/instance-dependencies-show).
 - **Private by design:** The node that runs [Metrics](/concepts/metrics#public-advisories) matches packages in public advisory feeds that it downloads whole. Orbit asks no registry or advisory service about a package, so package names and versions stay in the fleet. Dependency scanning therefore needs Metrics.
+- **Protected sources:** Orbit reads lockfiles at GitHub only for a repository that GitHub's signed webhooks say is public. For any other, it reads the checkout of the Project's `default` Instance and asks GitHub nothing. Maintenance then also needs that Instance to be on the default branch.
 - **Maintenance rounds:** When `maintenance` is on, Tasks observes vulnerable and outdated dependencies, groups updates into maintenance tasks, and merges verified updates automatically. A round creates at most one task per ecosystem, with at most ten packages, those with an advisory first; the rest wait for a later round. Each maintenance task is created in `todo`, so it starts at once (see [`task:start`](/api/task/start#behavior)).
 - **Known updates only:** An update is the newest stable release that a feed names as a fix, if it is above the locked version and no advisory affects it. A package without one is not reported as up to date.
-- **Outages change nothing:** While a feed is missing or stale, Tasks keeps the last observation and records no new one.
+- **Outages change nothing:** While a feed is missing or stale, Tasks keeps the last observation, records no new one and starts no maintenance round. A round starts only after an observation with the copies that the Metrics node has now.
 
 ### Docker Process CI runners
 

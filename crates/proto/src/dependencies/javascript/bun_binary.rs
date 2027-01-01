@@ -3,13 +3,13 @@
 //! install/resolution.rs and semver/Version.rs.
 //! Read only the package name and resolution columns and the backing string buffer.
 
-use crate::dependencies::Package;
+use crate::dependencies::Entry;
 
 const HEADER: &[u8] = b"#!/usr/bin/env bun\nbun-lockfile-format-v0\n";
 const STRING_BYTES: usize = 8;
 const NPM_RESOLUTION: u8 = 2;
 
-pub(in crate::dependencies) fn parse(bytes: &[u8]) -> Option<Vec<Package>> {
+pub(in crate::dependencies) fn parse(bytes: &[u8]) -> Option<Vec<Entry>> {
     let metadata = bytes.strip_prefix(HEADER)?;
     let (resolution_bytes, number_bytes, tag_at) = match word(metadata, 0)? {
         2 => (64, 4, 32),
@@ -90,7 +90,12 @@ pub(in crate::dependencies) fn parse(bytes: &[u8]) -> Option<Vec<Package>> {
             version.push('+');
             version.push_str(build);
         }
-        packages.push(super::package(name, &version)?);
+        // An address that is too long to read is as good as none.
+        let url = string(&resolution[8..8 + STRING_BYTES], strings);
+        packages.push(Entry {
+            package: super::package(name, &version)?,
+            public: super::public(url),
+        });
     }
     Some(packages)
 }

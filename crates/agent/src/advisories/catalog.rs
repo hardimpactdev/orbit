@@ -21,20 +21,28 @@ use zip::ZipArchive;
 use super::version::Version;
 
 /// A file in another form is no catalog, and the feed is read again.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 /// The largest record so far has 1.2 MB.
 const MAX_RECORD: u64 = 16 * 1024 * 1024;
 /// The records of all of npm have 0.4 GB.
 const MAX_TOTAL: u64 = 8 * 1024 * 1024 * 1024;
 
-/// Where a catalog comes from.
+/// The archive that a catalog is made from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Header {
-    pub format: u32,
-    /// What the server calls this version of the archive, to ask for a newer one only.
+pub(super) struct Origin {
+    pub source: String,
+    /// What the server at `source` calls this version of the archive, to ask it for a newer one only.
     pub etag: Option<String>,
     pub revision: String,
     pub published_at: Option<DateTime<Utc>>,
+}
+
+/// Where a catalog comes from, and what is in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Header {
+    pub format: u32,
+    #[serde(flatten)]
+    pub origin: Origin,
     pub databases: Vec<Database>,
 }
 
@@ -155,13 +163,7 @@ fn database(id: &str) -> Database {
 
 /// Makes the catalog of `ecosystem` from the whole `archive` of its feed. An archive with a part that cannot be read, or
 /// without any advisory, makes none: what is missing from a catalog would look clean.
-pub(super) fn import(
-    ecosystem: Ecosystem,
-    archive: File,
-    etag: Option<String>,
-    revision: String,
-    published_at: Option<DateTime<Utc>>,
-) -> io::Result<Vec<u8>> {
+pub(super) fn import(ecosystem: Ecosystem, archive: File, origin: Origin) -> io::Result<Vec<u8>> {
     let mut archive = ZipArchive::new(BufReader::new(archive))?;
     let mut packages: BTreeMap<String, Vec<Record>> = BTreeMap::new();
     let mut databases = BTreeSet::new();
@@ -215,9 +217,7 @@ pub(super) fn import(
     }
     let header = Header {
         format: FORMAT,
-        etag,
-        revision,
-        published_at,
+        origin,
         databases: databases.into_iter().collect(),
     };
     let mut lines = serde_json::to_vec(&header)?;
@@ -230,8 +230,8 @@ pub(super) fn import(
     Ok(lines)
 }
 
-/// The catalog in the file at `path`, open at its first package. `None` without one in this form.
-pub(super) fn open(path: &Path) -> io::Result<Option<(Header, BufReader<File>)>> {
+/// The catalog in the file at `path`, open at its first package. `None` without one in this form that came from `source`.
+pub(super) fn open(path: &Path, source: &str) -> io::Result<Option<(Header, BufReader<File>)>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -242,7 +242,7 @@ pub(super) fn open(path: &Path) -> io::Result<Option<(Header, BufReader<File>)>>
     lines.read_until(b'\n', &mut first)?;
     let header = serde_json::from_slice::<Header>(&first).ok();
     Ok(header
-        .filter(|header| header.format == FORMAT)
+        .filter(|header| header.format == FORMAT && header.origin.source == source)
         .map(|header| (header, lines)))
 }
 
@@ -286,7 +286,7 @@ struct Parsed<'a> {
     id: &'a str,
     ranges: Vec<Option<Bounds>>,
     versions: HashSet<Version>,
-    /// Whether the feed lists versions, of which it then has all.
+    /// Whether the feed lists versions. Without a range it then has all of them.
     listed: bool,
 }
 
@@ -413,13 +413,14 @@ impl Bounds {
 }
 
 impl Parsed<'_> {
-    /// Whether the advisory affects `version`. `None` when it does not say that in a form that can be compared.
+    /// Whether the advisory affects `version`. `None` when it does not say that in a form that can be compared: a list beside
+    /// a range adds to it, so a version that is not listed can still be in a range that nobody can read.
     fn affects(&self, version: &Version) -> Option<bool> {
         let mut ranges = self.ranges.iter().flatten();
         if self.versions.contains(version) || ranges.any(|range| range.contain(version)) {
             return Some(true);
         }
-        let comparable = !self.ranges.is_empty() && self.ranges.iter().all(Option::is_some);
-        (comparable || self.listed).then_some(false)
+        let said = self.listed || !self.ranges.is_empty();
+        (said && self.ranges.iter().all(Option::is_some)).then_some(false)
     }
 }

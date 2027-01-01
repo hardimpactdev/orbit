@@ -19,7 +19,7 @@ pub(in crate::maintenance) fn package(ecosystem: Ecosystem, name: &str, version:
 }
 
 /// What the Hub gets from a Metrics node with `store`.
-pub(in crate::maintenance) async fn ask(
+pub(in crate::maintenance) async fn answered(
     store: &Store,
     packages: &[Package],
     now: DateTime<Utc>,
@@ -75,8 +75,8 @@ async fn matches_advisories_to_exact_versions_across_pages() {
     }
 
     let both = Some(BTreeSet::from(["GHSA-1".into(), "GHSA-2".into()]));
-    let matches = ask(&store, &packages, now).await.unwrap();
-    assert!(matches.complete());
+    let matches = answered(&store, &packages, now).await.unwrap();
+    assert!(matches.evidence().is_some());
     assert_eq!(matches.feeds.len(), 2);
     let found = ids(&matches);
     assert_eq!(found[..3], [both.clone(), None, Some(BTreeSet::new())]);
@@ -92,8 +92,8 @@ async fn matches_advisories_to_exact_versions_across_pages() {
     for failure in [Failure::Refused, Failure::Interrupted] {
         feeds.fail(Some(failure));
         store.refresh(later).await;
-        let stale = ask(&store, &packages, later).await.unwrap();
-        assert!(!stale.complete());
+        let stale = answered(&store, &packages, later).await.unwrap();
+        assert!(stale.evidence().is_none());
         assert_eq!(stale.feeds[1].revision, matches.feeds[1].revision);
         assert_eq!(ids(&stale)[..3], [both.clone(), None, None]);
     }
@@ -104,8 +104,8 @@ async fn matches_advisories_to_exact_versions_across_pages() {
     feeds.publish(Ecosystem::Npm, &[first, second, last]);
     let later = later + TimeDelta::hours(1);
     store.refresh(later).await;
-    let matches = ask(&store, &packages, later).await.unwrap();
-    assert!(matches.complete());
+    let matches = answered(&store, &packages, later).await.unwrap();
+    assert!(matches.evidence().is_some());
     assert_eq!(
         ids(&matches)[..3],
         [
@@ -117,10 +117,10 @@ async fn matches_advisories_to_exact_versions_across_pages() {
 
     // Without any copy everything is unknown.
     let folder = tempfile::tempdir().unwrap();
-    let matches = ask(&feeds.store(folder.path()), &packages, later)
+    let matches = answered(&feeds.store(folder.path()), &packages, later)
         .await
         .unwrap();
-    assert!(!matches.complete());
+    assert!(matches.evidence().is_none());
     assert!(ids(&matches).iter().all(Option::is_none));
 }
 

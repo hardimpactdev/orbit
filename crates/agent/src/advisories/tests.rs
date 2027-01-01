@@ -117,6 +117,23 @@ async fn a_range_affects_the_versions_that_osv_says() {
             ["1.0.0", "1.0.1", "1.0.2", "1.0.1-rc.1"],
             [no, yes, no, no],
         ),
+        // A list does not rule out a range that cannot be compared. What it has is affected all the same.
+        (
+            semver(&json!([{"introduced": "0"}, {"fixed": "the next one"}])),
+            json!(["1.0.1"]),
+            ["1.0.0", "1.0.1", "1.0.2", "9.0.0"],
+            [None, yes, None, None],
+        ),
+        // Another range of the same record may hold it, and that one can be compared.
+        (
+            json!([
+                {"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "the next one"}]},
+                {"type": "SEMVER", "events": [{"introduced": "2.0.0"}, {"fixed": "3.0.0"}]},
+            ]),
+            json!(["1.0.1"]),
+            ["1.0.0", "1.0.1", "2.5.0", "3.0.0"],
+            [None, yes, yes, None],
+        ),
         // Nothing here can be compared, so nobody may call it clean.
         (
             semver(&json!([{"introduced": "0"}, {"fixed": "the next one"}])),
@@ -418,6 +435,164 @@ async fn an_archive_with_an_unreadable_record_is_no_copy() {
     assert_eq!(found(&store, &[npm("example", "1.0.0")], now), [None]);
 }
 
+#[tokio::test]
+async fn a_fix_that_an_unreadable_range_may_affect_is_no_update() {
+    let feeds = Feeds::start().await;
+    let fixed = json!([{"introduced": "0"}, {"fixed": "2.0.0"}]);
+    let first = advisory("GHSA-1", Ecosystem::Composer, "vendor/package", &fixed);
+    let mut mixed = advisory(
+        "GHSA-2",
+        Ecosystem::Composer,
+        "vendor/package",
+        &json!([{"introduced": "1.0.0-dev"}, {"fixed": "3.0.0"}]),
+    );
+    mixed["affected"][0]["versions"] = json!(["1.0.0"]);
+    feeds.publish(Ecosystem::Composer, &[first, mixed]);
+    let folder = tempfile::tempdir().unwrap();
+    let store = feeds.store(folder.path());
+    let now = Utc::now();
+    store.refresh(now).await;
+    let packages = ["1.0.0", "1.5.0", "2.5.0"]
+        .map(|version| package(Ecosystem::Composer, "vendor/package", version))
+        .to_vec();
+    let known: Vec<_> = store
+        .answer(&Query { packages }, now)
+        .unwrap()
+        .packages
+        .into_iter()
+        .map(|known| (known.advisory_ids, known.update))
+        .collect();
+    assert_eq!(
+        known,
+        [
+            (ids(["GHSA-1", "GHSA-2"]), None),
+            (ids(["GHSA-1"]), None),
+            (None, None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_check_that_the_agent_did_not_finish_leaves_the_copy_stale() {
+    let feeds = Feeds::start().await;
+    let events = json!([{"introduced": "0"}]);
+    feeds.publish(
+        Ecosystem::Npm,
+        &[advisory("GHSA-1", Ecosystem::Npm, "example", &events)],
+    );
+    let folder = tempfile::tempdir().unwrap();
+    let start = Utc::now();
+    feeds.store(folder.path()).refresh(start).await;
+    let packages = [npm("example", "1.0.0"), npm("clean", "1.0.0")];
+
+    // The agent stops in the middle of an archive, at the first feed and at the last.
+    for (order, ecosystem) in Ecosystem::ALL.into_iter().enumerate() {
+        let now = start + TimeDelta::hours(25);
+        let folder = copied(folder.path());
+        let store = feeds.store(folder.path());
+        feeds.requests();
+        feeds.fail_only(ecosystem, Failure::Stalled);
+        let refresh = store.refresh(now);
+        let stalled = async {
+            while feeds.requests_so_far() <= order {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // The agent that is at it goes on with what it confirmed yesterday.
+            assert_eq!(states(&store, now), [FeedState::Current; 3]);
+        };
+        tokio::select! {
+            () = refresh => panic!("the archive never ends"),
+            () = stalled => {}
+        }
+        drop(store);
+        feeds.fail(None);
+
+        let store = feeds.store(folder.path());
+        let place = Ecosystem::ALL
+            .iter()
+            .position(|of| *of == ecosystem)
+            .unwrap();
+        for now in [now, now + TimeDelta::hours(1)] {
+            assert_eq!(
+                states(&store, now)[place],
+                FeedState::Stale,
+                "{ecosystem:?}"
+            );
+        }
+        if ecosystem == Ecosystem::Npm {
+            assert_eq!(found(&store, &packages, now), [ids(["GHSA-1"]), None]);
+        }
+        assert!(store.due(now), "it is tried again at once");
+        store.refresh(now).await;
+        assert_eq!(states(&store, now), [FeedState::Current; 3]);
+        assert_eq!(found(&store, &packages, now), [ids(["GHSA-1"]), ids([])]);
+    }
+}
+
+fn copied(from: &std::path::Path) -> tempfile::TempDir {
+    let to = tempfile::tempdir().unwrap();
+    std::fs::create_dir(to.path().join("advisories")).unwrap();
+    for file in std::fs::read_dir(from.join("advisories")).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(
+            file.path(),
+            to.path().join("advisories").join(file.file_name()),
+        )
+        .unwrap();
+    }
+    to
+}
+
+#[tokio::test]
+async fn a_copy_belongs_to_the_address_it_came_from() {
+    let (first, second) = (Feeds::start().await, Feeds::start().await);
+    let events = json!([{"introduced": "0"}]);
+    first.publish(
+        Ecosystem::Npm,
+        &[advisory("GHSA-1", Ecosystem::Npm, "example", &events)],
+    );
+    second.publish(
+        Ecosystem::Npm,
+        &[advisory("GHSA-2", Ecosystem::Npm, "example", &events)],
+    );
+    let folder = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    first.store(folder.path()).refresh(now).await;
+    let packages = [npm("example", "1.0.0"), npm("clean", "1.0.0")];
+
+    let store = second.store(folder.path());
+    for feed in store.feeds(now) {
+        assert!(feed.source.starts_with(&second.origin));
+        assert_eq!(feed.state, FeedState::Missing);
+        assert_eq!((feed.revision, feed.checked_at), (None, None));
+        assert!(feed.databases.is_empty());
+    }
+    assert_eq!(found(&store, &packages, now), [None, None]);
+    assert!(store.due(now), "the new address is asked at once");
+    // Nor does a failure there bring the other copy back.
+    second.fail(Some(Failure::Refused));
+    store.refresh(now).await;
+    assert_eq!(states(&store, now), [FeedState::Missing; 3]);
+
+    second.fail(None);
+    let later = now + TimeDelta::hours(1);
+    store.refresh(later).await;
+    for request in second.requests() {
+        let conditional = request
+            .headers
+            .iter()
+            .any(|(name, _)| name == "if-none-match");
+        assert!(!conditional, "{request:?}");
+    }
+    assert_eq!(states(&store, later), [FeedState::Current; 3]);
+    assert_eq!(found(&store, &packages, later), [ids(["GHSA-2"]), ids([])]);
+
+    // Back at the first address, which did not see this copy either.
+    let store = first.store(folder.path());
+    assert_eq!(states(&store, later), [FeedState::Missing; 3]);
+}
+
 /// The published feeds of today: every record can be read, and nearly all can be compared. Needs the three archives as
 /// `<folder>/<ecosystem>/all.zip`.
 #[tokio::test]
@@ -445,7 +620,17 @@ async fn the_published_feeds_can_be_imported_and_compared() {
         let archive = source.join(catalog::osv_name(ecosystem)).join("all.zip");
         let archive = File::open(archive).unwrap();
         let started = std::time::Instant::now();
-        let lines = catalog::import(ecosystem, archive, None, String::new(), None).unwrap();
+        let lines = catalog::import(
+            ecosystem,
+            archive,
+            catalog::Origin {
+                source: String::new(),
+                etag: None,
+                revision: String::new(),
+                published_at: None,
+            },
+        )
+        .unwrap();
         let path = folder.path().join(name(ecosystem));
         std::fs::write(&path, &lines).unwrap();
         println!(
@@ -455,7 +640,7 @@ async fn the_published_feeds_can_be_imported_and_compared() {
         );
         let started = std::time::Instant::now();
         let asked = packages.map(|(name, version)| package(ecosystem, name, version));
-        let (_, lines) = catalog::open(&path).unwrap().unwrap();
+        let (_, lines) = catalog::open(&path, "").unwrap().unwrap();
         let known = catalog::matches(ecosystem, lines, &asked.each_ref()).unwrap();
         println!("{known:?} in {:?}", started.elapsed());
         assert!(!known[0].advisory_ids.as_ref().unwrap().is_empty());

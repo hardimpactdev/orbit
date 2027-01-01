@@ -2,12 +2,13 @@
 
 use std::collections::BTreeSet;
 
-use laravel::db::default_connection;
+use laravel::db::{Query, default_connection};
 use orbit_extension::{Host, HostResult, ProjectFacts, Refusal};
 use orbit_proto::dependencies::{Inventory, Package};
 use serde::{Deserialize, Serialize};
 
 use super::{
+    advisories::Revisions,
     dependencies::{self, ProjectSource},
     settings,
     updates::{self, Update},
@@ -51,20 +52,36 @@ async fn observe(host: &dyn Host, id: i64) -> HostResult<()> {
     let Some(project) = host.project_by_id(id).await? else {
         return Ok(());
     };
-    let (source, inventory) = match dependencies::project_inventory(host, &project).await {
-        Ok(observation) => observation,
-        Err(error) if error.code == "source.github_app_required" => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(repository) = &project.github_repository else {
+        return Ok(());
     };
+    let observed = observe_source(host, &project, repository).await;
+    if observed.is_err() {
+        // The findings stay to be seen, but nothing confirms them any more.
+        sql("UPDATE task_project_observations SET evidence = NULL WHERE project_id = ?1")?
+            .bind(id)
+            .statement()
+            .await
+            .map_err(database_error)?;
+    }
+    observed
+}
+
+async fn observe_source(
+    host: &dyn Host,
+    project: &ProjectFacts,
+    repository: &str,
+) -> HostResult<()> {
+    let (source, inventory) = dependencies::default_branch(host, project, repository).await?;
     let matches = dependencies::advisory_matches(host, &inventory).await?;
     // What a missing or stale feed leaves out would end a finding that still holds, so the last observation stays.
-    if !matches.complete() {
-        return Err(Refusal::new(
+    let evidence = matches.evidence().ok_or_else(|| {
+        Refusal::new(
             503,
             "dependencies.advisories_stale",
             "An advisory feed is missing or out of date on the Metrics node.",
-        ));
-    }
+        )
+    })?;
     let updates = updates::known(&inventory.packages, &matches.packages);
     let advisories = inventory
         .packages
@@ -81,8 +98,8 @@ async fn observe(host: &dyn Host, id: i64) -> HostResult<()> {
                 })
         })
         .collect();
-    let observation = Observation::new(&source, &inventory, &updates, &advisories)?;
-    host.commit_project_operation(KIND, id, Box::pin(observation.save(host, &project)))
+    let observation = Observation::new(&source, &inventory, &updates, &advisories, &evidence)?;
+    host.commit_project_operation(KIND, project.id, Box::pin(observation.save(host, project)))
         .await
 }
 
@@ -91,6 +108,7 @@ struct Observation<'a> {
     inventory: String,
     updates: String,
     advisories: String,
+    evidence: String,
 }
 
 impl<'a> Observation<'a> {
@@ -99,12 +117,14 @@ impl<'a> Observation<'a> {
         inventory: &Inventory,
         updates: &BTreeSet<Update>,
         advisories: &BTreeSet<Advisory>,
+        evidence: &Revisions,
     ) -> HostResult<Self> {
         Ok(Self {
             source,
             inventory: encode(inventory)?,
             updates: encode(updates)?,
             advisories: encode(advisories)?,
+            evidence: encode(evidence)?,
         })
     }
 
@@ -121,9 +141,7 @@ impl<'a> Observation<'a> {
         {
             return Ok(false);
         }
-        let changed = default_connection()
-            .map_err(database_error)?
-            .query(
+        let changed = sql(
                 "INSERT INTO task_project_observations
                     (project_id, repository, branch, commit_sha, inventory, pending_updates, pending_advisories)
                  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 FROM task_project_settings
@@ -138,19 +156,40 @@ impl<'a> Observation<'a> {
                  WHERE (repository, branch, inventory, pending_updates, pending_advisories)
                     <> (excluded.repository, excluded.branch, excluded.inventory,
                         excluded.pending_updates, excluded.pending_advisories)",
-            )
+            )?
             .bind(project.id)
             .bind(&self.source.repository)
             .bind(&self.source.branch)
             .bind(&self.source.commit)
-            .bind(self.inventory)
-            .bind(self.updates)
-            .bind(self.advisories)
+            .bind(&self.inventory)
+            .bind(&self.updates)
+            .bind(&self.advisories)
             .update()
             .await
             .map_err(database_error)?;
+        // Also findings that did not change are confirmed anew. That is no Operation.
+        sql(
+            "UPDATE task_project_observations SET evidence = ?7 WHERE project_id = ?1
+             AND (repository, branch, inventory, pending_updates, pending_advisories) = (?2, ?3, ?4, ?5, ?6)",
+        )?
+        .bind(project.id)
+        .bind(&self.source.repository)
+        .bind(&self.source.branch)
+        .bind(&self.inventory)
+        .bind(&self.updates)
+        .bind(&self.advisories)
+        .bind(&self.evidence)
+        .statement()
+        .await
+        .map_err(database_error)?;
         Ok(changed != 0)
     }
+}
+
+fn sql(statement: &'static str) -> HostResult<Query<'static>> {
+    Ok(default_connection()
+        .map_err(database_error)?
+        .query(statement))
 }
 
 fn encode(value: &impl Serialize) -> HostResult<String> {

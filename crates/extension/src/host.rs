@@ -948,6 +948,8 @@ pub trait Host: Transactions {
         self.github_queue_access(project)
     }
     /// Mints read-only access to a Project's GitHub App repository contents.
+    /// Refuses with `source.github_app_required` for a Project without an App repository, and with `source.protected` for one
+    /// whose repository is not known to be public, before anybody outside the fleet hears its name.
     fn github_contents_access(
         &self,
         project: i64,

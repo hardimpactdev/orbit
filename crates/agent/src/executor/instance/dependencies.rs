@@ -32,7 +32,7 @@ pub(in crate::executor) fn scan(ctx: &Context, call: DependencyScan) -> Result<I
     {
         return Err("instance.workspace_unavailable: the Instance workspace is missing".into());
     }
-    orbit_agent::dependencies::scan(|file| {
+    let mut inventory = orbit_agent::dependencies::scan(|file| {
         let path = format!("{WORKSPACE}/{}", file.name());
         let path = FilePath::new(&project, &name, &path).map_err(|error| error.to_string())?;
         let mut bytes = LockfileBuffer::default();
@@ -49,7 +49,18 @@ pub(in crate::executor) fn scan(ctx: &Context, call: DependencyScan) -> Result<I
                 file.name()
             )
         })
-    })
+    })?;
+    // A release has no Git folder of its own.
+    if !call.production {
+        inventory.head = orbit_agent::dependencies::head(|path| {
+            let path = format!("{WORKSPACE}/.git/{path}");
+            let path = FilePath::new(&project, &name, &path).ok()?;
+            let mut bytes = LockfileBuffer::default();
+            client.get_file(path, &mut bytes, deadline).ok()??;
+            Some(bytes.bytes)
+        });
+    }
+    Ok(inventory)
 }
 
 #[derive(Default)]

@@ -5,11 +5,22 @@ use serde::{
     de::{IgnoredAny, SeqAccess, Visitor},
 };
 
-use super::{Ecosystem, Package};
+use super::{Ecosystem, Entry, Package};
 
 mod bun_binary;
 
 pub(super) use bun_binary::parse as bun_binary;
+
+/// The public registry, also by the name that Yarn gave it.
+const PUBLIC: [&str; 2] = [
+    "https://registry.npmjs.org/",
+    "https://registry.yarnpkg.com/",
+];
+
+/// Whether a package with the archive at `url` comes from the public registry. Without an address nobody knows.
+fn public(url: Option<&str>) -> bool {
+    url.is_some_and(|url| PUBLIC.iter().any(|registry| url.starts_with(registry)))
+}
 
 fn package(name: &str, version: &str) -> Option<Package> {
     let version = version.strip_prefix('v').unwrap_or(version);
@@ -86,16 +97,23 @@ impl NpmPackage {
         }
         package(self.name.as_deref().unwrap_or(name), version)
     }
+
+    fn entry(&self, name: &str) -> Option<Entry> {
+        Some(Entry {
+            package: self.identity(name)?,
+            public: public(self.resolved.as_deref()),
+        })
+    }
 }
 
-pub(super) fn npm(bytes: &[u8]) -> Option<Vec<Package>> {
+pub(super) fn npm(bytes: &[u8]) -> Option<Vec<Entry>> {
     let lock: Npm = serde_json::from_slice(bytes).ok()?;
     match lock.lockfile_version {
         1 => {
             let mut queue: Vec<_> = lock.dependencies.unwrap_or_default().into_iter().collect();
             let mut packages = Vec::new();
             while let Some((name, entry)) = queue.pop() {
-                packages.extend(entry.package.identity(&name));
+                packages.extend(entry.package.entry(&name));
                 queue.extend(entry.dependencies);
             }
             Some(packages)
@@ -108,7 +126,7 @@ pub(super) fn npm(bytes: &[u8]) -> Option<Vec<Package>> {
                         .rsplit_once("/node_modules/")
                         .map(|(_, name)| name)
                         .or_else(|| path.strip_prefix("node_modules/"))?;
-                    entry.identity(name)
+                    entry.entry(name)
                 })
                 .collect(),
         ),
@@ -144,10 +162,12 @@ struct PnpmResolution {
     #[serde(rename = "type")]
     kind: Option<String>,
     repo: Option<String>,
+    // pnpm leaves it out for every registry with the usual addresses, and names the registry nowhere else.
+    tarball: Option<String>,
     directory: Option<String>,
 }
 
-pub(super) fn pnpm(bytes: &[u8]) -> Option<Vec<Package>> {
+pub(super) fn pnpm(bytes: &[u8]) -> Option<Vec<Entry>> {
     let lock: Pnpm = serde_yaml_ng::from_slice(bytes).ok()?;
     let version = match lock.lockfile_version {
         PnpmVersion::Text(s) => s.parse::<f64>().ok()?,
@@ -167,6 +187,7 @@ pub(super) fn pnpm(bytes: &[u8]) -> Option<Vec<Package>> {
                 {
                     return None;
                 }
+                let public = public(resolution.tarball.as_deref());
                 let id = key.strip_prefix('/').unwrap_or(&key);
                 let id = id.split('(').next()?;
                 // pnpm 5 used slash-separated versions and underscore-separated peer suffixes.
@@ -179,10 +200,11 @@ pub(super) fn pnpm(bytes: &[u8]) -> Option<Vec<Package>> {
                 if let Some((name, version)) = identity
                     && let Some(package) = package(entry.name.as_deref().unwrap_or(name), version)
                 {
-                    return Some(package);
+                    return Some(Entry { package, public });
                 }
                 resolution.integrity?;
-                package(entry.name.as_deref()?, entry.version.as_deref()?)
+                let package = package(entry.name.as_deref()?, entry.version.as_deref()?)?;
+                Some(Entry { package, public })
             })
             .collect(),
     )
@@ -195,13 +217,14 @@ struct Bun {
     packages: BTreeMap<String, BunPackage>,
 }
 
-struct BunPackage(String);
+/// The resolved ID, and the registry if it is another one than the default.
+struct BunPackage(String, Option<String>);
 
 impl<'de> Deserialize<'de> for BunPackage {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Entry;
+        struct Fields;
 
-        impl<'de> Visitor<'de> for Entry {
+        impl<'de> Visitor<'de> for Fields {
             type Value = BunPackage;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -212,16 +235,20 @@ impl<'de> Deserialize<'de> for BunPackage {
                 let id = values
                     .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                while values.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(BunPackage(id))
+                // Only a package of a registry has a text here. Others have an object or nothing.
+                let registry = values.next_element::<serde_json::Value>()?;
+                // The end may be read only once.
+                while registry.is_some() && values.next_element::<IgnoredAny>()?.is_some() {}
+                let registry = registry.as_ref().and_then(|registry| registry.as_str());
+                Ok(BunPackage(id, registry.map(str::to_owned)))
             }
         }
 
-        deserializer.deserialize_seq(Entry)
+        deserializer.deserialize_seq(Fields)
     }
 }
 
-pub(super) fn bun(bytes: &[u8]) -> Option<Vec<Package>> {
+pub(super) fn bun(bytes: &[u8]) -> Option<Vec<Entry>> {
     let lock: Bun =
         jsonc_parser::parse_to_serde_value(std::str::from_utf8(bytes).ok()?, &Default::default())
             .ok()?;
@@ -233,7 +260,12 @@ pub(super) fn bun(bytes: &[u8]) -> Option<Vec<Package>> {
             .into_values()
             .filter_map(|entry| {
                 let (name, version) = package_id(&entry.0)?;
-                package(name, version)
+                // Bun leaves the text empty for the public registry, and only for that.
+                let registry = entry.1.as_deref();
+                Some(Entry {
+                    package: package(name, version)?,
+                    public: registry == Some("") || public(registry),
+                })
             })
             .collect(),
     )

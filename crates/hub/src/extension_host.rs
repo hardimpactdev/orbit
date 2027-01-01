@@ -211,6 +211,17 @@ impl Resources for HubResources {
                         "The Project has no GitHub App repository.",
                     )
                 })?;
+            // Every request from here on names the repository.
+            let name = format!("{}/{}", repository.owner, repository.name);
+            if !crate::db::source_visibility::is_public(&name)
+                .await
+                .map_err(db_error)?
+            {
+                return Err(Refusal::conflict(
+                    "source.protected",
+                    "The Project's repository is not known to be public, so Orbit does not read it at GitHub.",
+                ));
+            }
             let api = self.state.github_api.as_ref();
             let unavailable = |error: crate::github::GitHubError| {
                 Refusal::new(
@@ -227,7 +238,7 @@ impl Resources for HubResources {
                 .map_err(unavailable)?;
             Ok(GitHubContentsAccess {
                 api: api.to_owned(),
-                repository: format!("{}/{}", repository.owner, repository.name),
+                repository: name,
                 token: Secret::new(token),
             })
         })
@@ -782,6 +793,29 @@ mod tests {
         store_app(TEST_KEY).await;
         let shop = project("shop", "SHO", "a/shop", "github_app").await;
         let host = app.resolve::<dyn Host>().await;
+        // Nobody is asked about a repository that may be private.
+        let learn = async |private: bool, updated_at: &str| {
+            let body = json!({"repository": {
+                "full_name": "A/Shop", "private": private, "updated_at": updated_at,
+            }});
+            crate::db::source_visibility::learn(body.to_string().as_bytes())
+                .await
+                .unwrap();
+        };
+        let protected = async || {
+            let http = laravel::http::client::fake().prevent_stray_requests();
+            let refused = host.github_contents_access(shop.id).await.err().unwrap();
+            assert_eq!((refused.status, refused.code), (409, "source.protected"));
+            http.assert_sent_count(0);
+        };
+        protected().await;
+        learn(false, "2027-01-01T10:00:00Z").await;
+        learn(true, "2027-01-01T11:00:00Z").await;
+        protected().await;
+        // A late delivery of the time before does not make it public again.
+        learn(false, "2027-01-01T10:30:00Z").await;
+        protected().await;
+        learn(false, "2027-01-01T12:00:00Z").await;
         let http = laravel::http::client::fake()
             .with(
                 "*/repos/a/shop/installation",

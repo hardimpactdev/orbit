@@ -1,4 +1,4 @@
-use orbit_proto::dependencies::{Inventory, Lockfile, Package};
+use orbit_proto::dependencies::{Ecosystem, Inventory, Lockfile, Package};
 
 const COMPOSER: &[u8] = include_bytes!("fixtures/dependencies/composer.lock");
 const CARGO: &[u8] = include_bytes!("fixtures/dependencies/Cargo.lock");
@@ -19,11 +19,14 @@ fn identities(packages: &[Package]) -> Vec<(&str, &str)> {
 fn scans_real_composer_and_cargo_locks() {
     let composer = Lockfile::Composer.parse(COMPOSER).unwrap();
     assert_eq!(
-        identities(&composer),
+        identities(&composer.packages),
         [("psr/container", "2.0.2"), ("psr/log", "3.0.2")]
     );
     let cargo = Lockfile::Cargo.parse(CARGO).unwrap();
-    assert_eq!(identities(&cargo), [("itoa", "1.0.15"), ("ryu", "1.0.20")]);
+    assert_eq!(
+        identities(&cargo.packages),
+        [("itoa", "1.0.15"), ("ryu", "1.0.20")]
+    );
 }
 
 #[test]
@@ -42,11 +45,11 @@ fn javascript_managers_agree_on_scopes_aliases_and_multiple_versions() {
         (Lockfile::BunBinary, BUN_BINARY),
     ] {
         let packages = file.parse(bytes).unwrap();
-        assert_eq!(identities(&packages), expected, "{file:?}");
+        assert_eq!(identities(&packages.packages), expected, "{file:?}");
         files.push((file, packages));
     }
     assert_eq!(
-        identities(&Lockfile::BunBinary.parse(BUN_BINARY_V2).unwrap()),
+        identities(&Lockfile::BunBinary.parse(BUN_BINARY_V2).unwrap().packages),
         expected
     );
     assert_eq!(
@@ -75,7 +78,7 @@ fn legacy_javascript_locks_keep_nested_versions_and_discard_peer_suffixes() {
         "dependencies":{"is-number":{"version":"6.0.0"},"alias":{"version":"npm:is-number@7.0.0"}}}}}
     "#;
     assert_eq!(
-        identities(&Lockfile::Npm.parse(npm).unwrap()),
+        identities(&Lockfile::Npm.parse(npm).unwrap().packages),
         [
             ("is-number", "6.0.0"),
             ("is-number", "7.0.0"),
@@ -89,7 +92,122 @@ packages:
     resolution: {integrity: sha512-example}
 "#;
     assert_eq!(
-        identities(&Lockfile::Pnpm.parse(pnpm).unwrap()),
+        identities(&Lockfile::Pnpm.parse(pnpm).unwrap().packages),
         [("@scope/pkg", "1.0.0")]
     );
+}
+
+/// Whether `bytes` prove each package to be of the public registry.
+fn public(file: Lockfile, bytes: &[u8]) -> Vec<(String, bool)> {
+    let inventory = Inventory::from_lockfiles([(file, file.parse(bytes).unwrap())]);
+    let packages = inventory.packages.iter();
+    packages
+        .map(|package| (package.name.clone(), inventory.is_public(package)))
+        .collect()
+}
+
+#[test]
+fn real_locks_prove_the_public_registry_except_those_of_pnpm() {
+    for (file, bytes) in [
+        (Lockfile::Composer, COMPOSER),
+        (Lockfile::Cargo, CARGO),
+        (Lockfile::Npm, NPM),
+        (Lockfile::Bun, BUN),
+        (Lockfile::BunBinary, BUN_BINARY),
+        (Lockfile::BunBinary, BUN_BINARY_V2),
+    ] {
+        let packages = public(file, bytes);
+        assert!(packages.iter().all(|(_, public)| *public), "{packages:?}");
+    }
+    // pnpm names no registry, so a private one looks the same.
+    assert!(
+        public(Lockfile::Pnpm, PNPM)
+            .iter()
+            .all(|(_, public)| !public)
+    );
+}
+
+#[test]
+fn a_package_of_another_registry_stays_listed_and_is_not_verified() {
+    let composer = br#"{"packages":[
+        {"name":"a/private","version":"1.0.0","notification-url":"https://repo.customer.example/downloads/"},
+        {"name":"b/silent","version":"1.0.0"},
+        {"name":"c/public","version":"1.0.0","notification-url":"https://packagist.org/downloads/"},
+        {"name":"drupal/public","version":"1.0.0","notification-url":"https://packages.drupal.org/8/downloads"}
+    ]}"#;
+    let cargo = br#"
+        version = 4
+        [[package]]
+        name = "a-private"
+        version = "1.0.0"
+        source = "registry+https://registry.customer.example/index"
+        [[package]]
+        name = "b-sparse"
+        version = "1.0.0"
+        source = "sparse+https://index.crates.io.customer.example/"
+        [[package]]
+        name = "c-public"
+        version = "1.0.0"
+        source = "sparse+https://index.crates.io/"
+    "#;
+    let npm = br#"{"lockfileVersion":3,"packages":{
+        "node_modules/a-private":{"version":"1.0.0","resolved":"https://registry.npmjs.org.customer.example/a.tgz"},
+        "node_modules/b-silent":{"version":"1.0.0"},
+        "node_modules/c-public":{"version":"1.0.0","resolved":"https://registry.npmjs.org/c-public/-/c-public-1.0.0.tgz"}
+    }}"#;
+    let pnpm = br#"
+lockfileVersion: '9.0'
+packages:
+  a-private@1.0.0:
+    resolution: {integrity: sha512-a, tarball: https://registry.customer.example/a.tgz}
+  b-silent@1.0.0:
+    resolution: {integrity: sha512-b}
+  c-public@1.0.0:
+    resolution: {integrity: sha512-c, tarball: https://registry.npmjs.org/c-public/-/c-public-1.0.0.tgz}
+"#;
+    let bun = br#"{"lockfileVersion":1,"packages":{
+        "a-private":["a-private@1.0.0","https://registry.customer.example/a.tgz",{},"sha512-a"],
+        "b-silent":["b-silent@1.0.0"],
+        "c-public":["c-public@1.0.0","",{},"sha512-c"]
+    }}"#;
+    for (file, bytes) in [
+        (Lockfile::Composer, &composer[..]),
+        (Lockfile::Cargo, cargo),
+        (Lockfile::Npm, npm),
+        (Lockfile::Pnpm, pnpm),
+        (Lockfile::Bun, bun),
+    ] {
+        let packages = public(file, bytes);
+        let verified: Vec<_> = packages.iter().map(|(_, public)| *public).collect();
+        assert_eq!(verified[..3], [false, false, true], "{packages:?}");
+    }
+}
+
+#[test]
+fn one_unverified_source_is_enough_and_an_older_agent_verifies_nothing() {
+    let npm = |resolved: &str| {
+        let lock = format!(
+            r#"{{"lockfileVersion":3,"packages":{{"node_modules/same":{{"version":"1.0.0","resolved":"{resolved}"}}}}}}"#
+        );
+        Lockfile::Npm.parse(lock.as_bytes()).unwrap()
+    };
+    let inventory = Inventory::from_lockfiles([
+        (
+            Lockfile::Npm,
+            npm("https://registry.npmjs.org/same/-/same-1.0.0.tgz"),
+        ),
+        (
+            Lockfile::Bun,
+            npm("https://registry.customer.example/same.tgz"),
+        ),
+    ]);
+    assert_eq!(identities(&inventory.packages), [("same", "1.0.0")]);
+    assert!(!inventory.is_public(&inventory.packages[0]));
+
+    let older: Inventory = serde_json::from_str(
+        r#"{"lockfiles":["Cargo.lock"],"packages":[{"ecosystem":"cargo","name":"itoa","version":"1.0.15"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(older.packages[0].ecosystem, Ecosystem::Cargo);
+    assert!(!older.is_public(&older.packages[0]));
 }

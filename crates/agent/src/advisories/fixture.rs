@@ -14,7 +14,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse as _, Response},
 };
-use futures::stream;
+use futures::{StreamExt as _, stream};
 use orbit_proto::dependencies::Ecosystem;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -40,12 +40,16 @@ pub enum Failure {
     Interrupted,
     /// What it sends whole is no archive.
     Garbled,
+    /// It sends half of the archive and then nothing more.
+    Stalled,
 }
 
 #[derive(Default)]
 struct Published {
     archives: BTreeMap<String, Vec<u8>>,
     failure: Option<Failure>,
+    /// The one feed that fails. All of them do without one.
+    failing: Option<String>,
     requests: Vec<Request>,
 }
 
@@ -114,7 +118,21 @@ impl Feeds {
 
     /// Every feed fails like that from here on, or answers again.
     pub fn fail(&self, failure: Option<Failure>) {
-        self.published().failure = failure;
+        let mut published = self.published();
+        published.failure = failure;
+        published.failing = None;
+    }
+
+    /// The feed of `ecosystem` fails like that from here on, and the others answer.
+    pub fn fail_only(&self, ecosystem: Ecosystem, failure: Failure) {
+        let mut published = self.published();
+        published.failure = Some(failure);
+        published.failing = Some(osv_name(ecosystem).to_owned());
+    }
+
+    /// How many requests came since the last call of [`Self::requests`].
+    pub fn requests_so_far(&self) -> usize {
+        self.published().requests.len()
     }
 
     /// Every request since the last call of this, in the order of arrival.
@@ -170,7 +188,11 @@ async fn answer(
         return StatusCode::NOT_FOUND.into_response();
     };
     let etag = format!("\"{:x}\"", Sha256::digest(archive));
-    match published.failure {
+    let failing = published.failing.as_deref();
+    let failure = published
+        .failure
+        .filter(|_| failing.is_none_or(|failing| name == Some(failing)));
+    match failure {
         Some(Failure::Refused) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Some(Failure::Interrupted) => {
             let half = Bytes::copy_from_slice(&archive[..archive.len() / 2]);
@@ -178,6 +200,16 @@ async fn answer(
             return (
                 [(header::CONTENT_LENGTH, archive.len())],
                 Body::from_stream(stream::iter(parts)),
+            )
+                .into_response();
+        }
+        Some(Failure::Stalled) => {
+            let half = Bytes::copy_from_slice(&archive[..archive.len() / 2]);
+            let rest = stream::pending::<std::io::Result<Bytes>>();
+            let parts = stream::iter([Ok(half)]).chain(rest);
+            return (
+                [(header::CONTENT_LENGTH, archive.len())],
+                Body::from_stream(parts),
             )
                 .into_response();
         }

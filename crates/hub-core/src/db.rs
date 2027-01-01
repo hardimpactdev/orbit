@@ -60,6 +60,7 @@ pub mod scaleset;
 pub mod scaleset_macos;
 pub mod schedules;
 pub mod secrets;
+pub mod source_visibility;
 pub mod steps;
 pub mod thread_filings;
 pub mod tool_preferences;

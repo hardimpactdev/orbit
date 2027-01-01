@@ -18,7 +18,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(20);
 /// NATS payload limit of 1 MiB.
 pub const PAGE_BYTES: usize = 128 * 1024;
 
-/// Which advisories name these packages.
+/// Which advisories name these packages. Each comes from the public registry of its ecosystem: a feed covers no other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Query {
     pub packages: Vec<Package>,

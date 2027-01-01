@@ -5,7 +5,7 @@
 //! [`Store::answer`] matches packages in the copies and sends nothing. What it was asked is neither kept nor logged.
 //!
 //! A new copy takes the place of the old one only as a whole. After a failed or interrupted check the last good copy stays, and
-//! counts as stale.
+//! counts as stale. A copy belongs to the address it came from: at another one it is none.
 
 mod catalog;
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -51,31 +51,49 @@ const MAX_ARCHIVE: u64 = 2 * 1024 * 1024 * 1024;
 
 const MODE: u32 = 0o600;
 
-/// How the checks of a feed went.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// How the checks of a feed at one address went.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Checks {
+    /// The address. What was found at another one says nothing about this feed.
+    source: String,
     /// The last one that succeeded.
     checked_at: Option<DateTime<Utc>>,
     /// The last one, if it failed.
     failed_at: Option<DateTime<Utc>>,
+    /// The one that began and has no result. It is on record before the first request, so that it stays when the agent stops.
+    started_at: Option<DateTime<Utc>>,
 }
 
 impl Checks {
-    fn due(self, now: DateTime<Utc>) -> bool {
-        match (self.failed_at, self.checked_at) {
-            (Some(failed), _) => now - failed >= RETRY,
-            (None, Some(checked)) => now - checked >= PERIOD,
-            (None, None) => true,
+    /// `running` says whether this process is at the check that began.
+    fn due(&self, now: DateTime<Utc>, running: bool) -> bool {
+        match (self.started_at, self.failed_at, self.checked_at) {
+            (Some(_), _, _) => !running,
+            (None, Some(failed), _) => now - failed >= RETRY,
+            (None, None, Some(checked)) => now - checked >= PERIOD,
+            (None, None, None) => true,
         }
     }
 
-    fn state(self, now: DateTime<Utc>) -> FeedState {
+    fn state(&self, now: DateTime<Utc>, running: bool) -> FeedState {
+        let interrupted = self.started_at.is_some() && !running;
         match self.checked_at {
-            Some(checked) if self.failed_at.is_none() && now - checked < EXPIRES => {
+            Some(checked)
+                if self.failed_at.is_none() && !interrupted && now - checked < EXPIRES =>
+            {
                 FeedState::Current
             }
             _ => FeedState::Stale,
         }
+    }
+}
+
+/// The check that this process is at. It ends also when the refresh is dropped or panics.
+struct Running<'a>(&'a Mutex<Option<Ecosystem>>);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -87,6 +105,8 @@ pub struct Store {
     checks: Mutex<()>,
     /// Held by the one refresh that runs.
     refreshing: tokio::sync::Mutex<()>,
+    /// The feed whose check this process is at.
+    running: Mutex<Option<Ecosystem>>,
 }
 
 impl Store {
@@ -98,6 +118,7 @@ impl Store {
             origin: origin.trim_end_matches('/').to_owned(),
             checks: Mutex::new(()),
             refreshing: tokio::sync::Mutex::new(()),
+            running: Mutex::new(None),
         }
     }
 
@@ -121,6 +142,14 @@ impl Store {
             return;
         };
         for ecosystem in self.overdue(now) {
+            // Nobody would know of a check that is not on record when it is interrupted.
+            let running = match self.begin(ecosystem, now) {
+                Ok(running) => running,
+                Err(error) => {
+                    tracing::warn!(%error, "the check of an advisory feed could not begin");
+                    continue;
+                }
+            };
             let done = self.check(ecosystem).await;
             if let Err(error) = &done {
                 // A feed's own error can hold nothing about this fleet: the request had nothing about it either.
@@ -133,6 +162,7 @@ impl Store {
             if let Err(error) = self.record(ecosystem, done.is_ok(), now) {
                 tracing::warn!(%error, "the check of an advisory feed could not be recorded");
             }
+            drop(running);
         }
     }
 
@@ -161,7 +191,8 @@ impl Store {
             if asked.is_empty() {
                 continue;
             }
-            let (header, lines) = catalog::open(&self.path(ecosystem))?.unzip();
+            let copy = catalog::open(&self.path(ecosystem), &self.source(ecosystem))?;
+            let (header, lines) = copy.unzip();
             let feed = self.feed(ecosystem, header.as_ref(), &checks, now);
             if let Some(lines) = lines {
                 for (index, mut known) in indices
@@ -190,13 +221,14 @@ impl Store {
         checks: &BTreeMap<String, Checks>,
         now: DateTime<Utc>,
     ) -> Feed {
-        let checks = of(checks, ecosystem);
+        let checks = self.of(checks, ecosystem);
+        let running = self.running(ecosystem);
         Feed {
             ecosystem,
-            state: header.map_or(FeedState::Missing, |_| checks.state(now)),
+            state: header.map_or(FeedState::Missing, |_| checks.state(now, running)),
             source: self.source(ecosystem),
-            revision: header.map(|header| header.revision.clone()),
-            published_at: header.and_then(|header| header.published_at),
+            revision: header.map(|header| header.origin.revision.clone()),
+            published_at: header.and_then(|header| header.origin.published_at),
             checked_at: header.and(checks.checked_at),
             databases: header.map_or_else(Vec::new, |header| header.databases.clone()),
         }
@@ -207,9 +239,10 @@ impl Store {
         Ecosystem::ALL
             .into_iter()
             .filter(|ecosystem| {
-                let checks = of(&checks, *ecosystem);
+                let checks = self.of(&checks, *ecosystem);
                 // Without a copy there is nothing that an earlier check confirmed.
-                checks.due(now) || (checks.failed_at.is_none() && self.header(*ecosystem).is_none())
+                checks.due(now, self.running(*ecosystem))
+                    || (checks.failed_at.is_none() && self.header(*ecosystem).is_none())
             })
             .collect()
     }
@@ -222,7 +255,7 @@ impl Store {
             .build()
             .map_err(io::Error::other)?;
         let mut request = client.get(self.source(ecosystem));
-        if let Some(etag) = self.header(ecosystem).and_then(|header| header.etag) {
+        if let Some(etag) = self.header(ecosystem).and_then(|header| header.origin.etag) {
             request = request.header(header::IF_NONE_MATCH, etag);
         }
         let mut answer = request.send().await.map_err(io::Error::other)?;
@@ -256,26 +289,70 @@ impl Store {
         archive.rewind()?;
         let revision = format!("{:x}", digest.finalize());
         let path = self.path(ecosystem);
+        let origin = catalog::Origin {
+            source: self.source(ecosystem),
+            etag,
+            revision,
+            published_at,
+        };
         tokio::task::spawn_blocking(move || {
-            let lines = catalog::import(ecosystem, archive, etag, revision, published_at)?;
+            let lines = catalog::import(ecosystem, archive, origin)?;
             publish_file(&path, &lines, MODE)
         })
         .await
         .map_err(io::Error::other)?
     }
 
-    /// Records how a check of `ecosystem` went at `now`.
+    /// Records that a check of `ecosystem` begins at `now`, before anybody is asked.
+    fn begin(&self, ecosystem: Ecosystem, now: DateTime<Utc>) -> io::Result<Running<'_>> {
+        self.change(ecosystem, |checks| {
+            // One that was interrupted counts as failed until there is a good one.
+            checks.failed_at = checks.started_at.or(checks.failed_at);
+            checks.started_at = Some(now);
+        })?;
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        *running = Some(ecosystem);
+        Ok(Running(&self.running))
+    }
+
+    /// Records how the check of `ecosystem` that began at `now` went.
     fn record(&self, ecosystem: Ecosystem, succeeded: bool, now: DateTime<Utc>) -> io::Result<()> {
+        self.change(ecosystem, |checks| {
+            checks.started_at = None;
+            if succeeded {
+                checks.checked_at = Some(now);
+                checks.failed_at = None;
+            } else {
+                checks.failed_at = Some(now);
+            }
+        })
+    }
+
+    fn change(&self, ecosystem: Ecosystem, run: impl FnOnce(&mut Checks)) -> io::Result<()> {
         let _held = self.checks.lock().unwrap_or_else(PoisonError::into_inner);
         let mut all = self.checks();
-        let checks = all.entry(name(ecosystem)).or_default();
-        if succeeded {
-            checks.checked_at = Some(now);
-            checks.failed_at = None;
-        } else {
-            checks.failed_at = Some(now);
-        }
+        let mut checks = self.of(&all, ecosystem);
+        run(&mut checks);
+        all.insert(name(ecosystem), checks);
         publish_file(&self.checks_path(), &serde_json::to_vec(&all)?, MODE)
+    }
+
+    fn running(&self, ecosystem: Ecosystem) -> bool {
+        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        *running == Some(ecosystem)
+    }
+
+    /// The checks of `ecosystem` at the address of now.
+    fn of(&self, all: &BTreeMap<String, Checks>, ecosystem: Ecosystem) -> Checks {
+        let source = self.source(ecosystem);
+        let known = all.get(&name(ecosystem));
+        known
+            .filter(|checks| checks.source == source)
+            .cloned()
+            .unwrap_or_else(|| Checks {
+                source,
+                ..Checks::default()
+            })
     }
 
     /// Without a file that can be read, no copy counts as checked.
@@ -287,8 +364,8 @@ impl Store {
     }
 
     fn header(&self, ecosystem: Ecosystem) -> Option<Header> {
-        let opened = catalog::open(&self.path(ecosystem)).ok().flatten();
-        opened.map(|(header, _)| header)
+        let opened = catalog::open(&self.path(ecosystem), &self.source(ecosystem));
+        opened.ok().flatten().map(|(header, _)| header)
     }
 
     fn source(&self, ecosystem: Ecosystem) -> String {
@@ -302,10 +379,6 @@ impl Store {
     fn checks_path(&self) -> PathBuf {
         self.folder.join("checks.json")
     }
-}
-
-fn of(checks: &BTreeMap<String, Checks>, ecosystem: Ecosystem) -> Checks {
-    checks.get(&name(ecosystem)).copied().unwrap_or_default()
 }
 
 fn name(ecosystem: Ecosystem) -> String {

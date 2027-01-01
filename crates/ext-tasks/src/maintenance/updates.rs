@@ -38,7 +38,7 @@ mod tests {
     use orbit_proto::dependencies::Ecosystem;
     use serde_json::json;
 
-    use super::super::advisories::tests::{ask, package};
+    use super::super::advisories::tests::{answered, package};
     use super::*;
 
     #[tokio::test]
@@ -67,13 +67,13 @@ mod tests {
 
         // Before the first download nothing is known of any package, and the tick may not go on with that.
         let now = Utc::now();
-        let missing = ask(&store, &packages, now).await.unwrap();
-        assert!(!missing.complete());
+        let missing = answered(&store, &packages, now).await.unwrap();
+        assert!(missing.evidence().is_none());
         assert!(known(&packages, &missing.packages).is_empty());
 
         store.refresh(now).await;
-        let current = ask(&store, &packages, now).await.unwrap();
-        assert!(current.complete());
+        let current = answered(&store, &packages, now).await.unwrap();
+        assert!(current.evidence().is_some());
         assert_eq!(
             known(&packages, &current.packages),
             BTreeSet::from([public])
@@ -89,7 +89,13 @@ mod tests {
         feeds.fail(Some(Failure::Refused));
         let later = now + TimeDelta::hours(25);
         store.refresh(later).await;
-        assert!(!ask(&store, &packages, later).await.unwrap().complete());
+        assert!(
+            answered(&store, &packages, later)
+                .await
+                .unwrap()
+                .evidence()
+                .is_none()
+        );
         for request in feeds.requests() {
             let request = format!("{request:?}");
             for private in ["customer", "private", "linked", "acme", "1.3.0"] {
