@@ -2,12 +2,15 @@
 //! Rust Hub's `activity_list.rs` and `activity_http.rs` (ActivitiesController, ListActivitiesAction,
 //! ActivityData), with the Hub’s envelope, cursor pagination and node names.
 
+use axum::Extension;
 use axum::extract::{Path, Query, rejection::QueryRejection};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use laravel::container::Inject;
 use serde::Deserialize;
 
 use super::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page};
-use crate::db::activities::{self, Filter};
+use crate::access::Caller;
+use crate::db::activities::{self, Activity, Filter};
 
 /// activity:list's default and largest page, as in Orbit.
 const DEFAULT_LIMIT: usize = 25;
@@ -59,12 +62,12 @@ fn parse_since(text: &str) -> Option<DateTime<Utc>> {
         .map(|t| t.and_utc())
 }
 
-async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
+async fn list(
+    state: Inject<crate::AppState>,
+    Extension(caller): Extension<Caller>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> ApiResult {
     let Query(q) = query?;
-    list_page(q).await
-}
-
-async fn list_page(q: ListQuery) -> ApiResult {
     let limit = match q.limit.as_deref() {
         None => DEFAULT_LIMIT,
         Some(l) => l
@@ -171,22 +174,47 @@ async fn list_page(q: ListQuery) -> ApiResult {
     } else {
         None
     };
+    name_tasks(&state, &caller, &mut rows).await?;
     Ok(page(
-        rows.iter()
-            .map(activities::Activity::row)
-            .collect::<Vec<_>>(),
+        rows.iter().map(Activity::row).collect::<Vec<_>>(),
         next,
     ))
 }
 
-async fn show(Path(id): Path<String>) -> ApiResult {
+/// Gives each row about a task its `target`, with the identifier and title that `caller` may see.
+async fn name_tasks(
+    state: &crate::AppState,
+    caller: &Caller,
+    rows: &mut [Activity],
+) -> ApiResult<()> {
+    let (mut about, mut records) = (Vec::new(), Vec::new());
+    for row in rows {
+        if let Some(task) = row.task() {
+            records.push((task, row.created_at));
+            about.push(row);
+        }
+    }
+    let targets = orbit_hub_core::extensions::task_targets(state, caller, &records).await?;
+    for (row, target) in about.into_iter().zip(targets) {
+        row.target = Some(target);
+    }
+    Ok(())
+}
+
+async fn show(
+    state: Inject<crate::AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult {
     let not_found = || ApiError::not_found(format!("activity {id} not found"));
     let n = id
         .parse::<i64>()
         .ok()
         .filter(|n| *n > 0)
         .ok_or_else(not_found)?;
-    activities::get(n).await?.map(data).ok_or_else(not_found)
+    let mut row = activities::get(n).await?.ok_or_else(not_found)?;
+    name_tasks(&state, &caller, std::slice::from_mut(&mut row)).await?;
+    Ok(data(row))
 }
 
 #[cfg(test)]

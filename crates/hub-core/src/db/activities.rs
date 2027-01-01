@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
+use orbit_hub_shared_operations::TaskTarget;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -59,6 +60,9 @@ pub struct Activity {
     pub target_node: Option<String>,
     pub target_type: Option<String>,
     pub target_id: Option<String>,
+    /// The task that [`Self::task`] names, as the reader may see it ([`crate::extensions::task_targets`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<TaskTarget>,
     pub operation_id: Option<String>,
     pub duration_ms: Option<i64>,
     pub exit_code: Option<i64>,
@@ -67,6 +71,14 @@ pub struct Activity {
 }
 
 impl Activity {
+    /// The ID of the task that the call named, if it named one.
+    pub fn task(&self) -> Option<i64> {
+        let id = self.target_id.as_deref()?;
+        (self.target_type.as_deref() == Some("task"))
+            .then(|| id.parse().ok())
+            .flatten()
+    }
+
     /// The lean list row: no request id, caller address, exit code or properties.
     pub fn row(&self) -> Value {
         let mut v = serde_json::json!(self);
@@ -93,6 +105,7 @@ fn activity_row(r: &Row) -> Result<Activity> {
         target_node: r.try_get(8)?,
         target_type: r.try_get(9)?,
         target_id: r.try_get(10)?,
+        target: None,
         operation_id: r.try_get(11)?,
         duration_ms: r.try_get(12)?,
         exit_code: r.try_get(13)?,

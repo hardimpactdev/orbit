@@ -35,7 +35,7 @@ pub mod wire;
 
 pub use wire::{
     BoundProfile, ConnMe, DecodeError, ErrorBody, ErrorDetail, HeldSession, OperationRecord,
-    OperationStatus, ProgressPhase, Reply, TokenType,
+    OperationStatus, ProgressPhase, Reply, TaskTarget, TaskTargetKind, TokenType,
 };
 
 /// The prefix the Hub mounts every API route under.
