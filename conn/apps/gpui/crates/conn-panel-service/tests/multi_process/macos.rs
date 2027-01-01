@@ -143,6 +143,10 @@ const SCENARIOS: &[(&str, fn())] = &[
         relays::the_grace_queue_rechecks_and_bounds_waiting_requests,
     ),
     (
+        "a_silent_shell_times_out_and_its_late_reply_is_dropped",
+        relays::a_silent_shell_times_out_and_its_late_reply_is_dropped,
+    ),
+    (
         "forwarded_requests_are_never_replayed",
         relays::forwarded_requests_are_never_replayed,
     ),
