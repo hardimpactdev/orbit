@@ -15,7 +15,10 @@ use super::{PERIOD, PrObserver, QUEUE_PAGES};
 use crate::api::github::pr_hints;
 use crate::db::{
     projects::{self, ProjectFields},
-    pull_requests::{self as store, Change, ListFilter, SourceState},
+    pull_requests::{
+        self as store, Change, ListFilter, SourceState,
+        over_time::{self, Reading},
+    },
 };
 use crate::github::Repository;
 use crate::github::pull_requests::{
@@ -897,9 +900,27 @@ async fn a_secondary_limit_without_a_header_keeps_the_rows(_app: Application) {
     lock(&run.github).refuse = Some((403, "You have exceeded a secondary rate limit."));
     run.observer
         .hint_pr(REPOSITORY, "client/app", 1, Change::Checks, None);
+    let Reading::Stored { since, last, .. } = reading(run.project).await else {
+        panic!("it was read")
+    };
+    assert!(last.is_some());
     run.run(Duration::from_secs(30)).await;
     assert!(run.paused().await);
     assert_eq!(run.rows().await, 2);
+    // Since when it is connected and when it was last read completely outlast the limit.
+    let limited = Reading::Stored {
+        since,
+        last,
+        state: SourceState::RateLimited,
+        withheld: false,
+    };
+    assert_eq!(reading(run.project).await, limited);
+}
+
+/// How the repository of `project` is read, for `insights:pull-requests`.
+async fn reading(project: i64) -> Reading {
+    let connected = over_time::connected(&[project]).await.unwrap();
+    connected.into_iter().next().unwrap().reading
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -907,12 +928,27 @@ async fn a_refused_token_removes_the_projects_rows(_app: Application) {
     let mut run = Loop::start().await;
     run.run(MINUTE).await;
     run.published = 0;
+    let Reading::Stored { last, .. } = reading(run.project).await else {
+        panic!("it was read")
+    };
+    assert!(last.is_some());
     lock(&run.github).refuse = Some((401, "Bad credentials"));
     run.observer
         .hint_pr(REPOSITORY, "client/app", 1, Change::Checks, None);
     run.run(MINUTE).await;
     assert_eq!((run.rows().await, run.published), (0, 1));
     assert!(store::list_sources().await.unwrap().is_empty());
+    // The next safety sync is refused too, and the last good read is still known. One that gets through ends the refusal.
+    assert_eq!(reading(run.project).await, Reading::Refused { last });
+    run.run(PERIOD + MINUTE).await;
+    assert_eq!(reading(run.project).await, Reading::Refused { last });
+    lock(&run.github).refuse = None;
+    run.run(PERIOD + MINUTE).await;
+    let again = reading(run.project).await;
+    assert!(
+        matches!(again, Reading::Stored { last: Some(_), .. }),
+        "{again:?}"
+    );
 }
 
 /// Every event that can change an open pull request wakes its reader within the hint window, and the reader then gets

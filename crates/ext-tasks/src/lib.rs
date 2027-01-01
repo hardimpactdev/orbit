@@ -576,6 +576,9 @@ impl Extension for Tasks {
         services.instance_as::<dyn orbit_extension::insights::TaskItemsSource>(
             std::sync::Arc::new(dashboard::Source),
         );
+        services.instance_as::<dyn orbit_extension::insights::PullRequestWaitsSource>(
+            std::sync::Arc::new(dashboard::Source),
+        );
         maintenance::services(services);
     }
 

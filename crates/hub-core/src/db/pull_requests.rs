@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256};
 
 use super::{Result, opt_time, sql, time, ts};
 
+pub mod over_time;
+
 /// Health state of one tracked PR source repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -225,10 +227,57 @@ fn source_row(r: &Row) -> Result<PrSource> {
     })
 }
 
-/// Upserts a tracked PR source. If `repository_id` changed (project retargeted), old PR rows for the
-/// previous repository ID under this project are immediately purged so stale client PRs never leak. Only
-/// [`set_merge_queue_error`] changes what is recorded about the merge queue of the same repository.
-pub async fn upsert_source(source: &PrSource) -> Result<()> {
+/// Whether `identity` (`github.com/owner/name`) is the repository that the Project has now. What a read found says something about
+/// the Project only then: it can have got another repository while GitHub answered.
+async fn has_repository(project_id: i64, identity: &str) -> Result<bool> {
+    let found =
+        sql("SELECT 1 FROM projects WHERE id = ?1 AND repository_identity = ?2 COLLATE NOCASE")?
+            .bind(project_id)
+            .bind(identity)
+            .scalar::<i64>()
+            .await?;
+    Ok(found.is_some())
+}
+
+/// Upserts a tracked PR source that was read as the repository `identity` of its Project, and returns whether it still is that. If
+/// `repository_id` changed (another repository under the same name), old PR rows for the previous repository ID under this project
+/// are immediately purged so stale client PRs never leak. Only [`set_merge_queue_error`] changes what is recorded about the merge
+/// queue of the same repository. The source is connected since its first read, and a complete one ends what was withheld.
+pub async fn upsert_source(source: &PrSource, identity: &str) -> Result<bool> {
+    super::transaction(async |_| {
+        if !has_repository(source.project_id, identity).await? {
+            return Ok(false);
+        }
+        store_source(source).await?;
+        for name in [
+            &*source.repository,
+            identity.trim_start_matches("github.com/"),
+        ] {
+            record_name(source, name).await?;
+        }
+        Ok(true)
+    })
+    .await
+}
+
+/// Records that GitHub has the repository of `source` under `name`, unless it was the last one that had it. The ID is what stays when
+/// GitHub renames it. A source without one was not answered yet.
+async fn record_name(source: &PrSource, name: &str) -> Result<()> {
+    sql("INSERT INTO pr_source_names (project_id, name, since, repository_id)
+         SELECT ?1, ?2, ?3, ?4 WHERE ?4 > 0 AND ?4 IS NOT (
+             SELECT repository_id FROM pr_source_names WHERE project_id = ?1 AND name = ?2 ORDER BY since DESC LIMIT 1
+         )
+         ON CONFLICT DO UPDATE SET repository_id = excluded.repository_id")?
+    .bind(source.project_id)
+    .bind(name)
+    .bind(ts(source.updated_at))
+    .bind(source.repository_id)
+    .statement()
+    .await?;
+    Ok(())
+}
+
+async fn store_source(source: &PrSource) -> Result<()> {
     sql("DELETE FROM pull_requests WHERE project_id = ?1 AND repository_id != ?2")?
         .bind(source.project_id)
         .bind(source.repository_id)
@@ -236,19 +285,24 @@ pub async fn upsert_source(source: &PrSource) -> Result<()> {
         .await?;
     sql("INSERT INTO pr_sources (
             project_id, installation_id, repository_id, repository, state,
-            retry_after, last_reconciled_at, degraded_reason, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            retry_after, last_reconciled_at, degraded_reason, updated_at, connected_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
         ON CONFLICT (project_id) DO UPDATE SET
             installation_id = excluded.installation_id,
             merge_queue_error = CASE WHEN pr_sources.repository_id = excluded.repository_id
                 THEN pr_sources.merge_queue_error END,
             merge_queue_refused_at = CASE WHEN pr_sources.repository_id = excluded.repository_id
                 THEN pr_sources.merge_queue_refused_at END,
+            connected_at = CASE WHEN pr_sources.repository_id = excluded.repository_id
+                THEN COALESCE(pr_sources.connected_at, excluded.connected_at) ELSE excluded.connected_at END,
+            withheld = pr_sources.withheld AND excluded.last_reconciled_at IS NULL
+                AND pr_sources.repository_id = excluded.repository_id,
+            last_reconciled_at = CASE WHEN pr_sources.repository_id = excluded.repository_id
+                THEN COALESCE(excluded.last_reconciled_at, pr_sources.last_reconciled_at) ELSE excluded.last_reconciled_at END,
             repository_id = excluded.repository_id,
             repository = excluded.repository,
             state = excluded.state,
             retry_after = excluded.retry_after,
-            last_reconciled_at = COALESCE(excluded.last_reconciled_at, pr_sources.last_reconciled_at),
             degraded_reason = excluded.degraded_reason,
             updated_at = excluded.updated_at")?
     .bind(source.project_id)
@@ -262,6 +316,65 @@ pub async fn upsert_source(source: &PrSource) -> Result<()> {
     .bind(ts(source.updated_at))
     .statement()
     .await?;
+    forget_unread(source.project_id).await
+}
+
+/// Forgets why nothing was stored of a Project's repository.
+async fn forget_unread(project_id: i64) -> Result<()> {
+    sql("DELETE FROM pr_unread WHERE project_id = ?1")?
+        .bind(project_id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Ends what is recorded for a Project that gets the repository `identity`, or reads its source in another way from now on. A
+/// source of another repository goes with its pull requests. One that GitHub already calls by the new name is the same repository.
+/// What happens while the App does not read it is not known later, so the next read starts again.
+pub(super) async fn project_changes(
+    project_id: i64,
+    identity: Option<&str>,
+    access: &str,
+) -> Result<()> {
+    let had = sql(
+        "SELECT repository_identity IS NOT ?2, source_access <> ?3 FROM projects WHERE id = ?1",
+    )?
+    .bind(project_id)
+    .bind(identity)
+    .bind(access)
+    .select_one()
+    .await?;
+    let Some(had) = had else {
+        return Ok(());
+    };
+    if had.try_get(0)? {
+        forget_unread(project_id).await?;
+        let gone = sql("DELETE FROM pr_sources WHERE project_id = ?1
+             AND ('github.com/' || repository = ?2 COLLATE NOCASE) IS NOT TRUE")?
+        .bind(project_id)
+        .bind(identity)
+        .delete()
+        .await?;
+        if gone > 0 {
+            crate::realtime::pull_request_invalidated().await?;
+        }
+    }
+    if had.try_get(1)? {
+        sql("UPDATE pr_sources SET connected_at = NULL WHERE project_id = ?1")?
+            .bind(project_id)
+            .statement()
+            .await?;
+    }
+    Ok(())
+}
+
+/// Records that GitHub left pull requests out of a full sync of a tracked source, or refused one of its lists as a whole. Only a
+/// complete one ends that ([`upsert_source`]): a later look at some of the lists proves nothing about the others.
+pub async fn mark_withheld(project_id: i64) -> Result<()> {
+    sql("UPDATE pr_sources SET withheld = 1 WHERE project_id = ?1")?
+        .bind(project_id)
+        .statement()
+        .await?;
     Ok(())
 }
 
@@ -279,13 +392,18 @@ pub async fn list_sources() -> Result<Vec<PrSource>> {
     .collect()
 }
 
-/// Records on a tracked source that GitHub's rate limit pauses it until `retry_after`. Its rows stay.
+/// Records that GitHub's rate limit pauses the repository `identity` of a Project until `retry_after`. The rows of its source stay.
+/// Without a source yet, the limit met its first read, and that is recorded alone.
 pub async fn mark_rate_limited(
     project_id: i64,
+    identity: &str,
     retry_after: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    sql(
+    if !has_repository(project_id, identity).await? {
+        return Ok(());
+    }
+    let stored = sql(
         "UPDATE pr_sources SET state = ?2, retry_after = ?3, degraded_reason = ?4, updated_at = ?5
          WHERE project_id = ?1",
     )?
@@ -294,6 +412,22 @@ pub async fn mark_rate_limited(
     .bind(ts(retry_after))
     .bind("GitHub rate limit active; showing cached pull requests.")
     .bind(ts(now))
+    .update()
+    .await?;
+    if stored == 0 {
+        set_unread(project_id, SourceState::RateLimited.as_str()).await?;
+    }
+    Ok(())
+}
+
+/// Records why nothing is stored of a Project's repository. The time of its last complete read stays, when there was one.
+async fn set_unread(project_id: i64, state: &str) -> Result<()> {
+    sql("INSERT INTO pr_unread (project_id, state, last_reconciled_at)
+         SELECT p.id, ?2, s.last_reconciled_at FROM projects p LEFT JOIN pr_sources s ON s.project_id = p.id WHERE p.id = ?1
+         ON CONFLICT (project_id) DO UPDATE SET state = excluded.state,
+            last_reconciled_at = COALESCE(excluded.last_reconciled_at, pr_unread.last_reconciled_at)")?
+    .bind(project_id)
+    .bind(state)
     .statement()
     .await?;
     Ok(())
@@ -367,8 +501,19 @@ pub async fn queue_place(project_id: i64, number: i64) -> Result<QueueColumns> {
     row.map_or(Ok((None, None)), |row| queue_columns(&row, 0))
 }
 
-/// Immediately purges a project's PR source and all projected pull requests (e.g., on uninstall or repo removal).
+/// [`purge_project`] because GitHub refused the repository `identity`, unless the Project has another one by now.
+pub async fn refused(project_id: i64, identity: &str) -> Result<u64> {
+    if has_repository(project_id, identity).await? {
+        purge_project(project_id).await
+    } else {
+        Ok(0)
+    }
+}
+
+/// Immediately purges a project's PR source and all projected pull requests, because GitHub ended the access to them (e.g., on
+/// uninstall or repo removal). That it did, and when they were last read completely, stays recorded until the next read.
 pub async fn purge_project(project_id: i64) -> Result<u64> {
+    set_unread(project_id, "refused").await?;
     sql("DELETE FROM pr_sources WHERE project_id = ?1")?
         .bind(project_id)
         .delete()
