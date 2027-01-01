@@ -7,7 +7,8 @@ use crate::{
     workflow::{
         gate::{self, StepInput},
         review_guard_tests::{
-            approval_of, changes_on, deliver, delivery_of, run_check, run_check_as, sha,
+            approval_of, approve_resolved, changes_on, deliver, delivery_of, run_check,
+            run_check_as, sha,
         },
         tests::observe_receipt,
     },
@@ -1640,7 +1641,7 @@ async fn a_changed_command_needs_a_new_check_before_a_publication_whatever_the_r
         .clone();
     assert_eq!(asked, "cargo test --test new");
     published_now(&fake, task, &sha(2)).await;
-    answer(task, &approval_of(&sha(2))).await;
+    answer(task, &approve_resolved(&sha(2), &["F1"])).await;
     observe_ci(task, &sha(2), CiOutcome::Green, None)
         .await
         .unwrap();
