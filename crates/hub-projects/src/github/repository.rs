@@ -19,6 +19,11 @@ pub struct Repository {
 }
 
 impl Repository {
+    /// As a Project has it (`repository_identity`).
+    pub fn identity(&self) -> String {
+        format!("github.com/{}/{}", self.owner, self.name)
+    }
+
     /// From a Project's repository identity (`github.com/owner/name`) or `owner/name`.
     pub fn parse(identity: &str) -> Result<Self> {
         let path = identity.strip_prefix("github.com/").unwrap_or(identity);

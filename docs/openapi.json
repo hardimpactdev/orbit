@@ -12556,6 +12556,76 @@
         }
       }
     },
+    "/api/v1/insights/pull-requests": {
+      "get": {
+        "operationId": "insights-pull-requests",
+        "summary": "Read how pull requests get through over time",
+        "tags": [
+          "Insights"
+        ],
+        "description": "Returns how many pull requests of the connected repositories that the caller reaches were open, opened and merged over one period and the period before it, how long merging took, the same for at most 50 Projects, and where the time of the merged pull requests of tasks went. The Hub counts its own records and asks GitHub nothing. What nobody can know is null and never zero.",
+        "parameters": [
+          {
+            "name": "period",
+            "in": "query",
+            "required": true,
+            "description": "24 buckets of an hour, 56 of three hours, or 30 UTC days. The last one is the one in progress.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "24h",
+                "7d",
+                "30d"
+              ]
+            }
+          },
+          {
+            "name": "project",
+            "in": "query",
+            "description": "The slug or else the ID of a Project that the caller reaches. Everything in the answer is then about that one.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The pull requests. What could not be read is there as a gap.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/InsightsPullRequests"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "No such Project, or one that the caller does not reach (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/insights/ci": {
       "get": {
         "operationId": "insights-ci",
@@ -39178,6 +39248,10 @@
               },
               "description": "One phase of a whole action, as the node reported it."
             }
+          },
+          "target": {
+            "$ref": "#/components/schemas/TaskTarget",
+            "description": "Shown by `operation:show` when the Operation is about a task, and absent for every other."
           }
         },
         "description": "An Operation as the Hub shows it, with its redacted public input."
@@ -39286,9 +39360,46 @@
               "string",
               "null"
             ],
-            "description": "What the record is called now: a Route's domain, a Tool's package, a firewall rule's label. Null when it was deleted or has no name here, as with a task or several nodes."
+            "description": "What the record is called now: a Route's domain, a Tool's package, a firewall rule's label. A task's identifier, such as `ABC-12`. Null when it was deleted or has no name here, as with several nodes. Also null for a task that has no number of its own or that the caller may not read, and while the `tasks` extension is off."
+          },
+          "title": {
+            "type": "string",
+            "description": "The title of a task that has a `name`. Absent for every other target."
           }
         }
+      },
+      "TaskTarget": {
+        "type": "object",
+        "required": [
+          "type",
+          "id",
+          "name"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "task"
+            ],
+            "description": "The kind of target."
+          },
+          "id": {
+            "type": "integer",
+            "description": "The number that `task:show` takes."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task's identifier, its Project's code and its own number, such as `ABC-12`. Null when the task was deleted or has no number of its own, when the caller may not read it, or while the `tasks` extension is off."
+          },
+          "title": {
+            "type": "string",
+            "description": "The task's title. Absent when `name` is null."
+          }
+        },
+        "description": "A task that an Operation or an Activity record is about."
       },
       "OperationListMeta": {
         "type": "object",
@@ -42437,6 +42548,10 @@
             ],
             "description": "Target entity ID (a numeric ID, a node name, or an Operation UUID), or null."
           },
+          "target": {
+            "$ref": "#/components/schemas/TaskTarget",
+            "description": "The task that `target_id` names. Absent when `target_type` is not `task`."
+          },
           "operation_id": {
             "type": [
               "string",
@@ -42548,6 +42663,10 @@
               "null"
             ],
             "description": "Target entity ID (a numeric ID, a node name, or an Operation UUID), or null."
+          },
+          "target": {
+            "$ref": "#/components/schemas/TaskTarget",
+            "description": "The task that `target_id` names. Absent when `target_type` is not `task`."
           },
           "operation_id": {
             "type": [
@@ -54360,7 +54479,7 @@
       },
       "InsightsGap": {
         "type": "string",
-        "description": "Why a source, or a part of it, has no value. `disabled`: the extension is off. `not_configured`: it was not set up. `fleet_access_required`: the value is about the whole fleet, which the caller does not reach. `timed_out` and `unavailable`: the source did not answer in time, or not with an answer that can be read. `unbound`: the site's tracking Route is gone or not active, so nothing sends its visits. `key_missing`, `unauthorized`, `site_missing` and `refused`: Plausible has no key stored for it, denied it, has no such site, or refused the request. `unsupported_granularity`: Plausible cannot count distinct visitors in the buckets of the period.",
+        "description": "Why a source, or a part of it, has no value. `disabled`: the extension is off. `not_configured`: it was not set up. `fleet_access_required`: the value is about the whole fleet, which the caller does not reach. `timed_out` and `unavailable`: the source did not answer in time, or not with an answer that can be read. `unbound`: the site's tracking Route is gone or not active, so nothing sends its visits. `key_missing`, `unauthorized`, `site_missing` and `refused`: Plausible has no key stored for it, denied it, has no such site, or refused the request. `refused` is also GitHub's refusal to let the Hub read a repository or all of its pull requests, and `rate_limited` its limit. `unsupported_granularity`: Plausible cannot count distinct visitors in the buckets of the period.",
         "enum": [
           "disabled",
           "not_configured",
@@ -54372,7 +54491,8 @@
           "unauthorized",
           "site_missing",
           "refused",
-          "unsupported_granularity"
+          "unsupported_granularity",
+          "rate_limited"
         ]
       },
       "InsightsSource": {
@@ -54387,7 +54507,7 @@
         "properties": {
           "status": {
             "type": "string",
-            "description": "`partial` when any number that the source can have is missing in either window. The gap says why itself, and what is known stays. For `metrics` that is each bucket and window of every series, model, listed Project, kind of Operation and machine, and each volume. Buckets with `unsupported_granularity`, times with `no_events` or `fleet_access_required` and a missing forecast are not missing numbers. `unavailable` when all of it is missing.",
+            "description": "`partial` when any number that the source can have is missing in either window. The gap says why itself, and what is known stays. For `metrics` that is each bucket and window of every series, model, listed Project, kind of Operation and machine, and each volume. Buckets with `unsupported_granularity`, times with `no_events` or `fleet_access_required` and a missing forecast are not missing numbers. For `github` in `GET /api/v1/insights/pull-requests` it is `partial` when something keeps the Hub from reading a repository now. What was before a repository was connected is not missing there. `unavailable` when all of it is missing.",
             "enum": [
               "available",
               "partial",
@@ -54402,14 +54522,15 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Why it is `unavailable`. In `GET /api/v1/insights/pull-requests`, `github` and the sources of its Projects have it when `partial` too: `rate_limited`, `refused`, or `unavailable` when the last complete read is more than 30 minutes old."
           },
           "observed_at": {
             "type": [
               "string",
               "null"
             ],
-            "description": "How new what it says is. The newest scrape of the counters or of a machine for `metrics`, the collection for `ai_limits`, and `end` for what the Hub or Plausible counted in this read. For `github`, the last good read. Null when that is not known.",
+            "description": "How new what it says is. The newest scrape of the counters or of a machine for `metrics`, the collection for `ai_limits`, and `end` for what the Hub or Plausible counted in this read. For `github`, the last good read. In `GET /api/v1/insights/pull-requests` that is the last complete read of a repository: the oldest one of those that something is kept from, or else of all. Null when that is not known.",
             "format": "date-time"
           }
         }
@@ -54705,7 +54826,7 @@
       },
       "InsightsReason": {
         "type": "string",
-        "description": "Why a span is not completely observed. `missed_scrapes`: Prometheus lacks scrapes. `absent`: the scrapes lack the series. `unknown_start` and `reset`: a counter began above zero or went back, and that balance is in no value. `moved`: a machine's exporter went to another port. `restored`: the counters started again after a restore. `pending`: the span has only begun. `no_events`: nothing finished, so nothing took any time. `not_told`: the database server was measured and does not tell this. `timed_out`, `too_large` and `unavailable`: the read failed. `fleet_access_required`: it is known about the whole fleet only, which the caller does not reach. `refused`: GitHub refused the Hub or limited it. `unread`: the Hub did not read GitHub for that time, or no longer keeps it.",
+        "description": "Why a span is not completely observed. `missed_scrapes`: Prometheus lacks scrapes. `absent`: the scrapes lack the series. `unknown_start` and `reset`: a counter began above zero or went back, and that balance is in no value. `moved`: a machine's exporter went to another port. `restored`: the counters started again after a restore. `pending`: the span has only begun. `no_events`: nothing finished, so nothing took any time. `not_told`: the database server was measured and does not tell this. `timed_out`, `too_large` and `unavailable`: the read failed. `fleet_access_required`: it is known about the whole fleet only, which the caller does not reach. `not_connected`: the repository was connected later, which only pull requests have. `rate_limited`: GitHub's limit kept from the Hub what happened to pull requests since the last complete read. `refused`: GitHub refused the Hub, or for CI jobs also limited it. `unread`: the Hub did not read GitHub for that time, or no longer keeps it.",
         "enum": [
           "missed_scrapes",
           "absent",
@@ -54720,6 +54841,8 @@
           "too_large",
           "unavailable",
           "fleet_access_required",
+          "not_connected",
+          "rate_limited",
           "refused",
           "unread"
         ]
@@ -54739,7 +54862,7 @@
               "number",
               "null"
             ],
-            "description": "An estimate with its fraction. Null exactly in a `gap`."
+            "description": "An estimate with its fraction, or an exact number for pull requests. Null exactly in a `gap`."
           },
           "coverage": {
             "$ref": "#/components/schemas/InsightsCoverage"
@@ -54780,7 +54903,7 @@
               "number",
               "null"
             ],
-            "description": "The whole window: a sum, a mean for CPU and memory, or the quantile of its times. An estimate with its fraction. Null exactly in a `gap`."
+            "description": "The whole window: a sum, a mean for CPU and memory, the quantile of its times, or how many pull requests were open at its end. An estimate with its fraction where the series is `estimated`. Null exactly in a `gap`."
           },
           "coverage": {
             "$ref": "#/components/schemas/InsightsCoverage"
@@ -54864,7 +54987,7 @@
         "properties": {
           "metric": {
             "type": "string",
-            "description": "Tokens are counted when their task ends. `operation_seconds` is the time from an Operation's creation to its end. `delivered_merges` are the merges matched to their first production deploy, which are no number of deploys, and `merge_to_production_seconds` is the time from the merge to the finish of that deploy. `cpu` and `memory` are shares from 0 to 1. `requests` are those to Routes, which only `GET /api/v1/insights/routes` has. `commands` and `command_seconds` are the recorded commands and how long they took, which only `GET /api/v1/insights/activity` has. `schedule_runs` and `schedule_run_seconds` are the ended runs of schedules and the longest of them, which only `GET /api/v1/insights/schedules` has. `ci_jobs` and `ci_job_wait_seconds` are the GitHub Actions jobs and the longest wait for a runner, which only `GET /api/v1/insights/ci` has. `database_connections`, a share of the limit from 0 to 1, and `slow_queries` are those of the database servers, which only `GET /api/v1/insights/databases` has.",
+            "description": "Tokens are counted when their task ends. `operation_seconds` is the time from an Operation's creation to its end. `delivered_merges` are the merges matched to their first production deploy, which are no number of deploys, and `merge_to_production_seconds` is the time from the merge to the finish of that deploy. `cpu` and `memory` are shares from 0 to 1. `requests` are those to Routes, which only `GET /api/v1/insights/routes` has. `commands` and `command_seconds` are the recorded commands and how long they took, which only `GET /api/v1/insights/activity` has. `schedule_runs` and `schedule_run_seconds` are the ended runs of schedules and the longest of them, which only `GET /api/v1/insights/schedules` has. `database_connections`, a share of the limit from 0 to 1, and `slow_queries` are those of the database servers, which only `GET /api/v1/insights/databases` has. `ci_jobs` and `ci_job_wait_seconds` are the GitHub Actions jobs and the longest wait for a runner, which only `GET /api/v1/insights/ci` has. `open_pull_requests`, `pull_requests` and `open_to_merge_seconds` are the pull requests open where a bucket or window ends, those opened and merged in it, and the time from the opening to the merge of the merged ones, which only `GET /api/v1/insights/pull-requests` has.",
             "enum": [
               "production_deploys",
               "delivered_merges",
@@ -54884,16 +55007,19 @@
               "database_connections",
               "slow_queries",
               "ci_jobs",
-              "ci_job_wait_seconds"
+              "ci_job_wait_seconds",
+              "open_pull_requests",
+              "pull_requests",
+              "open_to_merge_seconds"
             ]
           },
           "group": {
             "type": "string",
-            "description": "The result, status, quantile (`p50`, `p95`), token type, or `matched`, `busy` and `used`. `requests` have `total`, and `failed` for the answers with a code from 500. `commands` and `schedule_runs` have `total` and `failed`, `schedule_run_seconds` has `longest`, `database_connections` has `used` and `slow_queries` has `total`. `ci_jobs` have `total`, `failed`, `cancelled` and `skipped`, and `ci_job_wait_seconds` has `longest`."
+            "description": "The result, status, quantile (`p50`, `p95`), token type, or `matched`, `busy` and `used`. `requests` have `total`, and `failed` for the answers with a code from 500. `commands` and `schedule_runs` have `total` and `failed`, `schedule_run_seconds` has `longest`, `database_connections` has `used` and `slow_queries` has `total`. `ci_jobs` have `total`, `failed`, `cancelled` and `skipped`, and `ci_job_wait_seconds` has `longest`. `pull_requests` have `opened` and `merged`, and `open_pull_requests` have `open`."
           },
           "estimated": {
             "type": "boolean",
-            "description": "Whether the numbers are estimates between scrapes. Only `GET /api/v1/insights/ci` has exact ones."
+            "description": "Whether the numbers are estimates between scrapes. Only `GET /api/v1/insights/ci` and `GET /api/v1/insights/pull-requests` have exact ones."
           },
           "current": {
             "$ref": "#/components/schemas/InsightsSpan"
@@ -56766,6 +56892,242 @@
           "slow_queries": {
             "$ref": "#/components/schemas/InsightsCompared",
             "description": "Its slow queries in the whole windows."
+          }
+        }
+      },
+      "InsightsPullRequests": {
+        "type": "object",
+        "description": "The pull requests of connected repositories in one period and in the one before it. Drafts and those of bots count, as in `GET /api/v1/pull-requests`.",
+        "additionalProperties": false,
+        "required": [
+          "period",
+          "scope",
+          "start",
+          "end",
+          "step_seconds",
+          "buckets",
+          "last_partial",
+          "previous",
+          "project",
+          "sources",
+          "series",
+          "projects",
+          "task_medians"
+        ],
+        "properties": {
+          "period": {
+            "type": "string",
+            "enum": [
+              "24h",
+              "7d",
+              "30d"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "fleet",
+              "granted"
+            ],
+            "description": "`fleet` with Hub access. `granted` is the Projects on the caller's own node and on the nodes it has a grant to, by their Instances or their own node."
+          },
+          "start": {
+            "type": "string",
+            "description": "Where the current window starts. Included, and a multiple of `step_seconds` in UTC.",
+            "format": "date-time"
+          },
+          "end": {
+            "type": "string",
+            "description": "The one time that everything here is about. Not included. The window ends here, also when its last bucket does not.",
+            "format": "date-time"
+          },
+          "step_seconds": {
+            "type": "integer",
+            "description": "The length of a bucket.",
+            "enum": [
+              3600,
+              10800,
+              86400
+            ]
+          },
+          "buckets": {
+            "type": "integer",
+            "description": "How many numbers each series has in each window.",
+            "enum": [
+              24,
+              56,
+              30
+            ]
+          },
+          "last_partial": {
+            "type": "boolean",
+            "description": "Whether the last bucket of both windows is shorter."
+          },
+          "previous": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "start",
+              "end"
+            ],
+            "properties": {
+              "start": {
+                "type": "string",
+                "description": "Included.",
+                "format": "date-time"
+              },
+              "end": {
+                "type": "string",
+                "description": "Not included.",
+                "format": "date-time"
+              }
+            },
+            "description": "The same window one period earlier, as far into its last bucket."
+          },
+          "project": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InsightsReference"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The Project that the question named."
+          },
+          "sources": {
+            "type": "object",
+            "description": "Where the numbers come from.",
+            "additionalProperties": false,
+            "required": [
+              "github",
+              "tasks"
+            ],
+            "properties": {
+              "github": {
+                "$ref": "#/components/schemas/InsightsSource",
+                "description": "How GitHub let the Hub read the repositories. When they differ, `rate_limited` is told before `refused`, and that before `unavailable`."
+              },
+              "tasks": {
+                "$ref": "#/components/schemas/InsightsSource",
+                "description": "The records of Tasks, which `task_medians` are made of."
+              }
+            }
+          },
+          "series": {
+            "type": "array",
+            "description": "`open_pull_requests` in `open`, `pull_requests` in `opened` and `merged`, then `open_to_merge_seconds` in `p50` and `p95`. Empty when the caller reaches no connected repository.",
+            "items": {
+              "$ref": "#/components/schemas/InsightsSeries"
+            }
+          },
+          "projects": {
+            "type": "object",
+            "description": "The Projects with a connected repository, those with most merged pull requests in the current window first, then with most opened and most open ones, then by name.",
+            "additionalProperties": false,
+            "required": [
+              "found",
+              "more"
+            ],
+            "properties": {
+              "found": {
+                "type": "array",
+                "maxItems": 50,
+                "items": {
+                  "$ref": "#/components/schemas/InsightsPullRequestProject"
+                }
+              },
+              "more": {
+                "type": "boolean",
+                "description": "Whether the caller reaches others."
+              }
+            }
+          },
+          "task_medians": {
+            "oneOf": [
+              {
+                "type": "object",
+                "description": "Medians by nearest rank, with the same definitions as in `GET /api/v1/task-insights`.",
+                "additionalProperties": false,
+                "required": [
+                  "pr_review_wait_ms",
+                  "pr_ready_to_enqueue_ms",
+                  "pr_queue_wait_ms"
+                ],
+                "properties": {
+                  "pr_review_wait_ms": {
+                    "$ref": "#/components/schemas/InsightsCompared",
+                    "description": "From the first publication to the latest time that it was ready for review."
+                  },
+                  "pr_ready_to_enqueue_ms": {
+                    "$ref": "#/components/schemas/InsightsCompared",
+                    "description": "From then to the latest admission to the merge queue."
+                  },
+                  "pr_queue_wait_ms": {
+                    "$ref": "#/components/schemas/InsightsCompared",
+                    "description": "From then to the merge."
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the time goes, of tasks only: of the pull requests that tasks published, by the window in which they were merged. In milliseconds. Pull requests without a task are in none of these. Null when the caller reaches no connected repository."
+          }
+        }
+      },
+      "InsightsPullRequestProject": {
+        "type": "object",
+        "description": "The pull requests of one Project in the whole windows.",
+        "additionalProperties": false,
+        "required": [
+          "ref",
+          "name",
+          "slug",
+          "repository",
+          "path",
+          "github",
+          "merged",
+          "opened",
+          "open"
+        ],
+        "properties": {
+          "ref": {
+            "$ref": "#/components/schemas/InsightsReference",
+            "description": "The `project`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string",
+            "description": "As `owner/name`."
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The list of its pull requests. Null without Hub access, which that needs."
+          },
+          "github": {
+            "$ref": "#/components/schemas/InsightsSource",
+            "description": "How GitHub let the Hub read this repository."
+          },
+          "merged": {
+            "$ref": "#/components/schemas/InsightsCompared"
+          },
+          "opened": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "Those that were opened, whatever became of them."
+          },
+          "open": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "Those open where each window ends. The current number is that of the list."
           }
         }
       },

@@ -36,7 +36,7 @@ use crate::{
 
 #[derive(Serialize)]
 pub(super) struct Body<T> {
-    data: T,
+    pub(super) data: T,
 }
 
 #[derive(Deserialize)]

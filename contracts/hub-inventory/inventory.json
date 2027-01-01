@@ -34,6 +34,7 @@
     "contracts/insights-activity.json": ["insights-activity"],
     "contracts/insights-schedules.json": ["insights-schedules"],
     "contracts/insights-databases.json": ["insights-databases"],
+    "contracts/insights-pull-requests.json": ["insights-pull-requests"],
     "contracts/insights-ci.json": ["insights-ci"],
     "contracts/ci-jobs.json": ["ci-jobs"],
     "contracts/ci-inventory.json": ["ci-inventory"],

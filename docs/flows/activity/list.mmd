@@ -31,12 +31,14 @@ sequenceDiagram
     %%> - `since` accepts an offset or `Z`, or a date/time without offset read in UTC
     %%> - `target_type=node` with a `target_id` matches `target_type`/`target_id` OR `target_node` = that node
     %%> - successful reads (sampled once per 60 s per command, caller, and path) are left out unless `include_reads=true`
+    %%> - asks the enabled `tasks` extension in one query for the identifiers and titles of all tasks that the rows target
     %%> - returns lean columns; `request_id`, `caller_ip`, `exit_code`, and `properties` are omitted
     %%> Not included:
     %%> - no node contact, no NATS action, and no Operation started
     G-->>C: 200 Rows<br/>data[] · meta.next_cursor
     %%> Result:
     %%> - lean rows, newest first; an empty `data[]` when nothing matches
+    %%> - a row about a task has a `target` too: `type`, `id`, `name` (its identifier, such as `ABC-12`) and `title`. The `name` is null, without a `title`, when the task was deleted, has no number or may not be read by the caller
     %%> - `meta.next_cursor` is `null` when there is no older page
     %%> - a successful `activity:list` call writes no Activity row
   else refused or failed

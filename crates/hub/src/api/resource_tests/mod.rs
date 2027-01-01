@@ -10,6 +10,7 @@ mod operation_list;
 mod processes;
 mod route_publication;
 mod schedules;
+mod task_targets;
 mod tools;
 mod vpn;
 mod websockets;

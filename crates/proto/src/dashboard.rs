@@ -121,6 +121,13 @@ pub enum Metric {
     DatabaseConnections,
     /// Queries that took [`databases::SLOW_SECONDS`] or longer, as the database servers count them.
     SlowQueries,
+    /// Pull requests that are open where a span ends. Only an answer about pull requests has this and the next two, which the Hub
+    /// counts itself and no node is asked for.
+    OpenPullRequests,
+    /// Pull requests, by what happened to them in the span.
+    PullRequests,
+    /// How long the pull requests merged in the span took from their opening, in seconds: exact quantiles by nearest rank.
+    OpenToMergeSeconds,
 }
 
 impl Metric {
@@ -132,9 +139,10 @@ impl Metric {
             Self::DeliveredMerges => &["matched"],
             Self::TaskResults => &["completed", "cancelled"],
             Self::Operations => &["succeeded", "failed", "cancelled"],
-            Self::OperationSeconds | Self::MergeToProductionSeconds | Self::CommandSeconds => {
-                &["p50", "p95"]
-            }
+            Self::OperationSeconds
+            | Self::MergeToProductionSeconds
+            | Self::CommandSeconds
+            | Self::OpenToMergeSeconds => &["p50", "p95"],
             Self::Tokens | Self::UnattributedTokens => {
                 &["input", "output", "other_input", "other_output"]
             }
@@ -145,6 +153,8 @@ impl Metric {
             Self::ScheduleRunSeconds => &["longest"],
             Self::DatabaseConnections => &[databases::USED],
             Self::SlowQueries => &[routes::TOTAL],
+            Self::OpenPullRequests => &["open"],
+            Self::PullRequests => &["opened", "merged"],
         }
     }
 }
@@ -382,9 +392,14 @@ pub enum Reason {
     Unavailable,
     /// It is known about the whole fleet only, which the question does not reach. Nothing is missing: no answer could have it.
     FleetAccessRequired,
-    /// GitHub refused the Hub, or limited it. Only the Hub's own read of CI jobs says this and the next one.
+    /// The repository was connected after the span began, and nobody knows all that happened in it before. Only the Hub's own read of
+    /// pull requests says this and the next one.
+    NotConnected,
+    /// GitHub's rate limit keeps the Hub from reading what happened since its last complete read.
+    RateLimited,
+    /// GitHub refused the Hub. The Hub's own read of CI jobs says this of a limit too.
     Refused,
-    /// The Hub did not read GitHub for that time, or no longer keeps what it read.
+    /// The Hub did not read GitHub for that time, or no longer keeps what it read. Only the Hub's own read of CI jobs says this.
     Unread,
 }
 
@@ -456,6 +471,13 @@ impl Count {
         *self == Self::new(self.value, self.reasons.clone())
             && (self.value.is_some() || !self.reasons.is_empty())
     }
+}
+
+/// The `percent`th percentile of `sorted` values by nearest rank: one of them, that at least as many percent do not exceed.
+#[must_use]
+pub fn nearest_rank(sorted: &[i64], percent: usize) -> Option<i64> {
+    let rank = (sorted.len() * percent).div_ceil(100);
+    sorted.get(rank.checked_sub(1)?).copied()
 }
 
 /// One bucket of the current window.
@@ -564,7 +586,8 @@ impl Series {
     }
 
     /// As [`Self::build`], for any question about `period` up to `end`.
-    fn over(
+    #[must_use]
+    pub fn over(
         period: Period,
         end: DateTime<Utc>,
         metric: Metric,

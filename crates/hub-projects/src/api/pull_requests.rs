@@ -334,7 +334,7 @@ async fn lookup(
         return Err(map_pr_error(PrReadError::MergeQueue(error)));
     }
 
-    store::upsert_source(&PrSource {
+    let source = PrSource {
         project_id,
         installation_id,
         repository_id: item.repository_id,
@@ -344,9 +344,11 @@ async fn lookup(
         last_reconciled_at: None,
         degraded_reason: None,
         updated_at: now,
-    })
-    .await?;
-    store::upsert_pr(&item).await?;
+    };
+    // A Project that got another repository meanwhile has no place for it.
+    if store::upsert_source(&source, &identity).await? {
+        store::upsert_pr(&item).await?;
+    }
 
     let mut entry = store::find_by_repository_and_number(&item.repository, item.number)
         .await?

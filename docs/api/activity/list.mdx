@@ -9,7 +9,7 @@ Call `GET /api/v1/activities?target_type=firewall_rule&target_id=42` to see Acti
 
 ## What Orbit records
 
-The Hub audits HTTP API commands and recognized MCP tool calls under the same command name and caller identity. Each row includes the outcome, the most specific named target, its node when known, and the Operation ID when the call starts one. The `X-Orbit-Request-Id` response header carries the caller's non-nil UUID or a new UUID.
+The Hub audits HTTP API commands and recognized MCP tool calls under the same command name and caller identity. Each row includes the outcome, the most specific named target, its node when known, and the Operation ID when the call starts one. A row about a task also has a [`target`](#tasks). The `X-Orbit-Request-Id` response header carries the caller's non-nil UUID or a new UUID.
 
 Changes and failures are recorded, including calls refused at admission. Successful reads are sampled once per 60 seconds per command, caller address, and path. Successful `activity:list`, `activity:show` and [`node:firewall-access:show`](/api/node/firewall-access-show) calls are omitted. For the request fields retained in each row, see [activity:show](/api/activity/show).
 
@@ -20,7 +20,7 @@ If the Hub fails to read a request body it collects for Activity, it returns `40
 | Field | Behavior |
 | --- | --- |
 | `since` | Include rows at or after this time. Use RFC 3339 with an offset or `Z`, or a date or date-time in UTC. |
-| `target_type` | Match `node`, `instance`, `process`, `route`, `project`, `operation`, `database_connection`, `database_server`, `websocket_app`, `schedule`, `tool`, or `firewall_rule`. |
+| `target_type` | Match `node`, `instance`, `process`, `route`, `project`, `task`, `cluster`, `operation`, `database_connection`, `database_server`, `websocket_app`, `schedule`, `tool`, or `firewall_rule`. |
 | `target_id` | Narrow `target_type` to one ID. With `target_type=node`, also match the row's `target_node`. This includes calls targeting a database server, database connection, schedule, or tool on that node. |
 | `caller_node` | Match the calling node's name. |
 | `command` | Match an exact command, such as `firewall-rule:destroy`. |
@@ -31,6 +31,16 @@ If the Hub fails to read a request body it collects for Activity, it returns `40
 Rows come newest first. Pass `limit` from 1 to 200 to change the default page size of 25. For the next page, send `meta.next_cursor` as `cursor`. A `null` cursor marks the last page.
 
 Open a row with [activity:show](/api/activity/show) to see its request ID, caller address, exit code, and properties.
+
+## Tasks
+
+People know a task by its identifier, so a row with `target_type` `task` also names it:
+
+```json
+{"target_type": "task", "target_id": "1684", "target": {"type": "task", "id": 1684, "name": "ABC-12", "title": "Name tasks by their identifier"}}
+```
+
+`name` is the Project's code and the task's number. `id` is the number that [task:show](/api/task/show) takes. The `name` is null, without a `title`, when the caller may not read the task, the task was deleted or has no number of its own, or the `tasks` extension is off. Rows about anything else have no `target`.
 
 ## Flow
 

@@ -656,6 +656,10 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         "insights/schedules" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
         // And the read of the database servers, which holds only those on the nodes that the caller reaches.
         "insights/databases" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
+        // And the read of pull requests over time, which holds only the repositories of the Projects that the caller reaches.
+        "insights/pull-requests" if matches!(*method, Method::GET | Method::HEAD) => {
+            Scope::Collection
+        }
         // And the two reads of CI jobs, which hold only the repositories of the Projects that the caller reaches.
         "ci/jobs" | "insights/ci" if matches!(*method, Method::GET | Method::HEAD) => {
             Scope::Collection
@@ -929,6 +933,12 @@ pub async fn reached_databases(
     let fleet = admit(state, caller, &Scope::Hub).await?.is_ok();
     let (servers, databases) = adb::database_servers(caller.node_id, fleet).await?;
     Ok((fleet, servers, databases))
+}
+
+/// The Projects that `caller` reaches ([`allows_project`]), and whether that is all of them.
+pub async fn reached_projects(state: &AppState, caller: &Caller) -> db::Result<(bool, Vec<i64>)> {
+    let fleet = admit(state, caller, &Scope::Hub).await?.is_ok();
+    Ok((fleet, adb::reach(caller.node_id, fleet).await?.projects))
 }
 
 /// Whether `caller` is the node `serving` or holds a grant to it.

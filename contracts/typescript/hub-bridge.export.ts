@@ -282,6 +282,10 @@ export const document = {
               },
               "description": "One phase of a whole action, as the node reported it."
             }
+          },
+          "target": {
+            "$ref": "#/components/schemas/TaskTarget",
+            "description": "Shown by `operation:show` when the Operation is about a task, and absent for every other."
           }
         },
         "description": "An Operation as the Hub shows it, with its redacted public input."
@@ -307,6 +311,39 @@ export const document = {
           "cancelled"
         ],
         "description": "Operation lifecycle status."
+      },
+      "TaskTarget": {
+        "type": "object",
+        "required": [
+          "type",
+          "id",
+          "name"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "task"
+            ],
+            "description": "The kind of target."
+          },
+          "id": {
+            "type": "integer",
+            "description": "The number that `task:show` takes."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task's identifier, its Project's code and its own number, such as `ABC-12`. Null when the task was deleted or has no number of its own, when the caller may not read it, or while the `tasks` extension is off."
+          },
+          "title": {
+            "type": "string",
+            "description": "The task's title. Absent when `name` is null."
+          }
+        },
+        "description": "A task that an Operation or an Activity record is about."
       }
     }
   }

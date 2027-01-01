@@ -1,6 +1,7 @@
 //! What the extensions tell the Hub's Dashboard read (`GET /api/v1/insights/dashboard`), each about its own records. Metrics tells
 //! the reads of the requests to Routes, of the commands, of the runs of schedules and of the database servers
-//! (`GET /api/v1/insights/{routes,activity,schedules,databases}`) too.
+//! (`GET /api/v1/insights/{routes,activity,schedules,databases}`) too. Tasks tells the read of pull requests
+//! (`GET /api/v1/insights/pull-requests`) where the time of its own goes.
 //!
 //! The Hub resolves once what the caller reaches and asks every source the same [`Query`], so all of them have one time anchor
 //! and one scope. A source that has nothing to say answers with a [`Gap`]: never with a zero, and never with the text of an
@@ -15,7 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     Host,
-    dashboard::{Query, Reply, databases, routes, runs},
+    dashboard::{Query, Reply, Window, databases, routes, runs},
 };
 
 /// How many named items a list of the Dashboard has.
@@ -100,11 +101,13 @@ pub enum Gap {
     Unauthorized,
     /// The provider has no such site.
     SiteMissing,
-    /// The provider refused the request.
+    /// The provider refused the request, or GitHub the access to a repository.
     Refused,
     /// The provider cannot count in the buckets of the period, as they are too long for its hours, or begin at other times than
     /// its hours or days do. Distinct visitors of smaller buckets do not add up to those of a larger one.
     UnsupportedGranularity,
+    /// GitHub's rate limit pauses the reads of a repository.
+    RateLimited,
 }
 
 /// A record that an item of the Dashboard is about.
@@ -338,4 +341,52 @@ pub trait TaskItemsSource: Send + Sync + 'static {
         window: Range<DateTime<Utc>>,
         limit: usize,
     ) -> BoxFuture<'a, Result<Items, Gap>>;
+}
+
+/// Where the time of the pull requests that tasks published went, of those merged in one window: medians in milliseconds by nearest
+/// rank, as `task-insights` has them. None without a merged one whose times are recorded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PullRequestWaits {
+    /// From the first publication to the latest time that it was ready for review.
+    pub review: Option<i64>,
+    /// From then to the latest admission to the merge queue.
+    pub ready_to_enqueue: Option<i64>,
+    /// From then to the merge.
+    pub queue: Option<i64>,
+}
+
+/// A name that a repository had on GitHub, as `owner/name`. Another repository can have it at other times.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryName {
+    /// In any case, as GitHub takes it.
+    pub name: String,
+    /// When it took the name over from another one. None when no other is known to have had it before.
+    pub from: Option<DateTime<Utc>>,
+    /// When another one took it over.
+    pub until: Option<DateTime<Utc>>,
+}
+
+/// A connected repository whose pull requests count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedRepository {
+    /// The Project that has it.
+    pub project: i64,
+    /// Since when. What was merged before does not count.
+    pub since: DateTime<Utc>,
+    /// Every name that it had. A Project can have had another repository, whose pull requests do not count.
+    pub names: Vec<RepositoryName>,
+}
+
+/// Tasks' part of the read of pull requests over time.
+pub trait PullRequestWaitsSource: Send + Sync + 'static {
+    /// The waits of the top-level tasks merged in each of `windows`, whose pull requests are in `repositories`.
+    ///
+    /// # Errors
+    /// A [`Gap`] when Tasks is off or cannot be read.
+    fn waits<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        repositories: &'a [ConnectedRepository],
+        windows: [Window; 2],
+    ) -> BoxFuture<'a, Result<[PullRequestWaits; 2], Gap>>;
 }

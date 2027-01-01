@@ -1,9 +1,14 @@
 //! Typed calls to extensions registered by the Hub binary.
 
+use chrono::{DateTime, Utc};
 use orbit_extension::{DatabaseCredentialTarget, Registry};
+use orbit_hub_shared_operations::{TaskTarget, TaskTargetKind};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, LazyLock, OnceLock};
 use tokio::sync::watch;
+
+use crate::access::{Caller, Scope};
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
 static EMPTY: LazyLock<Registry> = LazyLock::new(Registry::new);
@@ -40,6 +45,38 @@ pub async fn registered_panel(
         }
     }
     Ok(None)
+}
+
+/// The tasks that records are about, each with the time of its record, as `caller` may see them: with the identifier and title that
+/// the enabled extension gives them, all in one query. Without the Hub access that reading a task needs, none has a name.
+/// Neither has one that is gone, also when a later task got its ID.
+pub async fn task_targets(
+    state: &crate::AppState,
+    caller: &Caller,
+    records: &[(i64, DateTime<Utc>)],
+) -> crate::api::ApiResult<Vec<TaskTarget>> {
+    let mut names = HashMap::new();
+    if !records.is_empty()
+        && crate::access::admit(state, caller, &Scope::Hub)
+            .await?
+            .is_ok()
+    {
+        let ids: Vec<i64> = records.iter().map(|(id, _)| *id).collect();
+        let enabled = crate::db::extensions::enabled().await?;
+        for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+            names.extend(extension.task_names(&ids).await?);
+        }
+    }
+    let target = |(id, at): &(i64, DateTime<Utc>)| {
+        let named = names.get(id).filter(|task| task.created_at <= *at);
+        TaskTarget {
+            kind: TaskTargetKind::Task,
+            id: *id,
+            name: named.map(|task| task.identifier.clone()),
+            title: named.map(|task| task.title.clone()),
+        }
+    };
+    Ok(records.iter().map(target).collect())
 }
 
 /// Dispatches database credential invalidations after the SQLite write has committed.

@@ -44,8 +44,12 @@ pub struct Target {
     pub kind: String,
     /// The ID that the record's own read takes. A node has the one it keeps under any name, and several nodes have `*`.
     pub id: Value,
-    /// What it is called now. None when it is gone or has no name here.
+    /// What it is called now. None when it is gone or has no name here. A task is named by its extension, for those who may
+    /// read it ([`crate::extensions::task_targets`]).
     pub name: Option<String>,
+    /// The title of a task that has a name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// One row of the Operation list: the record without its input and result, which can be large (a `database.read`
@@ -476,6 +480,14 @@ pub async fn list(f: &Filter<'_>, order: &Order, limit: usize) -> Result<Vec<Lis
     }
 }
 
+/// The ID of the task that Operation `id` is about, if it is about one.
+pub async fn task(id: Uuid) -> Result<Option<i64>> {
+    sql("SELECT CAST(target_id AS INTEGER) FROM operations WHERE id = ?1 AND target_type = 'task'")?
+        .bind(id.to_string())
+        .scalar::<i64>()
+        .await
+}
+
 /// How many Operations match `f`, up to [`MOST_COUNTED`], and whether there are more.
 pub async fn total(f: &Filter<'_>) -> Result<(usize, bool)> {
     let (mut search, mut index, mut lanes) = path(f, f.window.is_some() || f.status.is_some())?;
@@ -515,6 +527,7 @@ fn listed(r: &Row) -> Result<Listed> {
                 kind,
                 id: number.map_or_else(|| json!(target), |id| json!(id)),
                 name: r.try_get(9)?,
+                title: None,
             },
             step: r.try_get(10)?,
             error: r.try_get(11)?,
