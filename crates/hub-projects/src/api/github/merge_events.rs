@@ -29,6 +29,7 @@ struct Delivery {
     action: Option<String>,
     #[serde(rename = "ref")]
     reference: Option<String>,
+    before: Option<String>,
     after: Option<String>,
     #[serde(default)]
     deleted: bool,
@@ -68,6 +69,10 @@ struct Changes {
 #[derive(Deserialize)]
 struct RepositoryName {
     full_name: String,
+    default_branch: Option<String>,
+    /// A number in a `push` delivery, and a date in any other.
+    #[serde(default)]
+    pushed_at: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -365,7 +370,14 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
                 .strip_prefix("refs/heads/")
                 .filter(|branch| !branch.is_empty())?
                 .to_owned(),
+            default_branch: delivery.repository.default_branch,
+            // All zeros for a new branch, which left no commit behind.
+            before: delivery
+                .before
+                .filter(|commit| commit.bytes().any(|digit| digit != b'0'))
+                .and_then(|commit| Commit::parse(&commit)),
             head: Commit::parse(&delivery.after?)?,
+            pushed_at: delivery.repository.pushed_at.as_i64(),
         }),
         ("pull_request", Some("edited")) if delivery.changes.is_some_and(|c| c.base.is_some()) => {
             let pull = delivery.pull_request?;
@@ -650,9 +662,28 @@ mod tests {
     fn pushes_and_red_checks_are_read_for_conflicts_but_never_as_green() {
         let push = parse("push", json!({"ref": "refs/heads/main", "after": SHA}));
         assert!(
-            matches!(&push, Some(MergeEvent::Push { branch, head }) if branch == "main" && head.as_str() == SHA),
+            matches!(&push, Some(MergeEvent::Push { branch, default_branch: None, before: None, head, pushed_at: None }) if branch == "main" && head.as_str() == SHA),
             "{push:?}"
         );
+        // The commit it left, and GitHub's time of it. A new branch left none.
+        let before = "c".repeat(40);
+        for (left, known) in [(before.clone(), Some(before)), ("0".repeat(40), None)] {
+            let body = json!({"ref": "refs/heads/main", "before": left, "after": SHA,
+                "repository": {"full_name": "acme/shop", "default_branch": "trunk", "pushed_at": 1_800_000_000}});
+            let push = signal("push", serde_json::from_value(body).unwrap());
+            let Some(MergeEvent::Push {
+                before,
+                default_branch,
+                pushed_at,
+                ..
+            }) = push
+            else {
+                panic!("{push:?}")
+            };
+            assert_eq!(before.map(|before| before.as_str().to_owned()), known);
+            assert_eq!(pushed_at, Some(1_800_000_000));
+            assert_eq!(default_branch.as_deref(), Some("trunk"));
+        }
         for ignored in [
             json!({"ref": "refs/heads/main", "after": SHA, "deleted": true}),
             json!({"ref": "refs/tags/v1", "after": SHA}),

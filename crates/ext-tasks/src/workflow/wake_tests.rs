@@ -153,6 +153,11 @@ pub(super) struct ReviewScopes {
 #[derive(Default)]
 pub(crate) struct Fake {
     pub(crate) hub_access_checks: std::sync::atomic::AtomicUsize,
+    /// What the default Instance of each Project has committed. Without that its node never answers.
+    pub(crate) sources:
+        Mutex<std::collections::BTreeMap<i64, Option<orbit_proto::dependencies::Inventory>>>,
+    /// The Projects whose default Instance was asked for that, in order.
+    pub(crate) scans: Mutex<Vec<i64>>,
     pub(crate) power: Mutex<&'static str>,
     /// An `instance.sleep` still runs: the power reads awake until it ends, and nothing reaches the task instance.
     sleeping: Mutex<bool>,
@@ -763,7 +768,7 @@ impl Host for Fake {
         &self,
         project: i64,
     ) -> BoxFuture<'_, HostResult<GitHubContentsAccess>> {
-        unreachable!("github_contents_access")
+        Box::pin(async { Err(Refusal::conflict("source.protected", "It is private.")) })
     }
 
     fn github_runner_registration<'a>(
@@ -909,9 +914,18 @@ impl Host for Fake {
 
     fn instance_named<'a>(
         &'a self,
-        _project: i64,
+        project: i64,
         _name: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<InstanceFacts>>> {
+        if self.sources.lock().unwrap().contains_key(&project) {
+            return Box::pin(async move {
+                let facts = self.instance(project).await?;
+                Ok(facts.map(|facts| InstanceFacts {
+                    project_id: project,
+                    ..facts
+                }))
+            });
+        }
         let placed = self.placed.lock().unwrap();
         let copy = placed.as_ref().and_then(|placed| placed.copy.clone());
         Box::pin(async move { Ok(copy) })
@@ -947,7 +961,23 @@ impl Host for Fake {
         instance: &'a InstanceFacts,
         branch: &'a str,
     ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
-        unreachable!("committed_dependencies")
+        self.scans.lock().unwrap().push(instance.project_id);
+        let committed = self
+            .sources
+            .lock()
+            .unwrap()
+            .get(&instance.project_id)
+            .cloned();
+        Box::pin(async move {
+            match committed {
+                Some(Some(inventory)) => Ok(inventory),
+                Some(None) => std::future::pending().await,
+                None => Err(Refusal::conflict(
+                    "dependencies.checkout_unusable",
+                    "No checkout.",
+                )),
+            }
+        })
     }
 
     /// No relay environment is current: `task:list` rows read Hub state without one.
