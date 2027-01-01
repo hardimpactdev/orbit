@@ -2,6 +2,7 @@
 
 mod core_bus;
 mod core_bus_orders;
+mod core_bus_receipts;
 mod core_encrypted_columns;
 mod core_laravel_upgrade;
 mod core_listener_history;

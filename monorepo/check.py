@@ -1367,6 +1367,9 @@ AGENT_BUS_PROOF_SUITES = {
         "an_order_first_seen_over_nats_does_not_run_again_over_the_bus",
         "a_lost_reply_to_node_remove_tears_nothing_down",
         "node_remove_ends_the_agent_only_after_its_receipt_is_stored",
+        "a_receipt_whose_confirmation_was_lost_is_offered_again_without_its_order",
+        "only_the_hubs_confirmation_of_a_receipt_ends_the_agent",
+        "no_receipt_is_offered_once_nobody_serves_the_orders",
         "no_parameter_reaches_a_log_an_error_or_the_journal"),
     "hub_calls": bus_suite(
         "hub_calls", "every_valid_call_reaches_its_handler_over_the_bus",

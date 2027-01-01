@@ -5,6 +5,7 @@
 //! recognized, so an order that waits on one transport and goes out on the other could run twice.
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use orbit_proto::ActionResult;
 use uuid::Uuid;
 
 use super::{Result, sql};
@@ -85,6 +86,7 @@ pub struct Unfinished {
 
 /// Notes, before the pinned order `id` goes out over the bus, that `node` may begin it until `until`. `secrets`: its
 /// parameters may be secret. Answers whether they are now, or were when it was sent before: the node may answer for either.
+/// An order that has its receipt ([`store_receipt`]) ended, and stays so.
 ///
 /// # Errors
 /// The records cannot be written, or the order is not pinned. Nothing may be sent then.
@@ -96,7 +98,8 @@ pub async fn begin(
     secrets: bool,
 ) -> Result<bool> {
     let held = sql("UPDATE order_transports
-         SET unfinished_until = max(coalesce(unfinished_until, 0), ?3), secrets = max(secrets, ?4), kind = ?5
+         SET unfinished_until = CASE WHEN receipt IS NULL THEN max(coalesce(unfinished_until, 0), ?3) END,
+             secrets = max(secrets, ?4), kind = CASE WHEN receipt IS NULL THEN ?5 ELSE kind END
          WHERE order_id = ?1 AND node = (SELECT id FROM nodes WHERE name = ?2) AND transport = 'bus' RETURNING secrets")?
     .bind(id)
     .bind(node)
@@ -164,6 +167,63 @@ pub async fn ended(id: &str, node: &str, until: Option<i64>) -> Result<()> {
     .bind(until)
     .statement()
     .await?;
+    Ok(())
+}
+
+/// Stores `result` as the receipt of the order `id` that `node` got over the bus as a `kind`, which ended with it. The first one
+/// counts for good, and the same one may come again. Answers whether the records have it now: not for an order that `node` never
+/// got so, nor for one that has another receipt, and nothing changes then.
+///
+/// # Errors
+/// The records cannot be written. They are as before then.
+pub async fn store_receipt(
+    id: &str,
+    node: &str,
+    kind: &str,
+    result: &ActionResult,
+) -> Result<bool> {
+    let receipt = serde_json::to_string(result)
+        .map_err(|_| laravel::Error::msg(format!("the receipt of order {id} is no JSON")))?;
+    let stored = sql("UPDATE order_transports SET receipt = ?3, unfinished_until = NULL
+         WHERE order_id = ?1 AND node = (SELECT id FROM nodes WHERE name = ?2) AND transport = 'bus' AND kind = ?4
+             AND (receipt IS NULL OR receipt = ?3)")?
+    .bind(id)
+    .bind(node)
+    .bind(receipt)
+    .bind(kind)
+    .update()
+    .await?;
+    Ok(stored > 0)
+}
+
+/// The receipt of the order `id` of `node`, if [`store_receipt`] has stored one.
+///
+/// # Errors
+/// The records cannot be read.
+pub async fn receipt(id: &str, node: &str) -> Result<Option<ActionResult>> {
+    let receipt = sql("SELECT receipt FROM order_transports
+         WHERE order_id = ?1 AND node = (SELECT id FROM nodes WHERE name = ?2) AND receipt IS NOT NULL")?
+    .bind(id)
+    .bind(node)
+    .scalar::<String>()
+    .await?;
+    // The parser's own words may quote it.
+    let read = |receipt: String| {
+        serde_json::from_str(&receipt)
+            .map_err(|_| laravel::Error::msg(format!("the receipt of order {id} is malformed")))
+    };
+    receipt.map(read).transpose()
+}
+
+/// Notes that every order with a receipt ended. Only a Hub from before the receipts can have noted otherwise, when it sent one
+/// again.
+///
+/// # Errors
+/// The records cannot be written.
+pub async fn settle_receipts() -> Result<()> {
+    sql("UPDATE order_transports SET unfinished_until = NULL WHERE unfinished_until IS NOT NULL AND receipt IS NOT NULL")?
+        .statement()
+        .await?;
     Ok(())
 }
 
@@ -378,7 +438,7 @@ mod tests {
         for statement in [
             "DROP TABLE order_transports",
             "ALTER TABLE operations DROP COLUMN orders_pinned",
-            "DELETE FROM migrations WHERE migration = '2026_12_28_990000_order_transports'",
+            "DELETE FROM migrations WHERE migration IN ('2026_12_28_990000_order_transports', '2027_01_01_120000_order_receipts')",
         ] {
             sql(statement).unwrap().statement().await.unwrap();
         }
@@ -458,6 +518,76 @@ mod tests {
         assert_eq!(unfinished_on("n1", now).await.unwrap(), 0);
         assert!(begin(&id, "n1", "ping", now, false).await.unwrap());
         assert_eq!(unfinished_on("n1", now).await.unwrap(), 1);
+    }
+
+    /// The first receipt of an order that its node got over the bus counts, and the order is over from then on.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_receipt_is_stored_once_and_ends_its_order_for_good(_app: laravel::Application) {
+        const REMOVE: &str = orbit_proto::action::NODE_REMOVE;
+        node("n1").await;
+        node("n2").await;
+        let now = Utc::now();
+        let [id, nats, ping, unsent] = [order().await, order().await, order().await, order().await];
+        for (id, transport) in [
+            (&id, ON_BUS),
+            (&nats, ON_NATS),
+            (&ping, ON_BUS),
+            (&unsent, ON_BUS),
+        ] {
+            pin(id, "n1", transport).await.unwrap();
+        }
+        begin(&id, "n1", REMOVE, now, true).await.unwrap();
+        begin(&ping, "n1", "ping", now, false).await.unwrap();
+        let result = |output: &str| ActionResult::success(Uuid::nil(), json!({"unit": output}));
+        let (first, other) = (result("first"), result("other"));
+        let store = async |id: &str, node: &str, result: &ActionResult| {
+            store_receipt(id, node, REMOVE, result).await.unwrap()
+        };
+        for (id, node) in [
+            (&nats, "n1"),
+            (&ping, "n1"),
+            (&unsent, "n1"),
+            (&id, "n2"),
+            (&id, "x"),
+        ] {
+            assert!(!store(id, node, &first).await, "{id} {node}");
+            assert_eq!(receipt(id, node).await.unwrap(), None);
+        }
+        assert_eq!(unfinished_on("n1", now).await.unwrap(), 2);
+
+        assert!(store(&id, "n1", &first).await);
+        for (again, same) in [(&other, false), (&first, true), (&other, false)] {
+            assert_eq!(store(&id, "n1", again).await, same);
+            assert_eq!(receipt(&id, "n1").await.unwrap().as_ref(), Some(&first));
+        }
+        assert_eq!(receipt(&id, "n2").await.unwrap(), None);
+        // Sent again, also as something else, it stays what it was.
+        for kind in [REMOVE, "ping"] {
+            assert!(begin(&id, "n1", kind, now, false).await.unwrap());
+            let orders = unfinished(now).await.unwrap();
+            assert!(matches!(&*orders, [order] if order.id == ping));
+        }
+        assert_eq!(sent(&id, "n1").await.unwrap().kind.as_deref(), Some(REMOVE));
+
+        // The Hub before the receipts sent it once more.
+        sql("UPDATE order_transports SET unfinished_until = ?1")
+            .unwrap()
+            .bind(now.timestamp())
+            .statement()
+            .await
+            .unwrap();
+        settle_receipts().await.unwrap();
+        let orders = unfinished(now).await.unwrap();
+        assert!(orders.iter().all(|order| order.id != id), "{orders:?}");
+        assert!(orders.iter().any(|order| order.id == ping), "{orders:?}");
+
+        sql("UPDATE order_transports SET receipt = '\"synthetic-hunter2\"'")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        let error = receipt(&id, "n1").await.unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("synthetic-hunter2"));
     }
 
     #[laravel::test(app = crate::testing::testing)]

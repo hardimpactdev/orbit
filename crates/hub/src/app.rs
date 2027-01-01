@@ -767,6 +767,7 @@ fn with_access_hooks(mut state: AppState) -> AppState {
 pub(crate) fn answer_over_bus(state: &AppState, egress: orbit_hub_core::egress::BusRequests) {
     presence::answer_nodes(state);
     operations::progress::answer_nodes(state);
+    orbit_hub_core::bus_orders::answer_nodes(state);
     crate::conn_relay::answer_inventory(state);
     crate::conn_relay::answer_chats(state);
     egress.answer_nodes(&state.asks);

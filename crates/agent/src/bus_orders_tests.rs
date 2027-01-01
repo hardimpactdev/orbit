@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use orbit_bus::Bus;
@@ -29,26 +29,23 @@ struct Platform {
     ran: Arc<Mutex<Vec<(String, Value)>>>,
     /// The id of each settled order, whether it ran for it, and whether its caller heard.
     settled: Arc<Mutex<Vec<(String, bool, bool)>>>,
-    /// What the Hub stored, and whether it stores anything now.
+    /// What the Hub stored, what it does with the next receipt, and how many it was asked to store.
     receipts: Arc<Mutex<Vec<Receipt>>>,
-    stores: Arc<AtomicBool>,
+    hub: Arc<Mutex<Stores>>,
+    offered: Arc<AtomicUsize>,
+    /// How many orders were given up as their receipt was not confirmed.
+    unconfirmed: Arc<AtomicUsize>,
     /// For each `node.remove` that was settled, whether the Hub had its receipt.
     torn_down: Arc<Mutex<Vec<bool>>>,
 }
 
-/// The node hands a receipt to the Hub in a call, and only the Hub's answer confirms it.
-struct ToHub(Client);
-
-impl ReceiptSink for ToHub {
-    async fn publish_receipt(&self, receipt: &Receipt) -> bool {
-        let body = serde_json::to_vec(receipt).unwrap();
-        let limit = Duration::from_millis(500);
-        self.0.call(&receipts(), body.into(), limit).await.is_ok()
-    }
-}
-
-fn receipts() -> String {
-    fleet::to_hub("receipt", NODE)
+/// What the Hub does with a receipt.
+#[derive(Clone)]
+enum Stores {
+    Confirmed,
+    /// It stores it, and its answer never arrives.
+    Unheard,
+    Refused(Refusal),
 }
 
 struct Claim {
@@ -71,13 +68,39 @@ impl Platform {
             ran: Arc::default(),
             settled: Arc::default(),
             receipts: Arc::default(),
-            stores: Arc::new(AtomicBool::new(true)),
+            hub: Arc::new(Mutex::new(Stores::Confirmed)),
+            offered: Arc::default(),
+            unconfirmed: Arc::default(),
             torn_down: Arc::default(),
         }
     }
 
     fn ran(&self) -> usize {
         self.ran.lock().unwrap().len()
+    }
+
+    fn hub(&self, stores: Stores) {
+        *self.hub.lock().unwrap() = stores;
+    }
+
+    fn refuses(&self, code: &str) {
+        self.hub(Stores::Refused(Refusal::new(code, SECRET)));
+    }
+
+    fn offered(&self) -> usize {
+        self.offered.load(Ordering::SeqCst)
+    }
+
+    fn torn_down(&self) -> Vec<bool> {
+        self.torn_down.lock().unwrap().clone()
+    }
+
+    /// The agent ends once, and not again a while later.
+    async fn ends_once(&self) {
+        eventually("the agent ends", || !self.torn_down().is_empty()).await;
+        tokio::time::sleep(PARTING + Duration::from_millis(500)).await;
+        assert_eq!(self.torn_down(), [true], "the Hub had the receipt");
+        assert_eq!(self.ran(), 1);
     }
 }
 
@@ -120,6 +143,10 @@ impl OrderHandler for Platform {
         (ActionResult::success(request.id, output), None)
     }
 
+    async fn on_receipt_failed(&self, _: Option<()>) {
+        self.unconfirmed.fetch_add(1, Ordering::SeqCst);
+    }
+
     async fn on_settled(
         &self,
         order: &Order,
@@ -145,7 +172,8 @@ struct World {
     hub: Client,
     _receipts: Serving,
     node: Client,
-    _serving: Serving,
+    orders: Arc<BusOrders<Platform, BusReceipts>>,
+    serving: Option<Serving>,
     seal: Arc<SealKey>,
     journal: tempfile::TempDir,
 }
@@ -161,11 +189,11 @@ impl World {
         let (hub, stored) = hub(&fleet, &bus, platform).await;
         let journal = tempfile::tempdir().unwrap();
         let node = fleet.node(&bus).await;
-        let serving = orders(&fleet, journal.path(), platform, &node)
-            .serve(&node)
-            .await;
+        let orders = orders(&fleet, journal.path(), platform, &node);
+        let serving = orders.serve(&node).await;
         Self {
-            _serving: serving.unwrap(),
+            orders,
+            serving: Some(serving.unwrap()),
             _receipts: stored,
             seal: Arc::new(SealKey::generate()),
             fleet,
@@ -178,13 +206,14 @@ impl World {
 
     /// The agent starts again, as `platform`: only its disk is left of the run before.
     async fn restart(self, platform: &Platform) -> Self {
-        self.node.close().await;
+        self.node.clone().close().await;
         let node = self.fleet.node(&self.bus).await;
         let orders = orders(&self.fleet, self.journal.path(), platform, &node);
         let serving = orders.serve(&node).await.unwrap();
         Self {
             node,
-            _serving: serving,
+            orders,
+            serving: Some(serving),
             ..self
         }
     }
@@ -217,20 +246,25 @@ impl World {
     }
 }
 
-/// The Hub on `bus`, where it stores the node's receipts while `platform` says so.
+/// The Hub on `bus`, which does with the node's receipts as `platform` says.
 async fn hub(fleet: &Fleet, bus: &Bus, platform: &Platform) -> (Client, Serving) {
     let hub = fleet.hub(bus).await;
-    let (stored, stores) = (Arc::clone(&platform.receipts), Arc::clone(&platform.stores));
-    let subject = receipts();
+    let platform = platform.clone();
+    let subject = fleet::to_hub(ask::RECEIPT, NODE);
     let serving = hub.serve_calls(&subject, move |request| {
-        let receipt = serde_json::from_slice(&request.payload).unwrap();
-        let answer = if stores.load(Ordering::SeqCst) {
-            stored.lock().unwrap().push(receipt);
-            Ok(Bytes::new())
-        } else {
-            Err(Refusal::new("hub.not_ready", "not now"))
-        };
-        async move { answer }
+        platform.offered.fetch_add(1, Ordering::SeqCst);
+        let does = platform.hub.lock().unwrap().clone();
+        if !matches!(does, Stores::Refused(_)) {
+            let receipt = serde_json::from_slice(&request.payload).unwrap();
+            platform.receipts.lock().unwrap().push(receipt);
+        }
+        async move {
+            match does {
+                Stores::Confirmed => Ok(Bytes::new()),
+                Stores::Unheard => std::future::pending().await,
+                Stores::Refused(refusal) => Err(refusal),
+            }
+        }
     });
     let serving = serving.await.unwrap();
     (hub, serving)
@@ -241,13 +275,13 @@ fn orders(
     journal: &Path,
     platform: &Platform,
     node: &Client,
-) -> Arc<BusOrders<Platform, ToHub>> {
+) -> Arc<BusOrders<Platform, BusReceipts>> {
     BusOrders::new(
         NODE,
         HubKey::new(Some(public(&fleet.hub_key))),
         Journal::open(journal).unwrap(),
         platform.clone(),
-        ToHub(node.clone()),
+        BusReceipts::new(node.clone(), NODE),
     )
 }
 
@@ -326,9 +360,12 @@ async fn an_order_that_does_not_count_is_refused_and_leaves_no_journal_entry() {
         HubKey::default(),
         Journal::open(world.journal.path()).unwrap(),
         platform.clone(),
-        ToHub(world.node.clone()),
+        BusReceipts::new(world.node.clone(), NODE),
     );
-    let refusal = unpinned.answer(&signed).await.unwrap_err();
+    let refusal = unpinned
+        .answer(&signed, CancellationToken::new())
+        .await
+        .unwrap_err();
     assert_eq!(refusal.code, ORDER_UNAVAILABLE);
     assert_eq!((entries(world.journal.path()), platform.ran()), (0, 0));
 
@@ -424,7 +461,11 @@ async fn a_lost_reply_to_node_remove_tears_nothing_down() {
         platform.gate.add_permits(1);
         let journal = Journal::open(world.journal.path()).unwrap();
         let result = || journal.get(id).unwrap().and_then(|entry| entry.result);
-        eventually("it ended", || result().is_some()).await;
+        eventually("its receipt is not confirmed", || {
+            platform.unconfirmed.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        assert!(result().unwrap().ok);
         tokio::time::sleep(PARTING + Duration::from_millis(500)).await;
         assert_eq!(
             platform.settled.lock().unwrap().clone(),
@@ -434,52 +475,167 @@ async fn a_lost_reply_to_node_remove_tears_nothing_down() {
 
         assert!(platform.receipts.lock().unwrap().is_empty());
 
+        // Only the agent's next run finds the Hub again.
+        world.node.clone().close().await;
         (world.hub, world._receipts) = hub(&world.fleet, &world.bus, &platform).await;
         let world = world.restart(&platform).await;
         assert_eq!(world.call(signed).await.unwrap(), result().unwrap());
         assert_eq!(platform.ran(), 1);
-        eventually("the agent ends", || {
-            !platform.torn_down.lock().unwrap().is_empty()
-        })
-        .await;
-        assert_eq!(*platform.torn_down.lock().unwrap(), [true]);
+        platform.ends_once().await;
         let receipts = platform.receipts.lock().unwrap().clone();
         assert_eq!(receipts.len(), 1);
         assert_eq!(Some(&receipts[0].result), result().as_ref());
     }
 }
 
-/// The calls get through, and yet the agent stays until the Hub stored the receipt, also for calls that come together.
+/// The calls get through, and yet the agent stays until the Hub stored the receipt. Then it ends once, also for calls that come
+/// together and while it offers the receipt by itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn node_remove_ends_the_agent_only_after_its_receipt_is_stored() {
     let platform = Platform::new(1);
-    platform.stores.store(false, Ordering::SeqCst);
+    platform.refuses("hub.not_ready");
     let world = World::new(&platform).await;
     let signed = world.sign(&an_order("op.node.remove.0", action::NODE_REMOVE));
     for _ in 0..2 {
         assert_eq!(world.refused(signed.clone()).await, ORDER_UNAVAILABLE);
     }
     tokio::time::sleep(PARTING + Duration::from_millis(500)).await;
-    assert!(platform.torn_down.lock().unwrap().is_empty());
+    assert!(platform.torn_down().is_empty());
     assert_eq!((platform.ran(), entries(world.journal.path())), (1, 1));
+    assert_eq!(world.orders.last().again.len(), 1, "for both calls");
 
-    platform.stores.store(true, Ordering::SeqCst);
+    platform.hub(Stores::Confirmed);
     let (one, two) = tokio::join!(world.call(signed.clone()), world.call(signed.clone()));
     let one = one.unwrap();
     assert_eq!(one.output, json!({"done": "op.node.remove.0"}));
     assert_eq!(one, two.unwrap());
-    eventually("both are settled", || {
-        platform.torn_down.lock().unwrap().len() == 2
-    })
-    .await;
-    assert_eq!(*platform.torn_down.lock().unwrap(), [true, true]);
-    assert_eq!(platform.ran(), 1);
+    platform.ends_once().await;
+    assert!(world.orders.last().again.is_empty());
 
     // Every other order leaves the agent its journal, and needs no receipt.
     let ping = world.sign(&an_order("op.ping.0", action::PING));
-    platform.stores.store(false, Ordering::SeqCst);
+    platform.refuses("hub.not_ready");
     platform.gate.add_permits(1);
+    let offered = platform.offered();
     assert!(world.call(ping).await.unwrap().ok);
+    assert_eq!(platform.offered(), offered);
+}
+
+/// The Hub stored the receipt, and the node never heard so. The Hub needs nothing more from it, so it does not send the order again.
+/// The agent offers the same receipt by itself, and ends once that is confirmed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_receipt_whose_confirmation_was_lost_is_offered_again_without_its_order() {
+    let platform = Platform::new(1);
+    platform.hub(Stores::Unheard);
+    let world = World::new(&platform).await;
+    let signed = world.sign(&an_order("op.node.remove.0", action::NODE_REMOVE));
+    assert_eq!(world.refused(signed.clone()).await, ORDER_UNAVAILABLE);
+    assert!(platform.torn_down().is_empty());
+    let first = platform.receipts.lock().unwrap()[0].clone();
+
+    platform.hub(Stores::Confirmed);
+    platform.ends_once().await;
+    let receipts = platform.receipts.lock().unwrap().clone();
+    assert!(receipts.len() > 1 && receipts.iter().all(|receipt| *receipt == first));
+    assert_eq!(platform.settled.lock().unwrap().len(), 1);
+    assert!(world.orders.last().again.is_empty());
+
+    // An order that still comes finds its result, and asks nobody.
+    assert_eq!(world.call(signed).await.unwrap(), first.result);
+    assert_eq!(platform.offered(), receipts.len());
+    platform.ends_once().await;
+}
+
+/// Nothing but the Hub's own word that it stored the receipt counts, however final a refusal sounds: a node whose key changes is a
+/// stranger for a moment. On one thread, so that the log has all of it.
+#[tokio::test]
+async fn only_the_hubs_confirmation_of_a_receipt_ends_the_agent() {
+    let (log, _logging) = logs();
+    let platform = Platform::new(1);
+    let mut world = World::new(&platform).await;
+    let id = "op.node.remove.0";
+    let signed = world.sign(&an_order(id, action::NODE_REMOVE));
+    let receipts = BusReceipts::new(world.node.clone(), NODE);
+    let receipt = |output: Value| Receipt {
+        order: id.into(),
+        result: ActionResult::success(uuid::Uuid::nil(), output),
+    };
+    let small = receipt(json!({"note": SECRET}));
+    for code in [
+        "hub.node_unknown",
+        "hub.failed",
+        "hub.not_ready",
+        ask::DENIED,
+        ask::INVALID,
+        code::REVOKED,
+        code::UNKNOWN_PRINCIPAL,
+        code::HUB_OFFLINE,
+        code::SHUTDOWN,
+        code::TIMEOUT,
+        SECRET,
+    ] {
+        platform.refuses(code);
+        assert!(!receipts.publish_receipt(&small).await, "{code}");
+        assert_eq!(
+            world.refused(signed.clone()).await,
+            ORDER_UNAVAILABLE,
+            "{code}"
+        );
+    }
+    // Everything from here on would be stored, if it arrived. So the agent itself must not offer it meanwhile.
+    drop(world.serving.take());
+    eventually("nobody offers it", || world.orders.last().again.is_empty()).await;
+    platform.hub(Stores::Confirmed);
+    let large = receipt(json!(SECRET.repeat(MAX_PAYLOAD / SECRET.len() + 1)));
+    assert!(!receipts.publish_receipt(&large).await);
+    platform.hub(Stores::Unheard);
+    assert!(!receipts.publish_receipt(&small).await, "no answer in time");
+    platform.hub(Stores::Confirmed);
+    world.hub.clone().close().await;
+    assert!(!receipts.publish_receipt(&small).await, "the Hub is away");
+    let address = world.bus.address;
+    world.bus.stop().await;
+    assert!(!receipts.publish_receipt(&small).await, "the bus is away");
+    world.node.clone().close().await;
+    assert!(!receipts.publish_receipt(&small).await, "the agent left");
+
+    assert!(platform.torn_down().is_empty());
+    assert_eq!(platform.ran(), 1);
+    let kept = Journal::open(world.journal.path()).unwrap().get(id);
+    assert!(kept.unwrap().unwrap().result.unwrap().ok);
+    let logged = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+    assert!(logged.contains("the Hub did not confirm a receipt") && logged.contains(code::REVOKED));
+    assert!(!logged.contains(SECRET));
+
+    world.bus = world.fleet.bus("one", address).await;
+    (world.hub, world._receipts) = hub(&world.fleet, &world.bus, &platform).await;
+    let world = world.restart(&platform).await;
+    assert!(world.call(signed).await.unwrap().ok);
+    platform.ends_once().await;
+}
+
+/// Whoever stops serving the orders stops the offers too. The next run of the agent takes up the order from the journal.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_receipt_is_offered_once_nobody_serves_the_orders() {
+    let platform = Platform::new(1);
+    platform.refuses("hub.not_ready");
+    let mut world = World::new(&platform).await;
+    let signed = world.sign(&an_order("op.node.remove.0", action::NODE_REMOVE));
+    assert_eq!(world.refused(signed.clone()).await, ORDER_UNAVAILABLE);
+    eventually("it is offered again", || platform.offered() > 1).await;
+    drop(world.serving.take());
+    eventually("nobody offers it", || world.orders.last().again.is_empty()).await;
+    let offered = platform.offered();
+    platform.hub(Stores::Confirmed);
+    tokio::time::sleep(RECEIPT_AGAIN * 10).await;
+    assert_eq!(
+        (platform.offered(), platform.torn_down()),
+        (offered, vec![])
+    );
+
+    let world = world.restart(&platform).await;
+    assert!(world.call(signed).await.unwrap().ok);
+    platform.ends_once().await;
 }
 
 /// Both halves together: [`crate::bus`] takes the connection to another bus while an order runs. The orders are served there

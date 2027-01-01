@@ -14,13 +14,16 @@
 //!
 //! A `node.remove` that worked ends the agent and deletes its journal, the only other copy of the result. Nothing in a call says
 //! that its answer reached the Hub: the bus passes it on, and may be gone by then. So the result goes to a [`ReceiptSink`]
-//! first, and the agent ends only once that confirmed it. Until then the order is unavailable, and the Hub sends it again.
+//! first ([`BusReceipts`]), and the agent ends only once that confirmed it. Until then the order is unavailable. The Hub may send it
+//! again, or never do so, as when it has the receipt and only its answer was lost. So the agent also offers the receipt again by
+//! itself ([`BusOrders::confirm_later`]). Whoever gets it confirmed first ends the agent, once.
 //!
 //! An order's parameters are in it in the clear, and may be secret. Nothing here logs one or puts one into a refusal.
 //!
 //! No shipped agent serves this yet: NATS brings the fleet's orders.
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_nats::jetstream::AckKind;
@@ -29,10 +32,13 @@ use orbit_bus_client::client::Serving;
 use orbit_bus_client::proto::{MAX_PAYLOAD, Refusal, code, fleet, order};
 use orbit_bus_client::{Client, Error};
 use orbit_proto::jetstream::{ACK_WAIT, Acknowledge};
-use orbit_proto::{ActionResult, ORDER_UNAVAILABLE, Order, Receipt, is_order_id};
+use orbit_proto::{
+    ActionResult, ORDER_UNAVAILABLE, Order, Receipt, ask, is_action_code, is_order_id,
+};
 use serde_json::Value;
 use tokio::sync::{Semaphore, oneshot};
 use tokio_util::bytes::Bytes;
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::journal::{Journal, Recall, perform};
@@ -43,13 +49,54 @@ use crate::orders::{
 
 /// How often a call looks whether the order it joined still runs. The order may have come over NATS, so only its claim tells.
 const JOIN_POLL: Duration = Duration::from_millis(250);
-/// How long the last receipt of an agent may take to be confirmed, before the order is left for its next call.
-const RECEIPT_WAIT: Duration = Duration::from_secs(10);
+/// How long the last receipt of an agent may take to be confirmed, before it is left for the next time.
+const RECEIPT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+/// The first and the longest pause before the agent offers that receipt again by itself.
+const RECEIPT_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1000 });
+const RECEIPT_AGAIN_MAX: Duration = Duration::from_secs(60);
 /// How long an agent whose last receipt is confirmed stays for its answer to leave, so that the Hub need not look for the
 /// receipt. Nothing depends on it.
 const PARTING: Duration = Duration::from_secs(1);
 /// The refusal of a result that fits no message of the bus. The Hub would only ask for it again.
 const ANSWER_TOO_LARGE: &str = "order.answer_too_large";
+
+/// Stores receipts with the Hub over the message bus ([`ask::RECEIPT`]), as the node that `client` is there.
+#[derive(Clone)]
+pub struct BusReceipts {
+    client: Client,
+    subject: String,
+}
+
+impl BusReceipts {
+    /// The receipts of `node`, its identity (`nodes.id`).
+    #[must_use]
+    pub fn new(client: Client, node: &str) -> Self {
+        let subject = fleet::to_hub(ask::RECEIPT, node);
+        Self { client, subject }
+    }
+}
+
+impl ReceiptSink for BusReceipts {
+    /// True only when the Hub itself said that it stored the receipt. A node that the bus or the Hub does not know may be one that
+    /// is to come back: its key or its identity changes, and the Hub has no receipt.
+    async fn publish_receipt(&self, receipt: &Receipt) -> bool {
+        let Ok(body) = serde_json::to_vec(receipt) else {
+            return false;
+        };
+        let stored = self.client.call(&self.subject, body.into(), RECEIPT_WAIT);
+        let Err(error) = stored.await else {
+            return true;
+        };
+        // The other end can say anything.
+        let why = match error.code() {
+            Some(code) if is_action_code(code) => code,
+            Some(_) => "refused",
+            None => "no answer",
+        };
+        tracing::warn!(id = %receipt.order, %why, "the Hub did not confirm a receipt");
+        false
+    }
+}
 
 /// Checks the orders for one node and carries them out.
 pub struct BusOrders<H, R> {
@@ -61,6 +108,16 @@ pub struct BusOrders<H, R> {
     receipts: R,
     /// Bounds the actions that run at once. Those that came over NATS have a bound of their own.
     slots: Semaphore,
+    last: Mutex<Last>,
+}
+
+/// The orders that end the agent.
+#[derive(Default)]
+struct Last {
+    /// Those whose receipt is offered again ([`BusOrders::confirm_later`]), each with what ends that.
+    again: HashMap<String, CancellationToken>,
+    /// Those whose receipt is confirmed. Each ends the agent once. Only who holds the order's claim looks here or adds one.
+    confirmed: HashSet<String>,
 }
 
 /// An order that counts, with its parameters read.
@@ -110,36 +167,47 @@ impl<H: OrderHandler, R: ReceiptSink + 'static> BusOrders<H, R> {
             handler,
             receipts,
             slots: Semaphore::new(ORDER_SLOTS),
+            last: Mutex::default(),
         })
     }
 
-    /// Answers the node's orders on `client` until the answer is dropped, on every connection that the client makes.
+    /// Answers the node's orders on `client` until the answer is dropped, on every connection that the client makes. Until then it
+    /// also offers a receipt again that was not confirmed.
     ///
     /// # Errors
     /// The bus refused it, or the client ended.
     pub async fn serve(self: &Arc<Self>, client: &Client) -> Result<Serving, Error> {
         let orders = Arc::clone(self);
         let subject = fleet::to_node(&self.node, fleet::ORDER);
+        let over = CancellationToken::new();
+        // The client drops the handler, and this with it, once nobody serves the orders any more.
+        let guard = over.clone().drop_guard();
         client
             .serve_calls(&subject, move |request| {
-                let orders = Arc::clone(&orders);
-                async move { orders.answer(&request.payload).await }
+                let _ = &guard;
+                let (orders, over) = (Arc::clone(&orders), over.clone());
+                async move { orders.answer(&request.payload, over).await }
             })
             .await
     }
 
-    /// The result of the order in `signed`, once it has one. Dropping the future leaves an action that began alone.
+    /// The result of the order in `signed`, once it has one. Dropping the future leaves an action that began alone. `over` is
+    /// cancelled once nobody serves the orders any more.
     ///
     /// # Errors
     /// The order does not count, or [`ORDER_UNAVAILABLE`] when it has no result now and may be sent again.
-    async fn answer(self: &Arc<Self>, signed: &[u8]) -> Result<Bytes, Refusal> {
+    async fn answer(
+        self: &Arc<Self>,
+        signed: &[u8],
+        over: CancellationToken,
+    ) -> Result<Bytes, Refusal> {
         let checked = self.check(signed).inspect_err(|refusal| {
             tracing::warn!(%refusal, "an order from the message bus was refused");
         })?;
         let (answers, answer) = oneshot::channel();
         // A task of its own: this future ends with the call, and the action must not. It also holds the order's claim, which
         // must stay for as long as the action runs.
-        tokio::spawn(Arc::clone(self).carry_out(checked, answers));
+        tokio::spawn(Arc::clone(self).carry_out(checked, answers, over));
         let result = answer
             .await
             .unwrap_or_else(|_| Err(unavailable("the order ended without a result")))?;
@@ -189,11 +257,100 @@ impl<H: OrderHandler, R: ReceiptSink + 'static> BusOrders<H, R> {
             .unwrap_or(false)
     }
 
+    fn last(&self) -> std::sync::MutexGuard<'_, Last> {
+        self.last.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes that the receipt of the order `id` is confirmed, so nobody offers it again. The caller holds the order's claim, and ends
+    /// the agent.
+    fn note_confirmed(&self, id: &str) {
+        let mut last = self.last();
+        last.confirmed.insert(id.to_owned());
+        if let Some(again) = last.again.remove(id) {
+            again.cancel();
+        }
+    }
+
+    /// Offers the receipt of `order` to the Hub again until it is confirmed, and ends the agent then. Nothing of the order runs
+    /// again, and the Hub need not send it again. It goes on until `over` is cancelled, and only once for each order.
+    fn confirm_later(self: &Arc<Self>, order: Order, over: &CancellationToken) {
+        let stop = over.child_token();
+        {
+            let mut last = self.last();
+            let runs = last
+                .again
+                .get(&order.id)
+                .is_some_and(|stop| !stop.is_cancelled());
+            if runs || over.is_cancelled() {
+                return;
+            }
+            last.again.insert(order.id.clone(), stop.clone());
+        }
+        let orders = Arc::clone(self);
+        tokio::spawn(async move {
+            let confirmed = stop
+                .run_until_cancelled(orders.offer(&order))
+                .await
+                .flatten();
+            // From here on nothing stops it: the agent ends, which may well end `over` first.
+            if let Some((claim, result)) = confirmed {
+                orders.note_confirmed(&order.id);
+                orders
+                    .handler
+                    .on_settled(&order, &result, false, false, None)
+                    .await;
+                drop(claim);
+            }
+            stop.cancel();
+            // Another one may have begun for the order since this one was stopped.
+            let mut last = orders.last();
+            if last
+                .again
+                .get(&order.id)
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                last.again.remove(&order.id);
+            }
+        });
+    }
+
+    /// Offers the result of `order` in the journal until the receipt is confirmed. Answers with that and with the order's claim;
+    /// none when there is nothing to do any more.
+    async fn offer(&self, order: &Order) -> Option<(H::Claim, ActionResult)> {
+        let mut pause = RECEIPT_AGAIN;
+        loop {
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(RECEIPT_AGAIN_MAX);
+            // Another call for the order has it, or the agent is about to restart.
+            let Ok(claim) = self.handler.claim(&order.id) else {
+                continue;
+            };
+            if self.last().confirmed.contains(&order.id) {
+                return None;
+            }
+            let entry = match self.journal.get(&order.id) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::error!(%error, id = %order.id, "the journal cannot be read");
+                    continue;
+                }
+            };
+            let result = entry
+                .filter(|entry| entry.kind == order.kind)
+                .and_then(|entry| entry.result)
+                .filter(|result| should_stop_self(&order.kind, result))?;
+            if self.confirmed(&order.id, &result).await {
+                return Some((claim, result));
+            }
+        }
+    }
+
     /// Runs the order, or finds its result, and gives it to whoever waits for `answers`.
     async fn carry_out(
         self: Arc<Self>,
         Checked { order, params }: Checked,
         answers: oneshot::Sender<Result<ActionResult, Refusal>>,
+        over: CancellationToken,
     ) {
         let (id, kind) = (&*order.id, &*order.kind);
         let mut joined = false;
@@ -258,14 +415,20 @@ impl<H: OrderHandler, R: ReceiptSink + 'static> BusOrders<H, R> {
             }
         };
         if should_stop_self(kind, &result) {
-            // The claim stays, so that no other call for the order ends the agent meanwhile.
+            // The claim stays, so that nobody else ends the agent for the order meanwhile.
+            if self.last().confirmed.contains(id) {
+                let _ = answers.send(Ok(result));
+                return;
+            }
             if !self.confirmed(id, &result).await {
-                tracing::warn!(%id, %kind, "receipt not confirmed; the agent stays, and the journal answers the order again");
+                tracing::warn!(%id, %kind, "receipt not confirmed; the agent stays, and offers it again");
                 drop(claim);
                 self.handler.on_receipt_failed(after).await;
                 let _ = answers.send(Err(unavailable("the receipt is not stored yet")));
+                self.confirm_later(order, &over);
                 return;
             }
+            self.note_confirmed(id);
             let told = answers.send(Ok(result.clone())).is_ok();
             tokio::time::sleep(PARTING).await;
             self.handler

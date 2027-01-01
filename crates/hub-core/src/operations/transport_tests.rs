@@ -13,7 +13,7 @@ use orbit_bus_client::Client;
 use orbit_bus_client::client::Serving;
 use orbit_bus_proto::{Refusal, code, fleet, order};
 use orbit_proto::rpc::{self, Call as _, CancelOrder, CancelOrderReply};
-use orbit_proto::{ActionResult, action};
+use orbit_proto::{ActionResult, action, ask};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -718,6 +718,337 @@ async fn an_order_outlives_its_calls(app: Application) {
     assert_eq!(n1.orders.cancelled.load(Ordering::SeqCst), 0);
 }
 
+const REMOVE: &str = action::NODE_REMOVE;
+
+/// What a node does once the Hub said that it stored the receipt of a `node.remove`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaves {
+    /// It takes its time to answer the order.
+    Answering,
+    /// It is gone at once.
+    Silent,
+    /// Its connection stays, and no answer comes.
+    Hanging,
+}
+
+/// A node on the bus that removes itself. It stores the receipt as the agent does, and `true` comes once it answered the order.
+async fn removes_itself(
+    bus: &LiveBus,
+    state: &AppState,
+    node: &str,
+    leaves: Leaves,
+) -> (watch::Receiver<bool>, Client, Serving) {
+    let client = bus.join(state, node).await;
+    let (id, hub) = (
+        identity(node).await,
+        db::hub_key::signing_key().await.unwrap(),
+    );
+    let (answers, answered) = watch::channel(false);
+    let (agent, answers) = (client.clone(), Arc::new(answers));
+    let (orders, receipts) = (
+        fleet::to_node(&id, fleet::ORDER),
+        fleet::to_hub(ask::RECEIPT, &id),
+    );
+    let serving = client.serve_calls(&orders, move |request| {
+        let (agent, answers) = (agent.clone(), Arc::clone(&answers));
+        let (id, receipts) = (id.clone(), receipts.clone());
+        let hub = hub.verifying_key();
+        async move {
+            let now = Utc::now().timestamp();
+            let order = order::Order::verify(&request.payload, hub.as_bytes(), &id, now)?;
+            let receipt = receipt(&order.order_id, removed());
+            let stored = agent.call(&receipts, receipt.into(), LIMIT);
+            assert_eq!(stored.await.unwrap(), "null");
+            match leaves {
+                Leaves::Answering => tokio::time::sleep(Duration::from_millis(500)).await,
+                Leaves::Silent => agent.close().await,
+                Leaves::Hanging => {}
+            }
+            if leaves != Leaves::Answering {
+                std::future::pending::<()>().await;
+            }
+            answers.send_replace(true);
+            Ok(serde_json::to_vec(&removed()).unwrap().into())
+        }
+    });
+    let serving = serving.await.unwrap();
+    (answered, client, serving)
+}
+
+/// What a `node.remove` that worked says.
+fn removed() -> ActionResult {
+    ActionResult::success(
+        Uuid::from_u128(7),
+        json!({"unit": "orbit-agent", "note": SECRET}),
+    )
+}
+
+fn receipt(order: &str, result: ActionResult) -> Vec<u8> {
+    let order = order.to_owned();
+    serde_json::to_vec(&orbit_proto::Receipt { order, result }).unwrap()
+}
+
+/// The first `node.remove` of a new Operation on `node`.
+async fn new_removal(node: &str) -> String {
+    let op = record(node, kind::NODE_REMOVE, json!({})).await.unwrap();
+    first_order_id(op.id, REMOVE)
+}
+
+async fn remove(state: &AppState, node: &str, id: &str) -> JobResult {
+    let params = json!({"password": SECRET});
+    send_order(state, node, REMOVE, params, id.to_owned()).await
+}
+
+/// A `node.remove` ends when its receipt is stored. As long as the node may still answer, the Hub gives it a moment, so that it knows
+/// that before anybody takes its credentials away. One that left or hangs holds nothing up.
+#[laravel::test(app = app)]
+async fn a_removal_ends_with_its_receipt_once_the_node_could_hear_that(app: Application) {
+    let state = &(*crate::testing::state(&app).await).clone();
+    bus_orders::answer_nodes(state);
+    let bus = live_bus(state).await;
+    let removals = [Leaves::Answering, Leaves::Silent, Leaves::Hanging].map(async |leaves| {
+        let name = format!("{leaves:?}").to_lowercase();
+        node(state, &name, &format!("10.44.0.3{}", leaves as u8)).await;
+        let (answered, _client, _serving) = removes_itself(&bus, state, &name, leaves).await;
+        let id = new_removal(&name).await;
+        let sends = async {
+            let ended = within("the removal", remove(state, &name, &id)).await;
+            (ended, tokio::time::Instant::now())
+        };
+        let stores = async {
+            within("the receipt", async {
+                while db::order_transports::receipt(&id, &name)
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            tokio::time::Instant::now()
+        };
+        let ((ended, at), stored) = tokio::join!(sends, stores);
+        assert_eq!(ended.unwrap(), removed().output, "{leaves:?}");
+        assert_eq!(unfinished(&name).await, 0);
+        assert_eq!(*answered.borrow(), leaves == Leaves::Answering);
+        (leaves, at - stored)
+    });
+    for (leaves, took) in futures::future::join_all(removals).await {
+        let patience = Duration::from_millis(1900);
+        assert_eq!(
+            took >= patience,
+            leaves == Leaves::Hanging,
+            "{leaves:?}: {took:?}"
+        );
+        assert!(took < Duration::from_secs(6), "{leaves:?}: {took:?}");
+    }
+    assert!(over_nats(state).is_empty());
+}
+
+/// The Hub starts again, and nobody is there but its records: neither transport has the node, and nobody runs the bus.
+#[laravel::test(app = app)]
+async fn after_a_restart_the_records_alone_answer_for_an_order_with_a_receipt(app: Application) {
+    let state = &(*crate::testing::state(&app).await).clone();
+    bus_orders::answer_nodes(state);
+    node(state, "n1", "10.44.0.22").await;
+    let id = new_removal("n1").await;
+    let bus = db::order_transports::pin(&id, "n1", Some(Transport::Bus));
+    assert_eq!(bus.await.unwrap(), Transport::Bus);
+    let until = Utc::now() + Duration::from_secs(300);
+    let held = db::order_transports::begin(&id, "n1", REMOVE, until, true);
+    assert!(held.await.unwrap());
+    assert_eq!(unfinished("n1").await, 1);
+    let stored = state
+        .asks
+        .test_ask(ask::RECEIPT, "n1", receipt(&id, removed()));
+    stored.await.unwrap();
+
+    let hub = &AppState {
+        presence: Presence::default(),
+        bus_link: Arc::new(bus_link::Link::default()),
+        locks: Default::default(),
+        operation_runs: Default::default(),
+        ..state.clone()
+    };
+    assert_eq!(hub.presence.transport("n1"), None);
+    assert!(!hub.bus_link.connected());
+    let call = CancelOrder {
+        id: id.clone(),
+        kind: REMOVE.into(),
+    };
+    let link = &hub.bus_link;
+    let answers = async {
+        assert_eq!(remove(hub, "n1", &id).await.unwrap(), removed().output);
+        assert_eq!(
+            unfinished("n1").await,
+            0,
+            "sending it again changes nothing"
+        );
+        let recalled = recall_order_journal(hub, "n1", REMOVE, &id, LIMIT).await;
+        assert_eq!(recalled.unwrap(), removed());
+        let waited = wait_order_receipt(hub, "n1", &id, LIMIT).await;
+        assert_eq!(waited.unwrap(), removed());
+        let cancelled = cancel_order(hub, "n1", &call, LIMIT, LIMIT).await;
+        assert_eq!(cancelled.unwrap(), CancelOrderReply::Finished);
+        let give_up = tokio::time::Instant::now() + LIMIT;
+        let stopped = bus_orders::stop(link, "n1", &call, LIMIT, give_up).await;
+        assert_eq!(stopped.unwrap(), bus_orders::Stopped::Ended);
+    };
+    let soon = Duration::from_secs(5);
+    tokio::time::timeout(soon, answers)
+        .await
+        .expect("nobody is asked");
+    assert_eq!(unfinished("n1").await, 0);
+
+    // A Hub from before the receipts sent it again in between.
+    db::sql("UPDATE order_transports SET unfinished_until = ?1")
+        .unwrap()
+        .bind(until.timestamp())
+        .statement()
+        .await
+        .unwrap();
+    assert_eq!(unfinished("n1").await, 1);
+    tokio::select! {
+        () = bus_orders::settle(hub) => {}
+        () = settles("n1", 0) => {}
+    }
+    assert!(over_nats(hub).is_empty());
+}
+
+/// A receipt that the records cannot take is not confirmed and wakes nobody. The node offers it again.
+#[laravel::test(app = app)]
+async fn a_receipt_that_cannot_be_written_confirms_and_ends_nothing(app: Application) {
+    let state = &(*crate::testing::state(&app).await).clone();
+    bus_orders::answer_nodes(state);
+    let bus = live_bus(state).await;
+    node(state, "n1", "10.44.0.22").await;
+    let n1 = join(&bus, state, "n1").await;
+    n1.orders.held.send_replace(true);
+    let id = new_removal("n1").await;
+    let mut sends = Box::pin(remove(state, "n1", &id));
+    tokio::select! {
+        ended = &mut sends => panic!("{ended:?}"),
+        () = until("the order", || !n1.orders.ran().is_empty()) => {}
+    }
+    let mut news = state.bus_link.receipts();
+    news.borrow_and_update();
+    let statement = async |text| db::sql(text).unwrap().statement().await.unwrap();
+    statement(
+        "CREATE TRIGGER full BEFORE UPDATE ON order_transports WHEN NEW.receipt IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'synthetic: the disk is full'); END",
+    )
+    .await;
+    let offer = async || {
+        let offered = state
+            .asks
+            .test_ask(ask::RECEIPT, "n1", receipt(&id, removed()));
+        offered.await.map_err(|refusal| {
+            assert!(!format!("{refusal:?}").contains("synthetic"), "{refusal}");
+            refusal.code
+        })
+    };
+    for _ in 0..2 {
+        assert_eq!(offer().await.unwrap_err(), crate::asks::FAILED);
+    }
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut sends).await;
+    assert!(early.is_err(), "{early:?}");
+    assert!(!news.has_changed().unwrap());
+    assert_eq!(
+        db::order_transports::receipt(&id, "n1").await.unwrap(),
+        None
+    );
+    assert_eq!(unfinished("n1").await, 1);
+
+    statement("DROP TRIGGER full").await;
+    offer().await.unwrap();
+    assert!(news.has_changed().unwrap());
+    let ended = within("the removal", sends).await;
+    assert_eq!(ended.unwrap(), removed().output);
+    assert_eq!(unfinished("n1").await, 0);
+}
+
+/// A node stores only the first receipt of an order that it got over the bus and that ends its agent. It learns nothing about any other
+/// order, and nothing repeats what it sent.
+#[laravel::test(app = app)]
+async fn a_receipt_counts_only_from_the_node_that_got_the_order_to_leave(app: Application) {
+    let state = &(*crate::testing::state(&app).await).clone();
+    bus_orders::answer_nodes(state);
+    for (name, address) in [("n1", "10.44.0.22"), ("n2", "10.44.0.23")] {
+        node(state, name, address).await;
+    }
+    let sent = async |id: String, kind: &str, transport: Transport| {
+        let pinned = db::order_transports::pin(&id, "n1", Some(transport)).await;
+        if pinned.unwrap() == Transport::Bus {
+            let until = Utc::now() + Duration::from_secs(300);
+            let begun = db::order_transports::begin(&id, "n1", kind, until, true).await;
+            begun.unwrap();
+        }
+        id
+    };
+    let id = sent(new_removal("n1").await, REMOVE, Transport::Bus).await;
+    let on_nats = sent(new_removal("n1").await, REMOVE, Transport::Nats).await;
+    let ping = sent(new_order("n1").await, action::PING, Transport::Bus).await;
+    let unknown = new_removal("n1").await;
+    let records = async || {
+        let rows = db::sql(
+            "SELECT json_group_array(json_array(order_id, kind, unfinished_until, receipt)) FROM order_transports",
+        );
+        rows.unwrap().scalar::<String>().await.unwrap().unwrap()
+    };
+    let offer = async |node: &str, payload: Vec<u8>| {
+        let offered = state.asks.test_ask(ask::RECEIPT, node, payload).await;
+        offered.map(drop).map_err(|refusal| {
+            assert!(!format!("{refusal:?}").contains(SECRET), "{refusal}");
+            (refusal.code, refusal.message)
+        })
+    };
+    let code = |offered: Result<(), (String, String)>| offered.unwrap_err().0;
+    let failed = ActionResult::failure(Uuid::nil(), JobError::coded("node.busy", SECRET));
+    let other = ActionResult::success(Uuid::nil(), json!({"note": SECRET}));
+
+    let before = records().await;
+    let mut news = state.bus_link.receipts();
+    news.borrow_and_update();
+    for malformed in [
+        SECRET.as_bytes().to_vec(),
+        format!("{{\"order\": \"{id}\", \"result\": \"{SECRET}\"}}").into(),
+        receipt(&format!("../{SECRET}"), removed()),
+        receipt("", removed()),
+    ] {
+        assert_eq!(code(offer("n1", malformed).await), ask::INVALID);
+    }
+    let nobodys = offer("n1", receipt(&unknown, removed())).await;
+    assert_eq!(nobodys.as_ref().unwrap_err().0, ask::DENIED);
+    for (node, order, result) in [
+        ("n2", &id, removed()),
+        ("n1", &on_nats, removed()),
+        ("n1", &ping, removed()),
+        ("n1", &id, failed.clone()),
+    ] {
+        let denied = offer(node, receipt(order, result)).await;
+        assert_eq!(denied, nobodys, "it says no more than for an unknown one");
+    }
+    assert_eq!(records().await, before);
+    assert!(!news.has_changed().unwrap());
+
+    offer("n1", receipt(&id, removed())).await.unwrap();
+    let after = records().await;
+    assert_ne!(after, before);
+    offer("n1", receipt(&id, removed())).await.unwrap();
+    for result in [other, failed] {
+        assert_eq!(code(offer("n1", receipt(&id, result)).await), ask::DENIED);
+    }
+    assert_eq!(
+        code(offer("n2", receipt(&id, removed())).await),
+        ask::DENIED
+    );
+    assert_eq!(records().await, after);
+    let stored = db::order_transports::receipt(&id, "n1").await;
+    assert_eq!(stored.unwrap(), Some(removed()));
+    assert_eq!(unfinished("n1").await, 1, "the ping");
+}
+
 /// Whatever goes wrong with an order, neither the log nor the error shows what it holds, even when the node says it back.
 /// The log is the whole process's, so the test runs again as the only one of a process of its own.
 #[laravel::test(app = app)]
@@ -850,8 +1181,40 @@ async fn no_log_or_error_shows_an_orders_parameters(app: Application) {
         assert_eq!(error.message(), "node.busy: an update is in progress");
     }
 
+    // Nor does a receipt, whether it is stored, refused or cannot be written or read.
+    bus_orders::answer_nodes(state);
+    let id = new_removal("n1").await;
+    let pinned = db::order_transports::pin(&id, "n1", Some(Transport::Bus)).await;
+    pinned.unwrap();
+    let begun = db::order_transports::begin(&id, "n1", REMOVE, Utc::now(), true).await;
+    begun.unwrap();
+    for (prepare, code) in [
+        (
+            "CREATE TRIGGER full BEFORE UPDATE ON order_transports BEGIN SELECT RAISE(ABORT, 'no'); END",
+            Some(crate::asks::FAILED),
+        ),
+        ("DROP TRIGGER full", None),
+        (
+            "UPDATE order_transports SET receipt = '\"synthetic-hunter2\"' WHERE receipt IS NOT NULL",
+            Some(ask::DENIED),
+        ),
+    ] {
+        db::sql(prepare).unwrap().statement().await.unwrap();
+        let offered = state
+            .asks
+            .test_ask(ask::RECEIPT, "n1", receipt(&id, removed()));
+        let refused = offered.await.err().map(|refusal| refusal.code);
+        assert_eq!(refused.as_deref(), code, "{prepare}");
+    }
+    let short = Duration::from_millis(300);
+    let unread = wait_order_receipt(state, "n1", &id, short).await;
+    assert!(!format!("{:?}", unread.unwrap_err()).contains(SECRET));
+
     let log = std::fs::read_to_string(&path).unwrap();
     assert!(log.contains("the order has no answer yet"), "{log}");
+    assert!(
+        log.contains("a node's request failed") && log.contains("whether an order has a receipt")
+    );
     assert!(!log.contains(SECRET));
     assert!(log.contains("operation finished"));
     for words in said {

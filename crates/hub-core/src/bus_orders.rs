@@ -10,21 +10,30 @@
 //! The records know each order that may still run ([`db::order_transports::unfinished`]), whether or not somebody waits for it.
 //! [`settle`] asks the nodes about those that nobody waits for any more.
 //!
+//! A `node.remove` that worked ends the agent, and its journal goes with it. So the node first stores the result here
+//! ([`answer_nodes`]), and ends only once the Hub said that it has it. From then on the records answer for that order, whether or not
+//! the node can ([`Stored`]).
+//!
 //! Orders can hold passwords. Nothing here logs one, or puts one into an error. An error repeats the code with which a node
 //! refused, and what a failed action said only for an order that held no secret ([`secrets`]).
 
+use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
 use chrono::{DateTime, Utc};
 use orbit_bus_client::Error;
 use orbit_bus_proto::{code, fleet, order};
-use orbit_proto::{ActionError, ActionResult, is_action_code, rpc};
+use orbit_proto::{
+    ActionError, ActionResult, Receipt, action, ask, is_action_code, is_order_id, rpc,
+};
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 use zeroize::{Zeroize as _, Zeroizing};
 
+use crate::asks::{self, Failure, Refusal};
 use crate::bus::jittered_backoff;
 use crate::bus_link::Link;
 use crate::node_id::NodeId;
@@ -52,6 +61,9 @@ const SKEW: i64 = 60;
 const SETTLE_AGAIN: Duration = Duration::from_secs(30);
 /// How long it leaves the records alone in between, whatever happens.
 const SETTLE_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
+/// How long the answer to an order may still take once its receipt is stored. It comes after the node heard that, so then the node
+/// does not need its credentials any more, which whoever waits for the order may take away.
+const PARTING: Duration = Duration::from_secs(2);
 /// The Hub is not connected to the bus.
 const AWAY: &str = "bus.unavailable";
 
@@ -120,7 +132,7 @@ pub async fn sign(
     params: &Value,
     expires_at: DateTime<Utc>,
 ) -> Result<Signed, JobError> {
-    if !orbit_proto::is_order_id(&id) {
+    if !is_order_id(&id) {
         return Err(JobError::coded(
             "order.invalid",
             "the order's id is malformed",
@@ -212,6 +224,94 @@ fn unanswered(node: &str, wait: Duration, why: &str) -> ActionError {
     )
 }
 
+/// Takes the receipts of the nodes' orders from now on ([`ask::RECEIPT`]). The node hears that one is stored only after it is, and
+/// whoever waits for it does so too.
+///
+/// A receipt that is not for an order of the node that ends its agent is refused like one of an order that nobody knows.
+pub fn answer_nodes(state: &AppState) {
+    let link = Arc::clone(&state.bus_link);
+    state.asks.on(ask::RECEIPT, move |node, payload: Bytes| {
+        let link = Arc::clone(&link);
+        async move {
+            let Receipt { order, result } = asks::read(&payload)?;
+            if !is_order_id(&order) {
+                let refusal = Refusal::new(ask::INVALID, "the order's id is malformed");
+                return Err(Failure::from(refusal));
+            }
+            // The node may leave at any moment. What was stored by then must still wake whoever waits for it.
+            let stores = laravel::task::spawn(async move {
+                let kind = action::NODE_REMOVE;
+                let stored = result.ok
+                    && db::order_transports::store_receipt(&order, &node, kind, &result).await?;
+                if stored {
+                    link.receipt_stored();
+                }
+                Ok::<_, laravel::Error>(stored)
+            });
+            let ended = |_| Failure::Failed("storing a receipt did not end".into());
+            if stores.await.map_err(ended)?? {
+                return Ok(());
+            }
+            Err(Refusal::new(ask::DENIED, "the node has no order for such a receipt").into())
+        }
+    });
+}
+
+/// The receipt that `node` stored of the order `id`, if it does.
+struct Stored<'a> {
+    id: &'a str,
+    node: &'a str,
+    /// Changes with every receipt that is stored. It is there before the records are read, so none is missed.
+    news: watch::Receiver<u64>,
+}
+
+impl<'a> Stored<'a> {
+    fn of(link: &Link, id: &'a str, node: &'a str) -> Self {
+        let news = link.receipts();
+        Self { id, node, news }
+    }
+
+    /// The receipt, if it is stored by now.
+    async fn now(&mut self) -> Option<ActionResult> {
+        self.news.borrow_and_update();
+        match db::order_transports::receipt(self.id, self.node).await {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                tracing::warn!(order = %self.id, node = %self.node, %error, "cannot read whether an order has a receipt");
+                // Nobody has looked, then.
+                self.news.mark_changed();
+                None
+            }
+        }
+    }
+
+    /// The receipt, once one is stored after [`Self::now`] looked.
+    async fn comes(&mut self) -> ActionResult {
+        loop {
+            // The link has the other end, and outlives this.
+            let _ = self.news.changed().await;
+            if let Some(result) = self.now().await {
+                return result;
+            }
+            if self.news.has_changed().unwrap_or(false) {
+                tokio::time::sleep(RETRY).await;
+            }
+        }
+    }
+
+    /// What `work` comes to, unless the receipt is stored before or meanwhile.
+    async fn or<T>(&mut self, work: impl Future<Output = T>) -> ControlFlow<ActionResult, T> {
+        if let Some(result) = self.now().await {
+            return ControlFlow::Break(result);
+        }
+        tokio::select! {
+            biased;
+            result = self.comes() => ControlFlow::Break(result),
+            done = work => ControlFlow::Continue(done),
+        }
+    }
+}
+
 /// A pause that doubles each time.
 struct Pause(Duration);
 
@@ -227,7 +327,7 @@ impl Pause {
 }
 
 /// Sends `order` to `node` and waits up to `wait` for its result. While somebody else holds `resend`, the order is not sent
-/// again: a cancellation that has no answer yet must not start what it is to stop.
+/// again: a cancellation that has no answer yet must not start what it is to stop. An order with a receipt is not sent at all.
 ///
 /// # Errors
 /// `operation.timed_out` when no answer came, also because the bus or the node was away the whole time, or the code with which
@@ -272,26 +372,45 @@ async fn deliver(
     wait: Duration,
     resend: &Mutex<()>,
 ) -> Result<ActionResult, ActionError> {
+    let mut stored = Stored::of(link, &order.id, node);
     let subject = subject(node, fleet::ORDER).await.map_err(db_err)?;
     let deadline = Instant::now() + wait;
     let mut pause = Pause::new();
     let mut why = AWAY.to_owned();
     loop {
-        drop(tokio::time::timeout_at(deadline, resend.lock()).await);
+        let turn = async { drop(tokio::time::timeout_at(deadline, resend.lock()).await) };
+        if let ControlFlow::Break(result) = stored.or(turn).await {
+            return Ok(result);
+        }
         let started = Instant::now();
         let left = deadline.saturating_duration_since(started);
         if left.is_zero() {
             return Err(unanswered(node, wait, &why));
         }
         let (limit, renew) = link.calls().next(left);
-        let call = link.call(&subject, order.bytes.clone(), limit);
-        let answer = match renew {
-            None => call.await,
-            Some(renew) => match tokio::time::timeout(renew, call).await {
-                Ok(answer) => answer,
-                Err(_) => continue,
-            },
+        let mut call = std::pin::pin!(link.call(&subject, order.bytes.clone(), limit));
+        let renewal = async {
+            match renew {
+                Some(renew) => tokio::time::sleep(renew).await,
+                None => std::future::pending().await,
+            }
         };
+        let answer = tokio::select! {
+            biased;
+            answer = &mut call => answer,
+            result = stored.comes() => {
+                // The node may not know yet that it is stored. Its answer says that it does. An end of the call says that no answer
+                // comes.
+                let _ = tokio::time::timeout(PARTING, call).await;
+                return Ok(result);
+            }
+            () = renewal => continue,
+        };
+        if answer.is_err()
+            && let Some(result) = stored.now().await
+        {
+            return Ok(result);
+        }
         match answer {
             Ok(answer) => {
                 return serde_json::from_slice(&answer).map_err(|_| {
@@ -308,7 +427,9 @@ async fn deliver(
                 if started.elapsed() > RETRY_MAX {
                     pause = Pause::new();
                 }
-                pause.wait(left).await;
+                if let ControlFlow::Break(result) = stored.or(pause.wait(left)).await {
+                    return Ok(result);
+                }
             }
             Err(error) if error.code() == Some(code::TIMEOUT) => {
                 return Err(unanswered(node, wait, code::TIMEOUT));
@@ -369,7 +490,7 @@ pub async fn call<C: rpc::Call>(
     }
 }
 
-/// Tells `node` to cancel `order`, as [`call`] does.
+/// Tells `node` to cancel `order`, as [`call`] does. One with a receipt is finished, whoever is still there to say so.
 ///
 /// # Errors
 /// As [`call`].
@@ -380,7 +501,11 @@ pub async fn cancel(
     wait: Duration,
     retry: Duration,
 ) -> Result<rpc::CancelOrderReply, String> {
-    let reply = call(link, node, order, wait, retry).await?;
+    let asked = call(link, node, order, wait, retry);
+    let reply = match Stored::of(link, &order.id, node).or(asked).await {
+        ControlFlow::Break(_) => return Ok(rpc::CancelOrderReply::Finished),
+        ControlFlow::Continue(reply) => reply?,
+    };
     if matches!(
         reply,
         rpc::CancelOrderReply::Fenced | rpc::CancelOrderReply::Finished
@@ -423,8 +548,15 @@ pub async fn stop(
         id: order.id.clone(),
         wait_seconds: OUTCOME_WAIT.as_secs() - 5,
     };
+    let mut stored = Stored::of(link, &order.id, node);
     loop {
-        match call(link, node, &outcome, OUTCOME_WAIT, left()).await? {
+        let asked = call(link, node, &outcome, OUTCOME_WAIT, left());
+        let reply = match stored.or(asked).await {
+            // Only an order that worked has one.
+            ControlFlow::Break(_) => return Ok(Stopped::Ended),
+            ControlFlow::Continue(reply) => reply?,
+        };
+        match reply {
             rpc::OrderOutcomeReply::Ended(result) => {
                 ended(&order.id, node, None).await;
                 return Ok(match result.error_code.as_deref() {
@@ -440,7 +572,7 @@ pub async fn stop(
     }
 }
 
-/// The result of the order `id` from the journal of `node`; none when it has none. A failure is
+/// The result of the order `id` from its receipt, or else from the journal of `node`; none when it has none. A failure is
 /// kept as [`send`] keeps it.
 ///
 /// # Errors
@@ -457,11 +589,17 @@ pub async fn recall(
         // The answer needs a moment to arrive.
         wait_seconds: wait.as_secs().saturating_sub(5),
     };
-    let rpc::OrderOutcomeReply::Ended(mut result) = call(link, node, &outcome, wait, retry).await?
-    else {
-        return Ok(None);
+    let asked = call(link, node, &outcome, wait, retry);
+    let mut result = match Stored::of(link, id, node).or(asked).await {
+        ControlFlow::Break(result) => result,
+        ControlFlow::Continue(reply) => {
+            let rpc::OrderOutcomeReply::Ended(result) = reply? else {
+                return Ok(None);
+            };
+            ended(id, node, None).await;
+            result
+        }
     };
-    ended(id, node, None).await;
     // Records that cannot be read say nothing about it.
     let sent = db::order_transports::sent(id, node)
         .await
@@ -489,6 +627,7 @@ pub async fn wait_receipt(
 ) -> Result<ActionResult, ActionError> {
     let deadline = Instant::now() + wait;
     let mut pause = Pause::new();
+    let mut receipts = link.receipts();
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -498,7 +637,10 @@ pub async fn wait_receipt(
         if let Ok(Some(result)) = recall(link, node, id, limit, Duration::ZERO).await {
             return Ok(result);
         }
-        pause.wait(left).await;
+        tokio::select! {
+            () = pause.wait(left) => {}
+            _ = receipts.changed() => {}
+        }
     }
 }
 
@@ -511,12 +653,15 @@ enum Settled {
 }
 
 /// Finds out what became of the orders that nobody waits for any more, as after a restart of the Hub or a job that gave up. Until
-/// their node says that they ended, the records count them as unfinished. Never ends.
+/// their node says that they ended, or its receipt did, the records count them as unfinished. Never ends.
 pub async fn settle(state: &AppState) {
     let link = &state.bus_link;
     let mut changes = state.presence.changes();
     loop {
         changes.borrow_and_update();
+        if let Err(error) = db::order_transports::settle_receipts().await {
+            tracing::warn!(%error, "cannot note that the orders with a receipt ended");
+        }
         let (unfinished, failed) = match db::order_transports::unfinished(Utc::now()).await {
             Ok(orders) => (orders, false),
             Err(error) => {
@@ -549,7 +694,12 @@ async fn ask(link: &Link, order: &db::order_transports::Unfinished) -> Settled {
         id: order.id.clone(),
         wait_seconds: OUTCOME_WAIT.as_secs() - 5,
     };
-    let outcome = call(link, &order.node, &outcome, OUTCOME_WAIT, Duration::ZERO).await;
+    let asked = call(link, &order.node, &outcome, OUTCOME_WAIT, Duration::ZERO);
+    let ControlFlow::Continue(outcome) = Stored::of(link, &order.id, &order.node).or(asked).await
+    else {
+        // The records know that already.
+        return Settled::Ended;
+    };
     let over = match outcome {
         Ok(rpc::OrderOutcomeReply::Running) => return Settled::Runs,
         // The agent restarted during the action, so nothing of it runs. Only its own job sends it again.
