@@ -1,21 +1,27 @@
 //! Agent panel requests: `panel_open` and the file, preview, database and MCP calls agents make.
 
+use conn_contract::source::{
+    DesktopPanelResponse, PanelGroupAnswer, PanelRequestFrame, PanelResponseFrame,
+};
 use conn_state::{PanelOwner, PanelSurface};
-use gpui_kit::{Context, Window};
+use gpui_kit::{App, Context, Entity, Window};
 
 use super::{ConnMacApp, PanelOrigin, PanelReply, agent_panel_tab};
+use crate::panels::addons::{PanelAddon, PanelAddonTool};
 
 impl ConnMacApp {
     /// Dispatches one agent panel request received on `conn-client`'s auto-resubscribed
-    /// `panels.requests` stream (`panel_open`, `database_query`, `mcp_connect`, `mcp_call`) and
-    /// replies via `panels.respond`.
+    /// `panels.requests` stream (`panel_open`, `database_query`, `mcp_connect`, `mcp_call`, and the
+    /// actions on open panels by id) and replies via `panels.respond`.
     ///
-    /// `origin` is the connection the request came from. It reaches only the panel whose owner
-    /// is that environment's `request.thread_id`, resolved when the request is handled: a
-    /// thread id another environment also holds is a different thread.
+    /// `origin` is the connection the request came from. The caller is that environment's
+    /// `request.thread_id`, resolved when the request is handled: a thread id another environment
+    /// also holds is a different thread. A request without an action by id reaches only the panel
+    /// of that thread; one with an action also the panels in windows, which are no thread's
+    /// ([`super::agent_windows`]).
     pub(crate) fn dispatch_agent_panel_request(
         &self,
-        request: conn_contract::source::DesktopPanelRequest,
+        request: PanelRequestFrame,
         origin: PanelOrigin,
         reply: PanelReply,
         cx: &mut Context<'_, Self>,
@@ -28,34 +34,49 @@ impl ConnMacApp {
         let admitted = crate::handover::try_admit_agent_call();
         let draining = admitted.is_none();
         let call = admitted.unwrap_or_default();
+        let PanelRequestFrame {
+            request,
+            group_action,
+        } = request;
         cx.spawn(async move |this, cx| {
             let _call = call;
             let thread = request.panel.thread_id.clone();
+            let owner = this
+                .read_with(cx, |app, _| app.request_owner(&origin, &thread))
+                .map_err(|_| "Conn window closed.".to_owned())
+                .and_then(|owner| owner);
+            if let Some(action) = group_action {
+                let request = request.panel;
+                let answer =
+                    Self::answer_group_action(this, &request, action, owner, draining, cx).await;
+                let (error, group_answer) = match answer {
+                    Ok(PanelGroupAnswer::UnknownId) => (
+                        Some("This Mac has nothing open with that id.".to_owned()),
+                        Some(PanelGroupAnswer::UnknownId),
+                    ),
+                    Ok(answer) => (None, Some(answer)),
+                    Err(error) => (Some(error), None),
+                };
+                let response = plain_response(request.request_id, device_name, error);
+                reply
+                    .send(PanelResponseFrame {
+                        response,
+                        group_answer,
+                    })
+                    .await;
+                return;
+            }
             let owner = if draining {
                 Err(conn_panel_browser::agent_calls::DRAINING_MESSAGE.to_owned())
             } else {
-                this.read_with(cx, |app, _| app.request_owner(&origin, &thread))
-                    .map_err(|_| "Conn window closed.".to_owned())
-                    .and_then(|owner| owner)
+                owner
             };
             let owner = match owner {
                 Ok(owner) => owner,
                 Err(error) => {
-                    let response = conn_contract::source::DesktopPanelResponse {
-                        panel: conn_contract::AgentPanelResponse {
-                            request_id: request.panel.request_id,
-                            ok: false,
-                            device_name: Some(device_name),
-                            error: Some(error),
-                            database: None,
-                            mcp: None,
-                            mcp_call: None,
-                            addon_result: None,
-                            devices_status: None,
-                        },
-                        selection: None,
-                    };
-                    reply.send(response).await;
+                    let id = request.panel.request_id;
+                    let response = plain_response(id, device_name, Some(error));
+                    reply.send(response.into()).await;
                     return;
                 }
             };
@@ -71,12 +92,12 @@ impl ConnMacApp {
                     cx,
                 )
                 .await;
-                conn_contract::source::DesktopPanelResponse {
+                DesktopPanelResponse {
                     panel,
                     selection: None,
                 }
             };
-            reply.send(response).await;
+            reply.send(response.into()).await;
         })
         .detach();
     }
@@ -718,17 +739,11 @@ impl ConnMacApp {
             let host = panel.ensure_owner_web_panel(owner, &tab, target.context, window, cx)?;
             host.update(cx, |host, cx| host.make_page_for_agent(cx));
             #[cfg(feature = "panel-mcp")]
-            if canonical_id == crate::panels::addons::MCP_ADDON_ID
-                && matches!(
-                    crate::panels::addons::current_mcp_addon_route(&self.panel_addons),
-                    crate::panels::addons::McpAddonRoute::Ready(_)
-                )
-                && let Err(error) = conn_mcp_client::disk::verify_store_readable()
-            {
-                host.update(cx, |host, cx| {
-                    host.report_tool_error(tool_name, crate::panels::MCP_PREPARATION_FAILURE, cx);
-                });
-                return Err(error);
+            if matches!(
+                crate::panels::addons::current_mcp_addon_route(&self.panel_addons),
+                crate::panels::addons::McpAddonRoute::Ready(_)
+            ) {
+                check_mcp_store(&host, canonical_id, tool_name, cx)?;
             }
             use crate::panels::web_panel::{TOOL_CALL_TIMEOUT, ToolCallContextScope};
             let scope = if shown {
@@ -1067,15 +1082,7 @@ impl ConnMacApp {
         }
 
         let live_tools = live_tools_map.remove(&addon.manifest.id);
-        let declared_tools = live_tools.as_deref().unwrap_or(&addon.manifest.tools);
-        let allowed_cold_webmcp = addon.manifest.webmcp && live_tools.is_none();
-        if !allowed_cold_webmcp && !declared_tools.iter().any(|t| t.name == tool_name) {
-            return Err(format_unknown_addon_tool(
-                &addon.manifest.id,
-                tool_name,
-                declared_tools,
-            ));
-        }
+        check_declares(&addon, live_tools.as_deref(), tool_name)?;
 
         Ok(conn_state::RightPanelTab::Addon(addon.manifest.id))
     }
@@ -1176,6 +1183,65 @@ impl OwnerPanelTarget {
             .project_key
             .as_deref()
             .unwrap_or(conn_mcp_client::bridge::DEFAULT_PROJECT_KEY)
+    }
+}
+
+/// Refuses `tool` when `addon` has no such tool: by what its page reported (`live`), else by its
+/// manifest. A WebMCP page that reported nothing yet answers for itself.
+pub(super) fn check_declares(
+    addon: &PanelAddon,
+    live: Option<&[PanelAddonTool]>,
+    tool: &str,
+) -> Result<(), String> {
+    let declared = live.unwrap_or(&addon.manifest.tools);
+    let answers_itself = addon.manifest.webmcp && live.is_none();
+    if answers_itself || declared.iter().any(|t| t.name == tool) {
+        return Ok(());
+    }
+    Err(format_unknown_addon_tool(
+        &addon.manifest.id,
+        tool,
+        declared,
+    ))
+}
+
+/// Refuses a call to the MCP add-on while Conn cannot read its servers, and tells its page.
+#[cfg(feature = "panel-mcp")]
+pub(super) fn check_mcp_store(
+    page: &Entity<crate::panels::web_panel::WebPanelHost>,
+    addon: &str,
+    tool: &str,
+    cx: &mut App,
+) -> Result<(), String> {
+    if addon != crate::panels::addons::MCP_ADDON_ID {
+        return Ok(());
+    }
+    conn_mcp_client::disk::verify_store_readable().inspect_err(|_| {
+        page.update(cx, |page, cx| {
+            page.report_tool_error(tool, crate::panels::MCP_PREPARATION_FAILURE, cx);
+        });
+    })
+}
+
+/// An answer that says only whether it worked.
+fn plain_response(
+    request_id: String,
+    device_name: String,
+    error: Option<String>,
+) -> DesktopPanelResponse {
+    DesktopPanelResponse {
+        panel: conn_contract::AgentPanelResponse {
+            request_id,
+            ok: error.is_none(),
+            device_name: Some(device_name),
+            error,
+            database: None,
+            mcp: None,
+            mcp_call: None,
+            addon_result: None,
+            devices_status: None,
+        },
+        selection: None,
     }
 }
 

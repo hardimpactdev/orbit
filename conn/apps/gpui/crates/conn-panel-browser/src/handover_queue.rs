@@ -13,18 +13,22 @@
 //! The replay ids let whoever delivers retry, and both copies deliver meanwhile: the host applies
 //! each id at most once (protocol v9), so nothing is typed twice.
 //!
+//! Typed text belongs to its page, not to the copy that saw it typed. This module keeps which pages
+//! hold some that their own surface does not know of ([`holds_text`]): text from before the update,
+//! which GO tells ([`note_text`]), and what the queue delivered, in either copy.
+//!
 //! Every read and write of the queue happens under [`INPUT_QUEUE_LOCK`] (a bounded wait). Input
 //! that could not be written then waits in memory, ahead of what follows. Lock order is fixed by
 //! the caller: `commit.lock` is always taken before [`INPUT_QUEUE_LOCK`], never the other way round.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use conn_web_proto::{EditCommand, InputEvent, PageId, ReplayId};
+use conn_web_proto::{EditCommand, InputEvent, KeyPhase, PageId, ReplayId};
 use serde::{Deserialize, Serialize};
 
 /// The queue file in the channel folder.
@@ -50,6 +54,33 @@ pub enum QueuedInput {
         /// The command.
         command: EditCommand,
     },
+}
+
+impl QueuedInput {
+    /// Whether it may change text in the page. In doubt it does.
+    fn edits_text(&self) -> bool {
+        // Backspace and Delete, and Control with a letter, which edits a line on a Mac.
+        const ERASES: [u32; 2] = [0x08, 0x2E];
+        match self {
+            Self::Edit { command } => {
+                !matches!(command, EditCommand::Copy | EditCommand::SelectAll)
+            }
+            Self::Event { event } => match event {
+                InputEvent::ImeCommit { .. } => true,
+                InputEvent::Key {
+                    phase,
+                    key_code,
+                    modifiers,
+                    ..
+                } => match phase {
+                    KeyPhase::Char => true,
+                    KeyPhase::Down => ERASES.contains(key_code) || modifiers.control,
+                    KeyPhase::Up => false,
+                },
+                _ => false,
+            },
+        }
+    }
 }
 
 /// One line of [`QUEUE_FILE`].
@@ -265,19 +296,78 @@ enum Keeper {
 
 #[cfg(not(any(test, feature = "test-support")))]
 static KEEPER: Mutex<Option<Keeper>> = Mutex::new(None);
+/// The pages that hold text their surface does not know of ([`holds_text`]).
+#[cfg(not(any(test, feature = "test-support")))]
+static TEXT: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// Each test is an app of its own, and so is each thread of a test with two copies.
     static KEEPER: std::cell::Cell<&'static Mutex<Option<Keeper>>> =
         std::cell::Cell::new(Box::leak(Box::default()));
+    static TEXT: std::cell::Cell<&'static Mutex<BTreeSet<u64>>> =
+        std::cell::Cell::new(Box::leak(Box::default()));
 }
 
 /// Makes the thread that calls the result work on this thread's input.
 #[cfg(any(test, feature = "test-support"))]
 pub fn share_for_test() -> impl FnOnce() + Send {
-    let keeper = KEEPER.get();
-    move || KEEPER.set(keeper)
+    let (keeper, text) = (KEEPER.get(), TEXT.get());
+    move || {
+        KEEPER.set(keeper);
+        TEXT.set(text);
+    }
+}
+
+/// A process starts on this thread: it knows of no page that holds text.
+#[cfg(any(test, feature = "test-support"))]
+pub fn forget_texts_for_test() {
+    texts().clear();
+}
+
+// ---- Text in the pages ------------------------------------------------------------------
+
+/// Taken last, and never held while [`KEEPER`] is waited for.
+fn texts() -> std::sync::MutexGuard<'static, BTreeSet<u64>> {
+    #[cfg(any(test, feature = "test-support"))]
+    let texts = TEXT.get();
+    #[cfg(not(any(test, feature = "test-support")))]
+    let texts = &TEXT;
+    texts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `pages` hold text that was typed into them, whoever saw it.
+pub fn note_text(pages: impl IntoIterator<Item = u64>) {
+    texts().extend(pages);
+}
+
+/// Whether `page` holds text that came with it or through the queue. Its surface knows of what was
+/// typed into the surface itself.
+#[must_use]
+pub fn holds_text(page: PageId) -> bool {
+    texts().contains(&page.0)
+}
+
+/// Whether `page` holds such text, or gets some yet: while its input goes into the queue, the other
+/// copy can have put text there.
+#[must_use]
+pub fn may_hold_text(page: PageId) -> bool {
+    // The queue first: what it delivers is noted before it lets the page go.
+    let waits = match keeper().as_ref() {
+        Some(Keeper::Shared { capture, .. }) => capture.pages.contains(&page.0),
+        Some(Keeper::Held(held)) => held
+            .get(&page.0)
+            .is_some_and(|held| held.iter().any(QueuedInput::edits_text)),
+        None => false,
+    };
+    waits || holds_text(page)
+}
+
+/// A new document started in `page`: what was typed into the one before is gone.
+pub fn forget_text(page: PageId) {
+    texts().remove(&page.0);
 }
 
 fn keeper() -> std::sync::MutexGuard<'static, Option<Keeper>> {
@@ -412,6 +502,8 @@ fn deliver_then(
     if !deliver(&records) {
         return Err(io::Error::other("the queued input did not reach its page"));
     }
+    let edits = records.iter().filter(|record| record.input.edits_text());
+    note_text(edits.map(|record| record.page));
     queue.reset()?;
     *keeper = next;
     Ok(records.len())
@@ -422,15 +514,27 @@ fn deliver_then(
 #[must_use]
 pub fn take_held(page: PageId) -> Vec<QueuedInput> {
     match keeper().as_mut() {
-        Some(Keeper::Held(held)) => held.remove(&page.0).unwrap_or_default(),
+        Some(Keeper::Held(held)) => {
+            let inputs = held.get(&page.0).map_or(&[][..], Vec::as_slice);
+            if inputs.iter().any(QueuedInput::edits_text) {
+                note_text([page.0]);
+            }
+            held.remove(&page.0).unwrap_or_default()
+        }
         _ => Vec::new(),
     }
 }
 
 /// The queue cannot be delivered, as its host or its channel is gone: input goes to the pages
-/// again, whatever they are now. What was queued stays in the channel.
+/// again, whatever they are now. What was queued stays in the channel. Some of it can have reached
+/// its page before, and nobody knows of which: each of those pages counts as holding text. An agent
+/// that is refused to close one loses nothing, and text that is closed is lost.
 pub fn give_up() {
-    *keeper() = None;
+    let mut keeper = keeper();
+    if let Some(Keeper::Shared { capture, .. }) = keeper.as_ref() {
+        note_text(capture.pages.iter().copied());
+    }
+    *keeper = None;
 }
 
 /// Forgets the input no surface took: the pages it was for are gone.
@@ -453,7 +557,11 @@ pub fn send_keystroke(
     keystroke: &gpui_kit::Keystroke,
     down: bool,
 ) {
-    send(client, keystroke_inputs(keystroke, down));
+    let inputs = keystroke_inputs(keystroke, down);
+    if inputs.iter().any(QueuedInput::edits_text) {
+        note_text([client.id().0]);
+    }
+    send(client, inputs);
 }
 
 fn send(client: &conn_web::proxy::PageClient, inputs: Vec<QueuedInput>) {

@@ -690,6 +690,7 @@ impl ConnMacApp {
             return GoSent::NotSaved;
         }
         handover::set_handed_over(true);
+        self.announce_panel_groups();
         let mut go = self.go(offer, window, cx);
         // Revalidated now: GO's `active` holds only while this app still is the active one, it
         // is frontmost and its window with the keyboard is on the active Space
@@ -749,11 +750,20 @@ impl ConnMacApp {
         self.preview_host.detach_all()
     }
 
+    /// Tells every server whether this copy answers for its panel windows: the one that owns the app
+    /// does. One that handed over answers again when that is called off.
+    pub(super) fn announce_panel_groups(&self) {
+        for connection in self.connection.iter().chain(&self.linked_connections()) {
+            connection.set_hosts_panel_groups(handover::exclusive());
+        }
+    }
+
     /// The handover was called off: this app takes clicks and writes again (what changed while it
     /// had handed over, too), and stays.
-    fn go_on(&mut self, cx: &mut Context<'_, Self>) {
+    pub(super) fn go_on(&mut self, cx: &mut Context<'_, Self>) {
         handover::take_clicks_again();
         handover::set_handed_over(false);
+        self.announce_panel_groups();
         // Agents may call again, and the tabs register again under the records they had.
         handover::admit_agent_calls();
         self.preview_detached_for_handover = false;
@@ -2381,6 +2391,8 @@ impl ConnMacApp {
             .files_subscription
             .as_ref()
             .map(|files| (files.connection.clone(), files.thread.clone()));
+        // From here this copy answers for the windows too.
+        self.announce_panel_groups();
         for connection in self.connection.iter().chain(&self.linked_connections()) {
             #[cfg(test)]
             handover::note_panel_subscription();
@@ -2915,6 +2927,7 @@ pub(super) fn serve_agent_panels(connection: &conn_client::Connection, device: S
     }
     #[cfg(test)]
     handover::note_panel_subscription();
+    connection.set_hosts_panel_groups(handover::exclusive());
     connection.subscribe_panel_requests(Some(device));
 }
 

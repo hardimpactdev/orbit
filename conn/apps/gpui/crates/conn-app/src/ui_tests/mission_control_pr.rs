@@ -679,7 +679,7 @@ fn mission_control_pr_open_failures_show_and_reach_the_caller(cx: &mut TestAppCo
             let now = page.read(cx);
             (
                 now.is_visible(cx),
-                now.has_unsaved_work(),
+                now.has_unsaved_work(cx),
                 now.reloads_for_test(),
             )
         });
@@ -1065,7 +1065,7 @@ fn mission_control_pr_open_retry_recovers_a_page_that_did_not_load(cx: &mut Test
     wait_until_it_shows(cx, THREAD, "\"acme/lib\"#7");
     let (reloads, unsent) = cx.read(|cx| {
         let page = page.read(cx);
-        (page.reloads_for_test(), page.has_unsaved_work())
+        (page.reloads_for_test(), page.has_unsaved_work(cx))
     });
     assert_eq!((reloads, unsent), (2, true), "left alone");
 }

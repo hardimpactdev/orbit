@@ -252,7 +252,7 @@ pub enum ClientEvent {
     },
     /// Server→desktop agent panel request (`panels.requests`: `panel_open`, `database_query`,
     /// `mcp_connect`, `mcp_call`). Auto-resubscribed on WebSocket reconnect.
-    PanelRequest(conn_contract::source::DesktopPanelRequest),
+    PanelRequest(conn_contract::source::PanelRequestFrame),
     /// Live project annotation queue snapshot (`annotations.subscribe`). Auto-resubscribed on
     /// WebSocket reconnect.
     Annotations {
@@ -427,19 +427,35 @@ pub struct Connection {
 }
 
 /// What this connection's `panels.requests` subscription says, kept so a change of
-/// [`Connection::set_hosts_agent_tabs`] can subscribe again with the same input.
+/// [`Connection::set_hosts_agent_tabs`] or [`Connection::set_hosts_panel_groups`] can subscribe
+/// again with the same input.
 #[derive(Debug)]
 struct PanelSubscriptionState {
     hosts_agent_tabs: bool,
-    current: Option<conn_contract::source::DesktopPanelSubscription>,
+    hosts_panel_groups: bool,
+    current: Option<conn_contract::source::PanelSubscriptionFrame>,
 }
 
 impl Default for PanelSubscriptionState {
     fn default() -> Self {
         Self {
             hosts_agent_tabs: true,
+            hosts_panel_groups: false,
             current: None,
         }
+    }
+}
+
+impl PanelSubscriptionState {
+    /// Puts what this client hosts into the current subscription, if there is one. Returns it
+    /// when that changed it. A subscription for Files alone hosts nothing.
+    fn renewed(&mut self) -> Option<conn_contract::source::PanelSubscriptionFrame> {
+        let current = self.current.as_mut()?;
+        let before = current.clone();
+        let hosts = !current.subscription.files_only;
+        current.subscription.hosts_agent_tabs = hosts && self.hosts_agent_tabs;
+        current.hosts_panel_groups = hosts && self.hosts_panel_groups;
+        (*current != before).then(|| current.clone())
     }
 }
 
@@ -1336,7 +1352,7 @@ impl Connection {
             .panels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let input = conn_contract::source::DesktopPanelSubscription {
+        let subscription = conn_contract::source::DesktopPanelSubscription {
             panel: conn_contract::AgentPanelSubscribeInput { device_name },
             files_thread,
             files_only,
@@ -1345,6 +1361,10 @@ impl Connection {
             // desktop sends no such flag, and the server never asks it. An app whose browser
             // cannot run says so with [`Self::set_hosts_agent_tabs`].
             hosts_agent_tabs: !files_only && panels.hosts_agent_tabs,
+        };
+        let input = conn_contract::source::PanelSubscriptionFrame {
+            subscription,
+            hosts_panel_groups: !files_only && panels.hosts_panel_groups,
         };
         panels.current = Some(input.clone());
         let _ = self.cmd_tx.send(Command::SubscribePanelRequests(input));
@@ -1355,20 +1375,34 @@ impl Connection {
     /// it to open Browser tabs for agents. A live `panels.requests` subscription is renewed with
     /// the new value.
     pub fn set_hosts_agent_tabs(&self, hosts: bool) {
+        self.change_panels(|panels| panels.hosts_agent_tabs = hosts);
+    }
+
+    /// Whether this client answers the actions on open panels and their windows
+    /// ([`conn_contract::source::PanelGroupAction`]). A server sends none before it says so. A
+    /// live `panels.requests` subscription is renewed with the new value.
+    pub fn set_hosts_panel_groups(&self, hosts: bool) {
+        self.change_panels(|panels| panels.hosts_panel_groups = hosts);
+    }
+
+    fn change_panels(&self, change: impl FnOnce(&mut PanelSubscriptionState)) {
         let mut panels = self
             .panels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if panels.hosts_agent_tabs == hosts {
-            return;
+        change(&mut panels);
+        if let Some(input) = panels.renewed() {
+            let _ = self.cmd_tx.send(Command::SubscribePanelRequests(input));
         }
-        panels.hosts_agent_tabs = hosts;
-        if let Some(input) = panels.current.as_mut() {
-            input.hosts_agent_tabs = hosts && !input.files_only;
-            let _ = self
-                .cmd_tx
-                .send(Command::SubscribePanelRequests(input.clone()));
-        }
+    }
+
+    /// What this connection subscribes to `panels.requests` with, now and after each reconnect.
+    /// `None` while it listens to none.
+    #[must_use]
+    pub fn panel_subscription(&self) -> Option<conn_contract::source::PanelSubscriptionFrame> {
+        let panels = self.panels.lock();
+        let panels = panels.unwrap_or_else(std::sync::PoisonError::into_inner);
+        panels.current.clone()
     }
 
     pub fn same_connection(&self, other: &Self) -> bool {

@@ -20,6 +20,7 @@ use crate::sidebar::tree::SidebarTree;
 
 mod agent_panels;
 mod agent_sender;
+mod agent_windows;
 mod annotations;
 mod appearance;
 #[cfg(test)]
@@ -279,16 +280,18 @@ pub(super) enum PanelReply {
     Server(Connection),
     #[cfg(test)]
     Test(tokio::sync::oneshot::Sender<conn_contract::source::DesktopPanelResponse>),
+    #[cfg(test)]
+    TestFrame(tokio::sync::oneshot::Sender<conn_contract::source::PanelResponseFrame>),
 }
 
 impl PanelReply {
-    async fn send(self, response: conn_contract::source::DesktopPanelResponse) {
+    async fn send(self, response: conn_contract::source::PanelResponseFrame) {
         match self {
             Self::Server(connection) => {
                 let _ = crate::live::RT
                     .spawn(async move {
                         let _ = connection
-                            .call::<conn_contract::source::DesktopPanelResponse, ()>(
+                            .call::<conn_contract::source::PanelResponseFrame, ()>(
                                 "panels.respond",
                                 &response,
                             )
@@ -298,6 +301,10 @@ impl PanelReply {
             }
             #[cfg(test)]
             Self::Test(tx) => {
+                let _ = tx.send(response.response);
+            }
+            #[cfg(test)]
+            Self::TestFrame(tx) => {
                 let _ = tx.send(response);
             }
         }

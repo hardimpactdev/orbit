@@ -221,6 +221,50 @@ fn a_normal_launch_serves_agent_panels_on_connect(cx: &mut TestAppContext) {
     assert_eq!(handover::panel_subscriptions(), 2);
 }
 
+/// What the primary and the linked server were told about the windows of this Mac, if anything.
+fn hosts_groups(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> Vec<Option<bool>> {
+    cx.read(|cx| {
+        let app = app.read(cx);
+        let linked = app.linked_connections();
+        let connections = app.connection.iter().chain(&linked);
+        connections
+            .map(|connection| {
+                let subscription = connection.panel_subscription();
+                subscription.map(|frame| frame.hosts_panel_groups)
+            })
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+fn the_mac_announces_group_windows_only_once_it_owns_the_app(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let connect = |cx: &mut TestAppContext, app: &Entity<ConnMacApp>| {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.connect_primary_for_test(silent_config().http_base_url, "primary", cx);
+                app.connect_linked_for_test("env-x", silent_config(), cx);
+            });
+        });
+    };
+    // A pre-warmed copy connects, and says nothing to any server while the old one runs.
+    let state = TestHandover::prewarmed();
+    let (window, app) = mount(cx, None);
+    connect(cx, &app);
+    cx.update(|cx| app.update(cx, |app, _| app.sync_files_subscription()));
+    assert_eq!(hosts_groups(cx, &app), [None, None]);
+    take_over(cx, window, &app, Some(Go::default()));
+    assert_eq!(hosts_groups(cx, &app), [None, None], "the old app serves");
+    outgoing_gone(cx, &app);
+    assert_eq!(hosts_groups(cx, &app), [Some(true), Some(true)]);
+    drop(state);
+
+    let _state = TestHandover::outgoing();
+    let (_window, app) = mount(cx, None);
+    connect(cx, &app);
+    assert_eq!(hosts_groups(cx, &app), [Some(true), Some(true)]);
+}
+
 fn click(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnMacApp>) {
     cx.update_window(window, |_, window, cx| {
         app.update(cx, |app, cx| app.click_update(window, cx));
@@ -1236,6 +1280,7 @@ mod windows {
             page: 99,
             focused: true,
             visible: true,
+            typed: false,
         });
         handover::write_message(&world.channel, handover::GO, &go).expect("GO");
         let mut new = Copy::incoming(new_cx, world.dir(), &world.channel);
@@ -1332,6 +1377,7 @@ mod windows {
                 page: 5,
                 focused: false,
                 visible: true,
+                typed: false,
             },
         );
         handover::write_message(&world.channel, cutover::OFFER, &offer).expect("the offer");
@@ -1613,6 +1659,291 @@ mod windows {
             .map(|group| group.id().clone())
             .collect();
         assert_eq!(ids, [second]);
+    }
+
+    /// What an agent of a thread that is not on screen gets for `action`.
+    fn agent_asks(
+        copy: &mut Copy<'_>,
+        action: &serde_json::Value,
+    ) -> conn_contract::source::PanelResponseFrame {
+        let frame = serde_json::json!({
+            "requestId": "r", "threadId": "thread-agent", "panel": "addon", "focusWindow": false,
+            "groupAction": action,
+        });
+        let frame = conn_contract::from_json(frame).expect("a request");
+        let reply = copy.update(|app, _, cx| app.dispatch_group_action_for_test(frame, None, cx));
+        let answer = copy.cx.foreground_executor().block_test(reply);
+        answer.expect("an answer")
+    }
+
+    /// The ids an agent got before an update name the same tab, panels and windows after it. In
+    /// between a request is refused whole. What it closed before GO stays closed, with its pages of
+    /// every profile, and text typed before the update still keeps a panel open.
+    #[gpui_kit::test]
+    fn a_request_by_id_works_across_a_handover(
+        old_cx: &mut TestAppContext,
+        new_cx: &mut TestAppContext,
+    ) {
+        use conn_contract::source::PanelGroupAnswer as Answer;
+        use conn_panel_browser::agent_calls::DRAINING_MESSAGE;
+        use serde_json::json;
+
+        let world = World::new();
+        let ready = |copy: &mut Copy<'_>| {
+            let tabs = world.dir().join("thread-panels.json");
+            copy.update(|app, _, cx| {
+                app.set_thread_panels_path_for_test(tabs, cx);
+                app.learn_primary_environment_for_test("env-a", cx);
+            });
+        };
+        let listed = |copy: &mut Copy<'_>| {
+            let answer = agent_asks(copy, &json!({"kind": "list"})).group_answer;
+            let Some(Answer::Listed { tabs, groups }) = answer else {
+                panic!("no list: {answer:?}");
+            };
+            let ids = |panels: Vec<conn_contract::source::OpenPanel>| -> Vec<(String, bool)> {
+                panels.into_iter().map(|p| (p.id, p.active)).collect()
+            };
+            let groups: Vec<_> = groups.into_iter().map(|g| (g.id, ids(g.panels))).collect();
+            (ids(tabs), groups)
+        };
+        let close = |id: &str| json!({"kind": "close", "id": id});
+        let closed = |window_closed| Some(Answer::Closed { window_closed });
+
+        let mut old = Copy::outgoing(old_cx, world.dir());
+        ready(&mut old);
+        let (typed, text) = old.open(11, (81, frame(100.0)));
+        let (pair, behind) = old.open(21, (82, frame(200.0)));
+        let front = old.add(&pair, 22);
+        // Its first page is another profile's by GO.
+        let profile = |old: &mut Copy<'_>, id: i64| {
+            let fetch = crate::orbit_sync::tests::panel_fetch(id, id + 1, json!([]));
+            old.update(|app, _, cx| app.apply_orbit_profile_fetch_for_test(fetch, cx));
+        };
+        profile(&mut old, 1);
+        let (gone, _) = old.open(31, (83, frame(300.0)));
+        profile(&mut old, 2);
+        // A thread's tabs are its profile's.
+        let request = json!({"requestId": "p", "threadId": "thread-agent", "panel": "files",
+                             "focusWindow": false});
+        let request = conn_contract::from_json(request).expect("a request");
+        let opened =
+            old.update(|app, _, cx| app.dispatch_agent_panel_request_for_test(request, None, cx));
+        let opened = old.cx.foreground_executor().block_test(opened);
+        assert!(opened.expect("an answer").panel.ok);
+        for (group, page) in [(&typed, 12), (&pair, 23), (&gone, 32)] {
+            old.show_page(group, page);
+        }
+        let (_, view) = old.window(&typed);
+        let page = old.cx.read(|cx| view.read(cx).browser_for_test(&text));
+        let page = page.expect("its page");
+        old.cx
+            .update(|cx| page.update(cx, |page, _| page.type_text_for_test()));
+        old.offer(&world.channel);
+        // After the offer, right before GO.
+        let answer = agent_asks(&mut old, &close(gone.as_str()));
+        assert_eq!(answer.group_answer, closed(true));
+        let before = listed(&mut old);
+        assert_eq!((before.0.len(), before.1.len()), (1, 2));
+        let go = old.go(&world.channel);
+        let mut carried = go.page_ids();
+        carried.sort_unstable();
+        assert_eq!(carried, [11, 12, 21, 22, 23], "no page of what closed");
+
+        // The old copy has let go: it does none of it, and says nothing of what it never had.
+        let show = json!({"kind": "show", "id": behind.as_str()});
+        for action in [&show, &close(pair.as_str()), &json!({"kind": "list"})] {
+            let answer = agent_asks(&mut old, action);
+            assert_eq!(
+                answer.response.panel.error.as_deref(),
+                Some(DRAINING_MESSAGE)
+            );
+            assert_eq!(answer.group_answer, None, "{action}");
+        }
+        let unknown = agent_asks(&mut old, &close(gone.as_str()));
+        assert_eq!(unknown.group_answer, Some(Answer::UnknownId));
+        drop(old);
+
+        let mut new = Copy::incoming(new_cx, world.dir(), &world.channel);
+        ready(&mut new);
+        new.observe(&Arc::default());
+        new.reveal(&go, &world.channel);
+        new.commit(&world.channel);
+        new.draw();
+        new.wait(Duration::from_millis(100));
+        assert_eq!(listed(&mut new), before, "every id, and what shows");
+        let unknown = agent_asks(&mut new, &close(gone.as_str()));
+        assert_eq!(unknown.group_answer, Some(Answer::UnknownId), "not back");
+        assert_eq!(new.window_count(), 3);
+
+        let refused = agent_asks(&mut new, &close(typed.as_str())).response.panel;
+        let error = refused.error.expect("it holds text");
+        assert!(
+            error.contains(text.as_str()) && error.contains("typed"),
+            "{error}"
+        );
+        assert_eq!(
+            agent_asks(&mut new, &show).group_answer,
+            Some(Answer::Shown)
+        );
+        assert_eq!(
+            new.groups().group(&pair).expect("it").active().id(),
+            &behind
+        );
+        let answer = agent_asks(&mut new, &close(front.as_str()));
+        assert_eq!(answer.group_answer, closed(false));
+        let answer = agent_asks(&mut new, &close(&before.0[0].0));
+        assert_eq!(answer.group_answer, closed(false), "the thread's tab");
+        assert_eq!(listed(&mut new).0, []);
+    }
+
+    /// Panel `id` or its group holds text: an agent closes neither, hears which panel it is, and every
+    /// page stays.
+    fn keeps_its_text(copy: &mut Copy<'_>, group: &WindowGroupId, id: &WindowPanelId, case: &str) {
+        let pages = copy.pages();
+        for target in [id.as_str(), group.as_str()] {
+            let close = serde_json::json!({"kind": "close", "id": target});
+            let answer = agent_asks(copy, &close);
+            let error = answer.response.panel.error;
+            let error = error.unwrap_or_else(|| panic!("{case}: {target} closed"));
+            assert!(
+                error.contains(id.as_str()) && error.contains("typed"),
+                "{case}: {error}"
+            );
+            assert_eq!(copy.pages(), pages, "{case}");
+        }
+    }
+
+    /// The first edit of a page is made while it changes over, in the window of the new copy, and
+    /// nothing after it. Whichever copy ends up with the page knows that it holds text. Keys that
+    /// change no text say nothing, and a page that got none can be closed.
+    #[gpui_kit::test]
+    fn a_first_edit_during_a_handover_keeps_its_page_open(
+        old_cx: &mut TestAppContext,
+        new_cx: &mut TestAppContext,
+    ) {
+        let closes = |copy: &mut Copy<'_>, group: &WindowGroupId, case: &str| {
+            let close = serde_json::json!({"kind": "close", "id": group.as_str()});
+            let answer = agent_asks(copy, &close);
+            let window_closed = true;
+            let closed = conn_contract::source::PanelGroupAnswer::Closed { window_closed };
+            assert_eq!(answer.group_answer, Some(closed), "{case}");
+        };
+        for (key, edits) in [
+            ("cmd-v", true),
+            ("b", true),
+            ("backspace", true),
+            ("cmd-c", false),
+            ("left", false),
+        ] {
+            let world = World::new();
+            let mut old = Copy::outgoing(old_cx, world.dir());
+            let (clean, _) = old.open(11, (81, frame(100.0)));
+            let (edited, panel) = old.open(21, (82, frame(200.0)));
+            let (window, view) = old.window(&edited);
+            old.cx
+                .update_window(window, |_, window, cx| {
+                    window.activate_window();
+                    let page = view.read(cx).browser_for_test(&panel).expect("its page");
+                    page.update(cx, |page, cx| page.focus_page(window, cx));
+                })
+                .expect("its window");
+            old.cx.run_until_parked();
+            old.offer(&world.channel);
+            let go = old.go(&world.channel);
+            drop(old);
+
+            let mut new = Copy::incoming(new_cx, world.dir(), &world.channel);
+            new.observe(&Arc::default());
+            new.reveal(&go, &world.channel);
+            let (window, view) = new.window(&edited);
+            let exiting = handover::hold_lock(&world.channel, handover::OUTGOING_LOCK).ok();
+            new.commit(&world.channel);
+            assert!(handover::outgoing_alive(), "it is slow to exit");
+            new.cx
+                .update_window(window, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    assert!(view.read(cx).stand_in_focused_for_test(window));
+                    let mut keystroke = gpui_kit::Keystroke::parse(key).expect("a key");
+                    // As macOS sends a letter.
+                    keystroke.key_char = (key.len() == 1).then(|| key.to_owned());
+                    let event = gpui_kit::KeyDownEvent {
+                        keystroke,
+                        is_held: false,
+                        prefer_character_input: false,
+                    };
+                    let event = gpui_kit::InputEvent::to_platform_input(event);
+                    window.dispatch_event(event, cx);
+                })
+                .expect("its window");
+            new.wait(Duration::from_millis(50));
+            drop(exiting);
+            new.wait(Duration::from_millis(100));
+            assert!(!handover::outgoing_alive());
+            new.draw();
+            new.wait(Duration::from_millis(100));
+            let case = format!("{key} in the new copy");
+            closes(&mut new, &clean, &case);
+            if edits {
+                keeps_its_text(&mut new, &edited, &panel, &case);
+            } else {
+                closes(&mut new, &edited, &case);
+            }
+        }
+
+        // The same paste, and the handover is called off: the old copy delivers it.
+        struct Back;
+        impl cutover::OutgoingPages for Back {
+            fn take_back(&self) -> bool {
+                true
+            }
+            fn deliver(&self, _: &[handover_queue::QueuedRecord]) -> bool {
+                true
+            }
+            fn finalize(&self, _: u64) {}
+        }
+        let world = World::new();
+        let mut old = Copy::outgoing(old_cx, world.dir());
+        let (clean, _) = old.open(11, (81, frame(100.0)));
+        let (edited, panel) = old.open(21, (82, frame(200.0)));
+        old.offer(&world.channel);
+        old.go(&world.channel);
+        let paste = QueuedInput::Edit {
+            command: handover_queue::proto_edit_command(conn_web::EditCommand::Paste),
+        };
+        handover_queue::append(&world.channel, 7, PageId(21), &paste).expect("queued");
+        // Agents may call again before the pages are back.
+        old.update(|app, _, cx| app.go_on(cx));
+        keeps_its_text(&mut old, &edited, &panel, "on its way back");
+        assert!(cutover::give_back(&world.channel, &Back, 7, handover::POLL));
+        old.update(|app, _, cx| app.fail_handover(cx));
+        keeps_its_text(&mut old, &edited, &panel, "back in the old copy");
+        closes(&mut old, &clean, "back in the old copy");
+    }
+
+    /// After GO the old copy announces no windows any more, on no server, and does again once the
+    /// handover is called off.
+    #[gpui_kit::test]
+    fn an_app_that_handed_over_announces_no_windows(cx: &mut TestAppContext) {
+        let world = World::new();
+        cx.executor().allow_parking();
+        let mut old = Copy::outgoing(cx, world.dir());
+        old.update(|app, _, cx| {
+            app.connect_primary_for_test(super::silent_config().http_base_url, "primary", cx);
+            app.connect_linked_for_test("env-x", super::silent_config(), cx);
+        });
+        let app = old.app.clone();
+        assert_eq!(super::hosts_groups(old.cx, &app), [Some(true); 2]);
+        old.offer(&world.channel);
+        old.go(&world.channel);
+        assert_eq!(super::hosts_groups(old.cx, &app), [Some(false); 2]);
+        // A server that connects meanwhile.
+        old.update(|app, _, cx| {
+            app.connect_linked_for_test("env-y", super::silent_config(), cx);
+        });
+        assert_eq!(super::hosts_groups(old.cx, &app), [Some(false); 3]);
+        old.update(|app, _, cx| app.fail_handover(cx));
+        assert_eq!(super::hosts_groups(old.cx, &app), [Some(true); 3]);
     }
 
     /// The outgoing app dies before GO: the new copy has the windows its file names, one that

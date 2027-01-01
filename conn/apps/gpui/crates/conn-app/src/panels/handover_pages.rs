@@ -80,7 +80,7 @@ impl RightPanel {
     pub(crate) fn handover_pages(&self, cx: &App) -> Vec<(HandoverPageBinding, HandoverPage)> {
         let shown_page = self.shown_page(cx);
         let mut pages = Vec::new();
-        let mut push = |owner: PageOwner, live: Option<HandoverPage>| {
+        let mut push = |owner: PageOwner, live: Option<HandoverPage>, typed: bool| {
             if let Some(live) = live {
                 let visible = shown_page == Some(live.page.0);
                 pages.push((
@@ -89,6 +89,7 @@ impl RightPanel {
                         page: live.page.0,
                         focused: visible,
                         visible,
+                        typed,
                     },
                     live,
                 ));
@@ -106,6 +107,7 @@ impl RightPanel {
             push(
                 PageOwner::BrowserTab { tab },
                 browser.read(cx).handover_page(),
+                browser.read(cx).holds_text(),
             );
         }
         let mut hosts: Vec<_> = self.addon_hosts.values().collect();
@@ -117,6 +119,7 @@ impl RightPanel {
                     owner_panel_key: host.owner_panel_key().to_owned(),
                 },
                 host.handover_page(cx),
+                host.holds_text(cx),
             );
         }
         pages

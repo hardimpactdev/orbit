@@ -339,9 +339,14 @@ impl PanelSessions {
 
     /// Whether the page recorded for `owner` holds typed text, taken over yet or not.
     pub fn holds_text(owner: &str, cx: &mut App) -> bool {
+        Self::any_holds_text(|key| key == owner, cx)
+    }
+
+    /// As [`Self::holds_text`], for every owner key that `is_owner` names.
+    pub fn any_holds_text(is_owner: impl Fn(&str) -> bool, cx: &mut App) -> bool {
         Self::with(cx, |hub| {
-            let session = hub.ledger.sessions.get(owner);
-            session.is_some_and(|session| hub.ledger.typed.contains(session))
+            let mut sessions = hub.ledger.sessions.iter();
+            sessions.any(|(owner, session)| hub.ledger.typed.contains(session) && is_owner(owner))
         })
     }
 

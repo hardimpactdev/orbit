@@ -724,10 +724,21 @@ impl ThreadPanels {
         self.mark_open(owner);
     }
 
-    /// Close a tab on a parked thread without selecting it.
-    pub fn close_parked_tab(&mut self, owner: &PanelOwner, surface: &PanelSurface) {
+    /// Selects tab `id` of a thread that is not shown, and opens its panel, for when that thread
+    /// shows. `false` when it has no such tab.
+    pub fn select_parked(&mut self, owner: &PanelOwner, id: &TabId) -> bool {
+        let Some(panel) = self.parked.get_mut(owner) else {
+            return false;
+        };
+        let selected = panel.tabs.select(id);
+        panel.open |= selected;
+        selected
+    }
+
+    /// Closes tab `id` of a thread that is not shown, whatever else shows the same there.
+    pub fn close_parked_tab(&mut self, owner: &PanelOwner, id: &TabId) {
         if let Some(panel) = self.parked.get_mut(owner)
-            && let Some(closed) = panel.tabs.close(surface)
+            && let Some(closed) = panel.tabs.close_id(id)
             && closed.was_last
         {
             panel.open = false;
@@ -2368,6 +2379,34 @@ mod tests {
         shown.tabs.close(&report);
         assert_eq!(shown.tabs.tabs(), [placeholder]);
         assert_eq!(shown.tabs.active_id(), Some(&behind));
+    }
+
+    /// Two tabs that look alike in a thread that is not shown: the named one closes, and the one that
+    /// shows there stays. Without tabs the panel is closed.
+    #[test]
+    fn a_parked_tab_closes_by_its_id() {
+        let owner = PanelOwner::new("env", "t1");
+        let mut theirs = RightPanelTabs::default();
+        theirs.activate(PanelSurface::File("/tmp/report.md".into()));
+        theirs.activate(PanelSurface::File("/tmp/other.md".into()));
+        let sent = theirs.share(&owner).expect("shared");
+        let [behind, active] = [0, 1].map(|at| sent.tabs[at].id.clone());
+        let mut panels = ThreadPanels::default();
+        let mut shown = RightPanelTabs::default();
+        panels.adopt(None, &sent, &mut shown, |_| false);
+        assert!(panels.select_parked(&owner, &active));
+
+        panels.close_parked_tab(&owner, &behind);
+        let tabs = panels.tabs(&owner, &shown).expect("its tabs");
+        assert_eq!(tabs.ids().collect::<Vec<_>>(), [&active]);
+        assert_eq!(tabs.active_id(), Some(&active));
+        panels.close_parked_tab(&owner, &behind);
+        assert!(
+            panels.parked[&owner].open,
+            "an id that is gone closes nothing"
+        );
+        panels.close_parked_tab(&owner, &active);
+        assert!(panels.parked[&owner].tabs.tabs().is_empty() && !panels.parked[&owner].open);
     }
 
     /// Two documents and a file keep their own tabs through a save, the older-tab rewrite every

@@ -1891,6 +1891,7 @@ impl WebPanelHost {
                 self.load_failure = None;
                 self.note_typed(false, cx);
                 let by_itself = self.page_use.document_started();
+                self.forget_text(cx);
                 self.address = Some(url.clone());
                 cx.emit(WebPanelEvent::AddressChanged);
                 if by_itself {
@@ -1932,6 +1933,7 @@ impl WebPanelHost {
                 // opens where the tab is.
                 self.note_typed(false, cx);
                 self.page_use.document_started();
+                self.forget_text(cx);
                 self.show_route(cx);
                 self.record_page(cx);
                 self.make_awaited_page(cx);
@@ -3291,7 +3293,7 @@ impl WebPanelHost {
         let address = self.address.as_deref().unwrap_or(&self.target_url);
         if route_below(&self.target_url, address).as_deref() == Some(route.as_str()) {
             self.page_use.follow();
-        } else if self.page_use.is_unsaved() {
+        } else if self.may_hold_text(cx) {
             self.page_use.stay_behind();
             self.route = Some(route);
         } else if let Some(url) = address_at(&self.target_url, &route) {
@@ -3320,8 +3322,30 @@ impl WebPanelHost {
 
     /// Whether closing this panel could lose typed text or stop a call it is running.
     #[must_use]
-    pub fn has_unsaved_work(&self) -> bool {
-        self.page_use.is_unsaved() || self.busy()
+    pub fn has_unsaved_work(&self, cx: &gpui_kit::App) -> bool {
+        self.may_hold_text(cx) || self.busy()
+    }
+
+    fn may_hold_text(&self, cx: &gpui_kit::App) -> bool {
+        self.page_use.is_unsaved()
+            || self
+                .handover_page(cx)
+                .is_some_and(|page| crate::handover_queue::may_hold_text(page.page))
+    }
+
+    /// Whether the page holds typed text now, for GO: what the queue still gets is its own to tell.
+    #[must_use]
+    pub fn holds_text(&self, cx: &gpui_kit::App) -> bool {
+        self.page_use.is_unsaved()
+            || self
+                .handover_page(cx)
+                .is_some_and(|page| crate::handover_queue::holds_text(page.page))
+    }
+
+    fn forget_text(&self, cx: &gpui_kit::App) {
+        if let Some(page) = self.handover_page(cx) {
+            crate::handover_queue::forget_text(page.page);
+        }
     }
 
     /// Whether only [`Self::reload`] brings the page: it did not load, or its session did not open.

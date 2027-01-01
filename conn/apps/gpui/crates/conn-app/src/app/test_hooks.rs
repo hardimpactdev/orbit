@@ -193,7 +193,21 @@ impl ConnMacApp {
             panel: request,
             files_action,
         };
-        self.dispatch_agent_panel_request(request, origin, PanelReply::Test(tx), cx);
+        self.dispatch_agent_panel_request(request.into(), origin, PanelReply::Test(tx), cx);
+        rx
+    }
+
+    /// As `dispatch_agent_panel_request_for_test`, for an action on open panels by id.
+    pub(crate) fn dispatch_group_action_for_test(
+        &self,
+        frame: conn_contract::source::PanelRequestFrame,
+        environment: Option<&str>,
+        cx: &mut Context<'_, Self>,
+    ) -> tokio::sync::oneshot::Receiver<conn_contract::source::PanelResponseFrame> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let origin =
+            environment.map_or(PanelOrigin::Primary, |e| PanelOrigin::Linked(e.to_owned()));
+        self.dispatch_agent_panel_request(frame, origin, PanelReply::TestFrame(tx), cx);
         rx
     }
 

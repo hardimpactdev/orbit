@@ -643,6 +643,7 @@ impl ConnMacApp {
     /// Undoes what an automatic handover prepared and puts its guest back in the slot as it was.
     fn give_back_auto_guest(&mut self, restore: AutoRestore, cx: &mut Context<'_, Self>) {
         handover::set_handed_over(false);
+        self.announce_panel_groups();
         handover::admit_agent_calls();
         self.flush_all_state_now(None, cx);
         let outgoing_lock = self.handover.outgoing_lock.take();

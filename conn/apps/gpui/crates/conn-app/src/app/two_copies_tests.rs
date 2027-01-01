@@ -314,6 +314,14 @@ impl Old {
             .expect("its window");
     }
 
+    /// `page` took every key that was pressed, once and in order. A key reaches the host on a thread
+    /// of the host's own, so this waits until as many are there as were pressed, then compares all.
+    fn all_keys_reached(&mut self, host: &SharedHost, page: PageId) {
+        let typed = self.typed.clone();
+        self.until("the last key", |_| host.typed(page).len() >= typed.len());
+        assert_eq!(host.typed(page), typed, "every key once, in order");
+    }
+
     /// Warms the installed update, as the update check does. Returns its channel.
     fn prewarm(&mut self) -> PathBuf {
         let (main, app) = (self.main, self.app.clone());
@@ -503,9 +511,8 @@ fn two_copies_hand_a_window_and_its_text_over(cx: &mut TestAppContext) {
         old.finish(|old| old.press(&group)),
         "the new copy took over"
     );
-    let typed = old.typed.clone();
     assert_eq!(new.join().expect("the new copy"), Some(pages));
-    assert_eq!(stage.host.typed(page), typed, "every key once, in order");
+    old.all_keys_reached(&stage.host, page);
     assert_eq!(stage.host.controller(page), Some(NEW));
     assert_eq!(stage.host.navigations(page), [] as [String; 0]);
     assert_eq!(stage.host.pages(), 1, "no page was made again");
@@ -550,11 +557,7 @@ fn a_browser_host_that_cannot_be_asked_costs_no_page(cx: &mut TestAppContext) {
             old.press(&group);
             old.turn();
         }
-        assert_eq!(
-            stage.host.typed(page),
-            old.typed,
-            "every key once, in order"
-        );
+        old.all_keys_reached(&stage.host, page);
         assert_eq!(stage.host.pages(), 1);
     }
 }
@@ -589,7 +592,7 @@ fn an_update_with_another_browser_asks_before_it_restarts(cx: &mut TestAppContex
     old.press(&group);
     old.turn();
     assert_eq!(stage.host.controller(page), Some(OLD));
-    assert_eq!(stage.host.typed(page), old.typed);
+    old.all_keys_reached(&stage.host, page);
     assert_eq!(stage.host.pages(), 1);
 }
 
@@ -757,8 +760,75 @@ fn the_pages_of_another_profile_change_over_too(cx: &mut TestAppContext) {
         assert_eq!(stage.host.controller(page), Some(NEW));
         assert_eq!(stage.host.navigations(page), [] as [String; 0]);
     }
-    assert_eq!(stage.host.typed(first), old.typed, "with its text");
+    old.all_keys_reached(&stage.host, first);
     assert_eq!(stage.host.pages(), 2);
+}
+
+/// A web panel without a bridge has no session that could remember its text. It is typed into before
+/// the update, and neither it nor its group closes for an agent after it, by the ids from before.
+#[gpui_kit::test]
+fn the_text_of_a_panel_without_a_bridge_changes_over(cx: &mut TestAppContext) {
+    let register = |copy: &mut Copy| {
+        let rows = json!([{"id": "plain", "name": "Plain", "driver": "orbit",
+                           "url": "https://plain.test/"}]);
+        let fetch = crate::orbit_sync::tests::panel_fetch(1, 2, rows);
+        copy.update(|app, _, cx| app.apply_orbit_profile_fetch_for_test(fetch, cx));
+        copy.turn();
+    };
+    let temp = tempfile::tempdir().expect("tempdir");
+    let stage = Stage::new(&temp);
+    let mut old = Old::start(cx, &stage);
+    register(&mut old);
+    let group = old.open(RightPanelTab::Addon("plain".to_owned()));
+    old.until("its page", |old| old.pages().len() == 1);
+    let window = old.window(&group);
+    let plain = window.panels[0].clone();
+    let page = PageId(old.pages()[0].1);
+    let focused = window.view.clone();
+    old.cx
+        .update_window(window.handle, |_, handle, cx| {
+            handle.activate_window();
+            let page = focused.read(cx).web_page_for_test(&plain);
+            page.expect("its page")
+                .update(cx, |page, cx| page.focus_page(handle, cx));
+        })
+        .expect("its window");
+    old.turn();
+    old.press(&group);
+    // A Browser beside it shows, with nothing in it.
+    let target = WindowTarget::Group(group.clone());
+    old.update(|app, _, cx| app.open_in_window(RightPanelTab::Browser, &target, cx));
+    old.turn();
+    old.page_of_panel(&group, 1);
+    let pages = old.pages();
+    assert_eq!(pages.len(), 2);
+
+    let channel = old.prewarm();
+    let (ids, asked) = (pages, group);
+    let new = launch(&stage, &channel, register, move |new| {
+        new.until("its pages", |new| new.pages().len() == 2);
+        assert_eq!(new.pages(), ids);
+        [plain.as_str(), asked.as_str()].map(|id| {
+            let frame = json!({
+                "requestId": "r", "threadId": "t", "panel": "addon", "focusWindow": false,
+                "groupAction": {"kind": "close", "id": id},
+            });
+            let frame = conn_contract::from_json(frame).expect("a request");
+            let reply =
+                new.update(|app, _, cx| app.dispatch_group_action_for_test(frame, None, cx));
+            let answer = new.cx.foreground_executor().block_test(reply);
+            let answer = answer.expect("an answer").response.panel;
+            let names = |error: String| error.contains(plain.as_str()) && error.contains("typed");
+            (answer.error.is_some_and(names), new.pages() == ids)
+        })
+    });
+    old.ready();
+    old.click();
+    assert!(old.finish(|_| {}), "the new copy took over");
+    let kept = new.join().expect("the new copy").expect("it took over");
+    assert_eq!(kept, [(true, true); 2], "refused by name, every page there");
+    old.all_keys_reached(&stage.host, page);
+    assert_eq!(stage.host.controller(page), Some(NEW));
 }
 
 /// An agent's call never ends, so the update gives up before it seals a page: what was typed
@@ -788,11 +858,7 @@ fn keys_typed_before_the_update_gives_up_come_back(cx: &mut TestAppContext) {
     assert!(old.typed.len() > 10, "a while: {}", old.typed);
     old.press(&group);
     old.turn();
-    assert_eq!(
-        stage.host.typed(page),
-        old.typed,
-        "every key once, in order"
-    );
+    old.all_keys_reached(&stage.host, page);
     assert_eq!(stage.host.controller(page), Some(OLD));
     assert_eq!(new.join().expect("the new copy"), None);
     drop(busy);
@@ -845,11 +911,7 @@ fn keys_typed_while_the_pages_come_back_keep_their_order(cx: &mut TestAppContext
     assert!(worked, "the windows did not wait for the host");
     old.press(&typing);
     old.turn();
-    assert_eq!(
-        stage.host.typed(page),
-        old.typed,
-        "every key once, in order"
-    );
+    old.all_keys_reached(&stage.host, page);
     assert_eq!(stage.host.controller(page), Some(OLD));
     assert_eq!(stage.host.controller(refused), Some(OLD));
     assert_eq!(stage.host.focused(refused), Some(true));
@@ -942,7 +1004,7 @@ fn typing_in_a_panel_window_keeps_a_ready_update_waiting(cx: &mut TestAppContext
         conn_ui::activity::pass_for_test(AUTO_RELOAD_IDLE - moment);
         assert!(!reloads(&mut old), "and the whole time has not passed");
     }
-    assert!(!stage.host.typed(page).is_empty(), "the page took its keys");
+    old.until("the page's key", |_| !stage.host.typed(page).is_empty());
     conn_ui::activity::pass_for_test(moment * 2);
     assert!(reloads(&mut old), "ten seconds after the last key");
     TEST_FOREGROUND.set(None);

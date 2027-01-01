@@ -30,6 +30,7 @@ use crate::app::{ConnMacApp, register_keybindings};
 use crate::live::RT;
 use crate::theme::apply_kit_theme;
 
+mod agent_panel_windows;
 pub(crate) mod annotation_queue;
 mod annotations_popover;
 mod bridge_switch;

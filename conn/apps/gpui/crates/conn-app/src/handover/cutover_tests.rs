@@ -116,6 +116,7 @@ fn go_with_pages(pages: &[u64]) -> Go {
                 page: *page,
                 focused: false,
                 visible: true,
+                typed: false,
             })
             .collect(),
         ..Go::default()
@@ -446,6 +447,7 @@ fn handover_offer_and_started_tolerate_missing_fields() {
     )
     .expect("binding");
     assert!(!binding.focused && !binding.visible);
+    assert!(binding.typed, "unsaid: it may hold text");
     assert_eq!(
         binding.owner,
         PageOwner::Panel {
