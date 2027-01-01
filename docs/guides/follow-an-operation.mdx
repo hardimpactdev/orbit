@@ -240,14 +240,23 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
           "node": "app-dev",
           "kind": "node.role_add",
           "status": "running",
+          "target": {
+            "type": "node",
+            "id": "9a0c3f52-6a1d-4f0e-8d57-1c2b3a4d5e6f",
+            "name": "app-dev"
+          },
+          "step": "packages",
           "error": null,
+          "error_code": null,
           "created_at": "2026-12-07T09:05:00Z",
           "finished_at": null,
           "poll_after_seconds": 2
         }
       ],
       "meta": {
-        "next_cursor": null
+        "next_cursor": null,
+        "total": 1,
+        "total_capped": false
       }
     }
     ```

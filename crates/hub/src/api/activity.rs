@@ -14,22 +14,7 @@ const DEFAULT_LIMIT: usize = 25;
 const MAX_LIMIT: usize = 200;
 
 /// The target kinds a filter may name.
-pub(super) const TARGET_KINDS: &[&str] = &[
-    "node",
-    "instance",
-    "process",
-    "route",
-    "project",
-    "task",
-    "cluster",
-    "operation",
-    "database_connection",
-    "database_server",
-    "websocket_app",
-    "schedule",
-    "tool",
-    "firewall_rule",
-];
+pub(super) use crate::db::operation_list::TARGET_KINDS;
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("activity:list", "/activities", list);

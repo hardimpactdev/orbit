@@ -1,0 +1,752 @@
+//! `operation:list`: what a row says of its Operation, who finds it, and how the list is narrowed, sorted, paged and counted.
+
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
+
+use axum::http::{Method, StatusCode};
+use chrono::{TimeDelta, Utc};
+use laravel::Application;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::node_access::{from, grant, operator};
+use crate::api::tests::{SERVING_IP, SERVING_NODE};
+use crate::db::operation_list::{self, Filter, Order};
+use crate::db::{self, Status};
+use crate::operations;
+
+const SECRET: &str = "synthetic-hunter2";
+const MINI: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 9);
+
+/// The answer to `peer`, which holds no input or result.
+async fn read(app: &Application, peer: Ipv4Addr, query: &str) -> Value {
+    let uri = format!("/api/v1/operations{query}");
+    let (status, body) = from(app, peer, Method::GET, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    assert!(!body.to_string().contains(SECRET), "{uri}: {body}");
+    for row in body["data"].as_array().unwrap() {
+        for key in ["input", "result", "progress"] {
+            assert!(row.get(key).is_none(), "{uri}: {row}");
+        }
+    }
+    body
+}
+
+fn ids(body: &Value) -> Vec<Uuid> {
+    let rows = body["data"].as_array().unwrap().iter();
+    rows.map(|row| row["id"].as_str().unwrap().parse().unwrap())
+        .collect()
+}
+
+/// Records an Operation with a secret in its input.
+async fn start(node: &str, kind: &str, mut input: Value) -> Uuid {
+    input["password"] = json!(SECRET);
+    operations::record(node, kind, input).await.unwrap().id
+}
+
+async fn end(id: Uuid, code: Option<&str>) {
+    let mut op = db::get_operation(id).await.unwrap().unwrap();
+    op.status = code.map_or(Status::Succeeded, |_| Status::Failed);
+    op.result = Some(json!({"token": SECRET}));
+    op.error = code.map(|code| format!("{code}: it failed"));
+    op.error_code = code.map(str::to_owned);
+    op.finished_at = Some(Utc::now());
+    db::finish_operation(&op).await.unwrap();
+}
+
+async fn phase(node: &str, id: Uuid, phase: &str, state: &str) {
+    let report = orbit_proto::Progress {
+        order: format!("{id}.0"),
+        phase: phase.into(),
+        state: state.into(),
+        seconds: None,
+        detail: None,
+    };
+    assert!(operations::progress::record(node, &report).await.unwrap());
+}
+
+async fn route(node: &str, domain: &str) -> i64 {
+    let route = db::routes::NewRoute {
+        domain: domain.into(),
+        publication: "private".into(),
+        node: node.into(),
+        instance_id: None,
+        web_root: None,
+        upstream: Some("http://127.0.0.1:3000".into()),
+    };
+    let id = db::routes::insert(&route, Utc::now()).await.unwrap();
+    id.unwrap()
+}
+
+/// Two nodes, `sabre` with an Instance, and the caller `mini`, which reaches `sabre` alone.
+async fn fleet(app: &Application) -> i64 {
+    operator(app, "mini", &MINI.to_string(), "macos").await;
+    for (node, host) in [("sabre", "10.44.0.10"), ("shark", "10.44.0.11")] {
+        db::insert_node(node, host, &[], Utc::now()).await.unwrap();
+    }
+    grant(app, "sabre", "mini").await;
+    let status = db::instances::status::ACTIVE;
+    orbit_hub_test_support::instance_on("sabre", "shop", "laravel-app", status).await
+}
+
+/// An Operation as the history has it: `age` seconds old, and ended after `took` milliseconds if it did.
+async fn past(node: &str, kind: &str, status: &str, age: i64, took: Option<i64>) -> Uuid {
+    let id = Uuid::new_v4();
+    let created = Utc::now() - TimeDelta::seconds(age);
+    db::sql(
+        "INSERT INTO operations (id, node, kind, params, status, error_code, created_at, finished_at)
+         VALUES (?1, COALESCE((SELECT id FROM nodes WHERE name = ?2), ?2), ?3, json_object('password', ?4), ?5,
+             CASE ?5 WHEN 'failed' THEN 'synthetic.failed' END, ?6, ?7)",
+    )
+    .unwrap()
+    .bind(id.to_string())
+    .bind(node)
+    .bind(kind)
+    .bind(SECRET)
+    .bind(status)
+    .bind(db::ts(created))
+    .bind(took.map(|took| db::ts(created + TimeDelta::milliseconds(took))))
+    .statement()
+    .await
+    .unwrap();
+    id
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_row_names_its_target_step_and_error_code(app: Application) {
+    let instance = fleet(&app).await;
+    let project = db::instances::get(instance).await.unwrap().unwrap();
+    let project = project.project_id;
+    let shop = route("sabre", "shop.test").await;
+    let gone = route("sabre", "gone.test").await;
+    let node = db::node_ids::find("sabre").await.unwrap().unwrap();
+    let converge = start("sabre", "node.converge", json!({"roles": ["app-dev"]})).await;
+    phase("sabre", converge, "packages", "done").await;
+    phase("sabre", converge, "firewall", "failed").await;
+    end(converge, Some("firewall.apply_failed")).await;
+    let create = start(
+        "sabre",
+        "route.create",
+        json!({"route_id": shop, "domain": "shop.test", "instance_id": instance}),
+    )
+    .await;
+    phase("sabre", create, "caddy", "running").await;
+    end(create, None).await;
+    let detect = start("sabre", "project.detect", json!({"project_id": project})).await;
+    let deploy = start("sabre", "instance.deploy", json!({"instance_id": instance})).await;
+    phase("sabre", deploy, "checkout", "done").await;
+    phase("sabre", deploy, "build", "running").await;
+    let many = start(
+        "*",
+        "node.converge",
+        json!({"nodes": ["sabre", "shark"], "roles": []}),
+    )
+    .await;
+    end(many, None).await;
+    let destroy = start("sabre", "route.destroy", json!({"route_id": gone})).await;
+    db::routes::delete(gone).await.unwrap();
+    end(destroy, None).await;
+    // The number of a Route that is gone goes to the next one, which that Operation was not about.
+    assert_eq!(route("sabre", "next.test").await, gone);
+
+    let body = read(&app, SERVING_IP, "").await;
+    let sabre = json!({"type": "node", "id": node.to_string(), "name": "sabre"});
+    let expected = [
+        (
+            destroy,
+            json!({"type": "route", "id": gone, "name": null}),
+            "succeeded",
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            many,
+            json!({"type": "node", "id": "*", "name": null}),
+            "succeeded",
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            deploy,
+            json!({"type": "instance", "id": instance, "name": db::instances::get(instance).await.unwrap().unwrap().name}),
+            "running",
+            json!("build"),
+            Value::Null,
+        ),
+        (
+            detect,
+            json!({"type": "project", "id": project, "name": "shop"}),
+            "running",
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            create,
+            json!({"type": "route", "id": shop, "name": "shop.test"}),
+            "succeeded",
+            json!("caddy"),
+            Value::Null,
+        ),
+        (
+            converge,
+            sabre,
+            "failed",
+            json!("firewall"),
+            json!("firewall.apply_failed"),
+        ),
+    ];
+    assert_eq!(body["data"].as_array().unwrap().len(), expected.len());
+    for (row, (id, target, status, step, code)) in
+        body["data"].as_array().unwrap().iter().zip(expected)
+    {
+        assert_eq!(row["id"], json!(id));
+        assert_eq!(row["target"], target, "{row}");
+        assert_eq!(row["status"], status, "{row}");
+        assert_eq!(row["step"], step, "{row}");
+        assert_eq!(row["error_code"], code, "{row}");
+        // What a row says of its target finds it again.
+        let id = &target["id"];
+        let id = id.as_str().map_or_else(|| id.to_string(), str::to_owned);
+        let query = format!(
+            "?target_type={}&target_id={id}",
+            target["type"].as_str().unwrap()
+        );
+        assert!(
+            ids(&read(&app, SERVING_IP, &query).await)
+                .contains(&row["id"].as_str().unwrap().parse().unwrap())
+        );
+    }
+    assert_eq!(body["meta"]["total"], 6);
+    assert_eq!(body["meta"]["total_capped"], false);
+}
+
+/// Each family of kinds names the record it changes in its own way, and some name others beside it.
+#[laravel::test(app = crate::app::testing)]
+async fn each_family_of_kinds_has_its_target(app: Application) {
+    let instance = fleet(&app).await;
+    for (kind, input, target, id, name) in [
+        (
+            "process.create",
+            json!({"process": 7, "instance_id": instance}),
+            "process",
+            json!(7),
+            Value::Null,
+        ),
+        (
+            "process.restart",
+            json!({"process": 7, "instance_id": null}),
+            "process",
+            json!(7),
+            Value::Null,
+        ),
+        (
+            "schedule.run",
+            json!({"schedule_id": "s-1", "instance_id": instance}),
+            "schedule",
+            json!("s-1"),
+            Value::Null,
+        ),
+        (
+            "firewall.allow",
+            json!({"rule_id": 3, "port": "22"}),
+            "firewall_rule",
+            json!(3),
+            Value::Null,
+        ),
+        (
+            "tool.update",
+            json!({"tool_id": 4}),
+            "tool",
+            json!(4),
+            Value::Null,
+        ),
+        (
+            "cluster.activate",
+            json!({"cluster_id": 5}),
+            "cluster",
+            json!(5),
+            Value::Null,
+        ),
+        (
+            "tasks.check",
+            json!({"task_id": 6}),
+            "task",
+            json!(6),
+            Value::Null,
+        ),
+        (
+            "database_server.create",
+            json!({"server_id": 1, "slug": "pg"}),
+            "database_server",
+            json!("pg"),
+            Value::Null,
+        ),
+        (
+            "database.create",
+            json!({"server_id": 1, "slug": "8", "server": "pg"}),
+            "database_connection",
+            json!("8"),
+            Value::Null,
+        ),
+        (
+            "database_user.create",
+            json!({"server_id": 1, "database": "shop"}),
+            "database_connection",
+            json!("shop"),
+            Value::Null,
+        ),
+        (
+            "websocket.app_rotate",
+            json!({"name": "chat", "app_id": "a"}),
+            "websocket_app",
+            json!("chat"),
+            Value::Null,
+        ),
+        (
+            "instance.replica",
+            json!({"source_instance_id": instance}),
+            "instance",
+            json!(instance),
+            json!("feat"),
+        ),
+        (
+            "instance.database_add",
+            json!({"instance_id": instance, "slug": "db"}),
+            "instance",
+            json!(instance),
+            json!("feat"),
+        ),
+        (
+            "conn.session_hold",
+            json!({"held_id": 1, "instance_id": instance}),
+            "instance",
+            json!(instance),
+            json!("feat"),
+        ),
+    ] {
+        let id_of = start("sabre", kind, input).await;
+        let row = read(&app, SERVING_IP, "?limit=1").await["data"][0].clone();
+        assert_eq!(row["id"], json!(id_of));
+        let name = if name == "feat" {
+            json!(db::instances::get(instance).await.unwrap().unwrap().name)
+        } else {
+            name
+        };
+        assert_eq!(
+            row["target"],
+            json!({"type": target, "id": id, "name": name}),
+            "{kind}"
+        );
+        // Each can end, whatever its input holds.
+        end(id_of, None).await;
+    }
+    // An input that is no object, or no JSON at all, names no record.
+    for params in ["[1]", "not json"] {
+        let id = past("sabre", "node.action", "running", 0, None).await;
+        db::sql("UPDATE operations SET params = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(id.to_string())
+            .bind(params)
+            .update()
+            .await
+            .unwrap();
+        let row = read(&app, SERVING_IP, "?limit=1").await["data"][0].clone();
+        assert_eq!(row["target"]["name"], "sabre");
+    }
+}
+
+/// Whoever reaches one node learns nothing of what is done elsewhere, whatever they ask for.
+#[laravel::test(app = crate::app::testing)]
+async fn a_limited_reader_learns_nothing_of_other_operations(app: Application) {
+    let instance = fleet(&app).await;
+    let hidden = route("shark", "hidden.test").await;
+    let own = start("sabre", "instance.deploy", json!({"instance_id": instance})).await;
+    end(own, Some("deploy.failed")).await;
+    let other = start("shark", "route.create", json!({"route_id": hidden})).await;
+    end(other, Some("deploy.failed")).await;
+    let many = start("*", "node.converge", json!({"nodes": ["sabre", "shark"]})).await;
+    let shark = db::node_ids::find("shark").await.unwrap().unwrap();
+    start(SERVING_NODE, "tasks.check", json!({"task_id": 6})).await;
+
+    let span = "finished_from=2020-01-01T00:00:00Z&finished_before=2099-01-01T00:00:00Z";
+    for (query, found) in [
+        (String::new(), true),
+        ("?sort=-duration".into(), true),
+        (format!("?{span}"), true),
+        ("?error_code=deploy.failed".into(), true),
+        ("?error_code=deploy.failed&sort=-duration".into(), true),
+        (format!("?error_code=deploy.failed&{span}"), true),
+        ("?node=sabre".into(), true),
+        ("?node=shark".into(), false),
+        ("?node=*".into(), false),
+        (format!("?target_type=route&target_id={hidden}"), false),
+        (
+            format!("?target_type=route&target_id={hidden}&sort=-duration"),
+            false,
+        ),
+        (
+            format!("?target_type=route&target_id={hidden}&{span}"),
+            false,
+        ),
+        (format!("?target_type=node&target_id={shark}"), false),
+        ("?target_type=node&target_id=*".into(), false),
+        ("?target_type=task&target_id=6".into(), false),
+        ("?kind=route.create".into(), false),
+    ] {
+        let body = read(&app, MINI, &query).await;
+        let expected = if found { vec![own] } else { Vec::new() };
+        assert_eq!(ids(&body), expected, "{query}");
+        assert_eq!(body["meta"]["total"], expected.len(), "{query}");
+        assert_eq!(body["meta"]["next_cursor"], Value::Null, "{query}");
+        for secret in [
+            "hidden.test",
+            "shark",
+            &shark.to_string(),
+            &other.to_string(),
+            &many.to_string(),
+        ] {
+            assert!(!body.to_string().contains(secret), "{query}: {body}");
+        }
+    }
+    assert_eq!(read(&app, SERVING_IP, "").await["meta"]["total"], 4);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn each_filter_narrows_alone_and_with_the_others(app: Application) {
+    let instance = fleet(&app).await;
+    let mut all = Vec::new();
+    for (node, kind, input, code) in [
+        (
+            "sabre",
+            "instance.deploy",
+            json!({"instance_id": instance}),
+            Some("deploy.failed"),
+        ),
+        (
+            "sabre",
+            "instance.deploy",
+            json!({"instance_id": instance}),
+            None,
+        ),
+        (
+            "sabre",
+            "instance.wake",
+            json!({"instance_id": instance}),
+            Some("deploy.failed"),
+        ),
+        (
+            "shark",
+            "instance.deploy",
+            json!({"instance_id": instance + 1}),
+            Some("deploy.failed"),
+        ),
+        (
+            "shark",
+            "instance.deploy",
+            json!({"instance_id": instance}),
+            Some("other.failed"),
+        ),
+    ] {
+        let id = start(node, kind, input).await;
+        end(id, code).await;
+        all.push(id);
+    }
+    let old = past("sabre", "instance.deploy", "failed", 86_400, Some(5)).await;
+    all.push(old);
+    let open = start("sabre", "instance.deploy", json!({"instance_id": instance})).await;
+    all.push(open);
+    let now = Utc::now();
+    let time = |at: chrono::DateTime<Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let recent = format!(
+        "finished_from={}&finished_before={}",
+        time(now - TimeDelta::hours(1)),
+        time(now + TimeDelta::hours(1))
+    );
+    let target = format!("target_type=instance&target_id={instance}");
+    for (query, found) in [
+        (target.clone(), vec![0, 1, 2, 4, 6]),
+        ("error_code=deploy.failed".into(), vec![0, 2, 3]),
+        ("error_code=synthetic.failed".into(), vec![5]),
+        ("error_code=nothing".into(), vec![]),
+        (recent.clone(), vec![0, 1, 2, 3, 4]),
+        ("sort=-duration".into(), vec![0, 1, 2, 3, 4, 5, 6]),
+        (format!("{target}&error_code=deploy.failed"), vec![0, 2]),
+        (format!("{target}&{recent}"), vec![0, 1, 2, 4]),
+        (format!("{target}&status=running"), vec![6]),
+        (format!("error_code=deploy.failed&{recent}"), vec![0, 2, 3]),
+        (format!("{recent}&status=succeeded"), vec![1]),
+        (format!("{recent}&status=failed&node=sabre"), vec![0, 2]),
+        (
+            format!(
+                "{target}&error_code=deploy.failed&{recent}&status=failed&node=sabre&kind=instance.deploy"
+            ),
+            vec![0],
+        ),
+    ] {
+        let mut expected: Vec<Uuid> = found.iter().map(|at: &usize| all[*at]).collect();
+        expected.sort();
+        for sort in ["", "&sort=-duration"] {
+            if query.contains("sort") && !sort.is_empty() {
+                continue;
+            }
+            let body = read(&app, SERVING_IP, &format!("?{query}{sort}")).await;
+            assert_eq!(body["meta"]["total"], expected.len(), "{query}{sort}");
+            let mut rows = ids(&body);
+            rows.sort();
+            assert_eq!(rows, expected, "{query}{sort}");
+        }
+    }
+
+    let first = read(&app, SERVING_IP, "?sort=-duration&limit=1").await;
+    let longest = first["meta"]["next_cursor"].as_str().unwrap();
+    let first = read(&app, SERVING_IP, "?limit=1").await;
+    let newest = first["meta"]["next_cursor"].as_str().unwrap();
+    for (query, parameter) in [
+        ("target_type=instance".to_owned(), "target_id"),
+        ("target_id=1".into(), "target_type"),
+        ("target_type=secret&target_id=1".into(), "target_type"),
+        ("sort=duration".into(), "sort"),
+        ("sort=-node".into(), "sort"),
+        (format!("finished_from={}", time(now)), "finished_before"),
+        (format!("finished_before={}", time(now)), "finished_from"),
+        (format!("{recent}&status=queued"), "status"),
+        // A cursor belongs to the order it came from.
+        (format!("cursor={longest}"), "cursor"),
+        (format!("{recent}&cursor={longest}"), "cursor"),
+        (format!("sort=-duration&cursor={newest}"), "cursor"),
+    ] {
+        let uri = format!("/api/v1/operations?{query}");
+        let (status, body) = from(&app, SERVING_IP, Method::GET, &uri).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {body}");
+        assert!(
+            body["error"]["details"][parameter].is_array(),
+            "{query}: {body}"
+        );
+    }
+}
+
+/// While somebody reads on, Operations begin, end and go. What was there and stays is there once.
+#[laravel::test(app = crate::app::testing)]
+async fn pages_by_duration_stay_while_operations_come_and_go(app: Application) {
+    fleet(&app).await;
+    let mut open = Vec::new();
+    for age in [90, 80, 70] {
+        open.push(past("sabre", "node.action", "running", age, None).await);
+    }
+    open.reverse();
+    let longest = past("sabre", "node.action", "succeeded", 9000, Some(60_000)).await;
+    let mut equal = Vec::new();
+    for at in 0..6 {
+        let node = if at % 2 == 0 { "sabre" } else { "shark" };
+        equal.push(past(node, "node.action", "failed", 8000 - at * 100, Some(1500)).await);
+    }
+    equal.sort();
+    equal.reverse();
+    let shortest = past("sabre", "node.action", "succeeded", 7000, Some(1499)).await;
+    let all: Vec<Uuid> = open
+        .iter()
+        .chain([&longest])
+        .chain(&equal)
+        .chain([&shortest])
+        .copied()
+        .collect();
+    assert_eq!(ids(&read(&app, SERVING_IP, "?sort=-duration").await), all);
+
+    // The first page ends among those that run, and the third among those that took equally long.
+    let mut found = Vec::new();
+    let mut cursor = String::new();
+    for page in 0.. {
+        let body = read(
+            &app,
+            SERVING_IP,
+            &format!("?sort=-duration&limit=2{cursor}"),
+        )
+        .await;
+        found.extend(ids(&body));
+        let Some(next) = body["meta"]["next_cursor"].as_str() else {
+            break;
+        };
+        cursor = format!("&cursor={next}");
+        // One more begins, one more took as long as others, and one that was read or is still to be read ends.
+        past("sabre", "node.action", "running", 0, None).await;
+        past("shark", "node.action", "succeeded", -1, Some(1500)).await;
+        if let Some(id) = open.get(page) {
+            db::sql("UPDATE operations SET status = 'succeeded', finished_at = ?2 WHERE id = ?1")
+                .unwrap()
+                .bind(id.to_string())
+                .bind(db::ts(Utc::now()))
+                .update()
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(found, all);
+
+    // One that goes takes its place with it, and the others keep theirs.
+    let first = read(&app, SERVING_IP, "?sort=-duration&status=failed&limit=3").await;
+    assert_eq!(ids(&first), equal[..3]);
+    db::sql("DELETE FROM operations WHERE id = ?1")
+        .unwrap()
+        .bind(equal[2].to_string())
+        .delete()
+        .await
+        .unwrap();
+    let next = first["meta"]["next_cursor"].as_str().unwrap();
+    let query = format!("?sort=-duration&status=failed&limit=3&cursor={next}");
+    assert_eq!(ids(&read(&app, SERVING_IP, &query).await), equal[3..]);
+}
+
+/// A long history is neither read nor counted to its end, and an index leads to each page and each count.
+#[laravel::test(app = crate::app::testing)]
+async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Application) {
+    fleet(&app).await;
+    db::sql(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+         INSERT INTO operations (id, node, kind, params, status, error_code, created_at, finished_at)
+         SELECT printf('%08x-0000-4000-8000-000000000000', i), (SELECT id FROM nodes WHERE name = iif(i % 50, 'shark', 'sabre')),
+             'instance.deploy', json_object('instance_id', i % 500), iif(i % 20, 'succeeded', 'failed'),
+             iif(i % 20, NULL, 'synthetic.' || (i % 7)), '2026-12-01 00:00:00+00:00',
+             strftime('%Y-%m-%d %H:%M:%f+00:00', 1796083200 + i % 9000, 'unixepoch') FROM n",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+    for (peer, query, total, capped) in [
+        (SERVING_IP, "", 1000, true),
+        (SERVING_IP, "&status=failed", 1000, true),
+        (SERVING_IP, "&target_type=instance&target_id=7", 200, false),
+        (MINI, "", 1000, true),
+        (MINI, "&error_code=synthetic.1", 143, false),
+    ] {
+        let body = read(&app, peer, &format!("?limit=200{query}")).await;
+        assert_eq!(body["meta"]["total"], total, "{query}");
+        assert_eq!(body["meta"]["total_capped"], capped, "{query}");
+    }
+
+    let statements = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&statements);
+    laravel::db::listen(move |query| seen.lock().unwrap().push(query.sql.clone()));
+    let sabre = db::node_ids::find("sabre")
+        .await
+        .unwrap()
+        .unwrap()
+        .to_string();
+    let some = || Some(vec![sabre.clone()]);
+    let window =
+        || Some("2026-12-01T00:00:00Z".parse().unwrap().."2026-12-02T00:00:00Z".parse().unwrap());
+    let target = Some(("instance", "50"));
+    let code = Some("synthetic.1");
+    for (filter, order, index) in [
+        (
+            Filter {
+                nodes: some(),
+                ..Filter::default()
+            },
+            Order::Newest(None),
+            "operations_node_accepted (node=?",
+        ),
+        (
+            Filter {
+                target,
+                nodes: some(),
+                ..Filter::default()
+            },
+            Order::Newest(None),
+            "operations_target (target_type=? AND target_id=?",
+        ),
+        (
+            Filter {
+                error_code: code,
+                ..Filter::default()
+            },
+            Order::Newest(None),
+            "operations_error (error_code=?",
+        ),
+        (
+            Filter {
+                status: Some(Status::Running),
+                ..Filter::default()
+            },
+            Order::Newest(None),
+            "operations_status (status=?",
+        ),
+        (
+            Filter {
+                window: window(),
+                ..Filter::default()
+            },
+            Order::Finished(None),
+            "operations_finished (status=? AND finished_at>? AND finished_at<?",
+        ),
+        (
+            Filter {
+                window: window(),
+                nodes: some(),
+                ..Filter::default()
+            },
+            Order::Finished(None),
+            "operations_node_finished (node=? AND status=? AND finished_at>? AND finished_at<?",
+        ),
+        (
+            Filter {
+                window: window(),
+                target,
+                ..Filter::default()
+            },
+            Order::Finished(None),
+            "operations_target (target_type=? AND target_id=?",
+        ),
+        (
+            Filter::default(),
+            Order::longest(),
+            "operations_duration (duration_ms>?",
+        ),
+        (
+            Filter {
+                nodes: some(),
+                kind: Some("instance.deploy"),
+                ..Filter::default()
+            },
+            Order::longest(),
+            "operations_duration (duration_ms>?",
+        ),
+    ] {
+        statements.lock().unwrap().clear();
+        let rows = operation_list::list(&filter, &order, 201).await.unwrap();
+        assert!(!rows.is_empty() || filter.status.is_some(), "{filter:?}");
+        operation_list::total(&filter).await.unwrap();
+        let statements = std::mem::take(&mut *statements.lock().unwrap());
+        let mut plans = Vec::new();
+        for statement in &statements {
+            let explain = format!("EXPLAIN QUERY PLAN {statement}").into_boxed_str();
+            let mut query = db::sql(Box::leak(explain)).unwrap();
+            for _ in (1..=12).filter(|at| statement.contains(&format!("?{at}"))) {
+                query = query.bind(None::<String>);
+            }
+            let plan = query.select().await.unwrap();
+            plans.extend(plan.iter().map(|row| row.try_get::<String>(3).unwrap()));
+        }
+        assert!(
+            plans.iter().any(|step| step.contains(index)),
+            "{filter:?} {order:?}: {plans:#?}"
+        );
+        assert!(
+            !plans
+                .iter()
+                .any(|step| step == "SCAN operations" || step == "SCAN o"),
+            "{plans:#?}"
+        );
+        // What is long is in the order of its index: nothing sorts all of it.
+        if matches!(order, Order::Longest { .. }) {
+            let statement = statements
+                .iter()
+                .find(|one| one.contains("duration_ms DESC"))
+                .unwrap();
+            assert!(
+                statement.contains("INDEXED BY operations_duration"),
+                "{statement}"
+            );
+        }
+    }
+}

@@ -11898,7 +11898,7 @@
         "tags": [
           "Operations"
         ],
-        "description": "Lists Operations newest first with optional filters (`node`, `kind`, `status`) and cursor pagination, or those that finished in a span with one status, by when they did. Rows omit `input`, `result`, and `progress` so a page stays within client reply limits; call `operation:show` for the whole record. Resumed Operations stay `running` under the same UUID; interrupted Operations appear as `failed` with `error` starting with `interrupted:`.",
+        "description": "Lists the Operations on the nodes that the caller reaches: its own, those it has a grant to, or all of them with Hub access. They come newest first, by when they finished in a span, or the longest first. Every given filter must hold. A row says what its Operation is about (`target`), how far it is (`step`) and how it failed (`error_code`). Rows omit `input`, `result`, and `progress` so a page stays within client reply limits; call `operation:show` for the whole record. Resumed Operations stay `running` under the same UUID; interrupted Operations appear as `failed` with `error` starting with `interrupted:`.",
         "parameters": [
           {
             "name": "node",
@@ -11922,16 +11922,43 @@
             "name": "status",
             "in": "query",
             "required": false,
-            "description": "Filter by Operation status.",
+            "description": "Filter by Operation status. With `finished_from` it is a final one.",
             "schema": {
               "$ref": "#/components/schemas/OperationStatus"
+            }
+          },
+          {
+            "name": "target_type",
+            "in": "query",
+            "required": false,
+            "description": "Filter by what Operations are about: the `type` of a row's `target`. Goes with `target_id`.",
+            "schema": {
+              "$ref": "#/components/schemas/TargetKind"
+            }
+          },
+          {
+            "name": "target_id",
+            "in": "query",
+            "required": false,
+            "description": "The `id` of that `target`: a numeric ID, the ID that a node keeps under any name, `*` for several nodes, the slug of a database or its server, or the name of a websocket app.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "error_code",
+            "in": "query",
+            "required": false,
+            "description": "Filter by the error code of failed Operations.",
+            "schema": {
+              "type": "string"
             }
           },
           {
             "name": "finished_from",
             "in": "query",
             "required": false,
-            "description": "List what finished from this time on, with `finished_before` and a final `status`. The last one to finish comes first, and only Operations on the nodes that the caller reaches are listed.",
+            "description": "List what finished from this time on, with `finished_before`. Without `sort` the last one to finish comes first.",
             "schema": {
               "type": "string",
               "format": "date-time"
@@ -11945,6 +11972,18 @@
             "schema": {
               "type": "string",
               "format": "date-time"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "description": "`-duration` lists the longest first, from creation to the end. What has not ended has no duration yet and comes before them, the newest first. A cursor belongs to the order it came from.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "-duration"
+              ]
             }
           },
           {
@@ -11973,7 +12012,7 @@
                       }
                     },
                     "meta": {
-                      "$ref": "#/components/schemas/CursorMeta"
+                      "$ref": "#/components/schemas/OperationListMeta"
                     }
                   }
                 }
@@ -36047,7 +36086,10 @@
           "node",
           "kind",
           "status",
+          "target",
+          "step",
           "error",
+          "error_code",
           "created_at",
           "finished_at",
           "poll_after_seconds"
@@ -36069,12 +36111,29 @@
           "status": {
             "$ref": "#/components/schemas/OperationStatus"
           },
+          "target": {
+            "$ref": "#/components/schemas/OperationTarget"
+          },
+          "step": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The phase that runs, or the last one that did. Null when none was reported."
+          },
           "error": {
             "type": [
               "string",
               "null"
             ],
             "description": "Error message if the Operation failed, or null."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Machine-readable code of the failure, or null."
           },
           "created_at": {
             "type": "string",
@@ -36095,6 +36154,62 @@
               "null"
             ],
             "description": "Seconds to wait before polling again while running (starts at 2 seconds, grows by 1 every 10 seconds after the first 10 seconds, capped at 15 seconds), or null once finished."
+          }
+        }
+      },
+      "OperationTarget": {
+        "type": "object",
+        "description": "What an Operation is about: the record that its input names, or else its node.",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "id",
+          "name"
+        ],
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/TargetKind"
+          },
+          "id": {
+            "type": [
+              "integer",
+              "string"
+            ],
+            "description": "The record's ID: a number, the ID that a node keeps under any name, `*` for several nodes, the slug of a database or its server, or the name of a websocket app."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the record is called now: a Route's domain, a Tool's package, a firewall rule's label. Null when it was deleted or has no name here, as with a task or several nodes."
+          }
+        }
+      },
+      "OperationListMeta": {
+        "type": "object",
+        "required": [
+          "next_cursor",
+          "total",
+          "total_capped"
+        ],
+        "properties": {
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque cursor for the next page, or null on the last page."
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000,
+            "description": "How many Operations on all pages match, counted up to 1,000."
+          },
+          "total_capped": {
+            "type": "boolean",
+            "description": "Whether more match than `total` says."
           }
         }
       },

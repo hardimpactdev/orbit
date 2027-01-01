@@ -20,7 +20,7 @@ use crate::{AppState, db};
 const MAC: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 6);
 
 /// A request from `ip`, with no bearer token.
-async fn from(
+pub(super) async fn from(
     app: &Application,
     ip: impl Into<IpAddr>,
     method: Method,
@@ -35,7 +35,7 @@ async fn from(
 }
 
 /// Records an operator node through node:add, as the serving host.
-async fn operator(app: &Application, name: &str, ip: &str, platform: &str) -> Value {
+pub(super) async fn operator(app: &Application, name: &str, ip: &str, platform: &str) -> Value {
     let s = state(app).await;
     let (status, body) = call(
         &s,
@@ -48,7 +48,7 @@ async fn operator(app: &Application, name: &str, ip: &str, platform: &str) -> Va
     body["data"].clone()
 }
 
-async fn grant(app: &Application, serving: &str, consumer: &str) -> Value {
+pub(super) async fn grant(app: &Application, serving: &str, consumer: &str) -> Value {
     let s = state(app).await;
     let (status, body) = call(
         &s,
@@ -488,7 +488,6 @@ async fn assert_finished_items_stay_in_scope(app: &Application, mini: Ipv4Addr, 
     for query in [
         "status=running&finished_from=2026-12-30T08:00:00Z&finished_before=2026-12-30T09:00:00Z"
             .to_owned(),
-        "finished_from=2026-12-30T08:00:00Z&finished_before=2026-12-30T09:00:00Z".to_owned(),
         "status=failed&finished_from=2026-12-30T08:00:00Z".to_owned(),
         "status=failed&finished_from=2026-12-30T09:00:00Z&finished_before=2026-12-30T09:00:00Z"
             .to_owned(),

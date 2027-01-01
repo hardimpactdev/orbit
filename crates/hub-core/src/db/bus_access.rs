@@ -250,7 +250,15 @@ mod tests {
             .await
             .unwrap();
         db::set_nats_key("mini", "its key").await.unwrap();
-        // The later columns of the same table, so that all come back in their order.
+        // The later columns of the same tables, so that all come back in their order.
+        run("DROP INDEX operations_duration").await;
+        run("DROP INDEX operations_target").await;
+        run("DROP INDEX operations_error").await;
+        run("DROP INDEX operations_node_accepted").await;
+        run("ALTER TABLE operations DROP COLUMN duration_ms").await;
+        run("ALTER TABLE operations DROP COLUMN target_id").await;
+        run("ALTER TABLE operations DROP COLUMN target_type").await;
+        run("DELETE FROM migrations WHERE migration = '2027_01_01_000000_operation_list'").await;
         run("ALTER TABLE nodes DROP COLUMN firewall_highest").await;
         run("ALTER TABLE nodes DROP COLUMN firewall_switch").await;
         run("ALTER TABLE firewall_revisions DROP COLUMN access").await;

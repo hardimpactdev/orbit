@@ -1,12 +1,10 @@
 //! Operation routes and public Operation views.
 //!
 //! Ported from Orbit's `operation_show.rs` (`public_input`, `summary`, `poll_after_seconds` backoff).
-//! Left out: old PHP Orbit columns not present on the `operations` table (`target_type`, `target_id`,
-//! `sequence`, `current_step`, `failed_step`, `attempts`, `triggered_by`, `cancel_requested`,
-//! `caller_node_id`, `caller_node_name`, `overdue_since`, `hold_wait_reason`, `assistance`, `steps`);
+//! Left out: old PHP Orbit columns not present on the `operations` table (`sequence`, `current_step`,
+//! `failed_step`, `attempts`, `triggered_by`, `cancel_requested`, `caller_node_id`, `caller_node_name`,
+//! `overdue_since`, `hold_wait_reason`, `assistance`, `steps`);
 //! Orbit exposes live phases under `progress`.
-
-use std::ops::Range;
 
 use axum::{
     Extension,
@@ -28,7 +26,8 @@ use super::{
     finished_place, finished_window, page, page_limit,
 };
 use crate::access::Caller;
-use crate::db::{self, FinishedFilter, Operation, OperationFilter, OperationSummary, Status};
+use crate::db::operation_list::{self, Filter, Order, TARGET_KINDS};
+use crate::db::{self, Operation, OperationSummary, Status};
 
 /// Minimum seconds a caller waits before reading a running Operation again.
 pub const POLL_AFTER_SECS: u64 = 2;
@@ -261,96 +260,117 @@ struct ListQuery {
     node: Option<String>,
     kind: Option<String>,
     status: Option<String>,
+    target_type: Option<String>,
+    target_id: Option<String>,
+    error_code: Option<String>,
     finished_from: Option<String>,
     finished_before: Option<String>,
+    sort: Option<String>,
     limit: Option<usize>,
     cursor: Option<String>,
 }
 
+impl ListQuery {
+    /// The filters that the caller gave, without the node.
+    fn filter(&self) -> ApiResult<Filter<'_>> {
+        let window = finished_window(
+            self.finished_from.as_deref(),
+            self.finished_before.as_deref(),
+        )?;
+        let status = self.status.as_deref().map(|status| {
+            Status::parse(status).ok_or_else(|| {
+                ApiError::validation(
+                    "status",
+                    "status must be queued, running, succeeded, failed or cancelled",
+                )
+            })
+        });
+        let status = status.transpose()?;
+        if window.is_some() && status.is_some_and(Status::is_open) {
+            return Err(ApiError::validation(
+                "status",
+                "status must be succeeded, failed or cancelled with finished_from",
+            ));
+        }
+        let target = match (self.target_type.as_deref(), self.target_id.as_deref()) {
+            (None, None) => None,
+            (Some(kind), Some(id)) => Some((kind, id)),
+            (None, _) => {
+                return Err(ApiError::validation(
+                    "target_type",
+                    "target_type is required with target_id",
+                ));
+            }
+            (_, None) => {
+                return Err(ApiError::validation(
+                    "target_id",
+                    "target_id is required with target_type",
+                ));
+            }
+        };
+        if target.is_some_and(|(kind, _)| !TARGET_KINDS.contains(&kind)) {
+            return Err(ApiError::validation(
+                "target_type",
+                format!("target_type must be one of {}", TARGET_KINDS.join(", ")),
+            ));
+        }
+        Ok(Filter {
+            nodes: None,
+            kind: self.kind.as_deref(),
+            status,
+            target,
+            error_code: self.error_code.as_deref(),
+            window,
+        })
+    }
+
+    /// The order that the caller asked for, from its cursor on. A cursor belongs to one order.
+    fn order(&self, filter: &Filter<'_>) -> ApiResult<Order> {
+        let invalid = || ApiError::validation("cursor", "invalid cursor");
+        let cursor = self.cursor.as_deref();
+        match (self.sort.as_deref(), &filter.window) {
+            (Some("-duration"), _) => cursor.map_or_else(
+                || Ok(Order::longest()),
+                |cursor| Order::longest_after(&decode_cursor(cursor)?).ok_or_else(invalid),
+            ),
+            (Some(_), _) => Err(ApiError::validation("sort", "sort must be -duration")),
+            (None, Some(window)) => Ok(Order::Finished(
+                cursor
+                    .map(|cursor| finished_place(cursor, window))
+                    .transpose()?,
+            )),
+            (None, None) => Ok(Order::Newest(
+                cursor
+                    .map(|cursor| decode_cursor(cursor)?.parse().map_err(|_| invalid()))
+                    .transpose()?,
+            )),
+        }
+    }
+}
+
+/// The Operations on the nodes that the caller reaches, and how many of them match.
 async fn list(
     state: Inject<crate::AppState>,
     Extension(caller): Extension<Caller>,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> ApiResult {
     let Query(q) = query?;
-    match finished_window(q.finished_from.as_deref(), q.finished_before.as_deref())? {
-        Some(window) => finished_page(&state, &caller, q, window).await,
-        None => list_page(q).await,
-    }
-}
-
-/// The Operations that finished in `window` with one status on the nodes that `caller` reaches, the last one first.
-async fn finished_page(
-    state: &crate::AppState,
-    caller: &Caller,
-    q: ListQuery,
-    window: Range<DateTime<Utc>>,
-) -> ApiResult {
     let limit = page_limit(q.limit)?;
-    let status = q.status.as_deref().and_then(Status::parse);
-    let status = status.filter(|status| !status.is_open()).ok_or_else(|| {
-        ApiError::validation(
-            "status",
-            "status must be succeeded, failed or cancelled with finished_from",
-        )
-    })?;
-    let after = q.cursor.as_deref();
-    let after = after
-        .map(|cursor| finished_place(cursor, &window))
-        .transpose()?;
-    let nodes = crate::access::reached_nodes(state, caller).await?;
-    let filter = FinishedFilter {
-        status,
-        window,
-        nodes: nodes.as_deref(),
-        node: q.node.as_deref(),
-        kind: q.kind.as_deref(),
-        after: after.as_ref(),
-    };
-    let mut rows = db::finished_operations(&filter, limit + 1).await?;
+    let mut filter = q.filter()?;
+    let order = q.order(&filter)?;
+    let reached = crate::access::reached_nodes(&state, &caller).await?;
+    filter.nodes = operation_list::nodes(reached.as_deref(), q.node.as_deref()).await?;
+    let mut rows = operation_list::list(&filter, &order, limit + 1).await?;
     let more = rows.len() > limit;
     rows.truncate(limit);
     let next = rows.last().filter(|_| more);
-    let next = next.map(|(place, _)| encode_cursor(&place.position()));
-    let items: Vec<Value> = rows.into_iter().map(|(_, op)| row(op)).collect();
-    Ok(page(items, next))
-}
-
-async fn list_page(q: ListQuery) -> ApiResult {
-    let limit = page_limit(q.limit)?;
-    let status = match q.status.as_deref() {
-        None => None,
-        Some(s) => Some(Status::parse(s).ok_or_else(|| {
-            ApiError::validation(
-                "status",
-                "status must be queued, running, succeeded, failed or cancelled",
-            )
-        })?),
-    };
-    let before = match q.cursor.as_deref() {
-        None => None,
-        Some(c) => Some(
-            decode_cursor(c)?
-                .parse::<i64>()
-                .map_err(|_| ApiError::validation("cursor", "invalid cursor"))?,
-        ),
-    };
-    let filter = OperationFilter {
-        node: q.node.as_deref(),
-        kind: q.kind.as_deref(),
-        status,
-        before,
-    };
-    let mut rows = db::list_operations(&filter, limit + 1).await?;
-    let next = if rows.len() > limit {
-        rows.truncate(limit);
-        rows.last()
-            .map(|(rowid, _)| encode_cursor(&rowid.to_string()))
-    } else {
-        None
-    };
-    let items: Vec<Value> = rows.into_iter().map(|(_, op)| row(op)).collect();
-    Ok(page(items, next))
+    let next = next.map(|last| encode_cursor(&order.position(last)));
+    let (total, capped) = operation_list::total(&filter).await?;
+    let items: Vec<Value> = rows.into_iter().map(|one| row(one.operation)).collect();
+    let mut answer = page(items, next);
+    answer.0["meta"]["total"] = json!(total);
+    answer.0["meta"]["total_capped"] = json!(capped);
+    Ok(answer)
 }
 
 async fn show(Path(id): Path<String>) -> ApiResult<Response> {
