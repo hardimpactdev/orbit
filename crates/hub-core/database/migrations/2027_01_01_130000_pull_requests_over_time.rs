@@ -2,30 +2,40 @@ use laravel::db::Transaction;
 
 /// What `insights:pull-requests` needs to tell a number from one that nobody could know.
 ///
-/// - `pr_sources.connected_at`: since when the Hub reads this repository for the Project. What ended before that is only known
-///   in part, as the first sync stores every open pull request and the last 30 that ended.
-/// - `pr_refusals`: the Projects whose projection was purged because GitHub ended the access to their repository, with the last
-///   time it was read completely. The next read that GitHub answers removes the row.
+/// - `pr_sources.connected_at`: since when the Hub reads this repository for the Project without a break. What ended before that is
+///   only known in part, as the first sync stores every open pull request and the last 30 that ended. NULL while the Project reads
+///   its source in another way: the next read starts again.
+/// - `pr_sources.withheld`: whether GitHub left pull requests out of a full sync since the last complete one.
+/// - `pr_unread`: why nothing is stored of a Project's repository, with the last time that it was read completely. Either GitHub ended
+///   the access, which purged it, or a rate limit met the first read. The next read that GitHub answers removes the row.
 ///
-/// Nobody recorded since when the existing sources are read. They get the earliest time from which their rows are known to be
-/// complete: the oldest read of a row, or when the 30th of the last ended ones changed, as each sync read that many. With fewer
-/// ended ones every pull request is there, and the Project's own creation is the limit.
+/// Nobody recorded since when the existing sources are read, and neither the age of a Project nor what GitHub says of its pull
+/// requests tells. The oldest read that a stored row still has does: the Hub read the repository then. It can have begun before, and
+/// then numbers are missing that could have been known, but none is made up. Without a row it is the last read of the source.
+///
+/// A source can be left from a repository that its Project no longer has. It goes, unless it has the name of the present one, or was
+/// read completely since the Project last changed: GitHub then answered for the present one under a new name.
 ///
 /// Additive only: a Hub rolled back to the previous release ignores all of it.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     for statement in [
+        "DELETE FROM pr_sources WHERE NOT EXISTS (
+             SELECT 1 FROM projects p WHERE p.id = pr_sources.project_id
+               AND ('github.com/' || pr_sources.repository = p.repository_identity COLLATE NOCASE
+                    OR (p.source_access = 'github_app' AND pr_sources.last_reconciled_at > p.updated_at))
+         )",
+        // No foreign key takes them along while a migration runs.
+        "DELETE FROM pull_requests WHERE project_id NOT IN (SELECT project_id FROM pr_sources)",
         "ALTER TABLE pr_sources ADD COLUMN connected_at TEXT",
-        "UPDATE pr_sources SET connected_at = CASE WHEN last_reconciled_at IS NULL THEN updated_at ELSE max(
-             (SELECT p.created_at FROM projects p WHERE p.id = pr_sources.project_id),
-             min(
-                 coalesce((SELECT min(q.synced_at) FROM pull_requests q WHERE q.project_id = pr_sources.project_id), updated_at),
-                 coalesce((SELECT strftime('%Y-%m-%d %H:%M:%S+00:00', q.updated_at) FROM pull_requests q
-                           WHERE q.project_id = pr_sources.project_id AND q.state <> 'open'
-                           ORDER BY q.updated_at DESC LIMIT 1 OFFSET 29), '')
-             )
-         ) END",
-        "CREATE TABLE pr_refusals (
+        "ALTER TABLE pr_sources ADD COLUMN withheld INTEGER NOT NULL DEFAULT 0",
+        "UPDATE pr_sources SET connected_at = coalesce(
+             (SELECT min(q.synced_at) FROM pull_requests q
+              WHERE q.project_id = pr_sources.project_id AND q.repository_id = pr_sources.repository_id),
+             updated_at
+         )",
+        "CREATE TABLE pr_unread (
             project_id INTEGER PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
+            state TEXT NOT NULL CHECK (state IN ('refused', 'rate_limited')),
             last_reconciled_at TEXT
         )",
         "CREATE INDEX pull_requests_opened ON pull_requests (project_id, created_at)",

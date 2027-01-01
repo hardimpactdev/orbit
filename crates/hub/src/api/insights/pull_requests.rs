@@ -4,10 +4,7 @@
 //! no GitHub is asked. What nobody can know is a gap with its reason: all that happened before a repository was connected, and what
 //! GitHub kept from the Hub since the last complete read.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Range,
-};
+use std::{collections::BTreeSet, ops::Range};
 
 use axum::{
     Extension, Json,
@@ -22,7 +19,7 @@ use orbit_extension::{
         Change, Compared, Count, Metric, Period, Reason, Series, Window, nearest_rank,
         runs::MAX_LISTED,
     },
-    insights::{Gap, PullRequestWaits, PullRequestWaitsSource, Reference},
+    insights::{ConnectedRepository, Gap, PullRequestWaits, PullRequestWaitsSource, Reference},
 };
 use orbit_hub_projects::github::pull_requests::observe;
 use serde::{Deserialize, Serialize};
@@ -117,11 +114,10 @@ pub(super) async fn show(
     let (fleet, mut reached) = access::reached_projects(&state, &caller).await?;
     let mut project = None;
     if let Some(named) = &ask.project {
-        let id = projects::named(named).await?;
-        // One that the caller does not reach is no other answer than one that does not exist.
-        let id = id
-            .filter(|id| reached.contains(id))
-            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "No such Project."))?;
+        // Only among those that the caller reaches: another one answers as one that does not exist, and hides none of these.
+        let id = projects::named(named, &reached).await?;
+        let missing = || ApiError::new(StatusCode::NOT_FOUND, "not_found", "No such Project.");
+        let id = id.ok_or_else(missing)?;
         project = Some(Reference::Project(id));
         reached = vec![id];
     }
@@ -280,6 +276,10 @@ impl Repository {
                 observed_at: last,
                 ..SourceState::unavailable(Gap::Refused)
             },
+            Reading::RateLimited { last } => SourceState {
+                observed_at: last,
+                ..SourceState::unavailable(Gap::RateLimited)
+            },
             Reading::Never => SourceState::unavailable(Gap::Unavailable),
         }
     }
@@ -289,6 +289,7 @@ impl Repository {
         match self.connected.reading {
             Reading::Stored { since, .. } => Ok(since),
             Reading::Refused { .. } => Err(Reason::Refused),
+            Reading::RateLimited { .. } => Err(Reason::RateLimited),
             Reading::Never => Err(Reason::Unavailable),
         }
     }
@@ -487,13 +488,19 @@ async fn task_medians(
         let nothing = SourceState::of_parts(std::iter::empty(), None);
         return Ok((nothing, None));
     }
-    let since: BTreeMap<_, _> = repositories
-        .iter()
-        .filter_map(|one| Some((one.connected.project_id, one.since().ok()?)))
-        .collect();
-    let since: Vec<_> = since.into_iter().collect();
+    let known = repositories.iter().filter_map(|one| {
+        Some(ConnectedRepository {
+            project: one.connected.project_id,
+            since: one.since().ok()?,
+            names: [
+                one.connected.repository.clone(),
+                one.connected.named.clone(),
+            ],
+        })
+    });
+    let known: Vec<_> = known.collect();
     let tasks = laravel::resolve::<dyn PullRequestWaitsSource>().await?;
-    let waits = in_time(tasks.waits(host, &since, [clock.previous, clock.current])).await;
+    let waits = in_time(tasks.waits(host, &known, [clock.previous, clock.current])).await;
     let state = SourceState::of(&waits, clock.end);
     let compared = |of: fn(&PullRequestWaits) -> Option<i64>| match &waits {
         Err(gap) => Compared::gap(unanswered(*gap)),

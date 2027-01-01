@@ -12481,7 +12481,7 @@
           {
             "name": "project",
             "in": "query",
-            "description": "The slug or the ID of a Project. Everything in the answer is then about that one.",
+            "description": "The slug or else the ID of a Project that the caller reaches. Everything in the answer is then about that one.",
             "schema": {
               "type": "string"
             }

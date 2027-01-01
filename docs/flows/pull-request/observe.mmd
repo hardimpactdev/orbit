@@ -64,9 +64,11 @@ sequenceDiagram
   alt authorization lost (401 · 403 without rate limit · not installed)
     GH--xG: Installation or repository access denied
     G->>D: Purge revoked projections<br/>record the refusal and the last complete read
+    %%> Nothing is recorded when the Project got another repository while GitHub answered. That holds for every read
   else rate limited (403 · 429)
     GH--xG: Rate limit or Retry-After
     G->>D: Mark source rate_limited until reset<br/>existing projection kept as stale
+    %%> A limit on the first read, which has no source yet, is recorded alone until the next read that GitHub answers
     Note over G: Pause the project & hold its unfinished work<br/>installation lookup, token mint, first page, closed page, and hinted reads alike
   else authorized
     G->>GH: Viewer-free GraphQL read<br/>OrbitInstallationPrSummary · OrbitInstallationPrListPage
@@ -88,7 +90,8 @@ sequenceDiagram
     %%> - a queue, and each PR whose facts failed, also one last seen outside the queue, is tried again after 5 seconds, then after twice as long each time, up to 10 minutes; a missing grant is not
     %%> - the safety sync fills rows stored before these facts existed and catches missed events
     G->>D: Upsert rows & learn what changed<br/>a count or a queue position alone included
-    %%> The first read of a repository records since when it is connected. Another repository, or one whose access had ended, starts again
+    %%> - the first read of a repository records since when it is connected. Another repository, one whose access had ended, or one that the Project read in another way meanwhile, starts again
+    %%> - a full sync is complete, and sets the time of the last good read, only when GitHub left no pull request out of the open or the ended ones. Otherwise the source stays incomplete until one is
     Note over G: Evict the cached views the change can alter<br/>for a hinted PR even when its row stayed the same
     %%> Views:
     %%> - checks and the merge queue evict the detail

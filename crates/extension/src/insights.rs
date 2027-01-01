@@ -340,16 +340,28 @@ pub struct PullRequestWaits {
     pub queue: Option<i64>,
 }
 
+/// A connected repository whose pull requests count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedRepository {
+    /// The Project that has it.
+    pub project: i64,
+    /// Since when. What was merged before does not count.
+    pub since: DateTime<Utc>,
+    /// Its `owner/name` as GitHub has it, and as the Project does: GitHub can have renamed it. A Project can have had another
+    /// repository, whose pull requests do not count.
+    pub names: [String; 2],
+}
+
 /// Tasks' part of the read of pull requests over time.
 pub trait PullRequestWaitsSource: Send + Sync + 'static {
-    /// The waits of the top-level tasks merged in each of `windows`. Only those of `projects` count, each from its own time on.
+    /// The waits of the top-level tasks merged in each of `windows`, whose pull requests are in `repositories`.
     ///
     /// # Errors
     /// A [`Gap`] when Tasks is off or cannot be read.
     fn waits<'a>(
         &'a self,
         host: &'a dyn Host,
-        projects: &'a [(i64, DateTime<Utc>)],
+        repositories: &'a [ConnectedRepository],
         windows: [Window; 2],
     ) -> BoxFuture<'a, Result<[PullRequestWaits; 2], Gap>>;
 }

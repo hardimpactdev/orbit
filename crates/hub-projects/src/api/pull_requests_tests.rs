@@ -101,7 +101,7 @@ async fn list_filters_paginates_and_deduplicates_unchanged_upserts(app: Applicat
     let project = seed_project("orbit", "OR", "hardimpactdev/orbit").await;
     let now = Utc::now();
 
-    store::upsert_source(&PrSource {
+    let source = PrSource {
         project_id: project.id,
         installation_id: 100,
         repository_id: 500,
@@ -111,9 +111,9 @@ async fn list_filters_paginates_and_deduplicates_unchanged_upserts(app: Applicat
         last_reconciled_at: Some(now),
         degraded_reason: None,
         updated_at: now,
-    })
-    .await
-    .unwrap();
+    };
+    let identity = format!("github.com/{}", source.repository);
+    assert!(store::upsert_source(&source, &identity).await.unwrap());
 
     let pr1 = sample_pr(
         project.id,
@@ -253,7 +253,8 @@ async fn queue_fields_round_trip(app: Application) {
         degraded_reason: None,
         updated_at: now,
     };
-    store::upsert_source(&source).await.unwrap();
+    let identity = format!("github.com/{repository}");
+    assert!(store::upsert_source(&source, &identity).await.unwrap());
     crate::db::sql(
         "INSERT INTO pull_requests (project_id, repository_id, number, repository, title, url, state, head_branch,
                                     head_sha, base_branch, checks_state, created_at, updated_at, synced_at, row_hash)
@@ -357,7 +358,8 @@ async fn queue_fields_round_trip(app: Application) {
     for (error, new) in [(refused, true), (refused, false), (None, true)] {
         let recorded = store::set_merge_queue_error(project.id, error, None).await;
         assert_eq!(recorded.unwrap(), new);
-        store::upsert_source(&source).await.unwrap();
+        let identity = format!("github.com/{repository}");
+        assert!(store::upsert_source(&source, &identity).await.unwrap());
         let sync = sync().await;
         assert_eq!(sync["degraded"], error.is_some(), "{sync}");
         let notice = sync["notice"].as_str().unwrap_or_default();
@@ -370,7 +372,8 @@ async fn queue_fields_round_trip(app: Application) {
         repository_id: 501,
         ..source
     };
-    store::upsert_source(&retargeted).await.unwrap();
+    let identity = format!("github.com/{repository}");
+    assert!(store::upsert_source(&retargeted, &identity).await.unwrap());
     assert_eq!(sync().await["degraded"], false);
 }
 
@@ -380,7 +383,7 @@ async fn uninstall_purge_and_head_sha_resolution_work(app: Application) {
     let project = seed_project("client-app", "CA", "client/app").await;
     let now = Utc::now();
 
-    store::upsert_source(&PrSource {
+    let source = PrSource {
         project_id: project.id,
         installation_id: 777,
         repository_id: 901,
@@ -390,9 +393,9 @@ async fn uninstall_purge_and_head_sha_resolution_work(app: Application) {
         last_reconciled_at: Some(now),
         degraded_reason: None,
         updated_at: now,
-    })
-    .await
-    .unwrap();
+    };
+    let identity = format!("github.com/{}", source.repository);
+    assert!(store::upsert_source(&source, &identity).await.unwrap());
     let pr = sample_pr(
         project.id,
         901,

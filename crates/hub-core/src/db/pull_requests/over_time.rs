@@ -17,6 +17,8 @@ pub struct Connected {
     pub name: String,
     /// As `owner/name`.
     pub repository: String,
+    /// The same as the Project has it. GitHub can have given the repository another name since.
+    pub named: String,
     pub reading: Reading,
 }
 
@@ -30,11 +32,13 @@ pub enum Reading {
         /// The last time that all of them were read.
         last: Option<DateTime<Utc>>,
         state: SourceState,
-        /// Whether GitHub left pull requests out of its last answer, or refused the whole list.
+        /// Whether GitHub left pull requests out of an answer since then, or refused a whole list.
         withheld: bool,
     },
     /// GitHub ended the access, so nothing of it is stored. It was read completely at `last`.
     Refused { last: Option<DateTime<Utc>> },
+    /// GitHub's rate limit met the read that would have stored it first. It can have been read at `last` before its access ended.
+    RateLimited { last: Option<DateTime<Utc>> },
     /// It was never read.
     Never,
 }
@@ -45,10 +49,10 @@ pub async fn connected(projects: &[i64]) -> Result<Vec<Connected>> {
     let rows = sql(
         "SELECT p.id, p.slug, p.name, coalesce(s.repository, substr(p.repository_identity, 12)),
                 coalesce(s.connected_at, s.updated_at), coalesce(s.last_reconciled_at, r.last_reconciled_at), s.state,
-                s.merge_queue_error IS NOT NULL, r.project_id IS NOT NULL
+                s.withheld OR s.merge_queue_error IS NOT NULL, r.state, coalesce(substr(p.repository_identity, 12), '')
          FROM json_each(?1) own JOIN projects p ON p.id = own.value
          LEFT JOIN pr_sources s ON s.project_id = p.id
-         LEFT JOIN pr_refusals r ON r.project_id = p.id
+         LEFT JOIN pr_unread r ON r.project_id = p.id
          WHERE s.project_id IS NOT NULL
             OR (p.source_access = 'github_app' AND p.repository_identity LIKE 'github.com/%')
          ORDER BY p.name COLLATE NOCASE, p.id",
@@ -68,14 +72,18 @@ fn connected_row(row: &Row) -> Result<Connected> {
             state: SourceState::parse(&state)?,
             withheld: row.try_get(7)?,
         },
-        None if row.try_get(8)? => Reading::Refused { last },
-        None => Reading::Never,
+        None => match row.try_get::<Option<String>>(8)?.as_deref() {
+            Some("rate_limited") => Reading::RateLimited { last },
+            Some(_) => Reading::Refused { last },
+            None => Reading::Never,
+        },
     };
     Ok(Connected {
         project_id: row.try_get(0)?,
         slug: row.try_get(1)?,
         name: row.try_get(2)?,
         repository: row.try_get(3)?,
+        named: row.try_get(9)?,
         reading,
     })
 }
@@ -196,9 +204,10 @@ mod tests {
         .map(drop)
     }
 
-    /// A source from before the Hub recorded it is known from the earliest time at which its rows are sure to be complete.
+    /// A source from before the Hub recorded it is known since the oldest read on record, however old its Project and its pull
+    /// requests are. One of a repository that its Project no longer has goes, and one that GitHub renamed stays.
     #[test]
-    fn an_existing_source_is_known_since_its_rows_are_complete() {
+    fn an_existing_source_is_known_since_its_oldest_read() {
         let dir = tempfile::tempdir().unwrap();
         let key = Encrypter::generate_key(Cipher::Aes256Cbc);
         let agent = crate::bus::fake::Agent::new(|_, _| Ok(serde_json::json!({})));
@@ -206,39 +215,40 @@ mod tests {
         laravel::testing::__run(app.scope(async || {
             migrate(|name| name < MIGRATION).await.unwrap();
             for statement in [
-                "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
-                 SELECT value, 'p' || value, 'p' || value, 'p' || value, 'laravel', 'github_app', '2026-11-01 00:00:00+00:00', 't'
-                 FROM json_each('[1, 2, 3, 4]')",
-                // The fourth was never read completely.
+                // 5 and 6 have another repository than their source: 5 changed after the last read of that, and 6 before.
+                "INSERT INTO projects (id, name, slug, code, type, source_access, repository_identity, created_at, updated_at)
+                 SELECT value, 'p' || value, 'p' || value, 'p' || value, 'laravel', 'github_app',
+                        'github.com/' || iif(value < 5, 'Acme/p', 'acme/other') || value, '2026-11-01 00:00:00+00:00',
+                        iif(value = 5, '2026-12-30 10:05:00+00:00', '2026-12-30 09:00:00+00:00')
+                 FROM json_each('[1, 2, 3, 4, 5, 6]')",
                 "INSERT INTO pr_sources (project_id, installation_id, repository_id, repository, state, last_reconciled_at, updated_at)
                  SELECT id, 1, id, 'acme/' || slug, 'current', iif(id = 4, NULL, '2026-12-30 10:00:00+00:00'),
                         '2026-12-30 10:00:00+00:00' FROM projects",
-                // 1 has 29 that ended. 2 and 3 have 40, a day apart, and the oldest row of 3 was read on 25 November.
+                // 1 has a few that ended, and 2 more than a sync reads. 3 and 4 have none, and nobody knows more than the last read.
                 "WITH RECURSIVE n (i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 39)
                  INSERT INTO pull_requests (project_id, repository_id, number, repository, title, url, state, head_branch, head_sha,
                                             base_branch, created_at, updated_at, closed_at, synced_at, row_hash)
-                 SELECT p.id, p.id, i + 1, 'r', 't', 'u', 'closed', 'b', 's', 'main', '2026-10-01T00:00:00Z', at, at,
-                        iif(p.id = 3 AND i = 39, '2026-11-25 03:00:00+00:00', '2026-12-29 00:00:00+00:00'), 'h'
-                 FROM projects p, (SELECT i, strftime('%Y-%m-%dT%H:%M:%SZ', '2026-12-30 08:00:00', '-' || i || ' days') AS at FROM n)
-                 WHERE p.id > 1 OR i < 29",
+                 SELECT p.id, p.id, i + 1, 'r', 't', 'u', 'closed', 'b', 's', 'main', '2026-10-01T00:00:00Z', '2026-10-02T00:00:00Z',
+                        '2026-10-02T00:00:00Z', iif(i = 1, '2026-12-28 03:00:00+00:00', '2026-12-30 10:00:00+00:00'), 'h'
+                 FROM projects p, n WHERE p.id IN (2, 5, 6) OR (p.id = 1 AND i < 4)",
             ] {
                 sql(statement).unwrap().statement().await.unwrap();
             }
             migrate(|_| true).await.unwrap();
-            let connected = connected(&[1, 2, 3, 4]).await.unwrap();
+            let connected = connected(&[1, 2, 3, 4, 5, 6]).await.unwrap();
             let since = connected.iter().map(|one| match one.reading {
-                Reading::Stored { since, .. } => since.to_rfc3339(),
-                _ => panic!("{one:?}"),
+                Reading::Stored { since, .. } => Some(since.to_rfc3339()),
+                _ => None,
             });
+            let read = Some("2026-12-28T03:00:00+00:00".to_owned());
+            let last = Some("2026-12-30T10:00:00+00:00".to_owned());
             assert_eq!(
                 since.collect::<Vec<_>>(),
-                [
-                    "2026-11-01T00:00:00+00:00",
-                    "2026-12-01T08:00:00+00:00",
-                    "2026-11-25T03:00:00+00:00",
-                    "2026-12-30T10:00:00+00:00",
-                ]
+                [read.clone(), read.clone(), last.clone(), last, None, read]
             );
+            assert_eq!(connected[4].repository, "acme/other5");
+            let left = sql("SELECT count(*) FROM pull_requests WHERE project_id = 5");
+            assert_eq!(left.unwrap().scalar::<i64>().await.unwrap(), Some(0));
         }));
     }
 }

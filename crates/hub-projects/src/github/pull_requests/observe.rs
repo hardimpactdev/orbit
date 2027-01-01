@@ -969,7 +969,10 @@ impl PrObserver {
                 .await;
             if let Err(error) = synced {
                 self.list_failed(to, &error, news).await;
-                if self.stopped(project_id, &error, &mut work, news).await {
+                if matches!(error, PrReadError::MergeQueue(_)) {
+                    withheld(project_id).await;
+                }
+                if self.stopped(to, &error, &mut work, news).await {
                     return;
                 }
             }
@@ -980,7 +983,7 @@ impl PrObserver {
             let read = self.sync_queues(to, &mut work, news).await;
             if let Err(error) = read {
                 self.list_failed(to, &error, news).await;
-                if self.stopped(project_id, &error, &mut work, news).await {
+                if self.stopped(to, &error, &mut work, news).await {
                     return;
                 }
                 let named = std::mem::take(&mut work.named);
@@ -993,7 +996,7 @@ impl PrObserver {
             && let Err(error) = self.resume(to, &mut work, news).await
         {
             self.list_failed(to, &error, news).await;
-            if self.stopped(project_id, &error, &mut work, news).await {
+            if self.stopped(to, &error, &mut work, news).await {
                 return;
             }
         }
@@ -1003,7 +1006,7 @@ impl PrObserver {
             let read = self.reported();
             match fetch_pr_summary(read_cache, api, project_id, repo, number, now).await {
                 Ok((item, installation_id)) => {
-                    let _ = store::upsert_source(&PrSource {
+                    let source = PrSource {
                         project_id,
                         installation_id,
                         repository_id: item.repository_id,
@@ -1013,12 +1016,12 @@ impl PrObserver {
                         last_reconciled_at: None,
                         degraded_reason: None,
                         updated_at: now,
-                    })
-                    .await;
+                    };
+                    let _ = store::upsert_source(&source, &repo.identity()).await;
                     self.store(&item, hinted, read, news).await;
                 }
                 Err(error) => {
-                    if self.stopped(project_id, &error, &mut work, news).await {
+                    if self.stopped(to, &error, &mut work, news).await {
                         return;
                     }
                     if let PrReadError::MergeQueue(reason) = &error {
@@ -1155,7 +1158,9 @@ impl PrObserver {
             };
             let mut page =
                 fetch_repository_list_page(to.read_cache, to.api, to.repo, params).await?;
-            let _ = store::upsert_source(&source(project_id, &page, None, now)).await;
+            let _ =
+                store::upsert_source(&source(project_id, &page, None, now), &to.repo.identity())
+                    .await;
             let mut failed = BTreeSet::new();
             for item in &page.items {
                 look.waiting.remove(&item.number);
@@ -1274,7 +1279,7 @@ impl PrObserver {
             && let Ok((_, installation_id, _)) =
                 read_token(to.read_cache, to.api, to.repo, Permission::PullRequests).await
         {
-            let _ = store::upsert_source(&PrSource {
+            let source = PrSource {
                 project_id: to.project_id,
                 installation_id,
                 repository_id: 0,
@@ -1284,8 +1289,8 @@ impl PrObserver {
                 last_reconciled_at: None,
                 degraded_reason: None,
                 updated_at: now,
-            })
-            .await;
+            };
+            let _ = store::upsert_source(&source, &to.repo.identity()).await;
         }
         self.gap(to.project_id, Some(reason), Some(now), news).await;
     }
@@ -1388,11 +1393,12 @@ impl PrObserver {
     /// the next read.
     async fn stopped(
         &self,
-        project_id: i64,
+        to: Upstream<'_>,
         error: &PrReadError,
         work: &mut Work,
         news: &mut News,
     ) -> bool {
+        let (project_id, identity) = (to.project_id, to.repo.identity());
         match error {
             PrReadError::NotAuthorized(reason) => {
                 tracing::warn!(
@@ -1407,7 +1413,10 @@ impl PrObserver {
                     queue.owed.remove(&project_id);
                     queue.scans.remove(&project_id);
                 }
-                if store::purge_project(project_id).await.is_ok_and(|n| n > 0) {
+                if store::refused(project_id, &identity)
+                    .await
+                    .is_ok_and(|n| n > 0)
+                {
                     news.changed = true;
                 }
                 true
@@ -1417,7 +1426,9 @@ impl PrObserver {
                 let until = pause_end(*retry_at, now);
                 tracing::warn!(project_id, %until, "pr observer paused by a GitHub rate limit");
                 self.pauses().insert(project_id, until);
-                if let Err(error) = store::mark_rate_limited(project_id, until, now).await {
+                if let Err(error) =
+                    store::mark_rate_limited(project_id, &identity, until, now).await
+                {
                     tracing::warn!(project_id, %error, "pr observer could not record a rate limit");
                 }
                 self.hold(project_id, until, std::mem::take(work));
@@ -1456,7 +1467,7 @@ impl PrObserver {
     }
 
     /// Reads every open and the recent closed pull requests of one Project, and takes those it read out of `work`, its merge
-    /// queues included.
+    /// queues included. It is a complete read only when GitHub left nothing out of any list.
     async fn sync_project_full(
         &self,
         api: &str,
@@ -1480,14 +1491,16 @@ impl PrObserver {
             fetch_repository_list_page(read_cache, api, repo, params).await
         };
 
+        let identity = repo.identity();
         let mut scanned = false;
+        let mut left_out = false;
         let mut deeper = None;
         let mut gap = None;
         let mut failed = BTreeSet::new();
         let mut read = self.reported();
         let mut open = page(&["OPEN"], 50, None).await?;
         for number in 1.. {
-            let _ = store::upsert_source(&source(project_id, &open, None, now)).await;
+            let _ = store::upsert_source(&source(project_id, &open, None, now), &identity).await;
             for item in &open.items {
                 seen.insert(item.number);
                 self.store(item, hinted(item.number), read, news).await;
@@ -1497,6 +1510,11 @@ impl PrObserver {
             }
             self.owe(project_id, &BTreeSet::new(), &failed);
             gap = gap.or(open.gap.take());
+            // At once, because a later page can fail.
+            if open.left_out {
+                left_out = true;
+                withheld(project_id).await;
+            }
             let Some(after) = open.next_cursor.take() else {
                 scanned = true;
                 break;
@@ -1553,6 +1571,10 @@ impl PrObserver {
             seen.insert(item.number);
             self.store(item, hinted(item.number), read, news).await;
         }
+        if closed.left_out {
+            left_out = true;
+            withheld(project_id).await;
+        }
 
         // Reconcile any previously-stored open PR that disappeared from a verified complete open scan
         // by fetching its individual summary (never deleting/guessing blindly!).
@@ -1580,13 +1602,22 @@ impl PrObserver {
                     }
                 }
             }
-            let _ = store::upsert_source(&source(project_id, &closed, Some(now), now)).await;
+            let complete = (!left_out).then_some(now);
+            let source = source(project_id, &closed, complete, now);
+            let _ = store::upsert_source(&source, &identity).await;
         }
         if open_complete {
             work.queues.clear();
             work.named.clear();
         }
         Ok(())
+    }
+}
+
+/// Records that a full sync was not complete, because GitHub kept something from it.
+async fn withheld(project_id: i64) {
+    if let Err(error) = store::mark_withheld(project_id).await {
+        tracing::warn!(project_id, %error, "pr observer could not record an incomplete sync");
     }
 }
 

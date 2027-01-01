@@ -214,13 +214,17 @@ pub async fn get_project(slug: &str) -> Result<Option<Project>> {
         .transpose()
 }
 
-/// The ID of the Project that `name` is the slug of, or else the ID.
-pub async fn named(name: &str) -> Result<Option<i64>> {
+/// The one of the Projects `among` that `name` is the slug of, or else the ID. One that is not among them takes no part in it.
+pub async fn named(name: &str, among: &[i64]) -> Result<Option<i64>> {
+    let among = serde_json::to_string(among)
+        .map_err(|error| laravel::Error::msg(format!("encode the Projects: {error}")))?;
     sql(
-        "SELECT id FROM projects WHERE slug = ?1 COLLATE NOCASE OR CAST(id AS TEXT) = ?1
+        "SELECT id FROM projects
+         WHERE id IN (SELECT value FROM json_each(?2)) AND (slug = ?1 COLLATE NOCASE OR CAST(id AS TEXT) = ?1)
          ORDER BY slug = ?1 COLLATE NOCASE DESC LIMIT 1",
     )?
     .bind(name)
+    .bind(among)
     .scalar()
     .await
 }
@@ -370,7 +374,18 @@ pub async fn insert_project(f: &ProjectFields, now: DateTime<Utc>) -> Result<Pro
     Ok(project)
 }
 
+/// Writes the fields of a Project. What was read of a repository that it has no longer goes at once
+/// ([`super::pull_requests::project_changes`]).
 pub async fn update_project(id: i64, f: &ProjectFields, now: DateTime<Utc>) -> Result<Project> {
+    super::transaction(async |_| {
+        let identity = f.repository_identity.as_deref();
+        super::pull_requests::project_changes(id, identity, &f.source_access).await?;
+        write_project(id, f, now).await
+    })
+    .await
+}
+
+async fn write_project(id: i64, f: &ProjectFields, now: DateTime<Utc>) -> Result<Project> {
     sql(
         "UPDATE projects SET name = ?2, slug = ?3, code = ?4, type = ?5, repository_url = ?6,
              repository_identity = ?7, source_access = ?8, default_branch = ?9, root = ?10,

@@ -20,6 +20,9 @@ use crate::{
     db,
 };
 
+#[path = "pull_requests_source_tests.rs"]
+mod source;
+
 const PATH: &str = "/api/v1/insights/pull-requests";
 const READER: &str = "reader";
 const READER_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 20);
@@ -37,7 +40,8 @@ fn end() -> DateTime<Utc> {
 async fn project(slug: &str, node: Option<&str>) -> i64 {
     db::sql(
         "INSERT INTO projects (name, slug, code, type, source_access, repository_identity, node, created_at, updated_at)
-         VALUES (upper(?1), ?1, ?1, 'laravel', 'github_app', 'github.com/acme/' || ?1,
+         VALUES (upper(?1), ?1, (SELECT char(65 + count(*) / 676, 65 + count(*) / 26 % 26, 65 + count(*) % 26) FROM projects),
+                 'laravel-app', 'github_app', 'github.com/acme/' || ?1,
                  (SELECT id FROM nodes WHERE name = ?2), ?3, ?3) RETURNING id",
     )
     .unwrap()
@@ -117,6 +121,11 @@ async fn pull(project: i64, number: i64, opened: DateTime<Utc>, now: Now) {
 /// The answer about `projects` for somebody with Hub access, as the wire has it.
 async fn answer(app: &Application, projects: &[i64], period: Period, now: DateTime<Utc>) -> Value {
     state(app).await;
+    answered(projects, period, now).await
+}
+
+/// [`answer`] of the Hub that is running.
+async fn answered(projects: &[i64], period: Period, now: DateTime<Utc>) -> Value {
     let host = laravel::resolve::<dyn orbit_extension::Host>()
         .await
         .unwrap();
@@ -569,7 +578,7 @@ async fn a_month_with_5000_pull_requests_reads_by_index_in_time(app: Application
     .unwrap();
     db::sql(
         "INSERT INTO task_publications (task_id, pull_request, published_at, pr_ready_at, pr_enqueued_at)
-         SELECT id, json_object('number', number, 'url', 'u'), created_at, created_at, merged_at FROM tasks",
+         SELECT id, json_object('number', number, 'url', 'https://github.com/acme/shop/pull/' || number), created_at, created_at, merged_at FROM tasks",
     )
     .unwrap()
     .statement()
@@ -658,13 +667,16 @@ async fn task(project: i64, number: i64, merged: DateTime<Utc>, [review, ready, 
     .unwrap();
     db::sql(
         "INSERT INTO task_publications (task_id, pull_request, published_at, pr_ready_at, pr_enqueued_at)
-         VALUES (?1, '{}', ?2, ?3, ?4)",
+         SELECT ?1, json_object('number', ?5, 'url', 'https://github.com/acme/' || slug || '/pull/' || ?5), ?2, ?3, ?4
+         FROM projects WHERE id = ?6",
     )
     .unwrap()
     .bind(id)
     .bind(before(review + ready + queue))
     .bind(before(ready + queue))
     .bind(before(queue))
+    .bind(number)
+    .bind(project)
     .statement()
     .await
     .unwrap();
@@ -771,9 +783,14 @@ async fn a_reader_gets_only_the_repositories_that_it_reaches(app: Application) {
         pull(id, 100, ago(3), Now::Open).await;
     }
     // GitHub keeps something from the Hub of another repository only.
-    db::pull_requests::mark_rate_limited(hidden, now + TimeDelta::hours(1), now)
-        .await
-        .unwrap();
+    db::pull_requests::mark_rate_limited(
+        hidden,
+        "github.com/acme/hidden",
+        now + TimeDelta::hours(1),
+        now,
+    )
+    .await
+    .unwrap();
 
     let refused = app
         .get(format!("{PATH}?period=24h"))
@@ -854,6 +871,44 @@ async fn a_reader_gets_only_the_repositories_that_it_reaches(app: Application) {
         93.0
     );
     assert_eq!(medians(&all, "current")[0], 54_000_000.0);
+}
+
+/// The name of a Project that the reader does not reach takes no ID from one that it does, and says nothing of itself.
+#[laravel::test(app = crate::app::testing)]
+async fn a_hidden_slug_takes_no_id_from_a_visible_project(app: Application) {
+    state(&app).await;
+    let now = Utc::now();
+    node(READER, READER_IP).await;
+    for (host, name) in [(14, "app"), (15, "elsewhere")] {
+        node(name, Ipv4Addr::new(10, 44, 0, host)).await;
+    }
+    db::access::add_grant(READER, "app", now).await.unwrap();
+    let own = project("own", Some("app")).await;
+    connect(own, now - TimeDelta::days(90), Some(now)).await;
+    pull(own, 1, now - TimeDelta::minutes(9), Now::Open).await;
+    let before = seen(&app, &format!("period=24h&project={own}")).await;
+    assert_eq!(before["project"]["id"], own);
+
+    // A slug can be a number, and this one is the ID of the visible Project.
+    let hidden = project(&own.to_string(), Some("elsewhere")).await;
+    connect(hidden, now - TimeDelta::days(90), Some(now)).await;
+    let after = seen(&app, &format!("period=24h&project={own}")).await;
+    for part in ["project", "series", "projects"] {
+        assert_eq!(after[part], before[part], "{part}");
+    }
+    let mut refusals = BTreeSet::new();
+    for name in [hidden.to_string(), "999999".into(), "missing".into()] {
+        let response = app
+            .get(format!("{PATH}?period=24h&project={name}"))
+            .with_ip(READER_IP)
+            .await;
+        response.assert_status(404);
+        refusals.insert(response.json()["error"]["message"].to_string());
+    }
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    // Who reaches both gets the one with that slug, as the list does.
+    let all = app.get(format!("{PATH}?period=24h&project={own}")).await;
+    assert_eq!(all.json()["data"]["project"]["id"], hidden);
 }
 
 /// What GitHub kept from the Hub is missing since the last complete read, which the answer names. What is stored stays, and the
@@ -967,12 +1022,16 @@ async fn a_limit_or_refusal_of_github_is_told_with_the_last_good_read(app: Appli
         degraded_reason: None,
         updated_at: at("2026-12-30T10:00:00Z"),
     };
-    db::pull_requests::upsert_source(&source).await.unwrap();
+    db::pull_requests::upsert_source(&source, "github.com/acme/shop")
+        .await
+        .unwrap();
     let later = db::pull_requests::PrSource {
         updated_at: end(),
         ..source
     };
-    db::pull_requests::upsert_source(&later).await.unwrap();
+    db::pull_requests::upsert_source(&later, "github.com/acme/shop")
+        .await
+        .unwrap();
     let back = answer(&app, &[shop], Period::Day, end()).await;
     assert_eq!(back["sources"]["github"]["status"], "available");
     let merged = &series(&back, "pull_requests", "merged")["current"];
