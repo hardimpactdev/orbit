@@ -474,14 +474,15 @@ fn offer(installed: &[Installed]) -> Option<Offer<'_>> {
     })
 }
 
-/// Shows what was observed as `available_version` on the installed Tools of `manager`, whose installed version the evidence
-/// is about. It changes no version, intent or status.
+/// Shows what was observed as `available_version` on the Tools of `manager` that nothing is writing now, also where the last
+/// write failed. It changes no version, intent or status. An answer about another version than the Tool's makes no offer for
+/// it, and the last offer goes: the manager no longer makes that one.
 async fn offer_updates(node: &str, manager: &str) -> Result<()> {
-    for tool in super::list(node)
-        .await?
-        .iter()
-        .filter(|tool| tool.manager == manager && tool.owned && tool.status == "installed")
-    {
+    for tool in super::list(node).await?.iter().filter(|tool| {
+        tool.manager == manager
+            && tool.owned
+            && matches!(tool.status.as_str(), "installed" | "failed")
+    }) {
         let installed = tool
             .observation
             .as_ref()
@@ -489,9 +490,10 @@ async fn offer_updates(node: &str, manager: &str) -> Result<()> {
         let about = installed
             .iter()
             .any(|one| !one.inactive && Some(&one.version) == tool.installed_version.as_ref());
-        let Some(offer) = offer(installed).filter(|_| about) else {
+        let Some(answer) = offer(installed) else {
             continue;
         };
+        let offer = if about { answer } else { Offer::default() };
         let version_changed = tool.available_version.as_deref() != offer.version;
         if !version_changed && tool.updates_checked_at == offer.checked_at {
             continue;
@@ -950,6 +952,202 @@ mod tests {
                 "{covered}"
             );
         }
+    }
+
+    /// What a record shows of updates is about the version it shows. A version that no check looked at or offered has neither
+    /// an offer nor a time, whoever installed it, and both reads say the same.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_managed_tool_that_moved_past_its_check_shows_no_offer(_app: laravel::Application) {
+        db::insert_node("mac", "h", &[], at(0)).await.unwrap();
+        let heartbeat =
+            async |package: &str, version: &str, check: Option<&ToolUpdateState>, minute| {
+                let brew = |one| BTreeMap::from([("brew".to_owned(), one)]);
+                let tools = brew(BTreeMap::from([(package.to_owned(), version.to_owned())]));
+                let packages = BTreeMap::from([(
+                    "brew".to_owned(),
+                    BTreeMap::from([(package.to_owned(), vec![version.to_owned()])]),
+                )]);
+                let checks = check.map_or_else(BTreeMap::new, |check| {
+                    BTreeMap::from([(
+                        "brew".to_owned(),
+                        BTreeMap::from([(package.to_owned(), check.clone())]),
+                    )])
+                });
+                tdb::refresh_macos_observed(
+                    "mac",
+                    &tools,
+                    &packages,
+                    &BTreeMap::new(),
+                    &checks,
+                    check.map(|_| at(1)),
+                    at(minute),
+                )
+                .await
+                .unwrap();
+                let tool = tdb::find("mac", "brew", package).await.unwrap().unwrap();
+                let seen = tool.observation.clone().unwrap();
+                assert_eq!(seen.installed[0].version, version);
+                let row = Offer {
+                    version: tool.available_version.as_deref(),
+                    checked_at: tool.updates_checked_at,
+                };
+                assert_eq!(
+                    row,
+                    offer(&seen.installed).unwrap_or_default(),
+                    "{package} {version}"
+                );
+                (
+                    tool.installed_version,
+                    tool.available_version,
+                    tool.updates_checked_at,
+                )
+            };
+        let shows = |installed: &str, offer: Option<&str>, checked: Option<u32>| {
+            (
+                Some(installed.to_owned()),
+                offer.map(str::to_owned),
+                checked.map(at),
+            )
+        };
+        for (package, offered, moved, after) in [
+            // Checked as current, then upgraded outside Orbit.
+            ("current", None, "2", shows("2", None, None)),
+            // Offered 2, then upgraded past it, and to it: that check did name 2.
+            ("past", Some("2"), "3", shows("3", None, None)),
+            ("offered", Some("2"), "2", shows("2", None, Some(1))),
+        ] {
+            // The agent still sends its last check, or leaves the manager out after a failed one.
+            for resent in [true, false] {
+                let package = format!("{package}-{resent}");
+                managed("mac", "brew", &package).await;
+                let check = ToolUpdateState {
+                    available_version: offered.map(str::to_owned),
+                    needs_quit: offered.is_some(),
+                    checked_version: Some("1".into()),
+                };
+                let resent = resent.then_some(&check);
+                assert_eq!(
+                    heartbeat(&package, "1", Some(&check), 2).await,
+                    shows("1", offered, Some(1))
+                );
+                // The same version, whose recheck fails: what the last one said stays, as old as it is.
+                assert_eq!(
+                    heartbeat(&package, "1", None, 3).await,
+                    shows("1", offered, Some(1))
+                );
+                assert_eq!(
+                    heartbeat(&package, moved, resent, 4).await,
+                    after,
+                    "{package}"
+                );
+                assert_eq!(
+                    heartbeat(&package, moved, resent, 5).await,
+                    after,
+                    "{package}"
+                );
+                let tool = tdb::find("mac", "brew", &package).await.unwrap().unwrap();
+                assert!(!tool.needs_quit && tool.owned && tool.status == "installed");
+            }
+        }
+
+        // The same when Orbit itself installs or adopts a version that the check does not know.
+        for (write, package) in [("update", "w"), ("adopt", "a")] {
+            for (version, checked) in [("1", Some(1)), ("2", Some(1)), ("3", None)] {
+                let tool = managed("mac", "brew", &format!("{package}-{version}")).await;
+                tdb::set_update_availability(tool.id, Some("2"), true, Some(at(1)))
+                    .await
+                    .unwrap();
+                if write == "update" {
+                    tdb::set_installed(tool.id, Some(version), None, at(2))
+                        .await
+                        .unwrap();
+                } else {
+                    tdb::adopt(tool.id, None, None, version, at(2))
+                        .await
+                        .unwrap();
+                }
+                let tool = tdb::get(tool.id).await.unwrap().unwrap();
+                let offer = (version == "1").then_some("2");
+                assert_eq!(
+                    (
+                        tool.available_version.as_deref(),
+                        tool.updates_checked_at,
+                        tool.needs_quit
+                    ),
+                    (offer, checked.map(at), offer.is_some()),
+                    "{write} {version}"
+                );
+            }
+        }
+    }
+
+    /// A Tool whose update failed still shows what apt offers now: a withdrawn offer goes, an unread one stays. Nothing else
+    /// of the Tool changes.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_failed_tool_follows_apts_answer_and_stays_failed(_app: laravel::Application) {
+        db::insert_node("n1", "h", &[], at(0)).await.unwrap();
+        let withdrawn = |version: &str| {
+            let mut one = apt("amd64", version, None);
+            one["candidate"] = Value::Null;
+            one
+        };
+        let scanned = async |package: &str, one: Value, minute| {
+            let mut scans = [scan("apt", json!([row(package, &[one])]))];
+            record_scan("n1", &mut scans, at(minute)).await.unwrap();
+            tdb::find("n1", "apt", package).await.unwrap().unwrap()
+        };
+        let shown = |tool: &Tool| (tool.available_version.clone(), tool.updates_checked_at);
+        let mut minute = 1;
+        for failure in [None, Some("update"), Some("install"), Some("remove")] {
+            let package = format!("jq-{}", failure.unwrap_or("installed"));
+            let tool = managed("n1", "apt", &package).await;
+            tdb::set_pinned(tool.id, true).await.unwrap();
+            scanned(&package, apt("amd64", "1", Some(("2", 1))), minute + 1).await;
+            if let Some(operation) = failure {
+                tdb::set_failed(
+                    tool.id,
+                    operation,
+                    "tool.desired_version_unavailable",
+                    at(2),
+                )
+                .await
+                .unwrap();
+            }
+            let before = tdb::get(tool.id).await.unwrap().unwrap();
+            let offered = (Some("2".to_owned()), Some(at(1)));
+            assert_eq!(shown(&before), offered, "{package}");
+
+            // apt could not be asked.
+            let unread = scanned(&package, apt("amd64", "1", None), minute + 2).await;
+            assert_eq!(shown(&unread), offered, "{package}");
+            // Another version is offered, and then none.
+            let other = scanned(&package, apt("amd64", "1", Some(("3", 4))), minute + 3).await;
+            assert_eq!(shown(&other), (Some("3".into()), Some(at(4))), "{package}");
+            let gone = scanned(&package, withdrawn("1"), minute + 4).await;
+            assert_eq!(shown(&gone), (None, None), "{package}");
+            let again = scanned(&package, apt("amd64", "1", None), minute + 5).await;
+            assert_eq!(shown(&again), (None, None), "{package}");
+            assert_eq!(
+                again,
+                Tool {
+                    available_version: None,
+                    updates_checked_at: None,
+                    observation: again.observation.clone(),
+                    ..before
+                }
+            );
+            minute += 6;
+        }
+
+        // The package moved without Orbit: the record keeps its version, and an offer that apt no longer makes goes too.
+        let tool = managed("n1", "apt", "drifted").await;
+        scanned("drifted", apt("amd64", "1", Some(("2", 1))), minute + 1).await;
+        let drifted = scanned("drifted", withdrawn("3"), minute + 2).await;
+        assert_eq!(shown(&drifted), (None, None));
+        assert_eq!(
+            (drifted.id, drifted.installed_version.as_deref()),
+            (tool.id, Some("1"))
+        );
     }
 
     /// The heartbeat names every keg and dependency beside the Tools a Mac's user asked for, and each check covers what it

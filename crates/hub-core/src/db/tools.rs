@@ -864,7 +864,8 @@ pub const MACOS_MANAGERS: &[&str] = &[
 /// After a failed update, only a successful manager check refreshes `available_version` and
 /// `updates_checked_at`. All other fields retain their values from the failed operation.
 ///
-/// A Tool that the manager's check did not cover keeps what the last one said, with its time.
+/// A Tool that the manager's check did not cover keeps what the last one said, with its time, while its version is the one
+/// that check was about. A version that no check looked at or offered has neither an offer nor a time.
 ///
 /// Every installed package, in `observed_packages`, also keeps its evidence ([`observed`]), without becoming a Tool:
 /// adoption and removal remain explicit operations. Emits `tool.updated` (without echoing `managed.changed` back to the
@@ -948,6 +949,9 @@ pub async fn refresh_macos_observed(
                     continue;
                 } else if t.available_version.as_deref() == Some(version.as_str()) {
                     (None, false, t.updates_checked_at)
+                } else if t.installed_version.as_deref() != Some(version.as_str()) {
+                    // No check looked at this version or offered it, so the last one says nothing of it.
+                    (None, false, None)
                 } else {
                     (
                         t.available_version.as_deref(),
@@ -1118,7 +1122,7 @@ pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()>
 }
 
 /// Records a write the agent finished: installed at `version`, owned, nothing failed, and keeps
-/// this confirmed intent for future rollbacks.
+/// this confirmed intent for future rollbacks. What the last check said stays only while it is about `version`.
 pub async fn set_installed(
     id: i64,
     version: Option<&str>,
@@ -1140,6 +1144,9 @@ pub async fn set_installed(
              needs_quit = CASE
                  WHEN ?2 IS NOT NULL AND (available_version = ?2 OR installed_version IS NOT ?2) THEN 0
                  ELSE needs_quit END,
+             updates_checked_at = CASE
+                 WHEN ?2 IS NOT NULL AND installed_version IS NOT ?2 AND available_version IS NOT ?2 THEN NULL
+                 ELSE updates_checked_at END,
              failed_operation = NULL, error_code = NULL, confirmed_intent = ?3, updated_at = ?4 WHERE id = ?1")?
     .bind(id)
     .bind(version)
@@ -1217,7 +1224,7 @@ pub async fn set_failed(id: i64, operation: &str, code: &str, now: DateTime<Utc>
     Ok(())
 }
 
-/// Records an adoption: installed at `version` and owned.
+/// Records an adoption: installed at `version` and owned. What the last check said stays only while it is about `version`.
 pub async fn adopt(
     id: i64,
     desired_version: Option<&str>,
@@ -1234,7 +1241,11 @@ pub async fn adopt(
         binary_sha256: None,
     };
     sql("UPDATE tools SET status = 'installed', desired_version = ?2, apt_repository_id = ?3, installed_version = ?4,
-             owned = 1, failed_operation = NULL, error_code = NULL, confirmed_intent = ?5, updated_at = ?6 WHERE id = ?1")?
+             owned = 1, failed_operation = NULL, error_code = NULL, confirmed_intent = ?5, updated_at = ?6,
+             available_version = iif(installed_version IS ?4, available_version, NULL),
+             needs_quit = iif(installed_version IS ?4, needs_quit, 0),
+             updates_checked_at = iif(installed_version IS ?4 OR available_version IS ?4, updates_checked_at, NULL)
+         WHERE id = ?1")?
     .bind(id)
     .bind(desired_version)
     .bind(apt_repository_id)

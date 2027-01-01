@@ -33,7 +33,7 @@ curl "https://hub.example/api/v1/tools?node=web-1"
 | `installed_version` | The last reported installed version, or `null`. For the agent Tool, this is the running version reported by the node. |
 | `available_version` | A newer version reported by the node's Tool Manager when an update is available, or `null` when up to date or not yet checked. |
 | `needs_quit` | `true` when updating this Tool requires closing a running macOS desktop app, otherwise `false`. |
-| `updates_checked_at` | UTC timestamp when the node last checked what `available_version` says, or `null` when that is unknown. |
+| `updates_checked_at` | UTC timestamp when the node last checked what `available_version` says, or `null` when that is unknown, as for a version that was installed since and that the check neither looked at nor offered. |
 | `failed_operation` | `install`, `update`, or `remove` when the last action failed, otherwise `null`. |
 | `error_code` | The code of the last failure, such as `tool.package_held`, or `null`. |
 | `repository` | The name of the [apt repository](/api/tool/apt-repository-list) the package comes from, or `null`. |

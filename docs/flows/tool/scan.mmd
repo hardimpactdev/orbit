@@ -38,7 +38,7 @@ sequenceDiagram
       A-->>GW: Reply (ok)<br/>request's reply subject
       GW->>D: Keep the evidence<br/>tools
       %%> - One record for each node, manager and package. A package that is not a Tool is recorded with `managed: false`. It is never converged, maintained, pinned or handed to a Mac because it was seen.
-      %%> - A successful check replaces the last candidate, also when the manager now offers none. Without one the last candidate stays with its own time. `available_version` and `updates_checked_at` are of one and the same offer.
+      %%> - A successful check replaces the last candidate, also when the manager now offers none. Without one the last candidate stays with its own time. `available_version` and `updates_checked_at` are of one and the same offer, also on a Tool whose last write failed. A version that no check looked at or offered has neither.
       %%> - A Tool keeps its status, ownership, pin and versions. Only its observation changes, and for apt the offered `available_version`.
       %%> - A manager that was not observed, is incomplete or did not arrive whole keeps its last evidence with its age. A package missing from a complete list loses its record, or as a Tool keeps an observation without an installed version.
       GW-->>C: 200 inventory<br/>managers · node · observed_at
