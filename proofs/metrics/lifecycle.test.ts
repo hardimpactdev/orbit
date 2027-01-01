@@ -231,8 +231,10 @@ test(
         // The Operations that set this up are there by kind. Metrics has not run for a whole day, so a time is of what it saw, and says that it is not all. The mean is known when the totals are.
         expect(seen.operation_kinds.reasons).toEqual([]);
         const { found: kinds, mean } = seen.operation_kinds;
+        for (const { kind } of kinds) expect(kind).toEqual(expect.any(String));
         for (const { current, change } of [mean, ...kinds.flatMap(({ p50, p95 }: any) => [p50, p95])]) {
-          expect([current.coverage, change]).toEqual([current.value === null ? "gap" : "incomplete", null]);
+          const known = current.coverage === "gap" ? ["gap", null] : ["incomplete", expect.any(Number)];
+          expect([current.coverage, current.value, change]).toEqual([...known, null]);
           expect(current.reasons).toContain("missed_scrapes");
         }
         const median = seen.series.find((one: any) => one.metric === "operation_seconds" && one.group === "p50");
