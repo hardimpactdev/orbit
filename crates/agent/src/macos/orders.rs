@@ -673,6 +673,7 @@ fn dispatch_order_with(
         action::INSTANCE_CHECK => vmpal_result(run_id, ctx, kind, params, |uid, _, params| {
             vmpal::check(uid, params)
         }),
+        action::INSTANCE_TASK_SYNC => vmpal_result(run_id, ctx, kind, params, vmpal::task_sync),
         action::INSTANCE_TASK_MERGE_BASE => {
             vmpal_result(run_id, ctx, kind, params, |uid, state_dir, params| {
                 vmpal::task_merge_base(uid, state_dir, params)

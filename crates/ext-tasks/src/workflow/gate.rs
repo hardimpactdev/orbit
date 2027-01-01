@@ -78,8 +78,13 @@ impl CheckOutcome {
         }
     }
 
-    fn passed(&self) -> bool {
-        self.status == "passed"
+    /// Whether the commit may go on. A missing Project command alone does not stop it.
+    fn clean(&self) -> bool {
+        task_checks::settled_clean(&self.status, self.exit_code)
+    }
+
+    fn unconfigured(&self) -> bool {
+        self.status == task_checks::UNCONFIGURED
     }
 }
 
@@ -194,9 +199,9 @@ impl Gate {
         Ok(review.objectives == super::carry::digest(objectives.unwrap_or_default())?)
     }
 
-    /// Whether the commit passed the check of the objectives as they are now.
+    /// Whether the check of the objectives as they are now lets the commit go on.
     fn checked(&self) -> bool {
-        !self.check_outdated && self.check.as_ref().is_some_and(CheckOutcome::passed)
+        !self.check_outdated && self.check.as_ref().is_some_and(CheckOutcome::clean)
     }
 }
 
@@ -365,7 +370,10 @@ pub(super) fn view(
 pub(crate) struct Paused {
     pub kind: GateKind,
     pub since: DateTime<Utc>,
-    pub check_passed: Option<bool>,
+    /// Whether its check lets the commit go on.
+    pub check_clean: Option<bool>,
+    /// Whether that check had no Project command to run.
+    pub check_unconfigured: bool,
     pub approved: Option<bool>,
 }
 
@@ -431,7 +439,8 @@ pub(crate) async fn standing(task: i64) -> HostResult<Standing> {
         gate: gate.map(|gate| Paused {
             kind: gate.kind,
             since: gate.since,
-            check_passed: gate.check.as_ref().map(CheckOutcome::passed),
+            check_clean: gate.check.as_ref().map(CheckOutcome::clean),
+            check_unconfigured: gate.check.as_ref().is_some_and(CheckOutcome::unconfigured),
             approved: gate.review.as_ref().map(|review| review.approved),
         }),
         turn,
@@ -875,6 +884,9 @@ pub(crate) fn require_manual(task: &Row) -> HostResult<()> {
 /// Reads and checks everything a step needs, under the task lock. It changes nothing.
 async fn plan(host: &dyn Host, task: &Row, input: &StepInput) -> HostResult<Plan> {
     require_manual(task)?;
+    if input.action == Action::Implement {
+        crate::lifecycle::require_owner(task)?;
+    }
     let not_paused = || {
         Refusal::conflict(
             "tasks.not_at_gate",
@@ -1051,7 +1063,7 @@ async fn record_step(
     }
     let extra_turn = input.action == Action::Implement
         && match gate.kind {
-            GateKind::ImplementFinished => gate.check.as_ref().is_some_and(CheckOutcome::passed),
+            GateKind::ImplementFinished => gate.check.as_ref().is_some_and(CheckOutcome::clean),
             GateKind::ReviewFinished => gate.review.as_ref().is_some_and(|review| review.approved),
             GateKind::PostPublishAttention => false,
         };
@@ -1089,6 +1101,8 @@ async fn implement(
     let commit = gate.candidate.as_ref().ok_or_else(super::stale_check)?;
     let done = if gate.kind == GateKind::ReviewFinished {
         "was checked and approved"
+    } else if gate.check.as_ref().is_some_and(CheckOutcome::unconfigured) {
+        "was verified without a Project check"
     } else {
         "passed its check"
     };

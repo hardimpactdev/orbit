@@ -688,6 +688,22 @@ async fn a_wake_at_a_gate_keeps_the_decision_instead_of_reporting_instance_ready
     assert_eq!(told(&sent(&fake).await), ["a implement_finished ACME-1042"]);
 }
 
+/// A task without a Project check is never told as one whose check passed.
+#[laravel::test(app = app)]
+async fn an_unconfigured_check_is_told_as_a_warning(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    running(task, 91).await;
+    sent(&fake).await;
+    let mut paused = gate("implement_finished", "unconfigured");
+    paused["check"]["exit_code"] = Value::Null;
+    at_gate(task, paused).await;
+    assert_eq!(
+        sent(&fake).await[0].task.summary.as_deref(),
+        Some("ACME-1042 was implemented. Warning — No Project check configured.")
+    );
+}
+
 #[laravel::test(app = app)]
 async fn another_owner_takes_over_and_the_earlier_one_lets_go(_app: Application) {
     let fake = hub().await;

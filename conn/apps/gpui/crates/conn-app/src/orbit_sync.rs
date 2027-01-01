@@ -600,6 +600,13 @@ impl ProfileFetches {
         self.start(None)
     }
 
+    /// Drops the running read's answer, and what was to follow it.
+    pub(crate) fn forget(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.running = None;
+        self.trailing = None;
+    }
+
     /// The read started under `generation` finished.
     pub(crate) fn finish(&mut self, generation: u64) -> ProfileFetchDone {
         if self.running.map(|(running, _)| running) != Some(generation) {
@@ -825,6 +832,33 @@ impl OrbitSyncState {
             Some(node) => node.profile.as_ref().map(|p| p.id),
             None => self.snapshot.profile_id,
         }
+    }
+
+    /// Another copy of Conn bound `profile` while this one ran, and saved what it read of it: takes
+    /// that in place of what this one knows. A read that runs here may still name the profile from
+    /// before, so its answer is dropped. Whether anything changed.
+    pub(crate) fn follow_profile(&mut self, profile: i64) -> bool {
+        if self.active_profile_id() == Some(profile) {
+            return false;
+        }
+        let saved = if cfg!(test) {
+            None
+        } else {
+            OrbitSyncSnapshot::default_path().map(|path| OrbitSyncSnapshot::load_from(&path))
+        };
+        self.snapshot = saved
+            .filter(|saved| saved.profile_id == Some(profile))
+            .unwrap_or_else(|| OrbitSyncSnapshot {
+                profile_id: Some(profile),
+                prefs: self.snapshot.prefs.clone(),
+                ..OrbitSyncSnapshot::default()
+            });
+        self.node = None;
+        self.binding_generation += 1;
+        self.workspaces.clone_from(&self.snapshot.workspaces);
+        self.profile_panels.clone_from(&self.snapshot.panels);
+        self.profile_fetches.forget();
+        true
     }
 
     /// Persists the local profile sync snapshot to disk if a config path is available.

@@ -112,6 +112,7 @@ async fn fail_check(task: i64) {
     });
     let run = task_checks::Run {
         kind: task_checks::Kind::Command,
+        project: true,
         refusal: None,
     };
     tasks::transaction(async {

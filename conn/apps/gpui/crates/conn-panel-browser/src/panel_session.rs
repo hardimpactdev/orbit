@@ -281,6 +281,17 @@ impl PanelSessions {
         Self::with(cx, |hub| hub.recovered_observers.push(Box::new(observer)));
     }
 
+    /// The Conn before this one has exited: what it recorded last is the truth. This process read
+    /// the ledger when it started, and a pre-warmed one did that long ago. Call it before a panel
+    /// asks for its session.
+    pub fn reload_ledger(cx: &mut App) {
+        Self::with(cx, |hub| {
+            if let Some(path) = &hub.ledger_path {
+                hub.ledger = SessionLedger::load(path);
+            }
+        });
+    }
+
     /// Whether this process detached from the service for the next Conn.
     pub fn detaching(cx: &mut App) -> bool {
         Self::with(cx, |hub| hub.transport.detaching())
@@ -328,9 +339,14 @@ impl PanelSessions {
 
     /// Whether the page recorded for `owner` holds typed text, taken over yet or not.
     pub fn holds_text(owner: &str, cx: &mut App) -> bool {
+        Self::any_holds_text(|key| key == owner, cx)
+    }
+
+    /// As [`Self::holds_text`], for every owner key that `is_owner` names.
+    pub fn any_holds_text(is_owner: impl Fn(&str) -> bool, cx: &mut App) -> bool {
         Self::with(cx, |hub| {
-            let session = hub.ledger.sessions.get(owner);
-            session.is_some_and(|session| hub.ledger.typed.contains(session))
+            let mut sessions = hub.ledger.sessions.iter();
+            sessions.any(|(owner, session)| hub.ledger.typed.contains(session) && is_owner(owner))
         })
     }
 

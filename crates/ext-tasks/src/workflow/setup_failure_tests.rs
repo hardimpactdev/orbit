@@ -47,12 +47,22 @@ fn failure(exit_code: i64, output: &str) -> Checked {
 
 /// Settles the pending check under a new Operation as `check_finished` does inside its transaction.
 pub(super) async fn settle(task: i64, checked: Checked) -> Option<Refusal> {
-    record_check(task, Uuid::new_v4()).await.unwrap();
-    let pending = pending_check(task).await.unwrap().expect("a pending check");
     let run = task_checks::Run {
         kind: task_checks::Kind::Command,
+        project: true,
         refusal: None,
     };
+    settle_as(task, run, checked).await
+}
+
+/// [`settle`] of what `run` ordered.
+pub(super) async fn settle_as(
+    task: i64,
+    run: task_checks::Run,
+    checked: Checked,
+) -> Option<Refusal> {
+    record_check(task, Uuid::new_v4()).await.unwrap();
+    let pending = pending_check(task).await.unwrap().expect("a pending check");
     Box::pin(tasks::transaction(Box::pin(settle_and_record(
         task,
         pending.handoff_id,

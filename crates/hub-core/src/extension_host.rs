@@ -665,6 +665,13 @@ pub trait Resources: Send + Sync + 'static {
     fn projects_by_id<'a>(&'a self, ids: &'a [i64])
     -> BoxFuture<'a, HostResult<Vec<ProjectFacts>>>;
 
+    fn sync_task_head(
+        &self,
+        id: i64,
+        delivered: Commit,
+        published: Commit,
+    ) -> BoxFuture<'_, HostResult<()>>;
+
     fn prepare_task_merge(
         &self,
         id: i64,
@@ -1282,6 +1289,45 @@ impl<S: Resources> Host for HubHost<S> {
         })
     }
 
+    fn task_owner_thread(
+        &self,
+        call: orbit_proto::rpc::TaskOwnerThread,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::rpc::TaskOwnerThreadReply>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::conn_relay::task_owner_thread(&self.state, call)
+                .await
+                .map_err(db_error)
+        })
+    }
+
+    fn host_conn_environment_exists<'a>(
+        &'a self,
+        environment_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(async move {
+            Ok(db::conn::node_env_by_environment(environment_id)
+                .await
+                .map_err(db_error)?
+                .is_some())
+        })
+    }
+
+    fn file_owner_thread<'a>(
+        &'a self,
+        environment_id: &'a str,
+        thread_id: &'a str,
+        project_id: i64,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            db::thread_filings::put(environment_id, thread_id, project_id, now)
+                .await
+                .map_err(db_error)?;
+            Ok(())
+        })
+    }
+
     fn task_deliver(
         &self,
         event: orbit_proto::conn::TaskDelivery,
@@ -1387,6 +1433,15 @@ impl<S: Resources> Host for HubHost<S> {
         round: orbit_proto::instance_check::MergeRound,
     ) -> BoxFuture<'_, HostResult<()>> {
         self.resources.prepare_task_merge(id, round)
+    }
+
+    fn sync_task_head(
+        &self,
+        id: i64,
+        delivered: Commit,
+        published: Commit,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        self.resources.sync_task_head(id, delivered, published)
     }
 
     fn task_metrics<'a>(

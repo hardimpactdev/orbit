@@ -696,6 +696,7 @@ instance.sync_environment
 instance.task_capacity_reached
 instance.task_export
 instance.task_merge_base
+instance.task_sync
 instance.task_verify
 instance.teardown_step_failed
 instance.teardown_step_unavailable

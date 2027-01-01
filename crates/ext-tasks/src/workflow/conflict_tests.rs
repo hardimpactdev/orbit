@@ -863,6 +863,7 @@ async fn post_merge_repairs_omit_conflict_instruction_while_pre_merge_and_ancest
     };
     let check_run = task_checks::Run {
         kind: task_checks::Kind::Command,
+        project: true,
         refusal: None,
     };
     let settle_output = |commit: Commit, exit_code: i64, output: &'static str| async move {

@@ -1,5 +1,5 @@
 //! macOS VMPal clone lifecycle covering creation, sleep, wake, destruction and startup reconciliation. The task orders
-//! (`instance.task_merge_base`, `instance.check`, `instance.task_verify`, `instance.task_export`) run in the clone through
+//! (`instance.task_sync`, `instance.task_merge_base`, `instance.check`, `instance.task_verify`, `instance.task_export`) run in the clone through
 //! `vmpal exec` and `vmpal cp`.
 //!
 //! A task Instance on a Mac is a VMPal clone of a validated `vm_template`, named `orbit-task-<instance_id>`, in
@@ -739,6 +739,19 @@ pub(crate) fn task_verify(run_as: Option<u32>, params: &Value) -> Result<Value, 
 /// Runs a macOS `instance.check` order.
 pub(crate) fn check(run_as: Option<u32>, params: &Value) -> Result<Value, ActionError> {
     check::run(&SystemHost::new(run_as), params)
+}
+
+pub(crate) fn task_sync(
+    run_as: Option<u32>,
+    state_dir: &Path,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    git::sync_head(
+        &SystemHost::new(run_as),
+        &git::MirrorOrigin::new(state_dir),
+        run_as,
+        params,
+    )
 }
 
 /// Runs a macOS `instance.task_merge_base` order. Its mirrors live under `state_dir`.

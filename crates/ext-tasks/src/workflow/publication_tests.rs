@@ -418,6 +418,7 @@ async fn failed_project_or_objective_check_never_exports_or_starts_review(_app: 
             head,
             task_checks::Run {
                 kind: task_checks::Kind::Command,
+                project: true,
                 refusal: None,
             },
             Ok(checked),

@@ -1037,6 +1037,56 @@ fn a_recovered_page_keeps_its_live_route(cx: &mut TestAppContext) {
     });
 }
 
+/// A page an update carries over stays where it is, though its panel was saved at another route.
+#[gpui_kit::test]
+fn a_page_an_update_carries_over_stays_where_it_is(cx: &mut TestAppContext) {
+    let snapshot = left_session(cx, remote_panel(), "env:a", None);
+    let session = snapshot.session_id;
+    let service = AutoService::new();
+    service.leave_running(vec![snapshot]);
+    let (_dir, ledger) = ledger_for(Some(&service), &[("env:a\u{1f}orbit", session)]);
+    install(cx, &service, Some(ledger));
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    let live = hosts[0].read_with(cx, |host, _| format!("{}#/nodes", host.target_url));
+    hosts[0].update(cx, |host, cx| {
+        host.follow_route("/#/tasks", cx);
+        let page = record(7, 3);
+        host.take_over(
+            page.incarnation.expect("a host"),
+            conn_web_proto::PageId(1),
+            cx,
+        );
+        let mut page = page;
+        page.url.clone_from(&live);
+        host.surface_event_for_test(&SurfaceEvent::Reattached(page), cx);
+        assert_eq!(host.current_url(), live, "it goes to no saved route");
+        assert_eq!(host.route, None, "and not later either");
+        assert_eq!(host.session_id(), Some(session), "with the session it had");
+    });
+}
+
+/// A new copy that was started long before an update takes over read the ledger then. What the old
+/// copy recorded since counts: a panel opened meanwhile keeps its session and page.
+#[gpui_kit::test]
+fn a_panel_opened_since_the_new_copy_started_keeps_its_session(cx: &mut TestAppContext) {
+    let snapshot = left_session(cx, remote_panel(), "env:a", None);
+    let session = snapshot.session_id;
+    let service = AutoService::new();
+    service.leave_running(vec![snapshot]);
+    let (_dir, path) = ledger_for(Some(&service), &[]);
+    install(cx, &service, Some(path.clone()));
+    let mut ledger = ledger_on_disk(&path);
+    ledger
+        .sessions
+        .insert("env:a\u{1f}orbit".to_owned(), session);
+    ledger.save(&path).expect("saved");
+    cx.update(crate::panel_session::PanelSessions::reload_ledger);
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    cx.run_until_parked();
+    assert_eq!(session_of(&hosts[0], cx), session);
+    assert_eq!(creates(&service), 0, "no new session");
+}
+
 #[gpui_kit::test]
 fn a_recovered_page_that_navigated_or_failed_while_detached_revokes_nodes_and_resets_webmcp(
     cx: &mut TestAppContext,
@@ -2157,10 +2207,10 @@ fn a_new_page_of_an_earlier_session_opens_where_its_tab_is(cx: &mut TestAppConte
         cx.run_until_parked();
         let there = format!("https://orbit-panel.test{ROUTE}");
         assert_eq!(loads.borrow().first(), Some(&there), "{case}");
-        host.read_with(cx, |host, _| {
+        host.read_with(cx, |host, cx| {
             assert!(host.page_loaded, "{case}");
             assert_eq!(host.current_url(), there, "{case}");
-            assert!(!host.has_unsaved_work(), "{case}");
+            assert!(!host.has_unsaved_work(cx), "{case}");
         });
     }
 }

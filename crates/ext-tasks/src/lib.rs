@@ -127,6 +127,7 @@ mod model;
 #[path = "../database/migrations/2026_12_24_950000_number_tasks.rs"]
 mod number_migration;
 mod objective;
+mod orchestrator;
 mod owner;
 mod park;
 mod pricing;
@@ -277,6 +278,16 @@ impl Extension for Tasks {
             "/tasks/{task}/models/{role}",
             model_set_route,
         );
+        route.get(
+            "task-orchestrator:show",
+            "/task-orchestrator",
+            task_orchestrator_show,
+        );
+        route.patch(
+            "task-orchestrator:update",
+            "/task-orchestrator",
+            task_orchestrator_update,
+        );
         route.get("task-models:show", "/task-models", task_models_show);
         route.patch("task-models:update", "/task-models", task_models_update);
         route.get("model-price:list", "/model-prices", pricing::list);
@@ -319,7 +330,10 @@ impl Extension for Tasks {
         &'a self,
         environments: &'a [String],
     ) -> BoxFuture<'a, HostResult<()>> {
-        Box::pin(deliveries::returned(environments))
+        Box::pin(async move {
+            let sent = deliveries::returned(environments).await;
+            sent.and(orchestrator::returned(environments).await)
+        })
     }
 
     fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
@@ -680,7 +694,8 @@ async fn minute_tick() -> HostResult<()> {
     let parked = park::idle_gates().await;
     let told = deliveries::long_turns(now, deliveries::LONG_TURN).await;
     let sent = deliveries::retry_due(now).await;
-    for error in [&told, &sent]
+    let retried = orchestrator::retry_unavailable().await;
+    for error in [&told, &sent, &retried]
         .into_iter()
         .filter_map(|done| done.as_ref().err())
     {
@@ -695,7 +710,7 @@ async fn minute_tick() -> HostResult<()> {
             "Could not have the advisory feeds checked"
         );
     }
-    parked.and(told).and(sent)
+    parked.and(told).and(sent).and(retried)
 }
 
 /// Recovers what a Hub restart, or a switch that was off, held up in the task workflow.
@@ -736,6 +751,7 @@ async fn reconcile_tasks() -> HostResult<()> {
         // Requested starts that waited across, or were cut off by, a Hub restart try again once; admission decides
         // whether they wait on.
         lifecycle::resume_waiting(&host, None, lifecycle::Claim::Try).await?;
+        orchestrator::retry_unavailable().await?;
         // The shared Mac FIFO drains once, so a wake a restart lost still runs.
         queue::wake_queued(&host).await?;
     }
@@ -786,7 +802,7 @@ pub(crate) async fn flag_turn_failed(
 }
 
 /// The input a task's Operation records: the task's ID only, so `operation:show` and a restart that interrupts it name
-/// the task (`operation.interrupted`). It never holds a prompt, credential or other secret.
+/// the task (`operation.interrupted`). It never holds a prompt, command, credential or other secret.
 pub(crate) fn operation_input(task: i64) -> Value {
     json!({ "task_id": task })
 }
@@ -1089,6 +1105,20 @@ async fn request_changes_route(
     correction::authorize(&*host, &caller).await?;
     let task = tasks::task_id(&json!(task))?;
     correction::request(host.into(), task, correction::Input::parse(&body)?).await
+}
+
+async fn task_orchestrator_show() -> HostResult<Json<Value>> {
+    Ok(data(orchestrator::show().await?))
+}
+
+async fn task_orchestrator_update(
+    host: Inject<dyn Host>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> HostResult<Json<Value>> {
+    let Json(body) = body.map_err(|e| validation(e.body_text()))?;
+    Ok(data(
+        tasks::transaction(orchestrator::update(&*host, &body)).await?,
+    ))
 }
 
 async fn task_models_show() -> HostResult<Json<Value>> {

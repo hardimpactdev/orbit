@@ -560,7 +560,8 @@ pub struct OpenPanel {
 #[serde(rename_all = "camelCase")]
 pub struct OpenPanelGroup {
     pub id: String,
-    /// The name of the display the window is on, when known.
+    /// The number of the display the window is on, as macOS orders them, when known. Text, so that
+    /// a server can pass on what another desktop says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<String>,
     pub panels: Vec<OpenPanel>,

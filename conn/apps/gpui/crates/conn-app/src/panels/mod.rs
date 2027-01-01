@@ -414,6 +414,11 @@ fn profile_key(key: String, scope: Option<i64>) -> String {
     }
 }
 
+/// The profile whose page [`profile_key`] knows by `key`.
+fn scope_of_key(key: &str) -> Option<i64> {
+    key.split_once(PROFILE_MARK)?.1.parse().ok()
+}
+
 /// Whether `key` is that of `unscoped`'s page in any profile ([`profile_key`]).
 fn is_page_key_of(key: &str, unscoped: &str) -> bool {
     key.split(PROFILE_MARK).next() == Some(unscoped)
@@ -1254,6 +1259,25 @@ impl RightPanel {
         pages.get(&RightPanelTab::Addon(id.to_owned()))
     }
 
+    /// The page of web panel `id` in thread `owner`, once it was made.
+    pub(crate) fn web_page_of(
+        &self,
+        owner: &conn_state::PanelOwner,
+        id: &str,
+    ) -> Option<&Entity<web_panel::WebPanelHost>> {
+        self.addon_host_of(owner, id)
+    }
+
+    /// What thread `owner` has open in Database that closing its tab could lose.
+    #[cfg(feature = "panel-database")]
+    pub(crate) fn database_work_of(
+        &self,
+        owner: &conn_state::PanelOwner,
+        cx: &App,
+    ) -> Option<database::DatabaseWork> {
+        self.database.as_ref()?.read(cx).work_of_thread(owner)
+    }
+
     /// Whether closing `surface` of thread `owner` could lose typed text or stop a running call.
     pub(crate) fn has_unsaved_work(
         &self,
@@ -1267,7 +1291,7 @@ impl RightPanel {
                 .is_some_and(|browser| browser.read(cx).has_unsaved_text()),
             PanelSurface::Kind(tab) => surface_addon_id(tab).is_some_and(|id| {
                 self.addon_host_of(owner, id)
-                    .is_some_and(|host| host.read(cx).has_unsaved_work())
+                    .is_some_and(|host| host.read(cx).has_unsaved_work(cx))
             }),
             // Closing these only closes a view.
             PanelSurface::File(_) | PanelSurface::OrbitDocument(_) => false,

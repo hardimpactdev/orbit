@@ -2387,7 +2387,12 @@ pub(crate) async fn start_merge_round(
         if !wake::ready_instance(&**host, task, instance).await? {
             return Ok(Ok(None));
         }
-        if let Err(error) = host.prepare_task_merge(instance, round.clone()).await {
+        let prepared = async {
+            carry::sync_checkout(&**host, task).await?;
+            host.prepare_task_merge(instance, round.clone()).await
+        }
+        .await;
+        if let Err(error) = prepared {
             let message = format!(
                 "{} Use task:resolve-conflicts to resume the conflict round.",
                 error.message
@@ -2861,6 +2866,16 @@ fn dispatch_inner<'a>(
                 return Ok(Ok(first_accepted));
             }
             let agent = store::agent(agent_id).await?;
+            if agent.role() == Role::Implementer
+                && let Err(error) = carry::sync_checkout(host, task).await
+            {
+                tasks::transaction(async {
+                    fail_dispatch(task, agent_id, &error.message, &error).await?;
+                    changed(task).await
+                })
+                .await?;
+                return Ok(Err(error));
+            }
             let project = work.project_id;
             let frozen =
                 crate::roles::freeze(host, task, project, &agent, work.title.clone(), request_id)
@@ -4582,7 +4597,7 @@ fn assumptions_text(lines: &[String]) -> String {
     text
 }
 
-/// Only a passing check of the pending delivery may open an autopilot draft.
+/// Only a check of the pending delivery that [admits](task_checks::Observation::admits) it may open an autopilot draft.
 pub(crate) async fn publication(task: i64) -> HostResult<Option<ReviewedPullRequest>> {
     let Some(workflow) = store::workflow(task).await? else {
         return Ok(None);
@@ -4592,6 +4607,10 @@ pub(crate) async fn publication(task: i64) -> HostResult<Option<ReviewedPullRequ
             return Ok(None);
         };
         if let Some(check) = task_checks::observation(task, task, &review.commit).await? {
+            // The text of a commit published over its review states the check already.
+            if let Some(warning) = check.warning().filter(|text| !review.body.contains(text)) {
+                let _ = write!(review.body, "\n\n{warning}");
+            }
             let lines = store::assumptions(task, check.handoff, &check.commit).await?;
             review.body.push_str(&assumptions_text(&lines));
         }
@@ -4604,21 +4623,20 @@ pub(crate) async fn publication(task: i64) -> HostResult<Option<ReviewedPullRequ
         || group
             .hold()
             .is_some_and(|a| a.reason != AttentionReason::PublishFailed)
-        || !task_checks::observation(task, task, commit)
-            .await?
-            .is_some_and(|check| {
-                check.handoff == delivery && check.status == "passed" && check.exit_code == Some(0)
-            })
     {
         return Err(stale_check());
     }
+    let check = task_checks::observation(task, task, commit)
+        .await?
+        .filter(|check| check.handoff == delivery && check.admits(group.objectives.as_deref()))
+        .ok_or_else(stale_check)?;
     Ok(Some(ReviewedPullRequest {
         commit: commit.clone(),
         draft: true,
         body: format!(
-            "Orbit task {}. Local checks passed on {}. Hosted checks and independent review are pending.{}",
+            "Orbit task {}. {} Hosted checks and independent review are pending.{}",
             group.key().await?,
-            commit.as_str(),
+            check.statement(),
             assumptions_text(&store::assumptions(task, delivery, commit).await?)
         ),
         title: group.title,

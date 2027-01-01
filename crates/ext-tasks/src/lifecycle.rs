@@ -35,6 +35,21 @@ use crate::{
     wake, workflow,
 };
 
+mod owner_thread;
+
+#[cfg(test)]
+pub(crate) async fn ensure_owner_for_test(
+    host: &Arc<dyn Host>,
+    task: &Row,
+    attempt: &store::Attempt,
+) -> HostResult<Option<&'static str>> {
+    match owner_thread::ensure_owner(host, task, attempt).await? {
+        Some(Provisioned::Waiting(wait)) => Ok(Some(wait.code)),
+        Some(Provisioned::Stopped(error)) => Err(error),
+        _ => Ok(None),
+    }
+}
+
 const INSTANCE_TIMEOUT: Duration = Duration::from_hours(2);
 const PROVISION: &str = "tasks.provision";
 const TURN: &str = "tasks.turn";
@@ -1478,6 +1493,9 @@ async fn provision(
     // A copy an interrupted or superseded attempt already made under the reserved name is recovered, not cloned again.
     let reserved = probe(&**host, &task, &binding, &target).await?;
     if let Reserved::Active(instance) = reserved {
+        if let Some(wait) = owner_thread::ensure_owner(host, &task, &attempt).await? {
+            return Ok(wait);
+        }
         fenced(id, &attempt, async {
             if store::clear_wait(id).await? {
                 tasks::publish(tasks::UPDATED, id).await?;
@@ -1591,12 +1609,27 @@ async fn provision(
     } else {
         None
     };
+    // A read-only placement refusal goes through the same wait and failover paths as
+    // a refusal in the clone transaction. Core still makes the final capacity decision.
+    let mut placement_error = if runner.is_none() && task.mode.is_manual() && task.owner.is_none() {
+        host.check_linux_task_placement(project, &name, elsewhere.as_ref().map(|e| e.node.as_str()))
+            .await
+            .err()
+    } else {
+        None
+    };
+    if placement_error.is_none()
+        && let Some(wait) = owner_thread::ensure_owner(host, &task, &attempt).await?
+    {
+        return Ok(wait);
+    }
     let mut refused = Vec::new();
     let instance = loop {
-        // A stale attempt asks core for no copy.
         still_owns(id, &attempt).await?;
-        let cloned = host
-            .instance_clone(RestrictedClone {
+        let cloned = if let Some(error) = placement_error.take() {
+            Err(error)
+        } else {
+            host.instance_clone(RestrictedClone {
                 project,
                 name: name.clone(),
                 files: receipt_files(),
@@ -1604,7 +1637,8 @@ async fn provision(
                 preview: target.previews(),
                 elsewhere: elsewhere.clone(),
             })
-            .await;
+            .await
+        };
         let finished = match cloned {
             Ok(cloned) => {
                 fenced(id, &attempt, async {
@@ -1961,6 +1995,13 @@ async fn ready(
                 Some(outcome) => Ok(outcome),
                 None => Err(refusal),
             };
+        }
+        // A manual task whose owner was unbound while the copy was made: remove the copy and release its slot.
+        Err(refusal) if refusal.code == owner_thread::OWNER_REQUIRED => {
+            if refuse_base(host, id, copy.instance, copy.runner, &attempt, &refusal).await? {
+                *owner = Owner::Released;
+            }
+            return Err(refusal);
         }
         Err(refusal) => return Err(refusal),
     }
@@ -2379,6 +2420,10 @@ fn reserved_mismatch(name: &str) -> Refusal {
 /// and meets the complete todo contract ([`check_start`]).
 /// Only `attempt`, while it still owns the task's start, binds: a stale one fails with [`ATTEMPT_SUPERSEDED`] and
 /// binds, flags and queues nothing.
+pub(crate) fn require_owner(task: &Row) -> HostResult<()> {
+    owner_thread::require_owner(task)
+}
+
 pub(crate) async fn bind_base(
     id: i64,
     instance: i64,
@@ -2392,6 +2437,7 @@ pub(crate) async fn bind_base(
         if !dependencies::gate(id, task.project_id).await?.clear() {
             return Err(dependencies::blocked());
         }
+        owner_thread::require_owner(&task)?;
         store::provisioned(id, instance, Utc::now()).await?;
         store::record_actual_base(id, base.commit.as_deref(), base.vm_template.as_deref()).await?;
         clear_start_failed(id).await?;
@@ -2442,6 +2488,7 @@ pub(crate) async fn bind_prepared(id: i64, prepared: &PreparedInstance) -> HostR
     {
         return Err(unavailable());
     }
+    owner_thread::require_owner(&task)?;
     store::provisioned(id, prepared.instance, Utc::now()).await?;
     store::record_actual_base(id, Some(&prepared.base_commit), None).await?;
     workflow::queue_first_turn(id, None).await?;
@@ -2886,6 +2933,9 @@ enum Asked {
     Request,
     /// The Hub itself: a merge, a closed pull request, or a safety wake that resumes an end.
     Hub,
+    /// A node-return retry of a merged task whose automatic cleanup budget is already spent: runs once without
+    /// creating a new retry row if removal fails again.
+    ExhaustedCleanup,
 }
 
 /// Ends task `id` while the caller's Operation holds the task lock: `task:cancel`, `task:complete`, the end of a merged
@@ -2905,6 +2955,16 @@ pub(crate) async fn close(
     run(worker, id, end, check, Asked::Hub).await
 }
 
+/// One cleanup attempt for a merged task whose automatic cleanup budget already ran out, triggered when its hosting
+/// node returned. Leaves `task_retries` empty if removal fails again.
+pub(crate) async fn close_exhausted_cleanup(
+    worker: &Arc<dyn Host>,
+    id: i64,
+    check: teardown::Check,
+) -> HostResult<()> {
+    run(worker, id, End::Complete, check, Asked::ExhaustedCleanup).await
+}
+
 /// [`close`], for whoever `asked`. A queued start of the task is passed over from here on, and looked at again if the
 /// end is refused or fails ([`queue::removing`]).
 async fn run(
@@ -2916,6 +2976,19 @@ async fn run(
 ) -> HostResult<()> {
     let end = Box::pin(end_held(worker, id, end, check, asked));
     queue::removing(worker, id, end).await
+}
+
+/// Resolve the same Instance for removal and for a retry when its node returns.
+/// A Hub restart can interrupt a clone before its ID is recorded.
+pub(crate) async fn cleanup_instance(
+    host: &dyn Host,
+    project: i64,
+    binding: &store::TaskInstance,
+) -> HostResult<Option<i64>> {
+    match binding.instance_id {
+        Some(id) => Ok(Some(id)),
+        None => host.restricted_instance(project, &binding.name).await,
+    }
 }
 
 /// [`run`], while the Linux start worker passes the task over.
@@ -2960,14 +3033,9 @@ async fn end_held(
         .filter(|binding| binding.slot_held)
         .and_then(|binding| binding.host.clone());
     let instance = match &binding {
-        Some(binding) => match binding.instance_id {
-            Some(instance) => Some((binding, instance)),
-            // Recover a clone created just before a Hub restart, even if its ID was never recorded here.
-            None => worker
-                .restricted_instance(task.project_id, &binding.name)
-                .await?
-                .map(|instance| (binding, instance)),
-        },
+        Some(binding) => cleanup_instance(&**worker, task.project_id, binding)
+            .await?
+            .map(|instance| (binding, instance)),
         None => None,
     };
     let guard = async |task: &Row| match instance {
@@ -2995,7 +3063,12 @@ async fn end_held(
         if let Err(error) = removed {
             // A merge recorded while a cancel ran wins: its cleanup is retried as a completion.
             if merged || merged_now(id).await? {
-                cleanup_failed(id, &error).await?;
+                if asked == Asked::ExhaustedCleanup {
+                    cleanup_failed_exhausted(id, &error).await?;
+                } else {
+                    let node = cleanup_node(&**worker, instance).await;
+                    cleanup_failed(id, &error, node.as_deref()).await?;
+                }
             }
             return Err(error);
         }
@@ -3172,12 +3245,61 @@ async fn merged_now(id: i64) -> HostResult<bool> {
         .is_some_and(|row| row.merged_at.is_some()))
 }
 
-/// Flags a merged task whose Instance could not be removed; `task:complete`, the end of a park or wake that held the
-/// Instance, and the automatic retry ([`crate::retries`]), with its backoff and budget, retry it. Nothing else does.
-async fn cleanup_failed(id: i64, error: &Refusal) -> HostResult<()> {
+/// A metadata failure must never hide the removal failure or prevent other tasks from retrying.
+pub(crate) async fn cleanup_node(host: &dyn Host, instance: i64) -> Option<String> {
+    match host.instance(instance).await {
+        Ok(facts) => facts.map(|facts| facts.node),
+        Err(error) => {
+            tracing::warn!(
+                instance,
+                code = error.code,
+                "Could not read the task Instance's node for cleanup"
+            );
+            None
+        }
+    }
+}
+
+fn cleanup_message(error: &str) -> String {
+    let mut message =
+        String::from("The pull request merged, but the task Instance could not be removed");
+    let detail = error.trim_end();
+    if !detail.is_empty() {
+        message.push_str(": ");
+        message.push_str(detail);
+    }
+    if !detail.ends_with(['.', '!', '?']) {
+        message.push('.');
+    }
+    message.push_str(" Use task:complete to retry.");
+    message
+}
+
+/// Flags a merged task whose Instance could not be removed and records its automatic retry.
+async fn cleanup_failed(id: i64, error: &Refusal, node: Option<&str>) -> HostResult<()> {
+    let message = cleanup_message(&error.message);
+    tasks::transaction(async {
+        store::flag(
+            id,
+            AttentionReason::CleanupFailed,
+            Some(&message),
+            Utc::now(),
+        )
+        .await?;
+        crate::retries::record(id, crate::retries::RetryKind::Cleanup, &error.message, node)
+            .await?;
+        workflow::changed(id).await
+    })
+    .await
+}
+
+/// Keeps `cleanup_failed` flagged with the exhausted notice after a node-return attempt fails, without inserting a
+/// retry row that would re-arm backoff or flicker owner failure notifications.
+async fn cleanup_failed_exhausted(id: i64, error: &Refusal) -> HostResult<()> {
     let message = format!(
-        "The pull request merged, but the task Instance could not be removed: {} Use task:complete to retry.",
-        error.message.trim_end()
+        "{} {}",
+        cleanup_message(&error.message),
+        crate::retries::EXHAUSTED
     );
     tasks::transaction(async {
         store::flag(
@@ -3187,8 +3309,6 @@ async fn cleanup_failed(id: i64, error: &Refusal) -> HostResult<()> {
             Utc::now(),
         )
         .await?;
-        crate::retries::record(id, crate::retries::RetryKind::Cleanup, &error.message, None)
-            .await?;
         workflow::changed(id).await
     })
     .await
@@ -3253,6 +3373,24 @@ mod base_recheck;
 #[cfg(test)]
 mod tests {
     use super::{Start, Trigger, should_rewake_linux_capacity};
+
+    #[test]
+    fn cleanup_message_ends_the_failure_sentence_once() {
+        for (detail, ending) in [
+            ("  ", "."),
+            ("Offline", ": Offline."),
+            ("Offline.  ", ": Offline."),
+            ("Offline!", ": Offline!"),
+            ("Offline?", ": Offline?"),
+        ] {
+            assert_eq!(
+                super::cleanup_message(detail),
+                format!(
+                    "The pull request merged, but the task Instance could not be removed{ending} Use task:complete to retry."
+                )
+            );
+        }
+    }
 
     #[test]
     fn a_start_names_no_node_core_places_every_linux_copy() {

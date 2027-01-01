@@ -221,6 +221,188 @@ async fn consecutive_restarts_keep_sending_the_first_checks_order(_app: Applicat
     );
 }
 
+const COMMAND: &str = "make private-check TOKEN=synthetic-private-value";
+
+/// The node's clean answer to a check of the objective commands `b` and `a`.
+fn clean_answer() -> Checked {
+    serde_json::from_value(json!({
+        "exit_code": 0, "output": "",
+        "objective_results": [
+            {"id": "b", "status": "passed", "exit_code": 0, "output": "ok", "seconds": 0.5},
+            {"id": "a", "status": "passed", "exit_code": 0, "output": "ok", "seconds": 0.5},
+        ],
+    }))
+    .unwrap()
+}
+
+/// A task with two objective commands whose delivery is checked while the Project's check command is `before`. The Hub
+/// restarts twice during the check, and the setting is `after` before the first recovery. `answer` settles the last
+/// recovery. Returns the task and that recovery's Operation, once nothing of it runs any more.
+async fn recovered_after_an_edit(
+    fake: &Arc<Fake>,
+    before: Option<&str>,
+    after: Option<&str>,
+    answer: Checked,
+) -> (Row, OperationFacts) {
+    let host = fake.host();
+    let mut group = task_with_instance().await;
+    group.objectives = Some(
+        serde_json::from_value(json!([
+            {"id": "b", "position": 1, "title": "B", "verify_command": "true"},
+            {"id": "a", "position": 2, "title": "A", "verify_command": "true"},
+        ]))
+        .unwrap(),
+    );
+    tasks_store::save(&group, Utc::now()).await.unwrap();
+    crate::check::set_command(group.project_id, &json!(before))
+        .await
+        .unwrap();
+    let workflow = queue(&group, Role::Implementer, None, "Fix it.")
+        .await
+        .unwrap();
+    store::save(group.id, &workflow).await.unwrap();
+    let mut receipt = crate::workflow::review_guard_tests::delivery_of(&commit(HEAD));
+    receipt["objective_evidence"] =
+        json!([{"id": "b", "evidence": "Ran it."}, {"id": "a", "evidence": "Ran it."}]);
+    crate::workflow::review_guard_tests::deliver_receipt(group.id, "delivery", &receipt).await;
+
+    let _first_gate = gate_next_check(fake);
+    let pending = pending_check(group.id).await.unwrap().unwrap();
+    crate::check::start(&host, group.id, pending).await.unwrap();
+    let first = *fake.check_operations().last().unwrap();
+    crate::check::set_command(group.project_id, &json!(after))
+        .await
+        .unwrap();
+    fake.interrupt(first).await;
+    let _second_gate = gate_next_check(fake);
+    reconcile(&host).await.unwrap();
+    let second = *fake.check_operations().last().unwrap();
+    fake.interrupt(second).await;
+    // Only the last recovery lives long enough to get the node's answer.
+    fake.check_results.lock().unwrap().push_back(Ok(answer));
+    reconcile(&host).await.unwrap();
+    let third = *fake.check_operations().last().unwrap();
+    assert_eq!(fake.check_operations(), [first, second, third]);
+    assert_eq!(order_operations(fake), [None, Some(first), Some(first)]);
+    let facts = fake.settle(third).await.unwrap();
+    for (_, kind, input) in fake.operation_inputs() {
+        assert!(
+            !input.to_string().contains("private"),
+            "{kind} names no command: {input}"
+        );
+    }
+    (group, facts)
+}
+
+/// The recovered check of [`recovered_after_an_edit`] keeps what the first order had, in its Operation, the one kept
+/// row, the review and the pull request.
+async fn assert_recovered(fake: &Fake, group: &Row, facts: &OperationFacts, status: &str) {
+    let configured = status == "passed";
+    assert_eq!(facts.status, OperationStatus::Succeeded, "{facts:?}");
+    wait_for_publication().await;
+    let rows = task_checks::list(group.id, None).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let exit_code = if configured { json!(0) } else { Value::Null };
+    assert_eq!(
+        (&rows[0]["status"], &rows[0]["exit_code"]),
+        (&json!(status), &exit_code)
+    );
+    assert_eq!(rows[0]["operation_id"], facts.id.to_string());
+    let results = rows[0]["objective_results"].as_array().unwrap();
+    let ids: Vec<_> = results.iter().map(|result| &result["id"]).collect();
+    assert_eq!(ids, ["b", "a"]);
+    let warning = "Warning — No Project check configured. Verified the clean checkout of the candidate commit and 2 passing objective commands.";
+    let prompt = fake.prompts.lock().unwrap().last().unwrap().clone();
+    let text = fake.pull_text.lock().unwrap().clone();
+    assert!(prompt.contains("Independently review checked commit"));
+    assert!(
+        prompt.contains(&format!("  - Status: {status}")),
+        "{prompt}"
+    );
+    for shown in [rows[0]["summary"].as_str().unwrap(), &prompt, &text] {
+        assert_eq!(shown.contains(warning), !configured, "{shown}");
+        assert!(!shown.contains("private"), "{shown}");
+    }
+    assert_eq!(
+        text.contains("Local checks passed on"),
+        configured,
+        "{text}"
+    );
+}
+
+#[laravel::test(app = app)]
+async fn a_recovered_check_stays_unconfigured_when_a_command_was_added_meanwhile(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let (group, facts) = recovered_after_an_edit(&fake, None, Some(COMMAND), clean_answer()).await;
+    assert_recovered(&fake, &group, &facts, "unconfigured").await;
+    // A node that lost the first order runs what that order had, never the command added since.
+    for call in &*fake.check_calls.lock().unwrap() {
+        assert_eq!(call.command, None);
+    }
+}
+
+#[laravel::test(app = app)]
+async fn a_recovered_check_keeps_its_pass_when_the_command_was_removed_meanwhile(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let (group, facts) = recovered_after_an_edit(&fake, Some(COMMAND), None, clean_answer()).await;
+    assert_recovered(&fake, &group, &facts, "passed").await;
+}
+
+/// The node lost the first order's result and the command it ran is gone: the check cannot be repeated. That is an
+/// error a start checks again under today's setting, never a pass of the removed command or a failure of the commit.
+#[laravel::test(app = app)]
+async fn a_recovered_check_that_cannot_repeat_its_removed_command_is_an_error(_app: Application) {
+    let fake = fake("awake").await;
+    // The node runs whatever the order now names, as an agent without a result of the first one does.
+    let ran = Checked {
+        objective_results: vec![],
+        exit_code: 1,
+        output: format!("{}\n", crate::check::COMMAND_REMOVED),
+        ..clean_answer()
+    };
+    let (group, facts) = recovered_after_an_edit(&fake, Some(COMMAND), None, ran).await;
+    let resent = fake.check_calls.lock().unwrap()[2].command.clone().unwrap();
+    let shell = std::process::Command::new("/bin/bash")
+        .args(["-ec", &resent])
+        .output()
+        .unwrap();
+    assert_eq!(shell.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(shell.stdout).unwrap().trim(),
+        crate::check::COMMAND_REMOVED
+    );
+    assert_eq!(facts.status, OperationStatus::Failed);
+    let rows = task_checks::list(group.id, None).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (&rows[0]["status"], &rows[0]["exit_code"]),
+        (&json!("error"), &Value::Null)
+    );
+    assert_eq!(
+        attention(group.id).await,
+        Some(AttentionReason::CheckFailed)
+    );
+
+    fake.check_results
+        .lock()
+        .unwrap()
+        .push_back(Ok(clean_answer()));
+    assert!(!prepare_start(group.id).await.unwrap());
+    let pending = pending_check(group.id).await.unwrap().unwrap();
+    crate::check::start(&fake.host(), group.id, pending)
+        .await
+        .unwrap();
+    assert_eq!(order_operations(&fake).last(), Some(&None), "a new order");
+    let again = *fake.check_operations().last().unwrap();
+    fake.settle(again).await.unwrap();
+    let rows = task_checks::list(group.id, None).await.unwrap();
+    assert_eq!(rows[1]["status"], "unconfigured");
+}
+
 #[laravel::test(app = app)]
 async fn another_hold_stays_untouched_by_an_interrupted_check(_app: Application) {
     let group = task_with_instance().await;

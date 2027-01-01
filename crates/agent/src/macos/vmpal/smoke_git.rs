@@ -4,7 +4,7 @@
 //! [`super::guest`], Conn Server and `/srv/workspace` included),
 //! starts a repository there on branch `task`, then runs `instance.task_verify`, `instance.check`,
 //! `instance.task_merge_base` (from a host-side repository standing in for GitHub, so no token is needed) and
-//! `instance.task_export` (into memory instead of NATS) through the real `vmpal exec` and `vmpal cp`, and destroys the
+//! `instance.task_export` (into memory instead of NATS), then `instance.task_sync` through the real `vmpal exec` and `vmpal cp`, and destroys the
 //! clone. It runs as the current user, so it needs no root and no `primary_user`.
 
 use std::cell::RefCell;
@@ -82,25 +82,27 @@ struct HostOrigin {
 }
 
 impl HostOrigin {
+    fn git(repository: &Path, args: &[&str]) -> String {
+        let out = Command::new("/usr/bin/git")
+            .args(["-c", "user.name=Orbit", "-c", "user.email=smoke@orbit.test"])
+            .args(args)
+            .current_dir(repository)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .expect("utf8")
+            .trim()
+            .to_owned()
+    }
+
     fn new() -> Self {
         let repository = tempfile::tempdir().expect("tempdir");
-        let run = |args: &[&str]| {
-            let out = Command::new("/usr/bin/git")
-                .args(["-c", "user.name=Orbit", "-c", "user.email=smoke@orbit.test"])
-                .args(args)
-                .current_dir(repository.path())
-                .output()
-                .expect("git runs");
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout)
-                .expect("utf8")
-                .trim()
-                .to_owned()
-        };
+        let run = |args: &[&str]| Self::git(repository.path(), args);
         run(&["init", "-q", "-b", "main"]);
         std::fs::write(repository.path().join("origin"), "pinned").expect("write");
         run(&["add", "-A"]);
@@ -253,6 +255,29 @@ fn verify_check_merge_base_and_export_in_a_real_clone() {
             .any(|h| h.reference == format!("refs/heads/{branch}") && h.commit == commit),
         "{heads:?}"
     );
+    // Advance the exported branch on the host. The guest still has the original delivery.
+    let mut origin = origin;
+    let repo = origin.repository.path();
+    let bundle = state.path().join("delivery.bundle");
+    std::fs::write(&bundle, &*sink.0.borrow()).expect("write delivery");
+    HostOrigin::git(repo, &["fetch", bundle.to_str().expect("utf8"), branch]);
+    HostOrigin::git(repo, &["checkout", "-qb", branch, "FETCH_HEAD"]);
+    HostOrigin::git(repo, &["cherry-pick", "main"]);
+    origin.commit = HostOrigin::git(repo, &["rev-parse", "HEAD"]);
+    let order = checkout(json!({
+        "published": origin.commit,
+        "starting_commit": commit,
+        "repository_url": "https://github.com/acme/shop.git",
+        "source_token": "ghs_smoke",
+    }));
+    for _ in 0..2 {
+        git::sync_head(&host, &origin, None, &order).expect("sync published head");
+    }
+    git::verify(&host, &checkout(json!({"commit":origin.commit}))).expect("verify synced head");
+    let file = guest
+        .bash("cat origin", &[], SCRIPT_TIMEOUT)
+        .expect("read new file");
+    assert_eq!(file.stdout, "pinned");
     // The guest holds no leftover bundle in its home.
     let leftovers = guest
         .bash(

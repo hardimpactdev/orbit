@@ -31,7 +31,7 @@ sequenceDiagram
   GW->>Agent: Order tasks.check<br/>NATS JetStream
   %%> What it does:
   %%> - starts the Hub-internal `tasks.check` Operation on the candidate commit; Orbit never trusts an agent's self-reported check alone
-  Agent-->>GW: Check receipt<br/>passed or failed
+  Agent-->>GW: Check receipt<br/>passed, failed or no Project check configured
   alt check fails
     Note over GW: Return to implementer<br/>or flag needs_attention
     %%> Result:

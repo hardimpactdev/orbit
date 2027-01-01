@@ -204,8 +204,14 @@ async fn a_failed_wake_retries_when_its_node_agent_returns(_app: Application) {
     assert_eq!(rows(group.id).await, 0);
 }
 
-#[laravel::test(app = app)]
-async fn a_failed_cleanup_after_a_merge_retries_and_ends_the_task(_app: Application) {
+fn cleanup_attempts(fake: &Fake) -> usize {
+    fake.calls()
+        .iter()
+        .filter(|call| **call == "instance_destroy")
+        .count()
+}
+
+async fn failed_cleanup(message: &str) -> (Arc<Fake>, i64) {
     let group = task_with_instance().await;
     published(&group).await;
     tasks_store::sql("UPDATE tasks SET merged_at = ?2 WHERE id = ?1")
@@ -216,12 +222,7 @@ async fn a_failed_cleanup_after_a_merge_retries_and_ends_the_task(_app: Applicat
         .await
         .unwrap();
     let fake = fake("awake").await;
-    let host = fake.host();
-    *fake.destroy_refusal.lock().unwrap() = Some(Refusal::new(
-        503,
-        "node.unavailable",
-        "Node dev is offline.",
-    ));
+    *fake.destroy_refusal.lock().unwrap() = Some(Refusal::new(503, "node.unavailable", message));
 
     crate::merged::schedule(group.id).await;
     until(&fake, || async {
@@ -235,15 +236,283 @@ async fn a_failed_cleanup_after_a_merge_retries_and_ends_the_task(_app: Applicat
         TaskStatus::WaitingForReview
     );
 
-    *fake.destroy_refusal.lock().unwrap() = None;
-    retries::tick_at(&host, later()).await.unwrap();
-    until(&fake, || async {
-        tasks::find(group.id).await.unwrap().ended_at.is_some()
+    (fake, group.id)
+}
+
+async fn completed_cleanup(fake: &Fake, task: i64) {
+    until(fake, || async {
+        tasks::find(task).await.unwrap().ended_at.is_some()
     })
     .await;
-    let task = tasks::find(group.id).await.unwrap();
-    assert_eq!(tasks::status_of(&task).unwrap(), TaskStatus::Completed);
-    assert_eq!(rows(group.id).await, 0);
+    let ended = tasks::find(task).await.unwrap();
+    assert_eq!(tasks::status_of(&ended).unwrap(), TaskStatus::Completed);
+    assert_eq!(rows(task).await, 0);
+}
+
+async fn spend_cleanup_budget(task: i64) {
+    tasks_store::sql(
+        "UPDATE task_retries SET attempts = ?2 WHERE task_id = ?1 AND kind = 'cleanup'",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(i64::from(RetryKind::Cleanup.policy().max_attempts))
+    .statement()
+    .await
+    .unwrap();
+}
+
+async fn dev_returned() {
+    orbit_extension::Extension::node_agent_returned(&crate::Tasks, "dev")
+        .await
+        .unwrap();
+}
+
+#[laravel::test(app = app)]
+async fn a_failed_cleanup_after_a_merge_retries_and_ends_the_task(_app: Application) {
+    let (fake, task) = failed_cleanup("Node dev is offline.  ").await;
+    let attention = tasks::find(task).await.unwrap().attention.unwrap();
+    assert_eq!(
+        attention.message.as_deref(),
+        Some(
+            "The pull request merged, but the task Instance could not be removed: Node dev is offline. Use task:complete to retry."
+        )
+    );
+    assert_eq!(
+        retry(task, RetryKind::Cleanup)
+            .await
+            .unwrap()
+            .node
+            .as_deref(),
+        Some("dev")
+    );
+
+    *fake.destroy_refusal.lock().unwrap() = None;
+    retries::tick_at(&fake.host(), later()).await.unwrap();
+    completed_cleanup(&fake, task).await;
+}
+
+#[laravel::test(app = app)]
+async fn only_the_hosting_node_brings_a_waiting_cleanup_forward(_app: Application) {
+    let (fake, task) = failed_cleanup("node dev is offline").await;
+    let attention = tasks::find(task).await.unwrap().attention.unwrap();
+    assert_eq!(
+        attention.message.as_deref(),
+        Some(
+            "The pull request merged, but the task Instance could not be removed: node dev is offline. Use task:complete to retry."
+        )
+    );
+
+    // Even an already-due cleanup on `dev` must not run when an unrelated node returns.
+    tasks_store::sql(
+        "UPDATE task_retries SET next_at = ?2 WHERE task_id = ?1 AND kind = 'cleanup'",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(tasks_store::ts(Utc::now() - TimeDelta::minutes(1)))
+    .statement()
+    .await
+    .unwrap();
+    *fake.destroy_refusal.lock().unwrap() = None;
+    retries::tick_for_node(&fake.host(), "other").await.unwrap();
+    orbit_extension::Extension::background_settled(&crate::Tasks).await;
+    assert_eq!(retry(task, RetryKind::Cleanup).await.unwrap().attempts, 0);
+    assert_eq!(cleanup_attempts(&fake), 1);
+
+    dev_returned().await;
+    completed_cleanup(&fake, task).await;
+}
+
+#[laravel::test(app = app)]
+async fn node_return_backfills_the_host_and_keeps_remaining_budget(_app: Application) {
+    let (fake, task) = failed_cleanup("Node dev is offline.").await;
+    // Older rows have no node. The task Instance still identifies its host and keeps remaining budget.
+    tasks_store::sql("UPDATE task_retries SET node = NULL, attempts = 2 WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
+    dev_returned().await;
+    until(&fake, || async {
+        cleanup_attempts(&fake) == 2
+            && retry(task, RetryKind::Cleanup)
+                .await
+                .is_some_and(|r| r.last_error.is_some())
+    })
+    .await;
+    let waiting = retry(task, RetryKind::Cleanup).await.unwrap();
+    assert_eq!(waiting.node.as_deref(), Some("dev"));
+    assert_eq!(waiting.attempts, 3);
+}
+
+#[laravel::test(app = app)]
+async fn node_return_skips_busy_cleanup_without_recreating_cleared_retries(_app: Application) {
+    let (fake, task) = failed_cleanup("Node dev is offline.").await;
+    // Simulate a manual `task:complete` that holds the task lock and already cleared retries.
+    retries::clear(task).await.unwrap();
+    fake.busy.lock().unwrap().push(task.to_string());
+    dev_returned().await;
+    orbit_extension::Extension::background_settled(&crate::Tasks).await;
+    assert_eq!(rows(task).await, 0);
+    assert_eq!(cleanup_attempts(&fake), 1);
+
+    // If that manual attempt fails, it gets a fresh retry budget (`attempts = 0`).
+    fake.busy.lock().unwrap().clear();
+    let refused = lifecycle::end(
+        fake.host(),
+        task,
+        lifecycle::End::Complete,
+        crate::teardown::EndInput::default(),
+    )
+    .await
+    .unwrap();
+    let op = fake.operation_inputs().last().unwrap().0;
+    assert!(refused.status().is_success());
+    let settled = fake.settle(op).await.unwrap();
+    assert_eq!(settled.status, OperationStatus::Failed);
+    let fresh = retry(task, RetryKind::Cleanup).await.unwrap();
+    assert_eq!(fresh.attempts, 0);
+    assert_eq!(fresh.node.as_deref(), Some("dev"));
+}
+
+#[laravel::test(app = app)]
+async fn manual_complete_during_node_return_handoff_supersedes_queued_cleanup(_app: Application) {
+    let (fake, task) = failed_cleanup("Node dev is offline.").await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    fake.task_lock_barriers
+        .lock()
+        .unwrap()
+        .insert(task.to_string(), Arc::clone(&barrier));
+
+    // Node return claims attempt 1 and spawns `MergedHead::Cleanup(1)`, which pauses at the task lock barrier.
+    dev_returned().await;
+    let claimed = retry(task, RetryKind::Cleanup).await.unwrap();
+    assert_eq!((claimed.attempts, claimed.last_error), (1, None));
+
+    // While the spawned cleanup waits to reacquire the lock, manual `task:complete` runs and fails,
+    // replacing the claim with a fresh automatic retry budget (`attempts = 0`).
+    let response = lifecycle::end(
+        fake.host(),
+        task,
+        lifecycle::End::Complete,
+        crate::teardown::EndInput::default(),
+    )
+    .await
+    .unwrap();
+    let op = fake.operation_inputs().last().unwrap().0;
+    assert!(response.status().is_success());
+    assert_eq!(
+        fake.settle(op).await.unwrap().status,
+        OperationStatus::Failed
+    );
+    assert_eq!(cleanup_attempts(&fake), 2);
+    let fresh = retry(task, RetryKind::Cleanup).await.unwrap();
+    assert_eq!(fresh.attempts, 0);
+    assert!(fresh.last_error.is_some());
+
+    // Releasing the queued node-return cleanup must observe the superseded claim and bow out.
+    tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+        .await
+        .expect("queued cleanup waits at task lock barrier");
+    orbit_extension::Extension::background_settled(&crate::Tasks).await;
+    assert_eq!(cleanup_attempts(&fake), 2);
+    let after = retry(task, RetryKind::Cleanup).await.unwrap();
+    assert_eq!(after.attempts, 0);
+    assert!(after.last_error.is_some());
+}
+
+#[laravel::test(app = app)]
+async fn node_return_retries_cleanup_during_the_final_backoff(_app: Application) {
+    let (fake, task) = failed_cleanup("Node dev is offline.").await;
+    spend_cleanup_budget(task).await;
+    *fake.destroy_refusal.lock().unwrap() = None;
+    dev_returned().await;
+    completed_cleanup(&fake, task).await;
+}
+
+#[laravel::test(app = app)]
+async fn a_failed_retry_on_node_return_does_not_restart_budget_or_repeat_owner_wakes(
+    _app: Application,
+) {
+    let (fake, task) = failed_cleanup("Node dev is offline.").await;
+    let sibling = todo_task("Sibling").await;
+    tasks_store::sql(
+        "UPDATE tasks SET owner_environment_id = ?2, owner_thread_id = ?3 WHERE id IN (?1, ?4)",
+    )
+    .unwrap()
+    .bind(task)
+    .bind("env")
+    .bind("thread-1")
+    .bind(sibling)
+    .statement()
+    .await
+    .unwrap();
+    tasks::transaction(async {
+        crate::deliveries::observe(task).await?;
+        crate::deliveries::observe(sibling).await
+    })
+    .await
+    .unwrap();
+    crate::deliveries::settled().await;
+
+    // Exhaust the automatic cleanup budget so the owner is notified once.
+    spend_cleanup_budget(task).await;
+    retries::tick_at(&fake.host(), later()).await.unwrap();
+    crate::deliveries::settled().await;
+    assert_eq!(rows(task).await, 0);
+    let attention_wakes = || {
+        fake.deliveries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.wake && event.task.needs_attention)
+            .count()
+    };
+    assert_eq!(attention_wakes(), 1);
+
+    // Node returns while removal still fails: one attempt runs, leaves no retry row, keeps the
+    // exhausted notice, and never emits a duplicate owner wake even when a sibling task changes.
+    *fake.destroy_refusal.lock().unwrap() = Some(Refusal::new(
+        503,
+        "node.unavailable",
+        "node dev is still offline",
+    ));
+    dev_returned().await;
+    until(&fake, || async { cleanup_attempts(&fake) == 2 }).await;
+    orbit_extension::Extension::background_settled(&crate::Tasks).await;
+    tasks::transaction(crate::deliveries::observe(sibling))
+        .await
+        .unwrap();
+    crate::deliveries::settled().await;
+
+    assert_eq!(rows(task).await, 0);
+    let shown = tasks::show(task).await.unwrap();
+    assert_eq!(shown["problem"]["cause"], "Cleanup failed");
+    assert_eq!(
+        shown["attention"]["message"],
+        format!(
+            "The pull request merged, but the task Instance could not be removed: node dev is still offline. Use task:complete to retry. {}",
+            retries::EXHAUSTED
+        )
+    );
+    retries::tick_at(&fake.host(), later()).await.unwrap();
+    crate::deliveries::settled().await;
+    assert_eq!(rows(task).await, 0);
+    assert_eq!(cleanup_attempts(&fake), 2);
+    assert_eq!(attention_wakes(), 1);
+}
+
+#[laravel::test(app = app)]
+async fn node_return_leaves_an_in_flight_cleanup_alone(_app: Application) {
+    let (fake, task) = failed_cleanup("Node dev is offline.").await;
+    let waiting = retry(task, RetryKind::Cleanup).await.unwrap();
+    assert!(retries::claim(&waiting, later()).await.unwrap());
+    let claimed = retry(task, RetryKind::Cleanup).await.unwrap();
+    assert!(claimed.last_error.is_none());
+    dev_returned().await;
+    assert_eq!(retry(task, RetryKind::Cleanup).await.unwrap(), claimed);
+    assert!(!retries::due(Utc::now()).await.unwrap().contains(&claimed));
+    assert_eq!(cleanup_attempts(&fake), 1);
 }
 
 /// A repeated merged delivery (as the merge queue's tick sends it too) and Hub start, for task `group`.
@@ -310,18 +579,12 @@ async fn only_the_retry_runs_a_failed_cleanup_again_not_a_repeated_merge(_app: A
         retry(group.id, RetryKind::Cleanup).await.is_some()
     })
     .await;
-    let destroys = || {
-        fake.calls()
-            .iter()
-            .filter(|call| **call == "instance_destroy")
-            .count()
-    };
-    assert_eq!(destroys(), 1);
+    assert_eq!(cleanup_attempts(&fake), 1);
 
     // A removal would succeed now, yet while the retry waits for its backoff nothing else runs the end.
     *fake.destroy_refusal.lock().unwrap() = None;
     merged_again(&fake, &group).await;
-    assert_eq!(destroys(), 1);
+    assert_eq!(cleanup_attempts(&fake), 1);
     let task = tasks::find(group.id).await.unwrap();
     assert!(task.ended_at.is_none());
     assert_eq!(attention(&task), Some(AttentionReason::CleanupFailed));
@@ -331,30 +594,27 @@ async fn only_the_retry_runs_a_failed_cleanup_again_not_a_repeated_merge(_app: A
     );
 
     // A spent budget drops the retry and keeps the flag: still nothing else runs the end.
-    tasks_store::sql("UPDATE task_retries SET attempts = ?2 WHERE task_id = ?1")
-        .unwrap()
-        .bind(group.id)
-        .bind(i64::from(RetryKind::Cleanup.policy().max_attempts))
-        .statement()
-        .await
-        .unwrap();
+    spend_cleanup_budget(group.id).await;
     retries::tick_at(&host, later()).await.unwrap();
     assert_eq!(rows(group.id).await, 0);
     merged_again(&fake, &group).await;
-    assert_eq!(destroys(), 1);
+    assert_eq!(cleanup_attempts(&fake), 1);
     let task = tasks::find(group.id).await.unwrap();
     assert!(task.ended_at.is_none());
     assert_eq!(attention(&task), Some(AttentionReason::CleanupFailed));
 
-    // The retry's own path still ends it.
-    crate::merged::retry_cleanup(group.id).await;
-    until(&fake, || async {
-        tasks::find(group.id).await.unwrap().ended_at.is_some()
-    })
-    .await;
-    assert_eq!(destroys(), 2);
-    let task = tasks::find(group.id).await.unwrap();
-    assert_eq!(tasks::status_of(&task).unwrap(), TaskStatus::Completed);
+    assert!(
+        task.attention
+            .unwrap()
+            .message
+            .unwrap()
+            .contains(retries::EXHAUSTED)
+    );
+
+    // The host's return grants one cleanup attempt even after the retry row is gone.
+    dev_returned().await;
+    completed_cleanup(&fake, group.id).await;
+    assert_eq!(cleanup_attempts(&fake), 2);
 }
 
 #[laravel::test(app = app)]

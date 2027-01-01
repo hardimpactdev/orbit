@@ -12,7 +12,7 @@ use crate::{
     owner::Owner,
     problem, publish, retries,
     store::{self, Row, sql},
-    tasks,
+    task_checks, tasks,
     workflow::gate::{self, Paused},
 };
 
@@ -187,7 +187,7 @@ impl Facts {
         }
     }
 
-    /// One sentence for the thread. It names the task by its key only, and never repeats an attention's or check's own
+    /// A summary for the thread. It names the task by its key only, and never repeats an attention's or check's own
     /// message: those name tasks by record ID.
     fn summary(&self, kind: TaskEventKind) -> String {
         let task = &self.seen.task;
@@ -195,8 +195,14 @@ impl Facts {
         let what = match kind {
             TaskEventKind::StateChanged => format!("is now {}", task.stage.replace('_', " ")),
             TaskEventKind::OwnerUnbound => "no longer belongs to this thread".into(),
+            TaskEventKind::InstanceReady if task.mode == "manual" => "has its task instance ready. Read it with task:show and inspect progress with conn_thread_read on the task instance environment. While it runs, schedule a 15-minute check-in with Conn schedule_task (bindToCurrentThread: true, schedule: { type: \"interval\", everyMs: 900000 }). Never use provider-native timers. Delete or disable the monitor once idle or done".into(),
             TaskEventKind::InstanceReady => "has its task instance ready".into(),
-            TaskEventKind::ImplementFinished => match gate.and_then(|gate| gate.check_passed) {
+            TaskEventKind::ImplementFinished
+                if gate.is_some_and(|gate| gate.check_unconfigured) =>
+            {
+                format!("was implemented. {}", task_checks::UNCONFIGURED_WARNING)
+            }
+            TaskEventKind::ImplementFinished => match gate.and_then(|gate| gate.check_clean) {
                 Some(true) => "was implemented, and the Project check passed".into(),
                 Some(false) => "was implemented, but the Project check did not pass".into(),
                 None => "waits for its next implementer turn".into(),

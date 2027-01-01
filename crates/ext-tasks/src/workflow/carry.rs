@@ -14,7 +14,7 @@
 //!
 //! Every other case, a failed proof and a proof that could not be made leave the ordinary path as it is.
 
-use orbit_extension::task_merge::{BaseUpdate, BaseUpdateVerdict};
+use orbit_extension::task_merge::{BASE_UPDATE_PROOF_VERSION, BaseUpdate, BaseUpdateVerdict};
 
 use super::*;
 use crate::store::sql;
@@ -116,17 +116,21 @@ async fn original(group: &Row) -> HostResult<Option<Original>> {
 }
 
 /// The base an earlier carry of `original` proved for `head`: `None` when nothing was compared there, `Some(None)` when
-/// the comparison refused.
+/// the current or a newer engine refused. Obsolete refusals count as unexamined.
 async fn recorded(
     task: i64,
     original: &Original,
     head: &Commit,
 ) -> HostResult<Option<Option<Commit>>> {
-    Ok(sql("SELECT candidate_base FROM task_approval_carries
-         WHERE task_id = ?1 AND candidate_head = ?2 AND review_handoff_id = ?3")?
+    Ok(sql(
+        "SELECT CASE WHEN kind IS NOT NULL THEN candidate_base END FROM task_approval_carries
+         WHERE task_id = ?1 AND candidate_head = ?2 AND review_handoff_id = ?3
+           AND (kind IS NOT NULL OR proof_version >= ?4)",
+    )?
     .bind(task)
     .bind(head.as_str())
     .bind(original.handoff)
+    .bind(BASE_UPDATE_PROOF_VERSION)
     .scalar::<Option<String>>()
     .await
     .map_err(crate::database_error)?
@@ -272,17 +276,32 @@ pub(super) async fn verdict(task: i64, commit: &Commit) -> HostResult<Option<Rev
         .map_err(store::invalid_record)
 }
 
-/// The commit the task Instance holds of the published head `head`: the last one it delivered. An update pushed on GitHub
-/// never reaches the Instance, and its proof says that it holds the same work.
+/// The delivery behind a published head. Syncing a push changes the checkout but creates no new delivery.
 pub(crate) async fn delivered_head(task: i64, head: Commit) -> HostResult<Commit> {
+    trace_pushes(task, head, Endpoint::Delivery).await
+}
+
+/// Acknowledging a fast-forward changes the saved checkout, never the original receipt.
+pub(crate) async fn checkout_head(task: i64, head: Commit) -> HostResult<Commit> {
+    trace_pushes(task, head, Endpoint::Checkout).await
+}
+
+enum Endpoint {
+    Delivery,
+    Checkout,
+}
+
+async fn trace_pushes(task: i64, head: Commit, endpoint: Endpoint) -> HostResult<Commit> {
     let mut at = head;
     let mut seen = Vec::new();
     while !seen.contains(&at) {
         let previous = sql("SELECT previous_head FROM task_approval_carries
              WHERE task_id = ?1 AND candidate_head = ?2 AND source = 'push' AND kind IS NOT NULL
+               AND (NOT ?3 OR checkout_synced_at IS NULL)
              ORDER BY id DESC LIMIT 1")?
         .bind(task)
         .bind(at.as_str())
+        .bind(matches!(endpoint, Endpoint::Checkout))
         .scalar::<String>()
         .await
         .map_err(crate::database_error)?;
@@ -292,6 +311,46 @@ pub(crate) async fn delivered_head(task: i64, head: Commit) -> HostResult<Commit
         seen.push(std::mem::replace(&mut at, previous));
     }
     Ok(at)
+}
+
+/// Called under the task lock after wake. Persist the acknowledgement before sending any turn:
+/// later turns may have local work of their own, and must never revisit this fast-forward.
+pub(super) async fn sync_checkout(host: &dyn Host, task: i64) -> HostResult<()> {
+    let Some(row) = sql("SELECT c.id, c.candidate_head FROM task_approval_carries c
+         JOIN task_publications p ON p.task_id = c.task_id
+             AND json_extract(p.pull_request, '$.commit') = c.candidate_head
+             AND json_extract(p.pull_request, '$.number') = c.pull_request
+         WHERE c.task_id = ?1 AND c.source = 'push' AND c.kind IS NOT NULL
+           AND c.checkout_synced_at IS NULL ORDER BY c.id DESC LIMIT 1")?
+    .bind(task)
+    .select_one()
+    .await
+    .map_err(crate::database_error)?
+    else {
+        return Ok(());
+    };
+    let id: i64 = row.try_get(0).map_err(crate::database_error)?;
+    let head: String = row.try_get(1).map_err(crate::database_error)?;
+    let published = Commit::parse(&head).ok_or_else(stale_check)?;
+    // A previous push in this chain may already have reached the checkout.
+    let from = checkout_head(task, published.clone()).await?;
+    let instance = tasks_store::task_instance(task)
+        .await?
+        .and_then(|binding| binding.instance_id)
+        .ok_or_else(|| {
+            Refusal::conflict(
+                "tasks.instance_unavailable",
+                "The task has no active Instance.",
+            )
+        })?;
+    host.sync_task_head(instance, from, published).await?;
+    sql("UPDATE task_approval_carries SET checkout_synced_at = ?2 WHERE id = ?1")?
+        .bind(id)
+        .bind(tasks_store::ts(Utc::now()))
+        .statement()
+        .await
+        .map_err(crate::database_error)?;
+    Ok(())
 }
 
 /// A head that waits for an approval, and what the workflow says about the one before it.
@@ -308,7 +367,7 @@ async fn plan(host: &dyn Host, group: &Row, step: Move) -> HostResult<Option<Pla
     let Some(original) = original(group).await? else {
         return Ok(None);
     };
-    // A head is compared once. One that held the approval before and comes back is a rewind, never an update: the task
+    // A proven head is final. One that held the approval before and comes back is a rewind, never an update: the task
     // moved past it, and the event that carried it finds it published already.
     if original.head == step.candidate
         || recorded(task, &original, &step.candidate).await?.is_some()
@@ -378,11 +437,19 @@ impl Plan {
             BaseUpdateVerdict::Unproven(reason) => (None, Some(*reason)),
             _ => return Ok(false),
         };
-        sql("INSERT INTO task_approval_carries
+        let written = sql("INSERT INTO task_approval_carries
                 (task_id, pull_request, review_handoff_id, objectives_sha256, source, approved_head, previous_head,
                  candidate_head, target_branch, kind, approved_base, candidate_base, target_head, refusal, created_at,
-                 published_base, hosted_ci)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)")?
+                 published_base, hosted_ci, proof_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             ON CONFLICT(task_id, candidate_head, review_handoff_id) DO UPDATE SET
+                 pull_request = excluded.pull_request, objectives_sha256 = excluded.objectives_sha256,
+                 source = excluded.source, approved_head = excluded.approved_head, previous_head = excluded.previous_head,
+                 target_branch = excluded.target_branch, kind = excluded.kind, approved_base = excluded.approved_base,
+                 candidate_base = excluded.candidate_base, target_head = excluded.target_head, refusal = excluded.refusal,
+                 created_at = excluded.created_at, published_base = excluded.published_base, hosted_ci = excluded.hosted_ci,
+                 proof_version = excluded.proof_version
+             WHERE task_approval_carries.kind IS NULL AND task_approval_carries.proof_version < excluded.proof_version")?
         .bind(task)
         .bind(i64::try_from(self.pull_request).map_err(store::invalid_record)?)
         .bind(self.original.handoff)
@@ -400,9 +467,13 @@ impl Plan {
         .bind(tasks_store::ts(Utc::now()))
         .bind(self.update.published_base.as_str())
         .bind((self.hosted && proof.is_some()).then_some("pending"))
+        .bind(BASE_UPDATE_PROOF_VERSION)
         .statement()
         .await
         .map_err(crate::database_error)?;
+        if written.rows_affected() != 1 {
+            return Ok(false);
+        }
         tracing::info!(
             task,
             pr = self.pull_request,

@@ -306,6 +306,25 @@ pub(super) async fn hold(
             ));
         }
     }
+    // Reading the base and its logs can outlive a merge group. A superseded
+    // eviction cannot open a repair on behalf of this pull request.
+    let _locks = if let (red_ci::Checked::Group(_), Some(eviction)) = (red.checked, &red.eviction) {
+        let lock = host.lock(TASKS, &red.task.to_string()).await?;
+        let Some(state_guard) = super::reactive::lock_current_eviction(
+            host,
+            red.repository,
+            red.number,
+            red.head,
+            eviction,
+        )
+        .await?
+        else {
+            return Ok(Shared::Own);
+        };
+        Some((lock, state_guard))
+    } else {
+        None
+    };
     let groups = Groups;
     let mut repairs = Vec::with_capacity(checks.len());
     let mut exhausted = false;

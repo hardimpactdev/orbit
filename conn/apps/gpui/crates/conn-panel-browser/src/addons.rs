@@ -161,6 +161,12 @@ impl PanelAddon {
         self.placeholder == Some(PanelPlaceholder::Hidden)
     }
 
+    /// True when the known profile does not register this panel: only its id is kept for it.
+    #[must_use]
+    pub fn is_unregistered(&self) -> bool {
+        self.placeholder == Some(PanelPlaceholder::Unregistered)
+    }
+
     /// What the panel's place shows instead of a page, when it has none to load.
     #[must_use]
     pub fn unavailable_reason(&self) -> Option<String> {

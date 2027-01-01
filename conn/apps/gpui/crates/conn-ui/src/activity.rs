@@ -3,19 +3,48 @@
 //! (`SurfaceEvent::UserInput`). Conn's idle-gated auto-reload reads it; nothing here
 //! is ever reset to "idle".
 
-use std::sync::Mutex;
+use std::sync::{LockResult, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+#[cfg(not(any(test, feature = "test-support")))]
 static LAST_INPUT: Mutex<Option<Instant>> = Mutex::new(None);
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Each test has its own user.
+    static LAST_INPUT: &'static Mutex<Option<Instant>> = Box::leak(Box::default());
+    static PASSED: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// Lets `time` pass on this test's clock.
+#[cfg(any(test, feature = "test-support"))]
+pub fn pass_for_test(time: Duration) {
+    PASSED.set(PASSED.get() + time);
+}
+
+/// `at` on the clock this module counts by.
+fn on_clock(at: Instant) -> Instant {
+    #[cfg(any(test, feature = "test-support"))]
+    let at = at + PASSED.get();
+    at
+}
+
+fn last_input() -> LockResult<MutexGuard<'static, Option<Instant>>> {
+    #[cfg(any(test, feature = "test-support"))]
+    let last = LAST_INPUT.with(|last| *last);
+    #[cfg(not(any(test, feature = "test-support")))]
+    let last = &LAST_INPUT;
+    last.lock()
+}
 
 /// Records user input now.
 pub fn note_user_input() {
-    note_user_input_at(Instant::now());
+    note_user_input_at(on_clock(Instant::now()));
 }
 
 /// Records user input at `at`, keeping the latest when an older one arrives late.
 pub fn note_user_input_at(at: Instant) {
-    if let Ok(mut last) = LAST_INPUT.lock() {
+    if let Ok(mut last) = last_input() {
         match *last {
             Some(seen) if seen >= at => {}
             _ => *last = Some(at),
@@ -26,14 +55,14 @@ pub fn note_user_input_at(at: Instant) {
 /// When the user last gave input, if ever recorded (and the clock is readable).
 #[must_use]
 pub fn last_user_input() -> Option<Instant> {
-    LAST_INPUT.lock().ok().and_then(|last| *last)
+    last_input().ok().and_then(|last| *last)
 }
 
 /// How long the user has given no input, as of `now`. `None` when no input was ever recorded or
 /// the clock is unreadable: callers must treat that as "not idle".
 #[must_use]
 pub fn idle_for(now: Instant) -> Option<Duration> {
-    last_user_input().map(|last| now.saturating_duration_since(last))
+    last_user_input().map(|last| on_clock(now).saturating_duration_since(last))
 }
 
 #[cfg(test)]

@@ -1470,6 +1470,7 @@ async fn check(task: i64) {
             &candidate.commit,
             task_checks::Run {
                 kind: task_checks::Kind::Command,
+                project: true,
                 refusal: None,
             },
             &Ok(Checked {

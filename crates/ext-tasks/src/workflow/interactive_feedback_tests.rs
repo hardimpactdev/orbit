@@ -1405,6 +1405,7 @@ async fn task_objective_upgrade_rechecks_a_rejected_repair_and_preserves_its_fin
     .unwrap();
     let run = task_checks::Run {
         kind: task_checks::Kind::Command,
+        project: true,
         refusal: None,
     };
     let result = tasks::transaction(settle_and_record(
@@ -1652,6 +1653,7 @@ async fn task_objective_upgrade_rebuilds_the_migrated_delivery_check(_app: Appli
     .unwrap();
     let run = task_checks::Run {
         kind: task_checks::Kind::Command,
+        project: true,
         refusal: None,
     };
     let (failure, _) = tasks::transaction(settle_and_record(

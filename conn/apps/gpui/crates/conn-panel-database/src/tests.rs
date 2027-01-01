@@ -2591,6 +2591,27 @@ fn a_failed_write_keeps_the_earlier_file_and_counts_as_unsaved(cx: &mut TestAppC
     assert_eq!(on_disk(&path).sql(&project(), &id), "select 3");
 }
 
+/// The new copy of an update read the file when it started. It takes what the old copy wrote since,
+/// and never writes its older state over that.
+#[gpui_kit::test]
+fn a_panel_follows_what_another_conn_wrote_last(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("database.json");
+    cx.update(|cx| SharedStore::start_at(Some(path.clone()), cx));
+    let (window, panel) = open_thread(cx, Some(PROJECT));
+    let id = add_connection(cx, window, &panel, "first");
+    type_sql(cx, window, &panel, "select 1");
+
+    let mut later = on_disk(&path);
+    later.set_sql(&project(), &id, "select 'later'".to_owned());
+    std::fs::write(&path, later.to_persisted_json().expect("json")).expect("the other Conn");
+    cx.update(DatabasePanel::reload_saved);
+    frames(cx, window);
+    assert_eq!(editor(cx, &panel), "select 'later'");
+    type_sql(cx, window, &panel, "select 'later', 2");
+    assert_eq!(on_disk(&path).sql(&project(), &id), "select 'later', 2");
+}
+
 /// `database.json` as Conn wrote it before General had a place in it.
 const EARLIER_FILE: &str = r#"{
   "byProjectKey": {

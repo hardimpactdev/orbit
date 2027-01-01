@@ -4,8 +4,8 @@
 //! task while the row waits, so a reader still sees why the task stopped. One scheduler [`tick`] runs every due row
 //! under its [`Policy`]: it re-reads the task under its lock, drops a row whose task ended, changed or holds for a
 //! person, and either retries the step or, once the budget is spent, leaves the flag for `task:start` (the single
-//! manual resume verb; `task:complete` for a failed cleanup). The agent of a node that comes back pulls that node's
-//! rows forward ([`tick_for_node`]).
+//! manual resume verb; `task:complete` for a failed cleanup). When a node's agent returns, [`tick_for_node`] brings
+//! forward start, wake and cleanup retries and gives exhausted cleanups on that node one more attempt.
 //!
 //! A failed Conn run ([`RetryKind::TurnFailure`]) differs in two ways. Its row is the count of consecutive failures, so
 //! only a turn that ends well drops it, and nothing flags the task while a retry waits. The run is confirmed against
@@ -21,7 +21,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use orbit_extension::{Host, HostResult};
 
 use crate::{
-    SLUG,
+    SLUG, lifecycle,
     model::{AttentionReason, TaskStatus},
     store::{self, Row},
     tasks, workflow,
@@ -497,8 +497,9 @@ pub(crate) async fn tick_at(host: &Arc<dyn Host>, now: DateTime<Utc>) -> HostRes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kinds {
     All,
-    /// Every kind but the probe: a node's return already probed its active turns (`workflow::reconcile_on_node`).
-    ExceptProbes,
+    /// Skips probes (the node's return already probed its active turns) and cleanups (handled only for the returning
+    /// node in [`retry_cleanups_on_node`], so one node's return never runs another node's due cleanup).
+    NodeReturn,
 }
 
 async fn tick_due(host: &Arc<dyn Host>, now: DateTime<Utc>, kinds: Kinds) -> HostResult<()> {
@@ -506,7 +507,8 @@ async fn tick_due(host: &Arc<dyn Host>, now: DateTime<Utc>, kinds: Kinds) -> Hos
         return Ok(());
     }
     for retry in due(now).await? {
-        if kinds == Kinds::ExceptProbes && retry.kind == RetryKind::Probe {
+        if kinds == Kinds::NodeReturn && matches!(retry.kind, RetryKind::Probe | RetryKind::Cleanup)
+        {
             continue;
         }
         if let Err(error) = Box::pin(run(host, &retry, now)).await {
@@ -521,8 +523,8 @@ async fn tick_due(host: &Arc<dyn Host>, now: DateTime<Utc>, kinds: Kinds) -> Hos
     Ok(())
 }
 
-/// Node `node`'s agent is back: its start and wake rows are due now, as are those of tasks without a node when `node`
-/// takes Linux task instances. Then every due row but the probes runs: the node's return already probed its turns.
+/// Bring forward the returning node's start and wake retries and retry cleanups hosted on that node. An eligible Linux
+/// node also takes unassigned starts and wakes.
 pub(crate) async fn tick_for_node(host: &Arc<dyn Host>, node: &str) -> HostResult<()> {
     if !host.extension_enabled(SLUG).await? {
         return Ok(());
@@ -539,7 +541,97 @@ pub(crate) async fn tick_for_node(host: &Arc<dyn Host>, node: &str) -> HostResul
     .statement()
     .await
     .map_err(crate::database_error)?;
-    tick_due(host, now, Kinds::ExceptProbes).await
+    retry_cleanups_on_node(host, node, now).await?;
+    tick_due(host, now, Kinds::NodeReturn).await
+}
+
+/// Retries failed merged-task cleanups whose Instance lives on `node`, under each task's lock.
+/// Waiting retries keep their remaining budget; exhausted cleanups get one direct attempt without inserting a retry
+/// row; busy tasks and in-flight attempts are left untouched.
+async fn retry_cleanups_on_node(
+    host: &Arc<dyn Host>,
+    node: &str,
+    now: DateTime<Utc>,
+) -> HostResult<()> {
+    let tasks = store::sql(
+        "SELECT id, project_id FROM tasks
+         WHERE parent_id IS NULL AND ended_at IS NULL AND merged_at IS NOT NULL
+           AND attention_reason = 'cleanup_failed' ORDER BY id",
+    )?
+    .select()
+    .await
+    .map_err(crate::database_error)?;
+    for task in tasks {
+        let id: i64 = task.try_get(0).map_err(crate::database_error)?;
+        let project: i64 = task.try_get(1).map_err(crate::database_error)?;
+        let Some(binding) = store::task_instance(id).await? else {
+            continue;
+        };
+        let instance = match lifecycle::cleanup_instance(&**host, project, &binding).await {
+            Ok(Some(instance)) => instance,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    project,
+                    code = error.code,
+                    "Could not resolve the task Instance for cleanup"
+                );
+                continue;
+            }
+        };
+        if lifecycle::cleanup_node(&**host, instance).await.as_deref() != Some(node) {
+            continue;
+        }
+        let lock = match host.try_lock(SLUG, &id.to_string()) {
+            Ok(lock) => lock,
+            Err(error) if error.code == "extension.busy" => continue,
+            Err(error) => return Err(error),
+        };
+        let Some(row) = store::get(id).await? else {
+            continue;
+        };
+        if verdict(&row, RetryKind::Cleanup).await? != Verdict::Retry {
+            continue;
+        }
+        let policy = RetryKind::Cleanup.policy();
+        match get(id, RetryKind::Cleanup).await? {
+            // An attempt is already in flight.
+            Some(retry) if retry.last_error.is_none() => {}
+            Some(retry) if retry.attempts < policy.max_attempts => {
+                let attempts = retry.attempts + 1;
+                let claimed = store::sql(
+                    "UPDATE task_retries
+                     SET attempts = ?2, next_at = ?3, last_error = NULL,
+                         node = COALESCE((SELECT id FROM nodes WHERE name = ?4), node)
+                     WHERE task_id = ?1 AND kind = 'cleanup' AND attempts = ?5 AND last_error IS NOT NULL",
+                )?
+                .bind(id)
+                .bind(i64::from(attempts))
+                .bind(store::ts(now + policy.backoff(attempts)))
+                .bind(node)
+                .bind(i64::from(retry.attempts))
+                .update()
+                .await
+                .map_err(crate::database_error)?;
+                if claimed == 1 {
+                    drop(lock);
+                    crate::merged::retry_cleanup(id, attempts).await;
+                }
+            }
+            Some(_) => {
+                // Spent budget waiting for its final tick: clear the spent row and grant one non-retrying attempt.
+                tasks::transaction(delete(id, RetryKind::Cleanup)).await?;
+                drop(lock);
+                crate::merged::retry_cleanup_once(id).await;
+            }
+            None => {
+                // Budget already exhausted: grant one attempt without recreating a retry row.
+                drop(lock);
+                crate::merged::retry_cleanup_once(id).await;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What the tick does with one due row, read under the task lock.
@@ -686,7 +778,7 @@ pub(crate) async fn run(
         }
         RetryKind::Cleanup => {
             drop(lock);
-            crate::merged::retry_cleanup(id).await;
+            crate::merged::retry_cleanup(id, attempts).await;
         }
         RetryKind::Probe | RetryKind::TurnFailure => {}
         // These run under the task lock, as the Hub's start runs them.

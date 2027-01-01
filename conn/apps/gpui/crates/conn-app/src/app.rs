@@ -20,6 +20,7 @@ use crate::sidebar::tree::SidebarTree;
 
 mod agent_panels;
 mod agent_sender;
+mod agent_windows;
 mod annotations;
 mod appearance;
 #[cfg(test)]
@@ -67,6 +68,8 @@ mod reconnect_tests;
 mod regions;
 mod render;
 mod right_panel;
+#[cfg(test)]
+mod two_copies_tests;
 #[cfg(test)]
 pub(crate) use self::orbit::project_sync_tests;
 #[cfg(test)]
@@ -277,16 +280,18 @@ pub(super) enum PanelReply {
     Server(Connection),
     #[cfg(test)]
     Test(tokio::sync::oneshot::Sender<conn_contract::source::DesktopPanelResponse>),
+    #[cfg(test)]
+    TestFrame(tokio::sync::oneshot::Sender<conn_contract::source::PanelResponseFrame>),
 }
 
 impl PanelReply {
-    async fn send(self, response: conn_contract::source::DesktopPanelResponse) {
+    async fn send(self, response: conn_contract::source::PanelResponseFrame) {
         match self {
             Self::Server(connection) => {
                 let _ = crate::live::RT
                     .spawn(async move {
                         let _ = connection
-                            .call::<conn_contract::source::DesktopPanelResponse, ()>(
+                            .call::<conn_contract::source::PanelResponseFrame, ()>(
                                 "panels.respond",
                                 &response,
                             )
@@ -296,6 +301,10 @@ impl PanelReply {
             }
             #[cfg(test)]
             Self::Test(tx) => {
+                let _ = tx.send(response.response);
+            }
+            #[cfg(test)]
+            Self::TestFrame(tx) => {
                 let _ = tx.send(response);
             }
         }
@@ -1227,6 +1236,8 @@ impl ConnMacApp {
         let this = cx.entity().downgrade();
         let main_window = window.window_handle();
         let keystroke_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
+            // Before anything takes the key: a page, an editor or a binding, in any window.
+            conn_ui::activity::note_user_input();
             // Another window's keys are not for the thread that shows here.
             if window.window_handle() != main_window {
                 return;

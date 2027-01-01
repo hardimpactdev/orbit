@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use laravel::config::Env;
 use orbit_extension::{
-    Host, HostResult,
+    Host, HostLock, HostResult,
     task_merge::{
         ConflictCheck, Eviction, FailedCheck, FeedbackAdmission, FeedbackSource, GitHubFeedback,
         TRUSTED_REVIEWERS_ENV, TaskPublicationMatch, TaskReviews,
@@ -115,6 +115,8 @@ pub(super) struct RedCi<'a> {
     /// GitHub's ID of the repository, which reads a job's log.
     pub repository_id: Option<u64>,
     pub checked: Checked<'a>,
+    /// Queue cycle and destroyed group for an eviction read; `None` for ordinary head checks.
+    pub eviction: Option<super::reactive::EvictionCycle>,
     pub ci: &'a super::Ci,
 }
 
@@ -170,15 +172,15 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
     }
     if ci_infra_only(red.checked, &red.ci.statuses, &failing) {
         if reviews.admission_refusal(red.task).await?.as_deref() != Some(repairs::MAIN_RED)
-            && published(&*host, &*reviews, &red).await?
+            && published(&*host, &*reviews, &red).await?.is_some()
             && route::infrastructure(&host, &reviews, &red, &failing).await?
         {
             return Ok(Red::Held);
         }
         let _lock = host.lock(TASKS, &red.task.to_string()).await?;
-        if !published(&*host, &*reviews, &red).await? {
+        let Some(_eviction_guard) = published(&*host, &*reviews, &red).await? else {
             return Ok(Red::Round(false));
-        }
+        };
         // A task that already waits for shared repairs of its base branch keeps that refusal, which releases it.
         let waits = reviews
             .admission_refusal(red.task)
@@ -217,7 +219,7 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
     let draft = crate::workflow::draft(red.task)
         .await?
         .filter(|d| matches!(red.checked, Checked::Head) && d.head == *red.head && !d.ready);
-    let admits = published(&*host, &*reviews, &red).await?
+    let admits = published(&*host, &*reviews, &red).await?.is_some()
         && (draft.is_some() || reviews.admits_feedback(red.task, &feedback).await?);
     drop(lock);
     if !admits {
@@ -252,6 +254,16 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         refusal.as_deref(),
     )
     .await?;
+    // A base CI read can outlive the eviction too. Only the current queue cycle may hold this task.
+    let eviction_locks = if head {
+        None
+    } else {
+        let lock = host.lock(TASKS, &red.task.to_string()).await?;
+        let Some(state_guard) = published(&*host, &*reviews, &red).await? else {
+            return Ok(Red::Not);
+        };
+        Some((lock, state_guard))
+    };
     let spent = matches!(&shared, Shared::Held(hold) if hold.exhausted());
     problem::settle(
         red.task,
@@ -267,6 +279,7 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             .set_admission_refusal(red.task, Some(repairs::MAIN_RED.to_owned()))
             .await?;
     }
+    drop(eviction_locks);
     // No reviewer read the hosted results of a carried head, so a failure counts only beside verified Actions jobs of that
     // head. Another provider can report first: that starts no repair or rerun, spends no round and asks nobody.
     let hosted = head
@@ -379,7 +392,13 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         }
         acted
     } else {
-        handle(red.repository.project, red.number, feedback).await?
+        handle_checked(
+            red.repository.project,
+            red.number,
+            feedback,
+            red.eviction.as_ref(),
+        )
+        .await?
     };
     // A real fix-up round ends a wait for shared repairs or for CI infrastructure.
     if round
@@ -416,22 +435,40 @@ fn ci_infra_only(checked: Checked<'_>, statuses: &[CommitStatus], failing: &[Fai
 }
 
 /// Whether `red` was read on the task's publication: its pull request, on the task's branch, at the published head.
+/// When `red` is an eviction pass, returns the held PR-state leaf lock inside `Some(Some(guard))` so the caller can
+/// finish its local state writes atomically against concurrent re-entry.
 pub(super) async fn published(
     host: &dyn Host,
     reviews: &dyn TaskReviews,
     red: &RedCi<'_>,
-) -> HostResult<bool> {
+) -> HostResult<Option<Option<HostLock>>> {
     let project = red.repository.project;
+    let state_guard = if let Some(eviction) = &red.eviction {
+        let Some(guard) = super::reactive::lock_current_eviction(
+            host,
+            red.repository,
+            red.number,
+            red.head,
+            eviction,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        Some(guard)
+    } else {
+        None
+    };
     let branch = reviews.branch(host, red.task).await?;
     let publication = reviews
         .merge_target(red.task)
         .await?
         .filter(|target| target.project == project)
         .and_then(|target| target.pull_request);
-    Ok(
-        branch.is_some_and(|branch| branch.project == project && branch.name == red.head_branch)
-            && publication.is_some_and(|pr| pr.number == red.number && pr.commit == *red.head),
-    )
+    let matches = branch
+        .is_some_and(|branch| branch.project == project && branch.name == red.head_branch)
+        && publication.is_some_and(|pr| pr.number == red.number && pr.commit == *red.head);
+    Ok(matches.then_some(state_guard))
 }
 
 impl super::Ci {
@@ -818,6 +855,15 @@ pub(super) async fn handle(
     number: u64,
     feedback: GitHubFeedback,
 ) -> HostResult<bool> {
+    handle_checked(project, number, feedback, None).await
+}
+
+async fn handle_checked(
+    project: i64,
+    number: u64,
+    feedback: GitHubFeedback,
+    eviction_cycle: Option<&super::reactive::EvictionCycle>,
+) -> HostResult<bool> {
     // Red CI comes from the repository's own checks, not from an account.
     if !matches!(feedback.source, FeedbackSource::Checks(_))
         && !laravel::config()
@@ -826,7 +872,7 @@ pub(super) async fn handle(
     {
         return Ok(false);
     }
-    match apply(project, number, feedback).await {
+    match apply(project, number, feedback, eviction_cycle).await {
         Err(error)
             if matches!(
                 error.code,
@@ -842,7 +888,12 @@ pub(super) async fn handle(
     }
 }
 
-async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResult<bool> {
+async fn apply(
+    project: i64,
+    number: u64,
+    feedback: GitHubFeedback,
+    eviction_cycle: Option<&super::reactive::EvictionCycle>,
+) -> HostResult<bool> {
     let (host, reviews) = resolve_services().await?;
     enabled(&*host).await?;
     let matches = reviews
@@ -894,12 +945,33 @@ async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResul
     // Red CI leaves the queue before its round is recorded, so a GitHub failure records nothing and a later event
     // retries. Red CI the task ignores, such as on a task still being edited, leaves the queue alone.
     // Trusted feedback keeps its local hold even if GitHub is unavailable; redelivery retries the withdrawal.
-    if checks {
+    let eviction_guard = if checks {
         if !reviews.admits_feedback(task, &feedback).await? {
             return Ok(false);
         }
-        withdraw(&repository, &pull, &publication.commit).await?;
-    }
+        if feedback.eviction.is_some() {
+            let Some(eviction) = eviction_cycle else {
+                return Ok(false);
+            };
+            let Some(guard) = super::reactive::lock_current_eviction(
+                &*host,
+                &repository,
+                number,
+                &publication.commit,
+                eviction,
+            )
+            .await?
+            else {
+                return Ok(false);
+            };
+            Some(guard)
+        } else {
+            withdraw(&repository, &pull, &publication.commit).await?;
+            None
+        }
+    } else {
+        None
+    };
     let admission = reviews.record_feedback(task, feedback).await?;
     // A red CI round already recorded for this head is not sent again.
     if admission == FeedbackAdmission::Ignored
@@ -913,6 +985,7 @@ async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResul
         // Withdraw only this module's stale hosted-CI question so dispatch_feedback can start the round.
         route::withdraw_question(task).await?;
     }
+    drop(eviction_guard);
     // The round's turn may first wake the task instance, which can outlast the webhook request: it runs as its own
     // Operation under the task lock, so GitHub closing the delivery never drops it.
     let worker = std::sync::Arc::clone(&host);

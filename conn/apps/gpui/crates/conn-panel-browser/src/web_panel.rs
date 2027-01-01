@@ -1403,6 +1403,8 @@ pub struct WebPanelHost {
     page_use: PageUse,
     /// The route another Mac moved this tab to, until there is a page to show it.
     route: Option<String>,
+    /// The page of the Conn before this one stays where it is ([`Self::take_over`]).
+    stays_put: bool,
     /// The name agents see for this panel's desktop tabs, such as "Orbit (panel)".
     preview_title: String,
     /// The desktop tabs agents drive this panel through: one per thread that holds it.
@@ -1719,6 +1721,7 @@ impl WebPanelHost {
             address: None,
             page_use: PageUse::default(),
             route: None,
+            stays_put: false,
             preview_title,
             preview_handles: Vec::new(),
             control_attached: false,
@@ -1888,6 +1891,7 @@ impl WebPanelHost {
                 self.load_failure = None;
                 self.note_typed(false, cx);
                 let by_itself = self.page_use.document_started();
+                self.forget_text(cx);
                 self.address = Some(url.clone());
                 cx.emit(WebPanelEvent::AddressChanged);
                 if by_itself {
@@ -1929,6 +1933,7 @@ impl WebPanelHost {
                 // opens where the tab is.
                 self.note_typed(false, cx);
                 self.page_use.document_started();
+                self.forget_text(cx);
                 self.show_route(cx);
                 self.record_page(cx);
                 self.make_awaited_page(cx);
@@ -2278,6 +2283,17 @@ impl WebPanelHost {
         cx: &mut Context<'_, Self>,
     ) {
         let Some(recorded) = self.recovered.take() else {
+            if !self.wants_session {
+                self.route = None;
+                // A page without a bridge was granted nothing that could end.
+                self.page_loaded = true;
+                self.load_failure = None;
+                self.address = Some(record.url);
+                self.push_page_state(cx);
+                self.flush_load_waiters();
+                self.sync_preview_handles(cx);
+                cx.emit(WebPanelEvent::PageChanged);
+            }
             return;
         };
         let live = crate::panel_service::LivePage {
@@ -2322,6 +2338,9 @@ impl WebPanelHost {
         self.schedule_tools_waiter_flush(cx);
         self.flush_load_waiters();
         self.page_wanted = false;
+        if std::mem::take(&mut self.stays_put) {
+            self.route = None;
+        }
         self.show_route(cx);
         self.sync_preview_handles(cx);
         self.record_page(cx);
@@ -3102,8 +3121,50 @@ impl WebPanelHost {
     pub fn handover_page(
         &self,
         cx: &gpui_kit::App,
-    ) -> Option<(conn_web_proto::PageId, conn_web::proxy::PageClient)> {
+    ) -> Option<crate::handover_observer::HandoverPage> {
         self.surface.read(cx).handover_page()
+    }
+
+    /// Takes over `page`, which the Conn before this one left in the host process `incarnation`,
+    /// and leaves it where it is: a route asked for before counts only when the page is gone. A
+    /// panel with a bridge finds its page with its session.
+    pub fn take_over(
+        &mut self,
+        incarnation: conn_web::ipc::ProcessIncarnation,
+        page: conn_web_proto::PageId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.stays_put = true;
+        if self.wants_session {
+            return;
+        }
+        self.surface.update(cx, |surface, cx| {
+            surface.reattach_page(incarnation, page);
+            surface.make_view_while_hidden(HIDDEN_PAGE_BOUNDS, cx);
+        });
+    }
+
+    /// Whether the page has the keyboard.
+    #[must_use]
+    pub fn page_has_keyboard(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.surface.read(cx).has_keyboard(window)
+    }
+
+    /// Gives the page the keyboard.
+    pub fn focus_page(&self, window: &mut Window, cx: &mut gpui_kit::App) {
+        self.surface
+            .update(cx, |surface, cx| surface.focus(window, cx));
+    }
+
+    /// Makes this panel stand in for one whose view shows `page`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_page_for_test(
+        &mut self,
+        page: Option<conn_web_proto::PageId>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.surface
+            .update(cx, |surface, _| surface.set_page_for_test(page));
     }
 
     /// The frame the page drew last, so a placeholder can stand in for it elsewhere.
@@ -3232,7 +3293,7 @@ impl WebPanelHost {
         let address = self.address.as_deref().unwrap_or(&self.target_url);
         if route_below(&self.target_url, address).as_deref() == Some(route.as_str()) {
             self.page_use.follow();
-        } else if self.page_use.is_unsaved() {
+        } else if self.may_hold_text(cx) {
             self.page_use.stay_behind();
             self.route = Some(route);
         } else if let Some(url) = address_at(&self.target_url, &route) {
@@ -3261,8 +3322,30 @@ impl WebPanelHost {
 
     /// Whether closing this panel could lose typed text or stop a call it is running.
     #[must_use]
-    pub fn has_unsaved_work(&self) -> bool {
-        self.page_use.is_unsaved() || self.busy()
+    pub fn has_unsaved_work(&self, cx: &gpui_kit::App) -> bool {
+        self.may_hold_text(cx) || self.busy()
+    }
+
+    fn may_hold_text(&self, cx: &gpui_kit::App) -> bool {
+        self.page_use.is_unsaved()
+            || self
+                .handover_page(cx)
+                .is_some_and(|page| crate::handover_queue::may_hold_text(page.page))
+    }
+
+    /// Whether the page holds typed text now, for GO: what the queue still gets is its own to tell.
+    #[must_use]
+    pub fn holds_text(&self, cx: &gpui_kit::App) -> bool {
+        self.page_use.is_unsaved()
+            || self
+                .handover_page(cx)
+                .is_some_and(|page| crate::handover_queue::holds_text(page.page))
+    }
+
+    fn forget_text(&self, cx: &gpui_kit::App) {
+        if let Some(page) = self.handover_page(cx) {
+            crate::handover_queue::forget_text(page.page);
+        }
     }
 
     /// Whether only [`Self::reload`] brings the page: it did not load, or its session did not open.

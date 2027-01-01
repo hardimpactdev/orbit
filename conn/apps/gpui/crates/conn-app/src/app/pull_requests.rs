@@ -98,12 +98,34 @@ impl ConnMacApp {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> oneshot::Receiver<Opened> {
-        let (tx, rx) = oneshot::channel();
-        let shown = self.thread_panels.owner() == owner.as_ref();
-        if shown {
+        if self.thread_panels.owner() == owner.as_ref() {
             let tab = RightPanelTab::Addon(MISSION_CONTROL_ADDON_ID.to_owned());
             self.select_right_panel_tab(tab, cx);
         }
+        self.ask_mission_control(owner, call, window, cx)
+    }
+
+    /// As [`Self::open_pull_request`], for thread `owner`'s open Mission Control tab, which it does
+    /// not select.
+    pub(super) fn open_pull_request_quietly(
+        &mut self,
+        owner: PanelOwner,
+        call: PullRequestCall,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> oneshot::Receiver<Opened> {
+        self.ask_mission_control(Some(owner), call, window, cx)
+    }
+
+    fn ask_mission_control(
+        &mut self,
+        owner: Option<PanelOwner>,
+        call: PullRequestCall,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> oneshot::Receiver<Opened> {
+        let (tx, rx) = oneshot::channel();
+        let shown = self.thread_panels.owner() == owner.as_ref();
         let ticket = self.right_panel.update(cx, |panel, cx| {
             panel.begin_pull_request(owner.clone(), call.clone(), cx)
         });

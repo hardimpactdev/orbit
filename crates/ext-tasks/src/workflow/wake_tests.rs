@@ -217,7 +217,7 @@ pub(crate) struct Fake {
     /// The expected remote ref for each push.
     push_heads: Mutex<Vec<Option<Commit>>>,
     /// The text of the task's pull request on GitHub.
-    pull_text: Mutex<String>,
+    pub(super) pull_text: Mutex<String>,
     /// What the Git proof of a pull request update answers, while set, and each update it was asked for, in order.
     pub(super) base_update: Mutex<Option<BaseUpdateVerdict>>,
     pub(super) base_updates: Mutex<Vec<BaseUpdate>>,
@@ -313,6 +313,13 @@ pub(crate) struct Fake {
     pub(super) rollout_reads: std::sync::atomic::AtomicUsize,
     /// The task events sent to an owner's Conn Server, in order, and how it answers each: an event with no answer left
     /// is delivered.
+    pub(crate) mac_capacity: Mutex<Option<u8>>,
+    pub(crate) owner_entered: tokio::sync::Notify,
+    pub(crate) owner_calls: Mutex<Vec<rpc::TaskOwnerThread>>,
+    pub(crate) owner_replies: Mutex<std::collections::VecDeque<rpc::TaskOwnerThreadReply>>,
+    pub(crate) owner_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pub(crate) filings: Mutex<Vec<(String, String, i64)>>,
+    pub(crate) placement_error: Mutex<Option<Refusal>>,
     pub(crate) deliveries: Mutex<Vec<orbit_proto::conn::TaskDelivery>>,
     pub(crate) delivery_replies: Mutex<std::collections::VecDeque<rpc::TaskDeliverReply>>,
     /// While set, the answer to the next event waits for it, as one still on its way.
@@ -399,6 +406,14 @@ struct Run {
 }
 
 impl Fake {
+    pub(crate) async fn recover_active_copy(&self) {
+        let copy = self.instance(INSTANCE).await.unwrap();
+        *self.placed.lock().unwrap() = Some(Placed {
+            copy,
+            ..Placed::default()
+        });
+    }
+
     fn power(&self) -> String {
         (*self.power.lock().unwrap()).to_owned()
     }
@@ -1004,6 +1019,51 @@ impl Host for Fake {
         })
     }
 
+    fn task_owner_thread(
+        &self,
+        call: rpc::TaskOwnerThread,
+    ) -> BoxFuture<'_, HostResult<rpc::TaskOwnerThreadReply>> {
+        let thread_id = format!("orbit-task-owner:{}", call.request_id);
+        self.owner_calls.lock().unwrap().push(call);
+        self.owner_entered.notify_one();
+        let gate = self.owner_gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            Ok(self.owner_replies.lock().unwrap().pop_front().unwrap_or(
+                rpc::TaskOwnerThreadReply::Created {
+                    thread_id,
+                    created: true,
+                },
+            ))
+        })
+    }
+
+    fn host_conn_environment_exists<'a>(
+        &'a self,
+        environment_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(async move { Ok(matches!(environment_id, "host-a" | "host-b")) })
+    }
+
+    fn file_owner_thread<'a>(
+        &'a self,
+        environment_id: &'a str,
+        thread_id: &'a str,
+        project_id: i64,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            self.filings.lock().unwrap().push((
+                environment_id.into(),
+                thread_id.into(),
+                project_id,
+            ));
+            Ok(())
+        })
+    }
+
     fn task_deliver(
         &self,
         event: orbit_proto::conn::TaskDelivery,
@@ -1067,6 +1127,20 @@ impl Host for Fake {
                 })
             })?;
             Ok(checked)
+        })
+    }
+
+    fn sync_task_head(
+        &self,
+        _id: i64,
+        delivered: Commit,
+        published: Commit,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            self.awake("tasks.instance_unavailable")?;
+            assert_ne!(delivered, published);
+            self.called("sync_task_head");
+            Ok(())
         })
     }
 
@@ -1227,7 +1301,15 @@ impl Host for Fake {
     }
 
     fn mac_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<NodeFacts>>> {
-        Box::pin(async { Ok(Vec::new()) })
+        let capacity = *self.mac_capacity.lock().unwrap();
+        Box::pin(async move {
+            let Some(capacity) = capacity else {
+                return Ok(Vec::new());
+            };
+            let mut mac = self.node("mini").await?.unwrap();
+            mac.max_concurrent_vms = capacity;
+            Ok(vec![mac])
+        })
     }
 
     fn linux_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<LinuxTaskNode>>> {
@@ -1326,10 +1408,18 @@ impl Host for Fake {
 
     fn restricted_instance<'a>(
         &'a self,
-        project: i64,
-        name: &'a str,
+        _project: i64,
+        _name: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<i64>>> {
-        unreachable!("restricted_instance")
+        let id = self
+            .placed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|placed| placed.copy.as_ref())
+            .filter(|copy| copy.restricted)
+            .map(|copy| copy.id);
+        Box::pin(async move { Ok(id) })
     }
 
     fn check_linux_task_placement<'a>(
@@ -1338,6 +1428,9 @@ impl Host for Fake {
         name: &'a str,
         excluded: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<()>> {
+        if let Some(error) = self.placement_error.lock().unwrap().clone() {
+            return Box::pin(async move { Err(error) });
+        }
         let mut full = self.full_once.lock().unwrap();
         if let Some(at) = full.iter().position(|full| full == name) {
             full.remove(at);
@@ -7358,6 +7451,7 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
             &commit(HEAD),
             task_checks::Run {
                 kind: task_checks::Kind::Command,
+                project: true,
                 refusal: None,
             },
             &Ok(Checked {

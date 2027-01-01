@@ -208,14 +208,24 @@ fn app_on(conn: Arc<FakeConn>, nats: Option<async_nats::Client>) -> Application 
                 }))
             }
             action::INSTANCE_CHECK if params["objectives"][0]["id"]=="api" => {
-                assert!(params["command"].is_null());
+                let project = !params["command"].is_null();
+                assert!(!project || params["command"] == "make check");
                 assert_eq!(params["objectives"],json!([{"id":"api","command":"test -f fixed","directory":"app"}]));
                 let failed = params["candidate_commit"] == C1;
                 let code = if failed {7} else {0};
-                Ok(json!({"exit_code":code, "output":"raw project log", "objective_results":[{
+                let mut answer = json!({"exit_code":code, "output":"raw project log", "objective_results":[{
                     "id":"api","status":if failed {"failed"} else {"passed"},"exit_code":code,
                     "seconds":0.25,"output":format!("{}\nTOKEN=synthetic-private-value\nchecked", "a".repeat(9000))
-                }]}))
+                }]});
+                if failed && project {
+                    answer["project_exit_code"] = json!(0);
+                }
+                if !failed {
+                    // Nobody ordered this report when the Project has no command.
+                    answer["report"] = json!({"status":"passed","exit_code":0,
+                        "steps":[{"group":"rust","step":"test","result":"passed"}]});
+                }
+                Ok(answer)
             }
             action::INSTANCE_CHECK => Ok(super::check_answer(params, 0, "checks green")),
             action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
@@ -1924,6 +1934,16 @@ async fn task_family_live_nats_models_follow_the_catalog_and_a_frozen_request_do
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn objective_check_operation_and_evidence_agree_after_reload() {
+    objective_checks(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn objective_check_with_a_project_command_keeps_its_pass_after_reload() {
+    objective_checks(Some("make check")).await;
+}
+
+/// A failing and a clean check of an objective command, in a Project with the check command `project_check`.
+async fn objective_checks(project_check: Option<&str>) {
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
@@ -1932,10 +1952,17 @@ async fn objective_check_operation_and_evidence_agree_after_reload() {
             "project_id":project,"title":"Fix API","brief":READY,"status":"todo",
             "objectives":[{"id":"api","position":1,"title":"Fixed","verify_command":"test -f fixed","directory":"app"}]
         })).await["id"].clone();
+        let set_check = async |command: Option<&str>| {
+            let change = json!({"task_check": command});
+            let (status, reply) = call(&s, Method::PATCH, "/api/v1/projects/shop", Some(change)).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+        };
+        set_check(project_check).await;
         let instance = started(&app, &s, project, &task).await;
-        for (index, commit, status, code, operation_status) in [
-            (0, C1, "failed", 7, db::Status::Failed),
-            (1, C2, "passed", 0, db::Status::Succeeded),
+        let clean = if project_check.is_some() {("passed", json!(0))} else {("unconfigured", Value::Null)};
+        for (index, commit, (status, code), item_code, operation_status) in [
+            (0, C1, ("failed", json!(7)), 7, db::Status::Failed),
+            (1, C2, clean, 0, db::Status::Succeeded),
         ] {
             let mut receipt = delivery(commit);
             receipt["objective_evidence"] = json!([{"id":"api","evidence":"Inspected file"}]);
@@ -1962,12 +1989,21 @@ async fn objective_check_operation_and_evidence_agree_after_reload() {
             assert_eq!(check["objective_results"], summary["objective_results"]);
             let item = &check["objective_results"][0];
             assert_eq!(item["id"],"api");
-            assert_eq!(item["status"],status);
-            assert_eq!(item["exit_code"],code);
+            assert_eq!(item["status"],if item_code == 0 {"passed"} else {"failed"});
+            assert_eq!(item["exit_code"],item_code);
             assert_eq!(item["seconds"],0.25);
             let tail = item["output"].as_str().unwrap();
             assert!(tail.len() <= orbit_proto::instance_check::OBJECTIVE_OUTPUT_BYTES);
             assert!(tail.contains("[REDACTED]") && tail.ends_with("checked"));
+            let reported = item_code == 0 && project_check.is_some();
+            assert_eq!(check["report"].is_object(), reported);
+            assert_eq!(summary.get("steps").is_some(), reported);
+            let warned = check["summary"].as_str().unwrap().starts_with("Warning — No Project check configured.");
+            assert_eq!(warned, status == "unconfigured");
         }
+        // The command ordered for the check decides: a later setting rewrites no result.
+        let before = show(&s, &task).await["evidence"]["checks"].clone();
+        set_check(if project_check.is_some() {None} else {Some("make check")}).await;
+        assert_eq!(show(&s, &task).await["evidence"]["checks"], before);
     }).await;
 }

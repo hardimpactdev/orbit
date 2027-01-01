@@ -5,7 +5,7 @@
 
 use serde::de::DeserializeOwned;
 use serde::ser::SerializeStruct;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::layout::{
@@ -483,12 +483,15 @@ impl WindowGroups {
     /// lasts once it is saved.
     #[must_use]
     pub fn from_json(json: &str) -> Option<Self> {
-        let saved: Value = serde_json::from_str(json).ok()?;
-        if field::<u32>(&saved, "version")? != Self::VERSION {
+        Self::from_value(&serde_json::from_str(json).ok()?)
+    }
+
+    fn from_value(saved: &Value) -> Option<Self> {
+        if field::<u32>(saved, "version")? != Self::VERSION {
             return None;
         }
-        let mut groups = Self::new(field(&saved, "seed").unwrap_or_else(MacSeed::random));
-        for group in items(&saved, "groups") {
+        let mut groups = Self::new(field(saved, "seed").unwrap_or_else(MacSeed::random));
+        for group in items(saved, "groups") {
             if let Some(group) = groups.read_group(group) {
                 groups.groups.push(group);
             }
@@ -528,6 +531,14 @@ impl Serialize for WindowGroups {
         saved.serialize_field("seed", &self.seed)?;
         saved.serialize_field("groups", &self.groups)?;
         saved.end()
+    }
+}
+
+/// Reads as [`WindowGroups::from_json`] does: only another version is an error.
+impl<'de> Deserialize<'de> for WindowGroups {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_value(&Value::deserialize(deserializer)?)
+            .ok_or_else(|| serde::de::Error::custom("panel windows of another version"))
     }
 }
 

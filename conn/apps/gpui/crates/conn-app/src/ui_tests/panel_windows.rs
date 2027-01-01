@@ -27,12 +27,12 @@ use crate::panels::web_host_bridge::{HostPanelAction, NO_THREAD};
 use crate::panels::window::{PanelWindow, window_menu_items};
 use crate::session_state::SessionState;
 
-const ENV: &str = "env-a";
-const THREAD: &str = "thread-selected";
-const OTHER: &str = "thread-other";
-const TOKENS: &str = "token-usage";
+pub(super) const ENV: &str = "env-a";
+pub(super) const THREAD: &str = "thread-selected";
+pub(super) const OTHER: &str = "thread-other";
+pub(super) const TOKENS: &str = "token-usage";
 
-fn addon(id: &str) -> RightPanelTab {
+pub(super) fn addon(id: &str) -> RightPanelTab {
     RightPanelTab::Addon(id.to_owned())
 }
 
@@ -41,21 +41,21 @@ fn registration(id: &str, name: &str) -> Value {
            "capabilities": ["api.send"], "webmcp": true})
 }
 
-struct World {
-    main: AnyWindowHandle,
-    app: Entity<ConnMacApp>,
+pub(super) struct World {
+    pub(super) main: AnyWindowHandle,
+    pub(super) app: Entity<ConnMacApp>,
     version: std::cell::Cell<i64>,
 }
 
 impl World {
     /// The app on [`THREAD`], with Mission Control, Linked items and one more web panel.
-    fn new(cx: &mut TestAppContext) -> Self {
+    pub(super) fn new(cx: &mut TestAppContext) -> Self {
         let (main, app) = mount_app(cx);
         Self::with(cx, main, app)
     }
 
     /// The same, saving in `dir`.
-    fn saving(cx: &mut TestAppContext, dir: &Path) -> Self {
+    pub(super) fn saving(cx: &mut TestAppContext, dir: &Path) -> Self {
         let path = dir.join("session_state.json");
         let (main, app) = mount_with_session(cx, SessionState::default(), Some(path));
         Self::with(cx, main, app)
@@ -90,20 +90,27 @@ impl World {
     }
 
     /// Profile `profile` is bound and registers the panels.
-    fn register(&self, cx: &mut TestAppContext, profile: i64) {
+    pub(super) fn register(&self, cx: &mut TestAppContext, profile: i64) {
+        self.register_with(cx, profile, &[]);
+    }
+
+    /// The same, with the web panels `more` too.
+    pub(super) fn register_with(&self, cx: &mut TestAppContext, profile: i64, more: &[&str]) {
         self.version.set(self.version.get() + 1);
-        let rows = json!([
+        let mut rows = vec![
             registration(MISSION_CONTROL_ADDON_ID, "Mission Control"),
             registration(LINKED_ITEMS_ADDON_ID, "Linked items"),
             registration(TOKENS, "Token usage"),
-        ]);
+        ];
+        rows.extend(more.iter().map(|id| registration(id, id)));
+        let rows = Value::Array(rows);
         let fetch = crate::orbit_sync::tests::panel_fetch(profile, self.version.get(), rows);
         self.update(cx, |app, cx| {
             app.apply_orbit_profile_fetch_for_test(fetch, cx);
         });
     }
 
-    fn update<R>(
+    pub(super) fn update<R>(
         &self,
         cx: &mut TestAppContext,
         change: impl FnOnce(&mut ConnMacApp, &mut gpui_kit::Context<'_, ConnMacApp>) -> R,
@@ -113,7 +120,7 @@ impl World {
         changed
     }
 
-    fn settle(&self, cx: &mut TestAppContext) {
+    pub(super) fn settle(&self, cx: &mut TestAppContext) {
         cx.run_until_parked();
         render_frames(cx, self.main);
         for group in self.groups(cx) {
@@ -124,7 +131,7 @@ impl World {
     }
 
     /// The groups, the last used first.
-    fn groups(&self, cx: &mut TestAppContext) -> Vec<WindowGroupId> {
+    pub(super) fn groups(&self, cx: &mut TestAppContext) -> Vec<WindowGroupId> {
         cx.read(|cx| {
             let groups = self.app.read(cx).panel_groups_for_test();
             let groups = groups.read(cx).get().groups();
@@ -132,7 +139,7 @@ impl World {
         })
     }
 
-    fn window(
+    pub(super) fn window(
         &self,
         cx: &mut TestAppContext,
         group: &WindowGroupId,
@@ -141,7 +148,7 @@ impl World {
     }
 
     /// The panels of `group` in tab order, and the one that shows.
-    fn panels(
+    pub(super) fn panels(
         &self,
         cx: &mut TestAppContext,
         group: &WindowGroupId,
@@ -163,23 +170,23 @@ impl World {
     }
 
     /// Opens a panel of `kind` in a window of its own.
-    fn open(&self, cx: &mut TestAppContext, kind: RightPanelTab) -> WindowGroupId {
+    pub(super) fn open(&self, cx: &mut TestAppContext, kind: RightPanelTab) -> WindowGroupId {
         self.update(cx, |app, cx| {
             app.open_in_window(kind, &WindowTarget::New, cx)
         });
         self.groups(cx).first().cloned().expect("a window")
     }
 
-    fn add(&self, cx: &mut TestAppContext, group: &WindowGroupId, kind: RightPanelTab) {
+    pub(super) fn add(&self, cx: &mut TestAppContext, group: &WindowGroupId, kind: RightPanelTab) {
         let target = WindowTarget::Group(group.clone());
         self.update(cx, |app, cx| app.open_in_window(kind, &target, cx));
     }
 
-    fn thread_tabs(&self, cx: &mut TestAppContext) -> Vec<PanelSurface> {
+    pub(super) fn thread_tabs(&self, cx: &mut TestAppContext) -> Vec<PanelSurface> {
         cx.read(|cx| self.app.read(cx).right_panel_tabs().tabs().to_vec())
     }
 
-    fn select_tab(&self, cx: &mut TestAppContext, kind: RightPanelTab) {
+    pub(super) fn select_tab(&self, cx: &mut TestAppContext, kind: RightPanelTab) {
         self.update(cx, |app, cx| app.select_right_panel_tab(kind, cx));
     }
 
@@ -278,7 +285,9 @@ fn post(service: &AutoService, id: u64, session: BridgeSessionId, action: &Value
 }
 
 /// Everything a page is told of a thread, its project, folder and environment.
-fn of_a_thread(context: &crate::panels::web_panel::WebPanelContext) -> [Option<String>; 6] {
+pub(super) fn of_a_thread(
+    context: &crate::panels::web_panel::WebPanelContext,
+) -> [Option<String>; 6] {
     [
         context.thread_id.clone(),
         context.project_id.clone(),
@@ -904,7 +913,7 @@ fn groups_file(dir: &Path) -> PathBuf {
     dir.join(PANEL_WINDOWS_FILE_NAME)
 }
 
-fn quit(cx: &mut TestAppContext, world: World) {
+pub(super) fn quit(cx: &mut TestAppContext, world: World) {
     let saved = world.update(cx, |app, cx| app.quit_saves_for_test(cx));
     cx.foreground_executor().block_test(saved);
     let windows = cx.update(|cx| cx.windows());
@@ -1130,7 +1139,7 @@ fn two_panels_of_a_kind_are_apart(cx: &mut TestAppContext) {
 }
 
 impl World {
-    fn open_windows(&self, cx: &mut TestAppContext) -> usize {
+    pub(super) fn open_windows(&self, cx: &mut TestAppContext) -> usize {
         cx.read(|cx| self.app.read(cx).open_panel_windows_for_test())
     }
 
