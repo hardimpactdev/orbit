@@ -301,7 +301,8 @@ async fn an_unconfirmed_run_goes_over_the_bus_again_and_counts_once() {
     delivery.abort();
 }
 
-/// No loop on a clock reads Instance containers: a file that ticks an interval runs no command in a container.
+/// No loop on a clock reads Instance containers: a file that ticks an interval runs no command in a container. Above all none
+/// whose output Incus records, as that is written under the mount point that a destroy is about to remove.
 #[test]
 fn no_timer_loop_execs_into_a_container() {
     fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -326,12 +327,18 @@ fn no_timer_loop_execs_into_a_container() {
         "exec_private(",
         "\"exec\"",
     ];
+    // Incus records nothing of a `LocalCommand`. Whether a Process runs is known only inside its Instance: one short look a
+    // minute, and never at one that sleeps.
+    let look = "src/process_states.rs";
     let mut offenders = Vec::new();
     for file in &files {
         let text = std::fs::read_to_string(file).unwrap();
         // Test modules may tick for their own fakes.
         let code = text.split("#[cfg(test)]").next().unwrap_or_default();
-        if code.contains("time::interval(") && execs.iter().any(|exec| code.contains(exec)) {
+        if code.contains("time::interval(")
+            && (execs.iter().any(|exec| code.contains(exec))
+                || code.contains("LocalCommand") && !file.ends_with(look))
+        {
             offenders.push(file.display().to_string());
         }
     }

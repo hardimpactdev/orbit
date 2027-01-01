@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 
 use axum::http::{Method, StatusCode};
-use chrono::{TimeDelta, Utc};
+use chrono::{SubsecRound, TimeDelta, Utc};
 use laravel::Application;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -92,7 +92,8 @@ async fn fleet(app: &Application) -> i64 {
 /// An Operation as the history has it: `age` seconds old, and ended after `took` milliseconds if it did.
 async fn past(node: &str, kind: &str, status: &str, age: i64, took: Option<i64>) -> Uuid {
     let id = Uuid::new_v4();
-    let created = Utc::now() - TimeDelta::seconds(age);
+    // Whole milliseconds, as the sort may be one off from the exact time and equal ones would not be equal then.
+    let created = (Utc::now() - TimeDelta::seconds(age)).trunc_subsecs(3);
     db::sql(
         "INSERT INTO operations (id, node, kind, params, status, error_code, created_at, finished_at)
          VALUES (?1, COALESCE((SELECT id FROM nodes WHERE name = ?2), ?2), ?3, json_object('password', ?4), ?5,

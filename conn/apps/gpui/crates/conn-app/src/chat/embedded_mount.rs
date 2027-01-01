@@ -90,7 +90,7 @@ impl RenderOnce for VideoMount {
             .relative()
             .w_full()
             .aspect_ratio(4.0 / 3.0)
-            .rounded(px(11.0))
+            .rounded(px(super::card_face::CARD_BODY_RADIUS_PX))
             .overflow_hidden()
             .child(div().absolute().inset_0().child(child))
     }

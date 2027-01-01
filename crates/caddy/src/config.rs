@@ -256,6 +256,26 @@ pub struct KeepAlive {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Tls {
     pub automation: Automation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificates: Option<Certificates>,
+}
+
+/// Certificates Caddy presents as they are. It neither obtains nor renews one for a name they cover.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Certificates {
+    pub load_pem: Vec<LoadedCertificate>,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+pub struct LoadedCertificate {
+    pub certificate: String,
+    pub key: zeroize::Zeroizing<String>,
+}
+
+impl std::fmt::Debug for LoadedCertificate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedCertificate").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

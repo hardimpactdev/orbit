@@ -465,6 +465,9 @@ impl Held<'_> {
         let base = self.caddy.base();
         let after = build::config(&base, &next);
         let applied = self.apply_config(&after, touched, reread).await?;
+        for domain in next.presented().difference(&self.state().presented()) {
+            build::forget_own_leaf(&base, domain);
+        }
         if self.state() != &next {
             next.write(&self.caddy.state_path)?;
             if self.state().wake_at != next.wake_at {

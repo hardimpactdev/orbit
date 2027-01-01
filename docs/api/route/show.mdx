@@ -9,7 +9,7 @@ description: "Show one Route with its domain, target, and status."
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads one Route record from SQLite by numeric `id`. Makes no node contact and starts no Operation.
-- **Response**: Returns `id`, `domain`, `publication`, `node`, `instance_id`, `web_root`, `upstream`, `status`, `created_at`, `updated_at`, and `targets` (`[instance_id]` for an Instance Route, or `[]` for a custom proxy).
+- **Response**: Returns `id`, `domain`, `publication`, `node`, `instance_id`, `web_root`, `upstream`, `status`, `created_at`, `updated_at`, `targets` (`[instance_id]` for an Instance Route, or `[]` for a custom proxy), and `certificate`. That is `null` unless the Route has a [public certificate](/concepts/certificates#public-certificates-for-private-routes), and then shows its `issuer`, when it ends (`not_after`) and renews (`renews_at`), the node that proved it last (`served_by`, or `null` until one did), and why the last attempt failed (`error_code`, `retry_at`). After a change back, it stays with `issuer` `orbit` until a node proved that.
 
 ## Flow
 

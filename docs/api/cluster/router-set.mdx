@@ -33,5 +33,6 @@ curl -s -X PUT "$HUB/api/v1/clusters/dev/router/beast"
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Cluster or node not found. |
 | `409` | `operation.target_busy` or conflict | Another Operation holds the Cluster or Router node. |
+| `409` | `cluster.public_certificate` | A private Route on this node or on the current Router has a public certificate. Set its issuer to `orbit` with [`route:certificate:set`](/api/route/certificate-set) first. |
 | `409` | `cluster.router_node_invalid`, `node.unreachable`, `cluster.router_transition_conflict`, `cluster.router_busy` | The node is not a managed Linux member with a WireGuard IPv4 address, is offline, another Router change is unfinished, or a private Route publication is in progress. |
 | `422` | `validation.failed` | Invalid identifier or node eligibility. |

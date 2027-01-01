@@ -12,6 +12,7 @@ use crate::{
 };
 
 mod admission;
+mod certificates;
 
 const CLUSTERS: &str = "/api/v1/clusters";
 
@@ -5407,6 +5408,8 @@ async fn the_router_keeps_its_lan_address_while_an_owner_has_no_wireguard_fallba
     let s = state(&app).await;
     router_lan_cluster(&s).await;
     db::vpn::set_wireguard_ip("joining", None).await.unwrap();
+    // The VPN converge that the fixture queued may still be sending; its orders are not those of the change.
+    vpn_settled().await;
     let before = s.bus.agent().unwrap().runs().len();
     let (status, reply) = patch_node(&s, "router", json!({"lan_ip": null})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");

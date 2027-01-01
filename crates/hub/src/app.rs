@@ -360,6 +360,9 @@ pub fn serve(
                     .map_err(|error| {
                         laravel::Error::msg(format!("firewall confirmation: {error:#}"))
                     })?;
+                orbit_hub_core::process_states::register(&state, &mut ready)
+                    .await
+                    .map_err(|error| laravel::Error::msg(format!("Process states: {error:#}")))?;
                 let requests = crate::conn_relay::start(&state).await.map_err(|error| {
                     laravel::Error::msg(format!("Conn relay inventory: {error:#}"))
                 })?;
@@ -570,6 +573,8 @@ pub fn serve(
                 laravel::task::spawn(orbit_hub_core::node_wire::resume((*state).clone()));
                 // Node intermediates renew before they run out, converge or not; a lost timer loses only renewals.
                 laravel::task::spawn(crate::pki::renewal::run((*state).clone()));
+                // So do the public certificates of private Routes, which also follow the node that answers clients.
+                laravel::task::spawn(crate::api::routes::certificate::run((*state).clone()));
                 let progress = (*state).clone();
                 laravel::task::spawn(async move {
                     // Phase reports only add detail; a lost listener loses no Operation.
@@ -774,6 +779,7 @@ pub(crate) fn answer_over_bus(state: &AppState, egress: orbit_hub_core::egress::
     crate::managed::answer_nodes(state);
     orbit_hub_core::node_requests::answer_instance_inventory(state);
     orbit_hub_core::node_requests::answer_firewall_confirmation(state);
+    orbit_hub_core::process_states::answer_nodes(state);
     crate::objects::answer_nodes(state, |api, node, request| {
         Box::pin(crate::github::credentials::answer(api, node, request))
     });

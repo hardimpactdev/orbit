@@ -38,5 +38,6 @@ A matching `Idempotency-Key` replays the original response or Operation.
 | `409` | `cluster.router_busy`, `operation.target_busy`, `node.busy` | A Cluster, Route, or Node change is in progress. |
 | `409` | `cluster.router_transition_conflict` | A Router transition is unfinished. |
 | `409` | `cluster.membership_missing`, `cluster.router_detach_forbidden` | The Node is outside the Cluster or is its Router. |
+| `409` | `cluster.public_certificate` | The Router presents the public certificate of a private Route on the Node. Set its issuer to `orbit` with [`route:certificate:set`](/api/route/certificate-set) first. |
 | `409` | `cluster.idempotency_conflict` | The key was used with a different target or input. |
 | `422` | `validation.failed` | The body must contain `force: true`. |

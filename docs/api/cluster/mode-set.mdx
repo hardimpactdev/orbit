@@ -22,6 +22,7 @@ curl -s -X PUT "$HUB/api/v1/clusters/1/mode" -d '{"mode": "router", "router": "b
 - **Proved names only**: Each name is probed by its owner on port 443 of its WireGuard address, trusting only the Fleet Root CA, first with a deny-all policy (expect a refusal) and then with the real policy (expect access). A Cluster TLD has no single owner, so `direct` refuses it (`cluster.direct_tld_ambiguous`). Private DNS never publishes an unproved direct answer.
 - **Staged cutover**: The current path keeps serving until the new one is proved and published, then Orbit waits the private DNS TTL plus one second before withdrawing the old path.
 - **Failure recovery**: A failure before publication restores the stored DNS answers, member policies and routing. If the cutover is interrupted after it recorded `direct` with `router_status: withdrawing`, run the same request again. The retry trusts nothing it staged before. It proves every name again while the retiring Router keeps serving, publishes the proved answers, and only then withdraws the Router.
+- **Public certificates**: A change is refused with `409 cluster.public_certificate` while a member other than the Router has a private Route with a [public certificate](/concepts/certificates#public-certificates-for-private-routes). Set its issuer to `orbit` with [`route:certificate:set`](/api/route/certificate-set) first.
 - **While direct**: Deactivation, membership, Router and private Route changes return `cluster.direct_mode_active`. Switch back to `router` first.
 
 ## Flow

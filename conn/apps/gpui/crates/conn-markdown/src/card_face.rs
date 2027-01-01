@@ -1,7 +1,7 @@
 //! The boxed face the timeline's info cards share, ported from the lab's `FeedCards.css`,
 //! `GalleryCard.css` and `CodeBlock.css` (`tools/design-labs/lab-gpui`'s card feed):
 //!
-//! - a 14px card around a 3px inset, with a compact metadata header above a lighter body;
+//! - a card with the composer's 10px corners around a 3px inset, with a compact metadata header above a lighter body;
 //! - 14px header glyphs, 13px text on a 1.625 line height, 8px between glyph and text;
 //! - a down/up chevron inside the body of a card that opens and closes;
 //! - a two-line, ellipsized preview of what the open card shows in full.
@@ -12,9 +12,12 @@ use gpui_kit::{AnyElement, Div, Hsla, ParentElement as _, Styled as _, div, px};
 use super::color::{chat_page, hsla};
 use super::icons;
 
-pub use conn_ui::chrome::{CARD_BODY_RADIUS_PX, CARD_INSET_PX, CARD_RADIUS_PX};
+pub use conn_ui::chrome::{
+    CARD_BODY_RADIUS_PX, CARD_INSET_PX, CARD_RADIUS_PX, PANEL_CARD_RADIUS_PX,
+};
 pub const CARD_HEADER_HEIGHT_PX: f32 = 30.0;
-/// A header's side padding; the side that holds actions takes [`CARD_ACTIONS_PAD_PX`].
+/// A header's side padding, so its icon's box starts 14px from the card's edge; the side that
+/// holds actions takes [`CARD_ACTIONS_PAD_PX`].
 pub const CARD_HEADER_PAD_PX: f32 = 11.0;
 pub const CARD_ACTIONS_PAD_PX: f32 = 5.0;
 pub const CARD_BODY_PAD_X_PX: f32 = 11.0;

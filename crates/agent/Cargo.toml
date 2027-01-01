@@ -82,6 +82,8 @@ tokio-websockets = { version = "0.13.3", features = ["client", "rand", "sha1_smo
 # When the message bus's certificate ends.
 x509-parser = "0.18"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# The authorities a public certificate has to chain to. The node's trust store also holds the Fleet Root CA.
+webpki-roots = "1"
 
 # The in-process WireGuard data plane of the macOS agent: no wg-quick and no Homebrew.
 [target.'cfg(target_os = "macos")'.dependencies]

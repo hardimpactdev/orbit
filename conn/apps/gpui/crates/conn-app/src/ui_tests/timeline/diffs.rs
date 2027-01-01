@@ -43,9 +43,12 @@ const HUNK_ONLY: &str = "@@ -7,2 +7,2 @@\n-a\n+b\n c";
 /// A blank line without its space: the fence stays source.
 const MISSING_PREFIX: &str = "--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n a\n\n-b\n+c";
 
-/// The header row of a hunk: 3px padding above and below a 20px line, and a 1px rule under it.
-const FIRST_HUNK_HEADER_PX: f32 = 27.0;
-const ROW_PX: f32 = 20.0;
+/// A line of code in a thread.
+const ROW_PX: f32 = 21.0;
+/// The header row of a hunk: 3px padding above and below its line, and a 1px rule under it. The next
+/// hunk's has a rule over it too.
+const FIRST_HUNK_HEADER_PX: f32 = ROW_PX + 7.0;
+const NEXT_HUNK_HEADER_PX: f32 = FIRST_HUNK_HEADER_PX + 1.0;
 
 fn fence(language: &str, body: &str) -> String {
     format!("```{language}\n{body}\n```")
@@ -159,11 +162,11 @@ fn diff_blocks_toggle_on_their_own_and_unreadable_ones_stay_source(cx: &mut Test
     // each hunk header, ruled above and below, and its lines.
     assert_eq!(
         height(cx, window, "Changes in src/one.rs"),
-        30.0 + 28.0 + 4.0 * ROW_PX
+        30.0 + NEXT_HUNK_HEADER_PX + 4.0 * ROW_PX
     );
     assert_eq!(
         height(cx, window, "Changes in docs/two.md"),
-        31.0 + 28.0 + 3.0 * ROW_PX + 28.0 + 2.0 * ROW_PX
+        31.0 + NEXT_HUNK_HEADER_PX + 3.0 * ROW_PX + NEXT_HUNK_HEADER_PX + 2.0 * ROW_PX
     );
     assert_eq!(
         heights(cx, window, "Changes"),

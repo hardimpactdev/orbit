@@ -258,6 +258,8 @@ pub struct IsolatedSurface {
     ax_id: SharedString,
     ax_label: SharedString,
     panel_clip: Option<conn_ui::chrome::CardClip>,
+    /// The page's own corners, without such a clip.
+    corner_radius_px: f32,
     prefix: Rc<RefCell<String>>,
     /// The loopback URL of the host page. Its path is a random token, so it stays out of logs;
     /// the page holds no signed URL.
@@ -395,6 +397,12 @@ impl IsolatedSurface {
         self
     }
 
+    /// Corners of its own other than those of a timeline card's body.
+    pub fn with_corner_radius(mut self, radius_px: f32) -> Self {
+        self.corner_radius_px = radius_px;
+        self
+    }
+
     /// `page` builds the host page's HTML from the surface prefix, which the page's script must
     /// put in front of every line it writes to the console for the owner.
     pub fn new(
@@ -428,6 +436,7 @@ impl IsolatedSurface {
             ax_id: ax_id.into(),
             ax_label: ax_label.into(),
             panel_clip: None,
+            corner_radius_px: conn_ui::chrome::CARD_BODY_RADIUS_PX,
             prefix: Rc::new(RefCell::new(prefix)),
             page_url,
             page_server,
@@ -536,6 +545,7 @@ impl IsolatedSurface {
             ax_id: ax_id.into(),
             ax_label: ax_label.into(),
             panel_clip: Some(card_clip),
+            corner_radius_px: conn_ui::chrome::CARD_BODY_RADIUS_PX,
             prefix: Rc::new(RefCell::new(String::new())),
             page_url,
             page_server: None,
@@ -1638,6 +1648,7 @@ impl Render for IsolatedSurface {
         let applied_size = self.applied_size.clone();
         let applied_hidden = self.applied_hidden.clone();
         let panel_clip = self.panel_clip.clone();
+        let corner_radius_px = self.corner_radius_px;
 
         let pointer_target = cx.entity().downgrade();
         let pinch_target = self.pinch_wheel.is_some().then(|| pointer_target.clone());
@@ -1698,7 +1709,7 @@ impl Render for IsolatedSurface {
             },
             move |bounds, hitbox, window, cx| {
                 let corners = panel_clip.as_ref().map_or_else(
-                    || Corners::all(px(conn_ui::chrome::CARD_BODY_RADIUS_PX)),
+                    || Corners::all(px(corner_radius_px)),
                     |clip| clip.frame_corners(bounds),
                 );
                 if let Some(target) = pinch_target {
@@ -1845,8 +1856,8 @@ mod tests {
         ctx.update_window(window, |_, w, cx| {
             w.render_frame(cx);
             let end = w.viewport_size();
-            // 11px corners: 3.2px on the diagonal.
-            for (inset, inside) in [(2.5, false), (3.5, true)] {
+            // 7px corners, those of the card's body: 2.05px on the diagonal.
+            for (inset, inside) in [(1.5, false), (2.5, true)] {
                 for corner in [
                     point(px(inset), px(inset)),
                     point(end.width - px(inset), end.height - px(inset)),

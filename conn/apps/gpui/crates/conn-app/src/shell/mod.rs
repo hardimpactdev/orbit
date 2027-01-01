@@ -86,6 +86,17 @@ pub(crate) struct Beside {
     pub(crate) right: bool,
 }
 
+impl Beside {
+    /// The card's left and right margin in the shell.
+    #[must_use]
+    pub(crate) fn margins_px(self, geometry: &ShellGeometry) -> (f32, f32) {
+        let margin = |beside: bool| {
+            if beside { 0.0 } else { geometry.shell_inset_px }
+        };
+        (margin(self.left), margin(self.right))
+    }
+}
+
 /// The corners of a card's content, inside its [`CARD_EDGE_PX`].
 #[must_use]
 pub(crate) fn card_content_corners(geometry: &ShellGeometry) -> Corners<Pixels> {
@@ -100,17 +111,16 @@ pub(crate) fn inset_card(
     beside: Beside,
     content: Div,
 ) -> Div {
-    let inset = px(geometry.shell_inset_px);
-    let margin = |beside: bool| if beside { px(0.0) } else { inset };
+    let (left, right) = beside.margins_px(geometry);
     div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .ml(margin(beside.left))
-        .mr(margin(beside.right))
-        .mb(inset)
+        .ml(px(left))
+        .mr(px(right))
+        .mb(px(geometry.shell_inset_px))
         .p(px(CARD_EDGE_PX))
         .rounded(px(geometry.shell_corner_px))
         .bg(hsla(card_fill(tokens)))

@@ -21,6 +21,8 @@ mod bottom_gap_tests;
 mod cache;
 pub(crate) use conn_markdown::card_face;
 #[cfg(all(test, target_os = "macos"))]
+mod card_shape_tests;
+#[cfg(all(test, target_os = "macos"))]
 mod card_shots;
 #[cfg(all(test, target_os = "macos"))]
 mod card_tests;
@@ -80,6 +82,8 @@ pub(crate) use self::queue_tray::{
 #[cfg(all(test, target_os = "macos"))]
 mod queue_tray_shots;
 mod render;
+#[cfg(all(test, target_os = "macos"))]
+mod request_shape_tests;
 mod request_stack;
 pub(crate) use conn_markdown::selection;
 #[cfg(test)]
@@ -152,8 +156,12 @@ const MINIMAP_GUTTER_PX: f32 = 48.0;
 /// lies over the timeline and takes nothing from it.
 #[must_use]
 fn text_column_px(timeline_px: f32) -> f32 {
-    let composer = (timeline_px - 2.0 * COLUMN_INSET_PX).min(THREAD_COLUMN_PX);
-    (composer - 2.0 * COMPOSER_TEXT_PX).max(0.0)
+    (composer_column_px(timeline_px) - 2.0 * COMPOSER_TEXT_PX).max(0.0)
+}
+
+/// The width of the composer, and of what is attached to it, in a timeline `timeline_px` wide.
+fn composer_column_px(timeline_px: f32) -> f32 {
+    (timeline_px - 2.0 * COLUMN_INSET_PX).min(THREAD_COLUMN_PX)
 }
 
 /// How the thread is laid out for the width it is drawn at. A narrow thread (beside a wide right
@@ -219,10 +227,6 @@ const WORK_ICON_PX: f32 = 16.0;
 const WORK_ICON_GAP_PX: f32 = 10.0;
 /// Where a work-log label starts, from the row's left edge; expanded details line up under it.
 const WORK_LABEL_INDENT_PX: f32 = WORK_ICON_PX + WORK_ICON_GAP_PX;
-/// User bubble radius matching Conn's `--radius-bubble: calc(var(--radius) + 6px)` (`8px + 6px`).
-const BUBBLE_RADIUS_PX: f32 = 14.0;
-/// Tight corner radius where consecutive user bubbles meet (`rounded-tr-md` / `rounded-br-md`).
-const BUBBLE_GROUPED_RADIUS_PX: f32 = 6.0;
 /// Overdraw distance past the viewport for GPUI's virtualized `ListState` (matches Threadbear).
 const LIST_OVERDRAW_PX: f32 = 600.0;
 /// Body text typography matching Conn's `text-sm leading-relaxed` (`14px` / `22.75px`).
@@ -231,6 +235,9 @@ const BODY_LINE_HEIGHT_PX: f32 = 22.75;
 /// Standard panel chrome typography (`text-ui`: `13px` / `20px`).
 const UI_FONT_PX: f32 = 13.0;
 const UI_LINE_HEIGHT_PX: f32 = 20.0;
+/// What a tool, a script or a background command printed, in its own box under the row.
+const OUTPUT_FONT_PX: f32 = 12.0;
+const OUTPUT_LINE_HEIGHT_PX: f32 = 18.0;
 const MONO_FONT_FAMILY: &str = crate::theme::MONO_FONT;
 
 /// The fixed-size icon column of a work-log row. It is exactly the icon wide, so the icon sits
@@ -617,6 +624,8 @@ pub(crate) struct ChatView {
     sent_lane_px: f32,
     /// The layout for the width the app draws the thread at (`ConnMacApp::chat_column_width`).
     width: ChatWidth,
+    /// The width of the thread's card in it, less than the column's where the shell shows beside it.
+    card_width_px: f32,
     /// The height the app draws the thread at (`ConnMacApp::chat_height`).
     height_px: f32,
     /// Where the timeline shows: down to the composer and what is attached to it. Rows are painted
@@ -954,6 +963,7 @@ impl ChatView {
             thumb_scale: 1.0,
             sent_lane_px: 0.0,
             width: ChatWidth::default(),
+            card_width_px: 0.0,
             height_px: f32::MAX,
             timeline_shown: Rc::default(),
             under_side_cards: false,
@@ -1360,9 +1370,17 @@ impl ChatView {
             .map(|(_, text)| text.as_str())
     }
 
-    /// Lays the thread out for the width the app draws it at. The rows' new lane width is
-    /// measured in the same frame (`commit_viewport_for_frame`).
-    pub(crate) fn set_width(&mut self, width: ChatWidth, cx: &mut Context<'_, Self>) {
+    /// Lays the thread out for the width the app draws it at, and its card in that. The rows' new lane width is
+    /// measured in the same frame (`commit_viewport_for_frame`), and a thread of another width is
+    /// drawn again anyway, so only another layout asks for a frame.
+    pub(crate) fn set_width(
+        &mut self,
+        width_px: f32,
+        card_width_px: f32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.card_width_px = card_width_px;
+        let width = ChatWidth::of(width_px);
         if self.width == width {
             return;
         }
@@ -1408,7 +1426,7 @@ impl ChatView {
             + usize::from(self.error_banner.is_some() || self.visible_notice().is_some());
         let request = match self.request_stack.len() {
             0 => 0.0,
-            total => request_stack::min_height_px(total),
+            total => request_stack::min_height_px(total, self.request_lines(cx)),
         };
         self.latest_room_px()
             + COMPOSER_CARD_INSET_PX
