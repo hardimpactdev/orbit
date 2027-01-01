@@ -160,12 +160,25 @@ impl Gate {
         candidate: Commit,
         verdict: Verdict,
     ) -> HostResult<Box<Self>> {
+        Self::reviewed_with_detail(task, candidate, verdict, None).await
+    }
+
+    pub(super) async fn reviewed_with_detail(
+        task: i64,
+        candidate: Commit,
+        verdict: Verdict,
+        detail: Option<&str>,
+    ) -> HostResult<Box<Self>> {
         let mut gate = Self::new(task, GateKind::ReviewFinished, Some(candidate)).await?;
         gate.check =
             task_checks::observation(task, task, gate.candidate.as_ref().expect("set just above"))
                 .await?
                 .map(|check| CheckOutcome::of(&check, &check.summary));
         gate.review = Some(verdict);
+        gate.detail = detail
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(orbit_redact::redact_credentials);
         Ok(gate)
     }
 
@@ -210,10 +223,16 @@ impl Gate {
 }
 
 impl Workflow {
-    /// Whether the task pauses at gates. An annotation batch's task edits in turns of its own instead, and a merge that
-    /// landed already leaves nothing to decide.
+    /// Whether the task pauses at exception gates. An annotation batch's task edits in turns of its own instead,
+    /// and a merge that landed already leaves nothing to decide.
     pub(super) fn stepped(&self, group: &Row) -> bool {
         group.mode.is_manual() && self.interactive.is_none() && group.merged_at.is_none()
+    }
+
+    /// Whether the workflow uses managed draft pull requests with parallel hosted CI and independent review.
+    /// Both `autopilot` and exception-gated `manual` tasks do; annotation edit-loop tasks and merged tasks do not.
+    pub(super) fn uses_managed_draft(&self, group: &Row) -> bool {
+        self.interactive.is_none() && group.merged_at.is_none()
     }
 
     /// Whether the workflow can accept new objectives, subject to pending retries.
@@ -535,7 +554,10 @@ pub(crate) async fn parks(host: &dyn Host, task: i64, reason: ParkReason) -> Hos
             operation: None, ..
         } => tasks::find(task).await?.hold().is_some(),
         Step::Checking { operation, .. } => !running(*operation).await?,
-        Step::Approved(commit) => publish::already_published(task, commit).await?,
+        Step::Approved(commit) => {
+            publish::already_published(task, commit).await?
+                && !workflow.draft_needs_body_update(commit)
+        }
         Step::InteractiveIdle { .. } => true,
     })
 }
@@ -632,6 +654,7 @@ impl Workflow {
             Step::Approved(commit)
                 if self.stepped(group)
                     && self.gate.is_none()
+                    && !self.draft_needs_body_update(commit)
                     && publish::already_published(group.id, commit).await? =>
             {
                 Some(commit.clone())
@@ -1001,10 +1024,26 @@ pub(crate) async fn step(
             Action::Publish if approval == Approval::Overridden => {
                 workflow.preserve_pr_body = false;
                 let commit = gate.candidate.clone().ok_or_else(super::stale_check)?;
+                let overriding_draft = publish::already_published(task, &commit).await?
+                    && !publish::ready_publication(task).await?;
                 if let Step::Agent(active) = &workflow.step {
                     store::state(active.id, AgentState::Done).await?;
                 }
-                Box::pin(super::accept(&group, &mut workflow, commit)).await?;
+                Box::pin(super::accept(&group, &mut workflow, commit.clone())).await?;
+                if overriding_draft
+                    && matches!(&workflow.step, Step::Approved(head) if *head == commit)
+                {
+                    let items = crate::objective::require(group.objectives.as_deref())?;
+                    workflow.review.draft = Some(super::Draft {
+                        head: commit,
+                        needs_evidence: crate::objective::needs_hosted_ci(items),
+                        ci: None,
+                        reviewed: true,
+                        rejection: None,
+                        ready: false,
+                        update_body: true,
+                    });
+                }
             }
             Action::Publish => {}
         }

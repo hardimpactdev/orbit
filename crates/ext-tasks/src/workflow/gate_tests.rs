@@ -116,17 +116,48 @@ async fn kinds(task: i64) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-/// The task delivers `n`, its check passes and the reviewer answers with `verdict`.
-async fn reviewed(fake: &Arc<Fake>, task: i64, n: u8, verdict: &Value) {
-    deliver(task, &format!("deliver-{n}"), &sha(n)).await;
+/// The task delivers `n`, its check passes, Hub publishes the managed draft pull request and starts the independent
+/// reviewer without pausing, and the reviewer answers with `verdict`.
+async fn draft_reviewed(fake: &Arc<Fake>, task: i64, n: u8, verdict: &Value) {
+    let head = sha(n);
+    deliver(task, &format!("deliver-{n}"), &head).await;
     assert!(run_check(task).await.is_none());
+    assert_eq!(gate_of(task).await, Value::Null);
+    publish::schedule(fake.host(), task);
+    published_now(fake, task, &head).await;
+    answer(task, verdict).await;
+}
+
+/// [`draft_reviewed`] with a change request settled through [`return_findings`], pausing at `review_finished`.
+async fn draft_rejected(fake: &Arc<Fake>, task: i64, n: u8, verdict: &Value) {
+    draft_reviewed(fake, task, n, verdict).await;
+    assert!(
+        !tasks::transaction(return_findings(task, &sha(n), None))
+            .await
+            .unwrap()
+    );
+}
+
+/// The task delivers `n` without a configured Project check, pauses at `implement_finished`, steps into review, and
+/// gets `verdict`.
+async fn unconfigured_reviewed(fake: &Arc<Fake>, task: i64, n: u8, verdict: &Value) {
+    deliver(task, &format!("deliver-{n}"), &sha(n)).await;
+    assert!(
+        run_check_as(task, task_checks::Kind::Verification)
+            .await
+            .is_none()
+    );
+    assert_eq!(gate_of(task).await, "implement_finished");
     step(fake, task, json!({"action": "review"})).await.unwrap();
     answer(task, verdict).await;
 }
 
 async fn published_now(fake: &Fake, task: i64, head: &Commit) {
     for _ in 0..400 {
-        if publish::already_published(task, head).await.unwrap() {
+        if publish::already_published(task, head).await.unwrap()
+            && !should_publish(task).await.unwrap()
+        {
+            let _lock = fake.host().lock(SLUG, &task.to_string()).await.unwrap();
             park::settled().await;
             return;
         }
@@ -142,15 +173,18 @@ fn count(fake: &Fake, call: &str) -> usize {
     fake.calls().iter().filter(|seen| **seen == call).count()
 }
 
-/// The whole path of a manual Linux task: it runs autopilot's own turns, waits at each gate, publishes when told and
-/// then parks at once.
+/// The clean path of an exception-gated manual Linux task: a passing check opens the managed draft PR and dispatches
+/// the independent reviewer in parallel with hosted CI without pausing at `implement_finished`, and an approval
+/// advances to Ready when CI turns green without pausing at `review_finished` or waking the owner for routine gates.
 #[laravel::test(app = app)]
-async fn a_manual_task_pauses_after_implement_and_after_review_then_publishes_and_parks(
-    _app: Application,
-) {
+async fn a_clean_manual_task_opens_a_draft_pr_and_advances_without_gate_pauses(_app: Application) {
     let task = manual().await;
+    owned_by_a_thread(task).await;
     let fake = fake("awake").await;
     let host = fake.host();
+    crate::deliveries::settled().await;
+    fake.deliveries.lock().unwrap().clear();
+
     let first = store::workflow(task).await.unwrap().unwrap();
     assert!(first.gate.is_none() && first.interactive.is_none());
     // The first turn is the one autopilot sends, and it needs no step.
@@ -159,69 +193,271 @@ async fn a_manual_task_pauses_after_implement_and_after_review_then_publishes_an
     answer(task, &delivery_of(&sha(1))).await;
     assert_eq!(gate_of(task).await, Value::Null, "the check still runs");
 
+    // Passing check opens the managed draft PR and dispatches the independent reviewer automatically.
     assert!(run_check(task).await.is_none());
-    dispatch_with_host(&host, task).await.unwrap();
-    assert_eq!(count(&fake, "task_turn"), 1, "no reviewer starts by itself");
-    let shown = tasks::show(task).await.unwrap();
-    assert_eq!(shown["manual_gate"], "implement_finished");
-    assert_eq!(shown["status"], "running");
-    let context = &shown["manual_gate_context"];
-    assert_eq!(context["candidate_commit"], sha(1).as_str());
-    assert_eq!(context["check"]["status"], "passed");
-    assert_eq!(context["actions"], json!(["implement", "review"]));
-    assert_eq!(context["next_turn"]["role"], "reviewer");
-    assert!(context["next_turn"].get("prompt").is_none(), "{context}");
-    assert!(
-        gate::held_prompt(task)
-            .await
-            .unwrap()
-            .unwrap()
-            .contains("Independently review checked commit")
-    );
-    assert_eq!(
-        refused(&fake, task, json!({"action": "publish"})).await,
-        (409, "tasks.step_not_allowed")
-    );
-    publish_before_review(
-        &fake,
-        task,
-        "Every new candidate commit requires an independent review before publishing. Use action review first.",
-    ).await;
-    // A restart leaves the task at its gate, and task:start does not go around it.
-    reconcile(&host).await.unwrap();
-    assert_eq!(gate_of(task).await, "implement_finished");
-    assert_eq!(
-        gate::refuse_start(&tasks::find(task).await.unwrap())
-            .await
-            .unwrap_err()
-            .code,
-        "tasks.manual_gate"
-    );
-
-    let outcome = step(&fake, task, json!({"action": "review"}))
-        .await
-        .unwrap();
-    assert_eq!(outcome["gate"], "implement_finished");
+    assert_eq!(gate_of(task).await, Value::Null);
+    assert!(should_publish(task).await.unwrap());
+    publish::schedule(Arc::clone(&host), task);
+    published_now(&fake, task, &sha(1)).await;
+    assert_eq!(count(&fake, "export_task_branch"), 1);
+    assert_eq!(count(&fake, "ready_task_pull_request"), 1);
     assert_eq!(count(&fake, "task_turn"), 2);
     assert_eq!(tasks::find(task).await.unwrap().status, "reviewing");
+    assert!(
+        draft(task)
+            .await
+            .unwrap()
+            .is_some_and(|d| d.head == sha(1) && !d.ready && !d.reviewed && !d.update_body)
+    );
     assert_eq!(
         refused(&fake, task, json!({"action": "review"})).await,
         (409, "tasks.not_at_gate")
     );
-    answer(task, &approval_of(&sha(1))).await;
-    assert_eq!(gate_of(task).await, "review_finished");
-    assert!(!should_publish(task).await.unwrap());
-    assert_eq!(count(&fake, "export_task_branch"), 0);
 
-    let outcome = step(&fake, task, json!({"action": "publish"}))
+    // Reviewer approves while hosted CI is still pending: no review_finished gate, and the task parks awaiting CI.
+    answer(task, &approval_of(&sha(1))).await;
+    assert_eq!(gate_of(task).await, Value::Null);
+    assert!(approved_draft_awaits_ci(task).await.unwrap());
+    assert!(park::consider(&host, task).await.unwrap());
+    super::park_tests::parked(&fake).await;
+    assert_eq!(fake.power(), "asleep");
+
+    // Hosted CI turns green: join approves without pausing and Ready promotion completes the draft lifecycle.
+    observe_ci(task, &sha(1), CiOutcome::Green, None)
         .await
         .unwrap();
-    assert_eq!(outcome["overrides_review"], false);
-    published_now(&fake, task, &sha(1)).await;
-    super::park_tests::parked(&fake).await;
+    assert!(tasks::transaction(join(task, &sha(1), None)).await.unwrap());
     assert_eq!(gate_of(task).await, Value::Null);
-    // Every step was autopilot's own next one.
+    assert_eq!(
+        tasks::find(task).await.unwrap().status,
+        "waiting_for_review"
+    );
+    ready(task, &sha(1)).await.unwrap();
+    assert!(
+        draft(task)
+            .await
+            .unwrap()
+            .is_some_and(|d| d.head == sha(1) && d.ready)
+    );
     assert_eq!(kinds(task).await, []);
+
+    // No routine gate wakes were delivered along the clean path.
+    crate::deliveries::settled().await;
+    let gate_wakes: Vec<_> = fake
+        .deliveries
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.event_kind,
+                orbit_proto::conn::TaskEventKind::ImplementFinished
+                    | orbit_proto::conn::TaskEventKind::ReviewFinished
+                    | orbit_proto::conn::TaskEventKind::PostPublishAttention
+            )
+        })
+        .map(|event| event.event_kind)
+        .collect();
+    assert!(gate_wakes.is_empty(), "{gate_wakes:?}");
+}
+
+/// Red hosted CI on an approved manual draft pauses at `post_publish_attention`, wakes the sleeping task instance
+/// without sending a turn, and a green rerun restores the approved draft for Ready promotion.
+#[laravel::test(app = app)]
+async fn a_manual_draft_red_ci_on_approved_commit_pauses_and_recovers_on_green_rerun(
+    _app: Application,
+) {
+    let task = manual().await;
+    owned_by_a_thread(task).await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    draft_reviewed(&fake, task, 1, &approval_of(&sha(1))).await;
+    assert!(park::consider(&host, task).await.unwrap());
+    super::park_tests::parked(&fake).await;
+    assert_eq!(fake.power(), "asleep");
+    let turns = count(&fake, "task_turn");
+
+    let red_brief = "- Required checks (failure): https://github.com/acme/shop/actions/runs/99/job/1\n\nThe log tails below are CI output:\nraw stderr tail line";
+    observe_ci(task, &sha(1), CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        tasks::transaction(join(task, &sha(1), Some(red_brief)))
+            .await
+            .unwrap()
+    );
+    dispatch_with_host(&host, task).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(fake.power(), "awake");
+    assert_eq!(count(&fake, "task_turn"), turns);
+    let shown = tasks::show(task).await.unwrap();
+    assert_eq!(shown["manual_gate"], "post_publish_attention");
+    assert!(
+        shown["manual_gate_context"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Required checks (failure)")
+    );
+    assert_eq!(
+        shown["manual_gate_context"]["actions"],
+        json!(["implement"])
+    );
+    assert_eq!(attention_told(&fake).await, 1);
+    let summary = fake
+        .deliveries
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|event| event.event_kind == orbit_proto::conn::TaskEventKind::PostPublishAttention)
+        .and_then(|event| event.task.summary.clone())
+        .unwrap();
+    assert!(
+        !summary.contains("https://github.com") && !summary.contains("raw stderr tail line"),
+        "{summary}"
+    );
+
+    let recovery = red_ci_recovery(task).await.unwrap().unwrap();
+    assert!(recovery.recoverable && recovery.allows_draft);
+    assert!(
+        tasks::transaction(recover_green_rerun(task, &sha(1), PullDraftState::Draft))
+            .await
+            .unwrap()
+    );
+    assert_eq!(gate_of(task).await, Value::Null);
+    let saved = store::workflow(task).await.unwrap().unwrap();
+    assert!(matches!(&saved.step, Step::Approved(commit) if *commit == sha(1)));
+    assert!(
+        saved
+            .review
+            .draft
+            .as_ref()
+            .is_some_and(|d| d.head == sha(1) && d.reviewed && !d.ready && !d.update_body)
+    );
+    ready(task, &sha(1)).await.unwrap();
+}
+
+/// When a manual draft has both reviewer findings and red hosted CI, `join` pauses at `review_finished` with the CI
+/// detail without consuming `checks:<head>`, so overriding the review while CI stays red still opens
+/// `post_publish_attention` on the next CI join.
+#[laravel::test(app = app)]
+async fn a_rejected_manual_draft_with_red_ci_keeps_red_ci_after_override(_app: Application) {
+    let task = manual().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    draft_reviewed(&fake, task, 1, &changes_on(&sha(1), "Rename the helper.")).await;
+    observe_ci(task, &sha(1), CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        !tasks::transaction(join(task, &sha(1), Some("job `test` failed")))
+            .await
+            .unwrap()
+    );
+    let shown = tasks::show(task).await.unwrap();
+    assert_eq!(shown["manual_gate"], "review_finished");
+    assert!(
+        shown["manual_gate_context"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("job `test` failed")
+    );
+    assert!(
+        feedback::completed(task, &FeedbackSource::Checks(sha(1)))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    step(
+        &fake,
+        task,
+        json!({"action": "publish", "override_reason": "Ship the fix."}),
+    )
+    .await
+    .unwrap();
+    published_now(&fake, task, &sha(1)).await;
+    assert_eq!(count(&fake, "export_task_branch"), 1);
+    assert!(
+        fake.pull_text
+            .lock()
+            .unwrap()
+            .contains("published this commit over the findings")
+    );
+
+    observe_ci(task, &sha(1), CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        tasks::transaction(join(task, &sha(1), Some("job `test` failed")))
+            .await
+            .unwrap()
+    );
+    dispatch_with_host(&host, task).await.unwrap();
+    assert_eq!(gate_of(task).await, "post_publish_attention");
+}
+
+/// Concurrent feedback arriving while a manual review override still needs to patch the managed draft PR body must
+/// wait for the body patch rather than dropping `draft.update_body`.
+#[laravel::test(app = app)]
+async fn feedback_during_draft_override_body_update_waits_for_the_body_patch(_app: Application) {
+    let task = manual().await;
+    let fake = fake("awake").await;
+    draft_rejected(&fake, task, 1, &changes_on(&sha(1), "Rename the helper.")).await;
+
+    // Record the override and leave `draft.update_body = true` pending before publication runs.
+    let group = tasks::find(task).await.unwrap();
+    let objectives = carry::digest(group.objectives.as_deref().unwrap_or_default()).unwrap();
+    let handoff = raw_state(task).await["gate"]["review"]["handoff"].as_i64();
+    interventions::record(
+        task,
+        interventions::Kind::ReviewOverride,
+        interventions::Subject {
+            gate: Some(crate::model::GateKind::ReviewFinished),
+            reason: Some("Ship the fix."),
+            commit: Some(&sha(1)),
+            handoff,
+            objectives: Some(&objectives),
+        },
+    )
+    .await
+    .unwrap();
+    let mut wf = store::workflow(task).await.unwrap().unwrap();
+    wf.gate = None;
+    wf.step = Step::Approved(sha(1));
+    wf.review.draft = Some(Draft {
+        head: sha(1),
+        needs_evidence: false,
+        ci: None,
+        reviewed: true,
+        rejection: None,
+        ready: false,
+        update_body: true,
+    });
+    store::save(task, &wf).await.unwrap();
+    store::progress(task, TaskStatus::WaitingForReview)
+        .await
+        .unwrap();
+
+    // Feedback queues without dropping `draft.update_body` or opening the gate early.
+    assert_eq!(
+        record_feedback(task, feedback()).await.unwrap(),
+        FeedbackAdmission::Recorded
+    );
+    assert_eq!(gate_of(task).await, Value::Null);
+    assert!(draft(task).await.unwrap().is_some_and(|d| d.update_body));
+    assert!(should_publish(task).await.unwrap());
+
+    // Once the draft body update completes, `next_feedback` opens `post_publish_attention`.
+    publish::schedule(fake.host(), task);
+    published_now(&fake, task, &sha(1)).await;
+    assert!(
+        fake.pull_text
+            .lock()
+            .unwrap()
+            .contains("published this commit over the findings")
+    );
+    assert_eq!(gate_of(task).await, "post_publish_attention");
 }
 
 #[laravel::test(app = app)]
@@ -303,7 +539,7 @@ async fn a_rejection_goes_back_with_guidance_and_no_review_limit_stops_the_calle
 ) {
     let task = manual().await;
     let fake = fake("awake").await;
-    reviewed(&fake, task, 1, &changes_on(&sha(1), "The total is wrong.")).await;
+    draft_rejected(&fake, task, 1, &changes_on(&sha(1), "The total is wrong.")).await;
     let shown = tasks::show(task).await.unwrap();
     assert_eq!(shown["manual_gate"], "review_finished");
     let review = &shown["manual_gate_context"]["review"];
@@ -328,12 +564,17 @@ async fn a_rejection_goes_back_with_guidance_and_no_review_limit_stops_the_calle
         );
         answer(task, &delivery_of(&sha(n))).await;
         assert!(run_check(task).await.is_none());
-        step(&fake, task, json!({"action": "review"}))
-            .await
-            .unwrap();
+        assert_eq!(gate_of(task).await, Value::Null);
+        publish::schedule(fake.host(), task);
+        published_now(&fake, task, &sha(n)).await;
         let verdict =
             super::super::review_guard_tests::blocked(&sha(n), &[("F1", "still_blocking")], &[]);
         answer(task, &verdict).await;
+        assert!(
+            !tasks::transaction(return_findings(task, &sha(n), None))
+                .await
+                .unwrap()
+        );
         assert_eq!(gate_of(task).await, "review_finished", "round {n}");
         assert!(tasks::find(task).await.unwrap().attention.is_none());
     }
@@ -348,7 +589,7 @@ async fn a_rejection_goes_back_with_guidance_and_no_review_limit_stops_the_calle
 async fn an_override_publishes_a_rejected_commit_with_its_reason_recorded(_app: Application) {
     let task = manual().await;
     let fake = fake("awake").await;
-    reviewed(&fake, task, 1, &changes_on(&sha(1), "Rename the helper.")).await;
+    draft_rejected(&fake, task, 1, &changes_on(&sha(1), "Rename the helper.")).await;
     assert_eq!(
         refused(&fake, task, json!({"action": "publish"})).await,
         (422, "tasks.override_required")
@@ -377,6 +618,14 @@ async fn an_override_publishes_a_rejected_commit_with_its_reason_recorded(_app: 
     .unwrap();
     assert_eq!(outcome["overrides_review"], true);
     published_now(&fake, task, &sha(1)).await;
+    // The override updated the managed draft PR body in place without re-exporting or re-pushing.
+    assert_eq!(count(&fake, "export_task_branch"), 1);
+    assert!(
+        draft(task)
+            .await
+            .unwrap()
+            .is_some_and(|d| d.head == sha(1) && d.reviewed && !d.ready && !d.update_body)
+    );
     let shown = tasks::find(task).await.unwrap();
     assert_eq!(shown.status, "waiting_for_review");
     // The merge queue takes the override as the approval of this commit, and of no other.
@@ -400,6 +649,19 @@ async fn an_override_publishes_a_rejected_commit_with_its_reason_recorded(_app: 
         kinds(task).await,
         [("review_override".into(), Some(reason.into()))]
     );
+    // When hosted CI turns green on the overridden draft, join preserves the approval rather than re-rejecting.
+    observe_ci(task, &sha(1), CiOutcome::Green, None)
+        .await
+        .unwrap();
+    assert!(!tasks::transaction(join(task, &sha(1), None)).await.unwrap());
+    assert_eq!(gate_of(task).await, Value::Null);
+    ready(task, &sha(1)).await.unwrap();
+    assert!(
+        draft(task)
+            .await
+            .unwrap()
+            .is_some_and(|d| d.head == sha(1) && d.ready)
+    );
 }
 
 #[laravel::test(app = app)]
@@ -413,10 +675,14 @@ async fn overriding_a_ci_repair_replaces_the_published_body(_app: Application) {
         .unwrap();
     answer(task, &delivery_of(&sha(2))).await;
     assert!(run_check(task).await.is_none());
-    step(&fake, task, json!({"action": "review"}))
-        .await
-        .unwrap();
+    publish::schedule(fake.host(), task);
+    published_now(&fake, task, &sha(2)).await;
     answer(task, &changes_on(&sha(2), "Rename the helper.")).await;
+    assert!(
+        !tasks::transaction(return_findings(task, &sha(2), None))
+            .await
+            .unwrap()
+    );
     assert!(
         store::workflow(task)
             .await
@@ -447,15 +713,19 @@ async fn overriding_a_ci_repair_replaces_the_published_body(_app: Application) {
     );
 }
 
-/// A missing Project command alone closes no gate. The outcome and the public text of an override carry the warning.
+/// A missing Project command pauses at `implement_finished` with its warning. Stepping into review and receiving an
+/// approval auto-advances to publication without pausing at `review_finished`, while a rejection pauses and preserves
+/// the warning in the override text.
 #[laravel::test(app = app)]
 async fn an_unconfigured_check_opens_the_gates_with_its_warning(_app: Application) {
     let task = manual().await;
     let fake = fake("awake").await;
+    let host = fake.host();
     deliver(task, "deliver-1", &sha(1)).await;
     let kind = task_checks::Kind::Verification;
     assert!(run_check_as(task, kind).await.is_none());
     let shown = tasks::show(task).await.unwrap();
+    assert_eq!(shown["manual_gate"], "implement_finished");
     let context = &shown["manual_gate_context"];
     let warning = "Warning — No Project check configured. Verified the clean checkout of the candidate commit; no command ran.";
     assert_eq!(
@@ -463,10 +733,37 @@ async fn an_unconfigured_check_opens_the_gates_with_its_warning(_app: Applicatio
         json!({"status": "unconfigured", "exit_code": null, "summary": warning})
     );
     assert_eq!(context["actions"], json!(["implement", "review"]));
+    assert_eq!(context["next_turn"]["role"], "reviewer");
+    assert!(context["next_turn"].get("prompt").is_none(), "{context}");
+    assert!(
+        gate::held_prompt(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("Independently review checked commit")
+    );
+    publish_before_review(
+        &fake,
+        task,
+        "Every new candidate commit requires an independent review before publishing. Use action review first.",
+    )
+    .await;
+    // A restart leaves the task at its gate, and task:start does not go around it.
+    reconcile(&host).await.unwrap();
+    assert_eq!(gate_of(task).await, "implement_finished");
+    assert_eq!(
+        gate::refuse_start(&tasks::find(task).await.unwrap())
+            .await
+            .unwrap_err()
+            .code,
+        "tasks.manual_gate"
+    );
+
     step(&fake, task, json!({"action": "review"}))
         .await
         .unwrap();
     answer(task, &changes_on(&sha(1), "Rename the helper.")).await;
+    assert_eq!(gate_of(task).await, "review_finished");
     step(
         &fake,
         task,
@@ -478,6 +775,16 @@ async fn an_unconfigured_check_opens_the_gates_with_its_warning(_app: Applicatio
     let text = fake.pull_text.lock().unwrap().clone();
     assert_eq!(text.matches(warning).count(), 1, "{text}");
     assert!(!text.contains("Local checks passed"), "{text}");
+}
+
+/// When the reviewer approves after an unconfigured check, Hub advances to publication without a review gate.
+#[laravel::test(app = app)]
+async fn an_unconfigured_check_approval_advances_without_a_review_gate(_app: Application) {
+    let task = manual().await;
+    let fake = fake("awake").await;
+    unconfigured_reviewed(&fake, task, 1, &approval_of(&sha(1))).await;
+    assert_eq!(gate_of(task).await, Value::Null);
+    assert!(should_publish(task).await.unwrap());
 }
 
 async fn edit_refused(task: i64, body: &Value, status: u16, code: &str) {
@@ -585,7 +892,7 @@ async fn a_brief_edit_during_wake_keeps_step_guidance(_app: Application) {
     let task = manual().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    reviewed(&fake, task, 1, &changes_on(&sha(1), "Fix the cart.")).await;
+    draft_rejected(&fake, task, 1, &changes_on(&sha(1), "Fix the cart.")).await;
     // A failed check after a guided repair keeps prior guidance; stepping and editing the brief must not duplicate it.
     let prior = "Keep helper A untouched.";
     step(
@@ -795,10 +1102,9 @@ async fn implementer_retries_lock_only_objectives(_app: Application) {
 async fn a_publication_locks_the_brief_even_before_the_operation_starts(_app: Application) {
     let task = manual().await;
     let fake = fake("awake").await;
-    reviewed(&fake, task, 1, &approval_of(&sha(1))).await;
-    change_brief(task, "At the approval gate").await;
+    draft_rejected(&fake, task, 1, &changes_on(&sha(1), "Rename the helper.")).await;
+    change_brief(task, "At the review gate").await;
     let mut workflow = store::workflow(task).await.unwrap().unwrap();
-    assert!(matches!(workflow.step, Step::Approved(_)));
     assert!(workflow.gate.is_some());
     let edit = json!({"brief": READY});
     workflow.publish_operation = Some(Uuid::now_v7());
@@ -806,6 +1112,7 @@ async fn a_publication_locks_the_brief_even_before_the_operation_starts(_app: Ap
     edit_refused(task, &edit, 409, "tasks.step_in_flight").await;
     workflow.publish_operation = None;
     workflow.gate = None;
+    workflow.step = Step::Approved(sha(1));
     store::save(task, &workflow).await.unwrap();
     edit_refused(task, &edit, 409, "tasks.step_in_flight").await;
 }
@@ -831,7 +1138,11 @@ async fn a_combined_edit_waits_for_a_gate_and_refreshes_the_held_reviewer_prompt
     record_check(task, Uuid::now_v7()).await.unwrap();
     let refusal = tasks::update(task, &edit).await.unwrap_err();
     assert_eq!(refusal.code, "tasks.step_in_flight", "a check runs");
-    assert!(run_check(task).await.is_none());
+    assert!(
+        run_check_as(task, task_checks::Kind::Verification)
+            .await
+            .is_none()
+    );
 
     // The held reviewer turn is written again for the task as it reads now.
     let shown = tasks::update(task, &edit).await.unwrap();
@@ -900,7 +1211,11 @@ async fn a_gate_parks_when_asked_or_after_ten_idle_minutes_and_a_wake_starts_the
         "tasks.step_in_flight"
     );
     answer(task, &delivery_of(&sha(1))).await;
-    assert!(run_check(task).await.is_none());
+    assert!(
+        run_check_as(task, task_checks::Kind::Verification)
+            .await
+            .is_none()
+    );
 
     idle_for(task, 9).await;
     park::idle_gates().await.unwrap();
@@ -1175,19 +1490,18 @@ async fn a_published_task_wakes_and_pauses_for_red_ci_and_then_repairs_on_a_step
         .unwrap();
     assert!(fake.prompts.lock().unwrap()[0].contains("job `test` failed"));
     *fake.pull_text.lock().unwrap() = "Edited on GitHub".into();
-    // Feedback that arrives during the round waits until the repair is published, then opens the next gate.
+    // Feedback that arrives during the round waits until the repair is approved, then opens the next gate.
     feedback_round(&host, &row).await;
     answer(task, &delivery_of(&sha(2))).await;
     assert!(run_check(task).await.is_none());
-    step(&fake, task, json!({"action": "review"}))
-        .await
-        .unwrap();
-    answer(task, &approval_of(&sha(2))).await;
-    assert_eq!(gate_of(task).await, "review_finished");
-    step(&fake, task, json!({"action": "publish"}))
-        .await
-        .unwrap();
+    assert_eq!(gate_of(task).await, Value::Null);
+    publish::schedule(Arc::clone(&host), task);
     published_now(&fake, task, &sha(2)).await;
+    answer(task, &approval_of(&sha(2))).await;
+    observe_ci(task, &sha(2), CiOutcome::Green, None)
+        .await
+        .unwrap();
+    assert!(tasks::transaction(join(task, &sha(2), None)).await.unwrap());
     assert_eq!(*fake.pull_text.lock().unwrap(), "Edited on GitHub");
     assert!(
         !store::workflow(task)
@@ -1284,9 +1598,8 @@ async fn a_changed_command_needs_a_new_check_before_a_publication_whatever_the_r
 ) {
     let task = manual().await;
     let fake = fake("awake").await;
-    reviewed(&fake, task, 1, &approval_of(&sha(1))).await;
-    let approved = || async { crate::merge::approval(task, &sha(1)).await.unwrap() };
-    assert!(approved().await.is_some());
+    draft_rejected(&fake, task, 1, &changes_on(&sha(1), "Rename the helper.")).await;
+    let exports = count(&fake, "export_task_branch");
 
     let shown = tasks::update(task, &objectives("Check checkout", "cargo test --test new"))
         .await
@@ -1295,7 +1608,6 @@ async fn a_changed_command_needs_a_new_check_before_a_publication_whatever_the_r
         shown["manual_gate_context"]["actions"],
         json!(["implement"])
     );
-    assert!(approved().await.is_none());
     for body in [
         json!({"action": "publish"}),
         json!({"action": "publish", "override_reason": "It is fine."}),
@@ -1305,9 +1617,9 @@ async fn a_changed_command_needs_a_new_check_before_a_publication_whatever_the_r
             (409, "tasks.check_not_passed")
         );
     }
-    assert_eq!(count(&fake, "export_task_branch"), 0);
+    assert_eq!(count(&fake, "export_task_branch"), exports);
 
-    // The next commit is checked with the new command, and then goes the usual way.
+    // The next commit is checked with the new command, opens the draft PR, and advances once approved and green.
     step(&fake, task, json!({"action": "implement"}))
         .await
         .unwrap();
@@ -1327,21 +1639,36 @@ async fn a_changed_command_needs_a_new_check_before_a_publication_whatever_the_r
         .command
         .clone();
     assert_eq!(asked, "cargo test --test new");
-    step(&fake, task, json!({"action": "review"}))
-        .await
-        .unwrap();
-    answer(task, &approval_of(&sha(2))).await;
-    step(&fake, task, json!({"action": "publish"}))
-        .await
-        .unwrap();
     published_now(&fake, task, &sha(2)).await;
+    answer(task, &approval_of(&sha(2))).await;
+    observe_ci(task, &sha(2), CiOutcome::Green, None)
+        .await
+        .unwrap();
+    assert!(tasks::transaction(join(task, &sha(2), None)).await.unwrap());
+    assert!(
+        crate::merge::approval(task, &sha(2))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    set(
+        "UPDATE tasks SET objectives = json_set(objectives, '$[0].verify_command', 'cargo test --test newer') WHERE id = ?1",
+        task,
+    )
+    .await;
+    assert!(
+        crate::merge::approval(task, &sha(2))
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[laravel::test(app = app)]
 async fn an_override_stands_only_for_the_objectives_it_was_given_for(_app: Application) {
     let task = manual().await;
     let fake = fake("awake").await;
-    reviewed(&fake, task, 1, &changes_on(&sha(1), "Rename the helper.")).await;
+    draft_rejected(&fake, task, 1, &changes_on(&sha(1), "Rename the helper.")).await;
     step(
         &fake,
         task,
@@ -1383,7 +1710,11 @@ async fn checks_lock_objectives_and_review_also_locks_the_brief(_app: Applicatio
         pending_check(task).await.unwrap().unwrap().operation,
         Some(operation)
     );
-    assert!(run_check(task).await.is_none());
+    assert!(
+        run_check_as(task, task_checks::Kind::Verification)
+            .await
+            .is_none()
+    );
     assert!(
         gate::held_prompt(task)
             .await
@@ -1491,16 +1822,20 @@ async fn a_rollback_holds_a_gated_task_and_the_next_upgrade_finds_its_gate(_app:
     held_by_previous_hub(task).await;
     deliver(task, "deliver-1", &sha(1)).await;
     held_by_previous_hub(task).await;
-    assert!(run_check(task).await.is_none());
+    assert!(
+        run_check_as(task, task_checks::Kind::Verification)
+            .await
+            .is_none()
+    );
     held_by_previous_hub(task).await;
     step(&fake, task, json!({"action": "review"}))
         .await
         .unwrap();
-    answer(task, &approval_of(&sha(1))).await;
+    answer(task, &changes_on(&sha(1), "Rename the helper.")).await;
     let previous = held_by_previous_hub(task).await;
     let sent = count(&fake, "task_turn");
 
-    // The previous Hub changed nothing: the approval still waits at its gate.
+    // The previous Hub changed nothing: the rejection still waits at its gate.
     gate::adopt_all(&*host).await.unwrap();
     reconcile(&host).await.unwrap();
     assert_eq!(gate_of(task).await, "review_finished");
@@ -1569,7 +1904,7 @@ async fn idle_step(task: i64, delivered: Option<&Commit>) -> Step {
 }
 
 #[laravel::test(app = app)]
-async fn an_edit_loop_with_a_delivery_is_checked_and_then_pauses(_app: Application) {
+async fn an_edit_loop_with_a_delivery_is_checked_and_advances_to_draft_review(_app: Application) {
     let task = manual().await;
     let fake = fake("awake").await;
     let host = fake.host();
@@ -1581,14 +1916,14 @@ async fn an_edit_loop_with_a_delivery_is_checked_and_then_pauses(_app: Applicati
     let checks = fake.check_operations();
     assert_eq!(checks.len(), 1);
     fake.settle(checks[0]).await;
-    let shown = tasks::show(task).await.unwrap();
-    assert_eq!(shown["manual_gate"], "implement_finished");
-    let context = &shown["manual_gate_context"];
-    assert_eq!(context["candidate_commit"], sha(1).as_str());
-    assert_eq!(context["actions"], json!(["implement", "review"]));
-    step(&fake, task, json!({"action": "review"}))
-        .await
-        .unwrap();
+    assert_eq!(gate_of(task).await, Value::Null);
+    published_now(&fake, task, &sha(1)).await;
+    assert!(
+        draft(task)
+            .await
+            .unwrap()
+            .is_some_and(|d| d.head == sha(1) && !d.ready)
+    );
     assert_eq!(count(&fake, "task_turn"), 1);
 }
 
@@ -1597,12 +1932,16 @@ async fn an_edit_loop_moves_to_the_gates_with_whatever_it_is_at(_app: Applicatio
     let task = manual().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    // A turn under way goes on, and its delivery ends at a gate.
+    // A turn under way goes on, and its delivery ends at a gate when the check is unconfigured.
     dispatch_with_host(&host, task).await.unwrap();
     in_edit_loop(task, None, None).await;
     gate::adopt_all(&*host).await.unwrap();
     answer(task, &delivery_of(&sha(1))).await;
-    assert!(run_check(task).await.is_none());
+    assert!(
+        run_check_as(task, task_checks::Kind::Verification)
+            .await
+            .is_none()
+    );
     assert_eq!(gate_of(task).await, "implement_finished");
 
     // A finished loop keeps its verdict: the approval still goes out, as its caller asked with `task:finish`.
@@ -1691,12 +2030,16 @@ async fn waiting_feedback_tells_the_owner_of_an_awake_task_when_it_opens_the_gat
     let task = manual().await;
     owned_by_a_thread(task).await;
     let fake = fake("awake").await;
-    reviewed(&fake, task, 1, &approval_of(&sha(1))).await;
+    draft_rejected(&fake, task, 1, &changes_on(&sha(1), "Rename the helper.")).await;
     record_feedback(task, feedback()).await.unwrap();
     assert_eq!(gate_of(task).await, "review_finished");
-    step(&fake, task, json!({"action": "publish"}))
-        .await
-        .unwrap();
+    step(
+        &fake,
+        task,
+        json!({"action": "publish", "override_reason": "Ship the fix."}),
+    )
+    .await
+    .unwrap();
     published_now(&fake, task, &sha(1)).await;
     assert_eq!(gate_of(task).await, "post_publish_attention");
     assert_eq!(fake.power(), "awake");
@@ -1739,10 +2082,8 @@ async fn a_green_rerun_takes_up_the_feedback_that_waited_at_its_gate(_app: Appli
     let task = manual().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    reviewed(&fake, task, 1, &approval_of(&sha(1))).await;
-    step(&fake, task, json!({"action": "publish"}))
-        .await
-        .unwrap();
+    unconfigured_reviewed(&fake, task, 1, &approval_of(&sha(1))).await;
+    publish::schedule(Arc::clone(&host), task);
     published_now(&fake, task, &sha(1)).await;
     super::park_tests::parked(&fake).await;
     let sent = count(&fake, "task_turn");
@@ -1778,7 +2119,7 @@ async fn a_green_rerun_takes_up_the_feedback_that_waited_at_its_gate(_app: Appli
 async fn a_green_rerun_restores_a_commit_published_over_its_review(_app: Application) {
     let task = manual().await;
     let fake = fake("awake").await;
-    reviewed(&fake, task, 1, &changes_on(&sha(1), "Rename the helper.")).await;
+    unconfigured_reviewed(&fake, task, 1, &changes_on(&sha(1), "Rename the helper.")).await;
     step(
         &fake,
         task,
@@ -1800,12 +2141,17 @@ async fn a_green_rerun_restores_a_commit_published_over_its_review(_app: Applica
     );
 }
 
-/// An approved gate leaves the task `waiting_for_review`, which `task:start` refuses for another reason.
+/// A gate whose task status is `waiting_for_review` still names the gate on `task:start` rather than another refusal.
 #[laravel::test(app = app)]
 async fn a_start_at_an_approved_gate_names_the_gate(_app: Application) {
     let task = manual().await;
     let fake = fake("awake").await;
-    reviewed(&fake, task, 1, &approval_of(&sha(1))).await;
+    draft_rejected(&fake, task, 1, &changes_on(&sha(1), "Rename the helper.")).await;
+    set(
+        "UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1",
+        task,
+    )
+    .await;
     assert_eq!(
         tasks::find(task).await.unwrap().status,
         "waiting_for_review"
@@ -1826,7 +2172,7 @@ async fn a_start_at_an_approved_gate_names_the_gate(_app: Application) {
 async fn an_override_needs_a_review_of_the_objectives_as_they_are(_app: Application) {
     let task = manual().await;
     let fake = fake("awake").await;
-    reviewed(&fake, task, 1, &changes_on(&sha(1), "Rename the helper.")).await;
+    draft_rejected(&fake, task, 1, &changes_on(&sha(1), "Rename the helper.")).await;
     let with = |title: &str, note: &str| json!({"brief": READY, "objectives": [{"id": "test", "position": 1, "title": title, "verify_note": note}]});
     let before = tasks::find(task).await.unwrap().objectives.unwrap();
     let (title, note) = (
@@ -1942,7 +2288,14 @@ async fn replayed_follow_up(ended: Ended) {
     let checks = fake.check_operations();
     assert_eq!(checks.len(), 1, "{ended:?}");
     fake.settle(checks[0]).await;
-    assert_eq!(gate_of(task).await, "implement_finished");
+    assert_eq!(gate_of(task).await, Value::Null);
+    published_now(&fake, task, &sha(1)).await;
+    assert!(
+        draft(task)
+            .await
+            .unwrap()
+            .is_some_and(|d| d.head == sha(1) && !d.ready)
+    );
 }
 
 #[laravel::test(app = app)]
@@ -1959,18 +2312,8 @@ async fn a_replayed_follow_up_that_delivers_later_starts_its_check(_app: Applica
 async fn unbinding_at_a_review_gate_refuses_implement_step(_app: Application) {
     let task = manual().await;
     let fake = fake("awake").await;
-    dispatch_with_host(&fake.host(), task).await.unwrap();
-    answer(task, &delivery_of(&sha(1))).await;
-    assert!(run_check(task).await.is_none());
-    step(&fake, task, json!({"action": "review"}))
-        .await
-        .unwrap();
-    answer(task, &approval_of(&sha(1))).await;
+    draft_rejected(&fake, task, 1, &changes_on(&sha(1), "Rename the helper.")).await;
     assert_eq!(gate_of(task).await, "review_finished");
-    assert_eq!(
-        tasks::find(task).await.unwrap().status,
-        "waiting_for_review"
-    );
 
     tasks::update(task, &json!({"owner": Value::Null}))
         .await
@@ -1980,8 +2323,4 @@ async fn unbinding_at_a_review_gate_refuses_implement_step(_app: Application) {
         (409, "tasks.owner_required")
     );
     assert_eq!(gate_of(task).await, "review_finished");
-    assert_eq!(
-        tasks::find(task).await.unwrap().status,
-        "waiting_for_review"
-    );
 }
