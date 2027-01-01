@@ -3703,6 +3703,8 @@ mod tests {
             status: "installed".into(),
             installed_version: Some(tool.version.unwrap_or("25.2.1").into()),
             previous_version: None,
+            managed: true,
+            observation: None,
             installed_at: None,
             delivery_attempts: 0,
             available_version: None,

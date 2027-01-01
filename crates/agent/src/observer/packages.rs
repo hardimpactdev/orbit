@@ -1,9 +1,14 @@
-//! Installed packages per Tool Manager, read from each manager's own state files and never by running the manager.
-//! `tool.scan` and `tool.manager_list` answer from it.
+//! Installed packages per Tool Manager, read from each manager's own state files. Only apt's candidates come from a command,
+//! the read-only `apt-cache policy`. `tool.scan` and `tool.manager_list` answer from it.
 //!
 //! Ported from `apps/agent/src/packages.rs` (hardimpactdev/orbit `main`).
 
+pub(super) mod candidates;
+
 use base64::Engine;
+use candidates::Candidates;
+use orbit_agent::package_evidence::{self, small_text};
+use orbit_proto::packages::{Installed, LISTS, Origin, Source, intern_origins};
 use orbit_proto::rpc::{ManagerScan, ScanState, ToolScanReply};
 use orbit_proto::state::AptRepositoryState;
 use serde_json::{Value, json};
@@ -16,10 +21,10 @@ use std::path::Path;
 const FILE_BYTES: u64 = 65_536;
 const MAX_FILES: usize = 256;
 
-/// Installed packages in dpkg's status database: each `install ok installed` stanza, and each `hold ok installed`
-/// stanza marked `held`, by name, with its version.
-pub fn apt_packages(status: &str) -> Vec<Value> {
-    let mut packages = BTreeMap::new();
+/// Each installed package in dpkg's status database by name: its `install ok installed` and `hold ok installed` stanzas,
+/// one for each architecture, in dpkg's order. dpkg names the source package only where it differs from the binary one.
+fn dpkg_packages(status: &str) -> BTreeMap<String, Vec<Installed>> {
+    let mut packages: BTreeMap<String, Vec<Installed>> = BTreeMap::new();
     for stanza in status.split("\n\n") {
         let field = |key: &str| {
             stanza.lines().find_map(|line| {
@@ -32,17 +37,75 @@ pub fn apt_packages(status: &str) -> Vec<Value> {
             Some("hold ok installed") => true,
             _ => continue,
         };
-        if let (Some(name), Some(version)) = (field("Package"), field("Version")) {
-            // A package is held when any of its installed architectures is held, whatever the stanza order.
-            let row = packages
-                .entry(name.to_owned())
-                .or_insert_with(|| json!({"name": name, "version": version}));
-            if held {
+        let (Some(name), Some(version)) = (field("Package"), field("Version")) else {
+            continue;
+        };
+        // `Source: glibc` or `Source: glibc (2.43-2)`.
+        let (source, source_version) = field("Source").map_or((name, version), |source| {
+            source
+                .split_once(" (")
+                .map_or((source, version), |(name, rest)| {
+                    (name, rest.trim_end_matches(')'))
+                })
+        });
+        packages
+            .entry(name.to_owned())
+            .or_default()
+            .push(Installed {
+                version: version.to_owned(),
+                architecture: field("Architecture").map(str::to_owned),
+                held,
+                source: Some(Source {
+                    name: source.to_owned(),
+                    version: Some(source_version.to_owned()),
+                }),
+                ..Installed::default()
+            });
+    }
+    packages
+}
+
+/// The rows of `packages`: each name once with its first version, `held` when any of its architectures is, and every
+/// architecture apart in `installed` with what apt knows of it.
+fn apt_rows(
+    packages: BTreeMap<String, Vec<Installed>>,
+    candidates: Option<&Candidates>,
+) -> Vec<Value> {
+    packages
+        .into_iter()
+        .map(|(name, mut installed)| {
+            for one in &mut installed {
+                if let (Some(candidates), Some(arch)) = (candidates, &one.architecture) {
+                    one.provenance = candidates.provenance(&name, arch, &one.version);
+                    one.candidate = candidates.candidate(&name, arch, &one.version);
+                }
+            }
+            let mut row = json!({"name": name, "version": installed[0].version});
+            if installed.iter().any(|one| one.held) {
                 row["held"] = json!(true);
             }
-        }
-    }
-    packages.into_values().collect()
+            row["installed"] = json!(installed);
+            row
+        })
+        .collect()
+}
+
+/// [`apt_rows`] of a status database alone.
+#[cfg(test)]
+pub fn apt_packages(status: &str) -> Vec<Value> {
+    apt_rows(dpkg_packages(status), None)
+}
+
+/// The release of the distribution whose packages apt installs, such as `Ubuntu 26.04`.
+fn distribution_release(os_release: &str) -> Option<String> {
+    let field = |key: &str| {
+        os_release
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+            .map(|value| value.trim_matches('"'))
+            .filter(|value| !value.is_empty())
+    };
+    Some(format!("{} {}", field("NAME")?, field("VERSION_ID")?))
 }
 
 /// dpkg's status database.
@@ -52,14 +115,9 @@ pub const DPKG_STATUS: &str = "/var/lib/dpkg/status";
 /// without dpkg has none.
 pub fn installed() -> BTreeMap<String, String> {
     let status = std::fs::read_to_string(DPKG_STATUS).unwrap_or_default();
-    apt_packages(&status)
+    dpkg_packages(&status)
         .into_iter()
-        .filter_map(|row| {
-            Some((
-                row["name"].as_str()?.to_owned(),
-                row["version"].as_str()?.to_owned(),
-            ))
-        })
+        .filter_map(|(name, installed)| Some((name, installed.into_iter().next()?.version)))
         .collect()
 }
 
@@ -93,10 +151,24 @@ pub fn apt_repositories(prefix: &str) -> BTreeMap<String, AptRepositoryState> {
         .collect()
 }
 
-/// The apt fact: installed packages, the source files and the public signing keys, which the Hub compares with a
-/// Tool's repository.
+/// The apt fact: installed packages with their candidates, the source files and the public signing keys, which the Hub
+/// compares with a Tool's repository.
 pub fn apt() -> Value {
     let status = std::fs::read_to_string(DPKG_STATUS).unwrap_or_default();
+    let packages = dpkg_packages(&status);
+    let named: Vec<(String, String)> = packages
+        .iter()
+        .flat_map(|(name, installed)| {
+            installed
+                .iter()
+                .filter_map(|one| Some((name.clone(), one.architecture.clone()?)))
+        })
+        .collect();
+    // dpkg itself is always of the native architecture.
+    let candidates = packages
+        .get("dpkg")
+        .and_then(|installed| installed.first()?.architecture.clone())
+        .and_then(|native| candidates::read(&named, &native));
     let mut sources = small_files(Path::new("/etc/apt/sources.list.d"), &[".list", ".sources"]);
     if let Some(main) = small_file(Path::new("/etc/apt/sources.list")) {
         sources.insert(0, main);
@@ -107,7 +179,14 @@ pub fn apt() -> Value {
         &[".gpg", ".asc"],
     ));
     keys.truncate(MAX_FILES);
-    json!({"packages": apt_packages(&status), "sources": sources, "keys": keys})
+    json!({
+        "release": std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|text| distribution_release(&text)),
+        "packages": apt_rows(packages, candidates.as_deref()),
+        "sources": sources,
+        "keys": keys,
+    })
 }
 
 /// Reads a small file if its directory entry is a regular file.
@@ -177,7 +256,26 @@ pub fn composer(scope: &Path) -> Value {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    json!({"roots": roots, "packages": named_versions(&rows, "name", "version")})
+    let mut packages = named_versions(&rows, "name", "version");
+    for package in &mut packages {
+        let origin = rows
+            .iter()
+            .find(|row| row["name"] == package["name"])
+            .and_then(|row| row.pointer("/source/url").or(row.pointer("/dist/url")))
+            .and_then(Value::as_str)
+            .and_then(package_evidence::public_origin);
+        if let Some(origin) = origin {
+            package["installed"] = json!([Installed {
+                version: package["version"].as_str().unwrap_or_default().to_owned(),
+                provenance: vec![Origin {
+                    origin,
+                    channel: None
+                }],
+                ..Installed::default()
+            }]);
+        }
+    }
+    json!({"roots": roots, "packages": packages})
 }
 
 /// Vite+ global packages, one record per command in `bins/`, by package name.
@@ -202,20 +300,19 @@ pub fn brew(prefix: &Path) -> Value {
     let mut formulae = Vec::new();
     for (name, versions) in versions(&prefix.join("Cellar")) {
         let linked = linked(prefix, &name, &versions);
-        let receipt = linked
-            .as_ref()
-            .or(versions.last())
-            .and_then(|version| {
-                small_text(
-                    &prefix
-                        .join("Cellar")
-                        .join(&name)
-                        .join(version)
-                        .join("INSTALL_RECEIPT.json"),
-                )
+        let active = linked.as_ref().or(versions.last());
+        let receipt = active
+            .map(|version| package_evidence::formula_receipt(prefix, &name, version))
+            .unwrap_or_default();
+        // The keg Homebrew uses first, then the others it keeps.
+        let installed: Vec<Installed> = active
+            .into_iter()
+            .chain(versions.iter().filter(|version| Some(*version) != active))
+            .map(|version| {
+                let receipt = package_evidence::formula_receipt(prefix, &name, version);
+                package_evidence::formula(&name, version, &receipt)
             })
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .unwrap_or(Value::Null);
+            .collect();
         let dependencies: Vec<Value> = receipt
             .get("runtime_dependencies")
             .and_then(Value::as_array)
@@ -231,6 +328,7 @@ pub fn brew(prefix: &Path) -> Value {
             "tap": receipt.pointer("/source/tap"),
             "on_request": receipt.get("installed_on_request"),
             "dependencies": dependencies,
+            "installed": installed,
         });
         if let Some(linked) = linked {
             formula["linked"] = json!(linked);
@@ -239,7 +337,13 @@ pub fn brew(prefix: &Path) -> Value {
     }
     let casks: Vec<Value> = versions(&prefix.join("Caskroom"))
         .into_iter()
-        .map(|(name, versions)| json!({"name": name, "versions": versions}))
+        .map(|(name, versions)| {
+            let installed: Vec<Installed> = versions
+                .iter()
+                .map(|version| package_evidence::cask(prefix, &name, version))
+                .collect();
+            json!({"name": name, "versions": versions, "installed": installed})
+        })
         .collect();
     json!({"formulae": formulae, "casks": casks})
 }
@@ -299,12 +403,6 @@ fn versions(root: &Path) -> BTreeMap<String, Vec<String>> {
         }
     }
     found
-}
-
-fn small_text(path: &Path) -> Option<String> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    (metadata.is_file() && metadata.len() <= 1_048_576)
-        .then(|| std::fs::read_to_string(path).ok())?
 }
 
 /// `{name, version}` rows from JSON rows, by name, the first one of a name kept.
@@ -372,10 +470,14 @@ pub fn candidates(manager: &str, opt: &str) -> Vec<String> {
     }
 }
 
+/// What of a scan may be evidence and the apt files. An answer over Core NATS holds at most 1 MiB, and one that does not
+/// fit never arrives.
+const SCAN_BYTES: usize = 960 * 1024;
+
 /// `tool.scan`: each manager's installed packages, `scan_state` `complete`, or `not_observed` when its scope is absent.
 /// Reports packages; it registers nothing.
 pub fn scan(opt: &str) -> ToolScanReply {
-    let managers = MANAGERS
+    let mut managers: Vec<ManagerScan> = MANAGERS
         .iter()
         .map(|manager| {
             let facts = observe(manager, &candidates(manager, opt));
@@ -387,13 +489,40 @@ pub fn scan(opt: &str) -> ToolScanReply {
                     ScanState::NotObserved
                 },
                 facts: match facts {
-                    Some(Value::Object(facts)) => facts,
+                    Some(Value::Object(mut facts)) => {
+                        intern_origins(&mut facts);
+                        facts
+                    }
                     _ => serde_json::Map::new(),
                 },
             }
         })
         .collect();
+    fit(&mut managers, SCAN_BYTES);
     ToolScanReply { managers }
+}
+
+/// Leaves the evidence out of a scan larger than `limit`: the packages then read as before, with the rest unknown.
+fn fit(managers: &mut [ManagerScan], limit: usize) {
+    if serde_json::to_vec(managers).is_ok_and(|bytes| bytes.len() <= limit) {
+        return;
+    }
+    tracing::warn!("the package evidence does not fit in one answer; reporting versions only");
+    for scan in managers {
+        scan.facts.remove("origins");
+        for list in LISTS {
+            for row in scan
+                .facts
+                .get_mut(list)
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_object_mut)
+            {
+                row.remove("installed");
+            }
+        }
+    }
 }
 
 /// `tool.manager_list`: each manager, `active` when its scope is on the node and `uninstalled` otherwise, and whether
@@ -440,8 +569,11 @@ mod tests {
         assert_eq!(
             apt_packages(status),
             vec![
-                json!({"name": "jq", "version": "1.7"}),
-                json!({"name": "libc6", "version": "2.39"})
+                json!({"name": "jq", "version": "1.7", "installed": [
+                    {"version": "1.7", "source": {"name": "jq", "version": "1.7"}}]}),
+                json!({"name": "libc6", "version": "2.39", "installed": [
+                    {"version": "2.39", "architecture": "amd64", "source": {"name": "libc6", "version": "2.39"}},
+                    {"version": "2.39", "architecture": "i386", "source": {"name": "libc6", "version": "2.39"}}]})
             ]
         );
     }
@@ -453,23 +585,92 @@ mod tests {
         assert_eq!(
             apt_packages(status),
             vec![
-                json!({"name": "jq", "version": "1.7"}),
-                json!({"name": "php8.5-xml", "version": "8.5.0-1", "held": true})
+                json!({"name": "jq", "version": "1.7", "installed": [
+                    {"version": "1.7", "source": {"name": "jq", "version": "1.7"}}]}),
+                json!({"name": "php8.5-xml", "version": "8.5.0-1", "held": true, "installed": [
+                    {"version": "8.5.0-1", "held": true, "source": {"name": "php8.5-xml", "version": "8.5.0-1"}}]})
             ]
         );
     }
 
     #[test]
     fn apt_marks_a_package_held_when_any_architecture_is_held() {
-        for status in [
-            "Package: libfoo\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.0\n\nPackage: libfoo\nStatus: hold ok installed\nArchitecture: i386\nVersion: 1.0\n",
-            "Package: libfoo\nStatus: hold ok installed\nArchitecture: amd64\nVersion: 1.0\n\nPackage: libfoo\nStatus: install ok installed\nArchitecture: i386\nVersion: 1.0\n",
-        ] {
+        let amd64 = "Package: libfoo\nStatus: STATUS ok installed\nArchitecture: amd64\nSource: foo (1.0-0)\nVersion: 1.0-1\n";
+        let i386 =
+            "Package: libfoo\nStatus: STATUS ok installed\nArchitecture: i386\nVersion: 1.0-1\n";
+        let checked = chrono::DateTime::UNIX_EPOCH;
+        let candidates = candidates::tests::captured(checked);
+        for (held_arch, other) in [("i386", "amd64"), ("amd64", "i386")] {
+            let status = |arch| if arch == held_arch { "hold" } else { "install" };
+            let status = format!(
+                "{}\n{}",
+                amd64.replace("STATUS", status("amd64")),
+                i386.replace("STATUS", status("i386"))
+            );
+            let rows = apt_rows(dpkg_packages(&status), Some(&candidates));
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
             assert_eq!(
-                apt_packages(status),
-                vec![json!({"name": "libfoo", "version": "1.0", "held": true})]
+                (&row["name"], &row["version"], &row["held"]),
+                (&json!("libfoo"), &json!("1.0-1"), &json!(true))
+            );
+            // Each architecture keeps its own hold, source and candidate. The candidate is as old as apt's index.
+            let one = |arch: &str| {
+                let installed = row["installed"].as_array().unwrap();
+                assert_eq!(installed.len(), 2);
+                installed
+                    .iter()
+                    .find(|one| one["architecture"] == arch)
+                    .unwrap()
+                    .clone()
+            };
+            assert_eq!(one(held_arch)["held"], true);
+            assert!(one(other).get("held").is_none());
+            assert_eq!(
+                one("amd64")["source"],
+                json!({"name": "foo", "version": "1.0-0"})
+            );
+            assert_eq!(
+                one("i386")["source"],
+                json!({"name": "libfoo", "version": "1.0-1"})
+            );
+            assert_eq!(one("amd64")["candidate"]["version"], "1.0-2");
+            assert_eq!(one("i386")["candidate"]["version"], "1.0-1");
+            assert_eq!(one("amd64")["candidate"]["checked_at"], json!(checked));
+            assert_eq!(
+                one("amd64")["provenance"],
+                json!([{"origin": "http://archive.ubuntu.com/ubuntu", "channel": "resolute/main"}])
             );
         }
+    }
+
+    #[test]
+    fn a_release_needs_both_names_and_a_scan_too_large_keeps_its_versions() {
+        let ubuntu = "PRETTY_NAME=\"Ubuntu 26.04.1 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"26.04\"\n";
+        assert_eq!(
+            distribution_release(ubuntu).as_deref(),
+            Some("Ubuntu 26.04")
+        );
+        assert_eq!(distribution_release("NAME=\"Debian GNU/Linux\"\n"), None);
+
+        let status =
+            "Package: jq\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.7\n";
+        let whole = ManagerScan {
+            manager: "apt".into(),
+            scan_state: ScanState::Complete,
+            facts: json!({"packages": apt_packages(status)})
+                .as_object()
+                .unwrap()
+                .clone(),
+        };
+        let mut managers = [whole.clone()];
+        fit(&mut managers, 4096);
+        assert_eq!(managers[0], whole);
+        fit(&mut managers, 64);
+        assert_eq!(
+            managers[0].facts["packages"],
+            json!([{"name": "jq", "version": "1.7"}])
+        );
     }
 
     fn dir(name: &str) -> std::path::PathBuf {
@@ -490,12 +691,13 @@ mod tests {
         )
         .unwrap();
         std::fs::write(scope.join("vendor/composer/installed.json"),
-            r#"{"packages":[{"name":"laravel/installer","version":"v5.32.0"},{"name":"symfony/console","version":"v7.3.0"}]}"#).unwrap();
+            r#"{"packages":[{"name":"laravel/installer","version":"v5.32.0"},{"name":"symfony/console","version":"v7.3.0","source":{"type":"git","url":"https://token:synthetic-secret@github.com/symfony/console.git"}}]}"#).unwrap();
 
         assert_eq!(
             composer(&scope),
             json!({"roots": ["laravel/installer"], "packages": [
-            {"name": "laravel/installer", "version": "v5.32.0"}, {"name": "symfony/console", "version": "v7.3.0"}]})
+            {"name": "laravel/installer", "version": "v5.32.0"}, {"name": "symfony/console", "version": "v7.3.0", "installed": [
+                {"version": "v7.3.0", "provenance": [{"origin": "https://github.com/symfony/console.git"}]}]}]})
         );
         std::fs::remove_dir_all(&scope).unwrap();
     }
@@ -543,14 +745,22 @@ mod tests {
         let prefix = dir("brew");
         std::fs::create_dir_all(prefix.join("Cellar/jq/1.8.2")).unwrap();
         std::fs::write(prefix.join("Cellar/jq/1.8.2/INSTALL_RECEIPT.json"),
-            r#"{"installed_on_request":true,"source":{"tap":"homebrew/core"},"runtime_dependencies":[{"full_name":"oniguruma"}]}"#).unwrap();
+            r#"{"installed_on_request":true,"poured_from_bottle":true,"arch":"x86_64","built_on":{"os":"Linux","os_version":"Ubuntu 22.04.5 LTS"},"source":{"tap":"homebrew/core","versions":{"stable":"1.8.2"}},"runtime_dependencies":[{"full_name":"oniguruma"}]}"#).unwrap();
+        // A second version that Homebrew keeps, without a receipt: nothing but its version is known.
+        std::fs::create_dir_all(prefix.join("Cellar/jq/1.7.1")).unwrap();
         std::fs::create_dir_all(prefix.join("Caskroom/firefox/140.0")).unwrap();
 
         assert_eq!(
             brew(&prefix),
             json!({
-                "formulae": [{"name": "jq", "versions": ["1.8.2"], "tap": "homebrew/core", "on_request": true, "dependencies": ["oniguruma"]}],
-                "casks": [{"name": "firefox", "versions": ["140.0"]}],
+                "formulae": [{"name": "jq", "versions": ["1.7.1", "1.8.2"], "tap": "homebrew/core", "on_request": true, "dependencies": ["oniguruma"],
+                    "installed": [
+                        {"version": "1.8.2", "architecture": "x86_64", "release": "Ubuntu 22.04.5 LTS",
+                         "source": {"name": "jq", "version": "1.8.2"},
+                         "provenance": [{"origin": "homebrew/core", "channel": "bottle"}]},
+                        {"version": "1.7.1"},
+                    ]}],
+                "casks": [{"name": "firefox", "versions": ["140.0"], "installed": [{"version": "140.0"}]}],
             })
         );
         std::fs::remove_dir_all(&prefix).unwrap();
@@ -582,8 +792,10 @@ mod tests {
         assert_eq!(
             brew(&prefix)["formulae"],
             json!([
-                {"name": "jq", "versions": ["1.10", "1.9"], "linked": "1.10", "tap": "homebrew/core", "on_request": true, "dependencies": []},
-                {"name": "yq", "versions": ["1.10", "1.9"], "linked": "1.9", "tap": "someone/tap", "on_request": false, "dependencies": ["oniguruma"]},
+                {"name": "jq", "versions": ["1.10", "1.9"], "linked": "1.10", "tap": "homebrew/core", "on_request": true, "dependencies": [],
+                 "installed": [{"version": "1.10", "provenance": [{"origin": "homebrew/core"}]}, {"version": "1.9", "provenance": [{"origin": "someone/tap"}]}]},
+                {"name": "yq", "versions": ["1.10", "1.9"], "linked": "1.9", "tap": "someone/tap", "on_request": false, "dependencies": ["oniguruma"],
+                 "installed": [{"version": "1.9", "provenance": [{"origin": "someone/tap"}]}, {"version": "1.10", "provenance": [{"origin": "homebrew/core"}]}]},
             ])
         );
         std::fs::remove_dir_all(&prefix).unwrap();
@@ -636,6 +848,21 @@ mod tests {
             json!({"manager": "vp", "scan_state": "not_observed"})
         );
         std::fs::remove_dir_all(&opt).unwrap();
+    }
+
+    #[test]
+    #[ignore = "reads the host's own dpkg and apt"]
+    fn this_hosts_apt_answers_with_evidence_that_fits() {
+        let scan = scan("/nonexistent");
+        let bytes = serde_json::to_vec(&scan).unwrap().len();
+        let rows = scan.managers[0].facts["packages"].as_array().unwrap();
+        println!("{} packages in {bytes} bytes", rows.len());
+        assert!(bytes < SCAN_BYTES);
+        let dpkg = rows.iter().find(|row| row["name"] == "dpkg").unwrap();
+        println!("{dpkg}");
+        assert_eq!(dpkg["version"], dpkg["installed"][0]["version"]);
+        assert!(dpkg["installed"][0]["candidate"]["checked_at"].is_string());
+        assert!(rows.iter().all(|row| row["installed"].is_array()));
     }
 
     #[test]

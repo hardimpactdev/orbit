@@ -13,7 +13,10 @@ use crate::{
     AppState,
     api::{Api, ApiError, ApiResult, accepted, data},
     converge,
-    db::{self, tools::Tool},
+    db::{
+        self,
+        tools::{Change, Packages, Tool},
+    },
     locks::Key,
     operations::{self, JobResult, db_err},
 };
@@ -34,6 +37,11 @@ struct Receipt {
     reboot_required: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kernel: Option<KernelObservation>,
+    /// What a scan after the pass found different from one before it, whoever manages the package. None unless both
+    /// scans answered.
+    changes: Option<Vec<Change>>,
+    /// When the scan after the pass began.
+    changes_observed_at: Option<DateTime<Utc>>,
     errors: Vec<Failure>,
 }
 
@@ -134,6 +142,8 @@ async fn execute(state: AppState, name: String, id: Uuid) -> JobResult {
         doctor_status: Status::Skipped,
         reboot_required: None,
         kernel: None,
+        changes: None,
+        changes_observed_at: None,
         errors: Vec::new(),
     };
     store(&receipt).await?;
@@ -213,6 +223,7 @@ async fn pass(
         ));
     }
     operations::require_online(state, name).await?;
+    let before = scan(state, name).await;
     let tools = db::tools::list(name).await.map_err(db_err)?;
     if node.platform == "linux" {
         let input = AptUpgrade {
@@ -229,9 +240,33 @@ async fn pass(
     for tool in tools.iter().filter(|tool| !tool.resting) {
         receipt.items.push(update(state, tool, claim).await);
     }
+    if let (Some((before, _)), Some((after, at))) = (before, scan(state, name).await) {
+        receipt.changes = Some(after.changes_since(&before));
+        receipt.changes_observed_at = Some(at);
+    }
     let verified = verify(state, &node, receipt).await;
     receipt.doctor_status = stage("doctor", verified, &mut receipt.errors);
     Ok(())
+}
+
+/// Reads the node's packages and keeps what it says of them. It is evidence only: without an answer the pass goes on, the
+/// last evidence stays as old as it is, and the receipt claims no change.
+async fn scan(state: &AppState, node: &str) -> Option<(Packages, DateTime<Utc>)> {
+    let at = Utc::now();
+    let mut reply = match operations::call(state, node, &rpc::ToolScan {}).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            tracing::warn!(%error, node, "scan packages for maintenance");
+            return None;
+        }
+    };
+    match db::tools::record_scan(node, &mut reply.managers, at).await {
+        Ok(packages) => Some((packages, at)),
+        Err(error) => {
+            tracing::error!(%error, node, "keep the package scan of maintenance");
+            None
+        }
+    }
 }
 
 fn stage(phase: &'static str, result: JobResult, errors: &mut Vec<Failure>) -> Status {
@@ -455,6 +490,17 @@ mod tests {
         })
     }
 
+    /// A scan that finds each of `packages` (name, architecture, version) with apt.
+    fn packages(packages: &[(&str, &str, &str)]) -> Value {
+        let rows: Vec<Value> = packages
+            .iter()
+            .map(|(name, arch, version)| {
+                json!({"name": name, "version": version, "installed": [{"version": version, "architecture": arch}]})
+            })
+            .collect();
+        json!({"managers": [{"manager": "apt", "scan_state": "complete", "packages": rows}]})
+    }
+
     fn silent_agent() -> laravel::Application {
         crate::app::testing_with(|s| {
             let agent = Agent::new(|kind, _| panic!("unexpected order {kind}"));
@@ -494,7 +540,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("hub.db");
         let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-        let agent = Agent::new(|kind, params| match kind {
+        // `openssl` is only observed: the OS upgrade moves it, and no Tool order names it.
+        let scans = std::sync::atomic::AtomicUsize::new(0);
+        let agent = Agent::new(move |kind, params| match kind {
+            rpc::kind::TOOL_SCAN => {
+                let upgraded = scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
+                let (ripgrep, openssl) = if upgraded {
+                    ("2.0", "3.1")
+                } else {
+                    ("1.0", "3.0")
+                };
+                Ok(packages(&[
+                    ("jq", "amd64", "1.0"),
+                    ("openssl", "amd64", openssl),
+                    ("ripgrep", "amd64", ripgrep),
+                ]))
+            }
             action::NODE_APT_UPGRADE => {
                 assert_eq!(params["managed_packages"], json!(["jq", "ripgrep"]));
                 Ok(Value::Null)
@@ -559,7 +620,7 @@ mod tests {
                 s.locks
                     .held(&orbit_hub_core::testing::node_lock("linux").await)
             );
-            assert_eq!(agent.runs().len(), 1);
+            assert_eq!(agent.runs().len(), 2);
             agent.hold(false);
             s.bus.release_held();
             assert_eq!(finished(&s, &first).await["status"], "succeeded");
@@ -573,8 +634,10 @@ mod tests {
             assert_eq!(
                 kinds,
                 [
+                    rpc::kind::TOOL_SCAN,
                     action::NODE_APT_UPGRADE,
                     action::TOOL_UPDATE,
+                    rpc::kind::TOOL_SCAN,
                     rpc::kind::NODE_DOCTOR
                 ]
                 .repeat(2)
@@ -599,6 +662,51 @@ mod tests {
             assert_eq!(doctor["data"]["kernel"], receipts[0]["kernel"]);
             s.node_states.forget("linux");
             assert_eq!(query(&s, "linux").await, receipts);
+
+            // Each receipt names what both of its scans prove, for Tools and other packages alike.
+            let change = |package: &str, old: &str, new: &str| {
+                json!({"manager": "apt", "package": package, "architecture": "amd64",
+                    "old_version": old, "new_version": new})
+            };
+            assert_eq!(
+                receipts[1]["changes"],
+                json!([
+                    change("openssl", "3.0", "3.1"),
+                    change("ripgrep", "1.0", "2.0")
+                ])
+            );
+            assert!(receipts[1]["changes_observed_at"].is_string());
+            assert_eq!(receipts[0]["changes"], json!([]));
+            let records = async || db::tools::list_all("linux").await.unwrap();
+            let before = records().await;
+            assert_eq!(before.len(), 4, "the agent, two Tools and openssl once");
+            let of = |name: &str| before.iter().find(|tool| tool.package == name).unwrap();
+            assert!(!of("openssl").managed && !of("openssl").owned);
+            assert_eq!(of("openssl").installed_version.as_deref(), Some("3.1"));
+            assert!(of("jq").pinned && of("jq").managed);
+            assert_eq!(of("jq").installed_version.as_deref(), Some("1.0"));
+
+            // The Hub stops in the middle of a third pass: its receipt fails and claims no change, and no record moved.
+            agent.hold_nth_kind(action::NODE_APT_UPGRADE, 3);
+            let third = start_manual(&s, "linux").await;
+            agent.wait_for_held_receipt().await;
+            recover_receipts().await.unwrap();
+            let interrupted = &query(&s, "linux").await[0];
+            assert_eq!(interrupted["id"], third);
+            assert_eq!(interrupted["status"], "failed");
+            assert_eq!(interrupted["errors"][0]["code"], "operation.interrupted");
+            assert_eq!(interrupted["changes"], Value::Null);
+            assert_eq!(interrupted["changes_observed_at"], Value::Null);
+            assert_eq!(interrupted["items"], json!([]));
+            let kept = |tools: Vec<Tool>| -> Vec<Tool> {
+                let aside = |tool| Tool {
+                    observation: None,
+                    updated_at: DateTime::UNIX_EPOCH,
+                    ..tool
+                };
+                tools.into_iter().map(aside).collect()
+            };
+            assert_eq!(kept(records().await), kept(before));
         }));
     }
 
@@ -607,6 +715,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let key = Encrypter::generate_key(Cipher::Aes256Cbc);
         let agent = Agent::new(|kind, _| match kind {
+            rpc::kind::TOOL_SCAN => Err(operations::JobError::coded(
+                "tool.scan_failed",
+                "test failure",
+            )),
             action::NODE_APT_UPGRADE => Err(operations::JobError::coded(
                 "apt.test_failed",
                 "test failure",
@@ -642,6 +754,8 @@ mod tests {
             );
             assert_eq!(query(&s, "mac").await[0]["os_status"], "skipped");
             assert_eq!(query(&s, "mac").await[0]["reboot_required"], false);
+            // A scan that fails does not fail the pass, and proves no change.
+            assert_eq!(query(&s, "mac").await[0]["changes"], Value::Null);
             assert!(query(&s, "mac").await[0].get("kernel").is_none());
             assert_eq!(query(&s, "bad-linux").await, json!([]));
             agent.hold(false);
@@ -660,7 +774,8 @@ mod tests {
                     .wire_orders()
                     .iter()
                     .filter(|run| run.node == "mac")
-                    .all(|run| run.order.kind == rpc::kind::NODE_DOCTOR)
+                    .all(|run| [rpc::kind::TOOL_SCAN, rpc::kind::NODE_DOCTOR]
+                        .contains(&run.order.kind.as_str()))
             );
         }));
     }
@@ -691,6 +806,7 @@ mod tests {
                     json!({"repositories": [], "tools": [write(&params["tools"][0])]})
                 }
                 rpc::kind::NODE_DOCTOR => report(name, false, json!({"brew": {"node": "25.2.1"}})),
+                rpc::kind::TOOL_SCAN => json!({"managers": []}),
                 other => panic!("unexpected action {other}"),
             })
         });
@@ -840,6 +956,8 @@ mod tests {
             doctor_status: Status::Skipped,
             reboot_required: None,
             kernel: None,
+            changes: None,
+            changes_observed_at: None,
             errors: Vec::new(),
         };
         store(&receipt).await.unwrap();
@@ -860,6 +978,7 @@ mod tests {
         let key = Encrypter::generate_key(Cipher::Aes256Cbc);
         let serving = crate::api::tests::SERVING_NODE;
         let agent = Agent::new_with_node(move |node_name, kind, _| match kind {
+            rpc::kind::TOOL_SCAN => Ok(json!({"managers": []})),
             action::NODE_APT_UPGRADE => Ok(Value::Null),
             rpc::kind::NODE_DOCTOR => {
                 let mut facts = report(node_name, false, json!({}));
@@ -954,6 +1073,8 @@ mod tests {
                 doctor_status: Status::Running,
                 reboot_required: None,
                 kernel: None,
+                changes: None,
+                changes_observed_at: None,
                 errors: Vec::new(),
             };
 

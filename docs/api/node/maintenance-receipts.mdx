@@ -24,6 +24,8 @@ curl https://hub.example/api/v1/nodes/web-1/maintenance/receipts
 | `items` | array | Per-Tool results for the run. |
 | `doctor_status` | string | Post-pass `doctor` health check outcome: `succeeded`, `failed`, or `skipped`. |
 | `kernel` | object or `null`, optional | [Kernel status](/concepts/node-maintenance#kernel-status) from this run’s post-pass report. Earlier receipts and runs without a kernel observation may omit it. |
+| `changes` | array or `null`, optional | What a package scan after the pass found different from one before it: `manager`, `package`, `architecture`, `old_version` and `new_version`, each `null` when unknown or absent. It covers every observed package, not only Tools. `null` when a scan did not answer or the run was interrupted. Earlier receipts omit it. |
+| `changes_observed_at` | string (date-time) or `null`, optional | When the scan after the pass began. |
 | `reboot_required` | boolean or `null` | Post-maintenance Linux reboot flag (`/var/run/reboot-required`), or `null` when the agent could not confirm it. |
 | `errors` | array | Phase-level failures, each with `phase` (`prepare`, `os`, `doctor`, or `interrupted`) and `code`. |
 

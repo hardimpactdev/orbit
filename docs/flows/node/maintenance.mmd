@@ -26,10 +26,15 @@ sequenceDiagram
   else New pass
     G-->>C: 202 node.maintenance Operation
     Note over G: Claim the node lock and open a receipt
-    %%> - Nightly scheduled passes use the same job for online managed nodes except the Hub's serving host (which still accepts on-demand runs). A stopped Hub closes unfinished receipts as failed with operation.interrupted on startup.
+    %%> - Nightly scheduled passes use the same job for online managed nodes except the Hub's serving host (which still accepts on-demand runs). A stopped Hub closes unfinished receipts as failed with operation.interrupted on startup. Such a receipt claims no change.
     alt Preparation failed
       Note over G: Record the prepare error
     else Managed node online
+      G->>B: Request a package scan
+      B->>N: Read installed packages
+      N-->>B: Packages or no answer
+      B-->>G: Keep the evidence
+      %%> - The scans before and after the pass are evidence only. A scan that fails keeps the last evidence with its age, does not fail the pass, and leaves `changes` null.
       opt Linux
         G->>B: Send node.apt.upgrade
         B->>N: Upgrade OS packages with pins protected
@@ -46,6 +51,11 @@ sequenceDiagram
           B-->>G: Record versions and outcome
         end
       end
+      G->>B: Request a second package scan
+      B->>N: Read installed packages
+      N-->>B: Packages or no answer
+      B-->>G: Keep the evidence and record what changed
+      %%> - `changes` names each package version, by architecture, that differs between both scans, whoever manages the package. A package that was only seen is never updated on its own by this pass and never becomes a Tool.
       G->>B: Request a post-pass doctor report
       B->>N: Observe node state
       alt Matching report

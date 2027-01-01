@@ -16,6 +16,7 @@ curl "https://hub.example/api/v1/tools?node=web-1"
 | Parameter | Required | Description |
 | --- | --- | --- |
 | `node` | yes | The name of the node whose Tools to list. |
+| `observed` | no | `true` also lists the packages that were only observed, with `managed: false`. Default `false`. |
 
 ## Response
 
@@ -28,7 +29,7 @@ curl "https://hub.example/api/v1/tools?node=web-1"
 | `manager` | `apt`, `release`, `agent`, or a macOS manager (`brew`, `brew-cask`, `mas`, `composer`, `bun`, `vp`, `uv`, `cargo`, `pnpm`, `npm`). |
 | `package` | The package name, such as `jq`, `conn-server`, `orbit-agent`, or a Mac App Store ID. |
 | `display_name` | Optional human-readable name (such as `"Screens 5"` for a `mas` package), or `null`. |
-| `status` | `installing`, `installed`, `updating`, `removing`, or `failed`. |
+| `status` | `installing`, `installed`, `updating`, `removing`, or `failed`. `observed` for a package that is not a Tool. |
 | `installed_version` | The last reported installed version, or `null`. For the agent Tool, this is the running version reported by the node. |
 | `available_version` | A newer version reported by the node's Tool Manager when an update is available, or `null` when up to date or not yet checked. |
 | `needs_quit` | `true` when updating this Tool requires closing a running macOS desktop app, otherwise `false`. |
@@ -42,6 +43,8 @@ curl "https://hub.example/api/v1/tools?node=web-1"
 | `owned` | `true` when Orbit installed or adopted the package on this node. |
 | `core` | `true` for the agent Tool, which cannot be removed or disabled. |
 | `pinned` | `true` when nightly and on-demand node maintenance skips this Tool. |
+| `managed` | `false` for a package that was only observed. Orbit never converges, updates or removes it until you [install](/api/tool/install) or [adopt](/api/tool/adopt) it, which keeps its ID. |
+| `observation` | What the node last said of the package, or `null` before the first scan: `observed_at`, and `installed` with the fields that [`tool:scan`](/api/tool/scan#response) describes. `installed` is empty when a complete scan no longer found a Tool's package. |
 | `created_at`, `updated_at` | Timestamps for the Tool record. |
 
 A Tool whose removal failed (`status: "failed"`, `failed_operation: "remove"`) stays listed until [`tool:remove`](/api/tool/remove) succeeds.
@@ -61,5 +64,5 @@ A Tool whose removal failed (`status: "failed"`, `failed_operation: "remove"`) s
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
-| `422` | `validation.failed` | `node` is missing, or the query has another parameter. See `error.details.query` for the validation message. |
+| `422` | `validation.failed` | `node` is missing, `observed` is not a boolean, or the query has another parameter. See `error.details.query` for the validation message. |
 | `500` | `internal` | Internal database error. |

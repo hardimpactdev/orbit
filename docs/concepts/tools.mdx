@@ -50,7 +50,7 @@ An apt repository record has its own `status`: `adding` while it is published, `
 | `composer`, `vp`, `brew` | read only on Linux; managed on macOS | | `/opt/orbit/composer`, `/opt/orbit/vite-plus`, `/home/linuxbrew/.linuxbrew` on Linux; native user managers on macOS |
 | `brew-cask`, `mas`, `bun`, `uv`, `cargo`, `pnpm`, `npm` | macOS packages | formula, cask, Mac App Store ID, or package name | native macOS tool managers |
 
-[`tool:scan`](/api/tool/scan) reads each manager's own state files (dpkg's status database, Composer's `installed.json`, Vite+ `bins/`, Homebrew's Cellar and Caskroom) on Linux and queries installed packages without hitting upstream registries on macOS.
+[`tool:scan`](/api/tool/scan) reads each manager's own state files (dpkg's status database, Composer's `installed.json`, Vite+ `bins/`, Homebrew's Cellar and Caskroom) on Linux and queries installed packages without hitting upstream registries on macOS. The Hub keeps what it finds, with its age, on one record for each node, manager and package. Node maintenance refreshes it before and after each pass. Being observed never makes a package a Tool: it stays `managed: false`, outside converge, maintenance and pins, until you install or adopt it.
 
 ## Live sync and offline behavior
 

@@ -108,6 +108,8 @@ fn view(t: &Tool) -> Value {
         "owned": t.owned,
         "core": t.is_core(),
         "pinned": t.pinned,
+        "managed": t.managed,
+        "observation": t.observation,
         "created_at": t.created_at,
         "updated_at": t.updated_at,
     })
@@ -586,9 +588,22 @@ fn id(raw: &str, what: &str) -> ApiResult<i64> {
         .ok_or_else(|| ApiError::validation(what, "must be a positive integer"))
 }
 
+/// The Tool a write names. A package that was only observed is none: install or adopt it first.
 async fn find_tool(raw: &str) -> ApiResult<Tool> {
+    let tool = find_record(raw).await?;
+    if !tool.managed {
+        return Err(ApiError::not_found(format!(
+            "{} {} on node {} is only observed; install or adopt it first",
+            tool.manager, tool.package, tool.node
+        )));
+    }
+    Ok(tool)
+}
+
+/// The Tool or the observed package a read names.
+async fn find_record(raw: &str) -> ApiResult<Tool> {
     let id = id(raw, "tool")?;
-    tdb::get(id)
+    tdb::get_any(id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("tool {id} not found")))
 }
@@ -639,15 +654,28 @@ struct NodeQuery {
 
 // ---- tools ----
 
-async fn list(query: Result<Query<NodeQuery>, QueryRejection>) -> ApiResult {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListQuery {
+    node: String,
+    /// Also the packages that were only observed.
+    #[serde(default)]
+    observed: bool,
+}
+
+async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     let Query(q) = query?;
     require_node(&q.node).await?;
-    let tools: Vec<Value> = tdb::list(&q.node).await?.iter().map(view).collect();
-    Ok(data(tools))
+    let tools = if q.observed {
+        tdb::list_all(&q.node).await?
+    } else {
+        tdb::list(&q.node).await?
+    };
+    Ok(data(tools.iter().map(view).collect::<Vec<_>>()))
 }
 
 async fn show(Path(raw): Path<String>) -> ApiResult {
-    let tool = find_tool(&raw).await?;
+    let tool = find_record(&raw).await?;
     let mut out = view(&tool);
     out["processes"] = json!(tdb::dependents(tool.id).await?);
     Ok(data(out))
@@ -1840,7 +1868,7 @@ async fn ask(state: &AppState, node: &str, kind: &str, failed: &'static str) -> 
     Ok(data(out))
 }
 
-/// tool:scan: each Tool Manager's installed packages on the node. Registers nothing.
+/// tool:scan: each Tool Manager's installed packages on the node. The Hub keeps the evidence; it makes nothing a Tool.
 async fn scan(
     state: Inject<AppState>,
     query: Result<Query<NodeQuery>, QueryRejection>,
@@ -1848,11 +1876,15 @@ async fn scan(
     let Query(q) = query?;
     check_node_eligible(&require_node(&q.node).await?)?;
     super::require_named_node_online(&state, &q.node, "node.unavailable").await?;
-    let scan = operations::call(&state, &q.node, &orbit_proto::rpc::ToolScan {})
+    // Before the node is asked, so a read that overlaps a later one never replaces it.
+    let observed_at = Utc::now();
+    let mut scan = operations::call(&state, &q.node, &orbit_proto::rpc::ToolScan {})
         .await
         .map_err(|m| ApiError::new(StatusCode::BAD_GATEWAY, "tool.scan_failed", m))?;
+    tdb::record_scan(&q.node, &mut scan.managers, observed_at).await?;
     let mut out = json!(scan);
     out["node"] = json!(q.node);
+    out["observed_at"] = json!(observed_at);
     Ok(data(out))
 }
 

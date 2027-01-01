@@ -1481,6 +1481,8 @@ mod tests {
             status: "installed".into(),
             installed_version: Some("v1".into()),
             previous_version: None,
+            managed: true,
+            observation: None,
             installed_at: None,
             delivery_attempts: 0,
             available_version: None,
