@@ -23,6 +23,21 @@ pub fn is_label(label: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"-_.:/@+[]".contains(&c))
 }
 
+/// Where the agent of a Linux node writes what it measures itself, for the `node_exporter` to show. The native one's package reads this
+/// folder by itself.
+pub const TEXTFILE_DIRECTORY: &str = "/var/lib/prometheus/node-exporter";
+
+/// The arguments of the `node_exporter` that runs in Docker, which sees the node under [`crate::docker::HOST_ROOT`].
+#[must_use]
+pub fn node_exporter_arguments(address: SocketAddrV4) -> Vec<String> {
+    let root = crate::docker::HOST_ROOT;
+    vec![
+        format!("--path.rootfs={root}"),
+        format!("--web.listen-address={address}"),
+        format!("--collector.textfile.directory={root}{TEXTFILE_DIRECTORY}"),
+    ]
+}
+
 /// The Prometheus job that scrapes the `node_exporter` of every node.
 pub const NODE_EXPORTER_JOB: &str = "node_exporter";
 /// The Prometheus job that scrapes the cAdvisor of every node.

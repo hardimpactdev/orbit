@@ -25,7 +25,8 @@ pub(super) fn testing_routes() -> Application {
         let known = Arc::clone(&known);
         let agent = Agent::new(move |kind, params| {
             let (runs, processes) = (rpc::kind::METRICS_RUNS, rpc::kind::METRICS_PROCESSES);
-            if ![KIND, runs, processes].contains(&kind) {
+            let databases = rpc::kind::METRICS_DATABASES;
+            if ![KIND, runs, processes, databases].contains(&kind) {
                 return Ok(json!({}));
             }
             if !known.load(Ordering::Relaxed) {
@@ -37,6 +38,9 @@ pub(super) fn testing_routes() -> Application {
             }
             if kind == processes {
                 return Ok(super::processes::told(params));
+            }
+            if kind == databases {
+                return Ok(super::databases::told(params));
             }
             let query: Query = serde_json::from_value(params.clone()).unwrap();
             Ok(serde_json::to_value(told(&query)).unwrap())

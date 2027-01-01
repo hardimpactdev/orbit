@@ -549,6 +549,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         vm_templates,
         running_vm_templates,
         vm_template_clis,
+        // An observation of its own. No view of the node shows it.
+        database_sizes: _,
         agent,
         boot_id: _,
         seq: _,
@@ -2398,6 +2400,7 @@ mod tests {
             remote_control_terminal: None,
             remote_control_terminal_digest: None,
             vm_templates: Vec::new(),
+            database_sizes: None,
             running_vm_templates: Vec::new(),
             vm_template_clis: None,
             lan_addresses: Vec::new(),

@@ -2004,3 +2004,57 @@ async fn a_new_owner_is_told_the_running_turn_and_its_own_answer_decides(_app: A
     assert_eq!(told(&events), ["a review_finished ACME-1042"]);
     assert!(events[0].wake);
 }
+
+#[laravel::test(app = app)]
+async fn sleeping_post_publish_attention_and_deferred_wake_summaries_guide_owner(
+    _app: Application,
+) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    running(task, 91).await;
+    sent(&fake).await;
+
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 91).await;
+
+    // Sleeping post_publish_attention with an automatic wake queued.
+    let mut auto_waking = gate("post_publish_attention", "passed");
+    auto_waking["wake"] = json!(true);
+    at_gate(task, auto_waking).await;
+    let events = sent(&fake).await;
+    assert_eq!(told(&events), ["a post_publish_attention ACME-1042"]);
+    assert_eq!(
+        events[0].task.summary.as_deref(),
+        Some(
+            "ACME-1042 needs attention on its pull request. Its task instance is asleep; Orbit is waking it and will notify you once awake if capacity defers the wake."
+        )
+    );
+
+    // Sleeping post_publish_attention with no automatic wake points directly to task:step.
+    let mut asleep_idle = gate("post_publish_attention", "passed");
+    asleep_idle["wake"] = json!(false);
+    at_gate(task, asleep_idle).await;
+    let events = sent(&fake).await;
+    assert_eq!(told(&events), ["a post_publish_attention ACME-1042"]);
+    assert_eq!(
+        events[0].task.summary.as_deref(),
+        Some(
+            "ACME-1042 needs attention on its pull request. Its task instance is asleep; submit task:step directly to record the next step and queue its wake."
+        )
+    );
+
+    // When a deferred or parked gate later wakes, the owner receives a waking follow-up once.
+    changed(workflow::gate::note_wake_waiting(task)).await;
+    run("UPDATE instances SET power = 'awake' WHERE id = ?1", 91).await;
+    workflow::gate::woken(task).await.unwrap();
+    let events = sent(&fake).await;
+    assert_eq!(told(&events), ["a post_publish_attention ACME-1042"]);
+    assert!(events[0].wake);
+    assert_eq!(
+        events[0].task.summary.as_deref(),
+        Some(
+            "ACME-1042 needs attention on its pull request. Its task instance is now awake and ready for task:step."
+        )
+    );
+    changed(workflow::changed(task)).await;
+    quiet(&sent(&fake).await);
+}

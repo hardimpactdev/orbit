@@ -26,8 +26,37 @@ use std::{sync::Arc, time::Duration};
 /// How long a task waits at a gate on an awake task instance before it parks by itself.
 pub(crate) const IDLE: Duration = Duration::from_mins(10);
 
+/// How long a task waits at `post_publish_attention` on an awake task instance before it parks by itself.
+pub(crate) const POST_PUBLISH_IDLE: Duration = Duration::from_mins(30);
+
 /// The longest `guidance` or `override_reason` of a step.
 const TEXT_MAX: usize = 16_000;
+
+/// Whether the task's owner should be told again when its sleeping task instance wakes at a gate.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WakeNotice {
+    /// No deferred wake, failed wake, or park has occurred for this gate.
+    #[default]
+    None,
+    /// A wake was deferred, failed, or the gate parked; tell the owner once the task instance wakes.
+    Pending,
+    /// The task instance woke after being deferred, failing, or parking at this timestamp.
+    Woken(DateTime<Utc>),
+}
+
+impl WakeNotice {
+    fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    fn woken_at(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Woken(at) => Some(*at),
+            Self::None | Self::Pending => None,
+        }
+    }
+}
 
 /// The step a manual task waits at, and what its caller decides on.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +68,9 @@ pub(super) struct Gate {
     /// The task instance still has to wake for this gate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     wake: bool,
+    /// Whether a deferred, failed, or parked gate should tell the owner once awake, and when it last did.
+    #[serde(default, skip_serializing_if = "WakeNotice::is_none")]
+    wake_notice: WakeNotice,
     /// The caller explicitly parked this gate via `task:park` to release its owner's slot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     parked_by_user: bool,
@@ -135,6 +167,7 @@ impl Gate {
             since: now,
             idle_since: now,
             wake: false,
+            wake_notice: WakeNotice::None,
             parked_by_user: false,
             detail: None,
             candidate,
@@ -214,6 +247,14 @@ impl Gate {
             return Ok(false);
         };
         Ok(review.objectives == super::carry::digest(objectives.unwrap_or_default())?)
+    }
+
+    /// How long this gate stays awake without activity before automatic idle parking.
+    fn idle_limit(&self) -> Duration {
+        match self.kind {
+            GateKind::PostPublishAttention => POST_PUBLISH_IDLE,
+            GateKind::ImplementFinished | GateKind::ReviewFinished => IDLE,
+        }
     }
 
     /// Whether the check of the objectives as they are now lets the commit go on.
@@ -393,6 +434,10 @@ pub(super) fn view(
 pub(crate) struct Paused {
     pub kind: GateKind,
     pub since: DateTime<Utc>,
+    /// Whether this gate still expects an initial automatic wake.
+    pub wake: bool,
+    /// When a deferred, failed, or parked task instance last woke at this gate.
+    pub woken_at: Option<DateTime<Utc>>,
     /// Whether its check lets the commit go on.
     pub check_clean: Option<bool>,
     /// Whether that check had no Project command to run.
@@ -489,6 +534,8 @@ pub(crate) async fn standing(task: i64) -> HostResult<Standing> {
             Box::new(Paused {
                 kind: gate.kind,
                 since: gate.since,
+                wake: gate.wake,
+                woken_at: gate.wake_notice.woken_at(),
                 check_clean: gate.check.as_ref().map(CheckOutcome::clean),
                 check_unconfigured: gate.check.as_ref().is_some_and(CheckOutcome::unconfigured),
                 approved: gate.review.as_ref().map(|review| review.approved),
@@ -539,6 +586,23 @@ pub(crate) async fn paused(task: i64) -> HostResult<bool> {
         .is_some_and(|workflow| workflow.gate.is_some()))
 }
 
+/// Whether `task` is paused at a manual gate with at least one callable `task:step` action.
+pub(crate) async fn step_available(task: &Row) -> HostResult<bool> {
+    if !task.mode.is_manual() || !tasks::status_of(task)?.active() || task.merged_at.is_some() {
+        return Ok(false);
+    }
+    let Some(workflow) = store::workflow(task.id).await? else {
+        return Ok(false);
+    };
+    let Some(gate) = workflow.gate else {
+        return Ok(false);
+    };
+    Ok(gate
+        .actions(task.objectives.as_deref())?
+        .into_iter()
+        .any(|action| action != Action::Implement || task.owner.is_some()))
+}
+
 /// The refusal of `task:start` at a gate, whatever step the gate holds. A wake that failed there is still retried by it.
 pub(crate) async fn refuse_start(task: &Row) -> HostResult<()> {
     if !wake::flagged(task) && paused(task.id).await? {
@@ -567,12 +631,16 @@ pub(crate) async fn parks(host: &dyn Host, task: i64, reason: ParkReason) -> Hos
         return Ok(false);
     };
     if let ParkReason::Idle(now) = reason {
-        let idle = workflow
+        let due = workflow
             .gate
             .as_ref()
             .filter(|gate| !gate.wake)
-            .and_then(|gate| (now - gate.idle_since).to_std().ok());
-        if idle.is_none_or(|idle| idle < IDLE) {
+            .is_some_and(|gate| {
+                (now - gate.idle_since)
+                    .to_std()
+                    .is_ok_and(|idle| idle >= gate.idle_limit())
+            });
+        if !due {
             return Ok(false);
         }
     }
@@ -606,25 +674,45 @@ pub(crate) async fn parks(host: &dyn Host, task: i64, reason: ParkReason) -> Hos
     })
 }
 
-/// The tasks whose gate has been idle for [`IDLE`] at `now`.
+/// The tasks whose gate has been idle for its limit ([`IDLE`], or [`POST_PUBLISH_IDLE`] at `post_publish_attention`) at `now`.
 pub(crate) async fn idle(now: DateTime<Utc>) -> HostResult<Vec<i64>> {
     let mut idle = Vec::new();
     for row in tasks_store::sql(
-        "SELECT w.task_id, json_extract(w.state, '$.gate.idle_since') FROM task_workflows w
+        "SELECT w.task_id, json_extract(w.state, '$.gate.idle_since'), json_extract(w.state, '$.gate.kind')
+         FROM task_workflows w
          JOIN tasks t ON t.id = w.task_id
-         WHERE t.ended_at IS NULL AND json_extract(w.state, '$.gate.idle_since') IS NOT NULL ORDER BY w.task_id",
+         WHERE t.ended_at IS NULL AND json_extract(w.state, '$.gate.idle_since') IS NOT NULL
+         ORDER BY w.task_id",
     )?
     .select()
     .await
     .map_err(crate::database_error)?
     {
         let since: String = row.try_get(1).map_err(crate::database_error)?;
+        let kind: Option<String> = row.try_get(2).map_err(crate::database_error)?;
+        let limit = if kind.as_deref() == Some(GateKind::PostPublishAttention.as_str()) {
+            POST_PUBLISH_IDLE
+        } else {
+            IDLE
+        };
         let since = tasks_store::parse_time(&since)?;
-        if (now - since).to_std().is_ok_and(|for_| for_ >= IDLE) {
+        if (now - since).to_std().is_ok_and(|for_| for_ >= limit) {
             idle.push(row.try_get(0).map_err(crate::database_error)?);
         }
     }
     Ok(idle)
+}
+
+/// Marks the current gate to tell the task's owner once its task instance wakes, in the caller's transaction.
+pub(crate) async fn note_wake_waiting(task: i64) -> HostResult<()> {
+    if let Some(mut workflow) = store::workflow(task).await?
+        && let Some(gate) = &mut workflow.gate
+        && !matches!(gate.wake_notice, WakeNotice::Pending)
+    {
+        gate.wake_notice = WakeNotice::Pending;
+        store::save(task, &workflow).await?;
+    }
+    Ok(())
 }
 
 /// Keep the gate and its held step, but stop asking for a wake in the caller's transaction.
@@ -633,6 +721,21 @@ pub(crate) async fn clear_wake(task: i64) -> HostResult<()> {
         && let Some(gate) = &mut workflow.gate
     {
         gate.wake = false;
+        gate.wake_notice = WakeNotice::Pending;
+        store::save(task, &workflow).await?;
+    }
+    Ok(())
+}
+
+/// The task instance is awake for the gate now: its idle time starts again, in the caller's transaction.
+pub(crate) async fn touch_in_tx(task: i64) -> HostResult<()> {
+    if let Some(mut workflow) = store::workflow(task).await?
+        && let Some(gate) = &mut workflow.gate
+    {
+        gate.idle_since = Utc::now();
+        gate.wake = false;
+        gate.wake_notice = WakeNotice::None;
+        gate.parked_by_user = false;
         store::save(task, &workflow).await?;
     }
     Ok(())
@@ -640,25 +743,37 @@ pub(crate) async fn clear_wake(task: i64) -> HostResult<()> {
 
 /// The task instance is awake for the gate now: its idle time starts again.
 pub(crate) async fn touch(task: i64) -> HostResult<()> {
-    tasks::transaction(async {
-        if let Some(mut workflow) = store::workflow(task).await?
-            && let Some(gate) = &mut workflow.gate
-        {
-            gate.idle_since = Utc::now();
-            gate.wake = false;
-            gate.parked_by_user = false;
-            store::save(task, &workflow).await?;
-        }
-        Ok(())
-    })
-    .await
+    tasks::transaction(touch_in_tx(task)).await
 }
 
-/// Refresh a gate after a wake without replacing its pending decision with an instance notification.
+/// Refresh a gate after a wake in the caller's transaction without announcing it yet.
+/// When a wake was deferred, failed, or parked, record the wake timestamp so the caller's
+/// `workflow::changed` delivers a wake-ready follow-up once attention and wake flags settle.
+pub(crate) async fn record_woken(task: i64) -> HostResult<()> {
+    if let Some(mut workflow) = store::workflow(task).await?
+        && let Some(gate) = &mut workflow.gate
+    {
+        let now = Utc::now();
+        gate.idle_since = now;
+        gate.wake = false;
+        gate.parked_by_user = false;
+        if matches!(gate.wake_notice, WakeNotice::Pending) {
+            gate.wake_notice = WakeNotice::Woken(now);
+        }
+        store::save(task, &workflow).await?;
+    }
+    Ok(())
+}
+
+/// Refresh a gate after a wake and observe deliveries in one transaction.
+#[cfg(test)]
 pub(crate) async fn woken(task: i64) -> HostResult<()> {
     Box::pin(tasks::transaction(async {
-        touch(task).await?;
-        if paused(task).await? {
+        if store::workflow(task)
+            .await?
+            .is_some_and(|workflow| workflow.gate.is_some())
+        {
+            record_woken(task).await?;
             crate::deliveries::observe(task).await?;
         }
         Ok(())

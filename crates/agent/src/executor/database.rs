@@ -40,6 +40,15 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
     )
 }
 
+pub fn server_restart(ctx: &Context, params: &Value) -> Result<Value, String> {
+    orbit_agent_database::server_restart(
+        &settings(ctx),
+        params,
+        || access::bridge_gateway(&ctx.roles),
+        |slug, listener| set_lan(ctx, slug, listener),
+    )
+}
+
 pub fn server_destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
     orbit_agent_database::server_destroy(&settings(ctx), params, |slug| {
         set_lan(ctx, slug, None).map(drop)

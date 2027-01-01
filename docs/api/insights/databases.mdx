@@ -1,0 +1,250 @@
+---
+title: "insights:databases"
+sidebarTitle: "insights:databases"
+openapi: "/openapi.json GET /api/v1/insights/databases"
+description: "Read how full the database servers were with connections and how many queries were slow, over time, by server and by database."
+---
+
+Reads how full your [database servers](/concepts/databases) were with connections in a period and how many queries were slow, next to the period before. Below that it names the databases behind the slow queries. [`database:list`](/api/database/list) has the size of each database.
+
+```bash
+curl -s "$HUB/api/v1/insights/databases?period=24h"
+```
+
+This caller reaches one PostgreSQL server with two databases, and one Valkey server.
+
+```json
+{
+  "data": {
+    "period": "24h",
+    "scope": "granted",
+    "start": "2026-12-29T11:00:00Z",
+    "end": "2026-12-30T10:42:05Z",
+    "step_seconds": 3600,
+    "buckets": 24,
+    "last_partial": true,
+    "previous": {"start": "2026-12-28T11:00:00Z", "end": "2026-12-29T10:42:05Z"},
+    "sources": {"metrics": {"status": "partial", "reason": null, "observed_at": "2026-12-30T10:41:48Z"}},
+    "slow_seconds": 1,
+    "series": [
+      {
+        "metric": "slow_queries",
+        "group": "total",
+        "estimated": true,
+        "current": {
+          "values": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 4.0,
+          "coverage": "incomplete",
+          "reasons": ["missed_scrapes"],
+          "incomplete": [{"first": 8, "last": 8, "coverage": "incomplete", "reasons": ["missed_scrapes"]}]
+        },
+        "previous": {
+          "values": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 2.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 2.1762, "ratio": 1.0881}
+      }
+    ],
+    "servers": {
+      "found": [
+        {
+          "ref": {"type": "database_server", "id": 3},
+          "name": "main",
+          "driver": "pgsql",
+          "target": {"type": "node", "id": "5f0c2f3e-6d5b-4a55-9b52-0c7d5c1f7a10"},
+          "place": "database-1",
+          "path": null,
+          "connections": {
+            "metric": "database_connections",
+            "group": "used",
+            "estimated": true,
+            "current": {
+              "values": [0.22, 0.22, 0.21, 0.21, 0.2, 0.2, 0.2, 0.21, 0.24, 0.31, 0.38, 0.42, 0.44, 0.43, 0.46, 0.58, 0.49, 0.41, 0.33, 0.28, 0.25, 0.24, 0.23, 0.23],
+              "value": 0.3089,
+              "coverage": "incomplete",
+              "reasons": ["missed_scrapes"],
+              "incomplete": [{"first": 8, "last": 8, "coverage": "incomplete", "reasons": ["missed_scrapes"]}]
+            },
+            "previous": {
+              "values": [0.21, 0.21, 0.2, 0.2, 0.2, 0.2, 0.2, 0.21, 0.23, 0.3, 0.36, 0.4, 0.41, 0.41, 0.42, 0.43, 0.41, 0.37, 0.3, 0.26, 0.24, 0.23, 0.22, 0.22],
+              "value": 0.2858,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 0.0261, "ratio": 0.0914}
+          },
+          "highest": {"value": 0.93, "at": "2026-12-30T02:17:00Z"},
+          "limit": 100,
+          "slow_queries": {
+            "current": {"value": 3.0, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
+            "previous": {"value": 1.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 2.1322, "ratio": 2.1322}
+          }
+        },
+        {
+          "ref": {"type": "database_server", "id": 4},
+          "name": "cache",
+          "driver": "redis",
+          "target": {"type": "node", "id": "5f0c2f3e-6d5b-4a55-9b52-0c7d5c1f7a10"},
+          "place": "database-1",
+          "path": null,
+          "connections": {
+            "metric": "database_connections",
+            "group": "used",
+            "estimated": true,
+            "current": {
+              "values": [0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012],
+              "value": 0.0012,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "previous": {
+              "values": [0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012, 0.0012],
+              "value": 0.0012,
+              "coverage": "complete",
+              "reasons": [],
+              "incomplete": []
+            },
+            "change": {"difference": 0.0, "ratio": 0.0}
+          },
+          "highest": {"value": 0.0019, "at": "2026-12-30T02:18:00Z"},
+          "limit": 10000,
+          "slow_queries": {
+            "current": {"value": 1.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 1.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 0.0, "ratio": 0.0}
+          }
+        }
+      ],
+      "more": false,
+      "reasons": []
+    },
+    "databases": {
+      "found": [
+        {
+          "ref": {"type": "database", "id": 12},
+          "name": "shop",
+          "driver": "pgsql",
+          "target": {"type": "database_server", "id": 3},
+          "place": "main",
+          "path": null,
+          "slow_queries": {
+            "current": {"value": 3.0, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
+            "previous": {"value": 1.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 2.1322, "ratio": 2.1322}
+          }
+        },
+        {
+          "ref": {"type": "database", "id": 15},
+          "name": "blog",
+          "driver": "pgsql",
+          "target": {"type": "database_server", "id": 3},
+          "place": "main",
+          "path": null,
+          "slow_queries": {
+            "current": {"value": 0.0, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
+            "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 0.0, "ratio": null}
+          }
+        },
+        {
+          "ref": {"type": "database", "id": 13},
+          "name": "shop-cache",
+          "driver": "redis",
+          "target": {"type": "database_server", "id": 4},
+          "place": "cache",
+          "path": null,
+          "slow_queries": {
+            "current": {"value": null, "coverage": "gap", "reasons": ["not_told"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["not_told"]},
+            "change": null
+          }
+        }
+      ],
+      "more": false,
+      "reasons": []
+    }
+  }
+}
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)). A caller without access to any node gets `403`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `insights-databases`.
+- **Scope**: With Hub access it is the `fleet`. For any other caller it is `granted`: the database servers on its own node and on the nodes it has a grant to, with every database on them. The Hub decides this before anything is counted, so `series`, `servers`, `databases` and `more` speak of no other one.
+- **Time**: `start`, `end`, `previous` and the buckets are those of [`insights:dashboard`](/api/insights/dashboard#behavior).
+- **Execution**: Reads only. The Hub asks the Metrics node one question, and the node makes the same number of queries for any number of databases. No database server is asked for this read.
+
+## How it is measured
+
+Once a minute the `orbit-agent` of each machine asks the managed database servers that run on it, each over one connection and for a few seconds at most. It asks nothing of a server that is stopped, and never starts, restarts or changes one. A server that takes too long, or on which every slot for an ordinary client is taken, is asked nothing more. It is a gap in that minute, and is asked again in the next.
+
+| Server | Connections | Slow queries |
+| --- | --- | --- |
+| PostgreSQL | Client connections, of `max_connections`. It is full when only the slots kept for administrators are left. | By database, from the extension `pg_stat_statements`. Only a server that has it loaded tells them. |
+| MySQL | `Threads_connected`, of `max_connections`. | From the statement histograms of the Performance Schema, also of queries that failed. By database, except for prepared statements. |
+| Valkey | `connected_clients`, of `maxclients`. | For the server only, from its slow log. |
+
+The agent's own connection is not counted. A query is slow when it took `slow_seconds` or longer.
+
+- PostgreSQL keeps sums for each statement, and no list of its runs. A statement that ran once or twice within the minute is counted exactly. When it ran more often, the smallest number of slow runs counts that the sums allow: it is never too high, and can be too low when slow runs are among many quick ones of the same statement. A query that failed or was cancelled is in no sum.
+- MySQL does not say in which database a client executed a prepared statement, as Laravel and others do. The server has these queries, and every database keeps those that are known to be its own. In an hour with such a prepared statement the databases of that server are `not_told`: one with slow queries of its own keeps its number, which can be too low, and one without any has no number for that hour. Other hours are not affected.
+- A Valkey slow log that is off, or that only takes commands above one second, tells nothing. Neither does one that overflowed within the minute.
+- A query counts when it ended, and appears up to two minutes later.
+
+Every PostgreSQL server that Orbit creates has `pg_stat_statements`. One that was there before gets it when you restart it with [`database:server:restart`](/api/database/server-restart).
+
+No text of a query and no name of a login or a database user leaves the server.
+
+## Numbers
+
+| Field | Meaning |
+| --- | --- |
+| `slow_seconds` | From how many seconds on a query is slow. |
+| `series` | `slow_queries` in the group `total`, over all servers of the scope. It has the queries in databases that Orbit does not record too, so `databases` need not add up to it. A caller who reaches no server gets none. |
+| `servers.found` | At most 50 servers: those that were fullest in the current window first. One that was not measured is last. |
+| `servers.found[].connections` | `database_connections` in the group `used`: the mean share of the limit that was in use, from `0` to `1`. |
+| `highest`, `limit` | The highest share of one minute in the current window and when that was, and the newest limit in connections. `null` when nothing was measured. |
+| `databases.found` | At most 50 databases: those with most slow queries in the current window first, then the older ones. One without a slow query is there with `0`, and one that was not measured is last with `null`. |
+| `ref`, `name` | The server or database and its slug. |
+| `target`, `place` | The node of the server and its name, or the server of the database and its slug. |
+| `path` | Its own read, which needs Hub access and is `null` without it. |
+| `more` | Whether the caller reaches others. The sums in `series` have those too. |
+| `reasons` of a list | Why its numbers could not be read. The other numbers stay. |
+| `change` | Compares as on the [Dashboard](/api/insights/dashboard#numbers), by the complete hours, when these are at least 95% of both windows. In `series`, a server that told nothing in either window does not prevent a comparison. |
+
+## What is not known
+
+What was not measured is `null`, never `0`. `coverage` says how much of a span a number covers, `reasons` why it is not all, and `incomplete` in which buckets. An hour with up to five missing minutes still counts as complete. With more it keeps the number of what was measured, and says that it is `incomplete`.
+
+| Reason | Meaning |
+| --- | --- |
+| `absent` | The machine was scraped, and has no measurement: the server was stopped, full or too slow, or it was not there yet. |
+| `missed_scrapes` | Prometheus lacks scrapes of the machine. |
+| `not_told` | The server was measured and does not tell this: PostgreSQL without `pg_stat_statements`, Valkey by database, and MySQL by database in an hour with a slow prepared statement. |
+| `unknown_start` | The counter already stood above zero when it was first seen, such as after an outage of more than an hour. What it had then is in no number. |
+| `reset` | The machine lost its counts and began at zero. |
+| `pending` | The hour began, or the server or database was added, less than five minutes ago. |
+| `timed_out`, `too_large`, `unavailable` | These numbers could not be read. The others stay. |
+
+`sources.metrics` has the state of the whole answer, as on the [Dashboard](/api/insights/dashboard#what-is-not-known). It is `unavailable` with a reason when Metrics is off, not set up or does not answer. That includes a Metrics node whose `orbit-agent` is older than this read: update the agent there. A server on a machine with an older agent is a gap.
+
+The numbers begin with the release that brought them, and Prometheus keeps 32 days. So `30d` has hardly any previous window to compare with. Databases that Orbit only knows by their address are not measured. After the Hub's database was restored from a backup, a new server or database can get an ID that was used since that backup, with the numbers of that time.
+
+## Flow
+
+<div className="flow-at" data-chart="insights/databases"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or no access to any node. |
+| `422` | `validation.failed` | `period` is missing or is not `24h`, `7d` or `30d`, or there is another parameter. |
+| `500` | `internal` | Internal database error. |

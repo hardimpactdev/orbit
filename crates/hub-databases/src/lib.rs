@@ -12,6 +12,7 @@
 )]
 
 pub mod api;
+pub mod measured;
 pub mod operations;
 pub use orbit_hub_core::{
     AppState, access, bootstrap, bulk, bus, converge, db, extensions, firewall, lan, locks, logs,

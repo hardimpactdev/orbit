@@ -179,6 +179,7 @@ impl MacContext {
             remote_control_terminal: terminal.status,
             remote_control_terminal_digest: terminal.digest,
             vm_templates,
+            database_sizes: None,
             running_vm_templates,
             vm_template_clis,
             lan_addresses: lan_peers::current_lan_addresses(),
@@ -318,6 +319,7 @@ impl MacContext {
             remote_control_terminal: terminal.status,
             remote_control_terminal_digest: terminal.digest,
             vm_templates: Vec::new(),
+            database_sizes: None,
             running_vm_templates: Vec::new(),
             // Not read yet, which must not look like a Mac that holds no template.
             vm_template_clis: None,

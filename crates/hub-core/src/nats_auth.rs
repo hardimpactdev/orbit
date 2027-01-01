@@ -247,6 +247,7 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
         orbit_proto::conn::inventory_subject(prefix, node),
         orbit_proto::instance_inventory::subject(prefix, node),
         orbit_proto::firewall::confirm::subject(prefix, node),
+        orbit_proto::database_servers::subject(prefix, node),
         orbit_proto::managed::subject(prefix, node),
         subject::log_stream(prefix, node, ">"),
     ];
@@ -2435,7 +2436,7 @@ mod unit_tests {
     fn a_node_asks_for_its_inventory_and_firewall_only_on_its_own_subjects() {
         for websocket in [false, true] {
             let (publish, subscribe) = node_permissions("alt", "mac", websocket);
-            for endpoint in ["instance_inventory", "firewall_confirm"] {
+            for endpoint in ["instance_inventory", "firewall_confirm", "database_servers"] {
                 let asks = |s: &&String| s.ends_with(&format!(".{endpoint}"));
                 assert_eq!(
                     publish.iter().filter(asks).collect::<Vec<_>>(),

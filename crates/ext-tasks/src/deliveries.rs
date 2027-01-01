@@ -89,7 +89,7 @@ pub(crate) fn observe(task: i64) -> BoxFuture<'static, HostResult<()>> {
                 .filter(|owner| Some(owner) != row.owner.as_ref());
             Box::pin(tell(&row, before)).await?;
             for owner in [earlier.as_ref(), row.owner.as_ref()].into_iter().flatten() {
-                observe_others(owner, task).await?;
+                Box::pin(observe_others(owner, task)).await?;
             }
             Ok(())
         })

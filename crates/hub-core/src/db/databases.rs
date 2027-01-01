@@ -2,6 +2,9 @@
 //!
 //! Passwords are stored for the Instance work that writes them into an Instance's `.env`;
 //! no view serializes them.
+//!
+//! A new server or database gets an ID after every one that there ever was. What the nodes measured is kept by these IDs, also of a
+//! deleted one, and is never another's.
 
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
@@ -166,8 +169,9 @@ pub async fn upsert_server_in_tx(
     if let Some(owner) = port_owner(node, port).await? {
         return Ok(Err(ServerTaken::Port(owner)));
     }
-    let id = sql("INSERT INTO database_servers (slug, driver, node, tag, port, status, created_at, updated_at)
-         VALUES (?1, ?2, (SELECT id FROM nodes WHERE name = ?3), ?4, ?5, 'pending', ?6, ?6) RETURNING id")?
+    let id = sql("INSERT INTO database_servers (id, slug, driver, node, tag, port, status, created_at, updated_at)
+         VALUES ((SELECT 1 + MAX((SELECT COALESCE(MAX(id), 0) FROM database_servers), (SELECT server FROM database_ids))),
+             ?1, ?2, (SELECT id FROM nodes WHERE name = ?3), ?4, ?5, 'pending', ?6, ?6) RETURNING id")?
         .bind(slug)
         .bind(driver)
         .bind(node)
@@ -622,9 +626,10 @@ pub async fn insert_database_with_pool_in_tx(
         return Ok(Err(DatabaseTaken::Name));
     }
     let id = sql("INSERT INTO database_connections
-            (slug, driver, server_id, owner_instance_id, database, locale, username, password,
+            (id, slug, driver, server_id, owner_instance_id, database, locale, username, password,
              status, created_at, updated_at, acl_rules, test_database, test_processes)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9, ?10, ?11, ?12)
+         VALUES ((SELECT 1 + MAX((SELECT COALESCE(MAX(id), 0) FROM database_connections), (SELECT connection FROM database_ids))),
+             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9, ?10, ?11, ?12)
          RETURNING id")?
     .bind(d.slug)
     .bind(d.driver)
@@ -685,9 +690,10 @@ pub async fn insert_registered_database(
             return Ok(Err(DatabaseTaken::Name));
         }
         let id = sql("INSERT INTO database_connections
-                (slug, driver, server_id, owner_instance_id, database, locale, username, password,
+                (id, slug, driver, server_id, owner_instance_id, database, locale, username, password,
                  status, created_at, updated_at, acl_rules, test_database, test_processes)
-             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, 'active', ?8, ?8, NULL, NULL, NULL)
+             VALUES ((SELECT 1 + MAX((SELECT COALESCE(MAX(id), 0) FROM database_connections), (SELECT connection FROM database_ids))),
+                 ?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, 'active', ?8, ?8, NULL, NULL, NULL)
              RETURNING id")?
         .bind(d.slug)
         .bind(d.driver)
@@ -796,14 +802,37 @@ pub async fn list_databases(
     after: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Database>> {
+    list_reached_databases(server_id, None, after, limit).await
+}
+
+/// The server called `slug`, by its ID, when it is on one of `nodes`. Without any it may be on every one.
+pub async fn reached_server(slug: &str, nodes: Option<&[uuid::Uuid]>) -> Result<Option<i64>> {
+    sql("SELECT id FROM database_servers WHERE slug = ?1
+         AND (?2 IS NULL OR node IN (SELECT value FROM json_each(?2)))")?
+    .bind(slug)
+    .bind(nodes.map(|nodes| serde_json::json!(nodes).to_string()))
+    .scalar()
+    .await
+}
+
+/// As [`list_databases`], of those whose server is on one of `nodes`. Without any it may be on every one.
+pub async fn list_reached_databases(
+    server_id: Option<i64>,
+    nodes: Option<&[uuid::Uuid]>,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Database>> {
     sql(
         "SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at, acl_rules, test_database, test_processes
          FROM database_connections
-         WHERE (?1 IS NULL OR server_id = ?1) AND (?2 IS NULL OR slug > ?2) ORDER BY slug LIMIT ?3",
+         WHERE (?1 IS NULL OR server_id = ?1) AND (?2 IS NULL OR slug > ?2)
+           AND (?4 IS NULL OR server_id IN (SELECT id FROM database_servers WHERE node IN (SELECT value FROM json_each(?4))))
+         ORDER BY slug LIMIT ?3",
     )?
     .bind(server_id)
     .bind(after)
     .bind(limit as i64)
+    .bind(nodes.map(|nodes| serde_json::json!(nodes).to_string()))
     .select()
     .await?
     .iter()

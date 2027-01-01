@@ -1,7 +1,8 @@
 //! Admits one round per Project per UTC week and closes it from committed Tasks state.
 //!
 //! A round starts only from findings that the advisory feeds of now prove: the last observation succeeded, and the Metrics node
-//! still has the same copies that it was made with, all of them current.
+//! still has the same copies that it was made with, all of them current. The last read of the source confirmed
+//! the observed commit, and no push left it behind since.
 
 use std::collections::BTreeMap;
 
@@ -80,6 +81,7 @@ async fn admit(
          SELECT slot.week, o.commit_sha, o.pending_updates, o.pending_advisories, o.evidence
          FROM slot, task_project_observations o
          JOIN task_project_settings s ON s.project_id = o.project_id
+         JOIN task_project_sources p ON p.project_id = o.project_id AND p.read_commit = o.commit_sha
          WHERE o.project_id = ?1 AND o.evidence IS NOT NULL AND s.maintenance = 'on'
            AND o.repository = ?2 COLLATE NOCASE AND (?3 IS NULL OR o.branch = ?3)
            AND NOT EXISTS (
@@ -97,8 +99,11 @@ async fn admit(
 
     let week: String = row.try_get(0).map_err(database_error)?;
     let commit: String = row.try_get(1).map_err(database_error)?;
-    let updates = decode(&row.try_get::<String>(2).map_err(database_error)?)?;
-    let advisories = decode(&row.try_get::<String>(3).map_err(database_error)?)?;
+    let mut updates: Vec<Update> = decode(&row.try_get::<String>(2).map_err(database_error)?)?;
+    let mut advisories: Vec<Advisory> = decode(&row.try_get::<String>(3).map_err(database_error)?)?;
+    // Nobody knows whether these still hold.
+    updates.retain(|update| !update.package.unverified);
+    advisories.retain(|advisory| !advisory.package.unverified);
     let evidence: Revisions = decode(&row.try_get::<String>(4).map_err(database_error)?)?;
     if !evidence
         .iter()

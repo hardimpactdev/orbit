@@ -205,7 +205,9 @@ pub fn action_timeout(kind: &str) -> Duration {
         action::INSTANCE_CONNECTION_ENVIRONMENT
         | action::INSTANCE_SYNC_ENVIRONMENT
         | action::INSTANCE_MAILPIT_SETUP => ATTACH_ACTION_TIMEOUT,
-        action::DATABASE_SERVER_CREATE => DATABASE_SERVER_ACTION_TIMEOUT,
+        action::DATABASE_SERVER_CREATE | action::DATABASE_SERVER_RESTART => {
+            DATABASE_SERVER_ACTION_TIMEOUT
+        }
         action::DATABASE_WRITE => DATABASE_SQL_ACTION_TIMEOUT,
         action::DATABASE_IMPORT => DATABASE_IMPORT_ACTION_TIMEOUT,
         action::DATABASE_USER_CREATE => DATABASE_USER_ACTION_TIMEOUT,
@@ -260,6 +262,7 @@ pub fn call_timeout(kind: &str) -> Duration {
         rpc::kind::METRICS_DASHBOARD
         | rpc::kind::METRICS_ROUTES
         | rpc::kind::METRICS_RUNS
+        | rpc::kind::METRICS_DATABASES
         | rpc::kind::METRICS_PROCESSES => orbit_proto::dashboard::BUDGET + Duration::from_secs(5),
         rpc::kind::METRICS_TASK_FACTS
         | rpc::kind::METRICS_TASK_REPORT
@@ -752,6 +755,7 @@ pub fn node_ownership(op: &Operation) -> Option<(crate::locks::Mode, Vec<String>
         | kinds::databases::IMPORT
         | kinds::databases::SERVER_CREATE
         | kinds::databases::SERVER_DESTROY
+        | kinds::databases::SERVER_RESTART
         | kinds::databases::CREATE
         | kinds::databases::REGISTER
         | kinds::databases::DESTROY
@@ -2078,6 +2082,7 @@ pub(crate) mod tests {
             action::INSTANCE_DESTROY,
             action::PROCESS_CREATE,
             action::DATABASE_SERVER_CREATE,
+            action::DATABASE_SERVER_RESTART,
             action::DATABASE_SERVER_DESTROY,
         ] {
             assert!(budget(kind) >= confirm::TURN + ACTION_TIMEOUT, "{kind}");

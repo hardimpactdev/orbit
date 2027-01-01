@@ -14,7 +14,8 @@ use orbit_extension::{
     task_groups::TaskEnd,
 };
 use orbit_hub_operations::task::{
-    HubTaskState, TaskAction, TaskConnServer, TaskObjective, TaskPower, TaskSetup,
+    HubTaskState, TaskAction, TaskConnServer, TaskInstanceState, TaskObjective, TaskPower,
+    TaskSetup,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -520,6 +521,27 @@ fn hub_state(
         && admitted(lifecycle::StartAdmission::Start)
     {
         hub.available_actions.push(TaskAction::Start);
+    }
+    if task.mode.is_manual()
+        && status.active()
+        && task.merged_at.is_none()
+        && matches!(
+            observed.state,
+            TaskInstanceState::Awake | TaskInstanceState::Asleep
+        )
+        && data.gate.as_ref().is_some_and(|gate| {
+            gate.get("actions")
+                .and_then(Value::as_array)
+                .is_some_and(|actions| {
+                    actions.iter().any(|action| {
+                        action
+                            .as_str()
+                            .is_some_and(|name| name != "implement" || task.owner.is_some())
+                    })
+                })
+        })
+    {
+        hub.available_actions.push(TaskAction::Step);
     }
     // Complete may confirm a publication on GitHub. The read never asks GitHub itself.
     if End::Complete.check(task).is_ok() && (task.merged_at.is_some() || data.card.pull.is_some()) {

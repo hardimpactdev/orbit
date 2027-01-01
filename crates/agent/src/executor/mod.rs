@@ -238,6 +238,9 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::DATABASE_SERVER_CREATE => {
             database::server_create(ctx, &req.params).map_err(ActionError::from)
         }
+        action::DATABASE_SERVER_RESTART => {
+            database::server_restart(ctx, &req.params).map_err(ActionError::from)
+        }
         action::DATABASE_CREATE => {
             orbit_agent_database::create(&database::settings(ctx), &req.params)
         }

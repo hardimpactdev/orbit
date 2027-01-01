@@ -197,6 +197,7 @@ export const catalog: Record<Topology, Proof[]> = {
         "database/server-list",
         "database/server-show",
         "database/server-update",
+        "database/server-restart",
         "database/server-destroy",
         "database/create",
         "database/list",

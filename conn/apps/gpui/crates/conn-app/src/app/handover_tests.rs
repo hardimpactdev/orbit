@@ -1492,7 +1492,8 @@ mod windows {
                 "not yet its own"
             );
             // The outgoing app is slow to exit: what is typed until then is kept, too.
-            let exiting = handover::hold_lock(&world.channel, handover::OUTGOING_LOCK).ok();
+            let exiting = handover::hold_lock(&world.channel, handover::OUTGOING_LOCK)
+                .expect("the outgoing app's lock");
             new.commit(&world.channel);
             assert!(handover::outgoing_alive() && !handover::waiting());
             assert_eq!(
@@ -1508,7 +1509,7 @@ mod windows {
                 [(21, 1), (21, 2), (21, 3)],
                 "as it comes, though the outgoing app is still there"
             );
-            drop(exiting);
+            handover::release_lock(exiting);
             new.wait(Duration::from_millis(100));
             assert!(!handover::outgoing_alive());
             assert_eq!(browser.applied.lock().expect("applied").len(), 3, "once");
@@ -1857,7 +1858,8 @@ mod windows {
             new.observe(&Arc::default());
             new.reveal(&go, &world.channel);
             let (window, view) = new.window(&edited);
-            let exiting = handover::hold_lock(&world.channel, handover::OUTGOING_LOCK).ok();
+            let exiting = handover::hold_lock(&world.channel, handover::OUTGOING_LOCK)
+                .expect("the outgoing app's lock");
             new.commit(&world.channel);
             assert!(handover::outgoing_alive(), "it is slow to exit");
             new.cx
@@ -1877,7 +1879,7 @@ mod windows {
                 })
                 .expect("its window");
             new.wait(Duration::from_millis(50));
-            drop(exiting);
+            handover::release_lock(exiting);
             new.wait(Duration::from_millis(100));
             assert!(!handover::outgoing_alive());
             new.draw();
@@ -2919,7 +2921,7 @@ pub(super) mod prewarm {
 
         // A guest that exited (its lock is free).
         let (_, guest) = live_warm(cx, &app, temp.path(), "c4", B, true);
-        drop(guest);
+        handover::release_lock(guest);
         click(cx, window, &app);
         assert_eq!(retired(cx, &app)[3], RetireReason::Stale);
         assert_eq!(consumed(cx, &app), 0);

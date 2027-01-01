@@ -497,6 +497,7 @@ fn a_hidden_panel_offers_nothing_and_keeps_an_explicit_ceremony(cx: &mut TestApp
     let (_window, _app, page) = open_page(cx);
     let token = token(cx, &page);
     start(cx, &page, &token, "r-1", HANG);
+    vault_runs(cx, &page, 1, 1);
     with_page(cx, &page, |panel, cx| panel.set_visible(false, cx));
     assert!(waiting(cx, &page));
     abort(cx, &page, &token, "r-1");

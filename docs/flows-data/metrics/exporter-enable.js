@@ -113,6 +113,7 @@
       "  else docker",
       "    Note over G: Open both exporter ports<br/>to Prometheus and the Hub",
       "    %%> A node with strict access has to confirm the firewall revision that opens them, otherwise the Operation fails with `firewall.path_not_open`. A first enrollment is recorded as disabled until both Processes run, so a failure leaves neither port open. An exporter that worked before keeps its record and its ports.",
+      "    %%> The node_exporter also reads `/var/lib/prometheus/node-exporter` of the node, where its agent writes what it measures itself, such as the database servers. One that runs with other arguments is updated in place, here and when its node converges.",
       "    G->>N: Converge node_exporter (port 19100) and cAdvisor (port 19102) Processes on Linux",
       "    N->>D: Keep active running node_exporter or recreate if missing, stopped, or failed",
       "    N->>D: Reconcile cAdvisor using the same spec check, in-place process.update, rollback, or create flow",

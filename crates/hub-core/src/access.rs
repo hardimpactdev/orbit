@@ -654,6 +654,8 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         "insights/routes" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
         // And the read of the runs of schedules, which holds only the schedules that the caller reaches.
         "insights/schedules" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
+        // And the read of the database servers, which holds only those on the nodes that the caller reaches.
+        "insights/databases" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
         // And the read of Processes over time, which holds only the Processes that the caller reaches.
         "insights/processes" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
         // And the read of pull requests over time, which holds only the repositories of the Projects that the caller reaches.
@@ -923,6 +925,16 @@ pub async fn reached_schedules(
 ) -> db::Result<(bool, Vec<adb::Scheduled>)> {
     let fleet = admit(state, caller, &Scope::Hub).await?.is_ok();
     Ok((fleet, adb::schedules(caller.node_id, fleet).await?))
+}
+
+/// The measured database servers that `caller` may read, the databases on them, and whether these are all ([`adb::database_servers`]).
+pub async fn reached_databases(
+    state: &AppState,
+    caller: &Caller,
+) -> db::Result<(bool, Vec<adb::DatabaseServer>, Vec<adb::ServedDatabase>)> {
+    let fleet = admit(state, caller, &Scope::Hub).await?.is_ok();
+    let (servers, databases) = adb::database_servers(caller.node_id, fleet).await?;
+    Ok((fleet, servers, databases))
 }
 
 /// The Processes that `caller` may read, as a list of them has, and whether that is all of them ([`adb::processes`]).
