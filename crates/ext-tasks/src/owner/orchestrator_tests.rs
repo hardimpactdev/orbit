@@ -383,7 +383,8 @@ async fn busy_owner_bound_with_pending_spawn_row_parks_instead_of_cloning(_app: 
     assert_parked(id, UNAVAILABLE).await;
     assert!(pending(id).await.is_some());
 
-    // Simulate a busy owner binding after admission (with the persisted spawn row still present).
+    // Simulate a busy owner binding after admission (with the persisted spawn row still present),
+    // then run the same admitted attempt through `ensure_owner` before cloning.
     let attempt = store::claim_attempt(id).await.unwrap().unwrap();
     tasks::update(id, &json!({"owner": thread("busy")}))
         .await
@@ -391,8 +392,10 @@ async fn busy_owner_bound_with_pending_spawn_row_parks_instead_of_cloning(_app: 
     let task = tasks::find(id).await.unwrap();
     assert!(task.owner.is_some());
     assert!(store::fence(id, &attempt).await.unwrap());
-    lifecycle::resume_task(fake.host(), id, lifecycle::Claim::Wait).await;
-    settled(&fake).await;
+    let wait = lifecycle::ensure_owner_for_test(&fake.host(), &task, &attempt)
+        .await
+        .unwrap();
+    assert_eq!(wait, Some(BUSY));
     assert_eq!(waits(id).await, BUSY);
     assert_eq!(pending(id).await, None);
     assert_eq!(fake.clone_calls(), 0);

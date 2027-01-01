@@ -37,6 +37,19 @@ use crate::{
 
 mod owner_thread;
 
+#[cfg(test)]
+pub(crate) async fn ensure_owner_for_test(
+    host: &Arc<dyn Host>,
+    task: &Row,
+    attempt: &store::Attempt,
+) -> HostResult<Option<&'static str>> {
+    match owner_thread::ensure_owner(host, task, attempt).await? {
+        Some(Provisioned::Waiting(wait)) => Ok(Some(wait.code)),
+        Some(Provisioned::Stopped(error)) => Err(error),
+        _ => Ok(None),
+    }
+}
+
 const INSTANCE_TIMEOUT: Duration = Duration::from_hours(2);
 const PROVISION: &str = "tasks.provision";
 const TURN: &str = "tasks.turn";
