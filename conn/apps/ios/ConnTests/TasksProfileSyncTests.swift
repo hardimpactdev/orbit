@@ -456,11 +456,13 @@ final class OrbitRealtimeTests: XCTestCase {
         }
 
         var taskReads: Int { orbit.with { $0.boardCalls } }
+        var meReads: Int { orbit.with { $0.meCalls } }
 
-        func showPullRequests() {
+        fileprivate func showPullRequests(holding gate: Gate? = nil) {
             page = Task { [self] in
                 await pullRequests.show(following: store.realtime) { _ in
                     self.pullRequestReads += 1
+                    await gate?.wait()
                     return try HubPullRequestPage.decode(#"{"entries":[],"truncated":false}"#)
                 }
             }
@@ -712,6 +714,84 @@ final class OrbitRealtimeTests: XCTestCase {
         XCTAssertEqual(app.follower.retries, 1)
         await app.finish()
     }
+
+    /// The Hub would answer here, so a read too many also takes the refusal off the screen.
+    func testARestartIntoARefusalShowsItAndReadsNothingAfterIt() async {
+        typealias Say = @MainActor (any OrbitListener) -> Void
+        let polling: Say = { $0.onRealtimeStatus(status: .polling) }
+        let refused: Say = { $0.onRefused(reason: .accessRequired) }
+        // A notice from just before the refusal asks for a read as well.
+        let notices: Say = { $0.onTasksChanged(taskId: nil); $0.onProfileChanged(); $0.onPullRequestsChanged() }
+        for (order, said) in [("polling first", [polling, refused]), ("refusal first", [refused, polling]),
+                              ("notices first", [notices, polling, refused]), ("notices last", [refused, notices, polling])] {
+            for returns in [true, false] {
+                let name = "\(order), \(returns ? "background" : "path")"
+                let app = App()
+                app.store.followHub()
+                app.follower.connect()
+                app.tasks.appear()
+                app.showPullRequests()
+                await app.settle()
+                if returns {
+                    app.store.handleScenePhase(.background)
+                    app.store.handleScenePhase(.active)
+                } else {
+                    app.store.pathChanged(available: true)
+                }
+                await app.settle()
+                XCTAssertEqual(app.follower.starts, 2, name)
+                let before = [app.taskReads, app.meReads, app.pullRequestReads]
+
+                if let listener = app.follower.active { for say in said { say(listener) } }
+                await app.settle()
+                XCTAssertEqual([app.taskReads, app.meReads, app.pullRequestReads], before, name)
+                if case let .failed(notice) = app.tasks.state {
+                    XCTAssertEqual(notice.title, "No access to Orbit", name)
+                } else {
+                    XCTFail("Tasks shows the refusal: \(name)")
+                }
+                XCTAssertEqual(app.pullRequests.failure, "No access to Orbit", name)
+
+                // Once the Hub admits the device again, its notices count again.
+                await app.tasks.refresh()
+                XCTAssertEqual(app.follower.retries, 1, name)
+                app.follower.connect()
+                await app.settle()
+                XCTAssertTrue(app.tasks.isLoaded, name)
+                XCTAssertNil(app.pullRequests.failure, name)
+                XCTAssertEqual(app.pullRequestReads, before[2] + 1, name)
+                await app.finish()
+            }
+        }
+    }
+
+    /// Reads that run when the refusal comes do not take it off the screen, and lead to no further one.
+    func testARefusalOutlivesTheReadsThatRunWhenItComes() async {
+        let app = App()
+        app.store.followHub()
+        app.follower.connect()
+        app.tasks.appear()
+        await app.settle()
+        let before = app.taskReads
+        let gate = Gate()
+        app.orbit.with { $0.boardGate = gate }
+        app.tasks.read()
+        app.tasks.read() // And once more after it.
+        app.showPullRequests(holding: gate)
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(app.taskReads, before + 1)
+        XCTAssertEqual(app.pullRequestReads, 1)
+        app.follower.active?.onRefused(reason: .notANode)
+        try? await Task.sleep(for: .milliseconds(20))
+        gate.open()
+        await app.settle()
+        XCTAssertFalse(app.tasks.isLoaded)
+        XCTAssertEqual(app.pullRequests.failure, "This device is not an Orbit Node")
+        XCTAssertFalse(app.pullRequests.loading)
+        XCTAssertEqual(app.taskReads, before + 1)
+        XCTAssertEqual(app.pullRequestReads, 1)
+        await app.finish()
+    }
 }
 
 /// The follower of one Hub client: a new listener replaces the old one. The test speaks for it.
@@ -754,6 +834,7 @@ private final class FakeOrbit: @unchecked Sendable {
         var meGate: Gate?
         var boardGate: Gate?
         var boardCalls = 0
+        var meCalls = 0
         var active = 0
         var overlapped = 0
         var throughs: [Int64?] = []
@@ -775,7 +856,7 @@ private final class FakeOrbit: @unchecked Sendable {
     }
 
     func me() async throws -> FfiOrbitBinding {
-        if let gate = with({ $0.meGate }) { await gate.wait() }
+        if let gate = with({ $0.meCalls += 1; return $0.meGate }) { await gate.wait() }
         return try with { state in
             if let error = state.meError { throw error }
             return FfiOrbitBinding(hubIdentity: state.hub, profileId: state.profile)

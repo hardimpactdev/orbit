@@ -15,7 +15,8 @@ final class OrbitRealtime {
         let topic: Topic
         let changed: @MainActor () -> Void
         var profileChanged: @MainActor () -> Void = {}
-        /// The Hub refuses this device. Nothing asks again by itself.
+        /// The Hub refuses this device. The screen shows it and drops each read that still waits: nothing
+        /// asks again by itself.
         let refused: @MainActor (FfiOrbitErrorReason) -> Void
     }
 
@@ -44,6 +45,8 @@ final class OrbitRealtime {
     private var restarting: Task<Void, Never>?
     /// A restarted follower has not connected yet, so the visible screen may have missed changes.
     private var readsWithoutConnection = false
+    /// The Hub refused this device, and nobody asked again since. No notice or status leads to a read.
+    private var refused = false
 
     /// - Parameter coalescing: how long a restart waits for further reasons to restart.
     init(hub: Hub, coalescing: Duration = .milliseconds(250)) {
@@ -80,6 +83,7 @@ final class OrbitRealtime {
 
     /// The user asks again: one new attempt if the Hub refused this device.
     func retryAfterAccessRefresh() {
+        refused = false
         if running { hub.retry() }
     }
 
@@ -91,6 +95,7 @@ final class OrbitRealtime {
     private func follow(afterPause: Bool) {
         generation &+= 1
         readsWithoutConnection = afterPause
+        refused = false
         do {
             try hub.start(Listener(realtime: self, generation: generation))
             running = true
@@ -110,12 +115,15 @@ final class OrbitRealtime {
         guard generation == self.generation else { return }
         switch notice {
         case let .changed(topic):
+            guard !refused else { return }
             for screen in screens.values where screen.topic == topic { screen.changed() }
         case .profile:
+            guard !refused else { return }
             for screen in screens.values { screen.profileChanged() }
         case .status(.live):
             // The full read comes as notices of its own.
             readsWithoutConnection = false
+            refused = false
         case .status(.polling):
             guard readsWithoutConnection else { return }
             readsWithoutConnection = false
@@ -123,6 +131,9 @@ final class OrbitRealtime {
         case .status(.connecting):
             break
         case let .refused(reason):
+            // The follower polls no more, though it says `polling` with the refusal, before or after it.
+            refused = true
+            readsWithoutConnection = false
             for screen in screens.values { screen.refused(reason) }
         }
     }

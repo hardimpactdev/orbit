@@ -138,7 +138,7 @@ final class TasksModel {
             topic: .tasks,
             changed: { [weak self] in self?.invalidate() },
             profileChanged: { [weak self] in self?.refreshProfile() },
-            refused: { [weak self] in self?.fail($0) }))
+            refused: { [weak self] in self?.refuse($0) }))
         read()
         clock?.cancel()
         clock = Task { [weak self] in
@@ -182,6 +182,17 @@ final class TasksModel {
         }
     }
 
+    /// The Hub refuses this device: shows it, and drops each read that still waits. The answer of one
+    /// that runs is ignored.
+    private func refuse(_ reason: FfiOrbitErrorReason) {
+        debounceTask?.cancel()
+        debounceTask = nil
+        profileRefreshTask?.cancel()
+        profileRefreshTask = nil
+        trailingRead = false
+        fail(reason)
+    }
+
     /// Reads the list. Only one read runs at a time: a request while one runs reads once more
     /// after it.
     func read() {
@@ -214,7 +225,9 @@ final class TasksModel {
         profileRefreshTask?.cancel()
         profileRefreshTask = Task { [weak self] in
             guard let self else { return }
+            guard !Task.isCancelled else { return }
             await self.loadBoundProfile()
+            guard !Task.isCancelled else { return }
             _ = await self.checkBinding()
         }
     }

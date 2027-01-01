@@ -170,27 +170,65 @@ final class PullRequestsHubTests: XCTestCase {
         // Open the page; its first read stalls in Rust.
         let first = Task { @MainActor in await model.show(following: realtime, page: page) }
         while !gate.isWaiting { await Task.yield() }
-        // Leave and come back before the read returns.
+        // Leave. Rust holds the read, also for a cancelled task, while Hub has news and connects again.
         first.cancel()
+        follower.active?.onPullRequestsChanged()
+        follower.connect()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(gate.isWaiting)
+        XCTAssertEqual(reads, 1, "A hidden page reads nothing")
+
+        // Come back before that read returns.
         let second = Task { @MainActor in await model.show(following: realtime, page: page) }
         await Self.until { reads == 2 && !model.loading }
-        // The first visit's read finally returns and that visit ends.
+        follower.active?.onPullRequestsChanged()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(gate.isWaiting)
+        XCTAssertEqual(reads, 3, "Only the page on screen reads for a notice")
+
+        // The first visit's read finally returns. The second visit still hears Hub.
         gate.open()
         await first.value
-        XCTAssertEqual(follower.stops, 0, "A visit never stops the app's follower")
-
-        // The late visit ended only its own subscription: a Hub notice still reloads the page on screen.
         follower.active?.onPullRequestsChanged()
-        await Self.until { reads == 3 }
+        await Self.until { reads == 4 }
         XCTAssertEqual(model.rows.map(\.number), [5])
 
         second.cancel()
         await second.value
         follower.active?.onPullRequestsChanged()
         try await Task.sleep(for: .milliseconds(100))
-        XCTAssertEqual(reads, 3, "A hidden page reads nothing")
-        XCTAssertEqual(follower.starts, 1)
-        XCTAssertEqual(follower.stops, 0)
+        XCTAssertEqual(reads, 4, "A hidden page reads nothing")
+        XCTAssertEqual(follower.starts, 1, "A visit never restarts the app's follower")
+        XCTAssertEqual(follower.stops, 0, "nor stops it")
+    }
+
+    /// A page that leaves while a notice's read runs asks for no further page of the list.
+    func testLeavingEndsTheReadThatANoticeStarted() async throws {
+        let model = WorkspacePullRequests(debounce: .zero)
+        let follower = FakeFollower()
+        let realtime = OrbitRealtime(hub: follower.hub)
+        realtime.start()
+        let gate = Gate()
+        let whole = try Self.page([5], next: nil)
+        let firstOfTwo = try Self.page([5], next: "p2")
+        var reads = 0
+        let visit = Task { @MainActor in
+            await model.show(following: realtime) { _ in
+                reads += 1
+                guard reads == 2 else { return whole }
+                await gate.wait()
+                return firstOfTwo
+            }
+        }
+        await Self.until { reads == 1 && !model.loading }
+        follower.active?.onPullRequestsChanged()
+        await Self.until { gate.isWaiting }
+        visit.cancel()
+        try await Task.sleep(for: .milliseconds(50))
+        gate.open()
+        await visit.value
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(reads, 2)
     }
 
     private static func until(_ condition: @MainActor () -> Bool) async {

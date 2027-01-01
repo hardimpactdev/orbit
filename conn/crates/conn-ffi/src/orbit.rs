@@ -46,7 +46,7 @@ use conn_orbit::{
     ProjectIdentityCache, ProjectSyncChanges, ProjectSyncFiling, ProjectSyncProject,
     ProjectSyncSnapshot, PullRequestViewKind, PullRequestViewQuery, PullRequestsListQuery,
     SyncedThread, TasksFollower, TasksInvalidation, TasksLiveStatus, ThemeSlotSource,
-    extract_section, follow_orbit_tasks_with_refusal, orbit_thread_instance_name,
+    device_refusal, extract_section, follow_orbit_tasks_with_refusal, orbit_thread_instance_name,
     parse_profile_appearance, select_primary_agent_node, workspace_matches_project,
 };
 use serde_json::Value;
@@ -2208,15 +2208,6 @@ struct HubAccess {
     retries: u64,
 }
 
-/// Whether `/me` says what [`OrbitListener::on_refused`] reports.
-fn refuses_device(error: &conn_orbit::ProfileError) -> bool {
-    matches!(
-        error,
-        conn_orbit::ProfileError::Hub { code, status: 401 | 403, .. }
-            if matches!(code.as_str(), "peer.identity_unknown" | "node_access.required")
-    )
-}
-
 /// The `/me` read the renewal task waits for.
 #[derive(Debug, Default)]
 struct RenewalRead(Mutex<RenewalReadState>);
@@ -2304,11 +2295,27 @@ impl ProfileChannelFeed {
     ) -> JoinHandle<conn_orbit::profile::ProfileResult<OrbitNode>> {
         let turn = Arc::clone(&self.gate).lock_owned().await;
         let (feed, client) = (Arc::clone(self), client.clone());
+        let asking = self.attached().map(|follower| {
+            let attempt = follower.attempt();
+            (Arc::downgrade(&follower), attempt)
+        });
         tokio::spawn(async move {
             let _turn = turn;
-            let node = client.me().await?;
-            let follower = feed.follower.lock().ok().and_then(|weak| weak.upgrade());
-            if let Some(follower) = follower {
+            let node = match client.me().await {
+                Ok(node) => node,
+                Err(error) => {
+                    // Whoever asked: the follower that ran then reports it and asks no more.
+                    if let conn_orbit::ProfileError::Hub { code, status, .. } = &error
+                        && let Some(reason) = device_refusal(*status, code)
+                        && let Some((follower, attempt)) = asking
+                        && let Some(follower) = follower.upgrade()
+                    {
+                        follower.refused(attempt, reason);
+                    }
+                    return Err(error);
+                }
+            };
+            if let Some(follower) = feed.attached() {
                 follower.set_profile_channel(node.profile_channel.clone());
                 follower.set_profile_id(node.profile.as_ref().map(|profile| profile.id));
             }
@@ -2324,6 +2331,10 @@ impl ProfileChannelFeed {
                 error.to_string(),
             ))
         })
+    }
+
+    fn attached(&self) -> Option<Arc<TasksFollower>> {
+        self.follower.lock().ok().and_then(|weak| weak.upgrade())
     }
 
     /// The follower that later answers go to. `start_realtime` calls it under the realtime
@@ -2454,7 +2465,6 @@ impl OrbitCore {
         let weak_follower = Arc::downgrade(&follower);
         let renewal_read = Arc::new(RenewalRead::default());
         let renewal = Arc::clone(&renewal_read);
-        let me_access = access.clone();
         let profile_channel_task = self.runtime_handle.spawn(async move {
             loop {
                 let asked = access_rx.borrow_and_update().retries;
@@ -2462,19 +2472,12 @@ impl OrbitCore {
                 if weak_follower.strong_count() == 0 {
                     return;
                 }
-                let wait = match &answer {
+                let wait = match answer {
                     Ok(_) => PROFILE_CHANNEL_RENEWAL,
-                    Err(error) => {
-                        if refuses_device(error) {
-                            // An attempt allowed since this request is still to be made.
-                            me_access.send_modify(|access| {
-                                access.refused |= access.retries == asked;
-                            });
-                        }
-                        PROFILE_CHANNEL_RETRY
-                    }
+                    Err(_) => PROFILE_CHANNEL_RETRY,
                 };
-                // A refusal, here or of the follower, ends the timer until one more attempt is allowed.
+                // A refusal, which the follower reports also when `/me` met it, ends the timer until one
+                // more attempt is allowed.
                 let refused_or_retried = tokio::time::timeout(wait, async {
                     let _ = access_rx
                         .wait_for(|access| access.refused || access.retries != asked)
@@ -6168,32 +6171,112 @@ pub(crate) mod tests {
         }
     }
 
-    /// `/me` can be refused on its own: its loop waits as well, and the follower goes on.
+    /// `/me` can be the first that the Hub refuses: at once, or at a later renewal. The refusal counts for the
+    /// follower as well, whatever `/realtime` says: nothing yet, an outage, or a bus to follow.
     #[tokio::test(start_paused = true)]
     async fn a_refused_me_is_asked_again_only_after_a_retry() {
-        let hub = RealtimeHub::new(|path| {
-            Some(match path {
-                "/me" => realtime_contract("identity_unknown"),
-                _ => (503, json!({})),
-            })
-        });
-        let orbit = hub.core();
-        orbit.retry_after_access_refresh();
-        orbit.start_realtime(Arc::new(Notices::default()));
-        tokio::time::sleep(HOUR).await;
-        assert_eq!(hub.asked()[2], 1);
-        assert!(hub.asked()[0] > 1);
-        orbit.retry_after_access_refresh();
-        tokio::time::sleep(HOUR).await;
-        assert_eq!(hub.asked()[2], 2);
+        for (case, told) in [
+            ("identity_unknown", "refused NotANode"),
+            ("access_required", "refused AccessRequired"),
+        ] {
+            for realtime in ["silent", "away", "bus"] {
+                for at_once in [true, false] {
+                    let what = format!("{case}, realtime {realtime}, at once: {at_once}");
+                    let answers = move |me: fn(&str) -> (u16, Value)| {
+                        move |path: &str| match (path, realtime) {
+                            ("/me", _) => Some(me(case)),
+                            (_, "silent") => None,
+                            (_, "away") => Some((503, json!({}))),
+                            ("/realtime", _) => Some(realtime_contract("bus_show")),
+                            _ => Some(realtime_contract("ticket_grant")),
+                        }
+                    };
+                    let hub = RealtimeHub::new(answers(realtime_contract));
+                    let orbit = hub.core();
+                    let notices = Arc::new(Notices::default());
+                    if !at_once {
+                        hub.answers(answers(|_| admitted_me()));
+                    }
+                    orbit.start_realtime(Arc::<Notices>::clone(&notices));
+                    tokio::time::sleep(MOMENT).await;
+                    if !at_once {
+                        assert_eq!(notices.refusals(), [""; 0], "{what}");
+                        hub.answers(answers(realtime_contract));
+                        tokio::time::sleep(PROFILE_CHANNEL_RENEWAL).await;
+                    }
+                    assert_eq!(notices.refusals(), [told], "{what}");
+                    let before = hub.asked();
 
-        // Without a refusal a retry asks nothing.
-        hub.answers(|path| {
+                    tokio::time::sleep(HOUR).await;
+                    assert_eq!(hub.asked(), before, "a timer asks the Hub: {what}");
+                    assert_eq!(notices.take(), [""; 0], "the app is told to ask: {what}");
+
+                    // One attempt, however often the app asks at once. `/me` is refused again.
+                    orbit.retry_after_access_refresh();
+                    orbit.retry_after_access_refresh();
+                    tokio::time::sleep(HOUR).await;
+                    assert_eq!(notices.refusals(), [told], "{what}");
+                    let after = hub.asked();
+                    assert_eq!(after[0], before[0] + 1, "{what}");
+                    assert!(after[1] <= before[1] + 1, "{what}");
+                    assert_eq!(after[2], before[2] + 1, "{what}");
+
+                    // Admitted: both go on.
+                    hub.answers(|path| {
+                        Some(match path {
+                            "/me" => admitted_me(),
+                            _ => (503, json!({})),
+                        })
+                    });
+                    orbit.retry_after_access_refresh();
+                    tokio::time::sleep(HOUR).await;
+                    assert_eq!(notices.refusals(), [""; 0], "{what}");
+                    assert!(hub.asked()[0] > after[0] + 2, "{what}");
+                    assert!(hub.asked()[2] > after[2] + 2, "{what}");
+                    orbit.stop_realtime();
+                }
+            }
+        }
+    }
+
+    /// A screen's own `/me` read that the Hub refuses silences the follower too.
+    #[tokio::test(start_paused = true)]
+    async fn a_me_read_of_a_screen_that_is_refused_ends_every_timer_too() {
+        let hub = RealtimeHub::new(|path| {
             Some(match path {
                 "/me" => admitted_me(),
                 _ => (503, json!({})),
             })
         });
+        let orbit = hub.core();
+        let notices = Arc::new(Notices::default());
+        orbit.start_realtime(Arc::<Notices>::clone(&notices));
+        tokio::time::sleep(MOMENT).await;
+        hub.answers(|path| {
+            Some(match path {
+                "/me" => realtime_contract("access_required"),
+                _ => (503, json!({})),
+            })
+        });
+        assert!(orbit.me().await.is_err());
+        tokio::time::sleep(MOMENT).await;
+        assert_eq!(notices.refusals(), ["refused AccessRequired"]);
+        let asked = hub.asked();
+        tokio::time::sleep(HOUR).await;
+        assert_eq!(hub.asked(), asked);
+        orbit.stop_realtime();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_without_a_refusal_asks_nothing() {
+        let hub = RealtimeHub::new(|path| {
+            Some(match path {
+                "/me" => admitted_me(),
+                _ => (503, json!({})),
+            })
+        });
+        let orbit = hub.core();
+        orbit.retry_after_access_refresh();
         orbit.start_realtime(Arc::new(Notices::default()));
         tokio::time::sleep(MOMENT).await;
         let before = hub.asked();
