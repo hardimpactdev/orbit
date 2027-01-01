@@ -535,6 +535,7 @@ mod tests {
         assert_eq!(&kept, added(), "the way back leaves all of it");
         for subject in [
             "order_transports.order_id",
+            "order_transports.receipt",
             "operations.orders_pinned",
             "firewall_held_paths.node",
             "nodes.firewall_access",

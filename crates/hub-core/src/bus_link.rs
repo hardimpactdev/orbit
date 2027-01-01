@@ -146,6 +146,8 @@ pub struct Link {
     began: std::sync::OnceLock<Instant>,
     /// How often a bus ended the Hub's connection because it stops.
     shut: tokio::sync::watch::Sender<u64>,
+    /// How often the records got the receipt of an order.
+    receipts: tokio::sync::watch::Sender<u64>,
     /// Tests: how long one call for an order may stay open.
     #[cfg(any(test, feature = "test-fixtures"))]
     calls: std::sync::Mutex<Option<Calls>>,
@@ -208,6 +210,17 @@ impl Link {
     /// A receiver that changes whenever the bus itself says that it stops. The network going away does not change it.
     pub fn shut(&self) -> tokio::sync::watch::Receiver<u64> {
         self.shut.subscribe()
+    }
+
+    /// A receiver that changes whenever the records got the receipt of some order. Whoever waits for one subscribes before reading
+    /// the records, and misses none.
+    pub(crate) fn receipts(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.receipts.subscribe()
+    }
+
+    /// Wakes whoever waits for a receipt, after that was committed.
+    pub(crate) fn receipt_stored(&self) {
+        self.receipts.send_modify(|count| *count += 1);
     }
 
     /// How long one call for an order may stay open.
