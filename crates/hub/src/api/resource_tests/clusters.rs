@@ -802,7 +802,7 @@ fn router_agent() -> Application {
             action::DNS_CONVERGE => Ok(json!({
                 "digest": orbit_hub_core::vpn_zone::expected_digest(kind, params).unwrap()
             })),
-            action::NODE_WIREGUARD_CONVERGE if node == "mmail" => {
+            action::NODE_WIREGUARD_CONVERGE if ["mmail", "router"].contains(&node) => {
                 Ok(json!({"public_key": MAIL_KEY}))
             }
             action::CLUSTER_CADDY_CONFIGURE if refuses_member_sources(node, &params["config"]) => {
@@ -1441,6 +1441,10 @@ async fn cluster_moves_live_private_routes_and_restores_the_router_on_probe_fail
             action::CLUSTER_CADDY_CONFIGURE,
         ]
     );
+    // The Router counts the Route of the new member from the start.
+    let joined = upstream_of(&steps[1].params["config"], "join.orbit");
+    let route = crate::db::routes::by_domain("join.orbit").await;
+    assert_eq!(joined["route"], route.unwrap().unwrap().id);
     assert_eq!(
         steps[3].params["dns"]["records"]["join.orbit"],
         "10.44.0.10"
@@ -1541,6 +1545,9 @@ async fn cluster_moves_live_private_routes_and_restores_the_router_on_probe_fail
     let config = &steps[2].params["config"];
     assert_eq!(config["proxies"].as_array().unwrap().len(), 1);
     assert_eq!(config["proxies"][0]["domain"], "existing.prod");
+    // The Router counts what it forwards for the Route that the Hub names with it.
+    let existing = crate::db::routes::by_domain("existing.prod").await;
+    assert_eq!(config["proxies"][0]["route"], existing.unwrap().unwrap().id);
     assert!(
         !config["router_sources"]
             .as_array()
@@ -2059,7 +2066,7 @@ async fn router_set_requires_the_candidate_on_client_facing_port_443(app: Applic
     );
     assert_eq!(
         steps[2].params["config"]["proxies"],
-        json!([{"domain": "api.prod", "upstream": "192.168.6.32:8445"}])
+        json!([{"domain": "api.prod", "upstream": "192.168.6.32:8445", "route": 1}])
     );
     assert_eq!(probe_targets(steps[3]), expected_probes);
     assert_eq!(steps[4].params["dns"]["suffixes"]["prod"], "10.44.0.31");
@@ -3593,6 +3600,62 @@ async fn patch_node(s: &TestState, node: &str, body: Value) -> (StatusCode, Valu
         Some(body),
     )
     .await
+}
+
+/// The Router's proxy for `domain` in a Cluster configuration.
+fn upstream_of<'a>(config: &'a Value, domain: &str) -> &'a Value {
+    let mut proxies = config["proxies"].as_array().unwrap().iter();
+    proxies.find(|proxy| proxy["domain"] == domain).unwrap()
+}
+
+/// The converge after a release gives the Router the IDs of the Routes it forwards, though no Route or member changed. It does so
+/// after the order that swaps the agent: an older one does not keep them.
+#[laravel::test(app = router_agent)]
+async fn a_converge_has_the_updated_router_count_the_routes_it_forwards(app: Application) {
+    use orbit_proto::action;
+
+    let s = state(&app).await;
+    live_cluster(&s).await;
+    let tool = db::tools::NewTool {
+        node: "router",
+        manager: "apt",
+        package: "jq",
+        desired_version: None,
+        version_constraint: None,
+        apt_repository_id: None,
+        release: None,
+        status: "installing",
+        installed_version: None,
+        owned: true,
+    };
+    db::tools::insert(&tool, Utc::now()).await.unwrap();
+    let agent = s.bus.agent().unwrap();
+    let before = agent.runs().len();
+    let path = "/api/v1/nodes/router/converge";
+    let op = router_operation(&s, Method::POST, path, None, "node.converge").await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let runs = agent.runs().split_off(before);
+    let at = |kind: &str| {
+        runs.iter()
+            .rposition(|run| run.node == "router" && run.kind == kind)
+    };
+    let (swapped, sent) = (
+        at(action::TOOL_CONVERGE),
+        at(action::CLUSTER_CADDY_CONFIGURE),
+    );
+    assert!(swapped.is_some() && swapped < sent, "{swapped:?} {sent:?}");
+    let route = crate::db::routes::by_domain("existing.prod").await;
+    let proxy = upstream_of(&runs[sent.unwrap()].params["config"], "existing.prod");
+    assert_eq!(proxy["route"], route.unwrap().unwrap().id);
+    // The members and the other nodes have what they need.
+    let configured = runs
+        .iter()
+        .filter(|run| run.kind == action::CLUSTER_CADDY_CONFIGURE);
+    assert!(configured.clone().all(|run| run.node == "router"));
+    assert_eq!(
+        clusters::departures("router").await.unwrap(),
+        Vec::<i64>::new()
+    );
 }
 
 /// The Router's proxy upstream for `domain` in a Cluster configuration.

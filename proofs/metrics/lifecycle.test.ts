@@ -70,6 +70,7 @@ test(
         const { sources, series, sites } = dashboard();
         expect(sources).toMatchObject({ metrics: { status: "unavailable", reason: "not_configured" }, visitors: { status: "unavailable", reason: "disabled" }, failed_operations: { status: "available" } });
         expect([sites, new Set(series.map((one: any) => one.current.value))]).toEqual([null, new Set([null])]);
+        expect(ok("GET", "/insights/routes?period=24h").data.sources).toMatchObject({ metrics: { status: "unavailable", reason: "not_configured" } });
         // The counters count since the Hub started, also while Metrics was off.
         const counters = request(w, "/metrics/counters");
         expect([counters.status, counters.headers["content-type"]]).toEqual([200, expect.stringContaining("text/plain")]);

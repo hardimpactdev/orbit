@@ -1,7 +1,7 @@
 //! Caller identity and access grants: the node at a WireGuard address, operator node records, and `node_access`.
 
 use chrono::{DateTime, Utc};
-use orbit_proto::dashboard::{Machine, Reach};
+use orbit_proto::dashboard::{Machine, Reach, routes::Route};
 
 use super::{Result, node_ids, sql, ts};
 use crate::node_id::NodeId;
@@ -193,6 +193,31 @@ pub async fn reach(consumer: NodeId, fleet: bool) -> Result<Reach> {
         projects: projects.collect::<Result<_>>()?,
         machines: machines.iter().map(machine_of).collect::<Result<_>>()?,
     })
+}
+
+/// The Routes whose requests node `consumer` may read, each with its domain: all of the `fleet`, or else those of the Instances that
+/// it has a grant to read, and the others on itself and on the nodes that it has a grant to.
+pub async fn routes(consumer: NodeId, fleet: bool) -> Result<Vec<(Route, String)>> {
+    let rows = sql(
+        "WITH granted AS (SELECT serving FROM node_access WHERE consumer = ?1)
+         SELECT r.id, r.created_at, r.domain FROM routes r LEFT JOIN instances i ON i.id = r.instance_id
+         WHERE ?2
+            OR (r.instance_id IS NULL AND (r.node = ?1 OR r.node IN granted))
+            OR (i.node IN granted AND (i.worker_node IS NULL OR i.worker_node IN granted))
+         ORDER BY r.id",
+    )?
+    .bind(consumer.to_string())
+    .bind(fleet)
+    .select()
+    .await?;
+    let routes = rows.iter().map(|row| {
+        let route = Route {
+            id: row.try_get(0)?,
+            since: super::time(row, 1)?,
+        };
+        Ok((route, row.try_get(2)?))
+    });
+    routes.collect()
 }
 
 /// [`holds_grant`] for the nodes called `consumer` and `serving` now.

@@ -31,6 +31,7 @@ use tokio::{sync::Semaphore, time::Instant};
 
 mod kinds;
 mod machines;
+pub mod routes;
 
 /// The milliseconds between two scrapes.
 const SCRAPE: i64 = SCRAPE_SECONDS * 1000;
@@ -56,16 +57,8 @@ enum Load {
 
 /// Answers `query` from the Prometheus at `url` within `budget`.
 pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
-    let Ok(client) = hardened_client(Duration::from_secs(2), budget).build() else {
+    let Some(prometheus) = &Prometheus::new(url, budget, MAX_BODY) else {
         return Reply::gap(query, Reason::Unavailable);
-    };
-    let prometheus = &Prometheus {
-        client,
-        url,
-        budget: format!("{}s", budget.as_secs().max(1)),
-        until: Instant::now() + budget,
-        slots: Semaphore::new(CONCURRENCY),
-        heavy: Semaphore::new(CONCURRENCY - 1),
     };
     let asked = counters(query);
     let (scrapes, counted, machines) = join!(
@@ -169,7 +162,7 @@ impl Counter {
             Metric::OperationSeconds => Self::Durations,
             Metric::Tokens => Self::Tokens,
             Metric::UnattributedTokens => Self::UnattributedTokens,
-            Metric::Cpu | Metric::Memory => return None,
+            Metric::Cpu | Metric::Memory | Metric::Requests => return None,
         })
     }
 
@@ -854,6 +847,8 @@ struct Prometheus<'a> {
     client: reqwest::Client,
     url: &'a str,
     budget: String,
+    /// The most bytes of one of its answers.
+    most_bytes: usize,
     /// When the answer has to be there.
     until: Instant,
     /// One for each query that may run.
@@ -906,7 +901,21 @@ impl Line {
     }
 }
 
-impl Prometheus<'_> {
+impl<'a> Prometheus<'a> {
+    /// The one at `url`, which has `budget` for everything and `most_bytes` for each answer.
+    fn new(url: &'a str, budget: Duration, most_bytes: usize) -> Option<Self> {
+        let client = hardened_client(Duration::from_secs(2), budget).build();
+        Some(Self {
+            client: client.ok()?,
+            url,
+            budget: format!("{}s", budget.as_secs().max(1)),
+            most_bytes,
+            until: Instant::now() + budget,
+            slots: Semaphore::new(CONCURRENCY),
+            heavy: Semaphore::new(CONCURRENCY - 1),
+        })
+    }
+
     /// What `read` finds, unless that takes too long.
     async fn part<T>(
         &self,
@@ -1060,7 +1069,7 @@ impl Prometheus<'_> {
         let _slot = self.slots.acquire().await;
         let request = self.client.get(format!("{}/api/v1/{path}", self.url));
         let response = request.query(parameters).send().await;
-        let body = read_bounded_bytes(response.map_err(|error| failed(&error))?, MAX_BODY)
+        let body = read_bounded_bytes(response.map_err(|error| failed(&error))?, self.most_bytes)
             .await
             .map_err(|error| match error {
                 BodyError::TooLarge { .. } => Reason::TooLarge,

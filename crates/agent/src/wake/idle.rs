@@ -472,11 +472,7 @@ pub async fn run(ctx: Arc<Context>, settings: Settings) {
                         watch.routed_since.clear();
                         return Ok::<_, String>((state, Vec::new()));
                     }
-                    let text = tokio::time::timeout(Duration::from_secs(5), caddy.admin().metrics())
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .map_err(|error| error.to_string())?;
-                    let counts = metrics::requests_per_host(&text);
+                    let (state, counts) = ctx.route_requests.look(caddy).await?;
                     ctx.recent_use.sample_http(&counts);
                     let candidates = watch.candidates(&settings, &state, &counts, now);
                     Ok((state, candidates))

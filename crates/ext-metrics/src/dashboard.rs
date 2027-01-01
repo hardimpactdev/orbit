@@ -3,13 +3,14 @@
 //! The Hub decides who may ask and what that reaches, and the node that Metrics is placed on answers: it owns the queries and all of
 //! the arithmetic ([`orbit_extension::dashboard`]). Nothing is stored, so a question can be asked again at any time.
 //!
-//! The Hub's Dashboard read asks about all that its caller reaches, which it resolved for its other sources too ([`Source`]).
+//! The Hub's Dashboard read asks about all that its caller reaches, which it resolved for its other sources too ([`Source`]). So does
+//! its read of the requests to Routes.
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use orbit_extension::{
     Caller, Host, HostResult, NodeFacts, Refusal,
-    dashboard::{Period, Query, Reply, Scope},
+    dashboard::{Period, Query, Reply, Scope, routes},
     insights::{Gap, MetricsSource},
     task_insights::MetricsNode,
 };
@@ -83,19 +84,34 @@ impl MetricsSource for Source {
         host: &'a dyn Host,
         query: &'a Query,
     ) -> BoxFuture<'a, Result<Reply, Gap>> {
-        Box::pin(async move {
-            let enabled = host.extension_enabled(SLUG).await;
-            if !enabled.map_err(|_| Gap::Unavailable)? {
-                return Err(Gap::Disabled);
-            }
-            answer(host, query)
-                .await
-                .map_err(|refusal| match refusal.code {
-                    ASSIGNMENT_MISSING => Gap::NotConfigured,
-                    _ => Gap::Unavailable,
-                })
-        })
+        Box::pin(asked(host, answer(host, query)))
     }
+
+    fn routes<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        query: &'a routes::Query,
+    ) -> BoxFuture<'a, Result<routes::Reply, Gap>> {
+        Box::pin(asked(host, async move {
+            let node = placed(host).await??;
+            host.metrics_routes(&node.id, query).await
+        }))
+    }
+}
+
+/// What `answer` finds while Metrics is on, or why nobody can be asked.
+async fn asked<T>(
+    host: &dyn Host,
+    answer: impl Future<Output = HostResult<T>> + Send,
+) -> Result<T, Gap> {
+    let enabled = host.extension_enabled(SLUG).await;
+    if !enabled.map_err(|_| Gap::Unavailable)? {
+        return Err(Gap::Disabled);
+    }
+    answer.await.map_err(|refusal| match refusal.code {
+        ASSIGNMENT_MISSING => Gap::NotConfigured,
+        _ => Gap::Unavailable,
+    })
 }
 
 /// The node that Metrics runs on, or why there is none now: `metrics.assignment_missing` or `metrics.node_unavailable`.
