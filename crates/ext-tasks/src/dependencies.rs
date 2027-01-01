@@ -1,10 +1,13 @@
 //! Task dependencies (`blocked_by`): a top-level task waits for other top-level tasks, in any Project, before it starts.
 //!
-//! A blocker is done only once it is `completed`, which needs a confirmed merge. A `todo` task with a blocker that is
-//! not done does not start: its requested start waits with [`BLOCKED`] and the IDs it
-//! waits for, and holds no Instance, host, VM slot or place in a start queue. A blocker that ended `cancelled` or
-//! `failed`, or that is deleted individually or with its Project, keeps the task waiting and flags it `blocker_ended`: nothing ever
-//! releases a waiting task but its blockers' completion or a change of its own `blocked_by`.
+//! A cross-Project blocker is done once it is `completed` (including an `auto_merge: off` task completed when its ready
+//! pull request is published). A same-Project blocker's work must be on the default branch so the dependant's starting
+//! commit can be verified against it ([`base_contains`]), so a same-Project blocker that completed on ready pull request
+//! publication without merging keeps dependants waiting until GitHub records its merge. A `todo` task with an unresolved
+//! blocker does not start: its requested start waits with [`BLOCKED`] and the IDs it waits for, and holds no Instance,
+//! host, VM slot or place in a start queue. A blocker that ended `cancelled` or `failed`, or that is deleted
+//! individually or with its Project, keeps the task waiting and flags it `blocker_ended`: nothing ever releases a
+//! waiting task but its blockers' resolution or a change of its own `blocked_by`.
 //!
 //! Every start path asks [`gate`] before admission, under the task lock, and [`crate::lifecycle`] asks again in the
 //! transaction that binds the copy. The end of a blocker ([`crate::lifecycle::close`]) re-evaluates its dependants once
@@ -48,11 +51,24 @@ pub(crate) struct Blocker {
     pub project_id: Option<i64>,
     pub status: Option<TaskStatus>,
     pub merge_commit: Option<String>,
+    pub merged: bool,
+    pub has_publication: bool,
 }
 
 impl Blocker {
-    fn done(&self) -> bool {
+    /// Whether this blocker releases a dependant in `project`. A cross-Project blocker releases on `completed`; a
+    /// same-Project blocker that published a pull request and completed without a merge (`auto_merge: off`) waits until
+    /// GitHub records its merge.
+    fn resolved_for(&self, project: i64) -> bool {
         self.status == Some(TaskStatus::Completed)
+            && (self.project_id != Some(project)
+                || self.merge_commit.is_some()
+                || self.merged
+                || !self.has_publication)
+    }
+
+    fn waiting_merge(&self, project: i64) -> bool {
+        self.status == Some(TaskStatus::Completed) && !self.resolved_for(project)
     }
 
     /// Why this blocker can never complete as recorded: it ended without completing, or it is gone.
@@ -82,7 +98,8 @@ pub(crate) async fn blockers(task: i64) -> store::Result<Vec<Blocker>> {
 /// The blockers of each task in the JSON list `ids`, in the order they were given, in one query.
 pub(crate) async fn of_tasks(ids: &str) -> store::Result<HashMap<i64, Vec<Blocker>>> {
     let rows = sql(
-        "SELECT d.blocker_id, t.project_id, t.status, t.merge_commit_sha, d.task_id
+        "SELECT d.blocker_id, t.project_id, t.status, t.merge_commit_sha, t.merged_at IS NOT NULL,
+                EXISTS (SELECT 1 FROM task_publications p WHERE p.task_id = t.id), d.task_id
          FROM task_dependencies d
          LEFT JOIN tasks t ON t.id = d.blocker_id AND d.blocker_deleted_at IS NULL
          WHERE d.task_id IN (SELECT value FROM json_each(?1)) ORDER BY d.task_id, d.position, d.blocker_id",
@@ -93,11 +110,13 @@ pub(crate) async fn of_tasks(ids: &str) -> store::Result<HashMap<i64, Vec<Blocke
     let mut tasks = HashMap::<i64, Vec<Blocker>>::new();
     for r in &rows {
         let status: Option<String> = r.try_get(2)?;
-        tasks.entry(r.try_get(4)?).or_default().push(Blocker {
+        tasks.entry(r.try_get(6)?).or_default().push(Blocker {
             id: r.try_get(0)?,
             project_id: r.try_get(1)?,
             status: status.and_then(|s| s.parse().ok()),
             merge_commit: r.try_get(3)?,
+            merged: r.try_get::<Option<bool>>(4)?.unwrap_or(false),
+            has_publication: r.try_get::<Option<bool>>(5)?.unwrap_or(false),
         });
     }
     Ok(tasks)
@@ -268,17 +287,27 @@ pub(crate) async fn set(task: i64, ids: &[i64], now: DateTime<Utc>) -> HostResul
 // ---- the gate ----
 
 /// Whether a `todo` task's start may go ahead now.
+/// What a blocked task is waiting for from its blockers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockWait {
+    /// At least one blocker has not yet completed.
+    Completion,
+    /// Every waiting blocker already completed on ready publication and awaits its same-Project pull request merge.
+    Merge,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Gate {
-    /// Every blocker completed, or the task has none.
+    /// Every blocker resolved, or the task has none.
     Clear,
     /// The task waits for the blockers in `ids`. `ended` is the flag message of a blocker that can never complete as
     /// recorded.
     Waiting {
         ids: Vec<i64>,
         ended: Option<String>,
+        wait: BlockWait,
     },
-    /// Every blocker completed, but a same-Project one has no recorded merge commit to check the starting commit
+    /// Every blocker resolved, but a same-Project one has no recorded merge commit to check the starting commit
     /// against: the start does not run its first turn.
     Unverifiable(String),
 }
@@ -288,26 +317,37 @@ impl Gate {
         matches!(self, Self::Clear)
     }
 
-    fn message(ids: &[i64]) -> String {
+    fn message(ids: &[i64], wait: BlockWait) -> String {
         let named: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
-        format!(
-            "The task waits for task {} to complete before it starts.",
-            named.join(", ")
-        )
+        match wait {
+            BlockWait::Merge => format!(
+                "The task waits for completed blocker task {} to merge before it starts.",
+                named.join(", ")
+            ),
+            BlockWait::Completion => format!(
+                "The task waits for task {} to complete before it starts.",
+                named.join(", ")
+            ),
+        }
     }
 }
 
 /// The gate of top-level task `task` of Project `project`.
 pub(crate) async fn gate(task: i64, project: i64) -> HostResult<Gate> {
     let blockers = blockers(task).await?;
-    let ids: Vec<i64> = blockers
+    let waiting: Vec<&Blocker> = blockers
         .iter()
-        .filter(|b| !b.done())
-        .map(|b| b.id)
+        .filter(|b| !b.resolved_for(project))
         .collect();
-    if !ids.is_empty() {
-        let ended = blockers.iter().find_map(Blocker::ended);
-        return Ok(Gate::Waiting { ids, ended });
+    if !waiting.is_empty() {
+        let ids: Vec<i64> = waiting.iter().map(|b| b.id).collect();
+        let ended = waiting.iter().find_map(|b| b.ended());
+        let wait = if waiting.iter().all(|b| b.waiting_merge(project)) {
+            BlockWait::Merge
+        } else {
+            BlockWait::Completion
+        };
+        return Ok(Gate::Waiting { ids, ended, wait });
     }
     Ok(
         match blockers
@@ -344,11 +384,12 @@ pub(crate) async fn hold(
     task: &Row,
     ids: &[i64],
     ended: Option<&str>,
+    wait: BlockWait,
 ) -> HostResult<(String, Option<String>)> {
     if store::start_record(task.id).await?.is_none() {
         lifecycle::record_start_request(task.id).await?;
     }
-    let message = Gate::message(ids);
+    let message = Gate::message(ids, wait);
     let now = Utc::now();
     let freed = store::park_start(task.id, BLOCKED, &message, now).await?;
     match ended {
@@ -391,8 +432,8 @@ pub(crate) async fn held(host: &Arc<dyn Host>, id: i64) -> HostResult<bool> {
             return Ok((false, None));
         }
         match gate(id, task.project_id).await? {
-            Gate::Waiting { ids, ended } => {
-                let (_, freed) = hold(&task, &ids, ended.as_deref()).await?;
+            Gate::Waiting { ids, ended, wait } => {
+                let (_, freed) = hold(&task, &ids, ended.as_deref(), wait).await?;
                 Ok((true, freed))
             }
             Gate::Clear | Gate::Unverifiable(_) => Ok((false, None)),
@@ -460,8 +501,8 @@ async fn reevaluate_in_transaction(id: i64) -> HostResult<Option<Next>> {
         return Ok(None);
     }
     match gate(id, task.project_id).await? {
-        Gate::Waiting { ids, ended } => {
-            let (_, freed) = hold(&task, &ids, ended.as_deref()).await?;
+        Gate::Waiting { ids, ended, wait } => {
+            let (_, freed) = hold(&task, &ids, ended.as_deref(), wait).await?;
             Ok(Some(if freed.is_some() {
                 Next::WakeMac
             } else {

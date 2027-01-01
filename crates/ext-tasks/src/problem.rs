@@ -66,11 +66,13 @@ pub(crate) fn of(task: &Row, data: &Summary, now: DateTime<Utc>) -> Option<Probl
                     .is_some_and(|head| head != pull.commit.as_str())
             });
         let moves_on = if ended {
-            // Only what ending the task itself raised outlives its end.
+            // Only what ending the task itself raised outlives its end; an active cleanup retry still moves on.
             !matches!(
                 reason,
                 AttentionReason::UnsavedWork | AttentionReason::CleanupFailed
-            )
+            ) || retries::retried_by(reason)
+                .iter()
+                .any(|kind| data.retries.contains(kind))
         } else {
             stale_merge_refusal
                 || retries::retried_by(reason)
@@ -190,7 +192,7 @@ fn attention_text(reason: AttentionReason, work: &FailedPublication) -> Option<T
         ),
         AttentionReason::CleanupFailed => text(
             "Cleanup failed",
-            "The pull request merged, but Orbit could not remove the task's machine. Complete the task again to retry.",
+            "The task completed, but Orbit could not remove the task's machine. Complete the task again to retry.",
         ),
         AttentionReason::PullRequestMerged => text(
             "Merged before the work ended",

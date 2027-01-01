@@ -51,17 +51,20 @@ pub(crate) fn schedule(host: Arc<dyn Host>, task: i64) {
                 released?;
                 // Checks can finish before GitHub returns the PR and Tasks records its publication. A failed GitHub read
                 // leaves the pull request to the next event or reconciliation tick; the waiting task still parks.
-                if let Ok(queue) = laravel::resolve::<dyn TaskMergeQueue>().await
-                    && let Err(error) = queue.task_published(task).await
-                {
-                    tracing::warn!(
-                        task,
-                        code = error.code,
-                        "The merge queue could not look at the publication"
-                    );
+                // On `auto_merge: off`, a ready publication already triggered immediate completion and teardown.
+                if !crate::merged::ready_auto_complete(task).await? {
+                    if let Ok(queue) = laravel::resolve::<dyn TaskMergeQueue>().await
+                        && let Err(error) = queue.task_published(task).await
+                    {
+                        tracing::warn!(
+                            task,
+                            code = error.code,
+                            "The merge queue could not look at the publication"
+                        );
+                    }
+                    // After the merge queue looked, so a merge round it starts holds the task lock first and nothing parks.
+                    crate::park::consider(&host, task).await?;
                 }
-                // After the merge queue looked, so a merge round it starts holds the task lock first and nothing parks.
-                crate::park::consider(&host, task).await?;
             }
             Ok::<(), Refusal>(())
         };
@@ -89,6 +92,9 @@ pub(crate) async fn follow_up(host: Arc<dyn Host>, task: i64, retried: &HostResu
                 );
                 return;
             }
+        }
+        if matches!(crate::merged::ready_auto_complete(task).await, Ok(true)) {
+            return;
         }
         if published
             && let Ok(queue) = laravel::resolve::<dyn TaskMergeQueue>().await
@@ -135,8 +141,13 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     }
     // Recorded before the first step, so a release that fails or ends without a known outcome still counts as started.
     tasks::transaction(async { mark_release_started(task, Utc::now()).await }).await?;
+    let ready = if review.draft {
+        ReadyUpdate::Draft
+    } else {
+        ReadyUpdate::Ready
+    };
     let result = publish(host, task, review).await;
-    conclude(host, task, result).await
+    conclude(host, task, ready, result).await
 }
 
 /// Finishes a publication whose push already reached the task's branch, while the caller owns the task lock: the pull
@@ -148,6 +159,11 @@ pub(crate) async fn finish_pushed(
     review: ReviewedPullRequest,
     restore: Option<TaskPullRequest>,
 ) -> HostResult<()> {
+    let readiness = if review.draft {
+        ReadyUpdate::Draft
+    } else {
+        ReadyUpdate::Ready
+    };
     let result = async {
         if let Some(recorded) = restore {
             restore_draft(task, recorded, &review.commit).await?;
@@ -155,13 +171,14 @@ pub(crate) async fn finish_pushed(
         ready(host, task, review).await
     }
     .await;
-    conclude(host, task, result).await
+    conclude(host, task, readiness, result).await
 }
 
 /// Records what a publication came to: the published commit, or the `publish_failed` flag. Then the task goes on.
 async fn conclude(
     host: &Arc<dyn Host>,
     task: i64,
+    ready: ReadyUpdate,
     result: HostResult<PublishedPullRequest>,
 ) -> HostResult<()> {
     let conflict_round = workflow::conflict_view(task)
@@ -171,7 +188,7 @@ async fn conclude(
         workflow::record_publish(task, None).await?;
         match &result {
             Ok(pull) => {
-                published(task, &pull.pull_request).await?;
+                published_with(task, &pull.pull_request, ready).await?;
                 crate::retries::done(task, crate::retries::RetryKind::Publish).await?;
             }
             Err(error) => {
@@ -209,13 +226,22 @@ async fn conclude(
     let published = result?;
     announce(task, &published).await;
     tasks::transaction(workflow::gate::next_feedback(task)).await?;
-    workflow::dispatch_with_host(host, task).await
+    workflow::dispatch_with_host(host, task).await?;
+    if matches!(ready, ReadyUpdate::Ready)
+        && let Some(row) = store::get(task).await?
+        && row.ended_at.is_none()
+        && tasks::status_of(&row)? == crate::model::TaskStatus::WaitingForReview
+        && !crate::maintenance::settings::auto_merge(row.project_id).await?
+    {
+        crate::merged::schedule_ready(task).await;
+    }
+    Ok(())
 }
 
 /// Records that the task's pull request moved to a head Orbit did not push, in the caller's transaction, once its
 /// approval was carried there. It clears no flag and ends no round.
 pub(crate) async fn moved(task: i64, pull: &TaskPullRequest) -> HostResult<()> {
-    record(task, pull, Utc::now()).await
+    record(task, pull, ReadyUpdate::Preserve, Utc::now()).await
 }
 
 /// Tells the bound [`TaskPublicationHook`], if any, about a committed publication. It returns at once and cannot fail
@@ -234,10 +260,16 @@ pub(crate) async fn announce(task: i64, published: &PublishedPullRequest) {
     }
 }
 
-/// Records a pull request that now has the approved commit, in the caller's transaction: the publication, a cleared
-/// flag and, for a conflict round, the round's end.
+/// Records a ready pull request that now has the approved commit, in the caller's transaction: the publication, a
+/// cleared flag and, for a conflict round, the round's end.
+#[cfg(test)]
 pub(crate) async fn published(task: i64, pull: &TaskPullRequest) -> HostResult<()> {
-    record(task, pull, Utc::now()).await?;
+    published_with(task, pull, ReadyUpdate::Ready).await
+}
+
+/// [`published`], distinguishing a ready pull request from a draft pull request.
+async fn published_with(task: i64, pull: &TaskPullRequest, ready: ReadyUpdate) -> HostResult<()> {
+    record(task, pull, ready, Utc::now()).await?;
     store::clear(task, Utc::now()).await?;
     workflow::published(task, &pull.commit).await
 }
@@ -269,34 +301,81 @@ pub(crate) async fn started(task: i64) -> HostResult<bool> {
     .unwrap_or(false))
 }
 
+#[derive(Clone, Copy)]
+enum ReadyUpdate {
+    Ready,
+    Draft,
+    Preserve,
+}
+
 /// Stores the published pull request. A new commit on the same pull request keeps the time it was first published.
-async fn record(task: i64, pull: &TaskPullRequest, now: DateTime<Utc>) -> HostResult<()> {
+async fn record(
+    task: i64,
+    pull: &TaskPullRequest,
+    ready: ReadyUpdate,
+    now: DateTime<Utc>,
+) -> HostResult<()> {
     let previous_commit = pull_request(task).await?.map(|prior| prior.commit);
     let text = serde_json::to_string(pull)
         .map_err(|error| crate::database_error(laravel::Error::msg(error.to_string())))?;
-    store::sql(
-        "INSERT INTO task_publications (task_id, pull_request, published_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT (task_id) DO UPDATE SET
-             published_at = CASE
-                 WHEN json_extract(task_publications.pull_request, '$.number')
-                    = json_extract(excluded.pull_request, '$.number')
-                 THEN task_publications.published_at ELSE excluded.published_at END,
-             pr_ready_at = CASE
-                 WHEN json_extract(task_publications.pull_request, '$.number')
-                    = json_extract(excluded.pull_request, '$.number')
-                 THEN task_publications.pr_ready_at ELSE NULL END,
-             pr_enqueued_at = CASE
-                 WHEN json_extract(task_publications.pull_request, '$.number')
-                    = json_extract(excluded.pull_request, '$.number')
-                 THEN task_publications.pr_enqueued_at ELSE NULL END,
-             pull_request = excluded.pull_request",
-    )?
-    .bind(task)
-    .bind(text)
-    .bind(store::ts(now))
-    .statement()
-    .await
-    .map_err(crate::database_error)?;
+    let now_ts = store::ts(now);
+    let ready_at = matches!(ready, ReadyUpdate::Ready).then(|| now_ts.clone());
+    let statement = match ready {
+        ReadyUpdate::Ready => {
+            "INSERT INTO task_publications (task_id, pull_request, published_at, pr_ready_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (task_id) DO UPDATE SET
+                 published_at = CASE
+                     WHEN json_extract(task_publications.pull_request, '$.number')
+                        = json_extract(excluded.pull_request, '$.number')
+                     THEN task_publications.published_at ELSE excluded.published_at END,
+                 pr_ready_at = CASE
+                     WHEN json_extract(task_publications.pull_request, '$.number')
+                        = json_extract(excluded.pull_request, '$.number')
+                     THEN COALESCE(task_publications.pr_ready_at, excluded.pr_ready_at)
+                     ELSE excluded.pr_ready_at END,
+                 pr_enqueued_at = CASE
+                     WHEN json_extract(task_publications.pull_request, '$.number')
+                        = json_extract(excluded.pull_request, '$.number')
+                     THEN task_publications.pr_enqueued_at ELSE NULL END,
+                 pull_request = excluded.pull_request"
+        }
+        ReadyUpdate::Draft => {
+            "INSERT INTO task_publications (task_id, pull_request, published_at, pr_ready_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (task_id) DO UPDATE SET
+                 published_at = CASE
+                     WHEN json_extract(task_publications.pull_request, '$.number')
+                        = json_extract(excluded.pull_request, '$.number')
+                     THEN task_publications.published_at ELSE excluded.published_at END,
+                 pr_ready_at = NULL,
+                 pr_enqueued_at = NULL,
+                 pull_request = excluded.pull_request"
+        }
+        ReadyUpdate::Preserve => {
+            "INSERT INTO task_publications (task_id, pull_request, published_at, pr_ready_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (task_id) DO UPDATE SET
+                 published_at = CASE
+                     WHEN json_extract(task_publications.pull_request, '$.number')
+                        = json_extract(excluded.pull_request, '$.number')
+                     THEN task_publications.published_at ELSE excluded.published_at END,
+                 pr_ready_at = CASE
+                     WHEN json_extract(task_publications.pull_request, '$.number')
+                        = json_extract(excluded.pull_request, '$.number')
+                     THEN task_publications.pr_ready_at ELSE NULL END,
+                 pr_enqueued_at = CASE
+                     WHEN json_extract(task_publications.pull_request, '$.number')
+                        = json_extract(excluded.pull_request, '$.number')
+                     THEN task_publications.pr_enqueued_at ELSE NULL END,
+                 pull_request = excluded.pull_request"
+        }
+    };
+    store::sql(statement)?
+        .bind(task)
+        .bind(text)
+        .bind(now_ts)
+        .bind(ready_at)
+        .statement()
+        .await
+        .map_err(crate::database_error)?;
     if previous_commit.as_ref() != Some(&pull.commit) {
         store::clear_admission_refusal(task).await?;
     }
@@ -315,6 +394,34 @@ pub(crate) async fn record_ready(task: i64, now: DateTime<Utc>) -> HostResult<()
     .await
     .map_err(crate::database_error)?;
     Ok(())
+}
+
+/// Records that the task's published pull request is ready if no ready time was recorded yet.
+pub(crate) async fn record_ready_if_missing(task: i64, now: DateTime<Utc>) -> HostResult<()> {
+    store::sql(
+        "UPDATE task_publications SET pr_ready_at = COALESCE(pr_ready_at, ?2) WHERE task_id = ?1",
+    )?
+    .bind(task)
+    .bind(store::ts(now))
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// Whether the task has a recorded ready (non-draft) pull request publication and no unready managed draft.
+pub(crate) async fn ready_publication(task: i64) -> HostResult<bool> {
+    let recorded =
+        store::sql("SELECT pr_ready_at IS NOT NULL FROM task_publications WHERE task_id = ?1")?
+            .bind(task)
+            .scalar::<bool>()
+            .await
+            .map_err(crate::database_error)?
+            .unwrap_or(false);
+    if !recorded {
+        return Ok(false);
+    }
+    Ok(workflow::draft(task).await?.is_none_or(|d| d.ready))
 }
 
 /// Records that Orbit just put the task's published pull request in the merge queue: a new admission, which replaces
@@ -555,7 +662,9 @@ mod tests {
         .await
         .unwrap();
 
-        record(task, &pull(7, 'a'), first).await.unwrap();
+        record(task, &pull(7, 'a'), ReadyUpdate::Preserve, first)
+            .await
+            .unwrap();
         assert_eq!(published_at(task).await, Some(store::ts(first)));
 
         let ready_first = first + TimeDelta::minutes(5);
@@ -613,15 +722,22 @@ mod tests {
         record_queued(task, read).await.unwrap();
         assert_eq!(admitted(task).await.unwrap(), Some(store::ts(read)));
 
-        record(task, &pull(7, 'b'), first + TimeDelta::hours(1))
-            .await
-            .unwrap();
+        record(
+            task,
+            &pull(7, 'b'),
+            ReadyUpdate::Preserve,
+            first + TimeDelta::hours(1),
+        )
+        .await
+        .unwrap();
         assert_eq!(published_at(task).await, Some(store::ts(first)));
         let stored = pull_request(task).await.unwrap().unwrap();
         assert_eq!((stored.number, stored.commit), (7, pull(7, 'b').commit));
 
         let later = first + TimeDelta::hours(2);
-        record(task, &pull(8, 'c'), later).await.unwrap();
+        record(task, &pull(8, 'c'), ReadyUpdate::Preserve, later)
+            .await
+            .unwrap();
         assert_eq!(published_at(task).await, Some(store::ts(later)));
         let reset = store::sql(
             "SELECT pr_ready_at, pr_enqueued_at FROM task_publications WHERE task_id = ?1",
@@ -693,16 +809,27 @@ mod tests {
         let first = Utc::now();
         let correction = first + TimeDelta::hours(1);
         let conflict = first + TimeDelta::hours(2);
-        record(task, &pull(7, 'a'), first).await.unwrap();
-        record(task, &pull(7, 'a'), first + TimeDelta::minutes(5))
+        record(task, &pull(7, 'a'), ReadyUpdate::Preserve, first)
             .await
             .unwrap();
-        record(task, &pull(7, 'b'), correction).await.unwrap();
+        record(
+            task,
+            &pull(7, 'a'),
+            ReadyUpdate::Preserve,
+            first + TimeDelta::minutes(5),
+        )
+        .await
+        .unwrap();
+        record(task, &pull(7, 'b'), ReadyUpdate::Preserve, correction)
+            .await
+            .unwrap();
         tasks::transaction(async { published(task, &pull(7, 'c')).await })
             .await
             .unwrap();
         // A retry after the conflict round publishes nothing new.
-        record(task, &pull(7, 'c'), conflict).await.unwrap();
+        record(task, &pull(7, 'c'), ReadyUpdate::Preserve, conflict)
+            .await
+            .unwrap();
 
         let kept = revisions(task).await;
         let commits: Vec<_> = kept.iter().map(|(c, n, _)| (c.clone(), *n)).collect();
@@ -724,7 +851,9 @@ mod tests {
             pull(7, 'c').commit
         );
         // Going back to an earlier commit is a new revision too.
-        record(task, &pull(7, 'a'), conflict).await.unwrap();
+        record(task, &pull(7, 'a'), ReadyUpdate::Preserve, conflict)
+            .await
+            .unwrap();
         assert_eq!(revisions(task).await.len(), 4);
     }
 
@@ -753,10 +882,17 @@ mod tests {
         .await
         .unwrap();
         let first = Utc::now() - TimeDelta::days(1);
-        record(task, &pull(7, 'a'), first).await.unwrap();
-        record(task, &pull(7, 'b'), first + TimeDelta::hours(1))
+        record(task, &pull(7, 'a'), ReadyUpdate::Preserve, first)
             .await
             .unwrap();
+        record(
+            task,
+            &pull(7, 'b'),
+            ReadyUpdate::Preserve,
+            first + TimeDelta::hours(1),
+        )
+        .await
+        .unwrap();
         store::sql(
             "INSERT INTO task_publications (task_id, pull_request, published_at) VALUES (?1, ?2, NULL)",
         )
@@ -790,8 +926,12 @@ mod tests {
         );
         assert_eq!(revisions(legacy).await, [("d".repeat(40), 9, updated)]);
         // The next publication appends revision 2, and a retry of the backfilled one appends nothing.
-        record(task, &pull(7, 'b'), Utc::now()).await.unwrap();
-        record(task, &pull(7, 'e'), Utc::now()).await.unwrap();
+        record(task, &pull(7, 'b'), ReadyUpdate::Preserve, Utc::now())
+            .await
+            .unwrap();
+        record(task, &pull(7, 'e'), ReadyUpdate::Preserve, Utc::now())
+            .await
+            .unwrap();
         assert_eq!(revisions(task).await.len(), 2);
     }
 
@@ -799,7 +939,9 @@ mod tests {
     #[laravel::test(app = crate::tests::app)]
     async fn broadcasts_and_list_rows_omit_delivery_revisions(_app: Application) {
         let task = project_and_task("waiting_for_review").await;
-        record(task, &pull(7, 'a'), Utc::now()).await.unwrap();
+        record(task, &pull(7, 'a'), ReadyUpdate::Preserve, Utc::now())
+            .await
+            .unwrap();
         let shown = tasks::show(task).await.unwrap();
         assert!(shown.get("delivery_revisions").is_none(), "{shown}");
         assert!(shown.get("evidence").is_none(), "{shown}");
@@ -833,7 +975,9 @@ mod tests {
         )
         .await
         .unwrap();
-        record(task, &pull(7, 'a'), now).await.unwrap();
+        record(task, &pull(7, 'a'), ReadyUpdate::Preserve, now)
+            .await
+            .unwrap();
         // The schema as the earlier chain left it, with a mode on the task and its Project.
         for statement in [
             "CREATE TABLE task_project_publish_modes (

@@ -422,15 +422,17 @@ pub(crate) async fn changed(task: &Row, now: DateTime<Utc>) -> HostResult<()> {
     .map_err(crate::database_error)
 }
 
-/// After a task of `owner` merged and ended: starts the owner's next `todo` task whose blockers all completed.
+/// After a task of `owner` ended: starts the owner's next `todo` task whose blockers are resolved.
 pub(crate) async fn merged(host: &Arc<dyn Host>, owner: &Owner) -> HostResult<()> {
-    let next: Vec<i64> = sql(
+    let next: Vec<i64> = sql(concat!(
         "SELECT t.id FROM tasks t
          WHERE t.owner_environment_id = ?1 AND t.owner_thread_id = ?2 AND t.parent_id IS NULL AND t.status = 'todo'
            AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
-               WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))
-         ORDER BY t.ready_at, t.id",
-    )?
+               WHERE d.task_id = t.id AND ",
+        store::unresolved_blocker!("t"),
+        ")
+         ORDER BY t.ready_at, t.id"
+    ))?
     .bind(&owner.environment_id)
     .bind(&owner.thread_id)
     .select()

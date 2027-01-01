@@ -188,11 +188,19 @@ impl Fleet {
             let Ok(Some(status)) = board_status(task) else {
                 continue;
             };
-            if status.ended() {
-                continue;
-            }
             let data = page.tasks.get(&task.id);
             let binding = data.and_then(Summary::binding);
+            if status.ended() {
+                if status == TaskStatus::Completed
+                    && let Some(binding) = binding
+                {
+                    match binding.instance_id {
+                        Some(id) => ask.instances.push(id),
+                        None => ask.reserved.push((task.project_id, binding.name.clone())),
+                    }
+                }
+                continue;
+            }
             match binding.map(|b| (b, b.instance_id)) {
                 Some((binding, Some(id))) => {
                     ask.instances.push(id);
@@ -434,6 +442,36 @@ fn hub_state(
         return hub;
     };
     if status.ended() {
+        let binding = data.binding();
+        if status == TaskStatus::Completed && binding.is_some() {
+            let facts = fleet.facts.as_ref();
+            let observed = crate::wake::observe(facts, task, status, binding, &data.wake);
+            hub.instance_state = observed.state;
+            hub.instance_id = observed.instance_id();
+            if let Some(copy) = observed.facts.as_ref() {
+                hub.power = match copy.power.as_str() {
+                    "awake" => TaskPower::Awake,
+                    "asleep" => TaskPower::Asleep,
+                    _ => TaskPower::Unknown,
+                };
+                hub.setup = match copy.status.as_str() {
+                    "active" => TaskSetup::Ready,
+                    "creating" | "failed" | "destroying" => TaskSetup::NotReady,
+                    _ => TaskSetup::Unknown,
+                };
+                if hub.power != TaskPower::Awake || hub.setup != TaskSetup::Ready {
+                    hub.conn_server = TaskConnServer::Unavailable;
+                } else if facts
+                    .and_then(|facts| facts.environments.get(&copy.id))
+                    .is_some_and(|environment| data.agents_match(environment))
+                {
+                    hub.conn_server = TaskConnServer::Usable;
+                }
+            }
+            if End::Complete.check(task).is_ok() {
+                hub.available_actions.push(TaskAction::Complete);
+            }
+        }
         return hub;
     }
     let facts = fleet.facts.as_ref();

@@ -612,7 +612,10 @@ fn waking() -> Refusal {
 
 /// Core can remove a stopped Mac VM, but only Tasks may wake it to run Project teardown steps.
 async fn parked_completion(task: &Row, facts: &InstanceFacts) -> HostResult<bool> {
-    if task.merged_at.is_none() || facts.status != "active" || facts.busy || facts.power != "asleep"
+    if !crate::merged::ready_to_complete(task).await?
+        || facts.status != "active"
+        || facts.busy
+        || facts.power != "asleep"
     {
         return Ok(false);
     }

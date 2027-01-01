@@ -189,9 +189,20 @@ async fn merged_into(s: &TestState, head: &str, base: Option<&str>) -> Value {
     serde_json::from_str(&response.text()).unwrap()
 }
 
-/// A Hub with Tasks, the Project `shop` on GitHub through the App, and an online node.
+/// A Hub with Tasks, the Project `shop` on GitHub through the App with `auto_merge` enabled, and an online node.
 async fn hub(app: &Application) -> (TestState, i64) {
     let (s, project) = ready(app).await;
+    db::sql(
+        "INSERT INTO task_project_settings (project_id, auto_merge, maintenance, updated_at)
+         VALUES (?1, 'on', 'off', ?2)
+         ON CONFLICT (project_id) DO UPDATE SET auto_merge = 'on', updated_at = excluded.updated_at",
+    )
+    .unwrap()
+    .bind(project)
+    .bind(db::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
     store_app_with_secret(TEST_KEY, Some(SECRET)).await;
     node(&s, NODE, "linux", true).await;
     (s, project)
@@ -314,7 +325,10 @@ async fn shown_until(s: &TestState, task: i64, check: impl Fn(&Value) -> bool) -
 }
 
 async fn completed(s: &TestState, task: i64) -> Value {
-    let shown = shown_until(s, task, |shown| shown["status"] == "completed").await;
+    let shown = shown_until(s, task, |shown| {
+        shown["status"] == "completed" && shown["instance_id"].is_null()
+    })
+    .await;
     assert_eq!(shown["attention"], Value::Null, "{shown}");
     assert_eq!(shown["needs_attention"], false, "{shown}");
     assert_eq!(shown["instance_id"], Value::Null, "{shown}");
@@ -597,19 +611,21 @@ async fn a_merge_during_a_wake_ends_the_task_once_the_wake_ends(app: Application
     assert_eq!(node_runs(&s, rpc::kind::TASK_WORK), 1);
 }
 
-/// A teardown that fails keeps the task with its merge and flags `cleanup_failed`; `task:complete` retries only the
-/// cleanup.
+/// A teardown that fails still commits `completed` immediately once the merge is confirmed, retains the Instance, and
+/// flags `cleanup_failed`; `task:complete` retries only the cleanup.
 #[tokio::test]
 async fn a_teardown_that_fails_flags_cleanup_failed_and_task_complete_retries_it() {
     let destroy_fails = Arc::new(AtomicBool::new(true));
     let app = app_with(Arc::clone(&destroy_fails));
     app.scope(async || {
         let (s, project) = hub(&app).await;
-        let (task, _) = published(project, "waiting_for_review", APPROVED).await;
+        let (task, instance) = published(project, "waiting_for_review", APPROVED).await;
         merged(&s, MERGED).await;
         let shown = attention(&s, task, "cleanup_failed").await;
-        assert_eq!(shown["status"], "waiting_for_review", "{shown}");
-        // The merge is the task's result: only `task:complete` ends it now, also forced.
+        assert_eq!(shown["status"], "completed", "{shown}");
+        assert!(shown["ended_at"].is_string(), "{shown}");
+        assert_eq!(shown["instance_id"], json!(instance), "{shown}");
+        // The merge is the task's result: only `task:complete` retries its cleanup now.
         assert_eq!(
             shown["hub"]["available_actions"],
             json!(["complete"]),
@@ -635,6 +651,7 @@ async fn a_teardown_that_fails_flags_cleanup_failed_and_task_complete_retries_it
             "{done:?}"
         );
         completed(&s, task).await;
+        assert!(instances::get(instance).await.unwrap().is_none());
         assert_eq!(
             merged_at(task).await,
             recorded,
@@ -1345,33 +1362,23 @@ async fn still_blocked(s: &TestState, id: &Value, blocker: i64) {
     assert_eq!(super::provisions().await, 0);
 }
 
-/// A merge whose cleanup fails does not release the task that waits for it, nor does the same merge delivered again:
-/// only the completion that commits the blocker's final status does, and it starts the dependant exactly once.
+/// A confirmed merge commits the blocker's `completed` status immediately and releases its dependant once, even when
+/// asynchronous Instance cleanup fails; duplicate merges, the cleanup retry, and Hub restarts start nothing more.
 #[tokio::test]
 async fn a_merge_releases_its_dependants_only_once_the_blocker_completes() {
     let destroy_fails = Arc::new(AtomicBool::new(true));
     let app = app_with(Arc::clone(&destroy_fails));
     app.scope(async || {
         let (s, project) = hub(&app).await;
-        let (task, _) = published(project, "waiting_for_review", APPROVED).await;
+        let (task, instance) = published(project, "waiting_for_review", APPROVED).await;
         let id = dependant(&s, task).await;
         crate::extensions::settle_background().await;
         still_blocked(&s, &id, task).await;
 
         merged(&s, MERGED).await;
-        attention(&s, task, "cleanup_failed").await;
-        crate::extensions::settle_background().await;
-        still_blocked(&s, &id, task).await;
-        // GitHub delivers the merge again: nothing changes.
-        merged(&s, MERGED).await;
-        crate::extensions::settle_background().await;
-        still_blocked(&s, &id, task).await;
-
-        destroy_fails.store(false, Ordering::SeqCst);
-        let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/complete"), None).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-        lifecycle_done(&app, &body["data"], "tasks.complete").await;
-        completed(&s, task).await;
+        let shown = attention(&s, task, "cleanup_failed").await;
+        assert_eq!(shown["status"], "completed", "{shown}");
+        assert_eq!(shown["instance_id"], json!(instance), "{shown}");
         crate::extensions::settle_background().await;
         crate::api::tests::task_settled(&app, &id).await;
         assert_eq!(super::provisions().await, 1, "the dependant started once");
@@ -1379,6 +1386,23 @@ async fn a_merge_releases_its_dependants_only_once_the_blocker_completes() {
             show(&s, &id).await["start_waiting"]["code"],
             "tasks.blocked"
         );
+
+        // GitHub delivers the merge again: nothing changes.
+        merged(&s, MERGED).await;
+        crate::extensions::settle_background().await;
+        crate::api::tests::task_settled(&app, &id).await;
+        assert_eq!(super::provisions().await, 1);
+
+        // Retrying cleanup removes the Instance and starts nothing more.
+        destroy_fails.store(false, Ordering::SeqCst);
+        let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/complete"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        lifecycle_done(&app, &body["data"], "tasks.complete").await;
+        completed(&s, task).await;
+        assert!(instances::get(instance).await.unwrap().is_none());
+        crate::extensions::settle_background().await;
+        crate::api::tests::task_settled(&app, &id).await;
+        assert_eq!(super::provisions().await, 1);
 
         // A late duplicate of the merge, and a Hub start, start nothing more.
         merged(&s, MERGED).await;

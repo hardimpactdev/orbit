@@ -684,6 +684,7 @@ pub(crate) async fn reconcile_tick() -> HostResult<()> {
     };
     let mut projects: BTreeSet<i64> = auto_merge_projects(&*host).await?.into_iter().collect();
     projects.extend(reviews.published_projects().await?);
+    projects.extend(crate::merged::completed_unmerged_blocker_projects().await?);
     for project in projects {
         if let Err(error) = reconcile_project(&host, &reviews, project).await {
             tracing::warn!(
@@ -745,8 +746,9 @@ async fn reconcile_project_after(
     let published = reviews
         .published_tasks(project, TaskPublicationMatch::Any)
         .await?;
+    let blocked_merges = crate::merged::completed_unmerged_blockers(project).await?;
     let auto_merge_on = auto_merge(&**host, project).await?;
-    if published.is_empty() && !auto_merge_on {
+    if published.is_empty() && blocked_merges.is_empty() && !auto_merge_on {
         return Ok(());
     }
     let repository = match connected_repository(&**host, project).await {
@@ -772,6 +774,31 @@ async fn reconcile_project_after(
                 code = error.code,
                 "Could not reconcile the task's pull request"
             );
+        }
+    }
+    for &(task, number) in &blocked_merges {
+        match repository.pull_any(number).await {
+            Ok(pull) if pull.merged => {
+                if let Err(error) = merged(&**host, project, &pull).await {
+                    tracing::warn!(
+                        project,
+                        task,
+                        pr = number,
+                        code = error.code,
+                        "Could not record merge of completed blocker pull request"
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    project,
+                    task,
+                    pr = number,
+                    code = error.code,
+                    "Could not read completed blocker pull request"
+                );
+            }
         }
     }
     if !auto_merge_on {
@@ -1508,6 +1535,18 @@ async fn reconcile_task(
         (pull, head, recorded)
     };
     problem::observe_head(task, &head).await?;
+    let auto_merge_on = auto_merge(&**host, project).await?;
+    if !auto_merge_on
+        && !pull.draft
+        && crate::workflow::draft(task)
+            .await?
+            .is_none_or(|draft| draft.ready)
+        && crate::merged::can_auto_complete_ready(task).await?
+    {
+        crate::publish::record_ready_if_missing(task, chrono::Utc::now()).await?;
+        reviews.set_admission_refusal(task, None).await?;
+        return crate::merged::schedule_ready_if_open(task).await;
+    }
     if !recorded.holds_merge_refusal(&head) {
         clear_merge_refusal_state(&**reviews, task).await?;
     }
@@ -1675,6 +1714,10 @@ async fn reconcile_task(
     } else {
         pull
     };
+    if !auto_merge_on && !pull.draft && crate::merged::can_auto_complete_ready(task).await? {
+        reviews.set_admission_refusal(task, None).await?;
+        return crate::merged::schedule_ready_if_open(task).await;
+    }
     // A confirmed conflict comes first, with or without `auto_merge`, and needs no CI read: a task under repair is
     // never admitted, and its repaired head clears what was recorded for this one. Tasks reads GitHub again only for the
     // conflict this read shows.
@@ -1776,8 +1819,7 @@ async fn reconcile_task(
         }
     }
 
-    if !auto_merge(&**host, project).await? {
-        refuse(&**reviews, task, "tasks.pr_merge.auto_merge_off").await?;
+    if !auto_merge_on {
         return Ok(acted);
     }
     Ok(admit_task(host, reviews, repository, task, pull, Ok(ci)).await? || acted)

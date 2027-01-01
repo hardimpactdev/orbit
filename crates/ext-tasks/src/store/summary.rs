@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::{
     Project, Result, Row, TaskInstance, card, id_list, opt_time, parse_time, project_row, sql,
-    start_row, subtasks_of, waiting,
+    start_row, subtasks_of, unresolved_blocker, waiting,
 };
 use crate::{
     brief::draft, brief_review, correction, dependencies, retries, retries::RetryKind, runner,
@@ -241,19 +241,33 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
         };
     }
 
-    let rows = sql("SELECT d.task_id, d.blocker_id FROM task_dependencies d
-         LEFT JOIN tasks t ON t.id = d.blocker_id AND d.blocker_deleted_at IS NULL
-         WHERE d.task_id IN (SELECT value FROM json_each(?1)) AND t.status IS NOT 'completed'
-         ORDER BY d.task_id, d.position, d.blocker_id")?
-    .bind(ids)
-    .select()
-    .await?;
-    for row in rows {
-        page.tasks
-            .entry(row.try_get(0)?)
-            .or_default()
-            .blockers
-            .push(row.try_get(1)?);
+    let blocked: Vec<i64> = page
+        .tasks
+        .iter()
+        .filter(|(_, summary)| summary.blocked())
+        .map(|(id, _)| *id)
+        .collect();
+    if !blocked.is_empty() {
+        let blocked = id_list(&blocked);
+        let rows = sql(concat!(
+            "SELECT d.task_id, d.blocker_id FROM task_dependencies d
+             JOIN tasks task ON task.id = d.task_id
+             LEFT JOIN tasks x ON x.id = d.blocker_id AND d.blocker_deleted_at IS NULL
+             WHERE d.task_id IN (SELECT value FROM json_each(?1)) AND ",
+            unresolved_blocker!("task"),
+            "
+             ORDER BY d.task_id, d.position, d.blocker_id"
+        ))?
+        .bind(&blocked)
+        .select()
+        .await?;
+        for row in rows {
+            page.tasks
+                .entry(row.try_get(0)?)
+                .or_default()
+                .blockers
+                .push(row.try_get(1)?);
+        }
     }
     Ok(page)
 }

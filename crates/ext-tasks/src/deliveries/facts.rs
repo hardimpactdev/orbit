@@ -40,6 +40,7 @@ pub(super) struct Facts {
     gate: Option<Paused>,
     attention: Option<AttentionReason>,
     hold_explanation: Option<&'static str>,
+    merged: bool,
     ended: Option<TaskEventKind>,
 }
 
@@ -107,6 +108,7 @@ impl Facts {
             gate,
             attention: row.attention.as_ref().map(|attention| attention.reason),
             hold_explanation: hold.map(|(_, explanation)| explanation),
+            merged: row.merged_at.is_some(),
             ended: match status {
                 TaskStatus::Completed => Some(TaskEventKind::Merged),
                 TaskStatus::Cancelled | TaskStatus::Failed => Some(TaskEventKind::Cancelled),
@@ -253,13 +255,16 @@ impl Facts {
                 "stopped at a failed check that the agents cannot repair".into()
             }
             TaskEventKind::PublishFailed => "could not publish its commit".into(),
-            TaskEventKind::Merged => match &task.next_task_key {
-                Some(next) => format!("merged. {next} is next in its chain"),
-                None if task.chain_total.is_some() && task.chain_complete => {
-                    "merged. It was the last open task of its chain".into()
+            TaskEventKind::Merged => {
+                let done = if self.merged { "merged" } else { "completed" };
+                match &task.next_task_key {
+                    Some(next) => format!("{done}. {next} is next in its chain"),
+                    None if task.chain_total.is_some() && task.chain_complete => {
+                        format!("{done}. It was the last open task of its chain")
+                    }
+                    None => done.into(),
                 }
-                None => "merged".into(),
-            },
+            }
             TaskEventKind::Cancelled => "was cancelled".into(),
         };
         format!("{} {what}.", task.task_key)

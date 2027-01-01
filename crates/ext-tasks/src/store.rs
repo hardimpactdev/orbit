@@ -56,7 +56,7 @@ pub(crate) fn parse_time(s: &str) -> Result<DateTime<Utc>> {
         .map_err(|e| laravel::Error::msg(format!("stored timestamp {s:?}: {e}")).into())
 }
 
-fn opt_time(r: &SqlRow, i: usize) -> Result<Option<DateTime<Utc>>> {
+pub(crate) fn opt_time(r: &SqlRow, i: usize) -> Result<Option<DateTime<Utc>>> {
     r.try_get::<Option<String>>(i)?
         .map(|s| parse_time(&s))
         .transpose()
@@ -620,20 +620,47 @@ pub(crate) async fn track_blocked_wait(task: i64) -> Result<()> {
     Ok(())
 }
 
+/// SQL predicate matching an unresolved row of `task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id`
+/// for a dependent task aliased as `$task`.
+///
+/// A cross-Project blocker resolves once it is `completed`. A same-Project blocker that published a pull request and
+/// completed without a merge (`auto_merge: off`) stays unresolved until GitHub records its merge, because the
+/// dependant's starting commit must contain the blocker's merge commit.
+macro_rules! unresolved_blocker {
+    ($task:literal) => {
+        concat!(
+            "(d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed' \
+             OR (x.project_id = ",
+            $task,
+            ".project_id AND x.merge_commit_sha IS NULL AND x.merged_at IS NULL \
+                AND EXISTS (SELECT 1 FROM task_publications p WHERE p.task_id = x.id)))"
+        )
+    };
+}
+pub(crate) use unresolved_blocker;
+
 /// Adds the time since the last count in which `todo` task `task` had an unresolved blocker to its blocked wait, up to
 /// `now`. Call it in the transaction that changes the task's blockers, before the change, and in the one that starts it.
 ///
-/// Every blocker counts from the last count until it completed (`ended_at`), or until `now` while it has not, so the
-/// longest one is the union of them all. A deleted blocker never completes. The wait becomes untracked when the clock
+/// Every blocker counts from the last count until it resolved (`ended_at`, or `merged_at` when a same-Project
+/// `auto_merge: off` blocker completed on publication and merged later), or until `now` while it has not, so the
+/// longest one is the union of them all. A deleted blocker never resolves. The wait becomes untracked when the clock
 /// went back or a completed blocker has no end, and an untracked wait stays so.
 pub(crate) async fn count_blocked_wait(task: i64, now: DateTime<Utc>) -> Result<()> {
     sql("WITH span AS (
-            SELECT CAST(round(unixepoch(blocked_wait_at, 'subsec') * 1000) AS INTEGER) AS since,
+            SELECT project_id,
+                   CAST(round(unixepoch(blocked_wait_at, 'subsec') * 1000) AS INTEGER) AS since,
                    CAST(round(unixepoch(?2, 'subsec') * 1000) AS INTEGER) AS now
             FROM tasks WHERE id = ?1
          ), blockers AS (
             SELECT CASE WHEN d.blocker_deleted_at IS NULL AND b.status = 'completed'
-                        THEN min(CAST(round(unixepoch(b.ended_at, 'subsec') * 1000) AS INTEGER), span.now)
+                             AND NOT (b.project_id = span.project_id AND b.merge_commit_sha IS NULL
+                                      AND b.merged_at IS NULL
+                                      AND EXISTS (SELECT 1 FROM task_publications p WHERE p.task_id = b.id))
+                        THEN min(CAST(round(unixepoch(
+                            CASE WHEN b.project_id = span.project_id AND b.merged_at IS NOT NULL
+                                      AND b.ended_at IS NOT NULL AND b.merged_at > b.ended_at
+                                 THEN b.merged_at ELSE b.ended_at END, 'subsec') * 1000) AS INTEGER), span.now)
                         ELSE span.now END AS until
             FROM span JOIN task_dependencies d ON d.task_id = ?1 LEFT JOIN tasks b ON b.id = d.blocker_id
          )
@@ -1518,15 +1545,19 @@ pub(crate) async fn end_request(task: i64) -> Result<bool> {
 /// their dedicated queues drain them in FIFO order ([`crate::queue`]). A start that waits for its blockers, or has a
 /// blocker that has not completed, is excluded too: its blockers' end releases it ([`crate::dependencies`]).
 pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
-    sql("SELECT b.task_id FROM task_starts b JOIN tasks t ON t.id = b.task_id
+    sql(concat!(
+        "SELECT b.task_id FROM task_starts b JOIN tasks t ON t.id = b.task_id
          WHERE b.start_requested_at IS NOT NULL AND t.status = 'todo' AND (?1 IS NULL OR t.project_id = ?1)
             AND (
                 (b.host IS NULL AND (b.waiting_code IS NULL OR b.waiting_code NOT IN (?2, ?3, ?4, ?5, ?6)))
                 OR b.slot_taken_at IS NOT NULL
             )
             AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
-                WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))
-         ORDER BY t.ready_at, b.task_id")?
+                WHERE d.task_id = t.id AND ",
+        unresolved_blocker!("t"),
+        ")
+         ORDER BY t.ready_at, b.task_id"
+    ))?
     .bind(project)
     .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
     .bind(crate::dependencies::BLOCKED)
@@ -1560,16 +1591,18 @@ pub(crate) async fn requested_backlog() -> Result<Vec<i64>> {
 /// ([`Row::hold`]), and a task with a blocker that has not completed waits for it ([`crate::dependencies::recover`] holds
 /// it).
 pub(crate) async fn unqueued_todo() -> Result<Vec<i64>> {
-    sql(
+    sql(concat!(
         "SELECT t.id FROM tasks t LEFT JOIN task_starts b ON b.task_id = t.id
          WHERE t.parent_id IS NULL AND t.status = 'todo'
             AND (t.attention_reason IS NULL OR t.attention_reason IN
                 ('owner_thread_missing', 'owner_thread_archived', 'owner_environment_missing'))
             AND b.instance_id IS NULL AND b.start_requested_at IS NULL
             AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
-                WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))
-         ORDER BY t.ready_at, t.id",
-    )?
+                WHERE d.task_id = t.id AND ",
+        unresolved_blocker!("t"),
+        ")
+         ORDER BY t.ready_at, t.id"
+    ))?
     .select()
     .await?
     .iter()
@@ -1652,12 +1685,33 @@ pub(crate) async fn provisioned(task: i64, instance: i64, now: DateTime<Utc>) ->
     Ok(())
 }
 
+/// Whether ending a task deletes its `task_instances` row or keeps it while async Instance removal runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstanceRow {
+    Remove,
+    Keep,
+}
+
 /// Ends a task with `status`, clearing its attention, which closes its open `task_attention_events` row. Returns whether the
 /// task was open until now: a repeated end counts nothing.
+#[cfg(test)]
 pub(crate) async fn end(
     task: i64,
     status: crate::model::TaskStatus,
     now: DateTime<Utc>,
+) -> Result<bool> {
+    end_keeping_instance(task, status, now, InstanceRow::Remove).await
+}
+
+/// [`end`], optionally keeping the `task_instances` binding (name, instance ID, host and VM slot) while asynchronous
+/// Instance removal runs or retries after completion. When `instance` is [`InstanceRow::Keep`], start/wake/teardown
+/// requests on the binding are cleared, and [`finish_cleanup`] removes the row once `instance.destroy` confirms the
+/// Instance gone.
+pub(crate) async fn end_keeping_instance(
+    task: i64,
+    status: crate::model::TaskStatus,
+    now: DateTime<Utc>,
+    instance: InstanceRow,
 ) -> Result<bool> {
     let now = ts(now);
     let open =
@@ -1685,18 +1739,59 @@ pub(crate) async fn end(
     .statement()
     .await?;
     dequeue(task).await?;
-    sql("DELETE FROM task_instances WHERE task_id = ?1")?
-        .bind(task)
-        .statement()
-        .await?;
+    match instance {
+        InstanceRow::Keep => {
+            sql("UPDATE task_instances
+                 SET active_owner = NULL, attempt_generation = attempt_generation + 1,
+                     start_requested_at = NULL, waiting_code = NULL, waiting_message = NULL,
+                     waiting_since = NULL, queued_at = NULL,
+                     wake_requested_at = NULL, wake_operation_id = NULL,
+                     wake_waiting_code = NULL, wake_waiting_message = NULL, wake_waiting_since = NULL,
+                     teardown_end = NULL
+                 WHERE task_id = ?1")?
+            .bind(task)
+            .statement()
+            .await?;
+        }
+        InstanceRow::Remove => {
+            sql("DELETE FROM task_instances WHERE task_id = ?1")?
+                .bind(task)
+                .statement()
+                .await?;
+        }
+    }
     // An ended task holds no Project reservation; one its successor holds stays.
     crate::reservation::release(task).await?;
-    // An ended task retries nothing.
+    // An ended task retries nothing (a failed async cleanup records a fresh `cleanup` retry afterwards).
     sql("DELETE FROM task_retries WHERE task_id = ?1")?
         .bind(task)
         .statement()
         .await?;
     Ok(open)
+}
+
+/// Completes asynchronous cleanup of an ended task once its task Instance is confirmed removed: deletes its retained
+/// `task_instances` row (releasing any held VM slot), removes any `cleanup` retry row, and clears `cleanup_failed`.
+pub(crate) async fn finish_cleanup(task: i64, now: DateTime<Utc>) -> Result<()> {
+    let now = ts(now);
+    sql("DELETE FROM task_instances WHERE task_id = ?1")?
+        .bind(task)
+        .statement()
+        .await?;
+    sql("DELETE FROM task_retries WHERE task_id = ?1 AND kind = 'cleanup'")?
+        .bind(task)
+        .statement()
+        .await?;
+    sql(
+        "UPDATE tasks SET attention_reason = NULL, attention_message = NULL, attention_since = NULL,
+            updated_at = ?2
+         WHERE id = ?1 AND attention_reason = 'cleanup_failed'",
+    )?
+    .bind(task)
+    .bind(&now)
+    .statement()
+    .await?;
+    Ok(())
 }
 
 /// Task groups that still own a running workflow's Instance.
@@ -2092,7 +2187,8 @@ pub(crate) async fn spillover(
 /// Resolve the current task override or Project default. An override without a hint never inherits
 /// the Project hint. A changed execution policy must go back through lifecycle validation.
 pub(crate) async fn mac_waiters() -> Result<Vec<(i64, String, Option<Runner>)>> {
-    sql("SELECT b.task_id, COALESCE(b.queued_at, b.start_requested_at),
+    sql(concat!(
+        "SELECT b.task_id, COALESCE(b.queued_at, b.start_requested_at),
             CASE WHEN t.runner_template IS NULL THEN r.node ELSE t.runner_node END,
             CASE WHEN t.runner_template IS NULL THEN COALESCE((SELECT name FROM node_names WHERE id = r.node), r.node)
                  ELSE COALESCE((SELECT name FROM node_names WHERE id = t.runner_node), t.runner_node) END,
@@ -2105,8 +2201,11 @@ pub(crate) async fn mac_waiters() -> Result<Vec<(i64, String, Option<Runner>)>> 
             AND t.status = 'todo'
             AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL AND b.waiting_code = ?1
             AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
-                WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))
-         ORDER BY b.queued_at, b.task_id")?
+                WHERE d.task_id = t.id AND ",
+        unresolved_blocker!("t"),
+        ")
+         ORDER BY b.queued_at, b.task_id"
+    ))?
         .bind(INSTANCE_VM_LIMIT_REACHED).select().await?.iter()
         .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, Runner::from_columns(r.try_get(2)?, r.try_get(3)?, r.try_get(4)?))))
         .collect()
@@ -2275,16 +2374,18 @@ pub(crate) async fn queued_ahead(code: &str, queued_at: &str, task: i64) -> Resu
 
 /// Nested fleets need x86 nodes. Give them first use of shared capacity, FIFO within each group.
 pub(crate) async fn linux_queued_starts() -> Result<Vec<i64>> {
-    sql(
+    sql(concat!(
         "SELECT b.task_id FROM task_starts b JOIN tasks t ON t.id = b.task_id
          WHERE b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
            AND b.waiting_code = ?1 AND b.start_requested_at IS NOT NULL
            AND b.instance_id IS NULL AND t.status = 'todo'
            AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
-                WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))
+                WHERE d.task_id = t.id AND ",
+        unresolved_blocker!("t"),
+        ")
          ORDER BY EXISTS (SELECT 1 FROM project_nested_fleets f WHERE f.project_id = t.project_id) DESC,
-                  b.queued_at ASC, b.task_id ASC",
-    )?
+                  b.queued_at ASC, b.task_id ASC"
+    ))?
     .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
     .select()
     .await?

@@ -144,8 +144,11 @@ impl TaskMergeQueue for PullRequestReactions {
                 .branch_head(&pull.base.name)
                 .await
                 .map_err(github_error)?;
-            // Only `Open` counts: a closed pull request is neither open nor taken for merged here.
-            let open = state(&pull)? == PullRequestState::Open;
+            // Only open pull requests (ready or draft) count: a closed pull request is neither open nor merged here.
+            let open = matches!(
+                state(&pull)?,
+                PullRequestState::Open | PullRequestState::Draft
+            );
             let queued =
                 open && queue_state(&repository, &pull, &head).await? == QueueState::Queued;
             Ok(LivePullRequest {
@@ -189,7 +192,13 @@ impl TaskMergeQueue for PullRequestReactions {
     ) -> BoxFuture<'_, HostResult<PullRequestState>> {
         Box::pin(async move {
             Ok(match cancellable(project, number).await? {
-                Cancellable::Open(..) => PullRequestState::Open,
+                Cancellable::Open(open) => {
+                    if open.1.draft {
+                        PullRequestState::Draft
+                    } else {
+                        PullRequestState::Open
+                    }
+                }
                 Cancellable::Ended(ended) => ended,
             })
         })
@@ -269,7 +278,9 @@ async fn cancellable(project: i64, number: u64) -> HostResult<Cancellable> {
         Err(_) => return Err(crate::conflict::github_unavailable()),
     }
     Ok(match state(&pull).map_err(unavailable)? {
-        PullRequestState::Open => Cancellable::Open(Box::new((repository, pull))),
+        PullRequestState::Open | PullRequestState::Draft => {
+            Cancellable::Open(Box::new((repository, pull)))
+        }
         ended => Cancellable::Ended(ended),
     })
 }
@@ -310,8 +321,8 @@ async fn close(project: i64, number: u64) -> HostResult<PullRequestState> {
     }
 }
 
-/// Whether GitHub shows `pull` open, closed unmerged or merged. Only GitHub's own `merged` answer is a merge; a closed
-/// pull request without it is closed unmerged. A merged answer without its time is no answer.
+/// Whether GitHub shows `pull` open (ready), draft, closed unmerged or merged. Only GitHub's own `merged` answer is a
+/// merge; a closed pull request without it is closed unmerged. A merged answer without its time is no answer.
 pub(crate) fn state(pull: &PullRequest) -> HostResult<PullRequestState> {
     if pull.merged {
         let merged_at = pull
@@ -324,10 +335,12 @@ pub(crate) fn state(pull: &PullRequest) -> HostResult<PullRequestState> {
             merge_commit_sha: pull.merge_commit_sha.clone(),
         }));
     }
-    Ok(if pull.state == "open" {
-        PullRequestState::Open
-    } else {
+    Ok(if pull.state != "open" {
         PullRequestState::ClosedUnmerged
+    } else if pull.draft {
+        PullRequestState::Draft
+    } else {
+        PullRequestState::Open
     })
 }
 
@@ -1710,27 +1723,39 @@ mod tests {
 
     #[test]
     fn a_closed_pull_request_is_merged_only_on_githubs_own_merged_answer() {
-        let pull = |state: &str, merged: bool, merged_at: Option<&str>| -> PullRequest {
+        let pull = |state: &str,
+                    draft: bool,
+                    merged: bool,
+                    merged_at: Option<&str>|
+         -> PullRequest {
             serde_json::from_value(serde_json::json!({
-                "number": 7, "node_id": "PR_7",
-                "user": {"id": 18, "login": "orbit-acme[bot]", "type": "Bot"},
-                "head": {"ref": "task", "sha": "0123456789abcdef0123456789abcdef01234567", "repo": null},
-                "base": {"ref": "main", "sha": "0123456789abcdef0123456789abcdef01234568", "repo": null},
-                "state": state, "draft": false, "merged": merged, "merged_at": merged_at,
-                "merge_commit_sha": "fedcba9876543210fedcba9876543210fedcba98",
-            }))
-            .unwrap()
+                    "number": 7, "node_id": "PR_7",
+                    "user": {"id": 18, "login": "orbit-acme[bot]", "type": "Bot"},
+                    "head": {"ref": "task", "sha": "0123456789abcdef0123456789abcdef01234567", "repo": null},
+                    "base": {"ref": "main", "sha": "0123456789abcdef0123456789abcdef01234568", "repo": null},
+                    "state": state, "draft": draft, "merged": merged, "merged_at": merged_at,
+                    "merge_commit_sha": "fedcba9876543210fedcba9876543210fedcba98",
+                }))
+                .unwrap()
         };
         assert_eq!(
-            state(&pull("open", false, None)).unwrap(),
+            state(&pull("open", false, false, None)).unwrap(),
             PullRequestState::Open
         );
         assert_eq!(
-            state(&pull("closed", false, None)).unwrap(),
+            state(&pull("open", true, false, None)).unwrap(),
+            PullRequestState::Draft
+        );
+        assert_eq!(
+            state(&pull("closed", false, false, None)).unwrap(),
+            PullRequestState::ClosedUnmerged
+        );
+        assert_eq!(
+            state(&pull("closed", true, false, None)).unwrap(),
             PullRequestState::ClosedUnmerged
         );
         let PullRequestState::Merged(merged) =
-            state(&pull("closed", true, Some("2026-12-20T10:00:00Z"))).unwrap()
+            state(&pull("closed", false, true, Some("2026-12-20T10:00:00Z"))).unwrap()
         else {
             panic!("a merged pull request");
         };
@@ -1740,7 +1765,7 @@ mod tests {
             Some("fedcba9876543210fedcba9876543210fedcba98")
         );
         // A merged answer without its time is no answer: never assumed.
-        assert!(state(&pull("closed", true, None)).is_err());
+        assert!(state(&pull("closed", false, true, None)).is_err());
     }
 
     #[test]

@@ -2,10 +2,10 @@
 title: "task:complete"
 sidebarTitle: "task:complete"
 openapi: "/openapi.json POST /api/v1/tasks/{task}/complete"
-description: "Finish the cleanup of a task whose pull request merged."
+description: "Complete a task or retry asynchronous Instance cleanup."
 ---
 
-Use `task:complete` to confirm a missed merge, finish a held merge or retry cleanup. Orbit only accepts the task’s own recorded pull request. Completion never publishes work. See [automatic completion](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges).
+Use `task:complete` to confirm a missed merge, finish a held merge, complete an `auto_merge: off` task with a published ready pull request, or retry asynchronous Instance cleanup. Orbit only accepts the task’s own recorded pull request. Completion never publishes work. See [automatic completion](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges).
 
 ```bash
 curl -s -X POST "$HUB/api/v1/tasks/1/complete"
@@ -16,14 +16,14 @@ curl -s -X POST "$HUB/api/v1/tasks/1/complete"
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-complete` when `tasks` is enabled.
-- **Recorded merge.** A task in `waiting_for_review`, `running` or `reviewing` can finish once Orbit has recorded its merge. Repeating completion on a completed task succeeds without changes.
-- **Missed webhook.** Only a task in `waiting_for_review` can request a live check without a recorded merge. Orbit reads the published pull request from GitHub and records a confirmed merge. If the Project has a default branch, the merge must target it. A missing publication or an open or closed-unmerged pull request returns `409 tasks.not_merged`. A failed GitHub service read returns `503 github.unavailable`.
+- **Recorded merge or ready pull request.** A task in `waiting_for_review`, `running` or `reviewing` can finish once Orbit has recorded its merge. On a Project with `auto_merge` off, a task in `waiting_for_review` can also complete once it has a published ready (non-draft) pull request, without waiting for `merged_at`. Repeating completion on a completed task retries any remaining Instance cleanup, or succeeds without changes once the Instance is gone.
+- **Missed webhook or unrecorded readiness.** Only a task in `waiting_for_review` can request a live check without a recorded merge (or recorded ready pull request when `auto_merge` is off). Orbit reads the published pull request from GitHub and records a confirmed merge targeting the default branch (or readiness when `auto_merge` is off and the pull request is open and non-draft). With `auto_merge` on, a missing publication or an open or closed-unmerged pull request returns `409 tasks.not_merged`. With `auto_merge` off, a missing publication, an unready draft pull request or a closed-unmerged pull request returns `409 tasks.not_ready`. A failed GitHub service read returns `503 github.unavailable`.
 - **Asynchronous**: Returns HTTP `202 Accepted` with a running Operation and `poll_after_seconds`.
 
-### After a confirmed merge
+### Completion and asynchronous cleanup
 
-- **Cleanup.** The Operation stops any running check, applies the [work check](#unsaved-work), captures history and usage on an awake Instance, then destroys the Instance. It cancels open subtasks, releases the reservation and any held slot, and marks the task `completed`.
-- **Retry.** Failed removal keeps the current status and any held slot and flags `cleanup_failed`. Orbit limits automatic retries and backs off between attempts. Repeat `task:complete` for a manual retry. Repeated webhooks and restarts do not reset the retry budget.
+- **Immediate completion.** Once the completion prerequisite holds and the [work check](#unsaved-work) passes, Orbit cancels open subtasks, releases the reservation and any held slot, and commits `completed` immediately (capturing history and usage on an awake Instance first), then destroys the task Instance.
+- **Retry.** If destroying the Instance fails (for example when its worker node is offline), the task stays `completed` while keeping its Instance record and flags `cleanup_failed`. Orbit limits automatic retries and backs off between attempts, and retries immediately when the node returns. Repeat `task:complete` for a manual retry. Repeated webhooks and restarts do not reset the retry budget or emit duplicate completion events.
 - **History**: The task's subtasks, receipts, agents and usage stay readable with [`task:show`](/api/task/show) and [`task:agent:list`](/api/task/agent-list).
 
 ## Unsaved work
@@ -46,7 +46,8 @@ Send no body or `{}` for normal cleanup. The only optional body field is the boo
 | `409` | `extension.busy` | Another start, cancel, complete, publication or merge step holds the task. |
 | `409` | `tasks.subtask_lifecycle` | The record is a subtask; a subtask ends with its task. |
 | `409` | `tasks.not_completable` | The task is not `waiting_for_review` or `completed`, and no merge of its pull request is recorded. |
-| `409` | `tasks.not_merged` | The task's pull request has not merged. |
+| `409` | `tasks.not_merged` | On an `auto_merge: on` Project, the task's pull request has not merged. |
+| `409` | `tasks.not_ready` | On an `auto_merge: off` Project, the task has no published ready (non-draft) pull request. |
 | `422` | `validation_failed` | Invalid task identifier, unknown body field or nonboolean `force`. |
 | `503` | `github.unavailable` | No merge is recorded, and GitHub could not be read to check for one. |
 

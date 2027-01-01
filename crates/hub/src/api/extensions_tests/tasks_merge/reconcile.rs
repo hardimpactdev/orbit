@@ -443,10 +443,7 @@ async fn an_unknown_mergeability_waits_for_the_next_read_and_a_conflict_dequeue_
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(SECRET)).await;
-        assert_eq!(
-            patch_project(&s, json!({"auto_merge": "off"})).await.0,
-            StatusCode::OK
-        );
+        github.lock().unwrap().failing_ci = true;
 
         // GitHub has not computed mergeability: nothing starts, and no timer reads it again.
         tick().await;
@@ -682,11 +679,11 @@ async fn merge_evidence(task: i64) -> (Option<String>, Option<String>, Option<St
     )
 }
 
-/// `task:complete` with no merged webhook (`task/complete`): an open or closed-unmerged pull request is refused with
-/// `tasks.not_merged`, `force` included, and GitHub that cannot be read refuses with `503`; nothing starts. Once GitHub
-/// shows the pull request merged, `task:complete` records the merge and its commit before the teardown and ends the task
-/// as `tasks.complete`, never archived; a repeat needs no GitHub. A late merged delivery, delivered twice, ends nothing
-/// again.
+/// `task:complete` with no merged webhook on an `auto_merge: on` Project (`task/complete`): an open or closed-unmerged
+/// pull request is refused with `tasks.not_merged`, `force` included, and GitHub that cannot be read refuses with
+/// `503`; nothing starts. Once GitHub shows the pull request merged, `task:complete` records the merge and its commit
+/// before the teardown and ends the task as `tasks.complete`, never archived; a repeat needs no GitHub. A late merged
+/// delivery, delivered twice, ends nothing again.
 #[tokio::test]
 async fn task_complete_confirms_a_dropped_merge_webhook_live_and_refuses_an_unmerged_pull_request()
 {
@@ -695,10 +692,6 @@ async fn task_complete_confirms_a_dropped_merge_webhook_live_and_refuses_an_unme
     app.scope(async || {
         let s = state(&app).await;
         let project = auto_merge_project(&s).await;
-        assert_eq!(
-            patch_project(&s, json!({"auto_merge": "off"})).await.0,
-            StatusCode::OK
-        );
         db::insert_node(BUILD_NODE, "10.44.0.42", &["app-dev".into()], Utc::now())
             .await
             .unwrap();
@@ -789,6 +782,86 @@ async fn task_complete_confirms_a_dropped_merge_webhook_live_and_refuses_an_unme
     .await;
 }
 
+/// `task:complete` on an `auto_merge: off` Project (`task/complete`): a draft or closed-unmerged pull request is
+/// refused with `tasks.not_ready`, `force` included, and GitHub that cannot be read refuses with `503`. An open ready
+/// (non-draft) pull request completes the task immediately without `merged_at` and destroys its task Instance.
+#[tokio::test]
+async fn task_complete_on_auto_merge_off_completes_ready_pr_and_refuses_draft_or_closed() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), merge_node_order, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let project = auto_merge_project(&s).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "off"})).await.0,
+            StatusCode::OK
+        );
+        db::insert_node(BUILD_NODE, "10.44.0.42", &["app-dev".into()], Utc::now())
+            .await
+            .unwrap();
+        let node = s.bus.agent().unwrap();
+        db::record_seal_key(BUILD_NODE, &node.seal_key(BUILD_NODE))
+            .await
+            .unwrap();
+        let (task, instance) = task(project, BRANCH, BUILD_NODE).await;
+        assert!(
+            crate::presence::test_seen(BUILD_NODE, "0.1.0", Utc::now())
+                .await
+                .unwrap()
+        );
+        publication(task, 61, HEAD).await;
+        let mut pull = pull_json(61, BRANCH);
+        pull["draft"] = json!(true);
+        github.lock().unwrap().pulls.insert(61, pull);
+
+        // Draft, then closed without a merge: never taken for ready, forced or not.
+        for closed in [false, true] {
+            if closed {
+                close(&github, 61, false);
+            }
+            for body in [None, Some(json!({"force": true}))] {
+                let (status, body) = complete(&s, task, body).await;
+                assert_eq!(
+                    (status, code(&body)),
+                    (StatusCode::CONFLICT, "tasks.not_ready"),
+                    "{body}"
+                );
+            }
+        }
+        // GitHub cannot be read: fail closed.
+        github.lock().unwrap().pull_fails = true;
+        let (status, body) = complete(&s, task, Some(json!({"force": true}))).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::SERVICE_UNAVAILABLE, "github.unavailable"),
+            "{body}"
+        );
+        github.lock().unwrap().pull_fails = false;
+        assert!(operations("tasks.complete").await.is_empty());
+        assert!(instances::get(instance).await.unwrap().is_some());
+
+        // Open and ready (non-draft): completes without `merged_at` and destroys the Instance.
+        github
+            .lock()
+            .unwrap()
+            .pulls
+            .insert(61, pull_json(61, BRANCH));
+        let (status, body) = complete(&s, task, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["data"]["kind"], "tasks.complete", "{body}");
+        let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        let done = settled(&app, id, task).await;
+        assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+        let (merged_at, recorded_commit, archived_at, status) = merge_evidence(task).await;
+        assert_eq!(merged_at, None);
+        assert_eq!(recorded_commit, None);
+        assert_eq!(archived_at, None);
+        assert_eq!(status, "completed");
+        assert!(instances::get(instance).await.unwrap().is_none());
+    })
+    .await;
+}
+
 const CI: &str = "tasks.pr_merge.ci_not_green";
 
 /// A task's approved pull request 61, [`published`] and mergeable without a queue, on a repository without any CI.
@@ -857,10 +930,23 @@ async fn a_reviewed_draft_without_ci_becomes_ready_and_merges_only_with_auto_mer
                 "{read:?}"
             );
             let refusal = admission_refusal(&s, task).await;
-            if auto_merge {
-                assert_eq!(refusal, Value::Null);
-            } else {
-                assert_eq!(refusal, "tasks.pr_merge.auto_merge_off");
+            assert_eq!(refusal, Value::Null);
+            if !auto_merge {
+                crate::extensions::settle_background().await;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let (_, body) =
+                        call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+                    if body["data"]["status"] == "completed" {
+                        assert_eq!(body["data"]["merged_at"], Value::Null, "{body}");
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "auto_merge: off task never completed after ready promotion: {body}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
             }
             let merged = if auto_merge && !queue {
                 vec![(61, HEAD.to_owned())]

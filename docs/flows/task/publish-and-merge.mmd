@@ -2,7 +2,7 @@ sequenceDiagram
   %% kind: tasks.publish_and_merge
   %% internal: `tasks.publish_and_merge` names the Hub's reactions from a task's final approval to its merged or closed pull request; it is not a public API command, HTTP endpoint or MCP tool. Its steps run as the internal Operations `tasks.sync`, `tasks.publish`, `tasks.pr_ready` and, with `auto_merge`, `tasks.pr_merge`
   %% internal: trusted GitHub feedback and merge rounds act only on a published pull request; `task:request-changes` on a published approval starts the same fixup round as trusted feedback (see `task/request-changes`)
-  %% internal: Task reactions run with or without auto_merge. Merge admission requires it.
+  %% internal: Task reactions run on managed drafts regardless of auto_merge, and on open ready pull requests when auto_merge is on. With auto_merge off, a ready pull request completes its task immediately and queues asynchronous Instance cleanup.
   %% internal: red CI is read on any signed check event for a published head, green or red, so a failed run that ends before a passing one still counts; a round is recorded as the fix-up source `checks:<head>` in `task_feedback_fixups`, which also counts the task's red CI rounds
   %% internal: pulls/reactive.rs refreshes live state on relevant deliveries, publication and the ten-minute reconciliation. Overlapping ticks skip and a failed read leaves the pull request for a later refresh.
   %% internal: `task_pull_state` keeps, per pull request and always for one head, the first red check (`failed_sha`, `failed_check`, its check run and workflow run IDs) and GitHub's last dequeue (`dequeued_sha`, `dequeued_reason`, `dequeued_group_sha`); a new head clears both; a merged pull request drops its row, while one closed unmerged keeps it; `open` says whether a live read last found it open, so a close is remembered also when nothing else was recorded, and `task:show` stops waiting for its review and checks; the next read that finds it open again sets it back; and a `pull_request` `reopened` ends a dequeue's hold, as does Orbit queuing the pull request again, which starts a new queue cycle; a red check a delivery names is recorded once the live read confirms its commit is the head, and a later failure never replaces the first one recorded; the first red check is audit evidence for `task:insights` and never holds admission by itself; `recovered_at` says when a live read found every selected check of that head green after it, and a newer failure on the head clears it, whether a delivery names it or only a later read finds it; while a failure is recorded, every refresh reads the head's checks again, also during a repair or a conflict round and when the recovery of an approval declines, also when GitHub confirms a conflict on it; only a managed draft that hands its confirmed conflict to a round does so without a CI read, so `task:show` reports the head's current checks while the first failure stays
@@ -103,7 +103,7 @@ sequenceDiagram
           %%> - Start the next queued request once in arrival order before considering Ready.
           G->>GH: Mark Ready only on the same live mergeable head with no holds · verify head again
           %%> - Unknown mergeability allows CI and review to progress. Wait for a live positive answer before marking Ready. A human conversion back to draft stays on hold.
-          %%> - Ready also runs with auto_merge off.
+          %%> - Ready also runs with auto_merge off; once Ready, an `auto_merge: off` task transitions directly to `completed` and queues asynchronous Instance removal.
         end
       end
       opt Project has auto_merge on
@@ -145,9 +145,9 @@ sequenceDiagram
       end
     end
   end
-  Note over G,GH: Keep the Instance while the pull request is open
+  Note over G,GH: Keep the Instance while a draft or auto_merge: on pull request is open
   %%> What it does:
-  %%> - opening the pull request never completes the task or destroys its Instance: CI can still fail, a reviewer can request changes and the default branch can move
+  %%> - with `auto_merge` off, publishing or promoting a ready pull request immediately completes the task and destroys its Instance asynchronously (below); with `auto_merge` on (or while still a managed draft), the Instance stays for CI repairs, review feedback and conflict resolution
   opt task waiting on its pull request
     G->>I: Park the task Instance<br/>instance.sleep · see task/park-and-wake
     %%> Checks:
@@ -158,7 +158,7 @@ sequenceDiagram
     %%> - on macOS, `vmpal stop` releases the running slot to the shared Mac pool. The VM keeps its pinned `host` and needs a slot there to wake (see `task/slot-release`)
   end
   loop while the pull request is open
-    G->>GH: Refresh on relevant signed events and every ten minutes<br/>also with auto_merge off
+    G->>GH: Refresh on relevant signed events and every ten minutes<br/>drafts and auto_merge: on pull requests
     %%> - Check, status, pull request and merge queue events identify affected publications (check and status deliveries match both the published head and an open pull request's evicted merge group `dequeued_group_sha`). Check-start and rerun deliveries (`check_suite` `requested`/`rerequested`, `check_run` `created`/`rerequested`, `status` `pending`) only read live CI for tasks with hosted-CI `check_failed` attention or an unconfirmed `claimed` rerun, clearing `check_failed` immediately when checks are running again (including a failed required summary whose workflow has a running job and no concrete failed sibling). A push to the default branch concerns all task publications in the Project, and with auto_merge on also each open pull request of `hardimpactdev/orbit` outside tasks that a merge conflict evicted. With auto_merge on, reconciliation also checks open pull requests outside tasks.
     %%> - An enqueue delivery only requests a refresh. Only live queue membership at the exact held head releases a stale dequeue or enqueue refusal. Before acting on an eviction after reading CI, verify the hold again under the task lock and leave a new queue entry alone.
     %%> - Recheck conflicts before CI. Repeat admission on the live head when auto_merge is enabled. Reuse CI only for that same SHA.
@@ -347,19 +347,20 @@ sequenceDiagram
       %%> - wait for a running wake or request one safety wake if needed. Retry a failed read after wake for up to 30 seconds
       %%> - unsaved, unknown or unreadable work or a failed wake keeps the Instance and flags `unsaved_work`. Use `task:complete` with `force: true` to skip the check. A merged task refuses `task:cancel`
     end
-    G->>I: Once cleared, destroy the task Instance<br/>instance.destroy
+    G->>D: Mark completed immediately once work is safe<br/>ended_at · workflow stopped · reservation and any held slot released
+    G-)G: Wake the shared Mac FIFO and release dependants<br/>on slot release · see task/slot-release
+    G->>I: Destroy the task Instance asynchronously<br/>instance.destroy
     %%> What it does:
-    %%> - reads usage and refreshes history for every agent of an awake Instance, then destroys the Instance; core's destroy removes the task's AI Router key
+    %%> - reads usage and refreshes history for every agent of an awake Instance before committing `completed`, then destroys the Instance; core's destroy removes the task's AI Router key
     alt Instance destroyed
       I-->>G: Instance gone
-      G->>D: Mark completed<br/>ended_at · workflow stopped · reservation and any held slot released
-      G-)G: Wake the shared Mac FIFO<br/>on Mac VM removal or slot release · see task/slot-release
+      G->>D: Clear Instance record and any cleanup_failed flag
     else destroy fails
       I--xG: Operation failed
-      G->>D: Keep merged_at and the status<br/>needs_attention cleanup_failed · keep any held slot
+      G->>D: Keep completed status and Instance record<br/>needs_attention cleanup_failed · schedule retry
       %%> What it does:
-      %%> - Retry with task:complete. Automatic retries use backoff and a limited budget. When the Instance's node returns, the Hub retries cleanup immediately, even once the budget is spent (see `task/turn-failure`).
-      %%> - `task:show` shows the flag with the message "The pull request merged, but the task Instance could not be removed: …. Use task:complete to retry." and offers only `complete`
+      %%> - Completion is already committed; only asynchronous Instance cleanup retries. Automatic retries use backoff and a limited budget, and run immediately when the Instance's node returns, even once the budget is spent (see `task/turn-failure`). Retry manually with task:complete.
+      %%> - `task:show` shows `status: completed` with `cleanup_failed` and offers only `complete`
     end
     G-)G: Follow merge_commit_sha into the live release<br/>after the end · the task Instance is not kept for it
     %%> What it does:

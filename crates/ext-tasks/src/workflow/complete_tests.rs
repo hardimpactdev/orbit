@@ -361,3 +361,413 @@ async fn a_merge_recorded_during_a_cancel_ends_the_task_completed(_app: Applicat
     assert_eq!(merge_commit.as_deref(), Some(MERGE_COMMIT));
     assert_eq!(archived_at, None);
 }
+
+/// On `auto_merge: off` (both explicit `"off"` and default absent settings row), publishing a ready (non-draft) pull
+/// request transitions the task directly to `completed` without `merged_at` and destroys its task Instance.
+#[laravel::test(app = app)]
+async fn auto_merge_off_ready_pr_publish_completes_immediately_and_destroys_instance(
+    _app: Application,
+) {
+    for explicit_row in [true, false] {
+        let group = task_with_instance().await;
+        if explicit_row {
+            set_auto_merge(group.project_id, "off").await;
+        } else {
+            tasks_store::sql("DELETE FROM task_project_settings WHERE project_id = ?1")
+                .unwrap()
+                .bind(group.project_id)
+                .statement()
+                .await
+                .unwrap();
+        }
+        approved_unpublished(&group, None).await;
+        let fake = fake("awake").await;
+        let destroys_before = fake
+            .calls()
+            .iter()
+            .filter(|c| **c == "instance_destroy")
+            .count();
+        publish::schedule(fake.host(), group.id);
+        for _ in 0..400 {
+            settle(&fake).await;
+            let row = tasks::find(group.id).await.unwrap();
+            if tasks::status_of(&row).unwrap() == TaskStatus::Completed
+                && tasks_store::task_instance(group.id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let row = tasks::find(group.id).await.unwrap();
+        assert_eq!(
+            tasks::status_of(&row).unwrap(),
+            TaskStatus::Completed,
+            "explicit_row={explicit_row}"
+        );
+        assert!(row.merged_at.is_none());
+        assert!(
+            tasks_store::task_instance(group.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|c| **c == "instance_destroy")
+                .count()
+                - destroys_before,
+            1
+        );
+        // Clean up for the second loop iteration.
+        tasks_store::sql("DELETE FROM tasks")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        tasks_store::sql("DELETE FROM projects")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+    }
+}
+
+/// On `auto_merge: off`, `task:complete` succeeds on a published ready pull request without requiring `merged_at`,
+/// while refusing missing, draft, unready managed-draft, or closed-unmerged pull requests with `409 tasks.not_ready`.
+#[laravel::test(app = app)]
+async fn auto_merge_off_task_complete_accepts_ready_pr_and_refuses_not_ready(_app: Application) {
+    let (group, fake) = waiting().await;
+    set_auto_merge(group.project_id, "off").await;
+
+    // Draft and closed-unmerged pull requests are refused with `409 tasks.not_ready`.
+    for state in [PullRequestState::Draft, PullRequestState::ClosedUnmerged] {
+        github(Ok(state.clone())).await;
+        let refused = complete(&fake, group.id, b"").await.unwrap_err();
+        assert_eq!(
+            (refused.status, refused.code),
+            (409, "tasks.not_ready"),
+            "{state:?}"
+        );
+    }
+    untouched(&fake, group.id).await;
+
+    // An unready managed draft is refused even if GitHub were not consulted.
+    tasks_store::sql(
+        "UPDATE task_workflows SET state = json_set(state, '$.review.draft', json(?2)) WHERE task_id = ?1",
+    )
+    .unwrap()
+    .bind(group.id)
+    .bind(json!({"head": HEAD, "needs_evidence": false, "ci": null, "reviewed": false, "ready": false}).to_string())
+    .statement()
+    .await
+    .unwrap();
+    github(Ok(PullRequestState::Open)).await;
+    let refused = complete(&fake, group.id, b"").await.unwrap_err();
+    assert_eq!((refused.status, refused.code), (409, "tasks.not_ready"));
+    tasks_store::sql(
+        "UPDATE task_workflows SET state = json_remove(state, '$.review.draft') WHERE task_id = ?1",
+    )
+    .unwrap()
+    .bind(group.id)
+    .statement()
+    .await
+    .unwrap();
+
+    // Missing publication is refused with `409 tasks.not_ready` without asking GitHub.
+    let reads_before = *queue().await.state_reads.lock().unwrap();
+    tasks_store::sql("DELETE FROM task_publications WHERE task_id = ?1")
+        .unwrap()
+        .bind(group.id)
+        .statement()
+        .await
+        .unwrap();
+    let refused = complete(&fake, group.id, b"").await.unwrap_err();
+    assert_eq!((refused.status, refused.code), (409, "tasks.not_ready"));
+    assert_eq!(*queue().await.state_reads.lock().unwrap(), reads_before);
+
+    // Restore publication without `pr_ready_at`: live GitHub `Open` confirms readiness and completes without `merged_at`.
+    tasks_store::sql(
+        "INSERT INTO task_publications (task_id, pull_request, published_at) VALUES (?1, ?2, ?3)",
+    )
+    .unwrap()
+    .bind(group.id)
+    .bind(
+        json!({"number": 7, "url": "https://github.com/acme/shop/pull/7", "commit": HEAD})
+            .to_string(),
+    )
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    github(Ok(PullRequestState::Open)).await;
+    complete(&fake, group.id, b"").await.unwrap();
+    settle(&fake).await;
+
+    let row = tasks::find(group.id).await.unwrap();
+    assert_eq!(tasks::status_of(&row).unwrap(), TaskStatus::Completed);
+    assert!(row.merged_at.is_none());
+    assert!(
+        tasks_store::task_instance(group.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|c| **c == "instance_destroy")
+            .count(),
+        1
+    );
+}
+
+/// Startup reconciliation (`merged::reconcile`) transitions an existing `waiting_for_review` `auto_merge: off` task
+/// with a legacy ready pull request (`pr_ready_at = NULL`, stale `check_failed` attention and `ci_not_green` refusal,
+/// sleeping task instance) directly to `completed` and destroys its task instance without waking it.
+#[laravel::test(app = app)]
+async fn auto_merge_off_startup_reconcile_completes_legacy_ready_task(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    set_auto_merge(group.project_id, "off").await;
+    // Simulate a legacy waiting_for_review task like DLF-3: no pr_ready_at, stale hosted-CI attention/refusal, asleep.
+    tasks_store::sql("UPDATE task_publications SET pr_ready_at = NULL WHERE task_id = ?1")
+        .unwrap()
+        .bind(group.id)
+        .statement()
+        .await
+        .unwrap();
+    tasks_store::sql(
+        "UPDATE tasks
+         SET attention_reason = 'check_failed',
+             attention_message = 'Hosted CI failed.',
+             attention_since = ?2,
+             admission_refusal = 'tasks.pr_merge.ci_not_green',
+             admission_refused_head = ?3
+         WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(group.id)
+    .bind(tasks_store::ts(Utc::now()))
+    .bind(HEAD)
+    .statement()
+    .await
+    .unwrap();
+    let fake = fake("asleep").await;
+    github(Ok(PullRequestState::Open)).await;
+
+    crate::merged::reconcile().await.unwrap();
+    for _ in 0..400 {
+        settle(&fake).await;
+        let row = tasks::find(group.id).await.unwrap();
+        if tasks::status_of(&row).unwrap() == TaskStatus::Completed
+            && tasks_store::task_instance(group.id)
+                .await
+                .unwrap()
+                .is_none()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let row = tasks::find(group.id).await.unwrap();
+    assert_eq!(tasks::status_of(&row).unwrap(), TaskStatus::Completed);
+    assert!(row.merged_at.is_none());
+    assert!(row.attention.is_none());
+    assert!(row.admission_refusal.is_none());
+    assert!(
+        tasks_store::task_instance(group.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|c| **c == "instance_destroy")
+            .count(),
+        1
+    );
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|c| **c == "instance_wake")
+            .count(),
+        0,
+        "parked legacy task should destroy without waking"
+    );
+}
+
+/// Interrupted async cleanup (Hub restart after `status = 'completed'` committed but before `instance.destroy`
+/// finished or recorded `cleanup_failed`) resumes automatically on `merged::reconcile()` without emitting duplicate
+/// completion events.
+#[laravel::test(app = app)]
+async fn interrupted_async_cleanup_resumes_on_reconcile_without_duplicate_completion_events(
+    _app: Application,
+) {
+    let (group, fake) = waiting().await;
+    tasks_store::sql(
+        "UPDATE tasks
+         SET owner_environment_id = 'env', owner_thread_id = 'thread-1',
+             status = 'completed', ended_at = ?2, merged_at = ?2
+         WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(group.id)
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    tasks_store::sql(
+        "INSERT INTO task_delivery_states (task_id, environment_id, thread_id, seen, ended)
+         VALUES (?1, 'env', 'thread-1', NULL, 1)",
+    )
+    .unwrap()
+    .bind(group.id)
+    .statement()
+    .await
+    .unwrap();
+
+    crate::merged::reconcile().await.unwrap();
+    for _ in 0..400 {
+        settle(&fake).await;
+        if tasks_store::task_instance(group.id)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    crate::deliveries::settled().await;
+
+    assert!(
+        tasks_store::task_instance(group.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|c| **c == "instance_destroy")
+            .count(),
+        1
+    );
+    assert!(
+        fake.deliveries.lock().unwrap().is_empty(),
+        "resuming interrupted cleanup must emit no duplicate completion events"
+    );
+}
+
+/// An `auto_merge: off` blocker completed when its ready pull request is published releases a cross-Project dependant
+/// immediately, while keeping a same-Project dependant in `Gate::Waiting` (`tasks.blocked`, awaiting merge) until
+/// GitHub records the blocker's merge and merge commit.
+#[laravel::test(app = app)]
+async fn auto_merge_off_blocked_by_releases_cross_project_and_waits_same_project_until_merge(
+    _app: Application,
+) {
+    let (blocker, fake) = waiting().await;
+    set_auto_merge(blocker.project_id, "off").await;
+    tasks_store::sql(
+        "INSERT INTO projects (id, name, slug, code, source_access) VALUES (2, 'other', 'other', 'OTH', 'github_app')",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+
+    let same_dep = tasks_store::insert(
+        &tasks_store::New {
+            parent: None,
+            objectives: Some(&[crate::objective::review("test", "Check checkout")]),
+            project_id: blocker.project_id,
+            title: "Same project follow-up",
+            brief: "Wait for blocker merge.",
+            status: "todo",
+            issue: None,
+            runner: None,
+            mode: None,
+            owner: None,
+            ready_at: Some(Utc::now()),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let cross_dep = tasks_store::insert(
+        &tasks_store::New {
+            parent: None,
+            objectives: Some(&[crate::objective::review("test", "Check checkout")]),
+            project_id: 2,
+            title: "Cross project follow-up",
+            brief: "Wait for blocker completion.",
+            status: "todo",
+            issue: None,
+            runner: None,
+            mode: None,
+            owner: None,
+            ready_at: Some(Utc::now()),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    crate::dependencies::set(same_dep, &[blocker.id], Utc::now())
+        .await
+        .unwrap();
+    crate::dependencies::set(cross_dep, &[blocker.id], Utc::now())
+        .await
+        .unwrap();
+
+    // Complete blocker on ready PR without merging.
+    github(Ok(PullRequestState::Open)).await;
+    complete(&fake, blocker.id, b"").await.unwrap();
+    settle(&fake).await;
+    let blocker_row = tasks::find(blocker.id).await.unwrap();
+    assert_eq!(
+        tasks::status_of(&blocker_row).unwrap(),
+        TaskStatus::Completed
+    );
+    assert!(blocker_row.merged_at.is_none());
+
+    // Cross-project dependant is clear immediately; same-project dependant stays waiting for merge (not unverifiable).
+    let cross_gate = crate::dependencies::gate(cross_dep, 2).await.unwrap();
+    assert!(cross_gate.clear(), "{cross_gate:?}");
+    let same_gate = crate::dependencies::gate(same_dep, blocker.project_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        same_gate,
+        crate::dependencies::Gate::Waiting {
+            ids: vec![blocker.id],
+            ended: None,
+            wait: crate::dependencies::BlockWait::Merge,
+        }
+    );
+
+    // Human merges the already-completed blocker's PR: records merge_commit_sha and releases same-project dependant.
+    crate::merged::PullRequests
+        .merged(
+            blocker.project_id,
+            7,
+            Some("main".into()),
+            Some(commit(HEAD)),
+            Some(MERGE_COMMIT.into()),
+            Some(Utc::now()),
+        )
+        .await
+        .unwrap();
+    let blocker_after = tasks::find(blocker.id).await.unwrap();
+    assert!(blocker_after.merged_at.is_some());
+    assert_eq!(evidence(blocker.id).await.1.as_deref(), Some(MERGE_COMMIT));
+    let same_gate_after = crate::dependencies::gate(same_dep, blocker.project_id)
+        .await
+        .unwrap();
+    assert!(same_gate_after.clear(), "{same_gate_after:?}");
+}

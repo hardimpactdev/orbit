@@ -38,7 +38,7 @@ impl TaskMergePolicy for Policy {
     }
 }
 
-pub(super) async fn auto_merge(project: i64) -> HostResult<bool> {
+pub(crate) async fn auto_merge(project: i64) -> HostResult<bool> {
     let value = default_connection()
         .map_err(database_error)?
         .query("SELECT auto_merge FROM task_project_settings WHERE project_id = ?1")

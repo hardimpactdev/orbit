@@ -58,7 +58,7 @@ async fn resolve_conflicts_refuses_unsafe_rounds_on_request_and_event_without_st
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
-        assert_eq!(patch_project(&s, json!({"auto_merge": "off"})).await.0, StatusCode::OK);
+        github.lock().unwrap().failing_ci = true;
         let conflicted = {
             let mut github = github.lock().unwrap();
             let pull = github.pulls.get_mut(&61).unwrap();
@@ -145,8 +145,11 @@ async fn resolve_conflicts_waits_for_finish_on_an_interactive_task_then_starts_t
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
-        assert_eq!(patch_project(&s, json!({"auto_merge": "off"})).await.0, StatusCode::OK);
-        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+        {
+            let mut gh = github.lock().unwrap();
+            gh.failing_ci = true;
+            gh.pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+        }
         let interactive = |state: Value| async move {
             db::sql("UPDATE task_workflows SET state = json_set(state, '$.interactive', json(?2)) WHERE task_id = ?1")
                 .unwrap().bind(task).bind(state.to_string()).statement().await.unwrap();
@@ -202,10 +205,6 @@ async fn resolve_conflicts_wakes_a_sleeping_task_instance_then_fetches_the_base_
     app.scope(async || {
         let s = state(&app).await;
         let (task, instance) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
-        assert_eq!(
-            patch_project(&s, json!({"auto_merge": "off"})).await.0,
-            StatusCode::OK
-        );
         {
             // GitHub found the conflict against a recorded base the target has since moved past: the round still
             // starts, pinned to the live tip `BASE`.
@@ -306,10 +305,6 @@ async fn resolve_conflicts_resumes_an_undelivered_turn_with_its_own_request_id()
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
-        assert_eq!(
-            patch_project(&s, json!({"auto_merge": "off"})).await.0,
-            StatusCode::OK
-        );
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
         REFUSED_TURNS.store(1, Ordering::SeqCst);
 
@@ -442,10 +437,6 @@ async fn resolve_conflicts_repins_a_round_whose_base_was_never_fetched() {
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
-        assert_eq!(
-            patch_project(&s, json!({"auto_merge": "off"})).await.0,
-            StatusCode::OK
-        );
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
         MOVED_FETCHES.store(1, Ordering::SeqCst);
         let reason = async || {
@@ -547,10 +538,6 @@ async fn resolve_conflicts_repins_a_round_saved_under_the_earlier_instruction() 
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
-        assert_eq!(
-            patch_project(&s, json!({"auto_merge": "off"})).await.0,
-            StatusCode::OK
-        );
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
         let (status, body) = call(&s, Method::POST, &path(task), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -598,7 +585,6 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
     app.scope(async || {
         let s = state(&app).await;
         let (task, instance) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
-        assert_eq!(patch_project(&s, json!({"auto_merge": "off"})).await.0, StatusCode::OK);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
         let (status, body) = call(&s, Method::POST, &path(task), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -730,10 +716,7 @@ async fn only_a_read_conflict_costs_a_conflict_read_and_a_running_round_still_ho
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
-        assert_eq!(
-            patch_project(&s, json!({"auto_merge": "off"})).await.0,
-            StatusCode::OK
-        );
+        github.lock().unwrap().failing_ci = true;
         let conflict_reads = |requests: &[String]| {
             requests
                 .iter()
@@ -746,7 +729,7 @@ async fn only_a_read_conflict_costs_a_conflict_read_and_a_running_round_still_ho
         assert_eq!(conflict_reads(&requests(&github)), 0);
         assert_eq!(
             webhook::admission_refusal(&s, task).await,
-            "tasks.pr_merge.auto_merge_off"
+            "tasks.pr_merge.ci_not_green"
         );
 
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
@@ -1069,7 +1052,6 @@ async fn rejected_successor(conflicts: bool, already_red: bool) {
     app.scope(async || {
         let s = state(&app).await;
         let (task, instance) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
-        assert_eq!(patch_project(&s, json!({"auto_merge":"off"})).await.0, StatusCode::OK);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
         assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "scheduled");
         let first = operations(KIND).await[0].id;
@@ -1300,10 +1282,6 @@ async fn clean_update_carries_once() {
         app.scope(async || {
             let s = state(&app).await;
             let task = base_updates::approved(&s, &github, &remote).await;
-            assert_eq!(
-                patch_project(&s, json!({"auto_merge": "off"})).await.0,
-                StatusCode::OK
-            );
             let receipts = base_updates::reviews(task).await;
             let update = || {
                 if rebase {
