@@ -139,6 +139,8 @@ pub enum TaskAction {
     MoveToTodo,
     /// Start or retry the task. First start rechecks the current todo contract independently of brief verdicts.
     Start,
+    /// Take the next step of a manual task paused at a gate with task:step (including while asleep to queue its wake).
+    Step,
     /// Complete reviewed work.
     Complete,
     /// Cancel the task.

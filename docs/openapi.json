@@ -48653,6 +48653,7 @@
                   "enum": [
                     "move_to_todo",
                     "start",
+                    "step",
                     "complete",
                     "cancel",
                     "request_changes",
@@ -53816,6 +53817,7 @@
                   "enum": [
                     "move_to_todo",
                     "start",
+                    "step",
                     "complete",
                     "cancel",
                     "request_changes",

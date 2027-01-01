@@ -2331,3 +2331,222 @@ async fn unbinding_at_a_review_gate_refuses_implement_step(_app: Application) {
     );
     assert_eq!(gate_of(task).await, "review_finished");
 }
+
+#[laravel::test(app = app)]
+async fn post_publish_attention_keeps_a_thirty_minute_idle_window_before_parking(
+    _app: Application,
+) {
+    let task = manual().await;
+    owned_by_a_thread(task).await;
+    let row = tasks::find(task).await.unwrap();
+    published(&row).await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    set(
+        "INSERT INTO instances (id, project_id, node, power) VALUES (?1, 1, (SELECT id FROM nodes WHERE name = 'dev'), 'awake')",
+        INSTANCE,
+    )
+    .await;
+    Box::pin(feedback_round(&host, &row)).await;
+    assert_eq!(gate_of(task).await, "post_publish_attention");
+    assert_eq!(fake.power(), "awake");
+
+    // Past the 10-minute default gate timeout (and a 15-minute check-in), post_publish_attention stays awake.
+    for minutes in [15, 29] {
+        idle_for(task, minutes).await;
+        park::idle_gates().await.unwrap();
+        park::settled().await;
+        assert!(!park::consider(&host, task).await.unwrap());
+        assert_eq!(fake.power(), "awake", "should stay awake at {minutes}m");
+    }
+
+    // Past 30 minutes idle, it reclaims the slot cleanly while keeping the gate.
+    idle_for(task, 31).await;
+    park::idle_gates().await.unwrap();
+    super::park_tests::parked(&fake).await;
+    assert_eq!(fake.power(), "asleep");
+    assert_eq!(gate_of(task).await, "post_publish_attention");
+
+    // Explicit task:park still parks immediately once awake again.
+    wake::retry(task).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(fake.power(), "awake");
+    assert_eq!(park::asked(&host, task).await.unwrap(), INSTANCE);
+    assert_eq!(fake.power(), "asleep");
+}
+
+#[laravel::test(app = app)]
+async fn sleeping_gate_offers_step_in_available_actions_and_deferred_wake_notifies_when_awake(
+    _app: Application,
+) {
+    let task = manual().await;
+    owned_by_a_thread(task).await;
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    set(
+        "INSERT INTO instances (id, project_id, node, power) VALUES (?1, 1, (SELECT id FROM nodes WHERE name = 'dev'), 'asleep')",
+        INSTANCE,
+    )
+    .await;
+    deferred_wakes::slots(&fake, 1, 1);
+    deferred_gate(&fake, task, orbit_extension::INSTANCE_TASK_CAPACITY_REACHED).await;
+
+    // Initial delivery notified the owner while asleep and deferred.
+    assert_eq!(attention_told(&fake).await, 1);
+    let first_summary = fake
+        .deliveries
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|event| event.event_kind == orbit_proto::conn::TaskEventKind::PostPublishAttention)
+        .and_then(|event| event.task.summary.clone())
+        .unwrap();
+    assert!(
+        first_summary.contains("Orbit is waking it"),
+        "{first_summary}"
+    );
+
+    // While waking, step is refused and omitted from available_actions.
+    let while_waking = read_with_hub(&fake, task).await;
+    assert_eq!(while_waking["hub"]["instance_state"], "waking");
+    let waking_actions = while_waking["hub"]["available_actions"].as_array().unwrap();
+    assert!(!waking_actions.contains(&json!("step")), "{while_waking}");
+    assert!(!waking_actions.contains(&json!("wake")), "{while_waking}");
+
+    // Capacity frees up and Hub auto-wakes the deferred gate: the owner gets a waking follow-up.
+    *fake.used_task_slots.lock().unwrap() = 0;
+    crate::queue::wake_linux(&host).await;
+    woken(&fake).await;
+    assert_eq!(fake.power(), "awake");
+    assert_eq!(attention_told(&fake).await, 2);
+    let wake_summary = fake
+        .deliveries
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|event| event.event_kind == orbit_proto::conn::TaskEventKind::PostPublishAttention)
+        .and_then(|event| event.task.summary.clone())
+        .unwrap();
+    assert!(
+        wake_summary.contains("Its task instance is now awake and ready for task:step."),
+        "{wake_summary}"
+    );
+
+    // Once awake, available_actions offers step.
+    let while_awake = read_with_hub(&fake, task).await;
+    assert_eq!(while_awake["hub"]["instance_state"], "awake");
+    assert!(
+        while_awake["hub"]["available_actions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("step")),
+        "{while_awake}"
+    );
+
+    // After idle parking, asleep gate with wake_waiting: null still offers both step and wake.
+    idle_for(task, 31).await;
+    park::idle_gates().await.unwrap();
+    super::park_tests::parked(&fake).await;
+    let while_asleep = read_with_hub(&fake, task).await;
+    assert_eq!(while_asleep["hub"]["instance_state"], "asleep");
+    assert_eq!(while_asleep["wake_waiting"], Value::Null);
+    let asleep_actions = while_asleep["hub"]["available_actions"].as_array().unwrap();
+    assert!(asleep_actions.contains(&json!("step")), "{while_asleep}");
+    assert!(asleep_actions.contains(&json!("wake")), "{while_asleep}");
+    assert!(asleep_actions.contains(&json!("cancel")), "{while_asleep}");
+
+    // Submitting task:step directly while asleep on a full node records the step and queues wake_waiting.
+    deferred_wakes::slots(&fake, 1, 1);
+    step(&fake, task, json!({"action": "implement"}))
+        .await
+        .unwrap();
+    wake::settled_claims().await;
+    let queued = read_with_hub(&fake, task).await;
+    assert_eq!(queued["manual_gate"], Value::Null);
+    assert_eq!(queued["hub"]["instance_state"], "waking");
+    assert_eq!(
+        queued["wake_waiting"]["code"],
+        orbit_extension::INSTANCE_TASK_CAPACITY_REACHED
+    );
+}
+
+#[laravel::test(app = app)]
+async fn unowned_implement_only_gate_omits_step_from_available_actions(_app: Application) {
+    let task = manual().await;
+    let row = tasks::find(task).await.unwrap();
+    published(&row).await;
+    let fake = fake("awake").await;
+    Box::pin(feedback_round(&fake.host(), &row)).await;
+    assert_eq!(gate_of(task).await, "post_publish_attention");
+
+    tasks::update(task, &json!({"owner": Value::Null}))
+        .await
+        .unwrap();
+    let shown = read_with_hub(&fake, task).await;
+    assert!(
+        !shown["hub"]["available_actions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("step")),
+        "{shown}"
+    );
+}
+
+#[laravel::test(app = app)]
+async fn recovered_failed_gate_wake_clears_attention_before_notifying_owner(_app: Application) {
+    let task = manual().await;
+    owned_by_a_thread(task).await;
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    set(
+        "INSERT INTO instances (id, project_id, node, power) VALUES (?1, 1, (SELECT id FROM nodes WHERE name = 'dev'), 'asleep')",
+        INSTANCE,
+    )
+    .await;
+    let row = tasks::find(task).await.unwrap();
+    published(&row).await;
+
+    *fake.wake_error.lock().unwrap() = Some("The node is offline.".into());
+    Box::pin(feedback_round(&host, &row)).await;
+    woken(&fake).await;
+    assert_eq!(
+        tasks::find(task)
+            .await
+            .unwrap()
+            .attention
+            .as_ref()
+            .map(|a| a.reason),
+        Some(AttentionReason::WakeFailed)
+    );
+    assert_eq!(attention_told(&fake).await, 1);
+
+    // Once the wake retries and succeeds, the wake-ready follow-up arrives with cleared attention.
+    *fake.wake_error.lock().unwrap() = None;
+    wake::retry(task).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(fake.power(), "awake");
+    assert_eq!(attention_told(&fake).await, 2);
+    let event = fake
+        .deliveries
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|event| {
+            event.event_kind == orbit_proto::conn::TaskEventKind::PostPublishAttention && event.wake
+        })
+        .cloned()
+        .unwrap();
+    assert!(!event.task.needs_attention, "{event:?}");
+    assert_eq!(event.task.attention_reason, None, "{event:?}");
+    assert!(
+        event
+            .task
+            .summary
+            .as_deref()
+            .is_some_and(|s| s.contains("Its task instance is now awake and ready for task:step.")),
+        "{event:?}"
+    );
+}

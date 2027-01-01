@@ -224,14 +224,15 @@ pub(crate) async fn claimed_on(node: &str) -> Vec<i64> {
 /// A deferred wake that still needs its sleeping task instance's slots on `node`.
 struct Sleeper {
     task: i64,
+    published: bool,
     requested_at: String,
     node: String,
     needed: usize,
 }
 
-/// The Linux wakes that wait for slots while their task instance sleeps, in request order: those that were refused them, and
-/// those whose task instance fell asleep after they were admitted without ([`Unslotted`]). One that is gone, being removed
-/// or already awake needs no slot.
+/// The Linux wakes that wait for slots while their task instance sleeps, published pull requests first and then in
+/// request order: those that were refused them, and those whose task instance fell asleep after they were admitted
+/// without ([`Unslotted`]). One that is gone, being removed or already awake needs no slot.
 async fn sleepers(host: &dyn Host) -> HostResult<Vec<Sleeper>> {
     let state = state().await;
     let unslotted = |task: i64| {
@@ -254,6 +255,7 @@ async fn sleepers(host: &dyn Host) -> HostResult<Vec<Sleeper>> {
         }
         sleepers.push(Sleeper {
             task: wake.task,
+            published: wake.published,
             requested_at: wake.requested_at,
             needed: host.wake_task_slots(wake.instance).await?.needed,
             node: facts.node,
@@ -482,10 +484,11 @@ fn takes_slot(facts: &InstanceFacts) -> bool {
 /// Why the wake of `task`'s task instance, which asks for `slots`, must wait on Linux node `node` with `cap` `task_slots`;
 /// `None` when it may claim them. Called in the transaction that claims them.
 ///
-/// Wakes take a node's slots in request order: while an older one waits for slots it can get, a later one waits behind it,
-/// even if it would fit. An explicit `task:wake` without a waiting step comes last. A wake that needs more than `cap` can
-/// get none, so nothing waits behind it. While the node is offline a wake that waits goes on waiting, instead of failing,
-/// also when the node lost its `cap` meanwhile. Without a `cap` nothing else makes a wake wait.
+/// Wakes take a node's slots with published pull requests ahead of unpublished tasks, then in request order: while a
+/// higher-priority or older wake waits for slots it can get, a later one waits behind it, even if it would fit. An
+/// explicit `task:wake` without a waiting step comes last. A wake that needs more than `cap` can get none, so nothing
+/// waits behind it. While the node is offline a wake that waits goes on waiting, instead of failing, also when the node
+/// lost its `cap` meanwhile. Without a `cap` nothing else makes a wake wait.
 async fn deferral(
     host: &dyn Host,
     task: i64,
@@ -523,17 +526,26 @@ async fn deferral(
             "Linux task node {name} has {used} of its {cap} task slots taken and the wake needs {needed}."
         )));
     }
-    let place = store::wake_requested_at(task).await?;
-    let older = waiting.iter().any(|sleeper| {
+    let place = store::wake_place(task).await?;
+    let ahead = waiting.iter().find(|sleeper| {
         sleeper.task != task
             && sleeper.needed <= whole
-            && place
-                .as_ref()
-                .is_none_or(|place| (&sleeper.requested_at, sleeper.task) < (place, task))
+            && place.as_ref().is_none_or(|place| {
+                (!sleeper.published, &sleeper.requested_at, sleeper.task)
+                    < (!place.published, &place.requested_at, task)
+            })
     });
-    Ok(older.then(|| {
+    Ok(ahead.map(|sleeper| {
+        let who = if place
+            .as_ref()
+            .is_some_and(|place| sleeper.published && !place.published)
+        {
+            "a published pull request wake"
+        } else {
+            "an older wake"
+        };
         format!(
-            "Linux task node {name} has {used} of its {cap} task slots taken and an older wake waits for the free ones."
+            "Linux task node {name} has {used} of its {cap} task slots taken and {who} waits for the free ones."
         )
     }))
 }
@@ -595,16 +607,18 @@ async fn claim_linux_slot(
                 cap = node.task_slots,
                 "Deferring task instance wake: {message}"
             );
-            if asker == Asker::Request
-                && store::defer_wake(
+            if asker == Asker::Request {
+                let changed = store::defer_wake(
                     task,
                     orbit_extension::INSTANCE_TASK_CAPACITY_REACHED,
                     &message,
                     Utc::now(),
                 )
-                .await?
-            {
-                tasks::publish(tasks::UPDATED, task).await?;
+                .await?;
+                workflow::gate::note_wake_waiting(task).await?;
+                if changed {
+                    tasks::publish(tasks::UPDATED, task).await?;
+                }
             }
             return Ok(SlotAdmission::Deferred(message));
         }
@@ -706,7 +720,9 @@ async fn defer_requested(host: &Arc<dyn Host>, task: i64, reason: &Refusal) -> H
         } else {
             reason.clone()
         };
-        if store::defer_wake(task, reason.code, &reason.message, Utc::now()).await? {
+        let changed = store::defer_wake(task, reason.code, &reason.message, Utc::now()).await?;
+        workflow::gate::note_wake_waiting(task).await?;
+        if changed {
             tasks::publish(tasks::UPDATED, task).await?;
             if reason.code == crate::owner::BUSY {
                 reopen(host).await?;
@@ -855,7 +871,15 @@ async fn begin(
             if let Err(error) = claim_wake_slot(&*admission, task).await {
                 // Explicit requests report the same capacity conflict on both platforms.
                 if request.is_some() && error.code == INSTANCE_VM_LIMIT_REACHED {
-                    return Err(refused_slots(&error.message));
+                    let row = tasks::find(task).await?;
+                    let next = if workflow::gate::step_available(&row).await?
+                        && !store::wake_requested(task).await?
+                    {
+                        CapacityNext::StepOrWait
+                    } else {
+                        CapacityNext::Wait
+                    };
+                    return Err(refused_slots(&error.message, next));
                 }
                 return Err(error);
             }
@@ -1031,12 +1055,6 @@ async fn wake_and_resume(
         })
     };
     let lock = host.lock(SLUG, &task.to_string()).await?;
-    match &woken {
-        // The task instance woke only to be read and removed.
-        Ok(()) if teardown => workflow::gate::touch(task).await?,
-        Ok(()) => workflow::gate::woken(task).await?,
-        Err(_) => {}
-    }
     if let Err(error) = &woken
         && error.code == INSTANCE_VM_LIMIT_REACHED
         && let Some(instance) = instance
@@ -1053,6 +1071,7 @@ async fn wake_and_resume(
             clear_operation(host, task).await?;
             // defer_wake only records a wait if an automatic step still needs the wake.
             store::defer_wake(task, error.code, &error.message, Utc::now()).await?;
+            workflow::gate::note_wake_waiting(task).await?;
             workflow::changed(task).await
         })
         .await?;
@@ -1061,7 +1080,25 @@ async fn wake_and_resume(
     }
     // A cancel or completion that ran meanwhile ended the request with the task.
     if !store::wake_requested(task).await? {
-        tasks::transaction(async { clear_operation(host, task).await }).await?;
+        tasks::transaction(async {
+            match &woken {
+                Ok(()) => {
+                    let row = tasks::find(task).await?;
+                    if tasks::status_of(&row)?.active()
+                        && row.merged_at.is_none()
+                        && store::teardown(task).await?.is_none()
+                        && !flagged(&row)
+                    {
+                        workflow::gate::record_woken(task).await?;
+                    } else {
+                        workflow::gate::touch_in_tx(task).await?;
+                    }
+                }
+                Err(_) => workflow::gate::note_wake_waiting(task).await?,
+            }
+            clear_operation(host, task).await
+        })
+        .await?;
         drop(lock);
         if let Err(error) = tasks::transaction(async { workflow::changed(task).await }).await {
             tracing::warn!(task, code = error.code, "Could not announce the wake's end");
@@ -1081,6 +1118,9 @@ async fn wake_and_resume(
         .as_deref()
         .and_then(lifecycle::End::parse)
     {
+        if woken.is_ok() {
+            workflow::gate::touch(task).await?;
+        }
         let failed = woken.is_err();
         let resumed = teardown_resume(host, task, end, lock, woken, output).await;
         // A completion was either held for unknown work or handed the task lock. Only a cancel
@@ -1093,6 +1133,9 @@ async fn wake_and_resume(
     let row = tasks::find(task).await?;
     if row.merged_at.is_some() && tasks::status_of(&row)? == TaskStatus::WaitingForReview {
         tasks::transaction(async {
+            if woken.is_ok() {
+                workflow::gate::touch_in_tx(task).await?;
+            }
             retire(host, task).await?;
             clear_operation(host, task).await?;
             workflow::changed(task).await
@@ -1130,9 +1173,17 @@ async fn wake_and_resume(
                     store::clear(task, Utc::now()).await?;
                 }
                 crate::retries::done(task, crate::retries::RetryKind::Wake).await?;
+                if tasks::status_of(&row)?.active() && row.merged_at.is_none() {
+                    workflow::gate::record_woken(task).await?;
+                } else {
+                    workflow::gate::touch_in_tx(task).await?;
+                }
             }
-            Err(_) if offline_recovery => {}
+            Err(_) if offline_recovery => {
+                workflow::gate::note_wake_waiting(task).await?;
+            }
             Err(error) => {
+                workflow::gate::note_wake_waiting(task).await?;
                 // A failed publication keeps its flag, so the next wake or start still retries it.
                 let reason = if workflow::publication_retry(&row).await? {
                     AttentionReason::PublishFailed
@@ -1232,6 +1283,7 @@ async fn send_back(
             Utc::now(),
         )
         .await?;
+        workflow::gate::note_wake_waiting(task).await?;
         workflow::changed(task).await
     })
     .await?;
@@ -1547,11 +1599,24 @@ impl Input {
     }
 }
 
+/// What a caller can do after `task:wake` is refused for node capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapacityNext {
+    Wait,
+    StepOrWait,
+}
+
 /// `task:wake` for a sleeping task instance that cannot have its slots now, because of `why`.
-fn refused_slots(why: &str) -> Refusal {
+fn refused_slots(why: &str, next: CapacityNext) -> Refusal {
+    let guidance = match next {
+        CapacityNext::StepOrWait => {
+            "Repeat the request when the node has capacity, or submit task:step now to record the step and queue the wake."
+        }
+        CapacityNext::Wait => "Repeat the request when the node has capacity.",
+    };
     Refusal::conflict(
         orbit_extension::INSTANCE_TASK_CAPACITY_REACHED,
-        format!("{why} Repeat the request when the node has capacity."),
+        format!("{why} {guidance}"),
     )
 }
 
@@ -1704,7 +1769,16 @@ pub(crate) async fn explicit(
         // waits for, refuses the request and records nothing, and the slots go back if nothing is dispatched.
         let hold = match claim_linux_slot(&state().await, &*host, id, Asker::Caller).await? {
             SlotAdmission::Ready(hold) => hold,
-            SlotAdmission::Deferred(why) => return Err(refused_slots(&why)),
+            SlotAdmission::Deferred(why) => {
+                let next = if workflow::gate::step_available(&task).await?
+                    && !store::wake_requested(id).await?
+                {
+                    CapacityNext::StepOrWait
+                } else {
+                    CapacityNext::Wait
+                };
+                return Err(refused_slots(&why, next));
+            }
         };
         let linux = !matches!(hold, Hold::Mac);
         let wake = host
