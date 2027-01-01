@@ -1,7 +1,7 @@
 //! Asks the Hub to confirm a changed firewall over a connection opened after the table was loaded. The connection the
 //! agent already has proves nothing: an open one survives a table that lets no new one through.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -23,9 +23,19 @@ const PAUSE: Duration = Duration::from_millis(500);
 pub(crate) struct Hub {
     /// Who the node is there.
     node: String,
-    dial: Dial,
-    /// The broker that `dial` goes to; none when it goes to the message bus.
+    /// The message bus; none for a node that cannot be on it.
+    bus: Option<Dial>,
+    /// None for a node that is on nothing but the bus.
     broker: Option<Broker>,
+    on: Mutex<On>,
+}
+
+/// Which way the agent goes. The start may change the firewall before the agent knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum On {
+    Either,
+    Nats,
+    Bus,
 }
 
 /// The way to the Hub over NATS.
@@ -40,9 +50,17 @@ pub(in crate::executor) struct Broker {
 
 static HUB: OnceLock<Hub> = OnceLock::new();
 
-/// Names the Hub that confirms this process's firewall changes, before the first one.
-pub(crate) fn through(config: &crate::Config, active: &hub_switch::Broker) {
-    HUB.get_or_init(|| Hub::of(config, active));
+/// Names the Hub that confirms this process's firewall changes, before the first one. Until [`goes`] says which way the agent goes,
+/// either does: the message bus through `bus`, or the broker in effect.
+pub(crate) fn through(config: &crate::Config, active: &hub_switch::Broker, bus: Option<Dial>) {
+    HUB.get_or_init(|| Hub::of(config, active, bus));
+}
+
+/// The agent goes over the message bus from now on, or over NATS. A node asks the other way no more.
+pub(crate) fn goes(over_bus: bool) {
+    if let Some(hub) = HUB.get() {
+        hub.goes(over_bus);
+    }
 }
 
 /// Answers once the Hub confirmed `applied`, or why it did not by `until`.
@@ -80,18 +98,39 @@ impl Broker {
 }
 
 impl Hub {
-    fn of(config: &crate::Config, active: &hub_switch::Broker) -> Self {
-        Self::over(Broker {
-            active: active.clone(),
-            credentials: config.nats_credentials.clone(),
-            node: config.node.clone(),
-            prefix: config.subject_prefix.clone(),
-        })
+    fn of(config: &crate::Config, active: &hub_switch::Broker, bus: Option<Dial>) -> Self {
+        Self {
+            on: Mutex::new(if bus.is_some() { On::Either } else { On::Nats }),
+            bus,
+            ..Self::over(Broker {
+                active: active.clone(),
+                credentials: config.nats_credentials.clone(),
+                node: config.node.clone(),
+                prefix: config.subject_prefix.clone(),
+            })
+        }
+    }
+
+    fn on(&self) -> On {
+        *self.on.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(in crate::executor) fn goes(&self, over_bus: bool) {
+        let on = if over_bus { On::Bus } else { On::Nats };
+        *self.on.lock().unwrap_or_else(PoisonError::into_inner) = on;
+    }
+
+    /// What opens a new connection now, in the order to try.
+    fn dials(&self) -> Vec<Dial> {
+        let on = self.on();
+        let bus = self.bus.clone().filter(|_| on != On::Nats);
+        let broker = self.broker.clone().filter(|_| on != On::Bus);
+        bus.into_iter().chain(broker.map(Broker::dial)).collect()
     }
 
     /// The port of the broker, as [`hub_port`].
     pub(in crate::executor) fn port(&self) -> Result<Option<u16>, String> {
-        let Some(broker) = &self.broker else {
+        let Some(broker) = self.broker.as_ref().filter(|_| self.on() != On::Bus) else {
             return Ok(None);
         };
         crate::nats_port(&broker.active.url())
@@ -102,8 +141,20 @@ impl Hub {
     pub(in crate::executor) fn over(broker: Broker) -> Self {
         Self {
             node: broker.node.clone(),
-            dial: broker.clone().dial(),
+            bus: None,
             broker: Some(broker),
+            on: Mutex::new(On::Nats),
+        }
+    }
+
+    /// Over the message bus alone, as its identity `node`.
+    #[cfg(test)]
+    pub(in crate::executor) fn over_bus(node: &str, dial: Dial) -> Self {
+        Self {
+            node: node.to_owned(),
+            bus: Some(dial),
+            broker: None,
+            on: Mutex::new(On::Bus),
         }
     }
 
@@ -134,9 +185,11 @@ impl Hub {
         let mut last = anyhow::anyhow!("no attempt ended in time");
         let tried = tokio::time::timeout(limit, async {
             loop {
-                match self.attempt(applied).await {
-                    Ok(()) => return,
-                    Err(error) => last = error,
+                for dial in self.dials() {
+                    match self.attempt(&dial, applied).await {
+                        Ok(()) => return,
+                        Err(error) => last = error,
+                    }
                 }
                 tokio::time::sleep(PAUSE).await;
             }
@@ -150,8 +203,8 @@ impl Hub {
     }
 
     /// One new connection to the Hub, and one question over it.
-    async fn attempt(&self, applied: Applied) -> anyhow::Result<()> {
-        let uplink = tokio::time::timeout(ATTEMPT, (self.dial)())
+    async fn attempt(&self, dial: &Dial, applied: Applied) -> anyhow::Result<()> {
+        let uplink = tokio::time::timeout(ATTEMPT, dial())
             .await
             .context("no new connection to the Hub came about")?
             .map_err(anyhow::Error::msg)?;

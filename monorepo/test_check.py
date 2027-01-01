@@ -2696,6 +2696,9 @@ esac
         expected["orders"] += ["--skip", "bus_orders::tests::"]
         expected |= {
             "calls beside NATS": suite("orbit-agent", library, "hub_calls::tests::live_nats_", limit, "--ignored"),
+            "transport": suite("orbit-agent", library, "transport::tests::", limit),
+            "leaving NATS": suite("orbit-agent", library, "transport::tests::live_nats_", limit, "--ignored"),
+            "agent ways": suite("orbit-agent", binary, "ways::tests::live_nats_", limit, "--ignored"),
             "uplink": suite("orbit-ai-forwarder", library, "uplink::tests::", limit),
             "agent calls and logs": suite("orbit-agent", binary, "executor::calls::", "executor::logs::",
                                           "executor::database::", "executor::bus::",

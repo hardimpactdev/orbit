@@ -27,7 +27,9 @@ test(
         return result.structuredContent ?? JSON.parse(result.content[0].text);
       }
 
-      function reads() {
+      async function reads() {
+        // The Agent goes to the message bus by itself and leaves NATS once nothing of its is left there.
+        await until("node-a to leave NATS", 90, () => node("node-a").transport === "bus" && ok("GET", "/nodes/node-a/doctor").data.broker.reason === "not_reported");
         quiet(() => {
           const { data, meta } = ok("GET", "/nodes");
           expect(data.map((n: any) => n.name).sort()).toEqual(["gateway", "node-a", "node-b"]);
@@ -48,7 +50,7 @@ test(
             host: w.ips["node-a"],
             wireguard_ip: w.ips["node-a"],
             online: true,
-            transport: expect.stringMatching(/^(bus|nats)$/),
+            transport: "bus",
             possibly_outdated: false,
             platform: "linux",
             roles: [],
@@ -68,7 +70,9 @@ test(
           expect(doctor.time).toHaveProperty("synchronized");
           for (const probe of [doctor.wireguard, doctor.broker, doctor.dns_resolution.private, doctor.dns_resolution.public, doctor.private_route])
             expect(["ok", "failing", "unknown"]).toContain(probe.status);
-          expect(doctor.broker.status).toBe("ok");
+          // Its Agent left NATS, so it says nothing about a broker and holds no connection to one.
+          expect(doctor.broker).toMatchObject({ status: "unknown", reason: "not_reported" });
+          expect(script(w, "node-a", "ss -Htnp state established '( dport = :4222 )' | grep -c orbit-agent || true")).toBe("0");
           facts.push({ health: doctor.health, broker: doctor.broker, time: doctor.time });
 
           // MCP answers from the same record.

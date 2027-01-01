@@ -200,7 +200,7 @@ async fn watch_registry(
     enabled: watch::Receiver<bool>,
     ready: &watch::Sender<bool>,
 ) -> anyhow::Result<()> {
-    if uplink.nats().is_none() {
+    if uplink.is_bus() {
         // The Hub looks up the node's roles at each question, so the agent's one connection does for this too.
         let connected = connected.clone();
         return watch_notices(uplink, seal, dir, connected, (&enabled, ready)).await;
@@ -224,7 +224,7 @@ async fn watch_registry(
             })
             .connect(broker.url())
             .await?;
-    watch_connection(
+    let watched = watch_connection(
         &client,
         &config.subject_prefix,
         &config.node,
@@ -232,8 +232,12 @@ async fn watch_registry(
         dir,
         reconnect,
         (&enabled, ready),
-    )
-    .await
+    );
+    tokio::select! {
+        watched = watched => watched,
+        // The next watch goes over the bus, and this connection ends with this one.
+        () = uplink.left_nats() => Ok(()),
+    }
 }
 
 async fn watch_connection(

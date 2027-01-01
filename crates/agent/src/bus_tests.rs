@@ -38,7 +38,7 @@ impl Node {
 
     fn settings(&self, hub: &str, pinned: Option<[u8; 32]>) -> Settings {
         Settings {
-            hub: hub.to_owned(),
+            hub: HubOrigin::read(Some(hub)),
             address: None,
             node: NODE.into(),
             key: self.key(),
@@ -57,7 +57,6 @@ impl Node {
         let keeper = Keeper {
             settings,
             http: orbit_http::hardened_client(ANSWER, ANSWER).build().unwrap(),
-            url: String::new(),
         };
         let shown = watch::Sender::new(None);
         let renew_at = keeper.restore(&shown);
@@ -323,7 +322,6 @@ async fn a_kept_answer_counts_only_whole_private_in_time_and_for_this_node() {
     let settings = || node.settings(&http.url, pinned);
     let ask = async || {
         let keeper = Keeper {
-            url: format!("{}{CERTIFY_PATH}", http.url),
             http: orbit_http::hardened_client(ANSWER, ANSWER).build().unwrap(),
             settings: settings(),
         };
@@ -436,9 +434,9 @@ async fn no_secret_of_the_node_reaches_a_log_an_error_or_the_hub() {
     }
 }
 
-/// NATS alone serves the shipped agent. The change that moves its traffic takes this away.
+/// NATS alone serves the agent on a Mac. The change that moves its traffic to the bus takes this away.
 #[test]
-fn the_shipped_agent_opens_no_bus_connection() {
+fn the_mac_agent_opens_no_bus_connection() {
     fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -449,41 +447,31 @@ fn the_shipped_agent_opens_no_bus_connection() {
             }
         }
     }
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let own = [
-        "bus.rs",
-        "bus_tests.rs",
-        "bus_orders.rs",
-        "bus_orders_tests.rs",
-        "hub_calls.rs",
-        "hub_calls_tests.rs",
-        "test_bus.rs",
-        "conn_relay/bus.rs",
-        "conn_relay/bus_tests.rs",
-        "executor/hub_switch/bus_tests.rs",
-        "macos/bus_tests.rs",
-    ];
-    let own = own.map(|name| src.join(name));
+    let mac = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/macos");
+    let own = mac.join("bus_tests.rs");
     let mut files = Vec::new();
-    sources(&src, &mut files);
-    assert!(own.iter().all(|file| files.contains(file)));
+    sources(&mac, &mut files);
+    assert!(files.contains(&own) && files.contains(&mac.join("mod.rs")));
     let uses = [
         "orbit_agent::bus",
+        "orbit_agent::transport",
         "orbit_bus_client",
         "bus_orders::",
         "BusOrders",
         "follow_bus",
         "CERTIFY_PATH",
         "nodes/bus-certificate",
-        // What carries the binary's own questions, settings and reports. It makes only the one over NATS.
+        // What carries the agent's own questions, settings and reports. It makes only the one over NATS.
         "over_bus",
         "bus_connection(&",
         "bus_reach(&",
         "hub_calls::serve",
+        // It cannot keep the Hub's origin yet.
+        "HUB_URL_CAPABILITY.to_owned()",
     ];
-    for file in files.iter().filter(|file| !own.contains(file)) {
+    for file in files.iter().filter(|file| **file != own) {
         let text = fs::read_to_string(file).unwrap();
-        // The journal's documentation names the module.
+        // The documentation names the modules.
         let code = text
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"));
@@ -492,9 +480,11 @@ fn the_shipped_agent_opens_no_bus_connection() {
             assert_eq!(found, None, "{}: {line}", file.display());
         }
     }
-    // The binary imports the library by name, and never all of it.
-    let main = fs::read_to_string(src.join("main.rs")).unwrap();
+    // The binary imports the library by name, and never all of it. What its Linux part starts is no Mac's.
+    let main = fs::read_to_string(mac.with_file_name("main.rs")).unwrap();
     assert!(main.contains("use orbit_agent::{credentials, journal, orders};"));
+    assert!(main.contains("#[cfg(target_os = \"linux\")]\nmod ways;"));
+    assert!(main.contains("#[cfg(target_os = \"linux\")]\nuse orbit_agent::transport::"));
 }
 
 #[allow(dead_code, reason = "a compile-time check")]

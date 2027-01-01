@@ -1330,7 +1330,7 @@ def add_direct_tests(paths: list[str], steps: list[Step], info: dict, *, graphs=
 AGENT_BUS_PROOF_LABEL = "agent bus proof"
 AGENT_BUS_PROOF_INPUTS = {f"crates/agent/src/{name}.rs" for name in
                           ("bus", "bus_tests", "bus_orders", "bus_orders_tests", "hub_calls", "hub_calls_tests",
-                           "test_bus")} | {f"crates/ai-forwarder/src/{name}.rs" for name in ("uplink", "uplink_tests")}
+                           "test_bus", "transport", "transport_tests", "ways", "ways_tests")} | {f"crates/ai-forwarder/src/{name}.rs" for name in ("uplink", "uplink_tests")}
 
 
 @dataclass(frozen=True)
@@ -1360,7 +1360,7 @@ AGENT_BUS_PROOF_SUITES = {
         "a_missing_malformed_or_changed_pin_connects_to_nothing",
         "no_secret_of_the_node_reaches_a_log_an_error_or_the_hub",
         "a_dialed_connection_is_a_new_one_beside_the_agents_own",
-        "the_shipped_agent_opens_no_bus_connection"),
+        "the_mac_agent_opens_no_bus_connection"),
     "bus_orders": bus_suite(
         "bus_orders", "a_running_order_is_joined_on_the_bus_that_the_connection_moved_to",
         "a_running_order_is_joined_and_outlives_its_call_and_its_connection",
@@ -1384,6 +1384,28 @@ AGENT_BUS_PROOF_SUITES = {
     "calls beside NATS": BusSuite(
         ("hub_calls::tests::live_nats_",), ("hub_calls::tests::live_nats_every_call_gets_the_same_answer_over_both",),
         nats=True),
+    "transport": bus_suite(
+        "transport", "the_bus_comes_first_and_without_it_the_agent_works_over_nats_and_moves_later",
+        "neither_way_is_an_error_and_a_node_that_may_not_ask_loses_no_time",
+        "an_origin_that_an_order_brings_takes_the_running_agent_to_the_bus",
+        "everything_on_the_line_goes_along_when_the_way_changes"),
+    "leaving NATS": BusSuite(
+        ("transport::tests::live_nats_",),
+        ("transport::tests::live_nats_each_queued_order_runs_once_and_then_the_connection_closes",
+         "transport::tests::live_nats_an_order_a_former_process_left_unacknowledged_is_finished_first",
+         "transport::tests::live_nats_a_restart_at_any_step_loses_and_repeats_nothing",
+         "transport::tests::live_nats_the_agent_stays_for_a_running_order_and_a_receipt_that_jetstream_forgot",
+         "transport::tests::live_nats_a_drain_waits_for_an_unreachable_server_and_goes_on_after_a_lost_session",
+         "transport::tests::live_nats_an_agent_on_nats_keeps_its_connection_until_it_leaves",
+         "transport::tests::live_nats_no_parameter_reaches_the_log"),
+        nats=True),
+    "agent ways": BusSuite(
+        ("ways::tests::live_nats_",),
+        ("ways::tests::live_nats_an_installed_agent_learns_the_origin_and_moves_to_the_bus_while_it_runs",
+         "ways::tests::live_nats_an_agent_that_starts_on_the_bus_needs_no_nats_and_drains_it_later",
+         "ways::tests::live_nats_a_rolled_back_broker_takes_a_draining_agent_back_without_a_restart",
+         "ways::tests::live_nats_the_settings_an_agent_follows_come_over_the_bus_once_it_is_there"),
+        target=AGENT_BINARY, nats=True),
     "uplink": bus_suite(
         "uplink", "model_access_over_the_bus_follows_notices_reconnects_and_another_hub",
         "a_credential_request_over_the_bus_gets_the_hubs_decision",

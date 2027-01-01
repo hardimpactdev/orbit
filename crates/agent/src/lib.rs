@@ -57,3 +57,6 @@ pub mod task_check;
 #[cfg(unix)]
 pub mod task_insights;
 pub mod task_sync;
+/// NATS or the message bus, and the way from the one to the other.
+#[cfg(unix)]
+pub mod transport;

@@ -16,11 +16,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::DateTime;
+use orbit_agent::bus::HubOrigin;
 use orbit_agent::lane::{HubKey, Lane, mismatch};
 use orbit_bulk::Error;
 use orbit_bulk::staging::Stored;
-use orbit_proto::ActionError;
 use orbit_proto::bulk::{Fetch, HUB_KEY_VAR, Offer, PEER_PATH, Release, parse_hub_key};
+use orbit_proto::{ActionError, hub_url};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -338,6 +339,20 @@ pub(super) fn pin_hub_key(ctx: &Context, params: &Value) -> Result<(), ActionErr
     pin_in(&path, &ctx.hub_key, params)
 }
 
+/// Keeps the Hub's HTTP origin that an order which configures the node carries, in the agent's environment file and for the
+/// running agent, which goes to the message bus with it. Another origin takes the place of the one before.
+pub(super) fn keep_hub_url(ctx: &Context, params: &Value) -> Result<(), ActionError> {
+    let path = PathBuf::from(format!("{}/agent.env", ctx.roles.etc()));
+    keep_in(&path, &ctx.hub_origin, params)
+}
+
+fn keep_in(path: &Path, origin: &HubOrigin, params: &Value) -> Result<(), ActionError> {
+    origin.keep_ordered(params, |url| {
+        crate::hub_switch::persist_bootstrap_var(path, hub_url::VAR, url)
+            .map_err(|e| ActionError::coded("hub_url.save_failed", format_args!("{e:#}")))
+    })
+}
+
 fn pin_in(path: &Path, pinned: &HubKey, params: &Value) -> Result<(), ActionError> {
     pinned.pin_ordered(params, |key| {
         // The file may hold a pin this agent did not start with. It counts too.
@@ -414,6 +429,84 @@ mod tests {
             assert_eq!(error.code(), "hub_key.mismatch");
             assert_eq!(read(), format!("{ENV}ORBIT_HUB_PUBLIC_KEY={one}\n"));
         }
+    }
+
+    /// The Hub's origin is saved before anything says that the node keeps it, and a new one replaces the last. What is no origin, and
+    /// what cannot be saved, changes neither the file nor the running agent.
+    #[test]
+    fn the_hub_url_is_saved_whole_before_it_is_reported_and_a_new_one_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.env");
+        std::fs::write(&path, ENV).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let read = || std::fs::read_to_string(&path).unwrap();
+        let told = |url: Value| json!({"roles": [], "hub_url": url});
+        let origin = HubOrigin::read(None);
+        for nothing in [json!({"roles": []}), told(Value::Null)] {
+            keep_in(&path, &origin, &nothing).unwrap();
+        }
+        for bad in [
+            json!("https://synthetic-user:synthetic-secret@hub.orbit"),
+            json!("https://hub.orbit\nORBIT_NODE=other"),
+            json!("hub.orbit"),
+            json!(""),
+            json!(7),
+        ] {
+            let error = keep_in(&path, &origin, &told(bad)).unwrap_err();
+            assert_eq!(error.code(), "hub_url.invalid");
+            assert!(!error.to_string().contains("synthetic"), "{error}");
+        }
+        assert_eq!((read(), origin.get()), (ENV.to_owned(), None));
+
+        let first = "https://hub.example.com:8443";
+        for _ in 0..2 {
+            keep_in(
+                &path,
+                &origin,
+                &told(json!("https://Hub.Example.com:8443/")),
+            )
+            .unwrap();
+            assert_eq!(read(), format!("{ENV}ORBIT_HUB_URL={first}\n"));
+            assert_eq!(origin.get().as_deref(), Some(first));
+        }
+        // No file can be written there, and the node goes on with what it has.
+        let nowhere = path.join("agent.env");
+        let error = keep_in(&nowhere, &origin, &told(json!("https://hub.orbit"))).unwrap_err();
+        assert_eq!(error.code(), "hub_url.save_failed");
+        assert_eq!(origin.get().as_deref(), Some(first));
+        keep_in(&path, &origin, &told(json!("https://hub.orbit"))).unwrap();
+        assert_eq!(read(), format!("{ENV}ORBIT_HUB_URL=https://hub.orbit\n"));
+        assert_eq!(origin.get().as_deref(), Some("https://hub.orbit"));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // The next start finds it, as one that the bootstrap wrote. A damaged one counts as none, and the agent starts.
+        let held = |text: &str| parse_env_file(text).get(hub_url::VAR).cloned();
+        let next = HubOrigin::read(held(&read()).as_deref());
+        assert_eq!(next.get().as_deref(), Some("https://hub.orbit"));
+        assert_eq!(HubOrigin::read(Some("https://hub.orbit/path")).get(), None);
+    }
+
+    #[test]
+    fn converge_and_role_add_refuse_a_wrong_hub_url_before_they_change_anything() {
+        let ctx = crate::executor::tests::ctx();
+        let url = "https://hub.orbit/synthetic";
+        for (kind, params) in [
+            ("node.converge", json!({"roles": [], "hub_url": url})),
+            ("role.add", json!({"role": "hub", "hub_url": url})),
+        ] {
+            let request = orbit_proto::ActionRequest {
+                id: uuid::Uuid::new_v4(),
+                kind: kind.into(),
+                params,
+            };
+            let result = crate::executor::dispatch(&ctx, &request);
+            let code = result.error_code.as_deref();
+            assert_eq!(code, Some("hub_url.invalid"), "{kind}: {result:?}");
+            assert!(!result.error.unwrap().contains("synthetic"));
+        }
+        assert_eq!(ctx.hub_origin.get(), None);
+        assert!(!Path::new(&ctx.roles.state).exists());
     }
 
     /// The Hub sends an agent these orders because it announces the lane; each is one it knows and refuses without a lane.

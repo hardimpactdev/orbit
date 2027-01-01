@@ -167,13 +167,15 @@ impl Disk {
         let started = start(store, self.target(), &broker, Utc::now()).unwrap();
         let client = connect(&started.nats_url).await;
         if let Some(client) = &client {
-            broker.connected(client.clone());
+            broker.connected(client.clone(), &started.nats_url);
         }
-        let client = match client {
-            Some(client) => client,
-            None => no_broker().await,
+        let observer = match client {
+            Some(_) => observer::Broker::new(broker.clone(), store.clone()),
+            // As long as it dials.
+            None => observer::Broker::with_state(broker.clone(), store.clone(), || {
+                Some(orbit_proto::state::BrokerConnectionState::Disconnected)
+            }),
         };
-        let observer = observer::Broker::new(broker.clone(), store.clone(), client);
         let mut ctx = super::super::tests::ctx();
         ctx.roles = self.node.roles.clone();
         ctx.broker = broker.clone();
@@ -275,12 +277,6 @@ struct World {
     _serving: Serving,
 }
 
-/// A client that never finds its broker.
-async fn no_broker() -> async_nats::Client {
-    let options = async_nats::ConnectOptions::new().retry_on_initial_connect();
-    options.connect("nats://127.0.0.1:9").await.unwrap()
-}
-
 async fn no_client(_: &str) -> Option<async_nats::Client> {
     None
 }
@@ -332,7 +328,10 @@ impl World {
 
     /// The agent's connection to its broker.
     fn client(&self) -> async_nats::Client {
-        self.run.broker.0.connection.get().unwrap().client.clone()
+        {
+            let connection = self.run.broker.0.connection.borrow();
+            connection.as_ref().unwrap().client.clone()
+        }
     }
 
     async fn send(&self, way: Way, id: &str, kind: &str, params: &Value) -> ActionResult {
@@ -565,7 +564,7 @@ async fn hub_switch_and_a_renewed_bus_address_leave_each_other_alone() {
     let http = Http::start(&fleet, seed.public(), &[&first]).await;
     let state = tempfile::tempdir().unwrap();
     let node = NodeBus::start(Settings {
-        hub: http.url.clone(),
+        hub: orbit_agent::bus::HubOrigin::read(Some(&http.url)),
         address: None,
         node: NODE.into(),
         key: seed,
@@ -962,7 +961,7 @@ async fn everything_is_on(world: &World, url: &str) {
     let answers = confirm::tests::answers(&hub, NODE, |reply| reply).await;
     let run = &world.run;
     assert_eq!(run.broker.url(), url);
-    let observed = run.observer.observe(Utc::now());
+    let observed = run.observer.observe(Utc::now()).unwrap();
     let applied = serde_json::from_value(json!({"revision": 1, "digest": "0".repeat(64)})).unwrap();
     let confirmed =
         tokio::task::block_in_place(|| run.firewall.ask(applied, Duration::from_secs(3)));
@@ -1049,7 +1048,7 @@ async fn hub_switch_a_clean_start_takes_the_broker_from_the_bootstrap_file() {
     const EDITED: &str = "nats://10.9.0.3:4333";
     let named = |world: &World, url: &str| {
         let run = &world.run;
-        let observed = run.observer.observe(Utc::now());
+        let observed = run.observer.observe(Utc::now()).unwrap();
         assert_eq!(run.broker.url(), url);
         assert_eq!(observed.target.as_deref(), Some(url));
         assert_eq!(run.firewall.port(), Ok(Some(port(url))));
