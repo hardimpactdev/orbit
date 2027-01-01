@@ -36,6 +36,12 @@ const PAGES = [
   ["operations", "operationsState", ["item=8838", "item=8838&section=log", "item=8835&state.mission-control.operationsState=takes%20longer"], [...LIST_STATES, "takes longer"]],
   ["activity", "activityState", ["item=48231", "item=48222"], [...LIST_STATES, "many errors", "older failed"]],
   ["ai-router", "aiRouterState", ["item=claude", "item=kimi"]],
+  [
+    "pull-requests",
+    "pullRequestsState",
+    ["section=stuck", "section=closed", "state.mission-control.pullRequestsOverview=by%20station"],
+    ["nothing open", "many open", "nothing yet", "one project", "GitHub refused", "no access", "loading", "error"],
+  ],
 ];
 
 /** The words that have one colour wherever a page says them. Others are a page's own judgement. */
@@ -1034,6 +1040,125 @@ const runners = async () => {
   return problems;
 };
 
+/**
+ * Runs in the page. Over the pull requests each name and number is as many as the list then has, in both designs: what holds
+ * the open ones adds up to them, what was merged is counted once, and a second press shows all open ones again.
+ */
+const pulls = async () => {
+  const problems = [];
+  const fail = (rule, what, where = "") => problems.push({ rule, what, where });
+  const settle = () => new Promise((done) => setTimeout(() => requestAnimationFrame(() => setTimeout(done, 40)), 40));
+  const all = (selector) => [...document.querySelectorAll(`.mc-page ${selector}`)];
+  const one = (selector) => all(selector)[0];
+  const text = (part) => part?.textContent.replace(/\s+/g, " ").trim() ?? "";
+  const number = (words) => Number(/[\d,]+/.exec(words)?.[0].replaceAll(",", "") ?? NaN);
+  const show = async (state = "", rest = "") => {
+    await go(`panel=mission-control&view=pull-requests${state && `&state.mission-control.pullRequestsState=${encodeURIComponent(state)}`}${rest}`);
+    for (let i = 0; i < 100 && !one(".mcx-recording-chart svg"); i++) await settle();
+    await settle();
+  };
+  const row = (id) => `.mcx-recording-track[data-track="${id}"]`;
+  const big = (id) => number(text(one(`${row(id)} strong`)));
+  const names = (id) => all(`${row(id)} .mcx-recording-entry`);
+  const valueOf = (entry) => text(entry.querySelector(".mcx-recording-value"));
+  const lines = () => all(".pr-list-rows > li").length;
+  /** How many the bar says there are: in the pill of the open ones, or beside the filters. */
+  const said = () => {
+    const narrowed = all(".mcx-narrowed-count, .mcx-narrowed-to > span").find((part) => part.checkVisibility());
+    return narrowed ? number(text(narrowed)) : number(text(one(".pr-list-views small")));
+  };
+  const press = async (part) => {
+    part.click();
+    await settle();
+  };
+  /** Presses what `part` finds, compares the list with what it says, and lets go. */
+  const narrows = async (part, want, where) => {
+    const whole = said();
+    await press(part());
+    if (part().getAttribute("aria-pressed") !== "true") fail("press", "it does not say that it is chosen", where);
+    if (said() !== want || lines() !== Math.min(50, want)) fail("press", `${want} up there, the bar says ${said()} and the list has ${lines()}`, where);
+    await press(part());
+    if (said() !== whole || one(".mcx-narrowed-count")) fail("press", `a second one shows ${said()}, not ${whole}`, where);
+  };
+  for (const state of ["ready", "many open", "one project", "nothing open"])
+    for (const period of state === "ready" ? ["24h", "7d", "30d"] : ["7d"]) {
+      const where = `${state}, ${period}`;
+      await show(state, `&state.mission-control.dashboardPeriod=${period}`);
+      const ids = all(".mcx-recording-track").map((track) => track.dataset.track).join();
+      if (ids !== "open,merged,time") fail("rows", `the rows are ${ids}`, where);
+      // What holds them is all of them, and what is red there is what is stuck
+      const open = big("open");
+      if (names("open").reduce((sum, entry) => sum + number(valueOf(entry)), 0) !== open) fail("one count", `${open} are open, but by name ${names("open").map(valueOf).join(" + ")}`, where);
+      const stuck = number(text(one(`${row("open")} .mcx-recording-second b`))) || 0;
+      const red = names("open").filter((entry) => /^(Checks failed|Conflicts)/.test(text(entry))).reduce((sum, entry) => sum + number(valueOf(entry)), 0);
+      if (stuck !== red) fail("one count", `${stuck} are stuck, but by name ${red}`, where);
+      if (said() !== open) fail("one count", `${open} are open, and the bar says ${said()}`, where);
+      for (const [at, entry] of names("open").entries()) await narrows(() => names("open")[at], number(valueOf(entry)), `${where}, ${text(entry)}`);
+      if (stuck) await narrows(() => one(`${row("open")} button.mcx-recording-what`), stuck, `${where}, the stuck ones`);
+      const merged = big("merged");
+      const heads = all(".mcx-recording-values thead th").map(text);
+      const moments = all(".mcx-recording-values tbody tr").map((line) => number(text(line.children[heads.indexOf("Merged")])) || 0);
+      if (moments.reduce((sum, many) => sum + many, 0) !== merged) fail("one count", `${merged} were merged, but the moments come to ${moments.reduce((sum, many) => sum + many, 0)}`, where);
+      await narrows(() => one(`${row("merged")} button.mcx-recording-what`), merged, `${where}, the merged ones`);
+      for (const at of [0, 1]) await narrows(() => names("merged")[at], number(valueOf(names("merged")[at])), `${where}, ${text(names("merged")[at])}`);
+      if ((state === "one project") !== names("merged").some((entry) => /^(orbit-agent|dev-)/.test(text(entry)))) fail("rows", `merged by ${names("merged").map(text).join(", ")}`, where);
+      // The slowest five of a hundred, and each says how long it took
+      const slow = () => one(`${row("time")} button.mcx-recording-what`);
+      await press(slow());
+      if (!(said() >= 1 && said() <= 0.05 * merged + 2)) fail("press", `the slowest 5% are ${said()} of ${merged}`, where);
+      if (!all(".pr-list-rows > li").every((line) => /Merged after \d/.test(text(line)))) fail("press", "a slow one does not say how long it took", where);
+      await press(slow());
+      // Where the time went leads to who is there now
+      for (const [at, entry] of names("time").entries()) {
+        const now = /(\d+) now/.exec(text(entry))?.[1];
+        if (now && entry.matches("button")) await narrows(() => names("time")[at], Number(now), `${where}, ${text(entry)}`);
+      }
+      // A moment shows what was merged in it
+      const chart = one('[data-time="merged"]');
+      const box = chart.getBoundingClientRect();
+      const at = moments.lastIndexOf(Math.max(...moments));
+      const click = () => chart.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: box.left + 4 + ((at + 0.5) * (box.width - 8)) / moments.length, clientY: box.top + 30 }));
+      click();
+      await settle();
+      if (said() !== moments[at] || big("merged") !== moments[at]) fail("press", `${moments[at]} were merged then, the row says ${big("merged")} and the list ${said()}`, where);
+      if (at < moments.length - 1 && names("open").some((entry) => valueOf(entry) !== "–")) fail("moment", "it says what held them then, which nobody knows", where);
+      click();
+      await settle();
+      if (said() !== open) fail("press", "a second press on the moment does not show the open ones again", where);
+    }
+  await show("many open");
+  one(".mcx-body").scrollTop = one(".mcx-body").scrollHeight;
+  await new Promise((done) => setTimeout(done, 900));
+  if (lines() !== 100) fail("list", `${lines()} after the next ones should have loaded`, "many open");
+  await show("nothing yet");
+  if (["merged", "time"].some((id) => text(one(`${row(id)} strong`)) !== "–" || !/from now on/.test(text(one(`${row(id)} .mcx-recording-words`))))) fail("unknown", "it says something of the time before Orbit looked", "nothing yet");
+  await show("GitHub refused");
+  if (!/refuses Orbit until .+ how it was at/.test(text(one(".mcx-findings")))) fail("refused", `"${text(one(".mcx-findings"))}"`);
+  await show("ready");
+  if (one(".mcx-findings")) fail("refused", "it says so when all is well");
+
+  // The alternative: each station has its own, each name is a pull request and leads to it
+  const other = "&state.mission-control.pullRequestsOverview=by%20station";
+  for (const state of ["ready", "many open"]) {
+    await show(state, other);
+    const where = `by station, ${state}`;
+    const ids = all(".mcx-recording-track").map((track) => track.dataset.track);
+    if (ids.join() !== "checks,reviews,merging") fail("rows", `the rows are ${ids.join()}`, where);
+    let sum = 0;
+    for (const id of ids) {
+      if (names(id).some((entry) => !/ #\d+/.test(text(entry)) && !/^\d+ others/.test(text(entry)))) fail("rows", `${id} names ${names(id).map(text).join(", ")}`, where);
+      if (names(id).some((entry) => / #\d+/.test(text(entry)) && !/item=/.test(entry.getAttribute("href") ?? ""))) fail("rows", `a name of ${id} leads nowhere`, where);
+      await press(one(`${row(id)} button.mcx-recording-what`));
+      sum += said();
+      await press(one(`${row(id)} button.mcx-recording-what`));
+    }
+    const drafts = (await (async () => { await go(`panel=mission-control&view=pull-requests&section=draft&state.mission-control.pullRequestsState=${encodeURIComponent(state)}${other}`); await settle(); return said(); })());
+    await show(state, other);
+    if (sum + drafts !== said()) fail("one count", `${sum} at the stations and ${drafts} drafts, but ${said()} are open`, where);
+  }
+  return problems;
+};
+
 /** The page's widths, from a phone to a large window. Columns drop out in between, and each time a row can change. */
 const WIDTHS = [2100, 1700, 1500, 1300, 1180, 1100, 1000, 900, 800, 700, 560, 440, 360];
 /** Every page whose list is a table. */
@@ -1120,7 +1245,8 @@ export function pageJobs({ results, crashes }) {
       if (want && want !== tone) complain("state colour", `"${word}" is ${tone}, not ${want}`);
     }
     // Activity lists what has happened: a call that failed is nothing to put right, so its section has no dot.
-    if (list && found.shellDot && list !== "activity") {
+    // One that is stuck is for whoever works on it, and nothing of Orbit that is broken.
+    if (list && found.shellDot && !["activity", "pull-requests"].includes(list)) {
       if (found.worst > found.dot) complain("sidebar", `the page shows ${["", "amber", "red"][found.worst]}, the dot of "${list}" does not`);
       if (!found.worst && found.dot) complain("sidebar", `"${list}" has a dot, but its page shows no problem`);
     }
@@ -1188,6 +1314,12 @@ export function pageJobs({ results, crashes }) {
             await visit(page, `${view}, fleet ${value}`, 700, `view=${view}&state.mission-control.dashboardState=${encodeURIComponent(value)}`);
           if (view === "dashboard") await promised(page, "dashboard, one moment", dashboard);
         if (view === "activity") for (const width of [1500, 700]) await promised(page, "activity, a press narrows the list", presses, "", width);
+        if (view === "pull-requests") {
+          await promised(page, "pull requests, a press narrows the list", pulls);
+          await promised(page, "pull requests, narrow", pulls, "", 420);
+          await everywhere(page, "pull requests, whole numbers", numbers, ["pull-requests", "pull-requests&state.mission-control.pullRequestsOverview=by%20station"], [1900, 1180, 800, 420]);
+          await everywhere(page, "pull requests stand still", still, ["pull-requests"], [1900, 1180, 800, 420]);
+        }
         if (view === "operations") for (const width of [1500, 700]) await promised(page, "operations, a press narrows the list", jobs, "", width);
         if (view === "operations" || view === "activity") await everywhere(page, `${view}, the columns of a duration`, standing, [view], [2100, 1500, 800]);
         if (view === "ai-router") await promised(page, "ai-router, how much is used", limits);

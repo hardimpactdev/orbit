@@ -1,5 +1,5 @@
-// The pull request overview (approved design, 2026-12-28), for `?panel=pull-requests` and Mission
-// Control's Pull requests section. Measures are in `PullRequestsPanel.css`.
+// The list of pull requests (approved design, 2026-12-28): the panel `?panel=pull-requests`, and its bar and its rows,
+// which Mission Control has under its overview (`mission-control/pull-requests/`). Measures are in `PullRequestsPanel.css`.
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { EmptyState } from "./EmptyState";
 import { Icon } from "./Icon";
@@ -27,8 +27,16 @@ const isOpen = (pr: PullRequestRecord) => pr.state === "open" || pr.state === "d
 const checksAre = (result: "passed" | "failed" | "running") => (pr: PullRequestRecord) =>
   pr.state === "open" && checksSummary(pr)?.result === result;
 
-/** The choices under Open; the id is the view's `section` in the URL. */
-const openViews: readonly { id: string; label: string; pill: string; matches: (pr: PullRequestRecord) => boolean }[] = [
+/** A choice under Open; the id is the view's `section` in the URL. */
+export interface OpenView {
+  readonly id: string;
+  readonly label: string;
+  readonly pill: string;
+  readonly matches: (pr: PullRequestRecord) => boolean;
+  /** It is chosen elsewhere, and in the menu only then. */
+  readonly quiet?: boolean;
+}
+const openViews: readonly OpenView[] = [
   { id: "open", label: "All open", pill: "Open", matches: isOpen },
   { id: "in-progress", label: "In progress", pill: "In progress", matches: checksAre("running") },
   { id: "checks-passed", label: "Checks passed", pill: "Checks passed", matches: checksAre("passed") },
@@ -41,11 +49,13 @@ const stateLabels = { open: "Open", draft: "Draft", queued: "In merge queue", me
 
 /** Project or Author: every value with its open count, and a field to find one. */
 function Filter({
+  records,
   kind,
   icon,
   value,
   onChange,
 }: {
+  records: readonly PullRequestRecord[];
   kind: "project" | "author";
   icon: string;
   value: string | null;
@@ -53,7 +63,7 @@ function Filter({
 }) {
   const name = kind === "project" ? "Project" : "Author";
   const counts = new Map<string, number>();
-  for (const pr of PULL_REQUESTS) counts.set(pr[kind], (counts.get(pr[kind]) ?? 0) + (isOpen(pr) ? 1 : 0));
+  for (const pr of records) counts.set(pr[kind], (counts.get(pr[kind]) ?? 0) + (isOpen(pr) ? 1 : 0));
   return (
     <Menu
       label={name}
@@ -118,7 +128,7 @@ function Where({ pr, width }: { pr: PullRequestRecord; width: number }) {
   );
 }
 
-function Row({ pr, width, onOpen }: { pr: PullRequestRecord; width: number; onOpen: () => void }) {
+function Row({ pr, width, marked, ended, onOpen, onPoint }: { pr: PullRequestRecord; width: number; marked: boolean; ended?: ((pr: PullRequestRecord) => string) | undefined; onOpen: () => void; onPoint?: ((pr: PullRequestRecord | undefined) => void) | undefined }) {
   const mark = prProjectMark(pr.project);
   const checks = checksSummary(pr);
   const facts: { key: string; node: ReactNode }[] = [];
@@ -137,7 +147,7 @@ function Row({ pr, width, onOpen }: { pr: PullRequestRecord; width: number; onOp
       ),
     });
   if (pr.conflicts && isOpen(pr)) facts.push({ key: "conflicts", node: <span data-state-tone={toneOf("attention")}>Conflicts</span> });
-  if (!isOpen(pr)) facts.push({ key: "end", node: <span>{stateLabels[pr.state]}</span> });
+  if (!isOpen(pr)) facts.push({ key: "end", node: <span>{ended?.(pr) ?? stateLabels[pr.state]}</span> });
   else if (pr.queue) facts.push({ key: "queue", node: <span>In merge queue · {ordinal(pr.queue)}</span> });
   else if (pr.review)
     facts.push({
@@ -145,7 +155,10 @@ function Row({ pr, width, onOpen }: { pr: PullRequestRecord; width: number; onOp
       node: <span data-state-tone={toneOf(REVIEWS[pr.review].state)}>{REVIEWS[pr.review].text}</span>,
     });
   return (
-    <li>
+    <li
+      data-marked={marked || undefined}
+      {...(onPoint && { onPointerEnter: () => onPoint(pr), onPointerLeave: () => onPoint(undefined), onFocus: () => onPoint(pr), onBlur: () => onPoint(undefined) })}
+    >
       <button
         type="button"
         className="pr-list-row"
@@ -184,6 +197,162 @@ function Row({ pr, width, onOpen }: { pr: PullRequestRecord; width: number; onOp
 /** `prProjectMark` gives the lab's own projects a fixed mark; here they take a tone as well. */
 const knownTones: Record<string, number> = { Orbit: 6, Conn: 2 };
 
+/** What the list is narrowed to beside its view. */
+export interface PullRequestFilters {
+  readonly query: string;
+  readonly setQuery: (query: string) => void;
+  readonly project: string | null;
+  readonly setProject: (project: string | null) => void;
+  readonly author: string | null;
+  readonly setAuthor: (author: string | null) => void;
+  /** How many of them are set, and what sets none. */
+  readonly used: number;
+  readonly clear: () => void;
+  /** Whether one is there with them all, but for the view. */
+  readonly finds: (pr: PullRequestRecord) => boolean;
+}
+export function usePullRequestFilters(): PullRequestFilters {
+  const [query, setQuery] = useState("");
+  const [project, setProject] = useState<string | null>(null);
+  const [author, setAuthor] = useState<string | null>(null);
+  const search = query.trim().toLowerCase();
+  return {
+    query,
+    setQuery,
+    project,
+    setProject,
+    author,
+    setAuthor,
+    used: [project !== null, author !== null, search !== ""].filter(Boolean).length,
+    clear: () => {
+      setQuery("");
+      setProject(null);
+      setAuthor(null);
+    },
+    finds: (pr) =>
+      (project === null || pr.project === project) &&
+      (author === null || pr.author === author) &&
+      [pullRequestId(pr), pr.title, pr.author, pr.branch, pr.project].join(" ").toLowerCase().includes(search),
+  };
+}
+
+/** The list's bar: Open with its views and Closed as a switch, the search, Project and Author. */
+export function PullRequestTools({
+  query,
+  setQuery,
+  project,
+  setProject,
+  author,
+  setAuthor,
+  used,
+  clear,
+  records,
+  views,
+  view,
+  onView,
+  width,
+  line = true,
+  only,
+  end,
+}: Omit<PullRequestFilters, "finds"> & {
+  records: readonly PullRequestRecord[];
+  views: readonly OpenView[];
+  /** The `section` in the URL: `closed`, the id of a view, or empty for all open. */
+  view: string;
+  onView: (view: string) => void;
+  width: number;
+  line?: boolean;
+  /** Filters that are only there while they are used. */
+  only?: ReactNode;
+  end?: ReactNode;
+}) {
+  const [lastOpen, setLastOpen] = useState("");
+  const closed = view === "closed";
+  // While the closed ones show, Open keeps its last choice, and with it its width
+  if (!closed && view !== lastOpen) setLastOpen(view);
+  const openView = views.find((option) => option.id === (closed ? lastOpen : view)) ?? views[0]!;
+  const openCount = records.filter(openView.matches).length;
+  // Where the CSS drops its word: first that of the one that is not chosen
+  const wordTip = (name: string, chosen: boolean) => (width && width < (chosen ? 300 : 400) ? name : undefined);
+  return (
+    <PanelBar line={line} label="Pull request filters" className="pr-list-tools">
+      <PanelBarGroup className="pr-list-views" role="group" aria-label="Pull request state">
+        <Menu
+          label="Open pull requests"
+          align="start"
+          entries={views.filter(({ quiet, id }) => !quiet || id === openView.id).map((option) => ({
+            label: option.label,
+            hint: String(records.filter(option.matches).length),
+            checked: !closed && option.id === openView.id,
+            run: () => onView(option.id === "open" ? "" : option.id),
+          }))}
+        >
+          {(opener) => (
+            <PanelBarButton
+              icon="pull-request"
+              caret
+              aria-pressed={!closed}
+              label={`${openView.pill}, ${openCount}`}
+              data-tip={wordTip(openView.pill, !closed)}
+              {...opener}
+              // While the closed ones show, a press switches. The chevron, and what is right of it, opens the menu.
+              onClick={(event) => {
+                const caret = event.currentTarget.lastElementChild!.getBoundingClientRect();
+                if (!closed || event.clientX >= caret.left) return;
+                event.preventDefault();
+                document.getElementById(opener.popoverTarget!)?.hidePopover();
+                onView(openView.id === "open" ? "" : openView.id);
+              }}
+            >
+              <span>{openView.pill}</span>
+              <small>{openCount}</small>
+            </PanelBarButton>
+          )}
+        </Menu>
+        <PanelBarButton
+          icon="pull-request-closed"
+          label="Closed"
+          aria-pressed={closed}
+          data-tip={wordTip("Closed", closed)}
+          onClick={() => onView("closed")}
+        >
+          <span>Closed</span>
+        </PanelBarButton>
+      </PanelBarGroup>
+      <PanelBarSearch label="Search pull requests" placeholder="Search" value={query} onChange={setQuery} />
+      <span className="pr-list-filters">
+        <PanelBarGroup>
+          <Filter records={records} kind="project" icon="folder-git" value={project} onChange={setProject} />
+          <PanelBarDivider />
+          <Filter records={records} kind="author" icon="user" value={author} onChange={setAuthor} />
+          {only}
+        </PanelBarGroup>
+        {used >= 2 && (
+          <PanelBarButton className="pr-list-clear" label="Clear" onClick={clear}>
+            Clear
+          </PanelBarButton>
+        )}
+        {end}
+      </span>
+    </PanelBar>
+  );
+}
+
+/** The rows. `marked` are those that are pointed at elsewhere, and `ended` says how one ended where its state is too little. */
+export const PullRequestRows = ({ rows, width, onOpen, marked, onPoint, ended }: { ended?: ((pr: PullRequestRecord) => string) | undefined; rows: readonly PullRequestRecord[]; width: number; onOpen: (id: string) => void; marked?: (pr: PullRequestRecord) => boolean; onPoint?: (pr: PullRequestRecord | undefined) => void }) => (
+  <ul className="pr-list-rows">
+    {rows.map((pr) => (
+      <Row key={pullRequestId(pr)} pr={pr} width={width} marked={!!marked?.(pr)} ended={ended} onOpen={() => onOpen(pullRequestId(pr))} onPoint={onPoint} />
+    ))}
+  </ul>
+);
+export const NoPullRequests = ({ used, clear }: Pick<PullRequestFilters, "used" | "clear">) => (
+  <div className="pr-list-empty">
+    No matching pull requests
+    {used > 0 && <Button onClick={clear}>Clear filters</Button>}
+  </div>
+);
+
 export function PullRequestsPanel({
   onOpen,
   view,
@@ -194,11 +363,8 @@ export function PullRequestsPanel({
   view: string;
   onView: (view: string) => void;
 }) {
-  const [query, setQuery] = useState("");
-  const [project, setProject] = useState<string | null>(null);
-  const [author, setAuthor] = useState<string | null>(null);
+  const filters = usePullRequestFilters();
   const [width, setWidth] = useState(0);
-  const [lastOpen, setLastOpen] = useState("");
   const root = useRef<HTMLElement>(null);
   const data = useLabChoice("Pull requests", "data", "List", [
     "list",
@@ -240,102 +406,12 @@ export function PullRequestsPanel({
       </EmptyState>
     );
 
-  const closed = view === "closed";
-  // While the closed ones show, Open keeps its last choice, and with it its width
-  if (!closed && view !== lastOpen) setLastOpen(view);
-  const openView = openViews.find((option) => option.id === (closed ? lastOpen : view)) ?? openViews[0]!;
-  const openCount = PULL_REQUESTS.filter(openView.matches).length;
-  // Where the CSS drops its word: first that of the one that is not chosen
-  const wordTip = (name: string, chosen: boolean) => (width && width < (chosen ? 300 : 400) ? name : undefined);
-  const search = query.trim().toLowerCase();
-  const rows = PULL_REQUESTS.filter(
-    (pr) =>
-      (closed ? !isOpen(pr) : openView.matches(pr)) &&
-      (project === null || pr.project === project) &&
-      (author === null || pr.author === author) &&
-      [pullRequestId(pr), pr.title, pr.author, pr.branch, pr.project].join(" ").toLowerCase().includes(search),
-  ).sort((a, b) => a.updated - b.updated);
-  const used = [project !== null, author !== null, search !== ""].filter(Boolean).length;
-  function clear() {
-    setQuery("");
-    setProject(null);
-    setAuthor(null);
-  }
+  const openView = openViews.find(({ id }) => id === view) ?? openViews[0]!;
+  const rows = PULL_REQUESTS.filter((pr) => (view === "closed" ? !isOpen(pr) : openView.matches(pr)) && filters.finds(pr)).sort((a, b) => a.updated - b.updated);
   return (
     <section className="pr-list" aria-label="Pull requests" ref={root}>
-      <PanelBar line label="Pull request filters" className="pr-list-tools">
-        <PanelBarGroup className="pr-list-views" role="group" aria-label="Pull request state">
-          <Menu
-            label="Open pull requests"
-            align="start"
-            entries={openViews.map((option) => ({
-              label: option.label,
-              hint: String(PULL_REQUESTS.filter(option.matches).length),
-              checked: !closed && option.id === openView.id,
-              run: () => onView(option.id === "open" ? "" : option.id),
-            }))}
-          >
-            {(opener) => (
-              <PanelBarButton
-                icon="pull-request"
-                caret
-                aria-pressed={!closed}
-                label={`${openView.pill}, ${openCount}`}
-                data-tip={wordTip(openView.pill, !closed)}
-                {...opener}
-                // While the closed ones show, a press switches. The chevron, and what is right of it, opens the menu.
-                onClick={(event) => {
-                  const caret = event.currentTarget.lastElementChild!.getBoundingClientRect();
-                  if (!closed || event.clientX >= caret.left) return;
-                  event.preventDefault();
-                  document.getElementById(opener.popoverTarget!)?.hidePopover();
-                  onView(openView.id === "open" ? "" : openView.id);
-                }}
-              >
-                <span>{openView.pill}</span>
-                <small>{openCount}</small>
-              </PanelBarButton>
-            )}
-          </Menu>
-          <PanelBarButton
-            icon="pull-request-closed"
-            label="Closed"
-            aria-pressed={closed}
-            data-tip={wordTip("Closed", closed)}
-            onClick={() => onView("closed")}
-          >
-            <span>Closed</span>
-          </PanelBarButton>
-        </PanelBarGroup>
-        <PanelBarSearch label="Search pull requests" placeholder="Search" value={query} onChange={setQuery} />
-        <span className="pr-list-filters">
-          <PanelBarGroup>
-            <Filter kind="project" icon="folder-git" value={project} onChange={setProject} />
-            <PanelBarDivider />
-            <Filter kind="author" icon="user" value={author} onChange={setAuthor} />
-          </PanelBarGroup>
-          {used >= 2 && (
-            <PanelBarButton className="pr-list-clear" label="Clear" onClick={clear}>
-              Clear
-            </PanelBarButton>
-          )}
-          <ConnectionStatus />
-        </span>
-      </PanelBar>
-      {rows.length ? (
-        <ul className="pr-list-rows">
-          {rows.map((pr) => (
-            <Row key={pullRequestId(pr)} pr={pr} width={width} onOpen={() => onOpen(pullRequestId(pr))} />
-          ))}
-        </ul>
-      ) : (
-        <div className="pr-list-empty">
-          No matching pull requests
-          {used > 0 && (
-            <Button onClick={clear}>Clear filters</Button>
-          )}
-        </div>
-      )}
+      <PullRequestTools {...filters} records={PULL_REQUESTS} views={openViews} view={view} onView={onView} width={width} end={<ConnectionStatus />} />
+      {rows.length ? <PullRequestRows rows={rows} width={width} onOpen={onOpen} /> : <NoPullRequests {...filters} />}
     </section>
   );
 }

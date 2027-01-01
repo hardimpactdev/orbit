@@ -206,6 +206,7 @@ them. A page for which nothing is measured has none. How they look and work is
 | Activity | what stands out, in a sentence; failed commands, commands, how long they took; by command or by caller | – |
 | AI router | tokens, the week ahead; a limit says how much is used, never what is left | the same of its models and accounts |
 | Processes | restarts, busiest process, most memory | CPU, memory |
+| Pull requests | how many are open and what holds them; merged; time to merge. It is not in the registry: `MissionControlPanel.tsx` mounts `pull-requests/PullRequests.tsx`, whose list is that of `PullRequestsPanel.tsx` | – |
 | Runners | jobs, with the failed ones; longest wait | in use, jobs: a column for each of thirty days |
 | Schedules | runs, with the failed ones; longest run | – |
 | Databases | fullest server, slow queries | of a server: its connections by database, slow queries |

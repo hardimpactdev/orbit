@@ -598,6 +598,7 @@ The lab invents every number. This is what Orbit has of each, page by page: a pa
 
 | Page | Can be built today | Missing |
 | --- | --- | --- |
+| [Pull requests](#pull-requests-today) | all three rows, from the list itself | the stages of what no task opened; since when one is stuck |
 | [AI router](#ai-router-today) | nearly whole | what a model spent in one column; the chart of one provider |
 | [Dashboard](#dashboard-today) | ten of eleven rows, most of them with fewer names | Vulnerabilities; visitors by hour in 7 days; the line of a disk |
 | [Nodes](#nodes-today) | list, CPU, memory, and how full a disk is | the line of a disk; what runs on a machine; uptime |
@@ -747,6 +748,26 @@ The lab invents every number. This is what Orbit has of each, page by page: a pa
 | Tokens spent | **answered** | `series` `tokens`; by model `models.found[]` with its `provider`, for the period and the one before. A model's part of a column, and a provider's chart, **need a read:** `orbit_task_tokens_total` by `provider` and `model`. Counted are the tasks' tokens, not those of other threads, and not by account |
 | The week ahead | **answered** | `now.ai_limits[]`, or `ai-router-provider-list` |
 | Providers and accounts | **answered** with access to the Hub | `ai-router-provider-show`: for each account `label`, `disabled`, `status`, and `windows[]` with `used_percent` and `resets_at`. `docs/openapi.json` has no fields for this answer: write them first |
+
+##### Pull requests, today
+
+Checked on 1 January 2027 against `main` at `8e8815c25`. The Hub has a row for each pull request of every connected repository, and deletes none: when it was opened, merged and closed, and how it stands now. It has no history of how it stood. When a repository is connected the Hub reads the open ones and the 30 last closed, and from then on all.
+
+| Shown | | Where |
+| --- | --- | --- |
+| Open, and what holds them | **answered** | `pull-request-list` with `state=open`: `checksState`, `mergeability`, `reviewDecision`, `isInMergeQueue`, `isDraft`. The page sorts them into one reason each. That someone's workflows wait for an approval is **not recorded** |
+| "asks you" | **answered** | `viewerReviewRequested`, for who has connected a GitHub account |
+| How many were open earlier | **answered,** by paging | open at a moment is what was opened before and not merged or closed by then: `createdAt`, `mergedAt`, `closedAt`. The list is ordered by `updatedAt`, which is never before these, so `state=all` is read until that lies before the two periods: 100 a page. One read that answers sums by column would do it once for all |
+| What held them earlier, and since when one is stuck | **not recorded** | only for tasks: `task-insights` has the red check that is oldest (`open.oldest_red_pr`), the Hub the time of each (`task_pull_state.failed_at`), which needs a read |
+| Merged, opened, by project and by author | **answered,** by paging | the same pages. It goes back further than 32 days, so 30 days have something to compare with |
+| Time to merge, and the slowest 5% | **answered,** by paging | `mergedAt` less `createdAt`, exact |
+| Checks and review, waiting to be queued, in merge queue | **answered** for tasks | `task-insights` with `period`, and with `project_id` for one project: `pr_review_wait_ms`, `pr_ready_to_enqueue_ms`, `pr_queue_wait_ms`, each a median of the period, in `hourly[]` of 24 hours and in `daily[]` of 7 and 30 days. Of what people and bots opened it is **not recorded** |
+| How many are there now | **answered** | from the reasons |
+| GitHub refused | **answered** | `sync.degraded`, `sync.notice`, `sync.lastSyncedAt`. Until when is kept (`pr_sources.retry_after`) and **needs a read** |
+| By station: how long the checks took | **needs a read** | the Hub keeps the jobs of 30 days with their pull request, start, end and result (`ci_actions_jobs`); `ci-inventory` gives those of 24 hours, 200 at most |
+| By station: how long the review took | **not recorded** | GitHub's reviews are read for the page of one, and not kept |
+| By station: who is in the queue, and for how long | place **answered,** time **needs a read** | `mergeQueuePosition`; for tasks `task_publications.pr_enqueued_at` |
+| Which check fails most | **needs a read** | of 30 days, by workflow: `ci_actions_attempts.workflow` and the jobs' `conclusion`. A job's own name is not kept |
 
 ### Dashboard
 
@@ -1078,9 +1099,43 @@ The overview's own steps are in [Overview](#overview). The title keeps 140px bes
 - **Fit rule** for the bottom line: tighten the gap between values from 4px to 3px, then hide the tokens, then the line diff. Objectives and the pull request always stay; nothing wraps and no number is cut. Hidden values stay in the accessible description and on the detail page.
 - **Error callout:** on hover or keyboard focus on an error card, after 100ms (none when moving from another error card), only the short cause. Over the pull request number or another value with its own tooltip, that tooltip shows instead. White 12/20 medium text on the badge red deepened to 4.5:1 (`oklch(0.59 0.2 23.47)` dark, `oklch(0.59 0.205 25.33)` light). Width follows the text, at most 220px or the card's width, centred on the card and kept 8px inside the window. 26px body, 10px side padding, cap height centred (`text-box: trim-both cap alphabetic`), 8px radius, arrow 12×6px with a 1.5px tip at the card's centre, tip 3px above the card (below it, pointing up, when there is no room). Shadow `0 1px 2px rgb(0 0 0 / .35), 0 6px 16px -4px rgb(0 0 0 / .45)`. In over 140ms (`cubic-bezier(0.16, 1, 0.3, 1)`, fade, rise 4px, scale from 0.97 at the arrow tip), out over 90ms; a fade only with reduced motion. It never takes the pointer and closes on leave, scroll, pointer down and Escape. The detail page shows the cause, and the explanation when there is one.
 
+### Pull requests
+
+Still being designed: the overview over the list, in two versions. The list under it is the [approved one](#overview).
+
+**Recommended,** [three rows](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests) on the time axis of [every page with rows](#rows-of-the-recording). They answer in this order: what waits and what is stuck, whether work gets through, and how long that takes.
+
+| Row | Number, and beside it | Words under it | Chart | Names |
+| --- | --- | --- | --- | --- |
+| Open | how many; how many are stuck, red | how many a period ago | level: how many were open | what holds them: Checks failed and Conflicts, red; Ready to merge; Needs a review; On their way |
+| Merged | how many; change, never coloured | how many were opened | columns | projects; with one project only, authors |
+| Time to merge | what half of them took at most; "usually" | "Slowest 5% over 1d 9h"; "Was 1h 20m", amber, where it has doubled | columns, each that number at its time | where the time goes: Checks and review, Waiting to be queued, In merge queue, each with how many are there now |
+
+- **One reason each,** the one that has to be solved first, in the order in which the page of one says why it cannot be merged: draft, in the queue, conflicts, a failed check, changes requested, a review, checks that run, else ready. So the names come to the number. Beside a name stands how long the oldest is open, or, amber, how many ask the reader for a review. "On their way" is what needs nobody else: changes are made, checks run, it is in the queue, or a draft.
+- **Stuck** is what goes no further by itself: a failed check or a conflict. Nothing else is red.
+- **The chart of the time** has one mark. As on Operations, a column up to the slowest with a light line at what is usual was tried: one that took three days pressed every usual day to the floor.
+- **A press narrows the list,** a second one shows all open ones again. A reason and a stage show who is there now, the red number the stuck ones, a project what of it was merged in the period, the number of Merged all of that, the number of the time the slowest 5% first, and a moment what was merged in it. The list's bar says it: the reason in the place of "Open", with its count; for the merged ones Closed, "Last 7 days" or the moment, and "45 of 88", which shows all again. Each of these says "Merged after 1d 9h". Below 900px one line under the bar says it all.
+- **At a moment** the numbers, the projects and the stages are those of then. What held the open ones then nobody knows: a dash.
+- **Under Open** the menu has the reasons in place of "In progress" and "Checks passed", so that its counts come to all. `section` has their ids: `ready`, `review`, `changes-requested`, `in-progress`, `queued`, `checks-failed`, `conflicts`, `draft`, and `stuck`, `on-the-way`, `not-ready`, `checks`, `reviews`, `merging` for several.
+- **The list** scrolls with the rows, its bar stays. Its marks stand 16px in, under the words of the rows. 50 load at a time.
+
+**The alternative,** [by station](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsOverview=by%20station): a row for each station on the way, Checks, Review and Merge, with how long one usually stays there over time. Its words say how many are there, its names are the pull requests themselves, what is stuck first and then the longest open, and each leads to its page. It shows better where the time goes and who stands there; it does not say how many are open, whether they become more, or how many get through.
+
+**Why the first:** one look says how much waits, why, and whether it gets less, and nearly all of it can be real today. Of the alternative the two longest stations are not recorded apart.
+
+| State | Recommended | By station |
+| --- | --- | --- |
+| Usual | [20 open](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests) | [the same](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsOverview=by%20station) |
+| Nothing open | [none](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=nothing%20open) | [none](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsOverview=by%20station&state.mission-control.pullRequestsState=nothing%20open) |
+| Many open | [184](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=many%20open) | [184](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsOverview=by%20station&state.mission-control.pullRequestsState=many%20open) |
+| Nothing known over time yet | ["Known from now on"](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=nothing%20yet) | [the same](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsOverview=by%20station&state.mission-control.pullRequestsState=nothing%20yet) |
+| One project only | [by author](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=one%20project) | [one project](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsOverview=by%20station&state.mission-control.pullRequestsState=one%20project) |
+| GitHub refuses | [since when, until when](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=GitHub%20refused) | [the same](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsOverview=by%20station&state.mission-control.pullRequestsState=GitHub%20refused) |
+| Not there | [no access](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=no%20access), [loading](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=loading), [failed](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=error) | the same |
+
 ### Overview
 
-It follows its own page width.
+The list of pull requests. It follows its own page width.
 
 - **Toolbar:** the 37px [page bar](#panel-bars). In order: Open and Closed as a switch, the shared search (the remaining width, at least 92px), Project and Author in one container, and Clear once two of project, author and search are set. A used filter is tinted; each filter's menu ends at its button's right edge. Below 520px the search takes its own line above the rest, which never wraps, and the bar is 69px. The switch is a container with two bar buttons, each with its icon, the chosen one pressed: not tabs, but two states of one list. Open has the count and the menu of the open choices; while Closed is chosen a press only switches back to the last of them, and its chevron opens the menu, so the switch keeps its width. Below 400px an unused filter and the state that is not chosen are their icons alone, below 300px the chosen one too, each with its name in a tooltip. `section` holds the view: `closed`, `draft`, `queued`, `in-progress`, `checks-passed`, `checks-failed`, or nothing for all open.
 - **List:** flat, edge to edge, one hairline between rows, no groups; only the list scrolls. Hover and keyboard focus tint the row with 5% of the foreground.

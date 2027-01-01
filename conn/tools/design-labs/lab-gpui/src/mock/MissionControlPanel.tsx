@@ -12,7 +12,7 @@ import { MissionControlTask } from "./MissionControlTask";
 import { MissionControlTaskPage, taskCrumb } from "./MissionControlTaskPage";
 import { PROPERTY_ICONS, PropertyIconsContext, type PropertyIcons } from "./MissionControlProperties";
 import { REVIEW_STATES, TASK_STATES } from "./missionControlTasks";
-import { PullRequestsPanel } from "./PullRequestsPanel";
+import { PullRequestsPage } from "./mission-control/pull-requests/PullRequests";
 import "./MissionControlPanel.css";
 
 /** `view` in the URL is the section; `item` is what is open in it, `section` that item's tab. */
@@ -151,7 +151,7 @@ export function MissionControlPanel({
                 ))}
               {active === "pull-requests" &&
                 (!item ? (
-                  <PullRequestsPanel
+                  <PullRequestsPage
                     view={section}
                     onView={(next) => onRoute({ view: active, section: next })}
                     onOpen={onPr}

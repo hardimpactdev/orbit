@@ -1,6 +1,7 @@
 // Mission Control's redesigned pull request page. The shipped one is `MissionControlPullRequest.tsx`.
 import { useState } from "react";
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
+import { findPast } from "./mission-control/pull-requests/fixture";
 import { InlineIconButton } from "./Button";
 import { shortName } from "./generatedName";
 import { Menu, type MenuEntry } from "./Menu";
@@ -121,7 +122,7 @@ function CopyBranch({ name }: { name: string }) {
 
 /** What the breadcrumbs call the pull request. */
 export function pullRequestCrumb(id: string) {
-  const pr = findPullRequest(id);
+  const pr = findPullRequest(id) ?? findPast(id);
   return pr ? `#${pr.number}` : id;
 }
 
@@ -137,7 +138,7 @@ interface Props {
 const placeOf = ({ id, onBack }: Props) => ({ list: "Pull requests", current: pullRequestCrumb(id), onBack });
 
 export function MissionControlPullRequestPage(props: Props) {
-  const pr = findPullRequest(props.id);
+  const pr = findPullRequest(props.id) ?? findPast(props.id);
   return pr ? (
     <Page key={props.id} {...props} record={pr} />
   ) : (

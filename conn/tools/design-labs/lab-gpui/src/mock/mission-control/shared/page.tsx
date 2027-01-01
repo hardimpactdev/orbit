@@ -23,6 +23,7 @@ export function Page({
   line = true,
   rows,
   period,
+  tools,
   children,
 }: {
   /** The page's name: a heading that is read, not drawn. */
@@ -43,6 +44,8 @@ export function Page({
   rows?: ReactNode;
   /** The rows' period, at the end of the page's bar. */
   period?: ReactNode;
+  /** With rows: a bar of the list's own, in place of search, filters and actions. */
+  tools?: ReactNode;
   children: ReactNode;
 }) {
   if (rows)
@@ -62,10 +65,12 @@ export function Page({
         <div className="mcx-body mcx-body-rows">
           {rows}
           <div className="mcx-list-bar">
-            <PanelBar line={line} label={`${label} toolbar`}>
-              {onSearch ? <PanelBarSearch label={searchLabel} value={search} onChange={onSearch} clearable /> : <PanelBarSpacer />}
-              <Controls filters={filters} actions={actions} />
-            </PanelBar>
+            {tools ?? (
+              <PanelBar line={line} label={`${label} toolbar`}>
+                {onSearch ? <PanelBarSearch label={searchLabel} value={search} onChange={onSearch} clearable /> : <PanelBarSpacer />}
+                <Controls filters={filters} actions={actions} />
+              </PanelBar>
+            )}
           </div>
           {children}
         </div>

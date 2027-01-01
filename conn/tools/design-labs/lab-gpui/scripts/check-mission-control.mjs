@@ -105,7 +105,8 @@ function audit(view, tones) {
   const visible = (element) => {
     if (!element.checkVisibility({ visibilityProperty: true })) return false;
     const box = element.getBoundingClientRect();
-    return box.width > 1 && box.height > 1 && !element.closest(".board-sr, .td-sr");
+    // The rows over the list of pull requests are those of every page with rows, and held by their check
+    return box.width > 1 && box.height > 1 && !element.closest(".board-sr, .td-sr, .mcx-recording, .mcx-findings");
   };
   const radii = (style, box) =>
     ["TopLeft", "TopRight", "BottomRight", "BottomLeft"].map((corner) => {
@@ -249,7 +250,7 @@ function audit(view, tones) {
       // with their corners.
       // What a popover holds is not part of the bar it opens from.
       const inBar = element.closest(".panel-bar, .mc-crumbs, .mc-bar") && !element.closest("[popover]");
-      const corner = inBar || element.closest(".mc-detail") ? 10 : 0;
+      const corner = inBar || element.closest(".mc-detail, .mcx") ? 10 : 0;
       const tall = corner ? 28 : 32;
       const shaped = corner ? radii(style, box).every((r) => r === corner) : isPill(style, box);
       const frame = shaped && parseFloat(style.borderTopWidth) === 1 && fill && edge;
@@ -497,7 +498,7 @@ function audit(view, tones) {
   // links, a detail page's buttons and the board's lanes, which run parallel to the panel's corners, with the cards
   // that fill them.
   const tens =
-    ".panel-bar-group, .panel-bar-field, .mc-bar-sections, .panel-bar-button, .mc-connection > .lab-button, .mc-detail .lab-button, .mc-detail .lab-icon-button, .mc-row, .mc-nav-group button, .mc-trail > a, .mc-property-link, .board-lanes > section, .board-card";
+    ".panel-bar-group, .panel-bar-field, .mc-bar-sections, .panel-bar-button, .mc-connection > .lab-button, .mc-detail .lab-button, .mc-detail .lab-icon-button, .mcx .lab-button, .mc-row, .mc-nav-group button, .mc-trail > a, .mc-property-link, .board-lanes > section, .board-card";
   for (const element of root.querySelectorAll("*")) {
     if (element instanceof SVGElement) continue;
     const style = getComputedStyle(element);
@@ -1073,8 +1074,8 @@ async function visitQueue(page) {
   })()`);
   const has = (text, ...words) => words.filter((word) => !text.includes(word));
   await open("&view=pull-requests&section=queued");
-  expect("the overview lists both", await page.evaluate(`document.querySelectorAll(".mc-page li").length`), 2);
-  expect("an overview row has the icon and its place", has(await around(".mc-page li"), "In merge queue · 2nd"), []);
+  expect("the overview lists both", await page.evaluate(`document.querySelectorAll(".mc-page .pr-list-rows li").length`), 2);
+  expect("an overview row has the icon and its place", has(await around(".mc-page .pr-list-rows li"), "In merge queue · 2nd"), []);
   await open("&view=pull-requests");
   await page.evaluate(`press("Open")`);
   expect("the Open menu counts them", await page.evaluate(`[...document.querySelectorAll(":popover-open button")].map((b) => b.innerText.replace(/\\s+/g, " ").trim()).filter((t) => /queue|All/.test(t))`), ["All open 20", "In merge queue 2"]);
