@@ -21,6 +21,7 @@ pub use action_codes::{ACTION_CODES, ACTION_STEPS, is_action_code, is_action_ste
 pub use action_error::{ACTION_FAILED, ActionError};
 pub mod ingress;
 
+pub mod advisories;
 pub mod apt_repository;
 pub mod ask;
 pub mod bulk;

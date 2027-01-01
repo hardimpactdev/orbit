@@ -221,7 +221,6 @@ impl Extension for Tasks {
 
     fn configure(&self, config: &mut laravel::config::Config, env: &laravel::config::Env) {
         config.set(pulls::TrustedReviewers::from_env(env));
-        maintenance::configure(config, env);
     }
 
     fn live_event_types(&self) -> orbit_extension::live::EventTypes {
@@ -688,8 +687,8 @@ impl Extension for Tasks {
     }
 }
 
-/// What the scheduler looks at every minute: gates that waited long enough to park, inactive agent turns, and events for an
-/// owner thread that may be sent again. A failure of one holds up no other.
+/// What the scheduler looks at every minute: gates that waited long enough to park, inactive agent turns, events for an owner
+/// thread that may be sent again, and advisory feeds that are due. A failure of one holds up no other.
 async fn minute_tick() -> HostResult<()> {
     let now = Utc::now();
     let parked = park::idle_gates().await;
@@ -703,6 +702,12 @@ async fn minute_tick() -> HostResult<()> {
         tracing::warn!(
             code = error.code,
             "Could not look at the owners' task events"
+        );
+    }
+    if let Err(error) = maintenance::advisories::refresh().await {
+        tracing::warn!(
+            code = error.code,
+            "Could not have the advisory feeds checked"
         );
     }
     parked.and(told).and(sent).and(retried)

@@ -119,6 +119,18 @@ pub struct Context {
     pub terminal: std::sync::Arc<terminal::Terminal>,
     /// The task facts of the Hub, while this node runs Metrics.
     pub task_insights: orbit_agent::task_insights::Store,
+    /// The public advisories, while this node runs Metrics.
+    pub advisories: std::sync::Arc<orbit_agent::advisories::Store>,
+}
+
+/// Where [`Context::advisories`] is in the agent's `state` folder, and where its feeds come from.
+pub(crate) fn advisories(state: &str) -> std::sync::Arc<orbit_agent::advisories::Store> {
+    let origin = std::env::var("ORBIT_ADVISORY_FEEDS_URL")
+        .unwrap_or_else(|_| orbit_agent::advisories::ORIGIN.to_owned());
+    std::sync::Arc::new(orbit_agent::advisories::Store::at(
+        std::path::Path::new(state).join("advisories"),
+        &origin,
+    ))
 }
 
 /// Where [`Context::task_insights`] is in the agent's `state` folder.
@@ -534,6 +546,7 @@ pub(crate) mod tests {
             lane: None,
             terminal: terminal::tests::Machine::new().terminal(),
             task_insights: task_insights(&state),
+            advisories: advisories(&state),
         }
     }
 

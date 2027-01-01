@@ -476,13 +476,35 @@ async fn node_called(id: &str) -> HostResult<Option<String>> {
     db::node_ids::name(id).await.map_err(db_error)
 }
 
-/// The answer of the node with the identity `node_id` to one call about the Tasks report. The log names the code of a failure and
-/// nothing else that the node said.
+/// The answer of the node with the identity `node_id` to one call about the Tasks report.
 async fn task_insights<C: Call>(state: &AppState, node_id: &str, call: &C) -> HostResult<C::Reply> {
+    metrics_answer_or(state, node_id, call, || Unavailable::Node.refusal()).await
+}
+
+/// The answer of that node to one call about the public advisories.
+async fn advisories<C: Call>(state: &AppState, node_id: &str, call: &C) -> HostResult<C::Reply> {
+    metrics_answer_or(state, node_id, call, || {
+        Refusal::new(
+            502,
+            "dependencies.advisories_unavailable",
+            "The Metrics node could not read the vulnerability advisories. Check that it is online and that its agent is up to date.",
+        )
+    })
+    .await
+}
+
+/// The answer of the node with the identity `node_id` that runs Metrics to `call`, or `refusal`. The log names the code of a
+/// failure and nothing else that the node said.
+async fn metrics_answer_or<C: Call>(
+    state: &AppState,
+    node_id: &str,
+    call: &C,
+    refusal: impl Fn() -> Refusal,
+) -> HostResult<C::Reply> {
     outside_transaction()?;
     let unavailable = |code: &str| {
         tracing::warn!(kind = C::KIND, code, "the Metrics node gave no answer");
-        Err(Unavailable::Node.refusal())
+        Err(refusal())
     };
     let Some(node) = node_called(node_id).await? else {
         return unavailable("node.gone");
@@ -501,6 +523,40 @@ async fn task_insights<C: Call>(state: &AppState, node_id: &str, call: &C) -> Ho
         Err(CallError::TimedOut) => unavailable("rpc.timed_out"),
         Err(CallError::Failed(_)) => unavailable("rpc.failed"),
     }
+}
+
+async fn scan_dependencies(
+    state: &AppState,
+    instance: &InstanceFacts,
+    branch: Option<&str>,
+) -> HostResult<orbit_proto::dependencies::Inventory> {
+    outside_transaction()?;
+    let request = orbit_proto::rpc::DependencyScan {
+        instance_id: u64::try_from(instance.id)
+            .map_err(|_| Refusal::new(500, "internal", "Invalid Instance ID."))?,
+        production: instance.production,
+        branch: branch.map(str::to_owned),
+    };
+    crate::operations::call(state, &instance.node, &request)
+        .await
+        .map_err(|error| {
+            let (kind, detail) = error.split_once(": ").unwrap_or(("", ""));
+            let (status, code) = match kind {
+                "dependencies.lockfile_invalid" => (422, "dependencies.lockfile_invalid"),
+                "dependencies.inventory_too_large" => (422, "dependencies.inventory_too_large"),
+                "dependencies.checkout_unusable" => (409, "dependencies.checkout_unusable"),
+                "instance.workspace_unavailable" => (409, "instance.workspace_unavailable"),
+                "dependencies.lockfile_unreadable" => (502, "dependencies.lockfile_unreadable"),
+                _ => {
+                    return Refusal::new(
+                        502,
+                        "dependencies.agent_unavailable",
+                        "The owning node could not scan the Instance workspace.",
+                    );
+                }
+            };
+            Refusal::new(status, code, detail.to_owned())
+        })
 }
 
 /// The answer of the node with the identity `node_id` to one question that its Metrics answers, unless `fault` finds that it is none,
@@ -1244,37 +1300,15 @@ impl<S: Resources> Host for HubHost<S> {
         &'a self,
         instance: &'a InstanceFacts,
     ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
-        Box::pin(async move {
-            outside_transaction()?;
-            let request = orbit_proto::rpc::DependencyScan {
-                instance_id: u64::try_from(instance.id)
-                    .map_err(|_| Refusal::new(500, "internal", "Invalid Instance ID."))?,
-                production: instance.production,
-            };
-            crate::operations::call(&self.state, &instance.node, &request)
-                .await
-                .map_err(|error| {
-                    let (kind, detail) = error.split_once(": ").unwrap_or(("", ""));
-                    let (status, code) = match kind {
-                        "dependencies.lockfile_invalid" => (422, "dependencies.lockfile_invalid"),
-                        "dependencies.inventory_too_large" => {
-                            (422, "dependencies.inventory_too_large")
-                        }
-                        "instance.workspace_unavailable" => (409, "instance.workspace_unavailable"),
-                        "dependencies.lockfile_unreadable" => {
-                            (502, "dependencies.lockfile_unreadable")
-                        }
-                        _ => {
-                            return Refusal::new(
-                                502,
-                                "dependencies.agent_unavailable",
-                                "The owning node could not scan the Instance workspace.",
-                            );
-                        }
-                    };
-                    Refusal::new(status, code, detail.to_owned())
-                })
-        })
+        Box::pin(scan_dependencies(&self.state, instance, None))
+    }
+
+    fn committed_dependencies<'a>(
+        &'a self,
+        instance: &'a InstanceFacts,
+        branch: &'a str,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
+        Box::pin(scan_dependencies(&self.state, instance, Some(branch)))
     }
 
     fn task_environment(&self, id: i64) -> BoxFuture<'_, HostResult<Option<String>>> {
@@ -1977,6 +2011,24 @@ impl<S: Resources> Host for HubHost<S> {
         query: &'a orbit_proto::task_insights::RollingQuery,
     ) -> BoxFuture<'a, HostResult<orbit_proto::task_insights::RollingReply>> {
         Box::pin(task_insights(&self.state, node_id, query))
+    }
+
+    fn metrics_advisories<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_proto::advisories::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::advisories::Reply>> {
+        Box::pin(advisories(&self.state, node_id, query))
+    }
+
+    fn metrics_advisories_refresh<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<Vec<orbit_proto::advisories::Feed>>> {
+        Box::pin(async move {
+            let call = orbit_proto::advisories::Refresh {};
+            advisories(&self.state, node_id, &call).await
+        })
     }
 
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>> {

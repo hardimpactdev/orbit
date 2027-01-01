@@ -29,6 +29,9 @@ mod test_nats;
 /// The node's way to the Hub, and what the Hub gives notice of there.
 pub use orbit_ai_forwarder::{Notice, Uplink};
 
+/// The public vulnerability advisories on the node that runs Metrics, and what they say about a locked package.
+#[cfg(target_os = "linux")]
+pub mod advisories;
 /// What the node that runs Metrics answers the Dashboard.
 #[cfg(target_os = "linux")]
 pub mod dashboard;

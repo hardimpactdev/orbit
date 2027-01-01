@@ -30,15 +30,11 @@ impl TaskPublicationHook for PublicationHint {
 /// The settings passed into Laravel's environment. laravel-rust
 /// also reads Laravel's names (`DB_*`, `LOG_CHANNEL`, `QUEUE_CONNECTION`) with its own allowed
 /// values, so everything else is configured here from `ORBIT_*`.
-const PASSED_THROUGH: [&str; 8] = [
+const PASSED_THROUGH: [&str; 4] = [
     "APP_KEY",
     "APP_CIPHER",
     "APP_PREVIOUS_KEYS",
     orbit_extension::task_merge::TRUSTED_REVIEWERS_ENV,
-    "ORBIT_TASKS_OSV_QUERY_URL",
-    "ORBIT_TASKS_NPM_REGISTRY",
-    "ORBIT_TASKS_COMPOSER_REGISTRY",
-    "ORBIT_TASKS_CARGO_INDEX",
 ];
 
 use orbit_hub_core::app::database_file;

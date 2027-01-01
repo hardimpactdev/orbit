@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 use axum::http::{Method, StatusCode};
 use chrono::{DateTime, Utc};
 use laravel::Application;
-use orbit_agent::task_insights::Store;
+use orbit_agent::{
+    advisories::{self, fixture::Feeds},
+    task_insights::Store,
+};
 use orbit_extension::task_insights::{Cursor, FactsCall, Query, Reply, Report, RollingQuery};
 use orbit_proto::{ActionError, rpc::kind};
 use serde::{Serialize, de::DeserializeOwned};
@@ -31,6 +34,7 @@ pub(crate) struct MetricsNode {
     agent: Arc<Agent>,
     folder: tempfile::TempDir,
     store: Arc<Mutex<Store>>,
+    advisories: Arc<Mutex<Arc<advisories::Store>>>,
     trouble: Arc<Mutex<Trouble>>,
 }
 
@@ -83,21 +87,34 @@ impl MetricsNode {
         let agent = Arc::clone(state(app).await.bus.agent().unwrap());
         let folder = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(Store::at(folder.path().join("facts"))));
+        // It has no copy of a feed, and nobody is at the address to get one from.
+        let feeds = advisories::Store::at(folder.path().join("none"), "http://127.0.0.1:9");
+        let advisories = Arc::new(Mutex::new(Arc::new(feeds)));
         let trouble = Arc::<Mutex<Trouble>>::default();
         let (held, away) = (Arc::clone(&store), Arc::clone(&trouble));
+        let public = Arc::clone(&advisories);
         agent.answers_for(NODE, move |asked, params| {
-            if !asked.starts_with("metrics.task_") {
+            if !asked.starts_with("metrics.task_") && !asked.starts_with("metrics.advisories") {
                 return None;
             }
             if let Some(error) = away.lock().unwrap().with(asked, params) {
                 return Some(Err(ActionError::from(error)));
             }
             let store = held.lock().unwrap();
+            let public = public.lock().unwrap();
             Some(match asked {
                 kind::METRICS_TASK_FACTS => answer(params, |call: FactsCall| store.sync(call)),
                 kind::METRICS_TASK_REPORT => answer(params, |query: Query| store.answer(&query)),
                 kind::METRICS_TASK_ROLLING => {
                     answer(params, |query: RollingQuery| store.rolling(&query))
+                }
+                kind::METRICS_ADVISORIES => {
+                    answer(params, |query| public.answer(&query, Utc::now()))
+                }
+                kind::METRICS_ADVISORIES_REFRESH => {
+                    answer(params, |_: orbit_proto::advisories::Refresh| {
+                        Ok(public.feeds(Utc::now()))
+                    })
                 }
                 _ => return None,
             })
@@ -127,8 +144,21 @@ impl MetricsNode {
             agent,
             folder,
             store,
+            advisories,
             trouble,
         }
+    }
+
+    /// The node gets its advisories from `feeds` from here on, and has the copies of now.
+    pub(crate) async fn follow(&self, feeds: &Feeds) {
+        *self.advisories.lock().unwrap() = Arc::new(feeds.store(self.folder.path()));
+        self.refresh(Utc::now()).await;
+    }
+
+    /// The node checks its feeds as it would at `at`, if that is due then.
+    pub(crate) async fn refresh(&self, at: DateTime<Utc>) {
+        let advisories = Arc::clone(&self.advisories.lock().unwrap());
+        advisories.refresh(at).await;
     }
 
     /// The agent process starts again.

@@ -151,7 +151,8 @@ async fn install_registers_the_webhook_manifest_through_the_callback(app: Applic
     assert_eq!(manifest["default_permissions"]["issues"], "read");
     assert_eq!(manifest["default_permissions"]["merge_queues"], "read");
     assert_eq!(manifest["default_events"], json!(gdb::APP_EVENTS));
-    assert_eq!(gdb::APP_EVENTS.len(), 11);
+    assert_eq!(gdb::APP_EVENTS.len(), 12);
+    assert!(gdb::APP_EVENTS.contains(&"repository"));
     for event in super::merge_events::EVENTS.iter().chain(&["push"]) {
         assert!(
             gdb::APP_EVENTS.contains(event),
@@ -315,7 +316,8 @@ async fn show_distinguishes_unobserved_empty_and_ready_webhook_events(app: Appli
         "pull_request_review",
         "pull_request_review_comment",
         "pull_request_review_thread",
-        "issue_comment"
+        "issue_comment",
+        "repository"
     ]);
     assert!(show["data"]["events"].is_null());
     assert_eq!(show["data"]["missing_events"], required);
@@ -330,6 +332,8 @@ async fn show_distinguishes_unobserved_empty_and_ready_webhook_events(app: Appli
         "release",
         "pull_request"
     ]);
+    let mut without_repository = required.clone();
+    without_repository.as_array_mut().unwrap().pop();
     let without_pull_request = json!([
         "push",
         "check_suite",
@@ -340,7 +344,8 @@ async fn show_distinguishes_unobserved_empty_and_ready_webhook_events(app: Appli
         "pull_request_review",
         "pull_request_review_comment",
         "pull_request_review_thread",
-        "issue_comment"
+        "issue_comment",
+        "repository"
     ]);
     for (events, missing, ready) in [
         (json!([]), required.clone(), false),
@@ -351,11 +356,14 @@ async fn show_distinguishes_unobserved_empty_and_ready_webhook_events(app: Appli
                 "pull_request_review",
                 "pull_request_review_comment",
                 "pull_request_review_thread",
-                "issue_comment"
+                "issue_comment",
+                "repository"
             ]),
             false,
         ),
         (without_pull_request, json!(["pull_request"]), false),
+        // An App from before `repository` joined the list.
+        (without_repository, json!(["repository"]), false),
         (required, json!([]), true),
     ] {
         let mut answer = app_answer();

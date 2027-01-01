@@ -211,6 +211,7 @@ impl Resources for HubResources {
                         "The Project has no GitHub App repository.",
                     )
                 })?;
+            let name = format!("{}/{}", repository.owner, repository.name);
             let api = self.state.github_api.as_ref();
             let unavailable = |error: crate::github::GitHubError| {
                 Refusal::new(
@@ -219,6 +220,22 @@ impl Resources for HubResources {
                     format!("Could not get repository read access: {error}."),
                 )
             };
+            let public = !crate::db::source_visibility::is_private(&name)
+                .await
+                .map_err(db_error)?
+                && async {
+                    let credentials = crate::github::Credentials::stored().await?;
+                    crate::github::is_public(api, &credentials, &repository).await
+                }
+                .await
+                .map_err(unavailable)?;
+            if !public {
+                return Err(Refusal::conflict(
+                    "source.protected",
+                    "The Project's repository is not public, so Orbit does not read it at GitHub.",
+                ));
+            }
+            // Every request from here on names the repository.
             let token = read_cache::resolve()
                 .await
                 .map_err(unavailable)?
@@ -227,7 +244,7 @@ impl Resources for HubResources {
                 .map_err(unavailable)?;
             Ok(GitHubContentsAccess {
                 api: api.to_owned(),
-                repository: format!("{}/{}", repository.owner, repository.name),
+                repository: name,
                 token: Secret::new(token),
             })
         })
@@ -794,25 +811,75 @@ mod tests {
         store_app(TEST_KEY).await;
         let shop = project("shop", "SHO", "a/shop", "github_app").await;
         let host = app.resolve::<dyn Host>().await;
-        let http = laravel::http::client::fake()
-            .with(
-                "*/repos/a/shop/installation",
-                json!({"id": 5, "permissions": {"contents": "read"}}),
-            )
-            .with(
-                "*/app/installations/5/access_tokens",
-                json!({
-                    "token": "ghs_contents",
-                    "permissions": {"contents": "read"},
-                    "expires_at": (Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339(),
-                }),
-            )
-            .prevent_stray_requests();
+        let learn = async |private: bool, updated_at: &str| {
+            let body = json!({"repository": {
+                "full_name": "A/Shop", "private": private, "updated_at": updated_at,
+            }});
+            crate::db::source_visibility::learn(body.to_string().as_bytes())
+                .await
+                .unwrap();
+        };
+        let expires_at = (Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339();
+        // GitHub as it lists the repositories of the App. Any request that names one is stray.
+        let granted = |token: &str, permission: &str| json!({"token": token, "permissions": {permission: "read"}, "expires_at": expires_at});
+        let listing =
+            |rows: serde_json::Value| {
+                laravel::http::client::fake()
+                .with(
+                    "*/app/installations?*",
+                    json!([{
+                        "id": 5, "app_id": 77, "account": {"login": "A", "type": "Organization"},
+                        "repository_selection": "all", "suspended_at": null,
+                    }]),
+                )
+                .with(
+                    "*/app/installations/5/access_tokens",
+                    laravel::http::client::sequence()
+                        .push(granted("ghs_listing", "metadata"))
+                        .push(granted("ghs_contents", "contents"))
+                        .push(granted("ghs_listing", "metadata")),
+                )
+                .with("*/installation/repositories?*", json!({"repositories": rows}))
+                .prevent_stray_requests()
+            };
+        let protected = async |rows: serde_json::Value, sent: usize| {
+            let http = listing(rows);
+            let refused = host.github_contents_access(shop.id).await.err().unwrap();
+            assert_eq!((refused.status, refused.code), (409, "source.protected"));
+            http.assert_sent_count(sent);
+        };
+        // What a webhook said of a public repository is no proof: it can be private since, or gone from the App.
+        learn(false, "2027-01-01T10:00:00Z").await;
+        for rows in [
+            json!([{"full_name": "a/shop", "private": true}]),
+            json!([{"full_name": "a/shop", "private": false, "visibility": "internal"}]),
+            json!([{"full_name": "a/shop-2", "private": false}]),
+            json!([]),
+        ] {
+            protected(rows, 3).await;
+        }
+        // Of a private one nobody has to ask, and a late delivery of the time before changes nothing.
+        let public = json!([{"full_name": "a/shop", "private": false, "visibility": "public"}]);
+        learn(true, "2027-01-01T11:00:00Z").await;
+        learn(false, "2027-01-01T10:30:00Z").await;
+        protected(public.clone(), 0).await;
+        learn(false, "2027-01-01T12:00:00Z").await;
+        let http = listing(public).with(
+            "*/repos/a/shop/installation",
+            json!({"id": 5, "permissions": {"contents": "read"}}),
+        );
         for _ in 0..2 {
             let access = host.github_contents_access(shop.id).await.unwrap();
             assert_eq!(access.repository, "a/shop");
         }
-        http.assert_sent_count(2);
+        // Each asks anew whether it is public, which takes three requests. The grant is asked for once.
+        http.assert_sent_count(2 * 3 + 2);
+        let named = http.sent().into_iter().take(3);
+        assert!(
+            named
+                .into_iter()
+                .all(|request| !request.url().to_string().contains("shop"))
+        );
     }
 
     #[laravel::test(app = crate::app::testing)]

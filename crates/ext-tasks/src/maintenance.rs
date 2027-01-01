@@ -5,11 +5,12 @@
 //!   Metrics node computes the report from the facts that [`facts`] keeps it on.
 //! - Dependencies: `GET /projects/{project}/dependencies` (`project:dependencies:show`) and
 //!   `GET /instances/{instance}/dependencies` (`instance:dependencies:show`); see [`dependencies`].
+//! - Public advisories: the Metrics node downloads them whole and matches locked packages in its copy; see [`advisories`].
 //! - The hourly observation of every Project with `maintenance` on ([`observe`]) and its weekly maintenance round
 //!   ([`routine`]).
 //! - Project settings: `auto_merge` and `maintenance`; see [`settings`].
 
-mod advisories;
+pub(crate) mod advisories;
 mod dependencies;
 mod dependency;
 pub(crate) mod facts;
@@ -47,11 +48,6 @@ pub(super) fn routes(route: &mut Api<'_>) {
         "/instances/{instance}/dependencies",
         dependencies::instance,
     );
-}
-
-pub(super) fn configure(config: &mut laravel::config::Config, env: &laravel::config::Env) {
-    config.set(advisories::AdvisoryUrl::from_env(env));
-    config.set(updates::Registries::from_env(env));
 }
 
 pub(super) fn services(services: &mut Registrar) {

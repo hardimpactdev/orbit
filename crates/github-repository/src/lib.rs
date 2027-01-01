@@ -98,6 +98,8 @@ pub struct RepositoryClient {
     api_service: GitHubApi,
     caller: &'static str,
     priority: Priority,
+    /// How reads use the cache of the whole process.
+    reads: CachePolicy,
     api: Url,
     owner: String,
     name: String,
@@ -156,6 +158,7 @@ impl RepositoryClient {
             api_service: GitHubApi::standalone(),
             caller: "github_repository",
             priority: Priority::Critical,
+            reads: CachePolicy::Conditional,
             api,
             owner,
             name,
@@ -186,6 +189,14 @@ impl RepositoryClient {
     #[must_use]
     pub fn with_priority(mut self, priority: Priority) -> Self {
         self.priority = priority;
+        self
+    }
+
+    /// Sends every read as if it were the first. A conditional one carries the `ETag` of the last answer, and only where there was
+    /// one: that says which files a repository has, and what is in them.
+    #[must_use]
+    pub fn without_conditional_reads(mut self) -> Self {
+        self.reads = CachePolicy::Bypass;
         self
     }
 
@@ -1035,7 +1046,7 @@ impl RepositoryClient {
             Priority::Critical
         };
         let cache = if is_read {
-            CachePolicy::Conditional
+            self.reads
         } else {
             CachePolicy::Bypass
         };

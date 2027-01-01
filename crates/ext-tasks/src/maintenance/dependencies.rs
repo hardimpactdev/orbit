@@ -1,12 +1,26 @@
 use axum::{Json, extract::Path};
-use futures::future::try_join_all;
+use futures::future::join_all;
 use laravel::container::Inject;
-use orbit_extension::{Host, HostResult, ProjectFacts, Refusal};
-use orbit_proto::dependencies::{Inventory, Lockfile, Package};
+use orbit_extension::{GitHubContentsAccess, Host, HostResult, ProjectFacts, Refusal};
+use orbit_proto::{
+    advisories::Feed,
+    dependencies::{Inventory, Lockfile, Package},
+};
 use serde::Serialize;
 
-use super::advisories;
+use super::advisories::{self, Matches};
 use crate::github::{Error, RepositoryClient};
+
+/// The Instance that holds a Project's own checkout.
+const DEFAULT_INSTANCE: &str = "default";
+const CHECKOUT_REQUIRED: &str = "dependencies.checkout_required";
+const CHECKOUT_UNUSABLE: &str = "dependencies.checkout_unusable";
+/// Why there is no checkout to read. None of it depends on what a lockfile has.
+const UNUSABLE: [&str; 3] = [
+    CHECKOUT_REQUIRED,
+    CHECKOUT_UNUSABLE,
+    "instance.workspace_unavailable",
+];
 
 #[derive(Serialize)]
 pub(super) struct Response {
@@ -18,6 +32,8 @@ struct Report {
     source: Source,
     lockfiles: Vec<String>,
     packages: Vec<PackageReport>,
+    // The copies of the public feeds that the packages were matched in.
+    advisory_feeds: Vec<Feed>,
 }
 
 #[derive(Serialize)]
@@ -36,7 +52,6 @@ enum Source {
 }
 
 pub(super) struct ProjectSource {
-    pub(super) repository: String,
     pub(super) branch: String,
     pub(super) commit: String,
 }
@@ -45,7 +60,8 @@ pub(super) struct ProjectSource {
 struct PackageReport {
     #[serde(flatten)]
     package: Package,
-    // null means the lockfile did not supply a version that OSV can check.
+    // null means unknown: the package is not proven to be of the public registry, its version cannot be compared, or its feed is
+    // missing or too old to rule an advisory out.
     advisory_ids: Option<std::collections::BTreeSet<String>>,
 }
 
@@ -57,13 +73,13 @@ pub(super) async fn project(
         .project(&slug)
         .await?
         .ok_or_else(|| Refusal::new(404, "project.not_found", "The Project does not exist."))?;
-    let (source, inventory) = project_inventory(&*host, &project).await?;
+    let (source, inventory) = default_branch(&*host, &project).await?;
     let source = Source::Project {
         project_id: project.id,
         branch: source.branch,
         commit: source.commit,
     };
-    report(source, inventory).await
+    report(&*host, source, inventory).await
 }
 
 pub(super) async fn instance(
@@ -80,17 +96,78 @@ pub(super) async fn instance(
         instance_id: instance.id,
         branch: instance.branch,
     };
-    report(source, inventory).await
+    report(&*host, source, inventory).await
 }
 
-pub(super) async fn project_inventory(
+/// The lockfiles that are committed on the default branch of `project`, and the commit.
+///
+/// The Project's own checkout in the fleet comes first, and nobody outside is asked then, also when its lockfiles are refused: a
+/// request would tell something of what they have. Without a usable checkout, GitHub is asked, but only if it says that the
+/// repository is public. Of any other source it never hears.
+pub(super) async fn default_branch(
     host: &dyn Host,
     project: &ProjectFacts,
 ) -> HostResult<(ProjectSource, Inventory)> {
-    let access = host.github_contents_access(project.id).await?;
+    let unusable = match in_fleet(host, project).await {
+        Err(refusal) if UNUSABLE.contains(&refusal.code) => refusal,
+        decided => return decided,
+    };
+    match host.github_contents_access(project.id).await {
+        Ok(access) => at_github(host, project, access).await,
+        Err(refusal) if refusal.code == "source.protected" => Err(unusable),
+        Err(refusal) if refusal.code == "source.github_app_required" => {
+            let missing = unusable.code == CHECKOUT_REQUIRED;
+            Err(if missing { refusal } else { unusable })
+        }
+        Err(refusal) => Err(refusal),
+    }
+}
+
+/// What is committed in the checkout of the default Instance. It counts only while that is on the default branch.
+async fn in_fleet(
+    host: &dyn Host,
+    project: &ProjectFacts,
+) -> HostResult<(ProjectSource, Inventory)> {
+    let checkout = host
+        .instance_named(project.id, DEFAULT_INSTANCE)
+        .await?
+        .ok_or_else(|| {
+            Refusal::conflict(
+                CHECKOUT_REQUIRED,
+                "The Project's repository is not public. Create its default Instance, so that Orbit can read the lockfiles in the fleet.",
+            )
+        })?;
+    let unusable = |message| Refusal::conflict(CHECKOUT_UNUSABLE, message);
+    let wanted = project.default_branch.as_ref().or(checkout.branch.as_ref());
+    let wanted = wanted
+        .ok_or_else(|| unusable("The branch of the Project's default Instance is not known."))?;
+    // A call that fails on its own can do so for the size of a lockfile, so a node that is away is found out before.
+    let node = host.node(&checkout.node).await?;
+    if !node.is_some_and(|node| node.online) {
+        return Err(unusable(
+            "The node of the Project's default Instance is offline.",
+        ));
+    }
+    let mut inventory = host.committed_dependencies(&checkout, wanted).await?;
+    let head = inventory.head.take();
+    let head = head.and_then(|head| Some((head.branch?, head.commit)));
+    let (branch, commit) = head.filter(|(branch, _)| branch == wanted).ok_or_else(|| {
+        unusable(
+            "The Project's default Instance is not on the default branch, or its agent does not tell where it is.",
+        )
+    })?;
+    Ok((ProjectSource { branch, commit }, inventory))
+}
+
+async fn at_github(
+    host: &dyn Host,
+    project: &ProjectFacts,
+    access: GitHubContentsAccess,
+) -> HostResult<(ProjectSource, Inventory)> {
     let mut client = RepositoryClient::new(&access.api, &access.repository, access.token.expose())
         .map_err(github_error)?
         .with_caller("ext_tasks.dependencies")
+        .without_conditional_reads()
         .with_priority(orbit_github_api::Priority::Background);
     if let Some(shared) = host.github_api() {
         client = client.with_github_api(shared);
@@ -100,50 +177,25 @@ pub(super) async fn project_inventory(
         None => client.default_branch().await.map_err(github_error)?,
     };
     let commit = client.branch_head(&branch).await.map_err(github_error)?;
-    let files = try_join_all(
-        Lockfile::ALL
-            .into_iter()
-            .filter(|file| file.preferred().is_none())
-            .map(|file| read_lockfile(&client, &commit, file)),
-    )
-    .await?;
-    let inventory = Inventory::from_lockfiles(files.into_iter().flatten());
-    let source = ProjectSource {
-        repository: access.repository,
-        branch,
-        commit,
-    };
+    // Every name is asked for, whatever is there: which requests GitHub gets says nothing about the inventory.
+    let reads = join_all(Lockfile::ALL.map(|file| client.lockfile(&commit, file))).await;
+    let mut files: Vec<(Lockfile, Vec<Package>)> = Vec::new();
+    for (file, read) in Lockfile::ALL.into_iter().zip(reads) {
+        if let Some(preferred) = file.preferred()
+            && files.iter().any(|(present, _)| *present == preferred)
+        {
+            continue;
+        }
+        if let Some(bytes) = read.map_err(github_error)? {
+            let packages = file.parse(&bytes).map_err(|error| {
+                Refusal::new(422, "dependencies.lockfile_invalid", error.to_string())
+            })?;
+            files.push((file, packages));
+        }
+    }
+    let inventory = Inventory::from_lockfiles(files);
+    let source = ProjectSource { branch, commit };
     Ok((source, inventory))
-}
-
-async fn read_lockfile(
-    client: &RepositoryClient,
-    commit: &str,
-    file: Lockfile,
-) -> HostResult<Option<(Lockfile, Vec<Package>)>> {
-    let (file, bytes) =
-        if let Some(bytes) = client.lockfile(commit, file).await.map_err(github_error)? {
-            (file, bytes)
-        } else {
-            let Some(alternate) = Lockfile::ALL
-                .into_iter()
-                .find(|candidate| candidate.preferred() == Some(file))
-            else {
-                return Ok(None);
-            };
-            let Some(bytes) = client
-                .lockfile(commit, alternate)
-                .await
-                .map_err(github_error)?
-            else {
-                return Ok(None);
-            };
-            (alternate, bytes)
-        };
-    let packages = file
-        .parse(&bytes)
-        .map_err(|error| Refusal::new(422, "dependencies.lockfile_invalid", error.to_string()))?;
-    Ok(Some((file, packages)))
 }
 
 fn github_error(error: Error) -> Refusal {
@@ -159,15 +211,23 @@ fn github_error(error: Error) -> Refusal {
     }
 }
 
-async fn report(source: Source, inventory: Inventory) -> HostResult<Json<Response>> {
-    let matches = advisory_matches(&inventory).await?;
+async fn report(
+    host: &dyn Host,
+    source: Source,
+    inventory: Inventory,
+) -> HostResult<Json<Response>> {
+    let matches = advisory_matches(host, &inventory).await?;
     let packages = inventory
         .packages
         .into_iter()
-        .zip(matches)
-        .map(|(package, advisory_ids)| PackageReport {
-            package,
-            advisory_ids,
+        .zip(matches.packages)
+        .map(|(package, known)| PackageReport {
+            // Its unknown coverage says that.
+            package: Package {
+                unverified: false,
+                ..package
+            },
+            advisory_ids: known.advisory_ids,
         })
         .collect();
     Ok(Json(Response {
@@ -175,13 +235,15 @@ async fn report(source: Source, inventory: Inventory) -> HostResult<Json<Respons
             source,
             lockfiles: inventory.lockfiles,
             packages,
+            advisory_feeds: matches.feeds,
         },
     }))
 }
 
 pub(super) async fn advisory_matches(
+    host: &dyn Host,
     inventory: &Inventory,
-) -> HostResult<Vec<Option<std::collections::BTreeSet<String>>>> {
+) -> HostResult<Matches> {
     if !inventory.fits_reply() {
         return Err(Refusal::new(
             422,
@@ -189,5 +251,5 @@ pub(super) async fn advisory_matches(
             "The dependency inventory exceeds the reply limit.",
         ));
     }
-    advisories::lookup(&inventory.packages).await
+    advisories::lookup(host, inventory).await
 }

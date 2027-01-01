@@ -1,0 +1,102 @@
+sequenceDiagram
+  %% kind: metrics.advisories
+  autonumber
+  participant C as HTTP / MCP<br/>or the hourly observation
+  participant H as Hub · Tasks
+  participant A as Metrics node<br/>orbit-agent
+  participant P as OSV<br/>public export
+  loop Every minute while Tasks is enabled
+    H->>H: Find the node that Metrics runs on
+    alt Metrics is disabled, on no node, or its node is gone
+      Note over H: Nothing to do
+    else Found
+      H->>A: metrics.advisories_refresh
+      %%> The call is the same whatever Projects, packages and maintenance settings there are
+      A-->>H: How each feed is now
+      opt A feed has no copy, was checked 24 hours ago or failed 1 hour ago
+        loop Packagist, npm and crates.io, as far as they are due
+          A->>A: Record that a check began
+          %%> - a check that the agent does not finish leaves that on record. The copy is then stale until the next good check, which is due at once
+          %%> - a copy belongs to the address it came from. At another one there is no copy, and its ETag is not sent there
+          A->>P: GET all.zip of the whole ecosystem<br/>the ETag of the copy
+          %%> - the address, headers and time of the request say nothing about what the fleet has installed
+          %%> - nobody else is asked, and no request is made for a single package
+          alt Not modified
+            P-->>A: 304
+            A->>A: Record that the copy is current
+          else A new archive
+            P-->>A: 200 · every advisory of the ecosystem
+            A->>A: Read every record, leave out the withdrawn ones,<br/>then replace the copy as a whole
+            %%> - the copy keeps IDs, package names, ranges, listed versions, the SHA-256 of the archive, its publication time and the licence of each database
+            A->>A: Record that the copy is current
+          else An error, a cut off download, a record that cannot be read or no advisory at all
+            A->>A: Keep the last good copy and record the failure
+            Note over A: The feed is stale, or missing without a copy
+          end
+        end
+      end
+    end
+  end
+  C->>H: The locked packages of a Project or an Instance
+  opt A Project
+    H->>H: Have the node of its default Instance read the lockfiles that its checkout has committed
+    %%> - the node reads them from its own mirror of the repository, also while the Instance sleeps, and otherwise from the running Instance
+    %%> - what is only edited in the workspace does not count
+    opt The lockfiles are refused, cannot be read or give no answer in time
+      H--xC: 422 dependencies.lockfile_invalid · dependencies.inventory_too_large<br/>502 dependencies.lockfile_unreadable · dependencies.agent_unavailable
+      %%> - nobody outside is asked: that would tell something of what is installed
+      %%> - the observation keeps the last one, which confirms nothing any more
+    end
+    opt No default Instance, its node is offline, it is on another branch than the default one, or nobody has its commit
+      %%> That is known before a lockfile is read
+      opt The last webhook did not say that the repository is private
+        H->>H: Ask GitHub for the repositories of the App on the account
+        %%> The requests are the same whichever of them is meant. A webhook that said `public` proves nothing: no other one may have come since
+      end
+      alt GitHub lists the repository as public now
+        H->>H: Read the lockfiles at GitHub with the App
+        %%> Every supported name is asked for, whatever is there, and never with the ETag of an earlier answer
+      else Any other
+        H--xC: 409 dependencies.checkout_required · dependencies.checkout_unusable · source.github_app_required
+        %%> - no request names the Project
+        %%> - the observation keeps the last one, which confirms nothing any more
+      end
+    end
+  end
+  H->>H: Find the node that Metrics runs on
+  alt Metrics is disabled, on no node, its node is gone, or it gives no answer
+    H--xC: 502 dependencies.advisories_unavailable
+    %%> There is no other way to ask
+  else Found
+    Note over H: Leave out packages that no lockfile proves to be of the public registry. They are unknown
+    loop Every 128 KiB of packages
+      H->>A: metrics.advisories · ecosystem, name and version of each
+      A->>A: Match them in the copies
+      %%> Nothing of the question is kept or logged
+      A-->>H: The feeds · for each package its advisory IDs and a newer release that the feed names
+    end
+    opt A copy was replaced between two parts
+      H->>H: Ask for all of them again
+    end
+    alt A read
+      H-->>C: 200 · packages with advisory_ids, and advisory_feeds
+      %%> Result:
+      %%> - `[]` only when a current feed has no advisory for a version that can be compared
+      %%> - `null` when that is unknown: the package may be of another registry, the version or a range cannot be compared, the feed is missing, or a stale feed names none
+      %%> - IDs that a stale feed names are still there
+    else The observation, and a feed is stale or missing
+      Note over H: dependencies.advisories_stale<br/>The last observation stays, and is not confirmed any more
+    else The observation, and every feed is current
+      H->>H: Record updates and advisories if they changed,<br/>and the revisions of the feeds that confirm them
+      %%> An update is the newest stable release that the feed names as a fix, if it is above the locked one and no advisory affects it. Without one, nothing says that the locked one is the latest
+    end
+  end
+  loop Every hour, for a Project with maintenance on and no round this week
+    H->>A: metrics.advisories_refresh
+    A-->>H: How each feed is now
+    alt No answer, the last observation failed, or a feed is stale or has another revision than it had
+      Note over H: No round starts until the next good observation
+    else The same current copies still confirm the findings
+      H->>H: Start the round
+    end
+  end

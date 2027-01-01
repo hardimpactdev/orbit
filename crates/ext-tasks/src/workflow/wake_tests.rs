@@ -942,6 +942,14 @@ impl Host for Fake {
         unreachable!("instance_dependencies")
     }
 
+    fn committed_dependencies<'a>(
+        &'a self,
+        instance: &'a InstanceFacts,
+        branch: &'a str,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
+        unreachable!("committed_dependencies")
+    }
+
     /// No relay environment is current: `task:list` rows read Hub state without one.
     fn task_environment(&self, _id: i64) -> BoxFuture<'_, HostResult<Option<String>>> {
         Box::pin(async { Ok(None) })
@@ -1770,6 +1778,21 @@ impl Host for Fake {
         query: &'a orbit_extension::task_insights::RollingQuery,
     ) -> BoxFuture<'a, HostResult<orbit_extension::task_insights::RollingReply>> {
         unreachable!("metrics_task_rolling")
+    }
+
+    fn metrics_advisories<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_proto::advisories::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::advisories::Reply>> {
+        unreachable!("metrics_advisories")
+    }
+
+    fn metrics_advisories_refresh<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<Vec<orbit_proto::advisories::Feed>>> {
+        unreachable!("metrics_advisories_refresh")
     }
 
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>> {
