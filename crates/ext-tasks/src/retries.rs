@@ -615,7 +615,7 @@ async fn retry_cleanups_on_node(
                 .map_err(crate::database_error)?;
                 if claimed == 1 {
                     drop(lock);
-                    crate::merged::retry_cleanup(id).await;
+                    crate::merged::retry_cleanup(id, attempts).await;
                 }
             }
             Some(_) => {
@@ -778,7 +778,7 @@ pub(crate) async fn run(
         }
         RetryKind::Cleanup => {
             drop(lock);
-            crate::merged::retry_cleanup(id).await;
+            crate::merged::retry_cleanup(id, attempts).await;
         }
         RetryKind::Probe | RetryKind::TurnFailure => {}
         // These run under the task lock, as the Hub's start runs them.

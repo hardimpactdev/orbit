@@ -376,6 +376,52 @@ async fn node_return_skips_busy_cleanup_without_recreating_cleared_retries(_app:
 }
 
 #[laravel::test(app = app)]
+async fn manual_complete_during_node_return_handoff_supersedes_queued_cleanup(_app: Application) {
+    let (fake, task) = failed_cleanup("Node dev is offline.").await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    fake.task_lock_barriers
+        .lock()
+        .unwrap()
+        .insert(task.to_string(), Arc::clone(&barrier));
+
+    // Node return claims attempt 1 and spawns `MergedHead::Cleanup(1)`, which pauses at the task lock barrier.
+    dev_returned().await;
+    let claimed = retry(task, RetryKind::Cleanup).await.unwrap();
+    assert_eq!((claimed.attempts, claimed.last_error), (1, None));
+
+    // While the spawned cleanup waits to reacquire the lock, manual `task:complete` runs and fails,
+    // replacing the claim with a fresh automatic retry budget (`attempts = 0`).
+    let response = lifecycle::end(
+        fake.host(),
+        task,
+        lifecycle::End::Complete,
+        crate::teardown::EndInput::default(),
+    )
+    .await
+    .unwrap();
+    let op = fake.operation_inputs().last().unwrap().0;
+    assert!(response.status().is_success());
+    assert_eq!(
+        fake.settle(op).await.unwrap().status,
+        OperationStatus::Failed
+    );
+    assert_eq!(cleanup_attempts(&fake), 2);
+    let fresh = retry(task, RetryKind::Cleanup).await.unwrap();
+    assert_eq!(fresh.attempts, 0);
+    assert!(fresh.last_error.is_some());
+
+    // Releasing the queued node-return cleanup must observe the superseded claim and bow out.
+    tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+        .await
+        .expect("queued cleanup waits at task lock barrier");
+    orbit_extension::Extension::background_settled(&crate::Tasks).await;
+    assert_eq!(cleanup_attempts(&fake), 2);
+    let after = retry(task, RetryKind::Cleanup).await.unwrap();
+    assert_eq!(after.attempts, 0);
+    assert!(after.last_error.is_some());
+}
+
+#[laravel::test(app = app)]
 async fn node_return_retries_cleanup_during_the_final_backoff(_app: Application) {
     let (fake, task) = failed_cleanup("Node dev is offline.").await;
     spend_cleanup_budget(task).await;
