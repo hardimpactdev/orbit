@@ -89,10 +89,16 @@ pub struct NodeState {
     pub tool_names: BTreeMap<String, BTreeMap<String, String>>,
     /// Observed upstream update availability per checked Tool Manager (`manager` → `package` → state).
     ///
-    /// A manager key is present only when that manager's update check succeeded; an empty inner map
-    /// means the manager was checked and had no outdated packages.
+    /// A manager key is present only when that manager's update check succeeded. Each package that the check covered has
+    /// an entry with [`ToolUpdateState::checked_version`]; a package without one was not checked. An agent from before that
+    /// field names outdated packages only, and an empty inner map then means that none was outdated ([`covers`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tool_updates: BTreeMap<String, BTreeMap<String, ToolUpdateState>>,
+    /// Every installed version of each package of an observed Tool Manager, the one in use first (`manager` → `package` →
+    /// versions), from a macOS agent that reports them. [`Self::tools`] holds what a Tool can be; this also holds what came
+    /// along, such as Homebrew's dependencies and older kegs. An observation only, never converge evidence.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub packages: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     /// UTC timestamp of the node's latest upstream Tool update availability check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_updates_checked_at: Option<DateTime<Utc>>,
@@ -365,12 +371,50 @@ impl KnownRoles {
 }
 
 /// Observed upstream update availability for one installed package.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolUpdateState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_version: Option<String>,
     #[serde(default)]
     pub needs_quit: bool,
+    /// The installed version that the check looked at, from an agent that reports it. Without an
+    /// [`Self::available_version`] the check confirmed it as the newest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_version: Option<String>,
+}
+
+impl ToolUpdateState {
+    /// What this check, made at `at`, says of the package now that `installed` is installed. Nothing when the package
+    /// changed since to a version that the check neither looked at nor offered.
+    #[must_use]
+    pub fn candidate(
+        &self,
+        installed: &str,
+        at: DateTime<Utc>,
+    ) -> Option<crate::packages::Candidate> {
+        let offered = self.available_version.as_deref();
+        let version = match self.checked_version.as_deref() {
+            Some(checked) if checked == installed => offered.unwrap_or(installed),
+            None => offered?,
+            Some(_) => offered.filter(|offered| *offered == installed)?,
+        };
+        Some(crate::packages::Candidate {
+            version: version.to_owned(),
+            checked_at: Some(at),
+            provenance: Vec::new(),
+        })
+    }
+}
+
+/// Whether a manager's successful check says anything of `package`, installed at `installed`.
+#[must_use]
+pub fn covers(updates: &BTreeMap<String, ToolUpdateState>, package: &str, installed: &str) -> bool {
+    match updates.get(package) {
+        Some(update) => update.candidate(installed, DateTime::UNIX_EPOCH).is_some(),
+        None => updates
+            .values()
+            .all(|update| update.checked_version.is_none()),
+    }
 }
 
 /// Evidence that this node is running the WireGuard peer input it last applied.
@@ -481,6 +525,7 @@ mod tests {
             tool_names: BTreeMap::new(),
             tool_updates: BTreeMap::new(),
             tool_updates_checked_at: None,
+            packages: Default::default(),
             tools: BTreeMap::from([(
                 "apt".into(),
                 BTreeMap::from([("jq".into(), "1.7.1-3".into())]),
@@ -856,6 +901,7 @@ mod tests {
                 ToolUpdateState {
                     available_version: Some("1.4.0".into()),
                     needs_quit: true,
+                    ..Default::default()
                 },
             )]),
         );

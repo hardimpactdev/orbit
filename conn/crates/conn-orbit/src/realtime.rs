@@ -181,6 +181,8 @@ pub struct TasksFollower {
     profile_id: watch::Sender<Option<i64>>,
     /// Counts the calls of [`Self::retry_after_access_refresh`].
     access: watch::Sender<u64>,
+    /// A refusal that another request met, and the attempt it belongs to.
+    refused_elsewhere: watch::Sender<Option<(u64, TasksErrorReason)>>,
     /// Counts how often the Hub admitted this device.
     admitted: watch::Receiver<u64>,
     task: JoinHandle<()>,
@@ -236,6 +238,22 @@ impl TasksFollower {
     pub fn retry_after_access_refresh(&self) {
         self.access
             .send_modify(|refreshes| *refreshes = refreshes.wrapping_add(1));
+    }
+
+    /// The attempt that a request sent now belongs to, for [`Self::refused`].
+    #[must_use]
+    pub fn attempt(&self) -> u64 {
+        *self.access.borrow()
+    }
+
+    /// Another request of `attempt` met the Hub's refusal of this device ([`device_refusal`]). The
+    /// follower takes it as its own: it ends its connection and its request, reports the refusal and
+    /// leaves the Hub alone until [`Self::retry_after_access_refresh`]. A refusal from before the last
+    /// such call says nothing any more, and one the follower knows already is not reported again.
+    pub fn refused(&self, attempt: u64, reason: TasksErrorReason) {
+        if attempt == self.attempt() {
+            self.refused_elsewhere.send_replace(Some((attempt, reason)));
+        }
     }
 }
 
@@ -295,6 +313,7 @@ fn follow(
     let (profile_channel, _) = watch::channel(None);
     let (profile_id, profile) = watch::channel(None);
     let (access, access_rx) = watch::channel(0);
+    let (refused_elsewhere, told) = watch::channel(None);
     let (admits, admitted) = watch::channel(0);
     let outlet_events = events.clone();
     let task = runtime.spawn(async move {
@@ -304,6 +323,7 @@ fn follow(
             outlet: Outlet::new(client, outlet_events, timing.poll),
             profile,
             access: access_rx,
+            told,
             admits,
             on_refused,
             timing,
@@ -316,6 +336,7 @@ fn follow(
         profile_channel,
         profile_id,
         access,
+        refused_elsewhere,
         admitted,
         task,
     }
@@ -401,10 +422,16 @@ enum GrantError {
 
 /// The refusal of this device in an answer, if it is one.
 fn device_refused(status: u16, answer: &Value) -> Option<TasksErrorReason> {
+    device_refusal(status, answer["error"]["code"].as_str()?)
+}
+
+/// Why the Hub refuses this device, when an error with `status` and `code` says that it does.
+#[must_use]
+pub fn device_refusal(status: u16, code: &str) -> Option<TasksErrorReason> {
     if !matches!(status, 401 | 403) {
         return None;
     }
-    match answer["error"]["code"].as_str()? {
+    match code {
         "peer.identity_unknown" => Some(TasksErrorReason::NotANode),
         "node_access.required" => Some(TasksErrorReason::AccessRequired),
         _ => None,
@@ -917,12 +944,30 @@ impl Backoff {
     }
 }
 
+/// Waits for a refusal that another request of the current attempt met.
+async fn refused_elsewhere(
+    mut told: watch::Receiver<Option<(u64, TasksErrorReason)>>,
+    access: &watch::Receiver<u64>,
+) -> (u64, TasksErrorReason) {
+    let refusal = told
+        .wait_for(|told| told.is_some_and(|(attempt, _)| attempt == *access.borrow()))
+        .await
+        .ok()
+        .and_then(|told| *told);
+    match refusal {
+        Some(refusal) => refusal,
+        // Its handle is gone, and this task with it.
+        None => std::future::pending().await,
+    }
+}
+
 struct Follower {
     transport: Arc<dyn HubTransport>,
     status: watch::Sender<TasksLiveStatus>,
     outlet: Outlet,
     profile: watch::Receiver<Option<i64>>,
     access: watch::Receiver<u64>,
+    told: watch::Receiver<Option<(u64, TasksErrorReason)>>,
     admits: watch::Sender<u64>,
     on_refused: OnRefused,
     timing: Timing,
@@ -931,13 +976,31 @@ struct Follower {
 impl Follower {
     async fn run(mut self) {
         let mut cursor = Cursor::default();
+        let (told, access) = (self.told.clone(), self.access.clone());
+        loop {
+            let refused = tokio::select! {
+                biased;
+                (attempt, reason) = refused_elsewhere(told.clone(), &access) => {
+                    // Unless access was refreshed just now.
+                    (*self.access.borrow_and_update() == attempt).then_some(reason)
+                }
+                reason = self.follow(&mut cursor) => Some(reason),
+            };
+            if let Some(reason) = refused {
+                self.wait_for_access(reason).await;
+            }
+        }
+    }
+
+    /// Follows the Hub until it refuses this device. Dropped, it leaves the Hub and the bus.
+    async fn follow(&mut self, cursor: &mut Cursor) -> TasksErrorReason {
         loop {
             let mut next = Box::pin(self.follow_bus()).await;
             if let Next::Nats(config) = next {
-                next = Box::pin(self.follow_nats(&config, &mut cursor)).await;
+                next = Box::pin(self.follow_nats(&config, cursor)).await;
             }
             if let Next::Refused(reason) = next {
-                self.wait_for_access(reason).await;
+                return reason;
             }
         }
     }

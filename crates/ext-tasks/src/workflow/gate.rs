@@ -989,6 +989,7 @@ pub(crate) async fn step(
                 tasks_progress(task, &workflow, TaskStatus::Reviewing).await?;
             }
             Action::Publish if approval == Approval::Overridden => {
+                workflow.preserve_pr_body = false;
                 let commit = gate.candidate.clone().ok_or_else(super::stale_check)?;
                 if let Step::Agent(active) = &workflow.step {
                     store::state(active.id, AgentState::Done).await?;

@@ -272,7 +272,8 @@ pub struct ToolScanReply {
     pub managers: Vec<ManagerScan>,
 }
 
-/// One manager's scan: `complete` with its observed package facts, or `not_observed` when its scope is absent.
+/// One manager's scan: `complete` with every package it has, `not_observed` when its scope is absent, or `incomplete` when
+/// its scope is there and could not be read or sent whole. Only a complete scan says what is not installed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManagerScan {
     pub manager: String,
@@ -287,6 +288,15 @@ pub struct ManagerScan {
 pub enum ScanState {
     Complete,
     NotObserved,
+    Incomplete,
+}
+
+impl ManagerScan {
+    /// Makes this scan `incomplete`: it then names its scope and no package.
+    pub fn fail(&mut self) {
+        self.scan_state = ScanState::Incomplete;
+        self.facts.retain(|fact, _| fact == "scope");
+    }
 }
 
 impl Call for ToolScan {
@@ -944,6 +954,12 @@ impl Call for crate::dashboard::Query {
     type Reply = crate::dashboard::Reply;
 }
 
+/// Reads the requests to some Routes, as [`crate::dashboard::Query`] reads what a resource counted.
+impl Call for crate::dashboard::routes::Query {
+    const KIND: &'static str = kind::METRICS_ROUTES;
+    type Reply = crate::dashboard::routes::Reply;
+}
+
 /// Changes the copy of the task facts on the node that runs Metrics, or asks how far it has come. A page that the node has is
 /// taken again without effect.
 impl Call for crate::task_insights::FactsCall {
@@ -982,6 +998,7 @@ pub mod kind {
     pub const DOCKER_AVAILABLE: &str = "docker.available";
     pub const CADDY_METRICS_DISCOVERY: &str = "metrics.caddy_discovery";
     pub const METRICS_DASHBOARD: &str = "metrics.dashboard";
+    pub const METRICS_ROUTES: &str = "metrics.routes";
     pub const METRICS_TASK_FACTS: &str = "metrics.task_facts";
     pub const METRICS_TASK_REPORT: &str = "metrics.task_report";
     pub const METRICS_TASK_ROLLING: &str = "metrics.task_rolling";
@@ -1014,6 +1031,7 @@ pub mod kind {
         DOCKER_AVAILABLE,
         CADDY_METRICS_DISCOVERY,
         METRICS_DASHBOARD,
+        METRICS_ROUTES,
         METRICS_TASK_FACTS,
         METRICS_TASK_REPORT,
         METRICS_TASK_ROLLING,
@@ -1122,6 +1140,13 @@ pub trait Handler: Send + Sync + 'static {
         _: crate::dashboard::Query,
     ) -> impl Future<Output = Result<crate::dashboard::Reply, String>> + Send {
         std::future::ready(Err("rpc.unknown: no metrics.dashboard handler".into()))
+    }
+
+    fn metrics_routes(
+        &self,
+        _: crate::dashboard::routes::Query,
+    ) -> impl Future<Output = Result<crate::dashboard::routes::Reply, String>> + Send {
+        std::future::ready(Err("rpc.unknown: no metrics.routes handler".into()))
     }
 
     fn metrics_task_facts(
@@ -1359,6 +1384,10 @@ async fn decide<H: Handler>(kind: &str, params: serde_json::Value, handler: Arc<
         kind::METRICS_DASHBOARD => {
             let call = decode!(crate::dashboard::Query);
             encode(&Answer::from(handler.metrics_dashboard(call).await))
+        }
+        kind::METRICS_ROUTES => {
+            let call = decode!(crate::dashboard::routes::Query);
+            encode(&Answer::from(handler.metrics_routes(call).await))
         }
         kind::METRICS_TASK_FACTS => run!(crate::task_insights::FactsCall, metrics_task_facts),
         kind::METRICS_TASK_REPORT => run!(crate::task_insights::Query, metrics_task_report),

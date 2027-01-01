@@ -895,6 +895,7 @@ async fn hub_serving_host_and_local_wireguard_port_refuse_denies(app: Applicatio
         tool_names: BTreeMap::new(),
         tool_updates: BTreeMap::new(),
         tool_updates_checked_at: None,
+        packages: Default::default(),
         settings: "s".into(),
         reserved: BTreeMap::new(),
         apt_repositories: BTreeMap::new(),

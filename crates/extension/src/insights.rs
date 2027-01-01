@@ -1,4 +1,5 @@
-//! What the extensions tell the Hub's Dashboard read (`GET /api/v1/insights/dashboard`), each about its own records.
+//! What the extensions tell the Hub's Dashboard read (`GET /api/v1/insights/dashboard`), each about its own records. Metrics tells
+//! the read of the requests to Routes (`GET /api/v1/insights/routes`) too.
 //!
 //! The Hub resolves once what the caller reaches and asks every source the same [`Query`], so all of them have one time anchor
 //! and one scope. A source that has nothing to say answers with a [`Gap`]: never with a zero, and never with the text of an
@@ -13,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     Host,
-    dashboard::{Query, Reply},
+    dashboard::{Query, Reply, routes},
 };
 
 /// How many named items a list of the Dashboard has.
@@ -127,6 +128,8 @@ pub enum Reference {
     Node(Uuid),
     /// The name that the AI Router's provider reads take.
     AiProvider(String),
+    /// A Route, by its ID.
+    Route(i64),
 }
 
 /// One named record, without its bodies.
@@ -169,6 +172,16 @@ pub trait MetricsSource: Send + Sync + 'static {
         host: &'a dyn Host,
         query: &'a Query,
     ) -> BoxFuture<'a, Result<Reply, Gap>>;
+
+    /// As [`Self::answer`], about the requests to some Routes.
+    ///
+    /// # Errors
+    /// A [`Gap`] when that node cannot be asked at all.
+    fn routes<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        query: &'a routes::Query,
+    ) -> BoxFuture<'a, Result<routes::Reply, Gap>>;
 }
 
 /// The distinct visitors of a site in one window. Each number is the provider's own: a visitor who comes back counts once in

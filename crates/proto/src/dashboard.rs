@@ -16,6 +16,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod routes;
+
 /// How long the node works on one question. The Hub waits longer, so a node that runs out of time still says so itself.
 pub const BUDGET: Duration = Duration::from_secs(10);
 
@@ -101,6 +103,8 @@ pub enum Metric {
     Cpu,
     /// The share of a machine's memory that is in use, from 0 to 1, as its platform counts that.
     Memory,
+    /// Requests to Routes. Only an answer about these has it ([`routes`]).
+    Requests,
 }
 
 impl Metric {
@@ -118,6 +122,7 @@ impl Metric {
             }
             Self::Cpu => &["busy"],
             Self::Memory => &["used"],
+            Self::Requests => &[routes::TOTAL, routes::FAILED],
         }
     }
 }
@@ -184,6 +189,30 @@ impl Period {
     #[must_use]
     pub fn length(self) -> TimeDelta {
         self.bucket() * self.buckets()
+    }
+
+    /// The current window of a question that ends at `end`. Its last bucket is the one that the end is in, as far as it has come.
+    /// An end on a boundary ends the bucket before it.
+    #[must_use]
+    pub fn current(self, end: DateTime<Utc>) -> Window {
+        let end = floor(end, TimeDelta::milliseconds(1));
+        let step = self.bucket();
+        let last = floor(end, step);
+        let whole = if last < end { last + step } else { end };
+        Window {
+            start: whole - self.length(),
+            end,
+        }
+    }
+
+    /// The same window one period earlier: as much time has passed in it, up to the same point of its last bucket.
+    #[must_use]
+    pub fn previous(self, end: DateTime<Utc>) -> Window {
+        let current = self.current(end);
+        Window {
+            start: current.start - self.length(),
+            end: current.end - self.length(),
+        }
     }
 }
 
@@ -275,29 +304,16 @@ impl Query {
         }
     }
 
-    /// The current window. Its last bucket is the one [`Self::end`] is in, as far as it has come. An end on a boundary ends the
-    /// bucket before it.
+    /// The current window ([`Period::current`]).
     #[must_use]
     pub fn current(&self) -> Window {
-        let end = floor(self.end, TimeDelta::milliseconds(1));
-        let step = self.period.bucket();
-        let last = floor(end, step);
-        let whole = if last < end { last + step } else { end };
-        Window {
-            start: whole - self.period.length(),
-            end,
-        }
+        self.period.current(self.end)
     }
 
-    /// The same window one period earlier: as much time has passed in it, up to the same point of its last bucket.
+    /// The same window one period earlier ([`Period::previous`]).
     #[must_use]
     pub fn previous(&self) -> Window {
-        let current = self.current();
-        let length = self.period.length();
-        Window {
-            start: current.start - length,
-            end: current.end - length,
-        }
+        self.period.previous(self.end)
     }
 }
 
@@ -516,15 +532,27 @@ impl Series {
         group: &str,
         count: impl Fn(Window) -> Count,
     ) -> Self {
-        let step = query.period.bucket();
-        let buckets = query.current().split(step).into_iter();
+        Self::over(query.period, query.end, metric, group, count)
+    }
+
+    /// As [`Self::build`], for any question about `period` up to `end`.
+    fn over(
+        period: Period,
+        end: DateTime<Utc>,
+        metric: Metric,
+        group: &str,
+        count: impl Fn(Window) -> Count,
+    ) -> Self {
+        let step = period.bucket();
+        let (current, previous) = (period.current(end), period.previous(end));
+        let buckets = current.split(step).into_iter();
         let buckets = buckets.map(|window| Bucket {
             window,
             partial: window.end - window.start < step,
             count: count(window),
         });
-        let earlier = query.previous().split(step).into_iter().map(&count);
-        let (current, previous) = (count(query.current()), count(query.previous()));
+        let earlier = previous.split(step).into_iter().map(&count);
+        let (current, previous) = (count(current), count(previous));
         Self {
             metric,
             group: group.to_owned(),
@@ -737,7 +765,7 @@ pub struct KindResults {
     pub finished: Compared,
     /// Those with the status `failed`.
     pub failed: Compared,
-    /// The median of [`Metric::OperationSeconds`]. A window that is not completely observed has none.
+    /// The median of [`Metric::OperationSeconds`], of what was observed in the window.
     pub p50: Compared,
     /// The 95th percentile, likewise.
     pub p95: Compared,
@@ -810,10 +838,6 @@ impl OperationKinds {
                 *one == refused
             }
         };
-        let quantile = |one: &Compared| {
-            let whole = |count: &Count| count.value.is_none() || count.complete().is_some();
-            time(one) && whole(&one.current) && whole(&one.previous)
-        };
         names.len() == self.found.len()
             && (!self.more || self.found.len() == MAX_KINDS)
             && (Self::reached(query) || (self.found.is_empty() && self.reasons.is_empty()))
@@ -822,8 +846,8 @@ impl OperationKinds {
             && self.found.iter().all(|one| {
                 let numbers = [&one.finished, &one.failed];
                 numbers.iter().all(|both| both.sound(Metric::Operations))
-                    && quantile(&one.p50)
-                    && quantile(&one.p95)
+                    && time(&one.p50)
+                    && time(&one.p95)
             })
     }
 }
@@ -1238,7 +1262,7 @@ mod tests {
         assert_eq!(reply.operation_kinds, None);
     }
 
-    /// An answer has each kind once and no more than fit. Its times are the whole fleet's, and only of windows that were observed.
+    /// An answer has each kind once and no more than fit. Its times are the whole fleet's, and compare only complete windows.
     #[test]
     fn an_answer_gives_times_by_kind_to_the_whole_fleet_only() {
         let whole = |value| Count::new(Some(value), BTreeSet::new());
@@ -1297,17 +1321,27 @@ mod tests {
         twice.found[1].kind = twice.found[0].kind.clone();
         assert_eq!(fault(&fleet, twice), wrong);
 
-        // A mean can be known in part, and a quantile cannot.
+        // Each time can be known in part. Then it compares with nothing.
         let short = Compared {
-            previous: Count::new(Some(1.0), BTreeSet::from([Reason::UnknownStart])),
+            previous: Count::new(Some(1.0), BTreeSet::from([Reason::MissedScrapes])),
             change: None,
             ..both(4.0)
         };
-        let mut partly = of(1, false, both(4.0));
-        partly.mean = short.clone();
-        assert_eq!(fault(&fleet, partly.clone()), None);
-        partly.found[0].p95 = short;
-        assert_eq!(fault(&fleet, partly), wrong);
+        assert_eq!(fault(&fleet, of(1, false, short.clone())), None);
+        let compared = Compared {
+            change: both(4.0).change,
+            ..short
+        };
+        let places: [fn(&mut OperationKinds) -> &mut Compared; 3] = [
+            |kinds| &mut kinds.mean,
+            |kinds| &mut kinds.found[0].p50,
+            |kinds| &mut kinds.found[0].p95,
+        ];
+        for place in places {
+            let mut kinds = of(1, false, both(4.0));
+            *place(&mut kinds) = compared.clone();
+            assert_eq!(fault(&fleet, kinds), wrong);
+        }
 
         // What a part may not have is not missing. The numbers beside it can be.
         let mut reply = Reply::build(&part, None, |_, _, _| whole(1.0));

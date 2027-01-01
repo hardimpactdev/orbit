@@ -37,6 +37,21 @@ def select(*paths):
     return surfaces.select(set(paths), ROOT, GRAPHS)
 
 
+def core_test_readers(path: str) -> set[str]:
+    """The conn-core workspace packages whose tests read `path` via a fixed path (test-only)."""
+    readers = surfaces.included_by(ROOT).get(path, set())
+    tests_only = surfaces.test_readers(ROOT).get(path, set())
+    names: set[str] = set()
+    for source in readers:
+        if not surfaces.under(source, "conn"):
+            continue
+        package = GRAPHS.package_of("conn-core", source)
+        name = GRAPHS.members["conn-core"].get(package) if package else None
+        if name and source in tests_only:
+            names.add(name)
+    return names
+
+
 def load_module(rel):
     import importlib.util
     spec = importlib.util.spec_from_file_location(Path(rel).stem, ROOT / rel)
@@ -1097,8 +1112,9 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertIn(provenance, files)
         tests = [p for p in files if p.startswith(f"{SHARED_OPERATIONS}/tests/")]
         self.assertTrue(any(p.endswith(".rs") for p in tests))
-        # conn-orbit's tests read the wake's fixture (include_str!): its own check, not its users'.
-        fixture_readers = {f"{SHARED_OPERATIONS}/tests/instance-wake.json": {"conn-orbit"}}
+        # Fixtures under tests/ that conn-core tests read (include_str!) run only those crates' checks, not their users'.
+        wake_fixture = f"{SHARED_OPERATIONS}/tests/instance-wake.json"
+        self.assertIn("conn-orbit", core_test_readers(wake_fixture))
         for path in files:
             if path == provenance:
                 continue
@@ -1107,7 +1123,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertTrue(result.contracts and result.hub_api and result.typescript)
                 self.assertFalse(result.full or result.unknown)
                 if path in tests:
-                    readers = fixture_readers.get(path, set())
+                    readers = core_test_readers(path)
                     self.assertEqual(result.core, readers)
                     self.assertEqual(heavy(result), {"remote-control", "conn-checks"} | ({"conn-gpui"} if readers else set()))
                     self.assertFalse(result.server or result.ios or result.server_release)
@@ -1259,21 +1275,26 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertFalse(result.server or result.server_release)
         self.assertEqual(heavy(result), {"conn-checks"})
         self.assertFalse(result.gpui or result.core or result.hub_api)
-        # Fixtures and the API checker run the Hub API contract; a fixture conn-orbit's tests
-        # read (its production clients' contract tests) runs conn-orbit's own check too, not its users'.
+        # Fixtures and the API checker run the Hub API contract; a fixture conn-core crates' tests
+        # read (their production clients' contract tests) runs only those packages' checks, not their users'.
         for path in ("contracts/conn-profiles.json", "contracts/realtime-auth.json", "contracts/check-hub-api.sh"):
             with self.subTest(path):
                 result = select(path)
                 self.assertTrue(result.hub_api)
                 self.assertFalse(result.contracts or result.server or result.ios or result.gpui)
                 fixture = path.endswith(".json")
-                self.assertEqual(result.core, {"conn-orbit"} if fixture else set())
-                self.assertEqual(heavy(result), {"conn-checks", "conn-gpui"} if fixture else {"conn-checks"})
+                expected_core = core_test_readers(path) if fixture else set()
+                if fixture:
+                    self.assertIn("conn-orbit", expected_core)
+                self.assertEqual(result.core, expected_core)
+                self.assertEqual(heavy(result), {"conn-checks", "conn-gpui"} if expected_core else {"conn-checks"})
         # A fixture a contract crate's tests read adds the contracts job.
         result = select("contracts/conn-me.json")
         self.assertTrue(result.hub_api and result.contracts)
         self.assertFalse(result.server or result.ios)
-        self.assertEqual(result.core, {"conn-orbit"})
+        me_readers = core_test_readers("contracts/conn-me.json")
+        self.assertIn("conn-orbit", me_readers)
+        self.assertEqual(result.core, me_readers)
         self.assertEqual(heavy(result), {"conn-checks", "conn-gpui"})
         # The boundary check and its tests run the contracts job only.
         for path in ("contracts/check_boundaries.py", "contracts/test_check_boundaries.py", "contracts/Cargo.lock"):
@@ -1486,7 +1507,9 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertTrue(session_fixture.gpui and "conn-orbit" in session_fixture.core)
         self.assertIn("conn-gpui", session_fixture.jobs())
         realtime_fixture = select("contracts/realtime-auth.json")
-        self.assertEqual(realtime_fixture.core, {"conn-orbit"})
+        realtime_readers = core_test_readers("contracts/realtime-auth.json")
+        self.assertIn("conn-orbit", realtime_readers)
+        self.assertEqual(realtime_fixture.core, realtime_readers)
         self.assertFalse(realtime_fixture.gpui or realtime_fixture.ios)
         self.assertIn("conn-gpui", realtime_fixture.jobs())
         orbit_realtime = select("conn/crates/conn-orbit/src/realtime.rs")
@@ -1876,13 +1899,15 @@ class HubInventorySelection(unittest.TestCase):
         # contracts/conn-session.json: conn-orbit's held-session tests and Desktop's conn-app tests
         # read it at run time from CARGO_MANIFEST_DIR; the iPhone mock's test runs in the API job.
         result = select("contracts/conn-session.json")
-        self.assertEqual(result.core, {"conn-orbit"})
+        session_readers = core_test_readers("contracts/conn-session.json")
+        self.assertIn("conn-orbit", session_readers)
+        self.assertEqual(result.core, session_readers)
         self.assertTrue(result.gpui and result.hub_api and result.contracts and result.typescript)
         self.assertFalse(result.ios or result.server or result.full or result.unknown)
         self.assertEqual(result.jobs(), {"conn-checks", "conn-gpui", "tooling"})
         steps, info = selected("contracts/conn-session.json")
         self.assertIn(("conn-core", "test"), steps)
-        self.assertEqual(info["conn_core"], ["conn-orbit"])
+        self.assertEqual(info["conn_core"], sorted(session_readers))
         self.assertIn(("conn-desktop", "test"), steps)
         self.assertEqual(info["orbit_releases"], [])
         # Every file outside conn/ that a Conn crate includes or reads at a fixed path selects that

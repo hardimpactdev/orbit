@@ -1819,6 +1819,7 @@ async fn take_node_state(
     if node_record.platform == "macos" && node_record.agent && !observed.tools.is_empty() {
         let node_name = observed.node.clone();
         let tools = observed.tools.clone();
+        let packages = observed.packages.clone();
         let tool_names = observed.tool_names.clone();
         let tool_updates = observed.tool_updates.clone();
         let tool_updates_checked_at = observed.tool_updates_checked_at;
@@ -1826,6 +1827,7 @@ async fn take_node_state(
             match db::tools::refresh_macos_observed(
                 &node_name,
                 &tools,
+                &packages,
                 &tool_names,
                 &tool_updates,
                 tool_updates_checked_at,
@@ -2589,6 +2591,7 @@ mod tests {
             tool_names: BTreeMap::new(),
             tool_updates: BTreeMap::new(),
             tool_updates_checked_at: None,
+            packages: Default::default(),
             tools: BTreeMap::new(),
             settings: "s".into(),
             reserved: BTreeMap::new(),

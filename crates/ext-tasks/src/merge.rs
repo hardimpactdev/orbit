@@ -90,6 +90,7 @@ async fn overridden(group: &store::Row, commit: &Commit) -> HostResult<ReviewedP
         .map_or_default(|check| format!(" {}", check.statement()));
     Ok(ReviewedPullRequest {
         draft: false,
+        preserve_body: false,
         commit: commit.clone(),
         title: group.title.clone(),
         body: format!(
@@ -120,6 +121,7 @@ pub(crate) fn verified_review(
             ..
         } if reviewed == *commit => Some(ReviewedPullRequest {
             draft: false,
+            preserve_body: false,
             commit: reviewed,
             title,
             body,

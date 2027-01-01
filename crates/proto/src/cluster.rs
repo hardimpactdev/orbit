@@ -78,6 +78,9 @@ pub struct Proxy {
     pub domain: String,
     /// The member's HTTPS listener.
     pub upstream: String,
+    /// The Route of the domain, for which the Router counts the requests. Absent in older configurations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<i64>,
 }
 
 /// Whether a site that proxies to `host` goes to a private production name. Its Caddy then sends that name as Host and TLS
@@ -221,6 +224,7 @@ mod tests {
         let proxy = |domain: &str| Proxy {
             domain: domain.into(),
             upstream: "10.0.0.4:8443".into(),
+            route: None,
         };
         assert_eq!(proxy("shop.prod").upstream_name(), "shop.prod");
         assert_eq!(proxy("*.prod").upstream_name(), "{http.request.host}");

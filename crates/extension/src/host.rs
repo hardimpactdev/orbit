@@ -773,6 +773,9 @@ pub struct ReviewedPullRequest {
     pub title: String,
     /// The body from the approved receipt.
     pub body: String,
+    /// Skip the body update on an existing open pull request. Opening still uses both title and body,
+    /// and ownership, head and draft checks and any Ready transition still apply.
+    pub preserve_body: bool,
     /// The task's recorded pull request, when it has one: only that pull request, still open, may carry the commit.
     /// Its publication fails rather than open another pull request when it closed or was replaced.
     pub pull_request: Option<u64>,
@@ -1377,6 +1380,12 @@ pub trait Host: Transactions {
         node_id: &'a str,
         query: &'a crate::dashboard::Query,
     ) -> BoxFuture<'a, HostResult<crate::dashboard::Reply>>;
+    /// Asks the node with the identity `node_id` about the requests to some Routes, as [`Self::metrics_dashboard`] does.
+    fn metrics_routes<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::dashboard::routes::Query,
+    ) -> BoxFuture<'a, HostResult<crate::dashboard::routes::Reply>>;
     /// Changes the copy of the task facts on the node with the identity `node_id`, or asks how far it is. Refuses with
     /// [`crate::task_insights::Unavailable::Node`] when the node does not take it.
     fn metrics_task_facts<'a>(

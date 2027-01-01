@@ -2433,3 +2433,61 @@ async fn a_firewall_audit_needs_a_grant_to_its_node(app: Application) {
     assert_eq!(body["data"]["error_code"], "node.offline");
     assert_eq!(body["data"].get("audit"), Some(&Value::Null));
 }
+
+/// What a scan keeps of a node's packages needs the authority the scan itself needs, whichever route shows it. A caller with
+/// any other grant still lists the node's Tools.
+#[laravel::test(app = metrics_node::app)]
+async fn stored_package_evidence_needs_the_inventorys_authority(app: Application) {
+    operator(&app, "mini", "10.44.0.9", "macos").await;
+    for (name, address) in [("sabre", "10.44.0.10"), ("shark", "10.44.0.11")] {
+        db::insert_node(name, address, &[], Utc::now())
+            .await
+            .unwrap();
+    }
+    let mut scans = vec![serde_json::from_value(json!({
+        "manager": "apt", "scan_state": "complete", "packages": [{"name": "synthetic-pkg", "version": "1", "installed": [
+            {"version": "1", "architecture": "amd64", "provenance": [{"origin": "https://packages.example/synthetic"}]}]}],
+    }))
+    .unwrap()];
+    db::tools::record_scan("shark", &mut scans, Utc::now())
+        .await
+        .unwrap();
+    let mini = Ipv4Addr::new(10, 44, 0, 9);
+    let (tools, all) = (
+        "/api/v1/tools?node=shark",
+        "/api/v1/tools?node=shark&observed=true",
+    );
+
+    grant(&app, "sabre", "mini").await;
+    let (status, list) = from(&app, mini, Method::GET, tools).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let agent = &list["data"][0];
+    assert_eq!(agent["package"], "orbit-agent");
+    assert!(agent.get("observation").is_none(), "{agent}");
+    for uri in [all, "/api/v1/tool-inventory?node=shark"] {
+        let (status, refused) = from(&app, mini, Method::GET, uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {refused}");
+        assert_eq!(refused["error"]["code"], "node_access.required");
+        assert!(!refused.to_string().contains("synthetic"), "{refused}");
+    }
+
+    grant(&app, SERVING_NODE, "mini").await;
+    let (status, list) = from(&app, mini, Method::GET, all).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let rows = list["data"].as_array().unwrap();
+    let seen = rows
+        .iter()
+        .find(|row| row["package"] == "synthetic-pkg")
+        .unwrap();
+    assert_eq!(seen["observation"]["installed"][0]["architecture"], "amd64");
+    let (_, shown) = from(
+        &app,
+        mini,
+        Method::GET,
+        &format!("/api/v1/tools/{}", seen["id"]),
+    )
+    .await;
+    assert_eq!(shown["data"]["observation"], seen["observation"]);
+    let (_, list) = from(&app, mini, Method::GET, tools).await;
+    assert_eq!(list["data"][0].get("observation"), Some(&Value::Null));
+}

@@ -146,8 +146,8 @@ async fn a_row_names_its_target_step_and_error_code(app: Application) {
     let destroy = start("sabre", "route.destroy", json!({"route_id": gone})).await;
     db::routes::delete(gone).await.unwrap();
     end(destroy, None).await;
-    // The number of a Route that is gone goes to the next one, which that Operation was not about.
-    assert_eq!(route("sabre", "next.test").await, gone);
+    // The next Route has an ID of its own, and that Operation stays about the one that is gone.
+    assert_ne!(route("sabre", "next.test").await, gone);
 
     let body = read(&app, SERVING_IP, "").await;
     let sabre = json!({"type": "node", "id": node.to_string(), "name": "sabre"});

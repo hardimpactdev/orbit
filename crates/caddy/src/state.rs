@@ -12,8 +12,9 @@ pub use orbit_proto::metrics::{
 
 use serde::{Deserialize, Serialize};
 
+use super::build::{EDGE_CACHE_ORIGIN, LOOPBACK_HTTP, SITES};
 use super::config::KeyPair;
-use super::site::{Dial, Site};
+use super::site::{Dial, Publication, Site};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
@@ -39,6 +40,15 @@ pub struct State {
     pub websocket: Websocket,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_listener: Option<MetricsListener>,
+}
+
+/// A place where Caddy counts requests to a Route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Visited<'a> {
+    pub route: i64,
+    /// The servers whose counts add up.
+    pub servers: &'static [&'static str],
+    pub host: &'a str,
 }
 
 /// The websocket role's servers.
@@ -101,6 +111,65 @@ impl State {
             .filter(|s| s.instance() == Some(instance_id))
             .map(|s| s.id)
             .collect()
+    }
+
+    /// Where Caddy counts what visitors ask of each Route here first. A Route can be in it more than once, and two Routes can have the
+    /// same place.
+    ///
+    /// - A site of this node, unless a Cluster's Router brings its visitors: the node admits only that to a private site then.
+    /// - What this node proxies as a Router, for the Route that the Hub names with it.
+    /// - A site here that forwards to one of those names. Caddy dials the member itself then, so no other count has the request. It
+    ///   counts for both, as it does when it goes over another machine.
+    pub fn visited(&self) -> Vec<Visited<'_>> {
+        const OWN: &[&str] = &[SITES, LOOPBACK_HTTP];
+        let routed = |site: &Site| {
+            let rules = self.clusters.values();
+            let mut rules = rules.filter(|rule| !rule.member_sources.is_empty());
+            site.publication == Publication::Private
+                && rules.any(|rule| {
+                    rule.direct_clients
+                        .iter()
+                        .all(|one| one.domain != site.domain)
+                })
+        };
+        let sites = self.sites.values().filter(|site| !routed(site));
+        let mut visited: Vec<_> = sites
+            .map(|site| Visited {
+                route: site.id,
+                servers: OWN,
+                host: &site.domain,
+            })
+            .collect();
+        let local = |domain: &str| self.sites.values().any(|site| site.domain == domain);
+        let proxies = self.clusters.values().flat_map(|cluster| &cluster.proxies);
+        for proxy in proxies.filter(|proxy| !local(&proxy.domain)) {
+            let Some(route) = proxy.route else { continue };
+            let host = &proxy.domain;
+            visited.push(Visited {
+                route,
+                servers: &[SITES],
+                host,
+            });
+            let fronts = self.sites.values().filter(|site| {
+                let to = site
+                    .upstream
+                    .as_deref()
+                    .and_then(|url| Dial::from_url(url).ok());
+                site.restricted_proxy.is_none()
+                    && to.is_some_and(|to| to.production_host() == Some(host))
+            });
+            visited.extend(fronts.map(|site| Visited {
+                route,
+                // The edge cache answers some requests itself.
+                servers: if site.edge_cache.is_some() {
+                    &[EDGE_CACHE_ORIGIN]
+                } else {
+                    OWN
+                },
+                host: &site.domain,
+            }));
+        }
+        visited
     }
 
     /// The IPv4 upstreams of routed, awake web Instances, keyed by Instance id.
