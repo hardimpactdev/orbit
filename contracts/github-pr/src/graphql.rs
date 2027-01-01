@@ -880,6 +880,8 @@ mod tests {
             TypeKind::Object(&[
                 ("databaseId", "Int"),
                 ("nameWithOwner", "String!"),
+                ("pushedAt", "DateTime"),
+                ("defaultBranchRef", "Ref"),
                 ("mergeCommitAllowed", "Boolean!"),
                 ("squashMergeAllowed", "Boolean!"),
                 ("rebaseMergeAllowed", "Boolean!"),
@@ -889,6 +891,11 @@ mod tests {
                 ("pullRequest", "PullRequest"),
             ]),
         );
+        s.insert(
+            "Ref",
+            TypeKind::Object(&[("name", "String!"), ("target", "GitObject")]),
+        );
+        s.insert("GitObject", TypeKind::Object(&[("oid", "GitObjectID!")]));
         s.insert(
             "PageInfo",
             TypeKind::Object(&[("hasNextPage", "Boolean!"), ("endCursor", "String")]),
