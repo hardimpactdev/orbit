@@ -36,8 +36,9 @@ sequenceDiagram
   else pushed
     G->>GH: Open or update the pull request<br/>tasks.pr_ready
     %%> What it does:
-    %%> - after an `unconfigured` check the text says "Warning — No Project check configured" and what was verified, never that local checks passed. An approved text gets the same warning. A later revision with a configured check drops it
-    %%> - ends the text with the reversible assumptions of exactly the published delivery, one redacted, bounded line each in a code block, so GitHub reads no markup, mention or issue reference in them. A delivery without any adds nothing, and each update replaces the text of the revision before
+    %%> - When fixing CI or resolving conflicts on an approved head, keep the existing pull request title and body through draft pushes, repairs and final publication. Still verify the pull request and mark a draft Ready as usual. A requested change or explicit review override updates the body.
+    %%> - When writing the body after an `unconfigured` check the text says "Warning — No Project check configured" and what was verified, never that local checks passed. An approved text gets the same warning. A later revision with a configured check drops it
+    %%> - ends the text with the reversible assumptions of exactly the published delivery, one redacted, bounded line each in a code block, so GitHub reads no markup, mention or issue reference in them. A delivery without any adds nothing, and each new body replaces the text of the revision before
     %%> Checks:
     %%> - GitHub can briefly return the previous head after a push. If the head still differs after three more reads, the step refuses with `tasks.pull_request_head_mismatch`
     %%> - a revision updates only the recorded open pull request. A closed or replaced pull request fails with `tasks.pull_request_not_open`

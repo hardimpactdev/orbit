@@ -2506,6 +2506,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         setup_recoveries: None,
         merge_round: None,
         conflict_prior_approved: false,
+        preserve_pr_body: false,
         conflict_merged: false,
         feedback_base: None,
         feedback_source: None,

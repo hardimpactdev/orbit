@@ -803,6 +803,7 @@ async fn a_reviewed_fix_updates_the_same_pr_despite_the_prior_ci_hold_and_never_
                     instance,
                     orbit_extension::ReviewedPullRequest {
                         draft: false,
+                        preserve_body: false,
                         commit: orbit_proto::instance_check::Commit::parse(MOVED).unwrap(),
                         title: "Ready".into(),
                         body: "Reviewed".into(),

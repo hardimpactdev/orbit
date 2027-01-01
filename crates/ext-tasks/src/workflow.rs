@@ -236,6 +236,10 @@ struct InteractiveCandidate {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "review scope, merge progress, publication and history are independent persisted facts"
+)]
 struct Workflow {
     #[serde(default)]
     check_failures: u8,
@@ -254,6 +258,9 @@ struct Workflow {
     /// True when the active conflict round started from an already-approved published head.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     conflict_prior_approved: bool,
+    /// Keep the published description through every repair of an approved head's CI or merge conflict.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    preserve_pr_body: bool,
     /// True once a candidate in the active conflict round passed `tasks.check` (proving `merge_round` ancestry),
     /// so later post-merge repair turns omit the initial "GitHub confirmed a merge conflict" instruction unless
     /// a subsequent check reports missing merge ancestry.
@@ -1518,6 +1525,7 @@ async fn queue_with_guidance(
         setup_recoveries: None,
         merge_round: None,
         conflict_prior_approved: false,
+        preserve_pr_body: false,
         conflict_merged: false,
         feedback_base: None,
         feedback_source: None,
@@ -2084,6 +2092,7 @@ async fn queue_repair(group: &Row, workflow: &mut Workflow, prompt: String) -> H
     next.conflict_implementer = workflow.conflict_implementer.take();
     next.merge_round = workflow.merge_round.take();
     next.conflict_prior_approved = workflow.conflict_prior_approved;
+    next.preserve_pr_body = workflow.preserve_pr_body;
     next.conflict_merged = workflow.conflict_merged;
     next.feedback_base = workflow.feedback_base.take();
     next.feedback_source = workflow.feedback_source.take();
@@ -2289,6 +2298,7 @@ pub(crate) async fn begin_merge_round(
     next.review.guidance = guidance;
     next.merge_round = Some(round);
     next.conflict_prior_approved = prior_approved;
+    next.preserve_pr_body = prior_approved || current.preserve_pr_body;
     next.conflict_implementer = Some(implementer);
     next.review.restore = draft.map(|draft| draft.head);
     next.interactive = current.interactive;
@@ -2416,20 +2426,6 @@ pub(crate) async fn start_merge_round(
         crate::conflict::mark_prepared(task, &round).await?;
     }
     dispatch_inner(&**host, Some(host), task, None).await
-}
-
-/// After a conflict round's approved commit is published: the round is complete and no longer holds the task.
-pub(crate) async fn finish_merge_round(task: i64, published: &Commit) -> HostResult<()> {
-    let Some(mut workflow) = store::workflow(task).await? else {
-        return Ok(());
-    };
-    if workflow.merge_round.is_none()
-        || !matches!(&workflow.step, Step::Approved(commit) if commit == published)
-    {
-        return Ok(());
-    }
-    complete_merge_round(task, &mut workflow, published).await?;
-    store::save(task, &workflow).await
 }
 
 /// Completes the conflict round `workflow` carries, if any, with its approved commit `head` and drops everything that
@@ -2725,7 +2721,9 @@ async fn queue_fixup(
         .take()
         .filter(|_| group.mode == crate::model::TaskMode::Autopilot)
         .map(|draft| draft.head);
-    if source == FeedbackSource::Checks(base.clone()).key() {
+    let checks_fix = source == FeedbackSource::Checks(base.clone()).key();
+    next.preserve_pr_body = checks_fix;
+    if checks_fix {
         next.review.red_ci_approved = Some(base.clone());
     }
     next.feedback_base = Some(base);
@@ -4174,6 +4172,10 @@ async fn finish_turn(task: i64, agent: i64) -> HostResult<()> {
 }
 
 fn findings_list(findings: &[Finding]) -> String {
+    format_findings(findings, None)
+}
+
+fn format_findings(findings: &[Finding], history: Option<&History>) -> String {
     let mut list = String::new();
     for finding in findings {
         let id = finding.id.map_or_else(String::new, |id| format!("{id} "));
@@ -4192,6 +4194,9 @@ fn findings_list(findings: &[Finding]) -> String {
                 "  Changed: {}\n  Cause: {}\n  Failure: {}",
                 evidence.changed_location, evidence.cause, evidence.failure
             );
+        }
+        if let Some(evidence) = history.and_then(|h| h.still_blocking_evidence(finding.id?)) {
+            let _ = writeln!(list, "  Latest review (still_blocking): {evidence}");
         }
     }
     list
@@ -4224,7 +4229,7 @@ fn findings_prompt(commit: &Commit, findings: &[Finding], history: &History) -> 
     let mut prompt = format!(
         "Address the reviewer agent's blocking findings for {}:\n{}",
         commit.as_str(),
-        findings_list(findings)
+        format_findings(findings, Some(history))
     );
     if let Some(steer) = repair_steer(findings, history) {
         let _ = writeln!(prompt, "{steer}");
@@ -4307,7 +4312,10 @@ fn stopped_message(history: &History, stop: history::Stop) -> String {
         history
             .endpoint()
             .map_or("an unknown commit", Commit::as_str),
-        orbit_redact::redact_credentials(&findings_list(history.unresolved().unwrap_or_default())),
+        orbit_redact::redact_credentials(&format_findings(
+            history.unresolved().unwrap_or_default(),
+            Some(history)
+        )),
     )
 }
 
@@ -4606,6 +4614,7 @@ pub(crate) async fn publication(task: i64) -> HostResult<Option<ReviewedPullRequ
         let Some(mut review) = approved_review(task).await? else {
             return Ok(None);
         };
+        review.preserve_body = workflow.preserve_pr_body;
         if let Some(check) = task_checks::observation(task, task, &review.commit).await? {
             // The text of a commit published over its review states the check already.
             if let Some(warning) = check.warning().filter(|text| !review.body.contains(text)) {
@@ -4633,6 +4642,7 @@ pub(crate) async fn publication(task: i64) -> HostResult<Option<ReviewedPullRequ
     Ok(Some(ReviewedPullRequest {
         commit: commit.clone(),
         draft: true,
+        preserve_body: workflow.preserve_pr_body,
         body: format!(
             "Orbit task {}. {} Hosted checks and independent review are pending.{}",
             group.key().await?,
@@ -4646,9 +4656,10 @@ pub(crate) async fn publication(task: i64) -> HostResult<Option<ReviewedPullRequ
 
 /// Commit the join key with the publication, before dispatch or any GitHub callback.
 pub(crate) async fn published(task: i64, head: &Commit) -> HostResult<()> {
-    if let Some(mut workflow) = store::workflow(task).await?
-        && workflow.review.delivery.is_some()
-    {
+    let Some(mut workflow) = store::workflow(task).await? else {
+        return Ok(());
+    };
+    if workflow.review.delivery.is_some() {
         if workflow.publication_candidate() != Some(head) {
             return Err(stale_check());
         }
@@ -4665,9 +4676,15 @@ pub(crate) async fn published(task: i64, head: &Commit) -> HostResult<()> {
             rejection: None,
             ready: false,
         });
-        return store::save(task, &workflow).await;
+    } else if (workflow.merge_round.is_some() || workflow.preserve_pr_body)
+        && matches!(&workflow.step, Step::Approved(commit) if commit == head)
+    {
+        complete_merge_round(task, &mut workflow, head).await?;
+        workflow.preserve_pr_body = false;
+    } else {
+        return Ok(());
     }
-    finish_merge_round(task, head).await
+    store::save(task, &workflow).await
 }
 
 pub(crate) async fn draft(task: i64) -> HostResult<Option<Draft>> {
@@ -4731,6 +4748,7 @@ pub(crate) async fn ready(task: i64, head: &Commit) -> HostResult<()> {
         return Err(stale_check());
     };
     draft.ready = true;
+    workflow.preserve_pr_body = false;
     store::save(task, &workflow).await
 }
 
@@ -5051,6 +5069,9 @@ pub(crate) async fn recover_green_rerun(
     workflow.same_failed_commit_streak = 0;
     workflow.setup_recoveries = None;
     complete_merge_round(task, &mut workflow, head).await?;
+    if draft_state == PullDraftState::Ready {
+        workflow.preserve_pr_body = false;
+    }
     workflow.review.restore = None;
     workflow.review.draft = (group.mode == crate::model::TaskMode::Autopilot).then(|| Draft {
         head: head.clone(),
@@ -7482,6 +7503,9 @@ async fn review_instruction(
             );
         }
     }
+    if prior_approved.is_some() || reviewed.is_some() || merge_round.is_some() {
+        instruction.push_str("\n\nWhen approving, write the receipt's title and body for the whole task's pull request. Match the brief and full change (read scope task if needed). Never limit them to the repair, resolved finding IDs, CI fix or merge conflict.");
+    }
     Ok(instruction)
 }
 
@@ -7555,6 +7579,7 @@ async fn checked_delivery(
     .await?;
     next.merge_round = workflow.merge_round;
     next.conflict_prior_approved = workflow.conflict_prior_approved;
+    next.preserve_pr_body = workflow.preserve_pr_body;
     next.conflict_merged = next.merge_round.is_some();
     next.conflict_implementer = workflow.conflict_implementer;
     next.feedback_base = workflow.feedback_base;

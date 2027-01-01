@@ -375,10 +375,13 @@ async fn conflicted_draft_wake_rechecks_a_retried_publication_without_an_event(_
     assert_eq!((round.head, round.base), (head, next.base_tip));
 }
 
-/// The push of a round's checked commit landed, but GitHub failed the edit of the pull request's text. Resolve conflicts
-/// gives the pull request the text of that delivery before it counts as published and the review starts, also while the
-/// task sleeps.
-async fn recovered_text(assumptions: &[&str]) -> String {
+enum StoredRound {
+    Legacy,
+    Current,
+}
+
+/// The push landed but publication failed. Retry the pull request step while the task sleeps.
+async fn recovered_text(assumptions: &[&str], stored: StoredRound) -> String {
     use crate::workflow::{review_guard_tests as reviews, tests};
 
     let task = published_for_a_round().await.id;
@@ -386,6 +389,17 @@ async fn recovered_text(assumptions: &[&str]) -> String {
     let queue = github(Vec::new(), live(Some(false), BASE)).await;
     assert_eq!(event(&fake, task).await, ConflictCheck::Started);
     fake.settle(fake.operation_inputs()[0].0).await.unwrap();
+    if matches!(stored, StoredRound::Legacy) {
+        // A round stored before publication tracked body preservation still updates the description.
+        let mut state = json!(store::workflow(task).await.unwrap().unwrap());
+        assert_eq!(
+            state.as_object_mut().unwrap().remove("preserve_pr_body"),
+            Some(json!(true))
+        );
+        store::save(task, &serde_json::from_value(state).unwrap())
+            .await
+            .unwrap();
+    }
     let old = "Reversible assumptions of this delivery:\n\n    Sorted by name.";
     *fake.pull_text.lock().unwrap() = old.into();
 
@@ -409,7 +423,7 @@ async fn recovered_text(assumptions: &[&str]) -> String {
     *queue.live.lock().unwrap() = Some(pushed);
     *fake.power.lock().unwrap() = "asleep";
 
-    // While GitHub still fails the edit, nothing counts as published and no review starts.
+    // While GitHub still refuses publication, nothing counts as published and no review starts.
     conflict::request(fake.host(), task).await.unwrap();
     let retry = fake.operation_inputs().last().unwrap().0;
     assert_eq!(
@@ -445,8 +459,25 @@ async fn recovered_text(assumptions: &[&str]) -> String {
 }
 
 #[laravel::test(app = app)]
-async fn a_recovered_push_replaces_the_assumptions_on_the_pull_request(_app: Application) {
-    let text = Box::pin(recovered_text(&["Kept the order of main."])).await;
+async fn a_recovered_conflict_push_preserves_the_approved_description(_app: Application) {
+    let text = Box::pin(recovered_text(
+        &["Kept the order of main."],
+        StoredRound::Current,
+    ))
+    .await;
+    assert_eq!(
+        text,
+        "Reversible assumptions of this delivery:\n\n    Sorted by name."
+    );
+}
+
+#[laravel::test(app = app)]
+async fn a_recovered_legacy_push_replaces_the_assumptions_on_the_pull_request(_app: Application) {
+    let text = Box::pin(recovered_text(
+        &["Kept the order of main."],
+        StoredRound::Legacy,
+    ))
+    .await;
     assert!(text.contains(sha_text().as_str()), "{text}");
     assert!(
         text.ends_with("Reversible assumptions of this delivery:\n\n    Kept the order of main."),
@@ -456,8 +487,8 @@ async fn a_recovered_push_replaces_the_assumptions_on_the_pull_request(_app: App
 }
 
 #[laravel::test(app = app)]
-async fn a_recovered_push_without_assumptions_removes_the_section(_app: Application) {
-    let text = Box::pin(recovered_text(&[])).await;
+async fn a_recovered_legacy_push_without_assumptions_removes_the_section(_app: Application) {
+    let text = Box::pin(recovered_text(&[], StoredRound::Legacy)).await;
     assert!(text.contains(sha_text().as_str()), "{text}");
     assert!(!text.contains("assumptions"), "{text}");
 }
@@ -685,6 +716,7 @@ async fn conflict_on_approved_draft_awaiting_ci_preserves_prior_approved_scope(_
     .unwrap();
     let in_conflict = store::workflow(task).await.unwrap().unwrap();
     assert!(in_conflict.conflict_prior_approved);
+    assert!(in_conflict.preserve_pr_body);
     assert_eq!(
         in_conflict.conflict_scope(),
         context::ConflictScope::PriorApproved
@@ -694,6 +726,7 @@ async fn conflict_on_approved_draft_awaiting_ci_preserves_prior_approved_scope(_
     // After the merge commit passes checks, the reviewer receives `repair = Some(head)` and narrow repair guidance.
     reviews::deliver(task, "deliver-merge", &merged).await;
     assert!(reviews::run_check(task).await.is_none());
+    assert!(publication(task).await.unwrap().unwrap().preserve_body);
     tasks::transaction(crate::workflow::published(task, &merged))
         .await
         .unwrap();
@@ -838,6 +871,7 @@ async fn conflict_on_approved_draft_awaiting_ci_preserves_prior_approved_scope(_
     .unwrap();
     let after_rejected = store::workflow(task).await.unwrap().unwrap();
     assert!(!after_rejected.conflict_prior_approved);
+    assert!(!after_rejected.preserve_pr_body);
     assert_eq!(
         after_rejected.conflict_scope(),
         context::ConflictScope::Draft
@@ -904,6 +938,7 @@ async fn post_merge_repairs_omit_conflict_instruction_while_pre_merge_and_ancest
     .unwrap();
     let initial_wf = store::workflow(task).await.unwrap().unwrap();
     assert!(!initial_wf.conflict_merged);
+    assert!(initial_wf.preserve_pr_body);
     assert!(
         reviews::implementer_prompt(task)
             .await
@@ -965,6 +1000,8 @@ async fn post_merge_repairs_omit_conflict_instruction_while_pre_merge_and_ancest
     let wf = store::workflow(task).await.unwrap().unwrap();
     assert_round_pinned(&wf);
     assert!(wf.conflict_merged);
+    assert!(!wf.conflict_prior_approved);
+    assert!(wf.preserve_pr_body);
     let repair_prompt = reviews::implementer_prompt(task).await;
     assert!(
         !repair_prompt.contains("GitHub confirmed a merge conflict"),
@@ -1039,13 +1076,15 @@ async fn post_merge_repairs_omit_conflict_instruction_while_pre_merge_and_ancest
     assert!(settle_output(final_merge.clone(), 0, "ok").await.is_none());
     let approved = reviews::approve_resolved(&final_merge, &["F1"]);
     reviews::review(task, "review-final-merge", &approved).await;
-    tasks::transaction(finish_merge_round(task, &final_merge))
+    assert!(publication(task).await.unwrap().unwrap().preserve_body);
+    tasks::transaction(crate::workflow::published(task, &final_merge))
         .await
         .unwrap();
     let finished = store::workflow(task).await.unwrap().unwrap();
     assert!(finished.merge_round.is_none());
     assert!(!finished.conflict_prior_approved);
     assert!(!finished.conflict_merged);
+    assert!(!finished.preserve_pr_body);
 }
 
 /// Starts a `PriorApproved` conflict round on `HEAD` against `BASE` and renames the fixture's initial approval
@@ -1142,6 +1181,7 @@ async fn interactive_feedback_fixup_during_prior_approved_conflict_round_clears_
     let after_fixup = store::workflow(task).await.unwrap().unwrap();
     assert!(after_fixup.merge_round.is_some());
     assert!(!after_fixup.conflict_prior_approved);
+    assert!(!after_fixup.preserve_pr_body);
     assert!(after_fixup.conflict_merged);
     assert_eq!(after_fixup.conflict_scope(), context::ConflictScope::Draft);
     assert_eq!(after_fixup.reviewed_endpoint(), None);
