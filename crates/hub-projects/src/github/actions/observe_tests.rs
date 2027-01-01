@@ -1295,7 +1295,10 @@ async fn github_app_show_reports_the_observation_summary_per_source() {
     );
     // The readiness fields keep their meaning beside it.
     assert_eq!(show["webhook_events_ok"], false);
-    assert_eq!(show["missing_events"].as_array().unwrap().len(), 11);
+    assert_eq!(
+        show["missing_events"].as_array().unwrap().len(),
+        crate::db::github::APP_EVENTS.len()
+    );
 }
 
 #[laravel::test(app = testing)]
