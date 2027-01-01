@@ -470,7 +470,8 @@ async fn no_secret_of_the_node_reaches_a_log_an_error_or_the_hub() {
     }
 }
 
-/// NATS alone serves the agent on a Mac. The change that moves its traffic to the bus takes this away.
+/// NATS alone serves the agent on a Mac, which only keeps the Hub's origin for later. The change that moves its traffic to the
+/// bus takes this away.
 #[test]
 fn the_mac_agent_opens_no_bus_connection() {
     fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -488,8 +489,14 @@ fn the_mac_agent_opens_no_bus_connection() {
     let mut files = Vec::new();
     sources(&mac, &mut files);
     assert!(files.contains(&own) && files.contains(&mac.join("mod.rs")));
+    // The one thing of the bus module that it takes. Everything else there makes a connection or asks for a certificate.
+    const ORIGIN: &str = "orbit_agent::bus::HubOrigin";
     let uses = [
         "orbit_agent::bus",
+        "bus::Bus",
+        "bus::Settings",
+        "Bus::start",
+        "dial_kept",
         "orbit_agent::transport",
         "orbit_bus_client",
         "bus_orders::",
@@ -502,8 +509,6 @@ fn the_mac_agent_opens_no_bus_connection() {
         "bus_connection(&",
         "bus_reach(&",
         "hub_calls::serve",
-        // It cannot keep the Hub's origin yet.
-        "HUB_URL_CAPABILITY.to_owned()",
     ];
     for file in files.iter().filter(|file| **file != own) {
         let text = fs::read_to_string(file).unwrap();
@@ -512,7 +517,8 @@ fn the_mac_agent_opens_no_bus_connection() {
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"));
         for line in code {
-            let found = uses.iter().find(|name| line.contains(**name));
+            let rest = line.replace(ORIGIN, "");
+            let found = uses.iter().find(|name| rest.contains(**name));
             assert_eq!(found, None, "{}: {line}", file.display());
         }
     }

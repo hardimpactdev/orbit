@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use orbit_agent::bus::HubOrigin;
 use orbit_agent::lane::{HubKey, mismatch};
 use orbit_proto::bulk::parse_hub_key;
 use orbit_proto::{ActionError, hub_url, managed};
@@ -87,6 +88,18 @@ impl SavedConfig {
         }
         HubKey::new(key)
     }
+
+    /// The Hub's HTTP origin this Mac keeps. This file alone says it, never `ORBIT_HUB_URL` in the environment: the Hub must
+    /// hear of no origin that a restart could lose. A stored one that is malformed counts as none, which keeps the agent and
+    /// its tunnel up until an order replaces it ([`save_hub_url`]).
+    pub fn hub_origin(&self) -> HubOrigin {
+        let stored = self.hub_url.as_deref();
+        let origin = stored.and_then(|url| hub_url::parse(url).ok());
+        if stored.is_some() && origin.is_none() {
+            tracing::error!("the Hub's HTTP origin in config.json is malformed; it is ignored");
+        }
+        HubOrigin::read(origin.as_deref())
+    }
 }
 
 fn default_true() -> bool {
@@ -132,7 +145,7 @@ pub fn load(state_dir: &str) -> anyhow::Result<SavedConfig> {
     serde_json::from_slice(&bytes).with_context(|| format!("decode {}", path.display()))
 }
 
-/// One writer of the config file at a time: an order pins the Hub's key while Orbit.app changes a setting.
+/// One writer of the config file at a time: an order stores the Hub's key or origin while Orbit.app changes a setting.
 static WRITES: Mutex<()> = Mutex::new(());
 
 fn writes() -> MutexGuard<'static, ()> {
@@ -157,6 +170,22 @@ pub fn save_hub_key(state_dir: &str, key: &str) -> Result<(), ActionError> {
     let mut cfg = load(state_dir).map_err(|e| failed(format!("{e:#}")))?;
     refuse_another(&cfg, key)?;
     cfg.hub_public_key = Some(key.to_owned());
+    save(state_dir, &cfg).map_err(failed)
+}
+
+/// Stores the Hub's HTTP origin `url` in the config file in place of the one before, and leaves its other settings as they
+/// are.
+///
+/// # Errors
+/// `hub_url.invalid` for what is no origin, which is not repeated, or `hub_url.save_failed`. The file stays as it is.
+pub fn save_hub_url(state_dir: &str, url: &str) -> Result<(), ActionError> {
+    let failed = |error: String| ActionError::coded("hub_url.save_failed", error);
+    let origin = hub_url::parse(url).map_err(|why| {
+        ActionError::coded("hub_url.invalid", format_args!("the Hub's origin {why}"))
+    })?;
+    let _guard = writes();
+    let mut cfg = load(state_dir).map_err(|e| failed(format!("{e:#}")))?;
+    cfg.hub_url = Some(origin);
     save(state_dir, &cfg).map_err(failed)
 }
 
@@ -495,6 +524,41 @@ mod tests {
             (false, &stored.hub_url)
         );
         assert_eq!(load(state_dir).unwrap(), changed);
+    }
+
+    /// An order stores the origin while the daemon holds its settings from before: storing one of them keeps it, and a restart
+    /// finds it. What is no origin writes nothing and is not repeated.
+    #[test]
+    fn an_ordered_hub_url_outlives_a_changed_setting_and_a_restart() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_str().unwrap();
+        let former = br#"{"node":"mini","nats_url":"nats://10.6.0.1:4222","subject_prefix":"orbit","primary_user":"nick","hub_public_key":"damaged","auto_maintain":false,"ci_scaleset":{"enabled":true}}"#;
+        fs::write(config_path(state_dir), former).unwrap();
+        let before = load(state_dir).unwrap();
+        let error = save_hub_url(state_dir, "https://synthetic@hub.orbit").unwrap_err();
+        assert_eq!(error.code(), "hub_url.invalid");
+        assert!(!error.to_string().contains("synthetic"));
+        assert_eq!(fs::read(config_path(state_dir)).unwrap(), former);
+
+        save_hub_url(state_dir, "https://Hub.Orbit:443/").unwrap();
+        let told = SavedConfig {
+            hub_url: Some("https://hub.orbit".into()),
+            ..before.clone()
+        };
+        assert_eq!(load(state_dir).unwrap(), told);
+        let mode = fs::metadata(config_path(state_dir)).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
+
+        let changed = SavedConfig {
+            auto_maintain: true,
+            hub_public_key: None,
+            ..before
+        };
+        save_settings(state_dir, changed, || Ok(())).unwrap();
+        let next = load(state_dir).unwrap();
+        assert!(next.auto_maintain);
+        assert_eq!(next.hub_origin().get(), told.hub_url);
     }
 
     #[test]

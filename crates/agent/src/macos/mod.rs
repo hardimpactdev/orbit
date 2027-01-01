@@ -47,6 +47,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
+use orbit_agent::bus::HubOrigin;
 use orbit_agent::lane::{HubKey, Lane, over};
 use orbit_agent::{Notice, Uplink};
 use orbit_agent_tools::agent_install::{self, Health, launchd, runtime};
@@ -270,6 +271,7 @@ impl AgentFacts {
         started_at: DateTime<Utc>,
         seal_key: &str,
         hub_key: &HubKey,
+        hub_origin: &HubOrigin,
     ) -> AgentState {
         let install = install_record(state);
         // Until the swap has settled, the services door can still be the previous version's, which reads other answers.
@@ -285,7 +287,7 @@ impl AgentFacts {
             seal_key: seal_key.to_owned(),
             ai_router_direct_ready: settled && ai_forwarder::direct_ready(),
             hub_public_key: hub_key.text(),
-            hub_url: None,
+            hub_url: hub_origin.get(),
         }
     }
 
@@ -297,7 +299,9 @@ impl AgentFacts {
         seal_key: &str,
         hub_key: &HubKey,
     ) -> Heartbeat {
-        let agent = self.agent_state(state, started_at, seal_key, hub_key);
+        // The Hub's origin is in the state report alone.
+        let no_origin = HubOrigin::default();
+        let agent = self.agent_state(state, started_at, seal_key, hub_key, &no_origin);
         Heartbeat {
             node: node.to_owned(),
             version: agent.version,
@@ -682,6 +686,7 @@ async fn serve(
     };
 
     let hub_key = enrolled.pinned_hub_key();
+    let hub_origin = enrolled.hub_origin();
     let name = enrolled.node.context("enrolled config missing node name")?;
     let wire =
         orbit_agent::identity::resolve(&name, &[("config.json", enrolled.node_id.as_deref())]);
@@ -891,6 +896,7 @@ async fn serve(
         wire: node.clone(),
         state_dir: state_dir.clone(),
         hub_key: hub_key.clone(),
+        hub_origin,
         primary_user,
         started_at,
         sync: Arc::clone(&sync),
@@ -970,6 +976,7 @@ async fn serve(
                                 started_at,
                                 &seal_run,
                                 &ctx_run.hub_key,
+                                &ctx_run.hub_origin,
                             ));
                             report
                         })
@@ -997,6 +1004,7 @@ async fn serve(
                         started_at,
                         &seal_base,
                         &ctx_base.hub_key,
+                        &ctx_base.hub_origin,
                     ));
                     report
                 },
@@ -1359,6 +1367,7 @@ mod tests {
             wire: "nick".into(),
             state_dir: "/tmp/orbit-mac-unused".into(),
             hub_key: HubKey::default(),
+            hub_origin: HubOrigin::default(),
             primary_user: None,
             started_at: Utc::now(),
             sync: Arc::new(sync::MacSync::new("/tmp/orbit-mac-unused")),
@@ -2138,8 +2147,10 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
             exe: Some(PathBuf::from("/opt/orbit-agent/live/bin/orbit-agent")),
             awaiting_fixed_path: false,
         };
-        let hub_key = HubKey::default();
-        let state = facts.agent_state(dir.path(), started_at, "seal-pub", &hub_key);
+        let (hub_key, hub_origin) = (HubKey::default(), HubOrigin::default());
+        let report =
+            || facts.agent_state(dir.path(), started_at, "seal-pub", &hub_key, &hub_origin);
+        let state = report();
         let hb = facts.heartbeat("nick", dir.path(), started_at, "seal-pub", &hub_key);
         assert_eq!((state.hub_public_key, hb.hub_public_key), (None, None));
         assert_eq!(state.version, hb.version);
@@ -2151,10 +2162,17 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
         // An order pins the key while the agent runs: both carry it from then on.
         let key = "A".repeat(43);
         hub_key.pin(&key, |_| Ok(())).unwrap();
-        let state = facts.agent_state(dir.path(), started_at, "seal-pub", &hub_key);
+        let state = report();
         let hb = facts.heartbeat("nick", dir.path(), started_at, "seal-pub", &hub_key);
         assert_eq!(state.hub_public_key.as_ref(), Some(&key));
         assert_eq!(hb.hub_public_key, Some(key));
+
+        // The origin is in the state report alone, once it is stored.
+        assert_eq!(state.hub_url, None);
+        let order = serde_json::json!({"hub_url": "https://Hub.example.com:8443/"});
+        hub_origin.keep_ordered(&order, |_| Ok(())).unwrap();
+        let kept = report().hub_url;
+        assert_eq!(kept.as_deref(), Some("https://hub.example.com:8443"));
     }
 
     #[test]
