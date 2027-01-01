@@ -434,6 +434,7 @@
             "group": "Insights",
             "pages": [
               "api/insights/dashboard",
+              "api/insights/routes",
               "api/deployment/list"
             ]
           },

@@ -66,6 +66,7 @@ mod kinds;
 mod machines;
 mod projects;
 mod reach;
+mod routes;
 
 /// What Prometheus stored: the samples of each series, by time.
 #[derive(Clone, Default)]
@@ -427,6 +428,9 @@ fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64
             .filter_map(|(_, s)| Some(within(s, t, 300_000).last()?.0))
             .max();
         return Vec::from_iter(newest.map(|at| (String::new(), String::new(), at as f64)));
+    }
+    if let Some(found) = routes::evaluate(world, expression, t) {
+        return found;
     }
     machines::evaluate(world, expression, t)
         .unwrap_or_else(|| panic!("not one of the fixed queries: {expression}"))

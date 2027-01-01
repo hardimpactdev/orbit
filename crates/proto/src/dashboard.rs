@@ -16,6 +16,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod routes;
+
 /// How long the node works on one question. The Hub waits longer, so a node that runs out of time still says so itself.
 pub const BUDGET: Duration = Duration::from_secs(10);
 
@@ -101,6 +103,8 @@ pub enum Metric {
     Cpu,
     /// The share of a machine's memory that is in use, from 0 to 1, as its platform counts that.
     Memory,
+    /// Requests to Routes. Only an answer about these has it ([`routes`]).
+    Requests,
 }
 
 impl Metric {
@@ -118,6 +122,7 @@ impl Metric {
             }
             Self::Cpu => &["busy"],
             Self::Memory => &["used"],
+            Self::Requests => &[routes::TOTAL, routes::FAILED],
         }
     }
 }
@@ -184,6 +189,30 @@ impl Period {
     #[must_use]
     pub fn length(self) -> TimeDelta {
         self.bucket() * self.buckets()
+    }
+
+    /// The current window of a question that ends at `end`. Its last bucket is the one that the end is in, as far as it has come.
+    /// An end on a boundary ends the bucket before it.
+    #[must_use]
+    pub fn current(self, end: DateTime<Utc>) -> Window {
+        let end = floor(end, TimeDelta::milliseconds(1));
+        let step = self.bucket();
+        let last = floor(end, step);
+        let whole = if last < end { last + step } else { end };
+        Window {
+            start: whole - self.length(),
+            end,
+        }
+    }
+
+    /// The same window one period earlier: as much time has passed in it, up to the same point of its last bucket.
+    #[must_use]
+    pub fn previous(self, end: DateTime<Utc>) -> Window {
+        let current = self.current(end);
+        Window {
+            start: current.start - self.length(),
+            end: current.end - self.length(),
+        }
     }
 }
 
@@ -275,29 +304,16 @@ impl Query {
         }
     }
 
-    /// The current window. Its last bucket is the one [`Self::end`] is in, as far as it has come. An end on a boundary ends the
-    /// bucket before it.
+    /// The current window ([`Period::current`]).
     #[must_use]
     pub fn current(&self) -> Window {
-        let end = floor(self.end, TimeDelta::milliseconds(1));
-        let step = self.period.bucket();
-        let last = floor(end, step);
-        let whole = if last < end { last + step } else { end };
-        Window {
-            start: whole - self.period.length(),
-            end,
-        }
+        self.period.current(self.end)
     }
 
-    /// The same window one period earlier: as much time has passed in it, up to the same point of its last bucket.
+    /// The same window one period earlier ([`Period::previous`]).
     #[must_use]
     pub fn previous(&self) -> Window {
-        let current = self.current();
-        let length = self.period.length();
-        Window {
-            start: current.start - length,
-            end: current.end - length,
-        }
+        self.period.previous(self.end)
     }
 }
 
@@ -516,15 +532,27 @@ impl Series {
         group: &str,
         count: impl Fn(Window) -> Count,
     ) -> Self {
-        let step = query.period.bucket();
-        let buckets = query.current().split(step).into_iter();
+        Self::over(query.period, query.end, metric, group, count)
+    }
+
+    /// As [`Self::build`], for any question about `period` up to `end`.
+    fn over(
+        period: Period,
+        end: DateTime<Utc>,
+        metric: Metric,
+        group: &str,
+        count: impl Fn(Window) -> Count,
+    ) -> Self {
+        let step = period.bucket();
+        let (current, previous) = (period.current(end), period.previous(end));
+        let buckets = current.split(step).into_iter();
         let buckets = buckets.map(|window| Bucket {
             window,
             partial: window.end - window.start < step,
             count: count(window),
         });
-        let earlier = query.previous().split(step).into_iter().map(&count);
-        let (current, previous) = (count(query.current()), count(query.previous()));
+        let earlier = previous.split(step).into_iter().map(&count);
+        let (current, previous) = (count(current), count(previous));
         Self {
             metric,
             group: group.to_owned(),

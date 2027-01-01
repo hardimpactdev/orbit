@@ -1738,6 +1738,14 @@ impl Host for Fake {
         unreachable!("metrics_dashboard")
     }
 
+    fn metrics_routes<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_extension::dashboard::routes::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::dashboard::routes::Reply>> {
+        unreachable!("metrics_routes")
+    }
+
     fn metrics_task_facts<'a>(
         &'a self,
         node_id: &'a str,

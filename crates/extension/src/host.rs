@@ -1377,6 +1377,12 @@ pub trait Host: Transactions {
         node_id: &'a str,
         query: &'a crate::dashboard::Query,
     ) -> BoxFuture<'a, HostResult<crate::dashboard::Reply>>;
+    /// Asks the node with the identity `node_id` about the requests to some Routes, as [`Self::metrics_dashboard`] does.
+    fn metrics_routes<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::dashboard::routes::Query,
+    ) -> BoxFuture<'a, HostResult<crate::dashboard::routes::Reply>>;
     /// Changes the copy of the task facts on the node with the identity `node_id`, or asks how far it is. Refuses with
     /// [`crate::task_insights::Unavailable::Node`] when the node does not take it.
     fn metrics_task_facts<'a>(

@@ -35,6 +35,9 @@ use crate::{
     private_https::serve_https_with_certificate_pending,
 };
 
+#[path = "metrics_routes.rs"]
+mod routes;
+
 const NODE: &str = "services";
 const NODE_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 9);
 const METRICS: &str = "/api/v1/metrics";
