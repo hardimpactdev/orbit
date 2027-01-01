@@ -13,9 +13,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use conn_state::thread_tabs::TabId;
+use conn_state::thread_tabs::{Destination, TabId};
 use conn_state::{
-    GroupWindowMode, MacSeed, PanelSurface, RightPanelTab, WindowGroup, WindowGroupId, WindowGroups,
+    GroupWindowMode, MacSeed, PanelSurface, RightPanelTab, WindowGroup, WindowGroupId,
+    WindowGroups, WindowPanelId,
 };
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, Pixels, Point, Task,
@@ -27,10 +28,12 @@ use super::ConnMacApp;
 use super::thread_panels::{next_write, write_layout_in_order};
 use crate::handover::cutover::{HandoverPageBinding, PageOwner};
 use crate::handover::{self, Foreground, Frame, GroupWindow, GroupWindows, ParkedPanels};
+use crate::panels::addons::PanelAddon;
 use crate::panels::header::{
     AddMenuWindows, HeaderWindows, NEW_WINDOW_ICON, OPEN_IN_NEW_WINDOW, WINDOW_ICON, WindowTarget,
     open_in_window_label,
 };
+use crate::panels::pages::window_panel_name;
 use crate::panels::tab_menu::{MenuPlace, TabMenuItem, render_tab_menu};
 use crate::panels::window::{
     MIN_SIZE_PX, PanelGroups, PanelWindow, PanelWindowEvent, TRAFFIC_LIGHT_PX, WindowBusy,
@@ -53,6 +56,12 @@ const OFFSET_PX: f32 = 28.0;
 /// Most windows a tab's menu names.
 const NAMED_WINDOWS: usize = 2;
 
+/// A new panel, with the group whose window it is in.
+pub(crate) struct OpenedPanel {
+    pub(crate) group: WindowGroupId,
+    pub(crate) panel: WindowPanelId,
+}
+
 struct OpenWindow {
     handle: AnyWindowHandle,
     view: Entity<PanelWindow>,
@@ -71,6 +80,9 @@ pub(super) struct PanelWindows {
     loaded: bool,
     /// The groups on disk.
     written: Option<String>,
+    /// An agent has ids of a thread's tabs. They are good for as long as this Mac keeps its seed,
+    /// so it is saved then, also without a group.
+    seed_used: bool,
     scheduled: Option<Task<()>>,
     /// The size of the window used last.
     last_size: (f32, f32),
@@ -143,6 +155,7 @@ impl PanelWindows {
             path: session.map(|path| path.with_file_name(PANEL_WINDOWS_FILE_NAME)),
             loaded: false,
             written: None,
+            seed_used: false,
             scheduled: None,
             last_size: FIRST_SIZE_PX,
             counterparts: HashMap::new(),
@@ -161,7 +174,7 @@ impl ConnMacApp {
 
     /// Reads the saved groups, once this process owns the app's state. A file that is broken or of
     /// another version is set aside, and there are no groups then.
-    fn load_panel_windows(&mut self, cx: &mut Context<'_, Self>) {
+    pub(super) fn load_panel_windows(&mut self, cx: &mut Context<'_, Self>) {
         if self.panel_windows.loaded || !handover::saves_allowed() {
             return;
         }
@@ -210,7 +223,7 @@ impl ConnMacApp {
         // The main window is still being made, and this app is borrowed.
         cx.defer(move |cx| {
             for id in &ids {
-                open_group_window(&app, id, Opening::Behind, cx);
+                open_group_window(&app, id, None, Opening::Behind, cx);
             }
             if took_over {
                 let _ = app.update(cx, |app, cx| app.mount_carried_pages(cx));
@@ -237,32 +250,29 @@ impl ConnMacApp {
         self.right_panel_add_menu_open = false;
         self.panel_windows.tab_menu = None;
         cx.notify();
-        if !handover::exclusive() || !offered_in_window(&kind, &self.panel_addons) {
-            return;
-        }
-        self.load_panel_windows(cx);
-        let app = cx.weak_entity();
-        if let WindowTarget::Group(id) = target
-            && let Some(open) = self.panel_windows.open.get(id)
-        {
-            let (handle, view) = (open.handle, open.view.clone());
-            cx.defer(move |cx| {
-                let _ = handle.update(cx, |_, window, cx| {
-                    let _ = view.update(cx, |view, cx| view.open(kind, None, false, cx));
-                    window.activate_window();
-                });
-            });
-            return;
-        }
-        let opened = self.panel_windows.groups.update(cx, |store, cx| {
-            store.change(cx, |groups| {
-                groups
-                    .open_group(kind, None)
-                    .map(|group| group.id().clone())
-            })
+        let (app, target) = (cx.weak_entity(), target.clone());
+        cx.defer(move |cx| {
+            if let Err(why) = open_panel(&app, &kind, None, &target, true, cx) {
+                log::warn!("did not open a panel in a window: {why}");
+            }
         });
-        if let Ok(id) = opened {
-            cx.defer(move |cx| open_group_window(&app, &id, Opening::Front, cx));
+    }
+
+    /// The window of group `id`, while it is open.
+    pub(super) fn panel_window(
+        &self,
+        id: &WindowGroupId,
+    ) -> Option<(AnyWindowHandle, Entity<PanelWindow>)> {
+        let open = self.panel_windows.open.get(id)?;
+        Some((open.handle, open.view.clone()))
+    }
+
+    /// Agents have ids made with this Mac's seed now.
+    pub(super) fn keep_panel_seed(&mut self, cx: &mut Context<'_, Self>) {
+        if !std::mem::replace(&mut self.panel_windows.seed_used, true)
+            && self.panel_windows.written.is_none()
+        {
+            self.save_panel_windows_after(SAVE_DELAY, cx);
         }
     }
 
@@ -386,6 +396,7 @@ impl ConnMacApp {
         self.note_panel_places(cx);
         let json = self.panel_windows.groups.read(cx).get().to_json();
         if self.panel_windows.written.is_none()
+            && !self.panel_windows.seed_used
             && self.panel_windows.groups.read(cx).get().groups().is_empty()
         {
             // Nothing was ever saved, and there is nothing to save.
@@ -583,7 +594,7 @@ impl ConnMacApp {
                     .unwrap_or(true);
                 if !open {
                     let under = Opening::Under(window.below, window.frame);
-                    open_group_window(&app, &window.group, under, cx);
+                    open_group_window(&app, &window.group, None, under, cx);
                 }
             }
             let _ = app.update(cx, |app, cx| app.hand_out_carried_pages(cx));
@@ -710,6 +721,11 @@ impl ConnMacApp {
     /// The old process is gone: every window takes over its pages. A page whose panel no window
     /// has is let go: it shows nowhere else.
     fn mount_carried_pages(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(pages) = &self.panel_windows.carried {
+            // Of every page, one of a thread's panel included.
+            let typed = pages.bindings.iter().filter(|binding| binding.typed);
+            conn_panel_browser::handover_queue::note_text(typed.map(|binding| binding.page));
+        }
         self.hand_out_carried_pages(cx);
         let Some(pages) = self.panel_windows.carried.take() else {
             return;
@@ -868,8 +884,7 @@ impl ConnMacApp {
         &self,
         id: &WindowGroupId,
     ) -> Option<(AnyWindowHandle, Entity<PanelWindow>)> {
-        let open = self.panel_windows.open.get(id)?;
-        Some((open.handle, open.view.clone()))
+        self.panel_window(id)
     }
 
     #[cfg(test)]
@@ -878,14 +893,129 @@ impl ConnMacApp {
     }
 }
 
+/// Opens a new panel of `kind` in `target` and brings its window to the front, for the menus and for
+/// agents. It becomes the active window only with `keyboard`. `address` is a Browser's. The error
+/// says why nothing opened: no window is left without a panel then.
+pub(crate) fn open_panel(
+    app: &WeakEntity<ConnMacApp>,
+    kind: &RightPanelTab,
+    address: Option<&str>,
+    target: &WindowTarget,
+    keyboard: bool,
+    cx: &mut App,
+) -> Result<OpenedPanel, String> {
+    let closed = |_| "Conn window closed.".to_owned();
+    app.update(cx, |app, cx| {
+        if !handover::exclusive() {
+            return Err(conn_panel_browser::agent_calls::DRAINING_MESSAGE.to_owned());
+        }
+        app.load_panel_windows(cx);
+        if offered_in_window(kind, &app.panel_addons) {
+            Ok(())
+        } else {
+            Err(refused_in_window(kind, &app.panel_addons))
+        }
+    })
+    .map_err(closed)??;
+    let opened = match target {
+        WindowTarget::Group(id) => {
+            let window = app.read_with(cx, |app, _| app.panel_window(id));
+            let (handle, view) = window
+                .map_err(closed)?
+                .ok_or_else(|| "That window is closed.".to_owned())?;
+            let panel = handle
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |view, cx| view.add(kind.clone(), address, window, cx))
+                })
+                .map_err(closed)?;
+            OpenedPanel {
+                group: id.clone(),
+                panel: panel.map_err(|_| "That window is closed.".to_owned())?,
+            }
+        }
+        WindowTarget::New => {
+            let opened = app.update(cx, |app, cx| {
+                app.panel_windows.groups.update(cx, |store, cx| {
+                    store.change(cx, |groups| {
+                        let place = address.and_then(Destination::url);
+                        groups
+                            .open_group(kind.clone(), place)
+                            .map(|group| OpenedPanel {
+                                group: group.id().clone(),
+                                panel: group.active().id().clone(),
+                            })
+                    })
+                })
+            });
+            let opened = opened
+                .map_err(closed)?
+                .map_err(|_| "This panel cannot be in a window of its own.".to_owned())?;
+            let address = address.map(|address| (opened.panel.clone(), address.to_owned()));
+            let opening = if keyboard {
+                Opening::Front
+            } else {
+                Opening::Behind
+            };
+            if !open_group_window(app, &opened.group, address, opening, cx) {
+                let _ = app.update(cx, |app, cx| {
+                    app.panel_windows.groups.update(cx, |store, cx| {
+                        store.change(cx, |groups| groups.close(&opened.panel));
+                    });
+                });
+                return Err("macOS did not open the window.".to_owned());
+            }
+            opened
+        }
+    };
+    let window = app.read_with(cx, |app, _| app.panel_window(&opened.group));
+    if let Ok(Some((handle, _))) = window {
+        bring_to_front(handle, keyboard, cx);
+    }
+    Ok(opened)
+}
+
+/// Puts a window in front, as the active one only with `keyboard`.
+pub(super) fn bring_to_front(handle: AnyWindowHandle, keyboard: bool, cx: &mut App) {
+    let _ = handle.update(cx, |_, window, _| {
+        crate::window_buttons::order_front(window);
+        if keyboard {
+            window.activate_window();
+        }
+    });
+}
+
+/// Why no window can have a panel of `kind`, which is not [`offered_in_window`].
+fn refused_in_window(kind: &RightPanelTab, addons: &[PanelAddon]) -> String {
+    let name = window_panel_name(kind, addons);
+    let addon = kind.addon_id().map(|id| {
+        let registered = addons.iter().find(|addon| addon.manifest.id == id);
+        (id, registered)
+    });
+    match addon {
+        _ if !conn_state::opens_in_window(kind) => {
+            format!("{name} belongs to a thread, so it cannot be in a window of its own.")
+        }
+        Some((id, None)) => format!("Add-on panel '{id}' is not installed."),
+        Some((_, Some(addon))) if addon.is_hidden() || addon.is_unregistered() => addon
+            .unavailable_reason()
+            .unwrap_or_else(|| format!("{name} is turned off.")),
+        Some((_, Some(addon))) if addon.manifest.needs_project => {
+            format!("Add-on panel '{name}' requires a project thread, so it cannot be in a window.")
+        }
+        _ => format!("{name} is not enabled in this build."),
+    }
+}
+
 /// Opens the window of group `id`: where it was, or over the last used one, else over the main
-/// window. A window that does not open leaves its group, and the others, as they are.
+/// window. `opened` is the address of the browser tab it opens for. A window that does not open
+/// leaves its group, and the others, as they are. Whether it opened.
 fn open_group_window(
     app: &WeakEntity<ConnMacApp>,
     id: &WindowGroupId,
+    opened: Option<(WindowPanelId, String)>,
     opening: Opening,
     cx: &mut App,
-) {
+) -> bool {
     let focus = matches!(opening, Opening::Front);
     let read = app.update(cx, |app, cx| {
         let links = app.window_links();
@@ -908,7 +1038,7 @@ fn open_group_window(
         ))
     });
     let Ok(Some((groups, links, Some(main), saved, below, last_size, carried))) = read else {
-        return;
+        return false;
     };
     let bounds = saved.or_else(|| {
         let below = below.or_else(|| {
@@ -927,6 +1057,7 @@ fn open_group_window(
     let placed =
         bounds.and_then(|bounds| place_on_displays(&bounds, MIN_SIZE_PX.0, MIN_SIZE_PX.1, cx));
     let (window_bounds, display_id) = placed.unzip();
+    let addresses = opened.into_iter().collect();
     let opened = gpui_kit::open_window(
         WindowOptions {
             window_bounds,
@@ -951,7 +1082,8 @@ fn open_group_window(
                 handover::conceal(window, frame, below);
             }
             cx.new(|cx| {
-                let mut view = PanelWindow::new(id.clone(), groups, links.clone(), window, cx);
+                let mut view =
+                    PanelWindow::new(id.clone(), groups, links.clone(), addresses, window, cx);
                 // Before it draws, which makes the page of the panel it shows.
                 if let Some(pages) = carried {
                     pages.hand_to(&mut view, links, cx);
@@ -964,13 +1096,10 @@ fn open_group_window(
         Ok(opened) => opened,
         Err(error) => {
             log::warn!("could not open a panel window: {error}");
-            return;
+            return false;
         }
     };
-    if focus {
-        let _ = handle.update(cx, |_, window, _| window.activate_window());
-    }
-    let _ = main.update(cx, |_, window, cx| {
+    main.update(cx, |_, window, cx| {
         app.update(cx, |app, cx| {
             cx.subscribe_in(&view, window, |app, _, event, window, cx| {
                 app.panel_window_asked(event, window, cx);
@@ -981,7 +1110,9 @@ fn open_group_window(
                 .insert(id.clone(), OpenWindow { handle, view });
             cx.notify();
         })
-    });
+        .is_ok()
+    })
+    .unwrap_or_default()
 }
 
 /// `CloseWindow` (`⌘W`): the shown panel of a panel window, or, in the main window, all of Conn.

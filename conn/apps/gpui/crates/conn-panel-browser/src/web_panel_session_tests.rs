@@ -2207,10 +2207,10 @@ fn a_new_page_of_an_earlier_session_opens_where_its_tab_is(cx: &mut TestAppConte
         cx.run_until_parked();
         let there = format!("https://orbit-panel.test{ROUTE}");
         assert_eq!(loads.borrow().first(), Some(&there), "{case}");
-        host.read_with(cx, |host, _| {
+        host.read_with(cx, |host, cx| {
             assert!(host.page_loaded, "{case}");
             assert_eq!(host.current_url(), there, "{case}");
-            assert!(!host.has_unsaved_work(), "{case}");
+            assert!(!host.has_unsaved_work(cx), "{case}");
         });
     }
 }

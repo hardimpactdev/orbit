@@ -278,7 +278,7 @@ fn each_profile_keeps_its_addon_pages(cx: &mut TestAppContext) {
         cx.read(|cx| {
             (
                 page.read(cx).current_url(),
-                page.read(cx).has_unsaved_work(),
+                page.read(cx).has_unsaved_work(cx),
             )
         })
     };
@@ -903,7 +903,7 @@ fn a_profile_shows_only_its_own_addon_pages_without_a_thread(cx: &mut TestAppCon
         nick.read(cx, nick.settings(8));
         let back = live_radar(cx, &nick).expect("mounted");
         assert_eq!(back.entity_id(), theirs.entity_id());
-        assert!(cx.read(|cx| back.read(cx).has_unsaved_work()));
+        assert!(cx.read(|cx| back.read(cx).has_unsaved_work(cx)));
         assert!(!page_opens_a_tab(cx, &nick, &mine, "https://seven.test/"));
         assert!(page_opens_a_tab(cx, &nick, &back, "https://eight.test/"));
 
@@ -994,7 +994,7 @@ fn profiles_share_no_panel_session_without_a_thread(cx: &mut TestAppContext) {
             assert_eq!(now.entity_id(), page.entity_id());
             let (session, unsent) = cx.read(|cx| {
                 let page = now.read(cx);
-                (page.session_id(), page.has_unsaved_work())
+                (page.session_id(), page.has_unsaved_work(cx))
             });
             assert_eq!((session, unsent), (Some(known.0), holds), "{urls:?}");
             for known in [&of_seven, &of_eight] {
@@ -1061,7 +1061,7 @@ fn a_pull_request_draft_holds_its_page(cx: &mut TestAppContext) {
         app.select_thread(THREAD, cx);
     });
     assert_eq!(route_of(cx, &page), "/#/pull-requests/app/7");
-    assert!(cx.read(|cx| page.read(cx).has_unsaved_work()));
+    assert!(cx.read(|cx| page.read(cx).has_unsaved_work(cx)));
     assert_eq!(hub.writes(), writes + 3, "only nick wrote");
 
     // Its next document has no text any more.
@@ -1110,7 +1110,7 @@ fn a_remote_close_spares_a_pull_request_draft(cx: &mut TestAppContext) {
             if draft {
                 let still = mission_control(cx, &studio, &owner);
                 assert_eq!(still.entity_id(), page.entity_id(), "{case}");
-                assert!(cx.read(|cx| still.read(cx).has_unsaved_work()), "{case}");
+                assert!(cx.read(|cx| still.read(cx).has_unsaved_work(cx)), "{case}");
             }
             let kinds = |tabs: &ThreadTabs| -> Vec<_> {
                 tabs.tabs.iter().map(|tab| tab.kind.name()).collect()
@@ -1392,7 +1392,7 @@ fn legacy_pr_tab_restore_moves_an_untouched_live_page(cx: &mut TestAppContext) {
         assert_eq!(place(cx, &studio, &owner), Destination::route(route));
         assert_eq!(route_of(cx, &page) == route, !typed, "{case}");
         assert_eq!(
-            cx.read(|cx| page.read(cx).has_unsaved_work()),
+            cx.read(|cx| page.read(cx).has_unsaved_work(cx)),
             typed,
             "{case}"
         );
@@ -1720,7 +1720,7 @@ fn a_pull_request_draft_outlives_its_conn(cx: &mut TestAppContext) {
         takes_over(cx, &page, &format!("{ORBIT_URL}/#/pull-requests/app/7"));
         studio.hear(cx);
         assert_eq!(route_of(cx, &page), at, "the document is not sent anywhere");
-        assert!(cx.read(|cx| page.read(cx).has_unsaved_work()));
+        assert!(cx.read(|cx| page.read(cx).has_unsaved_work(cx)));
         assert!(
             studio.tabs(cx, &owner).contains(&addon(ORBIT)),
             "closed: {closed}"
@@ -2373,6 +2373,81 @@ fn files_without_a_shared_path_stay_apart(cx: &mut TestAppContext) {
     assert_eq!(selected(cx), [true]);
     let patches = locked(&hub.patches);
     assert!(patches.iter().all(|patch| !patch.contains(MARKER)));
+}
+
+/// The same alike tabs, closed by an agent on studio: the one its id names goes, and the one that
+/// shows stays, in a thread that is not on screen and in the one that is.
+#[gpui_kit::test]
+fn an_agent_closes_the_file_tab_its_id_names(cx: &mut TestAppContext) {
+    use conn_contract::source::{OpenPanel, PanelGroupAnswer};
+
+    let (_hub, nick, studio) = two_macs(cx);
+    let owner = thread();
+    nick.hear(cx);
+    studio.hear(cx);
+    let folder = tempfile::tempdir().expect("a folder");
+    for name in ["first", "second", "third"] {
+        let path = folder.path().join(format!("{MARKER}-{name}.md"));
+        std::fs::write(&path, name).expect("written");
+        let location = conn_contract::source::SourceLocation {
+            path: path.to_str().expect("UTF-8").to_owned(),
+            lines: None,
+        };
+        nick.update(cx, |app, cx| app.show_source_location(&location, cx));
+    }
+    settle(cx);
+    studio.hear(cx);
+    let alike = PanelSurface::Kind(RightPanelTab::File);
+    assert_eq!(studio.tabs(cx, &owner), vec![alike; 3]);
+
+    let asks = |cx: &mut TestAppContext, action: Value| {
+        let frame = json!({"requestId": "r", "threadId": THREAD, "panel": "addon",
+                           "focusWindow": false, "groupAction": action});
+        let frame = conn_contract::from_json(frame).expect("a request");
+        let reply = studio.update(cx, |app, cx| {
+            app.dispatch_group_action_for_test(frame, Some(NICK), cx)
+        });
+        let frame = cx
+            .foreground_executor()
+            .block_test(reply)
+            .expect("an answer");
+        render_frames(cx, studio.window);
+        frame.group_answer.expect("carried out")
+    };
+    let listed = |cx: &mut TestAppContext| -> Vec<OpenPanel> {
+        match asks(cx, json!({"kind": "list"})) {
+            PanelGroupAnswer::Listed { tabs, .. } => tabs,
+            other => panic!("no list: {other:?}"),
+        }
+    };
+    let ids = |cx: &mut TestAppContext, mac: &Mac| -> (Vec<TabId>, Option<TabId>) {
+        let shared = mac.shared(cx, &owner);
+        let ids = shared.tabs.into_iter().map(|tab| tab.id).collect();
+        (ids, shared.selected)
+    };
+    let (mut left, selected) = ids(cx, &studio);
+    assert_eq!(selected.as_ref(), left.last(), "the last one shows");
+    for (on_screen, at) in [(false, 1), (true, 0)] {
+        if on_screen {
+            studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
+            render_frames(cx, studio.window);
+        }
+        let mut before = listed(cx);
+        let closed = asks(cx, json!({"kind": "close", "id": before[at].id}));
+        let window_closed = false;
+        assert_eq!(closed, PanelGroupAnswer::Closed { window_closed });
+        left.remove(at);
+        before.remove(at);
+        assert_eq!(
+            ids(cx, &studio),
+            (left.clone(), selected.clone()),
+            "on screen: {on_screen}"
+        );
+        assert_eq!(listed(cx), before, "on screen: {on_screen}");
+        settle(cx);
+        nick.hear(cx);
+        assert_eq!(ids(cx, &nick).0, left, "the same file on the other Mac");
+    }
 }
 
 /// Studio has the inert tab of a report outside the workspace that nick opened, and one of another.

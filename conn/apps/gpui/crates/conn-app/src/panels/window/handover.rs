@@ -82,6 +82,16 @@ impl Page {
         }
     }
 
+    fn holds_text(&self, cx: &App) -> bool {
+        match self {
+            Self::Browser(page) => page.read(cx).holds_text(),
+            Self::Web { host, .. } => host.read(cx).holds_text(cx),
+            #[cfg(feature = "panel-database")]
+            Self::Database(_) => false,
+            Self::Device(_) => false,
+        }
+    }
+
     fn has_keyboard(&self, window: &Window, cx: &App) -> bool {
         match self {
             Self::Browser(page) => page.read(cx).page_has_keyboard(window),
@@ -150,6 +160,7 @@ impl PanelWindow {
                 page: live.page.0,
                 focused: visible && page.has_keyboard(window, cx),
                 visible,
+                typed: page.holds_text(cx),
             };
             Some((binding, live))
         };

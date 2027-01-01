@@ -87,7 +87,9 @@ Conn for Mac can show a group of panels in a window of its own, for example on a
 
 - `panel_list_tools` answers `open` with the calling thread's tabs and every group, on all connected Macs. Each `id` there names one tab, panel or group on one Mac.
 - `panel_open` with `window: "new"` opens a Browser, Database, MCP, Devices or add-on panel in a new window on one Mac. With a group's id as `window` it adds the panel to that window. With `panelId` it shows a tab or panel that is open.
-- `panel_close` closes one tab or panel with `panelId`, or a whole window with `groupId`. Closing the last panel closes the window.
+- `panel_close` closes one tab or panel with `panelId`, or a whole window with `groupId`. Closing the last panel closes the window. Conn refuses it while a panel holds work, such as typed text or a running query, and then closes nothing.
+
+`panel_call_tool` with an `id` runs in exactly that panel, and leaves what the user sees as it is. A window that an agent opens or shows comes to the front without the keyboard, unless the user is on the calling thread and `focusWindow` is set. A panel in a window is told nothing of the thread that calls it.
 
 Files, Diff and Terminal stay in their thread. The browser tools (`preview_*`) drive the thread's own tabs only. [MCP Tools Reference](/reference/mcp-tools#open-tabs-and-panels-in-windows) lists the calls. They need a version of Conn for Mac that supports them, and say so when none is connected.
 
