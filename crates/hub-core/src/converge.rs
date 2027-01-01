@@ -520,6 +520,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         tool_names,
         tool_updates,
         tool_updates_checked_at: _,
+        // The Tools it says something of are in `tools`. No view of the node shows the rest.
+        packages: _,
         settings,
         reserved,
         apt_repositories,
@@ -2407,6 +2409,7 @@ mod tests {
             tool_names: BTreeMap::new(),
             tool_updates: BTreeMap::new(),
             tool_updates_checked_at: None,
+            packages: Default::default(),
             roles: BTreeMap::from([
                 ("websocket".into(), role(true)),
                 ("database".into(), role(false)),

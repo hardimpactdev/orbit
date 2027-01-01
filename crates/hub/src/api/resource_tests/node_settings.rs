@@ -579,6 +579,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             tool_names: Default::default(),
             tool_updates: Default::default(),
             tool_updates_checked_at: None,
+            packages: Default::default(),
             roles: std::collections::BTreeMap::from([(
                 "app-dev".into(),
                 orbit_proto::state::RoleState {
@@ -731,6 +732,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             tool_names: Default::default(),
             tool_updates: Default::default(),
             tool_updates_checked_at: None,
+            packages: Default::default(),
             roles: std::collections::BTreeMap::from([
                 (
                     "app-dev".into(),

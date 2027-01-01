@@ -80,6 +80,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             tool_names: BTreeMap::new(),
             tool_updates: BTreeMap::new(),
             tool_updates_checked_at: None,
+            packages: Default::default(),
             settings: "s".into(),
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,
@@ -115,6 +116,21 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
         },
         now,
     );
+}
+
+/// What an agent reports as installed when a Mac has exactly the packages of `tools`.
+fn packages(
+    tools: &BTreeMap<String, BTreeMap<String, String>>,
+) -> BTreeMap<String, BTreeMap<String, Vec<String>>> {
+    let versions = |tools: &BTreeMap<String, String>| {
+        let all = tools.iter();
+        all.map(|(name, version)| (name.clone(), vec![version.clone()]))
+            .collect()
+    };
+    tools
+        .iter()
+        .map(|(manager, tools)| (manager.clone(), versions(tools)))
+        .collect()
 }
 
 async fn post(state: &TestState, uri: &str, body: Value) -> (StatusCode, Value) {
@@ -1405,10 +1421,9 @@ fn with_tool_agent() -> Application {
                 orbit_proto::rpc::kind::TOOL_SCAN => json!({"managers": [
                     {"manager": "apt", "scan_state": "complete", "scope": "system",
                      "release": "Ubuntu 26.04",
-                     "origins": [{"origin": "http://archive.ubuntu.com/ubuntu", "channel": "resolute/main"}],
                      "packages": [
                         {"name": "jq", "version": "1.7.1-3", "installed": [
-                            {"version": "1.7.1-3", "architecture": "amd64", "provenance": [0],
+                            {"version": "1.7.1-3", "architecture": "amd64", "provenance": [{"origin": "http://archive.ubuntu.com/ubuntu", "channel": "resolute/main"}],
                              "candidate": {"version": "1.8.1-1", "checked_at": "2027-01-01T06:00:00Z"}},
                             {"version": "1.6-1", "architecture": "i386"}]},
                         {"name": "ripgrep", "version": "14.1.1-1", "installed": [
@@ -2719,6 +2734,7 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
                 orbit_proto::state::ToolUpdateState {
                     available_version: Some("5.11.0".to_owned()),
                     needs_quit: true,
+                    ..Default::default()
                 },
             )]),
         ),
@@ -2727,6 +2743,7 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
         tdb::refresh_macos_observed(
             "mac1",
             &observed,
+            &packages(&observed),
             &names,
             &updates,
             Some(checked_at),
@@ -2754,9 +2771,17 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
     // A no-op periodic check advances updates_checked_at without reporting a visible change.
     let later = checked_at + chrono::Duration::minutes(30);
     assert!(
-        !tdb::refresh_macos_observed("mac1", &observed, &names, &updates, Some(later), later)
-            .await
-            .unwrap()
+        !tdb::refresh_macos_observed(
+            "mac1",
+            &observed,
+            &packages(&observed),
+            &names,
+            &updates,
+            Some(later),
+            later
+        )
+        .await
+        .unwrap()
     );
 
     // Omitting a manager (`mas`) from tool_updates preserves its last-known update availability.
@@ -2765,6 +2790,7 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
         !tdb::refresh_macos_observed(
             "mac1",
             &observed,
+            &packages(&observed),
             &names,
             &brew_only,
             Some(later + chrono::Duration::minutes(5)),
@@ -2788,6 +2814,7 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
         tdb::refresh_macos_observed(
             "mac1",
             &observed,
+            &packages(&observed),
             &names,
             &all_clean,
             Some(later + chrono::Duration::minutes(10)),
@@ -2813,6 +2840,7 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
         tdb::refresh_macos_observed(
             "mac1",
             &upgraded_observed,
+            &packages(&upgraded_observed),
             &names,
             &updates,
             Some(later + chrono::Duration::minutes(12)),
@@ -2913,9 +2941,17 @@ async fn macos_nodes_refresh_failed_update_availability_only(app: Application) {
         BTreeMap::from([(package.into(), "Screens".into())]),
     )]);
     let refresh = async |tools, updates, at| {
-        tdb::refresh_macos_observed("mac1", tools, &names, updates, Some(at), at)
-            .await
-            .unwrap()
+        tdb::refresh_macos_observed(
+            "mac1",
+            tools,
+            &packages(tools),
+            &names,
+            updates,
+            Some(at),
+            at,
+        )
+        .await
+        .unwrap()
     };
     let brew_only = BTreeMap::from([("brew".into(), BTreeMap::new())]);
     let later = now + chrono::Duration::minutes(5);
@@ -2929,6 +2965,7 @@ async fn macos_nodes_refresh_failed_update_availability_only(app: Application) {
             orbit_proto::state::ToolUpdateState {
                 available_version: Some("5.10.10".into()),
                 needs_quit: false,
+                ..Default::default()
             },
         )]),
     )]);
@@ -2940,7 +2977,12 @@ async fn macos_nodes_refresh_failed_update_availability_only(app: Application) {
     assert!(refresh(&observed, &updates, checked).await);
     let seen = current().await.1.unwrap();
     assert_eq!(seen.installed[0].version, "5.10.9");
-    let candidate = seen.installed[0].candidate.as_ref().unwrap();
+    let candidate = seen.installed[0]
+        .candidate
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap();
     assert_eq!(
         (candidate.version.as_str(), candidate.checked_at),
         ("5.10.10", Some(checked))

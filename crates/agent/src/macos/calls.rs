@@ -197,19 +197,19 @@ impl rpc::Handler for MacRpcHandler {
         let user = self.ctx.primary_user.as_deref();
         let scan = host::scan_all_tools(user, host::ScanMode::LocalOnly)
             .map_err(|err| format!("tool.scan_failed: {err}"))?;
+        let packages = scan.packages.clone();
         let mut reply = tool_scan_reply_from(scan);
         let (updates, checked_at) = self.ctx.sync.manager_checks();
-        package_evidence::annotate(
+        package_evidence::describe(
             &mut reply.managers,
+            &packages,
             &package_evidence::MAC_BREW_PREFIXES.map(std::path::Path::new),
             package_evidence::Checks {
                 updates: &updates,
                 checked_at: &checked_at,
             },
         );
-        for scan in &mut reply.managers {
-            orbit_proto::packages::intern_origins(&mut scan.facts);
-        }
+        orbit_proto::packages::pack(&mut reply.managers, orbit_proto::packages::ANSWER_BYTES);
         Ok(reply)
     }
 
@@ -462,7 +462,7 @@ mod tests {
                 },
             ],
             observed_managers: vec!["mas".into(), "bun".into()],
-            tool_updates: BTreeMap::new(),
+            ..Default::default()
         };
 
         let reply = tool_scan_reply_from(scan);

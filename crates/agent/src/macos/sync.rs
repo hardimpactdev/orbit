@@ -112,14 +112,15 @@ impl MacSync {
     }
 
     /// The updates of the latest check and its time, for 30 s `NodeState` heartbeats. A manager whose part of that check
-    /// failed is left out: the Hub then keeps its last answer with its own, older time.
+    /// failed, or looked at no package, is left out: the Hub then keeps its last answer with its own, older time.
     pub fn cached_updates(&self) -> (ToolUpdatesMap, Option<DateTime<Utc>>) {
         let guard = self.cached_updates.read().expect("cached updates lock");
         let updates = guard
             .tool_updates
             .iter()
-            .filter(|(manager, _)| {
-                guard.managers_checked_at.get(*manager).copied() == guard.checked_at
+            .filter(|(manager, updates)| {
+                !updates.is_empty()
+                    && guard.managers_checked_at.get(*manager).copied() == guard.checked_at
             })
             .map(|(manager, updates)| (manager.clone(), updates.clone()))
             .collect();
@@ -305,10 +306,12 @@ mod tests {
                         ToolUpdateState {
                             available_version: Some("1.4.0".into()),
                             needs_quit: true,
+                            ..Default::default()
                         },
                     )]),
                 ),
             ]),
+            ..Default::default()
         };
         let snap = sync.apply_scan(scan, vec![], host::ScanMode::WithOutdated, now);
         assert_eq!(snap.tools.len(), 2);
@@ -326,6 +329,7 @@ mod tests {
             ],
             observed_managers: vec!["brew".into(), "brew-cask".into()],
             tool_updates: BTreeMap::new(),
+            ..Default::default()
         };
         let snap = sync.apply_scan(local, vec![], host::ScanMode::LocalOnly, now);
         assert!(
@@ -340,7 +344,17 @@ mod tests {
         let partial = host::FullToolScan {
             items: vec![tool("ghostty", "cask", "1.3.0")],
             observed_managers: vec!["brew".into(), "brew-cask".into()],
-            tool_updates: BTreeMap::from([("brew".into(), BTreeMap::new())]),
+            tool_updates: BTreeMap::from([(
+                "brew".into(),
+                BTreeMap::from([(
+                    "ripgrep".into(),
+                    ToolUpdateState {
+                        checked_version: Some("14.1.0".into()),
+                        ..Default::default()
+                    },
+                )]),
+            )]),
+            ..Default::default()
         };
         sync.apply_scan(partial, vec![], host::ScanMode::WithOutdated, later);
         let (reported, checked_at) = sync.cached_updates();

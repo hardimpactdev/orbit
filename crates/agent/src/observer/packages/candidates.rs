@@ -35,8 +35,9 @@ struct Policy {
 #[derive(Debug, Default)]
 pub struct Candidates {
     policies: BTreeMap<(String, String), Policy>,
-    /// When apt last fetched an index of each origin.
-    fetched: BTreeMap<String, DateTime<Utc>>,
+    /// When apt last replaced each release file in its lists, by file name. Apt keeps the server's time as the modification
+    /// time, so this is the change time.
+    indexes: BTreeMap<String, DateTime<Utc>>,
 }
 
 impl Candidates {
@@ -47,30 +48,47 @@ impl Candidates {
             .unwrap_or_default()
     }
 
-    /// What apt would install over `installed`. A version that no archive offers is not a candidate: apt then only names
-    /// what is installed already.
+    /// What apt would install over `installed`: nothing when apt said nothing of the package, and `Some(None)` when it
+    /// answered and no archive offers a version. Apt then only names what is installed already.
+    #[allow(clippy::option_option)]
     pub fn candidate(
         &self,
         package: &str,
         architecture: &str,
         installed: &str,
-    ) -> Option<Candidate> {
+    ) -> Option<Option<Candidate>> {
         let policy = self.policy(package, architecture)?;
-        let version = policy.candidate.clone()?;
-        let provenance = policy.offered.get(&version)?;
-        Some(Candidate {
-            checked_at: provenance
-                .iter()
-                .filter_map(|origin| self.fetched.get(&origin.origin))
-                .max()
-                .copied(),
-            provenance: if version == installed {
-                Vec::new()
-            } else {
-                provenance.clone()
-            },
-            version,
-        })
+        Some(policy.candidate.as_ref().and_then(|version| {
+            let provenance = policy.offered.get(version)?;
+            Some(Candidate {
+                version: version.clone(),
+                // Each of these indexes offers this version, so the newest of them confirmed it last.
+                checked_at: provenance
+                    .iter()
+                    .filter_map(|origin| self.checked_at(origin))
+                    .max(),
+                provenance: if version == installed {
+                    Vec::new()
+                } else {
+                    provenance.clone()
+                },
+            })
+        }))
+    }
+
+    /// When apt last replaced the index of exactly this suite. Other suites of the same archive are fetched apart, so
+    /// theirs say nothing of it.
+    fn checked_at(&self, origin: &Origin) -> Option<DateTime<Utc>> {
+        let (_, archive) = origin.origin.split_once("://")?;
+        let (suite, component) = origin.channel.as_deref()?.rsplit_once('/')?;
+        if suite.is_empty() || component.is_empty() {
+            return None;
+        }
+        let index = list_name(&format!("{}/dists/{suite}", archive.trim_end_matches('/')));
+        ["InRelease", "Release"]
+            .iter()
+            .find_map(|file| self.indexes.get(&format!("{index}_{file}")))
+            .copied()
     }
 
     fn policy(&self, package: &str, architecture: &str) -> Option<&Policy> {
@@ -157,9 +175,10 @@ fn ask(installed: &[(String, String)], native: &str) -> Option<Candidates> {
             return None;
         }
     };
-    let policies = parse(std::str::from_utf8(&output.stdout).ok()?, installed, native);
-    let fetched = fetched(Path::new(LISTS), &policies);
-    Some(Candidates { policies, fetched })
+    Some(Candidates {
+        policies: parse(std::str::from_utf8(&output.stdout).ok()?, installed, native),
+        indexes: indexes(Path::new(LISTS)),
+    })
 }
 
 /// Apt heads a package of the native architecture, or of `all`, with its bare name, and any other with its architecture.
@@ -215,13 +234,20 @@ fn parse(
         .collect()
 }
 
-/// When apt last replaced a release file of each origin that `policies` name. Apt keeps the server's time as the
-/// modification time, so this is the change time. One failed origin keeps its own time while others move on.
-fn fetched(
-    lists: &Path,
-    policies: &BTreeMap<(String, String), Policy>,
-) -> BTreeMap<String, DateTime<Utc>> {
-    let releases: Vec<(String, DateTime<Utc>)> = std::fs::read_dir(lists)
+/// The name apt gives the list of a URL without its scheme (`URItoFileName`).
+fn list_name(url: &str) -> String {
+    url.chars()
+        .map(|c| match c {
+            '/' => "_".to_owned(),
+            '\\' | '|' | '{' | '}' | '[' | ']' | '<' | '>' | '"' | '^' | '~' | '_' | '=' | '!'
+            | '@' | '#' | '$' | '%' | '&' | '*' => format!("%{:02x}", u32::from(c)),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+fn indexes(lists: &Path) -> BTreeMap<String, DateTime<Utc>> {
+    std::fs::read_dir(lists)
         .into_iter()
         .flatten()
         .flatten()
@@ -230,24 +256,6 @@ fn fetched(
             let meta = entry.metadata().ok()?;
             (name.ends_with("Release") && meta.is_file())
                 .then(|| Some((name, DateTime::from_timestamp(meta.ctime(), 0)?)))?
-        })
-        .collect();
-    let origins: std::collections::BTreeSet<&str> = policies
-        .values()
-        .flat_map(|policy| policy.offered.values().flatten())
-        .map(|origin| origin.origin.as_str())
-        .collect();
-    origins
-        .into_iter()
-        .filter_map(|origin| {
-            let (_, rest) = origin.split_once("://")?;
-            let prefix = format!("{}_", rest.trim_end_matches('/').replace('/', "_"));
-            let at = releases
-                .iter()
-                .filter(|(name, _)| name.starts_with(&prefix))
-                .map(|(_, at)| *at)
-                .max()?;
-            Some((origin.to_owned(), at))
         })
         .collect()
 }
@@ -302,7 +310,14 @@ vendor:
         .map(|(name, arch)| (name.to_owned(), arch.to_owned()));
         Candidates {
             policies: parse(POLICY, &installed, "amd64"),
-            fetched: BTreeMap::from([("http://archive.ubuntu.com/ubuntu".into(), checked_at)]),
+            indexes: ["resolute", "resolute-updates"]
+                .map(|suite| {
+                    (
+                        format!("archive.ubuntu.com_ubuntu_dists_{suite}_InRelease"),
+                        checked_at,
+                    )
+                })
+                .into(),
         }
     }
 
@@ -311,29 +326,32 @@ vendor:
         let at = DateTime::UNIX_EPOCH;
         let found = captured(at);
         let version = |name: &str, arch: &str, installed: &str| {
-            found.candidate(name, arch, installed).map(|c| c.version)
+            found
+                .candidate(name, arch, installed)
+                .map(|offer| offer.map(|c| c.version))
         };
-        assert_eq!(
-            version("libfoo", "amd64", "1.0-1").as_deref(),
-            Some("1.0-2")
-        );
-        assert_eq!(version("libfoo", "i386", "1.0-1").as_deref(), Some("1.0-1"));
-        // Only dpkg knows `local`, and apt said nothing of `gone`.
-        assert_eq!(version("local", "all", "3"), None);
+        let offers = |version: &str| Some(Some(version.to_owned()));
+        assert_eq!(version("libfoo", "amd64", "1.0-1"), offers("1.0-2"));
+        assert_eq!(version("libfoo", "i386", "1.0-1"), offers("1.0-1"));
+        // No archive offers `local`, which apt did answer. It said nothing of `gone`.
+        assert_eq!(version("local", "all", "3"), Some(None));
         assert_eq!(version("gone", "i386", "1"), None);
 
-        let newer = found.candidate("libfoo", "amd64", "1.0-1").unwrap();
+        let newer = found
+            .candidate("libfoo", "amd64", "1.0-1")
+            .unwrap()
+            .unwrap();
         assert_eq!(newer.checked_at, Some(at));
         assert_eq!(newer.provenance.len(), 2);
         assert_eq!(
             newer.provenance[1].channel.as_deref(),
             Some("resolute-security/main")
         );
-        let same = found.candidate("libfoo", "i386", "1.0-1").unwrap();
+        let same = found.candidate("libfoo", "i386", "1.0-1").unwrap().unwrap();
         assert!(same.provenance.is_empty());
 
         // Apt never fetched an index of this origin here, so its age is unknown. Its login is gone.
-        let vendor = found.candidate("vendor", "amd64", "1").unwrap();
+        let vendor = found.candidate("vendor", "amd64", "1").unwrap().unwrap();
         assert_eq!(vendor.checked_at, None);
         assert_eq!(vendor.provenance[0].origin, "https://packages.example/apt");
         assert!(found.provenance("vendor", "amd64", "1").is_empty());
@@ -345,7 +363,12 @@ vendor:
         let checked = DateTime::UNIX_EPOCH;
         let now = checked + chrono::Duration::days(3);
         let mut cache = None;
-        let candidate = |found: &Candidates| found.candidate("libfoo", "amd64", "1.0-1").unwrap();
+        let candidate = |found: &Candidates| {
+            found
+                .candidate("libfoo", "amd64", "1.0-1")
+                .unwrap()
+                .unwrap()
+        };
         assert!(refresh(&mut cache, Some(vec![(1, 0)]), now, || None).is_none());
 
         let first = refresh(&mut cache, Some(vec![(1, 0)]), now, || {
@@ -375,20 +398,55 @@ vendor:
     }
 
     #[test]
-    fn each_origin_keeps_the_time_of_its_own_index() {
-        let dir = tempfile::tempdir().unwrap();
-        let name = "archive.ubuntu.com_ubuntu_dists_resolute_InRelease";
-        std::fs::write(dir.path().join(name), "").unwrap();
-        std::fs::write(
-            dir.path()
-                .join("packages.example_apt_dists_stable_main_binary-amd64_Packages"),
-            "",
-        )
-        .unwrap();
-        let times = fetched(dir.path(), &captured(DateTime::UNIX_EPOCH).policies);
+    fn a_suite_that_was_not_refreshed_does_not_take_its_siblings_time() {
+        let at = |day| DateTime::UNIX_EPOCH + chrono::Duration::days(day);
+        let mut found = captured(at(1));
+        let checked = |found: &Candidates, arch: &str| {
+            found
+                .candidate("libfoo", arch, "1.0-1")
+                .unwrap()
+                .unwrap()
+                .checked_at
+        };
+        // `i386` is offered by `resolute` alone, `amd64` by `resolute-updates` and another archive's `resolute-security`.
+        found.indexes.insert(
+            "archive.ubuntu.com_ubuntu_dists_resolute-updates_InRelease".into(),
+            at(9),
+        );
+        found.indexes.insert(
+            "archive.ubuntu.com_ubuntu_dists_resolute-backports_InRelease".into(),
+            at(9),
+        );
+        assert_eq!(checked(&found, "i386"), Some(at(1)));
+        assert_eq!(checked(&found, "amd64"), Some(at(9)));
+        found.indexes.insert(
+            "archive.ubuntu.com_ubuntu_dists_resolute_InRelease".into(),
+            at(5),
+        );
+        assert_eq!(checked(&found, "i386"), Some(at(5)));
+        // Without its own index the time is unknown, whatever the siblings have.
+        found
+            .indexes
+            .remove("archive.ubuntu.com_ubuntu_dists_resolute_InRelease");
+        assert_eq!(checked(&found, "i386"), None);
+    }
+
+    #[test]
+    fn a_list_is_named_as_apt_names_it() {
         assert_eq!(
-            times.keys().collect::<Vec<_>>(),
-            ["http://archive.ubuntu.com/ubuntu"]
+            list_name("packages.example:8080/~me/a_b/dists/stable/updates"),
+            "packages.example:8080_%7eme_a%5fb_dists_stable_updates"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "a_dists_x_InRelease",
+            "a_dists_x_main_binary-amd64_Packages",
+        ] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        assert_eq!(
+            indexes(dir.path()).keys().collect::<Vec<_>>(),
+            ["a_dists_x_InRelease"]
         );
     }
 }

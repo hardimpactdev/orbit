@@ -40,6 +40,8 @@ struct Receipt {
     /// What a scan after the pass found different from one before it, whoever manages the package. None unless both
     /// scans answered.
     changes: Option<Vec<Change>>,
+    /// The managers left out of `changes`, because one of the scans did not read them whole.
+    changes_unverified: Vec<String>,
     /// When the scan after the pass began.
     changes_observed_at: Option<DateTime<Utc>>,
     errors: Vec<Failure>,
@@ -143,6 +145,7 @@ async fn execute(state: AppState, name: String, id: Uuid) -> JobResult {
         reboot_required: None,
         kernel: None,
         changes: None,
+        changes_unverified: Vec::new(),
         changes_observed_at: None,
         errors: Vec::new(),
     };
@@ -242,6 +245,7 @@ async fn pass(
     }
     if let (Some((before, _)), Some((after, at))) = (before, scan(state, name).await) {
         receipt.changes = Some(after.changes_since(&before));
+        receipt.changes_unverified = after.unverified_since(&before);
         receipt.changes_observed_at = Some(at);
     }
     let verified = verify(state, &node, receipt).await;
@@ -677,6 +681,7 @@ mod tests {
             );
             assert!(receipts[1]["changes_observed_at"].is_string());
             assert_eq!(receipts[0]["changes"], json!([]));
+            assert_eq!(receipts[1]["changes_unverified"], json!([]));
             let records = async || db::tools::list_all("linux").await.unwrap();
             let before = records().await;
             assert_eq!(before.len(), 4, "the agent, two Tools and openssl once");
@@ -707,6 +712,49 @@ mod tests {
                 tools.into_iter().map(aside).collect()
             };
             assert_eq!(kept(records().await), kept(before));
+        }));
+    }
+
+    /// The scan after the pass cannot read apt: no package was removed as far as anyone knows, and the receipt says so.
+    #[test]
+    fn a_manager_that_cannot_be_read_after_the_pass_claims_no_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let scans = std::sync::atomic::AtomicUsize::new(0);
+        let agent = Agent::new(move |kind, _| match kind {
+            rpc::kind::TOOL_SCAN => Ok(
+                if scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    packages(&[("openssl", "amd64", "3.0")])
+                } else {
+                    json!({"managers": [{"manager": "apt", "scan_state": "incomplete"}]})
+                },
+            ),
+            action::NODE_APT_UPGRADE => Ok(Value::Null),
+            rpc::kind::NODE_DOCTOR => Ok(report("linux", false, json!({}))),
+            other => panic!("unexpected action {other}"),
+        });
+        let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let s = state(&app).await;
+            node(&agent, "linux", "linux").await;
+            let op = start_manual(&s, "linux").await;
+            assert_eq!(finished(&s, &op).await["status"], "succeeded");
+            let receipt = &query(&s, "linux").await[0];
+            assert_eq!(receipt["changes"], json!([]));
+            assert_eq!(receipt["changes_unverified"], json!(["apt"]));
+            let kept = db::tools::list_all("linux").await.unwrap();
+            let openssl = kept.iter().find(|tool| tool.package == "openssl").unwrap();
+            let seen = openssl.observation.as_ref().unwrap();
+            assert_eq!(seen.installed[0].version, "3.0");
+            assert!(
+                seen.observed_at
+                    < receipt["changes_observed_at"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<DateTime<Utc>>()
+                        .unwrap()
+            );
         }));
     }
 
@@ -957,6 +1005,7 @@ mod tests {
             reboot_required: None,
             kernel: None,
             changes: None,
+            changes_unverified: Vec::new(),
             changes_observed_at: None,
             errors: Vec::new(),
         };
@@ -1074,6 +1123,7 @@ mod tests {
                 reboot_required: None,
                 kernel: None,
                 changes: None,
+                changes_unverified: Vec::new(),
                 changes_observed_at: None,
                 errors: Vec::new(),
             };

@@ -320,7 +320,7 @@ mod tests {
         };
         let found = cached.current(&[(1, 0), (2, 0)], now).unwrap();
         for (arch, version) in [("amd64", "1.0-2"), ("i386", "1.0-1")] {
-            let candidate = found.candidate("libfoo", arch, "1.0-1").unwrap();
+            let candidate = found.candidate("libfoo", arch, "1.0-1").unwrap().unwrap();
             assert_eq!(candidate.version, version, "{arch}");
             assert_eq!(candidate.checked_at, Some(sampled), "{arch}");
         }

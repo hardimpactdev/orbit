@@ -2023,6 +2023,7 @@ pub(super) mod tests {
                 tool_names: BTreeMap::new(),
                 tool_updates: BTreeMap::new(),
                 tool_updates_checked_at: None,
+                packages: Default::default(),
                 roles: BTreeMap::from([(
                     "app-dev".into(),
                     RoleState {

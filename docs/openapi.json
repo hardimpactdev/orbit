@@ -14059,8 +14059,10 @@
                                 "type": "string",
                                 "enum": [
                                   "complete",
-                                  "not_observed"
-                                ]
+                                  "not_observed",
+                                  "incomplete"
+                                ],
+                                "description": "`incomplete` when the manager is on the node and its packages could not be read or sent whole. It then lists none."
                               },
                               "scope": {
                                 "type": "string"
@@ -14767,7 +14769,7 @@
             "name": "observed",
             "in": "query",
             "required": false,
-            "description": "Also list the packages that were only observed on the node (`managed: false`).",
+            "description": "Also list the packages that were only observed on the node (`managed: false`). Needs Hub authority, as `tool-scan` does.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -40007,7 +40009,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "UTC timestamp when the node last checked upstream update availability for this Tool, or null."
+            "description": "UTC timestamp when the node last checked what `available_version` says, or null when that is unknown."
           },
           "failed_operation": {
             "type": [
@@ -40091,7 +40093,7 @@
                 "type": "null"
               }
             ],
-            "description": "What the node last said of the package, or null before the first scan."
+            "description": "What the node last said of the package, or null before the first scan. In a Tool list, absent for a caller without Hub authority."
           }
         }
       },
@@ -40292,6 +40294,13 @@
             ],
             "format": "date-time",
             "description": "When the scan after the pass began."
+          },
+          "changes_unverified": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The managers that one of both scans did not read whole. No change of them is in `changes`. Earlier receipts omit it."
           }
         }
       },
@@ -52291,7 +52300,10 @@
             "description": "Where the manager offers exactly this version."
           },
           "candidate": {
-            "type": "object",
+            "type": [
+              "object",
+              "null"
+            ],
             "required": [
               "version"
             ],
@@ -52312,7 +52324,12 @@
                 },
                 "description": "Present when it is another version than the installed one."
               }
-            }
+            },
+            "description": "What the last successful check said of this package. Null when the manager was asked and offers no version. Absent when no check covered it."
+          },
+          "inactive": {
+            "type": "boolean",
+            "description": "True for a version the manager keeps beside the one it uses, such as an older Homebrew keg. Absent otherwise."
           }
         }
       },

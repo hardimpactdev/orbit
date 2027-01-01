@@ -128,6 +128,7 @@ impl MacContext {
             tools.insert(agent_install::ORBIT_MANAGER.into(), orbit_tools);
         }
         let tool_names = host::tool_names_for_node_state(&scan.items);
+        let packages = scan.packages;
         let (tool_updates, tool_updates_checked_at) = self.sync.cached_updates();
         let templates = if self.awaiting_fixed_path {
             None
@@ -153,6 +154,7 @@ impl MacContext {
             tool_names,
             tool_updates,
             tool_updates_checked_at,
+            packages,
             settings: String::new(),
             reserved: BTreeMap::new(),
             apt_repositories: BTreeMap::new(),
@@ -291,6 +293,7 @@ impl MacContext {
             tool_names: BTreeMap::new(),
             tool_updates: BTreeMap::new(),
             tool_updates_checked_at: None,
+            packages: Default::default(),
             settings: String::new(),
             reserved: BTreeMap::new(),
             apt_repositories: BTreeMap::new(),

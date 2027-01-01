@@ -55,7 +55,7 @@ sequenceDiagram
       B->>N: Read installed packages
       N-->>B: Packages or no answer
       B-->>G: Keep the evidence and record what changed
-      %%> - `changes` names each package version, by architecture, that differs between both scans, whoever manages the package. A package that was only seen is never updated on its own by this pass and never becomes a Tool.
+      %%> - `changes` names each package version, by architecture, that differs between both scans, whoever manages the package. `changes_unverified` names each manager that one of the scans did not read whole, and no change of it is claimed. A package that was only seen is never updated on its own by this pass and never becomes a Tool.
       G->>B: Request a post-pass doctor report
       B->>N: Observe node state
       alt Matching report

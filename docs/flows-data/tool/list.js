@@ -22,6 +22,7 @@
       "  Note over G: Check WireGuard peer and access and query<br/>WireGuard peer · node",
       "  %%> Guards:",
       "  %%> - requires WireGuard peer identity and node access (`403`)",
+      "  %%> - `observed=true` needs the Hub authority that `tool:scan` needs (`403 node_access.required`). A caller without it still lists the Tools, without their `observation`.",
       "  %%> - `node` is required and only `observed` may join it (`422 validation.failed`)",
       "  alt allowed",
       "    G->>D: Read the records<br/>tools · apt_repositories",

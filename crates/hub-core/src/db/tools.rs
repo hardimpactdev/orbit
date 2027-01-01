@@ -4,7 +4,7 @@
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
 use orbit_proto::packages::Observation;
-use orbit_proto::state::ToolUpdateState;
+use orbit_proto::state::{ToolUpdateState, covers};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -864,13 +864,19 @@ pub const MACOS_MANAGERS: &[&str] = &[
 /// After a failed update, only a successful manager check refreshes `available_version` and
 /// `updates_checked_at`. All other fields retain their values from the failed operation.
 ///
-/// Every reported package also keeps its evidence ([`observed`]), without becoming a Tool: adoption and removal remain
-/// explicit operations. Emits `tool.updated` (without echoing `managed.changed` back to the
+/// A Tool that the manager's check did not cover keeps what the last one said, with its time.
+///
+/// Every installed package, in `observed_packages`, also keeps its evidence ([`observed`]), without becoming a Tool:
+/// adoption and removal remain explicit operations. Emits `tool.updated` (without echoing `managed.changed` back to the
 /// node) only when a visible field or the first-ever `updates_checked_at` changes. Returns `true`
 /// when any visible field changed.
 pub async fn refresh_macos_observed(
     node: &str,
     observed_tools: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    observed_packages: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, Vec<String>>,
+    >,
     observed_names: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     observed_updates: &std::collections::BTreeMap<
         String,
@@ -886,7 +892,7 @@ pub async fn refresh_macos_observed(
         return Ok(false);
     }
     super::transaction(async |_| {
-        for (manager, versions) in observed_tools
+        for (manager, versions) in observed_packages
             .iter()
             .filter(|(manager, _)| MACOS_MANAGERS.contains(&manager.as_str()))
         {
@@ -924,7 +930,10 @@ pub async fn refresh_macos_observed(
                 .and_then(|m| m.get(&t.package))
                 .map(String::as_str);
             let (available_version, needs_quit, next_checked_at) =
-                if let Some(mgr_updates) = observed_updates.get(&t.manager) {
+                if let Some(mgr_updates) = observed_updates
+                    .get(&t.manager)
+                    .filter(|updates| covers(updates, &t.package, version))
+                {
                     let pending = mgr_updates.get(&t.package).filter(|u| {
                         u.available_version
                             .as_deref()

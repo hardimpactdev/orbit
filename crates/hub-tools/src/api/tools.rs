@@ -10,6 +10,7 @@
 //! Operation.
 
 use axum::{
+    Extension,
     body::Bytes,
     extract::{Path, Query, rejection::QueryRejection},
     http::StatusCode,
@@ -19,7 +20,7 @@ use chrono::{DateTime, Utc};
 use laravel::container::Inject;
 use orbit_proto::{
     action,
-    state::{NodeState, PROTECTED, ROLE_OWNED},
+    state::{NodeState, PROTECTED, ROLE_OWNED, covers},
     tool_pins,
     version::{Constraint, normalize_debian},
 };
@@ -29,6 +30,7 @@ use serde_json::{Value, json};
 use super::{ApiError, ApiResult, accepted, data};
 use crate::{
     AppState,
+    access::{self, Caller, Scope},
     db::{
         self,
         tools::{self as tdb, AptRepository, NewTool, Release, Tool},
@@ -663,15 +665,31 @@ struct ListQuery {
     observed: bool,
 }
 
-async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
+/// The node's Tools, for any caller that lists collections. What was observed of the node's packages needs the authority
+/// that [`scan`] needs, whoever reads it: without that, the evidence is left out and `observed` is refused.
+async fn list(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> ApiResult {
     let Query(q) = query?;
+    if q.observed {
+        crate::api::require_access(&state, &caller, &Scope::Hub).await?;
+        require_node(&q.node).await?;
+        let all = tdb::list_all(&q.node).await?;
+        return Ok(data(all.iter().map(view).collect::<Vec<_>>()));
+    }
     require_node(&q.node).await?;
-    let tools = if q.observed {
-        tdb::list_all(&q.node).await?
-    } else {
-        tdb::list(&q.node).await?
-    };
-    Ok(data(tools.iter().map(view).collect::<Vec<_>>()))
+    let mut tools: Vec<Value> = tdb::list(&q.node).await?.iter().map(view).collect();
+    let inventory = access::admit(&state, &caller, &Scope::Hub).await?;
+    if inventory.is_err() {
+        for tool in &mut tools {
+            if let Some(tool) = tool.as_object_mut() {
+                tool.remove("observation");
+            }
+        }
+    }
+    Ok(data(tools))
 }
 
 async fn show(Path(raw): Path<String>) -> ApiResult {
@@ -1824,7 +1842,11 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
         {
             tdb::set_display_name(id, Some(display_name)).await?;
         }
-        if let Some(mgr_updates) = node_state.tool_updates.get(&b.manager) {
+        if let Some(mgr_updates) = node_state
+            .tool_updates
+            .get(&b.manager)
+            .filter(|updates| covers(updates, &b.package, &version))
+        {
             let update = mgr_updates.get(&b.package);
             tdb::set_update_availability(
                 id,
