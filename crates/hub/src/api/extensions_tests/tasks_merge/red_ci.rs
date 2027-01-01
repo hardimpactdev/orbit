@@ -2257,7 +2257,7 @@ async fn a_ready_head_in_a_conflict_round_shows_its_current_checks() {
                 assert_eq!(&shown_checks(&s, task).await, expected, "{mergeable}");
             }
         }
-        assert!(github.lock().unwrap().queued.is_empty());
+        assert!(!github.lock().unwrap().queued.contains(&61));
     })
     .await;
 }

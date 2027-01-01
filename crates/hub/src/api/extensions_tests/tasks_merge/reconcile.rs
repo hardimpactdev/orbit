@@ -919,6 +919,15 @@ async fn a_reviewed_draft_without_ci_becomes_ready_and_merges_only_with_auto_mer
             reviewed_draft(&github, task).await;
             github.lock().unwrap().no_merge_queue = !queue;
             if !auto_merge {
+                let node = s.bus.agent().unwrap();
+                db::record_seal_key(SERVING_NODE, &node.seal_key(SERVING_NODE))
+                    .await
+                    .unwrap();
+                assert!(
+                    crate::presence::test_seen(SERVING_NODE, "0.1.0", Utc::now())
+                        .await
+                        .unwrap()
+                );
                 let (status, body) = patch_project(&s, json!({"auto_merge": "off"})).await;
                 assert_eq!(status, StatusCode::OK, "{body}");
             }
@@ -938,7 +947,9 @@ async fn a_reviewed_draft_without_ci_becomes_ready_and_merges_only_with_auto_mer
                 loop {
                     let (_, body) =
                         call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
-                    if body["data"]["status"] == "completed" {
+                    if body["data"]["status"] == "completed"
+                        && body["data"]["instance_id"].is_null()
+                    {
                         assert_eq!(body["data"]["merged_at"], Value::Null, "{body}");
                         break;
                     }

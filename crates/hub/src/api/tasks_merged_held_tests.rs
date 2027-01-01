@@ -101,7 +101,10 @@ async fn approved_and_ended(
         "{review}"
     );
     conn.finish(instance, &review, approval(commit)).await;
-    let shown = shown_until(s, task, |shown| shown["status"] == "completed").await;
+    let shown = shown_until(s, task, |shown| {
+        shown["status"] == "completed" && shown["instance_id"].is_null()
+    })
+    .await;
     assert_eq!(shown["attention"], Value::Null, "{shown}");
     assert_eq!(shown["instance_id"], Value::Null, "{shown}");
     assert!(

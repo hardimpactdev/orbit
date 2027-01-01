@@ -255,6 +255,15 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
         let s = state(&app).await;
         let project = create_project(&s).await;
         record_serving().await;
+        let node = s.bus.agent().unwrap();
+        db::record_seal_key(SERVING_NODE, &node.seal_key(SERVING_NODE))
+            .await
+            .unwrap();
+        assert!(
+            crate::presence::test_seen(SERVING_NODE, "0.1.0", Utc::now())
+                .await
+                .unwrap()
+        );
         enable_tasks(&s).await;
         store_app_with_secret(TEST_KEY, Some(SECRET)).await;
         let (task_off, _) = task(project, &format!("{BRANCH}-off"), SERVING_NODE).await;
@@ -282,7 +291,8 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
         loop {
             let (_, shown) =
                 call(&s, Method::GET, &format!("/api/v1/tasks/{task_off}"), None).await;
-            if shown["data"]["status"] == "completed" {
+            if shown["data"]["status"] == "completed" && shown["data"]["instance_id"].is_null() {
+                assert_eq!(shown["data"]["merged_at"], Value::Null, "{shown}");
                 break;
             }
             assert!(
@@ -1390,23 +1400,42 @@ async fn task_webhook_reactions_run_once_with_auto_merge_off() {
             .await
             .unwrap()
             .unwrap();
-        let (ready_task, _) = super::task(project, &format!("{BRANCH}-62"), SERVING_NODE).await;
-        publication(ready_task, 62, HEAD).await;
+        let (ready_task, _) = super::task(project, &format!("{BRANCH}-64"), BUILD_NODE).await;
+        publication(ready_task, 64, HEAD).await;
         github
             .lock()
             .unwrap()
             .pulls
-            .insert(62, pull_json(62, &format!("{BRANCH}-62")));
+            .insert(64, pull_json(64, &format!("{BRANCH}-64")));
         accepted(
             &s,
             "check_suite",
-            &completed_check("check_suite", 62, HEAD),
+            &completed_check("check_suite", 64, HEAD),
             "scheduled",
         )
         .await;
         crate::extensions::settle_background().await;
         assert_eq!(github.lock().unwrap().ci_reads, reads);
         assert_eq!(admission_refusal(&s, ready_task).await, Value::Null);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (_, shown) = call(
+                &s,
+                Method::GET,
+                &format!("/api/v1/tasks/{ready_task}"),
+                None,
+            )
+            .await;
+            if shown["data"]["status"] == "completed" && shown["data"]["instance_id"].is_null() {
+                assert_eq!(shown["data"]["merged_at"], Value::Null, "{shown}");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "auto_merge: off task never completed: {shown}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert!(operations("tasks.pr_merge").await.is_empty());
         assert!(github.lock().unwrap().queued.is_empty());
     })

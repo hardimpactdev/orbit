@@ -1990,10 +1990,13 @@ async fn orbit_queue_only_across_paths() {
         app.scope(async || {
             let orbit = Orbit::new(&app, &github, entry).await;
             for (name, change, code) in standing {
-                // Reactive single-task entries complete ready `auto_merge: off` PRs immediately instead of parking
-                // with `tasks.pr_merge.auto_merge_off`.
+                // Reactive entries complete ready `auto_merge: off` PRs immediately instead of parking with
+                // `tasks.pr_merge.auto_merge_off`.
                 if name == "auto_merge off"
-                    && matches!(entry, Entry::Published | Entry::Event | Entry::Sweep)
+                    && matches!(
+                        entry,
+                        Entry::Published | Entry::Event | Entry::Sweep | Entry::Dependency
+                    )
                 {
                     continue;
                 }
