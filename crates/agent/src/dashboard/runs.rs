@@ -32,7 +32,7 @@ use orbit_proto::{
 use uuid::Uuid;
 
 use super::{
-    Found, HOUR, Load, Probe, Prometheus, Run, SCRAPE, both,
+    Found, HOUR, Load, Prometheus, Run, SCRAPE, both,
     kinds::{Rank, first},
     number, one_of, quantile, runs, target_reasons,
 };
@@ -154,7 +154,7 @@ fn epoch() -> String {
 /// The query for the longest run of each schedule in hours that are `length` milliseconds long, in seconds.
 ///
 /// No run took longer than the bound of the bucket that the longest one is in, and none took longer than all of them together, which
-/// is exact for a single one. Beyond the last bound only that is known, so there the bucket gets a bound that no run reaches.
+/// is exact for a single one, also for one that took none. Beyond the last bound only that is known, so there the bucket gets a bound that no run reaches.
 ///
 /// What a histogram had as the hour began is taken off. One that was not there then began with zero, unless nothing was scraped then:
 /// so an hour like that has no number.
@@ -170,10 +170,11 @@ fn longest(query: &Query, length: i64) -> String {
             stood(&epoch, 0)
         )
     };
+    // How many there were tells a run that took no time from none.
+    let all = grown("schedule", "bucket", &["le=\"+Inf\"".into()]);
     format!(
-        "min by (schedule) (histogram_quantile(1, {} or label_replace({}, \"le\", \"1e+09\", \"\", \"\")) > 0 or label_replace({} > 0, \"of\", \"sum\", \"\", \"\")) and on () {}",
+        "min by (schedule) (histogram_quantile(1, {} or label_replace({all}, \"le\", \"1e+09\", \"\", \"\")) > 0 or label_replace({} and on (schedule) {all} > 0, \"of\", \"sum\", \"\", \"\")) and on () {}",
         grown("schedule, le", "bucket", &[]),
-        grown("schedule", "bucket", &["le=\"+Inf\"".into()]),
         grown("schedule", "sum", &[]),
         stood(&epoch, length)
     )
@@ -198,8 +199,10 @@ struct Scrapes {
     restored: bool,
     /// The epochs that a scrape shortly before the start of a window, or the end of one of its hours, has.
     epochs: BTreeMap<i64, BTreeSet<String>>,
-    /// The ends of the windows whose last hour has no scrape yet.
+    /// The ends of the windows that have a scrape within their last hour.
     begun: BTreeSet<i64>,
+    /// The ends of both windows.
+    windows: [i64; 2],
 }
 
 /// What was observed of a span.
@@ -214,9 +217,12 @@ impl Scrapes {
         let (clock, hours) = (&clock(query), hours(query));
         let windows = [query.current(), query.previous()];
         let expression = format!("sum by (epoch) ({})", stood(&epoch(), 0));
-        let last = windows.map(|window| {
-            let whole = Run::whole(window);
-            prometheus.probe(Probe::LastHour, clock, whole)
+        // One from just before the hour is near its end too, and says nothing of it.
+        let last = windows.iter().filter_map(|window| window.split(HOUR).pop());
+        let last = last.map(|hour| {
+            let length = (hour.end - hour.start).num_milliseconds();
+            let scrapes = format!("sum(count_over_time({}[{length}ms]))", epoch());
+            prometheus.range(scrapes, Run::moment(hour.end), Load::Light)
         });
         let ((found, newest, restored), epochs, last) = try_join!(
             prometheus.scrapes(clock),
@@ -229,18 +235,15 @@ impl Scrapes {
                 all.entry(at).or_default().insert(line.epoch.clone());
             }
         }
-        let scraped: HashMap<_, _> = last.into_iter().flatten().collect();
-        let begun = windows.iter().filter(|window| {
-            let end = window.end.timestamp_millis();
-            let last = scraped.get(&(Probe::LastHour, String::new(), end));
-            last.is_none_or(|scrapes| *scrapes < 2.0)
-        });
+        let begun = windows.iter().zip(last);
+        let begun = begun.filter(|(_, scrapes)| !scrapes.is_empty());
         Ok(Self {
-            begun: begun.map(|one| one.end.timestamp_millis()).collect(),
+            begun: begun.map(|(one, _)| one.end.timestamp_millis()).collect(),
             found,
             newest,
             restored,
             epochs: all,
+            windows: windows.map(|one| one.end.timestamp_millis()),
         })
     }
 
@@ -253,7 +256,9 @@ impl Scrapes {
             window.end.timestamp_millis(),
         );
         // Nothing is known of an hour before its first scrape. When none was missed, that one is not due yet.
-        let waits = missed.last().is_some_and(BTreeSet::is_empty) && self.begun.contains(&end);
+        let ends_a_window = self.windows.contains(&end);
+        let waits = ends_a_window && !self.begun.contains(&end);
+        let pending = waits && missed.last().is_some_and(BTreeSet::is_empty);
         let mut parts: Vec<(String, i64, i64)> = Vec::new();
         let mut before = None;
         for (&at, epochs) in self.epochs.range(start..=end) {
@@ -268,7 +273,7 @@ impl Scrapes {
         }
         parts.retain(|(_, first, last)| first < last && !(waits && hours.len() == 1));
         let mut reasons: BTreeSet<_> = missed.into_iter().flatten().collect();
-        if waits {
+        if pending {
             reasons.insert(Reason::Pending);
         }
         Seen { parts, reasons }

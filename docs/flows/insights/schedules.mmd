@@ -36,8 +36,9 @@ sequenceDiagram
       %%> - no run took longer than the bound of its bucket in the histogram, or than all runs of the hour together. So a run that is alone in its hour is exact, also beyond the last bound
       %%> - at most 4000 series each, 8 MiB for an answer and 10 seconds for everything
       A->>A: Take what each counter stood at as a span began from what it stood at as it ended, and compare the windows
-      %%> - within an epoch no counter goes back, so this is right over a missed scrape too. The number is then `incomplete` with `missed_scrapes`. An hour that begins or ends in a gap of more than five minutes has no number of its own
+      %%> - within an epoch no counter goes back, so a short gap costs no number. The number is then `incomplete` with `missed_scrapes`. When no scrape came for more than five minutes around the end of an hour, the hours beside it have no number, although a part of them was measured. Neither has the first hour of a new Metrics node
       %%> - a counter that was not there as the span began stood at zero, when something was scraped then. The number is `incomplete` with `absent`
+      %%> - without a scrape within the hour in progress its numbers are gaps: `pending`, or `missed_scrapes` when one was due
       %%> - after a restore each epoch counts for itself, and nothing compares
       %%> - counts compare when at least 95% of the hours of both windows are complete, and times only between complete windows
       opt One counter cannot be read

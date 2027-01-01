@@ -231,7 +231,7 @@ What was not measured is `null`, never `0`. `coverage` says how much of a span a
 
 | Reason | Meaning |
 | --- | --- |
-| `missed_scrapes` | Prometheus lacks a scrape of the counters. They go on meanwhile, so the number is there and right unless the gap is at the start or the end of the span. An hour that begins or ends in a gap of more than five minutes has no number of its own, and what was counted in it is still in the whole window. |
+| `missed_scrapes` | Prometheus lacks a scrape of the counters. They go on meanwhile, so a short gap costs no number. Counts are read where an hour ends: when no scrape came for more than five minutes around that, the hours beside it are `null` although a part of them was measured, and so is the first hour of a new Metrics node. |
 | `absent` | The counter was not there when the span began. The Hub adds it with the first count, so what is there is complete from then on. |
 | `no_events` | Nothing finished, so nothing took any time. |
 | `restored` | The Hub's database was restored, and the counters began again. What was counted between the last full hour and that moment is missing. |

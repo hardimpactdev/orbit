@@ -156,7 +156,7 @@ This caller reaches one Schedule that runs every minute in an Instance, and one 
 | `series` | `schedule_runs` in the groups `total` and `failed`, and `schedule_run_seconds` with the `longest` run. A caller that reaches no schedule with a counted run gets none. |
 | `schedules.found` | At most 20 schedules: those with most failures in the current window first, of these the one with the longest run, then the most frequent. |
 | `ref`, `target`, `place` | The schedule, what has it, and the name of that node or the slug of that Project. `path` is its own read, which needs Hub access and is `null` without it. |
-| `longest` | The seconds of the longest run. It is exact when the schedule ran once in the hour. Otherwise no run took longer: it is the upper step of the histogram that the run is in, or the time of all runs of that hour together when that is less. A run without a known start has no time, and one that ended in an hour without a number because of a gap is counted in the window and not in this. |
+| `longest` | The seconds of the longest run. It is exact when the schedule ran once in the hour, and `0` for a run that ended in the second in which it began. Otherwise no run took longer: it is the upper step of the histogram that the run is in, or the time of all runs of that hour together when that is less. A run without a known start has no time, and one that ended in an hour without a number is not in it. |
 | `change` | Counts compare when at least 95% of the hours of both windows are complete and the counter was there all the time. The longest runs compare only between two complete windows. Nothing compares across a restored database. |
 
 A deleted schedule is not listed. Its runs stay in the `series` of the `fleet`, so the list need not add up to them. The first 128 schedules that ran are counted apart. Later ones are in the `series` of the `fleet` only. See [Event counters](/concepts/metrics#event-counters) for which runs count.
@@ -167,7 +167,7 @@ What was not measured is `null`, never `0`. `coverage` says how much of a span a
 
 | Reason | Meaning |
 | --- | --- |
-| `missed_scrapes` | Prometheus lacks a scrape of the counters. They go on meanwhile, so the number is there and right unless the gap is at the start or the end of the span. An hour that begins or ends in a gap of more than five minutes has no number of its own, and what was counted in it is still in the whole window. |
+| `missed_scrapes` | Prometheus lacks a scrape of the counters. They go on meanwhile, so a short gap costs no number. Counts are read where an hour ends: when no scrape came for more than five minutes around that, the hours beside it are `null` although a part of them was measured, and so is the first hour of a new Metrics node. |
 | `absent` | The counter was not there when the span began. The Hub adds it with the first count, so what is there is complete from then on. |
 | `no_events` | Nothing finished, so nothing took any time. |
 | `restored` | The Hub's database was restored, and the counters began again. What was counted between the last full hour and that moment is missing. |

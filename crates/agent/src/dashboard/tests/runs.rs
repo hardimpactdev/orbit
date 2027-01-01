@@ -86,8 +86,11 @@ pub(super) fn evaluate(
     let inner = expression.strip_prefix("min by (schedule) (histogram_quantile(1, ")?;
     let (buckets, rest) = inner.split_once(" or label_replace(sum")?;
     let (all, rest) = rest.split_once(", \"le\", \"1e+09\", \"\", \"\")) > 0 or label_replace(")?;
-    let (sum, gate) = rest.split_once(" > 0, \"of\", \"sum\", \"\", \"\")) and on () ")?;
-    let (buckets, all, sum) = (grown(buckets), grown(&format!("sum{all}")), grown(sum));
+    let (sum, gate) = rest.split_once(", \"of\", \"sum\", \"\", \"\")) and on () ")?;
+    let (sum, evidence) = sum.split_once(" and on (schedule) ")?;
+    let all = format!("sum{all}");
+    assert_eq!(evidence, format!("{all} > 0"));
+    let (buckets, all, sum) = (grown(buckets), grown(&all), grown(sum));
     let p = parts(gate, "last_over_time(SERIES[Nms] offset Nms)").unwrap();
     let mut scraped = world.select(&p[0]).into_iter();
     if !scraped.any(|(_, one)| last(one, t - number(&p[2]), number(&p[1])).is_some()) {
@@ -104,8 +107,8 @@ pub(super) fn evaluate(
         }
     }
     for ((schedule, _), seconds) in sum {
-        if seconds > 0.0 {
-            let own = longest.entry(schedule).or_insert(seconds);
+        // Only those with a run have a bound.
+        if let Some(own) = longest.get_mut(&schedule) {
             *own = own.min(seconds);
         }
     }
@@ -798,7 +801,9 @@ async fn what_ran_is_the_same_from_a_real_prometheus() {
         activities(real),
         incomplete(real),
         ended(real),
-        young_schedules(real)
+        young_schedules(real),
+        same_second(real),
+        first_scrapes(real)
     );
 }
 
@@ -913,23 +918,85 @@ async fn a_failing_prometheus_leaves_what_ran_as_gaps() {
     assert!(queries.lock().unwrap().is_empty());
 }
 
-/// Until the first scrape of a new hour nothing is known about it. What was done before is in the window all the same.
-#[tokio::test]
-async fn what_ran_waits_for_the_first_scrape_of_an_hour() {
-    let source = Backend::StandIn.store(five().world()).await;
-    for (seconds, known) in [(5, false), (30, true)] {
-        let query = Query {
-            end: DateTime::from_timestamp(at("2026-12-30T10:00:00Z") + seconds, 0).unwrap(),
-            ..activity(None)
-        };
-        let reply = asked(&source, &query).await;
+/// Until a scrape within a new hour nothing is known about it, also when one just before it is near or the first one was missed. What
+/// was done before is in the window all the same. After a scrape, nothing done is zero.
+async fn first_scrapes(backend: Backend) {
+    let (before, first) = (at("2026-12-30T09:59:17Z"), at("2026-12-30T10:00:17Z"));
+    let (waits, lost) = ([Reason::Pending], [Reason::MissedScrapes]);
+    for (name, missed, seconds, known, why) in [
+        ("not due yet", 0, 5, false, &waits[..]),
+        ("scraped", 0, 30, true, &[]),
+        ("the first one was missed", first, 45, false, &lost),
+        ("the second one came", first, 90, true, &lost),
+        ("the one before was missed", before, 45, true, &lost),
+    ] {
+        let hub = four();
+        let world = World::new(START, |t| t == missed).one_epoch();
+        let world = hub.scraped(five().scraped(world));
+        let source = backend.store(world).await;
+        let end = DateTime::from_timestamp(at("2026-12-30T10:00:00Z") + seconds, 0).unwrap();
+        let why: BTreeSet<Reason> = why.iter().copied().collect();
+        let reply = asked(
+            &source,
+            &Query {
+                end,
+                ..activity(None)
+            },
+        )
+        .await;
+        for series in &reply.series[..2] {
+            let last = &series.buckets.last().unwrap().count;
+            assert_eq!(last.value, known.then_some(0.0), "{name}: {last:?}");
+            assert_eq!(last.reasons, why, "{name}");
+        }
         let total = &reply.series[0];
-        let last = &total.buckets.last().unwrap().count;
-        let waits = BTreeSet::from([Reason::Pending]);
-        assert_eq!(last.value, known.then_some(0.0), "{last:?}");
-        assert_eq!(last.reasons == waits, !known);
-        assert_eq!(total.current.value, Some(23.0));
-        assert_eq!(total.current.reasons == waits, !known);
-        assert!(total.change.is_some());
+        assert_eq!(total.current.value, Some(23.0), "{name}");
+        assert_eq!(total.current.reasons, why, "{name}");
+        let query = schedules(true, &[MINUTELY]);
+        let reply = asked(&source, &Query { end, ..query }).await;
+        for series in [&reply.series[0], &reply.series[2]] {
+            let last = &series.buckets.last().unwrap().count;
+            assert_eq!(last.value.is_some(), known, "{name}: {last:?}");
+            assert!(series.current.value.is_some(), "{name}");
+        }
     }
+}
+
+#[tokio::test]
+async fn what_ran_waits_for_a_scrape_within_the_hour() {
+    first_scrapes(Backend::StandIn).await;
+}
+
+/// A run that began and ended in the same second took no time, which is measured. An hour without a run has no longest one.
+async fn same_second(backend: Backend) {
+    let quick = Hub::known()
+        .ran(
+            at("2026-12-29T03:11:07Z"),
+            &DAILY.to_string(),
+            "succeeded",
+            2.0,
+        )
+        .ran(
+            at("2026-12-30T03:12:09Z"),
+            &DAILY.to_string(),
+            "succeeded",
+            0.0,
+        );
+    let source = backend.store(quick.world()).await;
+    let reply = asked(&source, &schedules(true, &[DAILY])).await;
+    let longest = &reply.series[2];
+    let none = (None, Coverage::Gap, vec![Reason::NoEvents]);
+    let zero = (Some(0.0), Coverage::Complete, vec![]);
+    assert_eq!(bucket(longest, "2026-12-30T03:00:00Z"), zero);
+    assert_eq!(bucket(longest, "2026-12-30T04:00:00Z"), none);
+    assert_eq!(longest.current.value, Some(0.0));
+    let row = &runs(&reply).found[0].longest;
+    let both = [&row.previous, &row.current].map(|count| count.value);
+    assert_eq!(both, [Some(2.0), Some(0.0)]);
+    assert_eq!(row.change.unwrap().difference, -2.0);
+}
+
+#[tokio::test]
+async fn a_run_within_one_second_took_no_time() {
+    same_second(Backend::StandIn).await;
 }

@@ -53169,7 +53169,7 @@
           },
           "p50": {
             "$ref": "#/components/schemas/InsightsCompared",
-            "description": "The median of its seconds. Null only when nothing was measured."
+            "description": "The median of its seconds."
           },
           "p95": {
             "$ref": "#/components/schemas/InsightsCompared",
@@ -53437,7 +53437,7 @@
           },
           "longest": {
             "$ref": "#/components/schemas/InsightsCompared",
-            "description": "The seconds of its longest run. Null only when nothing was measured."
+            "description": "The seconds of its longest run."
           }
         }
       },
