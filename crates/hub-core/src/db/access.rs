@@ -327,6 +327,81 @@ pub async fn schedules(consumer: NodeId, fleet: bool) -> Result<Vec<Scheduled>> 
     schedules.collect()
 }
 
+/// A database server that is measured, for whoever may read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseServer {
+    pub id: i64,
+    pub slug: String,
+    pub driver: String,
+    pub node: uuid::Uuid,
+    pub node_name: String,
+    pub since: DateTime<Utc>,
+}
+
+/// A database on a [`DatabaseServer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServedDatabase {
+    pub id: i64,
+    pub slug: String,
+    pub server: i64,
+    pub since: DateTime<Utc>,
+}
+
+/// The database servers that node `consumer` may read, with every database on them: all of the `fleet`, or else those on itself and on
+/// the nodes that it has a grant to. One that is being made or removed is not measured.
+pub async fn database_servers(
+    consumer: NodeId,
+    fleet: bool,
+) -> Result<(Vec<DatabaseServer>, Vec<ServedDatabase>)> {
+    let servers = sql(
+        "SELECT s.id, s.slug, s.driver, n.id, n.name, s.created_at
+         FROM database_servers s JOIN nodes n ON n.id = s.node
+         WHERE s.status IN ('active', 'transferring')
+           AND (?2 OR s.node = ?1 OR s.node IN (SELECT serving FROM node_access WHERE consumer = ?1))
+         ORDER BY s.id",
+    )?
+    .bind(consumer.to_string())
+    .bind(fleet)
+    .select()
+    .await?;
+    let servers = servers.iter().map(|row| {
+        let node: String = row.try_get(3)?;
+        let node = uuid::Uuid::parse_str(&node)
+            .map_err(|_| laravel::Error::msg("the identity of a node is unreadable"))?;
+        Ok(DatabaseServer {
+            id: row.try_get(0)?,
+            slug: row.try_get(1)?,
+            driver: row.try_get(2)?,
+            node,
+            node_name: row.try_get(4)?,
+            since: super::time(row, 5)?,
+        })
+    });
+    let databases = sql(
+        "SELECT d.id, d.slug, d.server_id, d.created_at
+         FROM database_connections d JOIN database_servers s ON s.id = d.server_id
+         WHERE d.status = 'active' AND s.status IN ('active', 'transferring')
+           AND (?2 OR s.node = ?1 OR s.node IN (SELECT serving FROM node_access WHERE consumer = ?1))
+         ORDER BY d.id",
+    )?
+    .bind(consumer.to_string())
+    .bind(fleet)
+    .select()
+    .await?;
+    let databases = databases.iter().map(|row| {
+        Ok(ServedDatabase {
+            id: row.try_get(0)?,
+            slug: row.try_get(1)?,
+            server: row.try_get(2)?,
+            since: super::time(row, 3)?,
+        })
+    });
+    Ok((
+        servers.collect::<Result<_>>()?,
+        databases.collect::<Result<_>>()?,
+    ))
+}
+
 /// [`holds_grant`] for the nodes called `consumer` and `serving` now.
 pub async fn has_grant(consumer: &str, serving: &str) -> Result<bool> {
     match (

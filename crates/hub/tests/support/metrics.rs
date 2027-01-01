@@ -35,6 +35,8 @@ use crate::{
     private_https::serve_https_with_certificate_pending,
 };
 
+#[path = "metrics_databases.rs"]
+mod databases;
 #[path = "metrics_processes.rs"]
 mod processes;
 #[path = "metrics_routes.rs"]
@@ -4580,9 +4582,11 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
     let state = state(&app).await;
     let agent = state.bus.agent().unwrap();
 
+    // A Node that converges keeps its Docker exporter. Orbit asks whether it runs, and changes nothing.
     let before_hook = agent.runs().len();
     orbit_hub_core::extensions::node_converged(EXPORTER).await;
-    assert_eq!(agent.runs().len(), before_hook);
+    let asked: Vec<_> = agent.runs().drain(before_hook..).map(|r| r.kind).collect();
+    assert_eq!(asked, [rpc::kind::DOCKER_PROCESS_STATE]);
     app.get(METRICS_STATUS)
         .await
         .assert_json_path("data.exporters.0.enabled", true)
@@ -6925,4 +6929,68 @@ async fn an_exporter_replaces_an_older_prometheus_after_the_switch_of_another(ap
 #[laravel::test(app = working_node)]
 async fn an_exporter_makes_a_failed_prometheus_again_after_the_switch_of_another(app: Application) {
     an_upgrade_of_prometheus_waits_for_a_switch(app, Upgraded::ByExporter, true).await;
+}
+
+/// The `node_exporter` that Orbit runs in Docker shows what the agent of its node measures. One from before that is brought up to date when
+/// its node converges or somebody asks for it again, and one that is up to date is left alone.
+#[laravel::test(app = testing_docker_exporter_update)]
+async fn a_docker_exporter_reads_what_the_agent_measures(app: Application) {
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, EXPORTER_IP).await;
+    let put = || {
+        app.request(Method::PUT, EXPORTERS)
+            .json(json!({"mode": "docker"}))
+    };
+    settled(&app, &accepted(&put().await), "metrics.exporter_enable").await;
+    let owner = db::processes::Owner::Node(EXPORTER.into());
+    let all = db::processes::list_processes(&owner, None, 10)
+        .await
+        .unwrap();
+    let exporter = all
+        .into_iter()
+        .find(|p| p.name.starts_with("metrics-node-exporter-"));
+    let exporter = exporter.unwrap();
+    let folder = "--collector.textfile.directory=/rootfs/var/lib/prometheus/node-exporter";
+    let command = exporter.spec["startup"]["command"].as_array().unwrap();
+    assert!(command.iter().any(|argument| argument == folder));
+    let mut former = exporter.spec.clone();
+    let command = former["startup"]["command"].as_array_mut().unwrap();
+    command.retain(|argument| argument != folder);
+    let agent = state(&app).await.bus.agent().unwrap().clone();
+    let updates = || {
+        let runs = agent.runs().into_iter();
+        runs.filter(|run| run.kind == action::PROCESS_UPDATE)
+            .count()
+    };
+    for (at, converges) in [true, false].into_iter().enumerate() {
+        db::processes::set_spec(exporter.id, &former, Utc::now())
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            if converges {
+                orbit_hub_core::extensions::node_converged(EXPORTER).await;
+            } else {
+                settled(&app, &accepted(&put().await), "metrics.exporter_enable").await;
+            }
+            let now = db::processes::get_process(exporter.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(now.spec, exporter.spec, "converges: {converges}");
+            assert_eq!(updates(), at + 1, "converges: {converges}");
+        }
+    }
+}
+
+fn testing_docker_exporter_update() -> Application {
+    crate::app::testing_mcp_with(|state| {
+        let agent = Agent::new(move |kind, _| match kind {
+            action::PROCESS_CREATE => Ok(json!({"state": "running"})),
+            action::PROCESS_UPDATE => Ok(json!({"outcome": "applied", "state": "running"})),
+            rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
+            rpc::kind::DOCKER_AVAILABLE => Ok(json!(true)),
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
 }

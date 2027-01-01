@@ -63,6 +63,7 @@ const NODE: Scope = Scope::Node {
 const EARLIER: Uuid = Uuid::from_u128(0xe1);
 const LATER: Uuid = Uuid::from_u128(0xe2);
 
+mod databases;
 mod kinds;
 mod machines;
 mod processes;
@@ -140,7 +141,18 @@ impl World {
             }
             let own_labels: Vec<_> = rest.trim_end_matches('}').split(',').collect();
             labels.iter().all(|(label, pattern)| match pattern {
-                None => own_labels.contains(label),
+                // An empty value is that of a label that is not there.
+                None => match label.strip_suffix("=\"\"") {
+                    Some(name) => {
+                        let (name, is) = match name.strip_suffix('!') {
+                            Some(name) => (name, true),
+                            None => (name, false),
+                        };
+                        let name = format!("{name}=");
+                        own_labels.iter().any(|own| own.starts_with(&name)) == is
+                    }
+                    None => own_labels.contains(label),
+                },
                 Some((pattern, is)) => {
                     let found = own_labels.iter().any(|own| {
                         let value = own.strip_prefix(label).and_then(|v| v.strip_prefix('='));
@@ -486,6 +498,9 @@ fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64
         return found;
     }
     if let Some(found) = routes::evaluate(world, expression, t) {
+        return found;
+    }
+    if let Some(found) = databases::evaluate(world, expression, t) {
         return found;
     }
     machines::evaluate(world, expression, t)

@@ -183,6 +183,10 @@ pub struct NodeState {
     /// [`crate::action::REMOTE_CONTROL_TERMINAL_CONVERGE`] order the node last applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_control_terminal_digest: Option<String>,
+    /// How large the databases on this node are, by the Hub's ID of each: what its servers last said. `None` from an agent that does
+    /// not measure them, and before it did so the first time. An observation only, never converge evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_sizes: Option<BTreeMap<i64, crate::database_servers::Size>>,
     /// A macOS node's sealed VM templates: the names of the stopped VMPal VMs that are not Orbit's ephemeral clones,
     /// sorted. Linux nodes and older macOS agents report none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -549,6 +553,7 @@ mod tests {
             remote_control_terminal: None,
             remote_control_terminal_digest: None,
             vm_templates: Vec::new(),
+            database_sizes: None,
             running_vm_templates: Vec::new(),
             vm_template_clis: None,
             lan_addresses: Vec::new(),

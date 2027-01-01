@@ -29,6 +29,7 @@ use orbit_proto::{
 use serde::{Deserialize, de::DeserializeOwned, de::IgnoredAny};
 use tokio::{sync::Semaphore, time::Instant};
 
+pub mod databases;
 mod kinds;
 mod machines;
 pub mod processes;
@@ -171,6 +172,8 @@ impl Counter {
             | Metric::CommandSeconds
             | Metric::ScheduleRuns
             | Metric::ScheduleRunSeconds
+            | Metric::DatabaseConnections
+            | Metric::SlowQueries
             | Metric::ProcessRestarts
             | Metric::ProcessCpu
             | Metric::ProcessMemory

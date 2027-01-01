@@ -2,18 +2,32 @@
 title: "database:list"
 sidebarTitle: "database:list"
 openapi: "/openapi.json GET /api/v1/database-connections"
-description: "List managed database connections ordered by slug with optional server filter and cursor pagination."
+description: "List the managed database connections that you reach with their sizes, ordered by slug, with optional server filter and cursor pagination."
 ---
 
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Scope**: With Hub access all databases. Any other caller gets those whose server is on its own node or on a node it has a grant to. This is decided before the page is cut, so nothing tells of the others.
 - **Query parameters**:
-  - `server`: optional database server slug to filter by.
+  - `server`: optional slug of a database server that you reach.
   - `limit`: optional page size (1 to 200, default 50).
   - `cursor`: optional opaque pagination cursor from `meta.next_cursor`.
-- **Execution**: Reads database connection records from SQLite ordered by `slug`, along with each row's hosting `server`, `node`, `port`, recorded `users`, `users_count`, and `has_password`. Makes no node contact and starts no Operation.
-- **Redaction**: Stored database and user passwords are never returned.
+- **Execution**: Reads database connection records from SQLite ordered by `slug`, along with each row's hosting `server`, `node`, `port`, `users_count`, and `has_password`. Makes no node contact and starts no Operation.
+- **Size**: `size` has the `bytes` of the database on the disk of its server and the time `observed_at` at which the server said so. The `orbit-agent` of the machine reads it once an hour, and a new database within a minute or two. PostgreSQL gives the size of the database itself, and MySQL that of the files of its tables. Test databases of a pool are not in it.
+- **Redaction**: No row names a login or has a password. [`database:show`](/api/database/show) and [`database:user:list`](/api/database/user-list) name the logins of one database.
+
+## Unknown sizes
+
+A size that is not known is `null` with a `reason`, and never `0`. When a later reading fails, the last size stays with its own `observed_at`.
+
+| `size.reason` | Meaning |
+| --- | --- |
+| `pending` | The server was not asked yet, or does not run. |
+| `not_told` | Valkey does not tell how much of its memory belongs to one database. |
+| `unavailable` | The agent of the machine is older than this, or did not report since the Hub started. |
+
+[`insights:databases`](/api/insights/databases) reads the connections and slow queries of the servers over time.
 
 ## Flow
 
@@ -21,7 +35,8 @@ description: "List managed database connections ordered by slug with optional se
 
 <Accordion title="Changes from Orbit">
 - Uses plain `orbit-hub` naming.
-- Added the optional `server` filter (`404 not_found` if unknown), cursor pagination (`limit`, `cursor`, `422 validation.failed`), an explicit refusal branch, and the built response fields (`server`, `node`, `port`, `users`, `users_count`, `has_password`).
+- Added the optional `server` filter (`404 not_found` if unknown), cursor pagination (`limit`, `cursor`, `422 validation.failed`), an explicit refusal branch, and the built response fields (`server`, `node`, `port`, `users_count`, `has_password`, `size`), without the names of its logins.
+- Lists only the databases that the caller reaches.
 </Accordion>
 
 ## Error codes
@@ -29,6 +44,6 @@ description: "List managed database connections ordered by slug with optional se
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
-| `404` | `not_found` | The requested `server` filter slug does not exist. |
+| `404` | `not_found` | The `server` filter names no server that the caller reaches. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `limit` is outside 1 to 200 or `cursor` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

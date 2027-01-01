@@ -3,7 +3,7 @@ import { request, type Body, type Request } from "../lib/api";
 import { container, holds, image, login, superuser, volume, type Driver } from "../lib/databases";
 import { protect } from "../lib/diagnostics";
 import { record, section } from "../lib/evidence";
-import { exec, script, settle } from "../lib/incus";
+import { exec, script, settle, until } from "../lib/incus";
 import { environment, instances, records } from "../lib/instances";
 
 const node = "dev";
@@ -348,6 +348,39 @@ test(
         await run("DELETE", `${servers}/${slug}`, undefined, { kind: "database_server.destroy", node, seconds: 120 });
       }
 
+      // The agent reads the sizes by itself within a minute or two, and leaves every server running as it is.
+      async function measured() {
+        const runs = () => engines.map(([slug]) => exec(w, node, ["docker", "inspect", "-f", "{{.Id}} {{.State.StartedAt}}", container(slug)]));
+        const before = runs();
+        const sizes = () => Object.fromEntries(ok("GET", databases).data.map((d: any) => [d.slug, d.size]));
+        await until("the sizes of the databases", 150, () => ["proof-app", "proof-my-app"].every((slug) => sizes()[slug].reason === null));
+        const { "proof-app": pg, "proof-my-app": my, "proof-vk-app": vk } = sizes();
+        expect(pg.bytes).toBeGreaterThan(1_000_000);
+        expect(my.bytes).toBeGreaterThan(0);
+        for (const { observed_at } of [pg, my]) expect(Date.parse(observed_at)).not.toBeNaN();
+        if (vk) expect(vk).toEqual({ bytes: null, observed_at: null, reason: "not_told" });
+        // A server that Orbit creates can tell its slow queries.
+        expect(superuser(w, "proof-pg", "SHOW shared_preload_libraries; SELECT extname FROM pg_extension WHERE extname LIKE 'pg_stat%';")).toBe("pg_stat_statements\npg_stat_statements");
+        expect(runs()).toEqual(before);
+        // The list says how large a database is and how many users it has, and names no login.
+        for (const row of ok("GET", databases).data) for (const hidden of ["username", "users", "password"]) expect(row).not.toHaveProperty(hidden);
+      }
+
+      // Only a person restarts a server. It gets a new container on the same data, and the others keep running.
+      async function restarted() {
+        const runs = (slug: string) => exec(w, node, ["docker", "inspect", "-f", "{{.Id}} {{.State.StartedAt}}", container(slug)]);
+        const others = () => ["proof-my", "proof-vk"].map(runs);
+        refuse([[404, "not_found", "POST", servers + "/none/restart"]], others);
+        const [before, kept] = [runs("proof-pg"), others()];
+        const done = await run("POST", servers + "/proof-pg/restart", undefined, { kind: "database_server.restart", node, seconds: 180 });
+        expect(done.result).toMatchObject({ restarted: true, changed: true });
+        expect(runs("proof-pg")).not.toBe(before);
+        expect(others()).toEqual(kept);
+        expect(server("proof-pg")).toMatchObject({ status: "active" });
+        expect(query("proof-app", "SELECT count(*) AS n FROM proof_items").rows).toEqual([{ n: "2" }]);
+        expect(superuser(w, "proof-pg", "SHOW shared_preload_libraries;")).toBe("pg_stat_statements");
+      }
+
       async function gone() {
         // Whatever the Hub keeps of a password, it does not keep it in the open.
         const stored = records(w, "SELECT password FROM database_connections");
@@ -366,7 +399,7 @@ test(
         outcomes.push({ id: "destroyed", lane: "D", status: "succeeded", code: "volumes_kept" });
       }
 
-      for (const part of [nothingYet, serve, postgres, imports, registered, mysql, owner, valkey, pool, keptVolume, gone]) await section(observations, part.name, part);
+      for (const part of [nothingYet, serve, postgres, imports, registered, mysql, owner, valkey, pool, keptVolume, measured, restarted, gone]) await section(observations, part.name, part);
     }),
   900000,
 );

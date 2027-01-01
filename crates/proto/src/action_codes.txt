@@ -281,6 +281,7 @@ database.server_command_failed
 database.server_container_missing
 database.server_container_not_owned
 database.server_login_failed
+database.server_not_restarted
 database.server_running
 database.server_transfer_archive_mismatch
 database.server_transfer_destination_exists
@@ -305,6 +306,7 @@ database.write_outcome_unknown
 database.write_required
 database_server.create
 database_server.destroy
+database_server.restart
 database_server.transfer_export
 database_server.transfer_import
 database_server.transfer_restore
@@ -800,6 +802,7 @@ metrics.cadvisor_converge
 metrics.cadvisor_not_ready
 metrics.cadvisor_remove
 metrics.dashboard
+metrics.databases
 metrics.docker_answers
 metrics.exporter_action_failed
 metrics.exporter_converge
@@ -857,6 +860,7 @@ orbit.container.kind
 orbit.database.binds
 orbit.database.driver
 orbit.database.init
+orbit.database.restart
 orbit.database.restore
 orbit.database.server
 orbit.managed

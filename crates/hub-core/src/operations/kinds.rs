@@ -106,6 +106,8 @@ pub mod databases {
     pub const DESTROY: &str = "database.destroy";
     pub const USER_CREATE: &str = "database_user.create";
     pub const SERVER_DESTROY: &str = "database_server.destroy";
+    /// `database:server:restart`: a person restarts a server. Orbit starts none by itself.
+    pub const SERVER_RESTART: &str = "database_server.restart";
     /// `database:server:transfer`: moves a server and its data volume to another database node. It holds the server
     /// and every Instance attached to it (its input's `server_id` and `instance_ids`) while it runs.
     pub const SERVER_TRANSFER: &str = "database_server.transfer";
@@ -120,6 +122,7 @@ pub mod databases {
     pub const SERVER_FENCED: &[&str] = &[
         SERVER_CREATE,
         SERVER_DESTROY,
+        SERVER_RESTART,
         SERVER_TRANSFER,
         CREATE,
         REGISTER,

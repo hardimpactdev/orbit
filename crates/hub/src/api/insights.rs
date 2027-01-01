@@ -42,6 +42,7 @@ use crate::{
 };
 
 pub(crate) mod ci;
+pub(crate) mod databases;
 mod processes;
 mod pull_requests;
 pub(crate) mod routes;
@@ -63,6 +64,7 @@ pub(crate) fn routes(route: &mut Api<'_>) {
         pull_requests,
     );
     route.get("insights:ci", "/insights/ci", ci::show);
+    route.get("insights:databases", "/insights/databases", databases::show);
 }
 
 #[derive(Deserialize)]
@@ -656,8 +658,9 @@ fn metrics_state(reply: &Result<Reply, Gap>) -> SourceState {
 
 /// Whether `one` has a value, and whether that is all of it.
 fn number(one: &Count) -> (bool, bool) {
-    // That nothing finished, so that nothing took any time, is all there is to know.
-    let nothing = one.reasons.iter().eq([&Reason::NoEvents]);
+    // That nothing finished, so that nothing took any time, is all there is to know. So is that a server does not tell it.
+    let all = [Reason::NoEvents, Reason::NotTold];
+    let nothing = all.iter().any(|only| one.reasons.iter().eq([only]));
     let whole = one.coverage == Coverage::Complete || nothing;
     (one.value.is_some() || nothing, whole)
 }

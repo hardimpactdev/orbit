@@ -360,6 +360,9 @@ pub fn serve(
                     .map_err(|error| {
                         laravel::Error::msg(format!("firewall confirmation: {error:#}"))
                     })?;
+                orbit_hub_databases::measured::register(&state, &mut ready)
+                    .await
+                    .map_err(|error| laravel::Error::msg(format!("database servers: {error:#}")))?;
                 orbit_hub_core::process_states::register(&state, &mut ready)
                     .await
                     .map_err(|error| laravel::Error::msg(format!("Process states: {error:#}")))?;
@@ -779,6 +782,7 @@ pub(crate) fn answer_over_bus(state: &AppState, egress: orbit_hub_core::egress::
     crate::managed::answer_nodes(state);
     orbit_hub_core::node_requests::answer_instance_inventory(state);
     orbit_hub_core::node_requests::answer_firewall_confirmation(state);
+    orbit_hub_databases::measured::answer_nodes(state);
     orbit_hub_core::process_states::answer_nodes(state);
     crate::objects::answer_nodes(state, |api, node, request| {
         Box::pin(crate::github::credentials::answer(api, node, request))
