@@ -1344,6 +1344,129 @@ async fn candidate(
     Ok(Some(ready))
 }
 
+enum BotDraft {
+    /// Promoted to Ready on GitHub with the verified CI already read for this head.
+    Promoted(Box<(PullRequest, Ci)>),
+    /// A recorded refusal kept the draft out; preserve it instead of overwriting with `not_ready`.
+    Refused,
+    /// Waiting on mergeability, approval, non-redraft hold, or unsettled checks.
+    Pending,
+}
+
+/// Self-heals an unmanaged, App-authored draft pull request whose latest GitHub draft transition belongs to Orbit's
+/// App bot (or was opened as a draft and never converted to draft by a person). Re-verifies approval, holds,
+/// mergeability, CI eligibility, and bot draft origin under the task lock before marking Ready on GitHub.
+async fn promote_bot_draft(
+    host: &Arc<dyn Host>,
+    reviews: &dyn TaskReviews,
+    repository: &Repository,
+    task: i64,
+    pull: &PullRequest,
+    head: &Commit,
+) -> HostResult<BotDraft> {
+    if pull.mergeable != Some(true) {
+        return Ok(BotDraft::Pending);
+    }
+    let group = crate::tasks::find(task).await?;
+    if group.ended_at.is_some()
+        || group.merged_at.is_some()
+        || super::blocked(&group)
+        || crate::tasks::status_of(&group)? != crate::model::TaskStatus::WaitingForReview
+        || crate::workflow::interactive_editing(task).await?
+        || group.hold().is_some()
+        || !reviews.approved(task, head).await?
+        || !matches!(
+            ownership(host, reviews, repository, task, pull, head).await?,
+            Owned::Yes
+        )
+    {
+        return Ok(BotDraft::Pending);
+    }
+    let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
+    orbit::policy_read(reviews, repository, task).await?;
+    if ci.failure().is_none()
+        && reviews.admission_refusal(task).await?.as_deref() == Some(super::repairs::MAIN_RED)
+        && super::repairs::waiting(task, repository, &pull.base.name).await?
+    {
+        return Ok(BotDraft::Refused);
+    }
+    let hosted = super::needs_hosted_ci(task).await?;
+    let repository_id = pull.base.repo.as_ref().map(|repo| repo.id);
+    if hosted
+        && ci.green
+        && let Err(refusal) = super::verify_hosted(task, repository, repository_id, &ci).await
+    {
+        if RECORDED.contains(&refusal.code) {
+            refuse(reviews, task, refusal.code).await?;
+            return Ok(BotDraft::Refused);
+        }
+        return Err(refusal);
+    }
+    if !ci.settled() && (hosted || !ci.no_checks()) {
+        return Ok(BotDraft::Pending);
+    }
+    let _lock = host.lock(TASKS, &task.to_string()).await?;
+    if crate::workflow::draft(task)
+        .await?
+        .is_some_and(|d| !d.ready)
+    {
+        return Ok(BotDraft::Pending);
+    }
+    let group = crate::tasks::find(task).await?;
+    if group.ended_at.is_some()
+        || group.merged_at.is_some()
+        || super::blocked(&group)
+        || crate::tasks::status_of(&group)? != crate::model::TaskStatus::WaitingForReview
+        || crate::workflow::interactive_editing(task).await?
+        || group.hold().is_some()
+        || !reviews.approved(task, head).await?
+    {
+        return Ok(BotDraft::Pending);
+    }
+    let live = repository.pull(pull.number).await?;
+    if live.state != "open"
+        || live.merged
+        || !live.draft
+        || live.head != pull.head
+        || live.base.name != pull.base.name
+        || live.node_id != pull.node_id
+        || live.mergeable != Some(true)
+        || !matches!(
+            ownership(host, reviews, repository, task, &live, head).await?,
+            Owned::Yes
+        )
+        || !repository.bot_owned_draft(&live).await?
+    {
+        return Ok(BotDraft::Pending);
+    }
+    let gate = if orbit::protects(&**host, repository).await? {
+        match orbit::target(&**host, repository, &live).await {
+            Ok(()) => CiGate::Orbit,
+            Err(refusal) if RECORDED.contains(&refusal.code) => {
+                refuse(reviews, task, refusal.code).await?;
+                return Ok(BotDraft::Refused);
+            }
+            Err(refusal) => return Err(refusal),
+        }
+    } else if hosted {
+        CiGate::Required
+    } else {
+        CiGate::AllowNoChecks
+    };
+    if let Err(refusal) = eligible_with(reviews, task, repository, &live, Ok(Some(&ci)), gate).await
+    {
+        if RECORDED.contains(&refusal.code) {
+            refuse(reviews, task, refusal.code).await?;
+            return Ok(BotDraft::Refused);
+        }
+        return Err(refusal);
+    }
+    let ready = super::change_draft(repository, &live, super::DraftState::Ready).await?;
+    crate::workflow::mark_ready_if_present(task, head).await?;
+    crate::publish::record_ready(task, chrono::Utc::now()).await?;
+    Ok(BotDraft::Promoted(Box::new((ready, ci))))
+}
+
 /// Carries the task's approval and publication to `head`, which someone pushed to the task's own pull request, once the
 /// Hub proved from Git objects that it only updates the published head from the target branch. The proof runs without the
 /// task lock; everything it rests on is checked again with it.
@@ -1726,14 +1849,21 @@ async fn reconcile_task(
         && red_ci_recovery
             .as_ref()
             .is_some_and(|r| r.head == head && r.allows_draft);
-    let redrafted = managed.is_none() && pull.draft && !red_ci_draft;
+    let bot_draft = if managed.is_none() && pull.draft && !red_ci_draft {
+        repository.bot_owned_draft(&pull).await?
+    } else {
+        false
+    };
+    let redrafted = managed.is_none() && pull.draft && !red_ci_draft && !bot_draft;
     let mergeable = pull.mergeable.filter(|_| !redrafted);
     let conflict = reviews
         .conflict_event(Arc::clone(host), task, number, mergeable)
         .await;
     // Neither a draft nor a head in a conflict round gets as far as the CI read below, whether or not it conflicts again.
     // A managed draft either had its checks read as a candidate or hands its confirmed conflict off without CI.
-    if !ci_read && managed.is_none() && (pull.draft || !matches!(conflict, Ok(ConflictCheck::None)))
+    if !ci_read
+        && managed.is_none()
+        && ((pull.draft && !bot_draft) || !matches!(conflict, Ok(ConflictCheck::None)))
     {
         undecided_ci(repository, number, &pull.base.name, &head).await?;
     }
@@ -1757,7 +1887,43 @@ async fn reconcile_task(
         return Ok(false);
     }
 
-    let ci = if pull.draft {
+    let (pull, promoted_ci) = if bot_draft {
+        match Box::pin(promote_bot_draft(
+            host, &**reviews, repository, task, &pull, &head,
+        ))
+        .await
+        {
+            Err(unread) if unread.code == orbit::UNREAD => {
+                return Box::pin(policy_unread(
+                    host, reviews, repository, task, &pull, unread,
+                ))
+                .await;
+            }
+            Ok(BotDraft::Promoted(promoted)) => {
+                let (ready, ci) = *promoted;
+                (ready, Some(ci))
+            }
+            Ok(BotDraft::Refused) => return Ok(false),
+            Ok(BotDraft::Pending) => (pull, None),
+            Err(error) => return Err(error),
+        }
+    } else {
+        (pull, None)
+    };
+    if !auto_merge_on && !pull.draft && crate::merged::can_auto_complete_ready(task).await? {
+        reviews.set_admission_refusal(task, None).await?;
+        return crate::merged::schedule_ready_if_open(task).await;
+    }
+
+    let ci = if let Some(ci) = promoted_ci {
+        record_ci(project, number, &head, &ci).await?;
+        if let Some(failed) = ci.failure() {
+            state::record_first_ci(task, project, number, &head, FirstCi::Failed(&failed)).await?;
+        } else if ci.green {
+            state::record_first_ci(task, project, number, &head, FirstCi::Passed).await?;
+        }
+        Some(ci)
+    } else if pull.draft {
         None
     } else {
         let ci = match Ci::read(repository, &pull.base.name, head.clone()).await {

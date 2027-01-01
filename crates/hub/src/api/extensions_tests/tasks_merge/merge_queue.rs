@@ -2782,3 +2782,215 @@ async fn orbit_a_manual_attempt_ends_the_unread_policy_while_checks_run() {
         .await;
     }
 }
+
+/// An unmanaged App-authored draft whose latest GitHub draft transition came from Orbit's own App bot
+/// (for example a pre-existing manual task whose draft marker was stripped, even with a stale `redrafted` hold
+/// already recorded) self-heals to Ready on periodic reconciliation and enters the merge queue.
+/// With `auto_merge: off`, a self-healed bot draft immediately completes and destroys its task instance.
+#[tokio::test]
+async fn bot_owned_unmanaged_draft_self_heals_on_reconcile_and_admits_or_completes() {
+    for (auto_merge, opened_directly) in [(true, false), (false, true)] {
+        let github = MockGitHub::default();
+        let app = merge_app(Arc::clone(&github));
+        app.scope(async || {
+            let s = state(&app).await;
+            let task = published(&s, &github).await;
+            if !auto_merge {
+                assert_eq!(
+                    patch_project(&s, json!({"auto_merge": "off"})).await.0,
+                    StatusCode::OK
+                );
+            }
+            // Simulate a stranded task with no managed draft row, stale `redrafted` hold, and `not_ready` refusal.
+            db::sql(
+                "UPDATE tasks
+                 SET merge_hold = 'redrafted',
+                     merge_hold_head = ?2,
+                     merge_hold_at = strftime('%Y-%m-%dT%H:%M:%fZ'),
+                     admission_refusal = 'tasks.pr_merge.not_ready'
+                 WHERE id = ?1",
+            )
+            .unwrap()
+            .bind(task)
+            .bind(HEAD)
+            .statement()
+            .await
+            .unwrap();
+            {
+                let mut gh = github.lock().unwrap();
+                gh.no_merge_queue = false;
+                let pull = gh.pulls.get_mut(&61).unwrap();
+                pull["draft"] = json!(true);
+                pull["mergeable"] = json!(true);
+                if opened_directly {
+                    gh.opened_as_draft.insert(61);
+                } else {
+                    gh.draft_events.insert(
+                        61,
+                        vec![json!({
+                            "__typename": "ConvertToDraftEvent",
+                            "actor": {"__typename": "Bot", "databaseId": 18}
+                        })],
+                    );
+                }
+            }
+
+            if auto_merge {
+                assert_eq!(
+                    tick_operation(&app, task).await.status,
+                    db::Status::Succeeded
+                );
+            } else {
+                tick().await;
+            }
+            crate::extensions::settle_background().await;
+
+            assert_eq!(github.lock().unwrap().ready_calls, 1);
+            assert_eq!(github.lock().unwrap().pulls[&61]["draft"], json!(false));
+            let hold: Option<String> = db::sql("SELECT merge_hold FROM tasks WHERE id = ?1")
+                .unwrap()
+                .bind(task)
+                .scalar()
+                .await
+                .unwrap()
+                .flatten();
+            assert_eq!(hold, None);
+            let pr_ready: Option<String> =
+                db::sql("SELECT pr_ready_at FROM task_publications WHERE task_id = ?1")
+                    .unwrap()
+                    .bind(task)
+                    .scalar()
+                    .await
+                    .unwrap()
+                    .flatten();
+            assert!(pr_ready.is_some());
+
+            if auto_merge {
+                assert_eq!(enqueues(&github), [61]);
+                assert_eq!(admission_refusal(&s, task).await, Value::Null);
+            } else {
+                assert!(enqueues(&github).is_empty());
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let (_, shown) =
+                        call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+                    if shown["data"]["status"] == "completed"
+                        && shown["data"]["instance_id"].is_null()
+                    {
+                        assert_eq!(shown["data"]["merged_at"], Value::Null, "{shown}");
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "auto_merge: off self-healed bot draft never completed: {shown}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        })
+        .await;
+    }
+}
+
+/// Self-heal never overrides a human or other-bot redraft, and never promotes a bot draft whose head is unapproved,
+/// has red CI, is unmergeable/unknown, or has an active dequeue hold.
+#[tokio::test]
+async fn bot_owned_draft_self_heal_respects_human_redrafts_and_all_gates() {
+    #[derive(Clone, Copy, Debug)]
+    enum Guard {
+        HumanRedraft,
+        OtherBotRedraft,
+        UnapprovedHead,
+        RedCi,
+        Conflicted,
+        UnknownMergeable,
+        ManualDequeueHold,
+    }
+    for guard in [
+        Guard::HumanRedraft,
+        Guard::OtherBotRedraft,
+        Guard::UnapprovedHead,
+        Guard::RedCi,
+        Guard::Conflicted,
+        Guard::UnknownMergeable,
+        Guard::ManualDequeueHold,
+    ] {
+        let github = MockGitHub::default();
+        let app = merge_app(Arc::clone(&github));
+        app.scope(async || {
+            let s = state(&app).await;
+            let task = published(&s, &github).await;
+            {
+                let mut gh = github.lock().unwrap();
+                gh.no_merge_queue = false;
+                let pull = gh.pulls.get_mut(&61).unwrap();
+                pull["draft"] = json!(true);
+                pull["mergeable"] = match guard {
+                    Guard::Conflicted => json!(false),
+                    Guard::UnknownMergeable => Value::Null,
+                    _ => json!(true),
+                };
+                if matches!(guard, Guard::RedCi) {
+                    gh.failing_ci = true;
+                }
+                let actor = match guard {
+                    Guard::HumanRedraft => json!({"__typename": "User"}),
+                    Guard::OtherBotRedraft => json!({"__typename": "Bot", "databaseId": 999}),
+                    _ => json!({"__typename": "Bot", "databaseId": 18}),
+                };
+                gh.draft_events.insert(
+                    61,
+                    vec![json!({"__typename": "ConvertToDraftEvent", "actor": actor})],
+                );
+            }
+            if matches!(guard, Guard::UnapprovedHead) {
+                db::sql("DELETE FROM task_handoffs WHERE task_id = ?1")
+                    .unwrap()
+                    .bind(task)
+                    .statement()
+                    .await
+                    .unwrap();
+            }
+            if matches!(guard, Guard::ManualDequeueHold) {
+                db::sql(
+                    "INSERT INTO task_pull_state (project_id, pull_request, dequeued_sha, dequeued_reason)
+                     SELECT project_id, 61, ?2, 'MANUAL' FROM tasks WHERE id = ?1",
+                )
+                .unwrap()
+                .bind(task)
+                .bind(HEAD)
+                .statement()
+                .await
+                .unwrap();
+            }
+
+            tick().await;
+            crate::extensions::settle_background().await;
+
+            no_writes(&github);
+            assert_eq!(
+                github.lock().unwrap().pulls[&61]["draft"],
+                json!(true),
+                "{guard:?}"
+            );
+            let hold: Option<String> = db::sql("SELECT merge_hold FROM tasks WHERE id = ?1")
+                .unwrap()
+                .bind(task)
+                .scalar()
+                .await
+                .unwrap()
+                .flatten();
+            if matches!(guard, Guard::HumanRedraft | Guard::OtherBotRedraft) {
+                assert_eq!(hold.as_deref(), Some("redrafted"), "{guard:?}");
+                assert_eq!(
+                    admission_refusal(&s, task).await,
+                    json!("tasks.pr_merge.not_ready"),
+                    "{guard:?}"
+                );
+            } else {
+                assert_ne!(hold.as_deref(), Some("redrafted"), "{guard:?}");
+            }
+        })
+        .await;
+    }
+}

@@ -4754,6 +4754,32 @@ pub(crate) async fn ready(task: i64, head: &Commit) -> HostResult<()> {
     store::save(task, &workflow).await
 }
 
+/// Marks any matching workflow draft ready and clears `preserve_pr_body` after a desynced bot draft is promoted on
+/// GitHub. No-op when the task has no workflow row or no unready managed draft for `head`.
+pub(crate) async fn mark_ready_if_present(task: i64, head: &Commit) -> HostResult<()> {
+    let Some(mut workflow) = store::workflow(task).await? else {
+        return Ok(());
+    };
+    let mut changed = false;
+    if let Some(draft) = workflow
+        .review
+        .draft
+        .as_mut()
+        .filter(|d| d.head == *head && !d.ready)
+    {
+        draft.ready = true;
+        changed = true;
+    }
+    if workflow.preserve_pr_body {
+        workflow.preserve_pr_body = false;
+        changed = true;
+    }
+    if changed {
+        store::save(task, &workflow).await?;
+    }
+    Ok(())
+}
+
 /// Caller holds the task lock. When an objective needs hosted CI, green counts only with `evidence`, the verified Actions
 /// results of this head. Red needs none: it starts a repair, never a promotion, and a later green is verified again.
 pub(crate) async fn observe_ci(
