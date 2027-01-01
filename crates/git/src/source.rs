@@ -49,10 +49,92 @@ pub fn source_files(
     paths
         .iter()
         .map(|name| {
-            let entry = read_entry(&system, &repository, revision, name)?;
+            let entry = read_entry(&system, &repository, revision, name, MAX_BLOB)?;
+            let content = match entry.as_ref().map(|entry| &entry.content) {
+                Some(Committed::File(bytes)) => Some(String::from_utf8_lossy(bytes).into_owned()),
+                Some(Committed::TooLarge) => {
+                    return Err(Failure::new(
+                        CODE,
+                        format!("{name} is larger than {MAX_BLOB} bytes"),
+                    ));
+                }
+                Some(Committed::Other) | None => None,
+            };
+            let entry = entry.map(|entry| SourceEntry {
+                mode: entry.mode,
+                object: entry.object,
+                content,
+            });
             Ok((name.clone(), entry))
         })
         .collect()
+}
+
+/// What a commit has at a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a caller has to decide on each one"
+)]
+pub enum Committed {
+    /// The bytes of a regular file.
+    File(Vec<u8>),
+    /// A regular file over the limit.
+    TooLarge,
+    /// A link, a folder or a submodule.
+    Other,
+}
+
+/// Reads the entries `names` of the commit `revision` from a repository on the node, or from a work tree inside `guest`, with up
+/// to `limit` bytes of each file. What the work tree or its index has does not matter. `None` when the repository does not have
+/// the commit.
+///
+/// # Errors
+///
+/// Returns an error for invalid paths, a repository that cannot be read or a guest that does not run.
+pub fn committed_files(
+    system: &NodeSystem,
+    repository: &str,
+    guest: Option<&At>,
+    revision: &str,
+    names: &[&str],
+    limit: usize,
+) -> Result<Option<Vec<Option<Committed>>>, Failure> {
+    let repository = path(repository, "repository")?;
+    let revision = commit(revision)?;
+    if !names.iter().all(|name| is_tree_path(name)) {
+        return Err(invalid("committed files require relative tree paths"));
+    }
+    let system = system
+        .targeted(guest, None)?
+        .capped(limit)
+        .limit_stderr(4096);
+    let kind = if guest.is_some() {
+        Kind::WorkTree
+    } else {
+        Kind::Root
+    };
+    require_repository(&system, CODE, &repository, kind)?;
+    let probe = format!("{revision}^{{commit}}");
+    let held = system.git(
+        crate::LOCAL_SECONDS,
+        &repository,
+        &["cat-file", "-e", "--end-of-options", &probe],
+    )?;
+    if held.code != Some(0) {
+        return Ok(None);
+    }
+    let read = |name: &&str| {
+        let entry = read_entry(&system, &repository, revision, name, limit)?;
+        Ok(entry.map(|entry| entry.content))
+    };
+    names.iter().map(read).collect::<Result<_, _>>().map(Some)
+}
+
+struct Entry {
+    mode: String,
+    object: String,
+    content: Committed,
 }
 
 fn read_entry(
@@ -60,7 +142,8 @@ fn read_entry(
     repository: &Path,
     revision: &str,
     name: &str,
-) -> Result<Option<SourceEntry>, Failure> {
+    limit: usize,
+) -> Result<Option<Entry>, Failure> {
     let entry = system.text(
         CODE,
         repository,
@@ -90,22 +173,16 @@ fn read_entry(
     let object = commit(object)?;
     let content = if matches!(mode, "100644" | "100755") && kind == "blob" {
         let size = system.text(CODE, repository, &["cat-file", "-s", object])?;
-        if !size
-            .trim()
-            .parse::<usize>()
-            .is_ok_and(|size| size <= MAX_BLOB)
-        {
-            return Err(Failure::new(
-                CODE,
-                format!("{name} is larger than {MAX_BLOB} bytes"),
-            ));
+        let fits = |size: usize| size <= limit;
+        if size.trim().parse().is_ok_and(fits) {
+            Committed::File(system.bytes(CODE, repository, &["cat-file", "blob", object])?)
+        } else {
+            Committed::TooLarge
         }
-        let bytes = system.bytes(CODE, repository, &["cat-file", "blob", object])?;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
     } else {
-        None
+        Committed::Other
     };
-    Ok(Some(SourceEntry {
+    Ok(Some(Entry {
         mode: mode.into(),
         object: object.into(),
         content,

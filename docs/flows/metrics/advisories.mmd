@@ -39,17 +39,21 @@ sequenceDiagram
   end
   C->>H: The locked packages of a Project or an Instance
   opt A Project
-    alt GitHub's signed webhooks say that its repository is public
-      H->>H: Read the lockfiles at GitHub with the App
-      %%> Every supported name is asked for, whatever is there, and never with the ETag of an earlier answer
-    else Private, or not known to be public
-      H->>H: Have the node of its default Instance read the checkout
-      %%> Nobody outside the fleet hears of the Project, also when that fails
-      opt There is no default Instance
-        H--xC: 409 dependencies.checkout_required · source.github_app_required
+    H->>H: Have the node of its default Instance read the lockfiles that its checkout has committed
+    %%> - the node reads them from its own mirror of the repository, also while the Instance sleeps, and otherwise from the running Instance
+    %%> - what is only edited in the workspace does not count
+    opt No default Instance, another branch than the default one, or a commit that cannot be read
+      opt The last webhook did not say that the repository is private
+        H->>H: Ask GitHub for the repositories of the App on the account
+        %%> The requests are the same whichever of them is meant. A webhook that said `public` proves nothing: no other one may have come since
       end
-      opt The observation, and the checkout is not on the default branch
-        Note over H: dependencies.checkout_unusable<br/>The last observation stays
+      alt GitHub lists the repository as public now
+        H->>H: Read the lockfiles at GitHub with the App
+        %%> Every supported name is asked for, whatever is there, and never with the ETag of an earlier answer
+      else Any other
+        H--xC: 409 dependencies.checkout_required · dependencies.checkout_unusable · source.github_app_required
+        %%> - no request names the Project
+        %%> - the observation keeps the last one, which confirms nothing any more
       end
     end
   end

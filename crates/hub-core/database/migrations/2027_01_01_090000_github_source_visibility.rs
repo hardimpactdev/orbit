@@ -1,7 +1,6 @@
 use laravel::db::Transaction;
 
-/// Which GitHub repositories are public, as their signed webhooks told. One without a row is protected. Nothing is known at
-/// first, so a source counts as protected until GitHub sends the next webhook about it.
+/// Whether each GitHub repository is public, as its last signed webhook told. Nothing is known at first.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(
         "CREATE TABLE github_source_visibility (

@@ -927,6 +927,13 @@ impl Host for Fake {
         unreachable!("instance_dependencies")
     }
 
+    fn committed_dependencies<'a>(
+        &'a self,
+        instance: &'a InstanceFacts,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
+        unreachable!("committed_dependencies")
+    }
+
     /// No relay environment is current: `task:list` rows read Hub state without one.
     fn task_environment(&self, _id: i64) -> BoxFuture<'_, HostResult<Option<String>>> {
         Box::pin(async { Ok(None) })

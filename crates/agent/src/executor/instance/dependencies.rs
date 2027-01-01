@@ -9,7 +9,7 @@ use orbit_proto::{
     rpc::DependencyScan,
 };
 
-use super::{Context, WORKSPACE, container_name, project_of, release};
+use super::{Context, WORKSPACE, container_name, git_at, mirror, project_of, release};
 
 pub(in crate::executor) fn scan(ctx: &Context, call: DependencyScan) -> Result<Inventory, String> {
     let (project, name) = if call.production {
@@ -32,7 +32,22 @@ pub(in crate::executor) fn scan(ctx: &Context, call: DependencyScan) -> Result<I
     {
         return Err("instance.workspace_unavailable: the Instance workspace is missing".into());
     }
-    let mut inventory = orbit_agent::dependencies::scan(|file| {
+    if call.committed {
+        let head = orbit_agent::dependencies::head(|path| {
+            let path = format!("{WORKSPACE}/.git/{path}");
+            let path = FilePath::new(&project, &name, &path).ok()?;
+            let mut bytes = LockfileBuffer::default();
+            client.get_file(path, &mut bytes, deadline).ok()??;
+            Some(bytes.bytes)
+        })
+        .ok_or("dependencies.checkout_unusable: the checkout does not tell its commit")?;
+        // The node's own mirror has every commit that came through Orbit, also while the Instance sleeps. The guest has the rest.
+        let mirror = mirror(&ctx.roles, call.instance_id);
+        let guest = git_at(&project, &name)?;
+        let repositories = [(mirror.as_str(), None), (WORKSPACE, Some(&guest))];
+        return orbit_agent::dependencies::committed(&repositories, head, deadline);
+    }
+    orbit_agent::dependencies::scan(|file| {
         let path = format!("{WORKSPACE}/{}", file.name());
         let path = FilePath::new(&project, &name, &path).map_err(|error| error.to_string())?;
         let mut bytes = LockfileBuffer::default();
@@ -49,18 +64,7 @@ pub(in crate::executor) fn scan(ctx: &Context, call: DependencyScan) -> Result<I
                 file.name()
             )
         })
-    })?;
-    // A release has no Git folder of its own.
-    if !call.production {
-        inventory.head = orbit_agent::dependencies::head(|path| {
-            let path = format!("{WORKSPACE}/.git/{path}");
-            let path = FilePath::new(&project, &name, &path).ok()?;
-            let mut bytes = LockfileBuffer::default();
-            client.get_file(path, &mut bytes, deadline).ok()??;
-            Some(bytes.bytes)
-        });
-    }
-    Ok(inventory)
+    })
 }
 
 #[derive(Default)]

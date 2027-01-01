@@ -21,7 +21,7 @@ use zip::ZipArchive;
 use super::version::Version;
 
 /// A file in another form is no catalog, and the feed is read again.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 /// The largest record so far has 1.2 MB.
 const MAX_RECORD: u64 = 16 * 1024 * 1024;
 /// The records of all of npm have 0.4 GB.
@@ -50,7 +50,8 @@ pub(super) struct Header {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Record {
     id: String,
-    ranges: Vec<Vec<Event>>,
+    /// `None` for a range that is not one of versions, such as of commits. It can hold a version all the same.
+    ranges: Vec<Option<Vec<Event>>>,
     versions: Vec<String>,
 }
 
@@ -90,6 +91,7 @@ struct Identity {
 #[derive(Deserialize)]
 struct Range {
     r#type: String,
+    #[serde(default)]
     events: Vec<serde_json::Value>,
 }
 
@@ -197,9 +199,11 @@ pub(super) fn import(ecosystem: Ecosystem, archive: File, origin: Origin) -> io:
             let ranges = affected
                 .ranges
                 .into_iter()
-                .filter(|range| range.r#type != "GIT")
-                .map(|range| range.events.into_iter().map(serde_json::from_value))
-                .map(Iterator::collect)
+                .map(|range| {
+                    let ordered = matches!(range.r#type.as_str(), "SEMVER" | "ECOSYSTEM");
+                    let events = range.events.into_iter().map(serde_json::from_value);
+                    ordered.then(|| events.collect()).transpose()
+                })
                 .collect::<Result<_, _>>()?;
             databases.insert(database(&advisory.id));
             packages
@@ -323,7 +327,7 @@ fn judge(
     // The newest first.
     let mut fixes: Vec<_> = records
         .iter()
-        .flat_map(|record| record.ranges.iter().flatten())
+        .flat_map(|record| record.ranges.iter().flatten().flatten())
         .filter_map(|event| match event {
             Event::Fixed(raw) => Some((Version::parse(ecosystem, raw)?, raw)),
             _ => None,
@@ -358,11 +362,13 @@ fn judge(
 
 impl Record {
     fn parse(&self, ecosystem: Ecosystem) -> Parsed<'_> {
-        let ranges = self.ranges.iter().map(|events| bounds(ecosystem, events));
+        let ranges = self.ranges.iter();
         let versions = self.versions.iter();
         Parsed {
             id: &self.id,
-            ranges: ranges.collect(),
+            ranges: ranges
+                .map(|events| bounds(ecosystem, events.as_ref()?))
+                .collect(),
             versions: versions
                 .filter_map(|raw| Version::parse(ecosystem, raw))
                 .collect(),

@@ -309,6 +309,7 @@ database_server.transfer_import
 database_server.transfer_restore
 database_server.transfer_retire
 database_user.create
+dependencies.checkout_unusable
 dependencies.inventory_too_large
 dependencies.lockfile_invalid
 dependencies.lockfile_unreadable

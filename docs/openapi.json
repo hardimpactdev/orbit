@@ -4530,7 +4530,7 @@
         "tags": [
           "Projects"
         ],
-        "description": "Scans the root lockfiles and matches locked versions in the public advisories that the Metrics node has downloaded. For a repository that GitHub's webhooks say is public, the lockfiles come from the Project's default branch at one GitHub commit. For any other, they come from the checkout of the Project's default Instance, and GitHub is not asked. No package name or version leaves the fleet. Includes development and transitive packages.",
+        "description": "Scans the root lockfiles and matches locked versions in the public advisories that the Metrics node has downloaded. The lockfiles are those committed in the Project's default Instance while that is on the default branch. Otherwise they come from the head of the default branch at GitHub, but only for a repository that GitHub lists as public at that moment. For any other source the read is refused, and no request names it. No package name or version leaves the fleet. Includes development and transitive packages.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -4554,7 +4554,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Tasks extension is off (extension.disabled) or the Project has no default Instance and either no GitHub App source (source.github_app_required) or a repository that is not known to be public (dependencies.checkout_required), or its default Instance has no readable workspace (instance.workspace_unavailable).",
+            "description": "The Tasks extension is off (extension.disabled) or the repository is not public and the Project has no default Instance (dependencies.checkout_required, or source.github_app_required without an App source), or that is not on the default branch or its commit cannot be read (dependencies.checkout_unusable), or it has no readable workspace (instance.workspace_unavailable).",
             "content": {
               "application/json": {
                 "schema": {

@@ -72,7 +72,7 @@ async fn observe_source(
     project: &ProjectFacts,
     repository: &str,
 ) -> HostResult<()> {
-    let (source, inventory) = dependencies::default_branch(host, project, repository).await?;
+    let (source, inventory) = dependencies::default_branch(host, project).await?;
     let matches = dependencies::advisory_matches(host, &inventory).await?;
     // What a missing or stale feed leaves out would end a finding that still holds, so the last observation stays.
     let evidence = matches.evidence().ok_or_else(|| {
@@ -98,12 +98,20 @@ async fn observe_source(
                 })
         })
         .collect();
-    let observation = Observation::new(&source, &inventory, &updates, &advisories, &evidence)?;
+    let observation = Observation::new(
+        repository,
+        &source,
+        &inventory,
+        &updates,
+        &advisories,
+        &evidence,
+    )?;
     host.commit_project_operation(KIND, project.id, Box::pin(observation.save(host, project)))
         .await
 }
 
 struct Observation<'a> {
+    repository: &'a str,
     source: &'a ProjectSource,
     inventory: String,
     updates: String,
@@ -113,6 +121,7 @@ struct Observation<'a> {
 
 impl<'a> Observation<'a> {
     fn new(
+        repository: &'a str,
         source: &'a ProjectSource,
         inventory: &Inventory,
         updates: &BTreeSet<Update>,
@@ -120,6 +129,7 @@ impl<'a> Observation<'a> {
         evidence: &Revisions,
     ) -> HostResult<Self> {
         Ok(Self {
+            repository,
             source,
             inventory: encode(inventory)?,
             updates: encode(updates)?,
@@ -158,7 +168,7 @@ impl<'a> Observation<'a> {
                         excluded.pending_updates, excluded.pending_advisories)",
             )?
             .bind(project.id)
-            .bind(&self.source.repository)
+            .bind(self.repository)
             .bind(&self.source.branch)
             .bind(&self.source.commit)
             .bind(&self.inventory)
@@ -173,7 +183,7 @@ impl<'a> Observation<'a> {
              AND (repository, branch, inventory, pending_updates, pending_advisories) = (?2, ?3, ?4, ?5, ?6)",
         )?
         .bind(project.id)
-        .bind(&self.source.repository)
+        .bind(self.repository)
         .bind(&self.source.branch)
         .bind(&self.inventory)
         .bind(&self.updates)

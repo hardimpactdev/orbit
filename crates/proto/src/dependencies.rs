@@ -2,7 +2,7 @@
 
 mod javascript;
 
-use std::{collections::BTreeSet, fmt};
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -55,11 +55,11 @@ impl Lockfile {
         }
     }
 
-    pub fn parse(self, bytes: &[u8]) -> Result<Locked, ScanError> {
+    pub fn parse(self, bytes: &[u8]) -> Result<Vec<Package>, ScanError> {
         if bytes.len() > MAX_LOCKFILE_BYTES {
             return Err(ScanError::too_large(self));
         }
-        let entries = match self {
+        let packages = match self {
             Self::Composer => composer(bytes),
             Self::NpmShrinkwrap | Self::Npm => javascript::npm(bytes),
             Self::Pnpm => javascript::pnpm(bytes),
@@ -71,31 +71,20 @@ impl Lockfile {
             file: self,
             reason: "is invalid or uses an unsupported format",
         })?;
-        let mut locked = Locked::default();
-        for Entry { package, public } in entries {
-            if !public {
-                locked.unverified.insert(package.clone());
-            }
-            locked.packages.push(package);
-        }
-        locked.packages.sort_unstable();
-        locked.packages.dedup();
-        Ok(locked)
+        Ok(distinct(packages))
     }
 }
 
-/// A locked package, and whether the lockfile proves that it comes from the public registry of its ecosystem.
-struct Entry {
-    package: Package,
-    public: bool,
-}
-
-/// What one lockfile locks.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Locked {
-    pub packages: Vec<Package>,
-    /// Those of [`Self::packages`] that may come from another registry ([`Inventory::unverified`]).
-    pub unverified: BTreeSet<Package>,
+/// `packages` in order, each once. One that only some of its sources verify is unverified.
+fn distinct(mut packages: Vec<Package>) -> Vec<Package> {
+    packages.sort_unstable();
+    packages.dedup_by(|next, kept| {
+        let same = (next.ecosystem, &next.name, &next.version)
+            == (kept.ecosystem, &kept.name, &kept.version);
+        kept.unverified |= same && next.unverified;
+        same
+    });
+    packages
 }
 
 /// Registry ecosystems understood by the advisory provider.
@@ -117,6 +106,10 @@ pub struct Package {
     pub ecosystem: Ecosystem,
     pub name: String,
     pub version: String,
+    /// Whether its lockfile does not prove that it is of the public registry of its ecosystem. Another registry can have another
+    /// package with the same name and version, so public knowledge says nothing about it ([`Inventory::is_public`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
 }
 
 /// A scan of the supported lockfiles at one checkout root.
@@ -124,12 +117,10 @@ pub struct Package {
 pub struct Inventory {
     pub lockfiles: Vec<String>,
     pub packages: Vec<Package>,
-    /// Those of [`Self::packages`] that no lockfile proves to be of the public registry of their ecosystem. Another registry can
-    /// have another package with the same name and version, so public knowledge says nothing about them. `None` from an agent
-    /// that does not tell them apart: then it holds for all.
+    /// Whether the scan marks the packages that it cannot verify. An older agent does not, so nothing of its scan is verified.
     #[serde(default)]
-    pub unverified: Option<BTreeSet<Package>>,
-    /// Where the checkout is, as far as its Git folder says so. Only an agent reads that.
+    pub registries: bool,
+    /// The commit whose files were read. `None` for the files of a workspace, which can differ from any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<Head>,
 }
@@ -144,28 +135,25 @@ pub struct Head {
 
 impl Inventory {
     /// Combines independent reads, with identical packages reported once in stable order.
-    pub fn from_lockfiles(files: impl IntoIterator<Item = (Lockfile, Locked)>) -> Self {
+    pub fn from_lockfiles(files: impl IntoIterator<Item = (Lockfile, Vec<Package>)>) -> Self {
         let mut lockfiles = Vec::new();
-        let mut packages = BTreeSet::new();
-        let mut unverified = BTreeSet::new();
-        for (file, locked) in files {
+        let mut packages = Vec::new();
+        for (file, parsed) in files {
             lockfiles.push(file.name().to_owned());
-            packages.extend(locked.packages);
-            unverified.extend(locked.unverified);
+            packages.extend(parsed);
         }
         lockfiles.sort_unstable();
         Self {
             lockfiles,
-            packages: packages.into_iter().collect(),
-            unverified: Some(unverified),
+            packages: distinct(packages),
+            registries: true,
             head: None,
         }
     }
 
     /// Whether `package`, one of [`Self::packages`], is proven to be of the public registry of its ecosystem.
     pub fn is_public(&self, package: &Package) -> bool {
-        let unverified = self.unverified.as_ref();
-        unverified.is_some_and(|unverified| !unverified.contains(package))
+        self.registries && !package.unverified
     }
 
     pub fn fits_reply(&self) -> bool {
@@ -230,21 +218,19 @@ const CARGO_PUBLIC: [&str; 2] = [
     "sparse+https://index.crates.io/",
 ];
 
-fn composer(bytes: &[u8]) -> Option<Vec<Entry>> {
+fn composer(bytes: &[u8]) -> Option<Vec<Package>> {
     let lock: Composer = serde_json::from_slice(bytes).ok()?;
     Some(
         lock.packages
             .into_iter()
             .chain(lock.dev)
-            .map(|p| Entry {
-                public: p
+            .map(|p| Package {
+                ecosystem: Ecosystem::Composer,
+                name: p.identity.name,
+                version: p.identity.version,
+                unverified: p
                     .notification_url
-                    .is_some_and(|url| COMPOSER_PUBLIC.contains(&url.as_str())),
-                package: Package {
-                    ecosystem: Ecosystem::Composer,
-                    name: p.identity.name,
-                    version: p.identity.version,
-                },
+                    .is_none_or(|url| !COMPOSER_PUBLIC.contains(&url.as_str())),
             })
             .collect(),
     )
@@ -266,7 +252,7 @@ struct CargoPackage {
     source: Option<String>,
 }
 
-fn cargo(bytes: &[u8]) -> Option<Vec<Entry>> {
+fn cargo(bytes: &[u8]) -> Option<Vec<Package>> {
     let lock: Cargo = toml::from_str(std::str::from_utf8(bytes).ok()?).ok()?;
     if !(1..=4).contains(&lock.version.unwrap_or(1))
         || (lock.version.is_none() && lock.root.is_none() && lock.package.is_empty())
@@ -281,15 +267,13 @@ fn cargo(bytes: &[u8]) -> Option<Vec<Entry>> {
                     source.starts_with("registry+") || source.starts_with("sparse+")
                 })
             })
-            .map(|p| Entry {
-                public: p
+            .map(|p| Package {
+                ecosystem: Ecosystem::Cargo,
+                name: p.identity.name,
+                version: p.identity.version,
+                unverified: p
                     .source
-                    .is_some_and(|source| CARGO_PUBLIC.contains(&source.as_str())),
-                package: Package {
-                    ecosystem: Ecosystem::Cargo,
-                    name: p.identity.name,
-                    version: p.identity.version,
-                },
+                    .is_none_or(|source| !CARGO_PUBLIC.contains(&source.as_str())),
             })
             .collect(),
     )

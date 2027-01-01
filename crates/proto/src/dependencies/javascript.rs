@@ -5,7 +5,7 @@ use serde::{
     de::{IgnoredAny, SeqAccess, Visitor},
 };
 
-use super::{Ecosystem, Entry, Package};
+use super::{Ecosystem, Package};
 
 mod bun_binary;
 
@@ -22,7 +22,8 @@ fn public(url: Option<&str>) -> bool {
     url.is_some_and(|url| PUBLIC.iter().any(|registry| url.starts_with(registry)))
 }
 
-fn package(name: &str, version: &str) -> Option<Package> {
+/// `public` says whether the lockfile proves the public registry.
+fn package(name: &str, version: &str, public: bool) -> Option<Package> {
     let version = version.strip_prefix('v').unwrap_or(version);
     if name.len() > 256 || version.len() > 256 {
         return None;
@@ -46,6 +47,7 @@ fn package(name: &str, version: &str) -> Option<Package> {
         ecosystem: Ecosystem::Npm,
         name: name.to_owned(),
         version: version.to_owned(),
+        unverified: !public,
     })
 }
 
@@ -91,29 +93,23 @@ impl NpmPackage {
         {
             return None;
         }
+        let public = public(self.resolved.as_deref());
         if let Some(alias) = version.strip_prefix("npm:") {
             let (name, version) = package_id(alias)?;
-            return package(name, version);
+            return package(name, version, public);
         }
-        package(self.name.as_deref().unwrap_or(name), version)
-    }
-
-    fn entry(&self, name: &str) -> Option<Entry> {
-        Some(Entry {
-            package: self.identity(name)?,
-            public: public(self.resolved.as_deref()),
-        })
+        package(self.name.as_deref().unwrap_or(name), version, public)
     }
 }
 
-pub(super) fn npm(bytes: &[u8]) -> Option<Vec<Entry>> {
+pub(super) fn npm(bytes: &[u8]) -> Option<Vec<Package>> {
     let lock: Npm = serde_json::from_slice(bytes).ok()?;
     match lock.lockfile_version {
         1 => {
             let mut queue: Vec<_> = lock.dependencies.unwrap_or_default().into_iter().collect();
             let mut packages = Vec::new();
             while let Some((name, entry)) = queue.pop() {
-                packages.extend(entry.package.entry(&name));
+                packages.extend(entry.package.identity(&name));
                 queue.extend(entry.dependencies);
             }
             Some(packages)
@@ -126,7 +122,7 @@ pub(super) fn npm(bytes: &[u8]) -> Option<Vec<Entry>> {
                         .rsplit_once("/node_modules/")
                         .map(|(_, name)| name)
                         .or_else(|| path.strip_prefix("node_modules/"))?;
-                    entry.entry(name)
+                    entry.identity(name)
                 })
                 .collect(),
         ),
@@ -167,7 +163,7 @@ struct PnpmResolution {
     directory: Option<String>,
 }
 
-pub(super) fn pnpm(bytes: &[u8]) -> Option<Vec<Entry>> {
+pub(super) fn pnpm(bytes: &[u8]) -> Option<Vec<Package>> {
     let lock: Pnpm = serde_yaml_ng::from_slice(bytes).ok()?;
     let version = match lock.lockfile_version {
         PnpmVersion::Text(s) => s.parse::<f64>().ok()?,
@@ -198,13 +194,13 @@ pub(super) fn pnpm(bytes: &[u8]) -> Option<Vec<Entry>> {
                     package_id(id)
                 };
                 if let Some((name, version)) = identity
-                    && let Some(package) = package(entry.name.as_deref().unwrap_or(name), version)
+                    && let Some(package) =
+                        package(entry.name.as_deref().unwrap_or(name), version, public)
                 {
-                    return Some(Entry { package, public });
+                    return Some(package);
                 }
                 resolution.integrity?;
-                let package = package(entry.name.as_deref()?, entry.version.as_deref()?)?;
-                Some(Entry { package, public })
+                package(entry.name.as_deref()?, entry.version.as_deref()?, public)
             })
             .collect(),
     )
@@ -248,7 +244,7 @@ impl<'de> Deserialize<'de> for BunPackage {
     }
 }
 
-pub(super) fn bun(bytes: &[u8]) -> Option<Vec<Entry>> {
+pub(super) fn bun(bytes: &[u8]) -> Option<Vec<Package>> {
     let lock: Bun =
         jsonc_parser::parse_to_serde_value(std::str::from_utf8(bytes).ok()?, &Default::default())
             .ok()?;
@@ -262,10 +258,7 @@ pub(super) fn bun(bytes: &[u8]) -> Option<Vec<Entry>> {
                 let (name, version) = package_id(&entry.0)?;
                 // Bun leaves the text empty for the public registry, and only for that.
                 let registry = entry.1.as_deref();
-                Some(Entry {
-                    package: package(name, version)?,
-                    public: registry == Some("") || public(registry),
-                })
+                package(name, version, registry == Some("") || public(registry))
             })
             .collect(),
     )

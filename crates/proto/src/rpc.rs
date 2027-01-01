@@ -148,11 +148,17 @@ pub enum OrderOutcomeReply {
 
 pub const CANCELLED: &str = "operation.cancelled";
 
-/// Reads the root lockfiles in an Instance's workspace (the live release for production).
+/// Reads the root lockfiles in an Instance's workspace (the live release for production), or those of the commit that a development
+/// checkout is at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependencyScan {
     pub instance_id: u64,
     pub production: bool,
+    /// Whether to read the commit, which local edits do not change. The answer then names it ([`Inventory::head`]).
+    ///
+    /// [`Inventory::head`]: crate::dependencies::Inventory::head
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub committed: bool,
 }
 
 impl Call for DependencyScan {

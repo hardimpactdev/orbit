@@ -15,6 +15,7 @@ pub(in crate::maintenance) fn package(ecosystem: Ecosystem, name: &str, version:
         ecosystem,
         name: name.to_owned(),
         version: version.to_owned(),
+        unverified: false,
     }
 }
 

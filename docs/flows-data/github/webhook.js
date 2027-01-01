@@ -34,6 +34,8 @@
       "    %%> Result:",
       "    %%> - returns `{ \"data\": { \"event\": \"ping\", \"handled\": \"pong\" } }`; a ping is not recorded as a delivery",
       "  else any other event",
+      "    Note over GW: Keep the visibility of each repository in the payload",
+      "    %%> - `private` is kept at once, and `public` only from news that are not older. Dependency reads ask GitHub nothing about a private one",
       "    Note over GW: Hold the delivery<br/>X-GitHub-Delivery · one handler per GUID",
       "    %%> What it does:",
       "    %%> - holds the delivery's GUID while it is handled, so a redelivery that arrives at the same time waits",

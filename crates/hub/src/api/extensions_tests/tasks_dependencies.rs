@@ -89,6 +89,8 @@ struct Sources {
     new_commit: AtomicBool,
     no_lockfiles: AtomicBool,
     scans: AtomicUsize,
+    /// What GitHub says of the repository when it lists those of the installation.
+    listed_private: AtomicBool,
     /// Everything GitHub was asked.
     requests: Mutex<Vec<Request>>,
 }
@@ -111,12 +113,34 @@ async fn mock_sources(fixtures: Arc<Sources>) -> (String, tokio::task::JoinHandl
         }))
         .route("/app/installations/5/access_tokens", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
             require_app(&headers);
+            if body.get("repositories").is_none() {
+                assert_eq!(body, json!({"permissions":{"metadata":"read"}}));
+                return Json(json!({
+                    "token":"ghs_listing_fixture", "permissions":{"metadata":"read"},
+                    "expires_at":(Utc::now() + TimeDelta::minutes(55)).to_rfc3339(),
+                }));
+            }
             assert_eq!(body["repositories"], json!(["probe-project"]));
             assert_eq!(body["permissions"], json!({"contents":"read"}));
             Json(json!({
                 "token":"ghs_contents_fixture", "permissions":{"contents":"read","metadata":"read"},
                 "expires_at":(Utc::now() + TimeDelta::minutes(55)).to_rfc3339(),
             }))
+        }))
+        .route("/app/installations", get(|headers: HeaderMap| async move {
+            require_app(&headers);
+            Json(json!([{
+                "id":5, "app_id":77, "account":{"login":"Acme","type":"Organization"},
+                "repository_selection":"all", "suspended_at":null,
+            }]))
+        }))
+        .route("/installation/repositories", get(|State(fixtures): State<Arc<Sources>>, headers: HeaderMap| async move {
+            assert_eq!(headers[header::AUTHORIZATION], "Bearer ghs_listing_fixture");
+            let private = fixtures.listed_private.load(Ordering::Relaxed);
+            Json(json!({"total_count":2, "repositories":[
+                {"full_name":"acme/other", "private":false, "visibility":"public"},
+                {"full_name":"Acme/Probe-Project", "private":private, "visibility":if private { "private" } else { "public" }},
+            ]}))
         }))
         .route("/repos/acme/probe-project", get(|headers: HeaderMap| async move {
             require_installation(&headers);
@@ -196,8 +220,14 @@ async fn tell_visibility(s: &TestState, private: bool) {
     assert_eq!(answer.status(), StatusCode::ACCEPTED, "{}", answer.text());
 }
 
-/// A `default` Instance of `project` on a node whose agent reads `inventory` in its checkout.
-async fn checkout(app: &laravel::Application, project: i64, inventory: Arc<Mutex<Value>>) -> i64 {
+/// A `default` Instance of `project` on a node. Its agent reads `committed` at the checkout's commit, and `edited` in the files
+/// of the workspace.
+async fn checkout(
+    app: &laravel::Application,
+    project: i64,
+    committed: Arc<Mutex<Value>>,
+    edited: Arc<Mutex<Value>>,
+) -> i64 {
     let now = Utc::now();
     db::insert_node(NODE, "10.44.0.42", &["app-dev".to_owned()], now)
         .await
@@ -206,9 +236,15 @@ async fn checkout(app: &laravel::Application, project: i64, inventory: Arc<Mutex
     db::record_seal_key(NODE, &agent.seal_key(NODE))
         .await
         .unwrap();
-    agent.answers_for(NODE, move |kind, _| {
-        (kind == <rpc::DependencyScan as rpc::Call>::KIND)
-            .then(|| Ok(inventory.lock().unwrap().clone()))
+    agent.answers_for(NODE, move |kind, params| {
+        (kind == <rpc::DependencyScan as rpc::Call>::KIND).then(|| {
+            let read = if params["committed"] == true {
+                &committed
+            } else {
+                &edited
+            };
+            Ok(read.lock().unwrap().clone())
+        })
     });
     crate::presence::test_heartbeat(NODE, now).await.unwrap();
     let instance = instances::NewInstance {
@@ -230,6 +266,7 @@ fn scanned(commit: &str, branch: &str) -> Value {
     json!({
         "lockfiles":["Cargo.lock"],
         "packages":[{"ecosystem":"cargo","name":"itoa","version":"1.0.15"}],
+        "registries":true,
         "unverified":[],
         "head":{"commit":commit,"branch":branch},
     })
@@ -469,10 +506,10 @@ async fn tasks_project_dependencies_without_the_app_come_from_the_checkout_in_th
         assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "source.github_app_required"));
 
         let inventory = Arc::new(Mutex::new(scanned(COMMIT, "main")));
-        let instance = checkout(&app, project, inventory).await;
+        checkout(&app, project, Arc::clone(&inventory), inventory).await;
         let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["data"]["source"], json!({"type":"instance","project_id":project,"instance_id":instance,"branch":"main"}));
+        assert_eq!(body["data"]["source"], json!({"type":"project","project_id":project,"branch":"main","commit":COMMIT}));
         assert_eq!(body["data"]["packages"], json!([
             {"ecosystem":"cargo","name":"itoa","version":"1.0.15","advisory_ids":["RUSTSEC-2000-0001"]}
         ]));
@@ -481,10 +518,13 @@ async fn tasks_project_dependencies_without_the_app_come_from_the_checkout_in_th
     server.abort();
 }
 
-/// The App could read it, but GitHub never said that it is public, or said that it is not.
+/// The App could read it, but it is not public.
 #[tokio::test]
 async fn tasks_dependencies_of_a_protected_source_come_from_the_checkout_in_the_fleet() {
-    let fixtures = Arc::<Sources>::default();
+    let fixtures = Arc::new(Sources {
+        listed_private: AtomicBool::new(true),
+        ..Default::default()
+    });
     let (api, server) = mock_sources(Arc::clone(&fixtures)).await;
     let feeds = Feeds::start().await;
     publish(&feeds, 0);
@@ -503,64 +543,227 @@ async fn tasks_dependencies_of_a_protected_source_come_from_the_checkout_in_the_
             db::sql("SELECT repository || ' ' || branch || ' ' || commit_sha || ' ' || pending_advisories FROM task_project_observations")
                 .unwrap().scalar::<String>().await.unwrap()
         };
-        let quiet = || assert!(fixtures.requests.lock().unwrap().is_empty(), "GitHub was asked");
-
-        // Without a checkout there is no answer, and nobody else is asked for one.
-        for told in [None, Some(true)] {
-            if let Some(private) = told {
-                tell_visibility(&s, private).await;
+        let asked = || std::mem::take(&mut *fixtures.requests.lock().unwrap());
+        let unnamed = |why: &str| {
+            for request in asked() {
+                let text = format!("{} {:?} {}", request.uri, request.headers, String::from_utf8_lossy(&request.body));
+                assert!(!text.to_lowercase().contains("probe-project"), "{why}: {text}");
             }
+        };
+        let refused = async |expected: &str| {
             let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
-            assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "dependencies.checkout_required"));
-            assert!(tool(&s, PROJECT_TOOL, json!({"project":"probe-project"})).await.1);
+            assert_eq!((status, code(&body)), (StatusCode::CONFLICT, expected));
+            let (body, is_error) = tool(&s, PROJECT_TOOL, json!({"project":"probe-project"})).await;
+            assert!(is_error);
+            assert_eq!(code(&body), expected);
             observe().await;
-            assert_eq!(observed().await, None);
-            quiet();
-        }
+        };
 
-        let inventory = Arc::new(Mutex::new(scanned(COMMIT, "main")));
-        let instance = checkout(&app, project, Arc::clone(&inventory)).await;
-        let (status, http) = call(&s, Method::GET, PROJECT_PATH, None).await;
-        assert_eq!(status, StatusCode::OK, "{http}");
-        assert_eq!(http["data"]["source"], json!({"type":"instance","project_id":project,"instance_id":instance,"branch":"main"}));
-        assert_eq!(http["data"]["packages"], json!([
-            {"ecosystem":"cargo","name":"itoa","version":"1.0.15","advisory_ids":["RUSTSEC-2000-0001"]}
-        ]));
-        assert_eq!(tool(&s, PROJECT_TOOL, json!({"project":"probe-project"})).await, (http, false));
-        observe().await;
+        // Without a checkout there is no answer, and no request names the Project: whether nobody told of it, a webhook from
+        // before it was privatized said that it is public, or one said that it is private.
+        refused("dependencies.checkout_required").await;
+        unnamed("nobody told");
+        tell_visibility(&s, false).await;
+        refused("dependencies.checkout_required").await;
+        unnamed("privatized without a webhook");
+        tell_visibility(&s, true).await;
+        refused("dependencies.checkout_required").await;
+        assert!(asked().is_empty(), "GitHub said already that it is private");
+        assert_eq!(observed().await, None);
+
+        // A local edit has one more dependency with an advisory, and lacks the one that is committed.
+        let committed = Arc::new(Mutex::new(scanned(COMMIT, "main")));
+        let mut edit = scanned(COMMIT, "main");
+        edit["packages"] = json!([{"ecosystem":"cargo","name":"collides","version":"1.0.0"}]);
+        let instance = checkout(&app, project, Arc::clone(&committed), Arc::new(Mutex::new(edit))).await;
+        let read = async |commit: &str| {
+            let (status, http) = call(&s, Method::GET, PROJECT_PATH, None).await;
+            assert_eq!(status, StatusCode::OK, "{http}");
+            assert_eq!(tool(&s, PROJECT_TOOL, json!({"project":"probe-project"})).await, (http.clone(), false));
+            assert_eq!(http["data"]["source"], json!({"type":"project","project_id":project,"branch":"main","commit":commit}));
+            http["data"]["packages"].clone()
+        };
+        let itoa = json!([{"ecosystem":"cargo","name":"itoa","version":"1.0.15","advisory_ids":["RUSTSEC-2000-0001"]}]);
+        // Also where GitHub would be asked without the checkout.
+        for private in [true, false] {
+            tell_visibility(&s, private).await;
+            fixtures.listed_private.store(private, Ordering::Relaxed);
+            assert_eq!(read(COMMIT).await, itoa);
+            observe().await;
+            assert!(asked().is_empty(), "the checkout is enough");
+        }
         let good = observed().await;
         let advisories = r#"[{"ecosystem":"cargo","name":"itoa","version":"1.0.15","id":"RUSTSEC-2000-0001"}]"#;
         assert_eq!(good, Some(format!("acme/probe-project main {COMMIT} {advisories}")));
-        quiet();
+        // The read of the Instance itself shows what is in its workspace.
+        let (_, workspace) = call(&s, Method::GET, &format!("/api/v1/instances/{instance}/dependencies"), None).await;
+        assert_eq!(workspace["data"]["packages"][0]["name"], "collides");
+        assert_eq!(workspace["data"]["source"]["type"], "instance");
 
         // A checkout that is elsewhere, or does not say where it is, proves nothing about the default branch.
-        for head in [json!({"commit":NEXT_COMMIT,"branch":"feature"}), Value::Null] {
+        fixtures.listed_private.store(true, Ordering::Relaxed);
+        for head in [json!({"commit":NEXT_COMMIT,"branch":"feature"}), json!({"commit":NEXT_COMMIT,"branch":null}), Value::Null] {
             let mut elsewhere = scanned(NEXT_COMMIT, "main");
             elsewhere["head"] = head;
             elsewhere["packages"] = json!([]);
-            *inventory.lock().unwrap() = elsewhere;
-            observe().await;
+            *committed.lock().unwrap() = elsewhere;
+            refused("dependencies.checkout_unusable").await;
             assert_eq!(observed().await, good);
-            quiet();
+            unnamed("the last webhook still says that it is public");
         }
+        // For a source that is public now, GitHub has the default branch.
+        fixtures.listed_private.store(false, Ordering::Relaxed);
+        let packages = read(COMMIT).await;
+        assert_eq!(packages.as_array().unwrap().len(), 2, "{packages}");
+        assert!(!asked().is_empty());
+
+        // A change counts once it is committed.
+        fixtures.listed_private.store(true, Ordering::Relaxed);
+        let mut next = scanned(NEXT_COMMIT, "main");
+        next["packages"] = json!([{"ecosystem":"cargo","name":"itoa","version":"1.0.16"}]);
+        *committed.lock().unwrap() = next;
+        observe().await;
+        assert_eq!(observed().await, Some(format!("acme/probe-project main {NEXT_COMMIT} []")));
+        assert!(asked().is_empty());
 
         // Maintenance stays what someone turned on.
-        *inventory.lock().unwrap() = scanned(NEXT_COMMIT, "main");
         assert_eq!(patch_project(&s, json!({"maintenance":"off"})).await.0, StatusCode::OK);
         let scans = agent_scans(&app).await;
         observe().await;
         assert_eq!(agent_scans(&app).await, scans);
+    }).await;
+    server.abort();
+}
 
-        // A public source is read at GitHub, and a protected one is not any more.
-        tell_visibility(&s, false).await;
-        let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["data"]["source"]["type"], "project");
-        assert!(!std::mem::take(&mut *fixtures.requests.lock().unwrap()).is_empty());
-        tell_visibility(&s, true).await;
-        let (_, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
-        assert_eq!(body["data"]["source"]["type"], "instance");
-        quiet();
+/// What someone edits in the default Instance is not what the recorded commit has.
+#[tokio::test]
+async fn tasks_maintenance_follows_the_commit_of_a_checkout_and_not_its_local_edits() {
+    let fixtures = Arc::new(Sources {
+        listed_private: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let (api, server) = mock_sources(Arc::clone(&fixtures)).await;
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub(&api));
+    app.scope(async || {
+        let s = state(&app).await;
+        enable_tasks(&s).await;
+        let project = create_project(&s).await;
+        store_app(&s, true).await;
+        assert_eq!(
+            patch_project(&s, json!({"maintenance":"on"})).await.0,
+            StatusCode::OK
+        );
+        let metrics = MetricsNode::place(&app, &s).await;
+        metrics.follow(&feeds).await;
+        let work = crate::extensions::registry()
+            .find("tasks")
+            .unwrap()
+            .scheduled_work();
+        let hour = async || {
+            for work in [&work[3], &work[4]] {
+                crate::extensions::schedule::tick("tasks", work)
+                    .await
+                    .unwrap();
+            }
+            crate::extensions::settle_background().await;
+        };
+        let rounds = async || {
+            db::sql("SELECT count(*) FROM task_maintenance_rounds")
+                .unwrap()
+                .scalar::<i64>()
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let clean = |commit: &str| {
+            let mut clean = scanned(commit, "main");
+            clean["packages"] = json!([{"ecosystem":"cargo","name":"ryu","version":"1.0.20"}]);
+            clean
+        };
+        // The commit is clean, and the workspace has a dependency with an advisory and a fix.
+        let committed = Arc::new(Mutex::new(clean(COMMIT)));
+        let edited = Arc::new(Mutex::new(scanned(COMMIT, "main")));
+        checkout(&app, project, Arc::clone(&committed), Arc::clone(&edited)).await;
+        hour().await;
+        assert_eq!(findings(project).await, (json!([]), json!([])));
+        assert_eq!(rounds().await, 0);
+
+        // Once that is committed it counts, and removing it in the workspace alone does not end it.
+        *committed.lock().unwrap() = scanned(NEXT_COMMIT, "main");
+        *edited.lock().unwrap() = clean(NEXT_COMMIT);
+        hour().await;
+        let (updates, advisories) = findings(project).await;
+        assert_eq!(
+            (&updates[0]["name"], &advisories[0]["name"]),
+            (&json!("itoa"), &json!("itoa"))
+        );
+        assert_eq!(rounds().await, 1);
+        let (_, tasks) = call(&s, Method::GET, "/api/v1/tasks", None).await;
+        assert!(
+            tasks["data"][0]["brief"]
+                .as_str()
+                .unwrap()
+                .contains(NEXT_COMMIT)
+        );
+        assert!(fixtures.requests.lock().unwrap().is_empty());
+    })
+    .await;
+    server.abort();
+}
+
+/// pnpm names no registry, so every package of its lockfile is unverified.
+#[tokio::test]
+async fn tasks_dependencies_keep_every_package_of_a_large_workspace_without_registries() {
+    const PACKAGES: usize = 8_000;
+    let mut lockfile = "lockfileVersion: '9.0'\npackages:\n".to_owned();
+    for index in 0..PACKAGES {
+        lockfile.push_str(&format!(
+            "  '@example/module-{index:04}@1.0.0':\n    resolution: {{integrity: sha512-fixture}}\n"
+        ));
+    }
+    let scan = {
+        let lockfile = lockfile.clone();
+        orbit_agent::dependencies::scan(|file| {
+            Ok((file == Lockfile::Pnpm).then(|| lockfile.clone().into_bytes()))
+        })
+    };
+    let inventory = serde_json::to_value(scan.expect("the agent answers")).unwrap();
+    let fixtures = Arc::new(Sources {
+        private: BTreeMap::from([("pnpm-lock.yaml", lockfile)]),
+        ..Default::default()
+    });
+    let (api, server) = mock_sources(fixtures).await;
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub(&api));
+    app.scope(async || {
+        let s = state(&app).await;
+        enable_tasks(&s).await;
+        let project = create_project(&s).await;
+        store_app(&s, false).await;
+        assert_eq!(patch_project(&s, json!({"maintenance":"on"})).await.0, StatusCode::OK);
+        let metrics = MetricsNode::place(&app, &s).await;
+        metrics.follow(&feeds).await;
+        let unknown = async |path: &str| {
+            let (status, body) = call(&s, Method::GET, path, None).await;
+            assert_eq!(status, StatusCode::OK, "{}", code(&body));
+            let packages = body["data"]["packages"].as_array().unwrap();
+            assert_eq!(packages.len(), PACKAGES);
+            assert_eq!(packages[7], json!({"ecosystem":"npm","name":"@example/module-0007","version":"1.0.0","advisory_ids":null}));
+            assert!(packages.iter().all(|package| package["advisory_ids"].is_null() && package.as_object().unwrap().len() == 4));
+        };
+        unknown(PROJECT_PATH).await;
+        crate::extensions::schedule::tick("tasks", &crate::extensions::registry().find("tasks").unwrap().scheduled_work()[3]).await.unwrap();
+        let stored = db::sql("SELECT inventory FROM task_project_observations WHERE evidence IS NOT NULL")
+            .unwrap().scalar::<String>().await.unwrap().expect("the observation is recorded");
+        let stored: Inventory = serde_json::from_str(&stored).unwrap();
+        assert_eq!(stored.packages.len(), PACKAGES);
+
+        let inventory = Arc::new(Mutex::new(inventory));
+        let instance = checkout(&app, project, Arc::clone(&inventory), inventory).await;
+        unknown(&format!("/api/v1/instances/{instance}/dependencies")).await;
     }).await;
     server.abort();
 }

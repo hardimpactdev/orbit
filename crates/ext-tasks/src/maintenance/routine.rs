@@ -282,6 +282,7 @@ mod tests {
             ecosystem,
             name: name.to_owned(),
             version: "1.0.0".to_owned(),
+            unverified: false,
         }
     }
 

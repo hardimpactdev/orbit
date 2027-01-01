@@ -1,6 +1,9 @@
 //! Shared workspace scan used by the agent's typed dependency RPC.
 
-use orbit_proto::dependencies::{Head, Inventory, Lockfile};
+use std::time::Instant;
+
+use orbit_git::{At, Committed, NodeSystem};
+use orbit_proto::dependencies::{Head, Inventory, Lockfile, MAX_LOCKFILE_BYTES};
 
 /// Where the checkout is whose Git folder `read` reads files of. `None` when that does not tell, as in a linked worktree.
 pub fn head(read: impl Fn(&str) -> Option<Vec<u8>>) -> Option<Head> {
@@ -34,6 +37,46 @@ pub fn head(read: impl Fn(&str) -> Option<Vec<u8>>) -> Option<Head> {
         commit: loose.or_else(packed)?,
         branch: Some(branch.to_owned()),
     })
+}
+
+/// Reads the lockfiles of the commit `head` from the first of `repositories` that has it: a path on the node, or a work tree in a
+/// guest. Edits that are not committed do not count, whether they change a lockfile, add one or remove one.
+pub fn committed(
+    repositories: &[(&str, Option<&At>)],
+    head: Head,
+    deadline: Instant,
+) -> Result<Inventory, String> {
+    let system = NodeSystem::new().until(deadline);
+    let names = Lockfile::ALL.map(Lockfile::name);
+    let read = |(path, guest): &(&str, Option<&At>)| {
+        let limit = MAX_LOCKFILE_BYTES;
+        orbit_git::committed_files(&system, path, *guest, &head.commit, &names, limit)
+            .ok()
+            .flatten()
+    };
+    let files = repositories.iter().find_map(read).ok_or(
+        "dependencies.checkout_unusable: neither the node nor the running Instance has the checkout's commit",
+    )?;
+    let mut files = Lockfile::ALL.into_iter().zip(files);
+    let mut inventory = scan(|file| {
+        let entry = files
+            .find(|(of, _)| *of == file)
+            .and_then(|(_, entry)| entry);
+        match entry {
+            None => Ok(None),
+            Some(Committed::File(bytes)) => Ok(Some(bytes)),
+            Some(Committed::TooLarge) => Err(format!(
+                "dependencies.lockfile_invalid: {} exceeds the lockfile size limit",
+                file.name()
+            )),
+            Some(Committed::Other) => Err(format!(
+                "dependencies.lockfile_invalid: {} is not a regular file",
+                file.name()
+            )),
+        }
+    })?;
+    inventory.head = Some(head);
+    Ok(inventory)
 }
 
 /// Reads and parses the supported files at the checkout root. The reader distinguishes absent
@@ -110,5 +153,108 @@ mod tests {
         ] {
             assert_eq!(at(&unknown), None, "{unknown:?}");
         }
+    }
+
+    fn git(at: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("/usr/bin/git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(at)
+            .args([
+                "-c",
+                "user.name=Orbit test",
+                "-c",
+                "user.email=orbit@example.test",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn cargo(name: &str) -> String {
+        format!(
+            "version = 4\n[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+        )
+    }
+
+    fn npm(name: &str) -> String {
+        format!(
+            r#"{{"lockfileVersion":3,"packages":{{"node_modules/{name}":{{"version":"1.0.0"}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn the_committed_lockfiles_are_read_whatever_the_workspace_has() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = std::fs::canonicalize(folder.path()).unwrap();
+        let (tree, mirror) = (folder.join("work"), folder.join("mirror.git"));
+        std::fs::create_dir(&tree).unwrap();
+        git(&tree, &["init", "-q", "-b", "main"]);
+        std::fs::write(tree.join("Cargo.lock"), cargo("committed")).unwrap();
+        std::fs::write(tree.join("package-lock.json"), npm("committed")).unwrap();
+        git(&tree, &["add", "."]);
+        git(&tree, &["commit", "-qm", "one"]);
+        git(&folder, &["clone", "-q", "--bare", "work", "mirror.git"]);
+
+        let paths = [&mirror, &tree].map(|path| path.to_str().unwrap().to_owned());
+        let read = |repositories: &[&str]| {
+            let repositories: Vec<_> = repositories.iter().map(|path| (*path, None)).collect();
+            let head = head(|path| std::fs::read(tree.join(".git").join(path)).ok()).unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(20);
+            committed(&repositories, head, deadline)
+        };
+        let names = |inventory: &Inventory| {
+            let packages = inventory.packages.iter();
+            packages
+                .map(|package| package.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let both = [paths[0].as_str(), paths[1].as_str()];
+
+        // One lockfile changed and staged, one removed, and one that would be preferred was added.
+        std::fs::write(tree.join("Cargo.lock"), cargo("edited")).unwrap();
+        git(&tree, &["add", "Cargo.lock"]);
+        std::fs::remove_file(tree.join("package-lock.json")).unwrap();
+        std::fs::write(tree.join("npm-shrinkwrap.json"), npm("added")).unwrap();
+        let first = git(&tree, &["rev-parse", "HEAD"]);
+        for repositories in [&both[..1], &both[1..], &both[..]] {
+            let inventory = read(repositories).unwrap();
+            assert_eq!(names(&inventory), ["committed", "committed"]);
+            assert_eq!(inventory.lockfiles, ["Cargo.lock", "package-lock.json"]);
+            let head = inventory.head.unwrap();
+            assert_eq!(
+                (head.commit, head.branch.as_deref()),
+                (first.clone(), Some("main"))
+            );
+        }
+
+        // Once it is committed it counts. The mirror does not have that commit, so the checkout itself tells.
+        git(&tree, &["add", "-A"]);
+        git(&tree, &["commit", "-qm", "two"]);
+        let inventory = read(&both).unwrap();
+        assert_eq!(names(&inventory), ["added", "edited"]);
+        assert_eq!(inventory.lockfiles, ["Cargo.lock", "npm-shrinkwrap.json"]);
+        assert_ne!(inventory.head.unwrap().commit, first);
+        let unusable = read(&both[..1]).unwrap_err();
+        assert!(
+            unusable.starts_with("dependencies.checkout_unusable: "),
+            "{unusable}"
+        );
+
+        // A link is no lockfile, wherever it leads.
+        std::fs::remove_file(tree.join("Cargo.lock")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", tree.join("Cargo.lock")).unwrap();
+        git(&tree, &["add", "-A"]);
+        git(&tree, &["commit", "-qm", "three"]);
+        let refused = read(&both).unwrap_err();
+        assert!(
+            refused.starts_with("dependencies.lockfile_invalid: "),
+            "{refused}"
+        );
     }
 }

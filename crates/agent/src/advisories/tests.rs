@@ -12,6 +12,7 @@ fn package(ecosystem: Ecosystem, name: &str, version: &str) -> Package {
         ecosystem,
         name: name.to_owned(),
         version: version.to_owned(),
+        unverified: false,
     }
 }
 
@@ -133,6 +134,28 @@ async fn a_range_affects_the_versions_that_osv_says() {
             json!(["1.0.1"]),
             ["1.0.0", "1.0.1", "2.5.0", "3.0.0"],
             [None, yes, yes, None],
+        ),
+        // Commits are no versions, so what a list does not have can still be in their range. So is any other kind of range.
+        (
+            json!([{"type": "GIT", "repo": "https://git.example/r", "events": [{"introduced": "0"}, {"fixed": "abc"}]}]),
+            json!(["1.0.1"]),
+            ["1.0.0", "1.0.1", "1.0.2", "9.0.0"],
+            [None, yes, None, None],
+        ),
+        (
+            json!([
+                {"type": "SEMVER", "events": [{"introduced": "1.0.0"}, {"fixed": "2.0.0"}]},
+                {"type": "GIT", "repo": "https://git.example/r", "events": [{"introduced": "0"}]},
+            ]),
+            json!([]),
+            ["0.9.0", "1.0.0", "1.9.9", "2.0.0"],
+            [None, yes, yes, None],
+        ),
+        (
+            json!([{"type": "CALENDAR", "events": [{"since": "spring"}]}]),
+            json!(["1.0.1"]),
+            ["1.0.0", "1.0.1", "1.0.2", "9.0.0"],
+            [None, yes, None, None],
         ),
         // Nothing here can be compared, so nobody may call it clean.
         (
@@ -468,6 +491,32 @@ async fn a_fix_that_an_unreadable_range_may_affect_is_no_update() {
             (ids(["GHSA-1", "GHSA-2"]), None),
             (ids(["GHSA-1"]), None),
             (None, None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_fix_that_a_range_of_commits_may_affect_is_no_update() {
+    let fixed = json!([{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "2.0.0"}]}]);
+    let mut affected = example(&fixed, &json!([]));
+    let known = judged(affected.clone(), &["1.0.0"]).await;
+    assert_eq!(known[0].update.as_deref(), Some("2.0.0"));
+    let commits = example(
+        &json!([{"type": "GIT", "events": [{"introduced": "0"}]}]),
+        &json!(["1.0.0"]),
+    );
+    affected.as_array_mut().unwrap().push(commits[0].clone());
+    let known = judged(affected, &["1.0.0", "1.5.0", "2.0.0"]).await;
+    let known: Vec<_> = known
+        .into_iter()
+        .map(|known| (known.advisory_ids, known.update))
+        .collect();
+    assert_eq!(
+        known,
+        [
+            (ids(["GHSA-1"]), None),
+            (ids(["GHSA-1"]), None),
+            (None, None)
         ]
     );
 }

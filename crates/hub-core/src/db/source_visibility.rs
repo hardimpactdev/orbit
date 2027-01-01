@@ -1,7 +1,7 @@
-//! Which GitHub repositories are known to be public.
+//! What GitHub's webhooks said last of the visibility of a repository.
 //!
-//! GitHub tells this itself, in the signed webhooks it sends. Orbit never asks for it: the question would name the repository.
-//! A repository that nobody told of is protected, as is one whose news are older than what is known.
+//! Only `private` counts: then nobody has to ask. That a repository was public proves nothing, as no webhook comes when the App does
+//! not get that event, or when the Hub was away. GitHub is asked then, without naming the repository.
 
 use serde_json::Value;
 
@@ -60,11 +60,11 @@ pub async fn learn(body: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Whether the repository `owner/name` is known to be public.
-pub async fn is_public(repository: &str) -> Result<bool> {
+/// Whether the last news of the repository `owner/name` are that it is not public.
+pub async fn is_private(repository: &str) -> Result<bool> {
     let public = sql("SELECT public FROM github_source_visibility WHERE repository = ?1")?
         .bind(repository)
         .scalar::<bool>()
         .await?;
-    Ok(public == Some(true))
+    Ok(public == Some(false))
 }

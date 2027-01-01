@@ -523,6 +523,40 @@ async fn metrics_answer<C: Call>(
     }
 }
 
+async fn scan_dependencies(
+    state: &AppState,
+    instance: &InstanceFacts,
+    committed: bool,
+) -> HostResult<orbit_proto::dependencies::Inventory> {
+    outside_transaction()?;
+    let request = orbit_proto::rpc::DependencyScan {
+        instance_id: u64::try_from(instance.id)
+            .map_err(|_| Refusal::new(500, "internal", "Invalid Instance ID."))?,
+        production: instance.production,
+        committed,
+    };
+    crate::operations::call(state, &instance.node, &request)
+        .await
+        .map_err(|error| {
+            let (kind, detail) = error.split_once(": ").unwrap_or(("", ""));
+            let (status, code) = match kind {
+                "dependencies.lockfile_invalid" => (422, "dependencies.lockfile_invalid"),
+                "dependencies.inventory_too_large" => (422, "dependencies.inventory_too_large"),
+                "dependencies.checkout_unusable" => (409, "dependencies.checkout_unusable"),
+                "instance.workspace_unavailable" => (409, "instance.workspace_unavailable"),
+                "dependencies.lockfile_unreadable" => (502, "dependencies.lockfile_unreadable"),
+                _ => {
+                    return Refusal::new(
+                        502,
+                        "dependencies.agent_unavailable",
+                        "The owning node could not scan the Instance workspace.",
+                    );
+                }
+            };
+            Refusal::new(status, code, detail.to_owned())
+        })
+}
+
 pub fn outside_transaction() -> HostResult<()> {
     if locks::in_transaction() {
         return Err(Refusal::new(
@@ -1223,37 +1257,14 @@ impl<S: Resources> Host for HubHost<S> {
         &'a self,
         instance: &'a InstanceFacts,
     ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
-        Box::pin(async move {
-            outside_transaction()?;
-            let request = orbit_proto::rpc::DependencyScan {
-                instance_id: u64::try_from(instance.id)
-                    .map_err(|_| Refusal::new(500, "internal", "Invalid Instance ID."))?,
-                production: instance.production,
-            };
-            crate::operations::call(&self.state, &instance.node, &request)
-                .await
-                .map_err(|error| {
-                    let (kind, detail) = error.split_once(": ").unwrap_or(("", ""));
-                    let (status, code) = match kind {
-                        "dependencies.lockfile_invalid" => (422, "dependencies.lockfile_invalid"),
-                        "dependencies.inventory_too_large" => {
-                            (422, "dependencies.inventory_too_large")
-                        }
-                        "instance.workspace_unavailable" => (409, "instance.workspace_unavailable"),
-                        "dependencies.lockfile_unreadable" => {
-                            (502, "dependencies.lockfile_unreadable")
-                        }
-                        _ => {
-                            return Refusal::new(
-                                502,
-                                "dependencies.agent_unavailable",
-                                "The owning node could not scan the Instance workspace.",
-                            );
-                        }
-                    };
-                    Refusal::new(status, code, detail.to_owned())
-                })
-        })
+        Box::pin(scan_dependencies(&self.state, instance, false))
+    }
+
+    fn committed_dependencies<'a>(
+        &'a self,
+        instance: &'a InstanceFacts,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
+        Box::pin(scan_dependencies(&self.state, instance, true))
     }
 
     fn task_environment(&self, id: i64) -> BoxFuture<'_, HostResult<Option<String>>> {

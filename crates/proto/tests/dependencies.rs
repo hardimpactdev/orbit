@@ -19,14 +19,11 @@ fn identities(packages: &[Package]) -> Vec<(&str, &str)> {
 fn scans_real_composer_and_cargo_locks() {
     let composer = Lockfile::Composer.parse(COMPOSER).unwrap();
     assert_eq!(
-        identities(&composer.packages),
+        identities(&composer),
         [("psr/container", "2.0.2"), ("psr/log", "3.0.2")]
     );
     let cargo = Lockfile::Cargo.parse(CARGO).unwrap();
-    assert_eq!(
-        identities(&cargo.packages),
-        [("itoa", "1.0.15"), ("ryu", "1.0.20")]
-    );
+    assert_eq!(identities(&cargo), [("itoa", "1.0.15"), ("ryu", "1.0.20")]);
 }
 
 #[test]
@@ -45,11 +42,11 @@ fn javascript_managers_agree_on_scopes_aliases_and_multiple_versions() {
         (Lockfile::BunBinary, BUN_BINARY),
     ] {
         let packages = file.parse(bytes).unwrap();
-        assert_eq!(identities(&packages.packages), expected, "{file:?}");
+        assert_eq!(identities(&packages), expected, "{file:?}");
         files.push((file, packages));
     }
     assert_eq!(
-        identities(&Lockfile::BunBinary.parse(BUN_BINARY_V2).unwrap().packages),
+        identities(&Lockfile::BunBinary.parse(BUN_BINARY_V2).unwrap()),
         expected
     );
     assert_eq!(
@@ -78,7 +75,7 @@ fn legacy_javascript_locks_keep_nested_versions_and_discard_peer_suffixes() {
         "dependencies":{"is-number":{"version":"6.0.0"},"alias":{"version":"npm:is-number@7.0.0"}}}}}
     "#;
     assert_eq!(
-        identities(&Lockfile::Npm.parse(npm).unwrap().packages),
+        identities(&Lockfile::Npm.parse(npm).unwrap()),
         [
             ("is-number", "6.0.0"),
             ("is-number", "7.0.0"),
@@ -92,7 +89,7 @@ packages:
     resolution: {integrity: sha512-example}
 "#;
     assert_eq!(
-        identities(&Lockfile::Pnpm.parse(pnpm).unwrap().packages),
+        identities(&Lockfile::Pnpm.parse(pnpm).unwrap()),
         [("@scope/pkg", "1.0.0")]
     );
 }
@@ -210,4 +207,24 @@ fn one_unverified_source_is_enough_and_an_older_agent_verifies_nothing() {
     .unwrap();
     assert_eq!(older.packages[0].ecosystem, Ecosystem::Cargo);
     assert!(!older.is_public(&older.packages[0]));
+}
+
+#[test]
+fn a_large_lock_without_registries_still_fits_the_reply() {
+    let mut lock = "lockfileVersion: '9.0'\npackages:\n".to_owned();
+    for index in 0..8_000 {
+        lock.push_str(&format!(
+            "  '@example/module-{index:04}@1.0.0':\n    resolution: {{integrity: sha512-fixture}}\n"
+        ));
+    }
+    let locked = Lockfile::Pnpm.parse(lock.as_bytes()).unwrap();
+    let inventory = Inventory::from_lockfiles([(Lockfile::Pnpm, locked)]);
+    assert!(inventory.fits_reply());
+    let json = serde_json::to_string(&inventory).unwrap();
+    assert!(json.len() < 750_000, "{}", json.len());
+    assert_eq!(json.matches("@example/module-0000").count(), 1);
+    let read: Inventory = serde_json::from_str(&json).unwrap();
+    assert_eq!(read, inventory);
+    assert_eq!(read.packages.len(), 8_000);
+    assert!(read.packages.iter().all(|package| !read.is_public(package)));
 }

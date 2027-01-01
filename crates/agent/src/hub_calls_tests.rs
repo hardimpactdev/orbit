@@ -337,6 +337,7 @@ fn package() -> Package {
         ecosystem: Ecosystem::Npm,
         name: "example".into(),
         version: "1.0.0".into(),
+        unverified: false,
     }
 }
 
@@ -676,6 +677,7 @@ fn valid_calls() -> Vec<Case> {
         ),
         valid(
             &rpc::DependencyScan {
+                committed: true,
                 instance_id: 41,
                 production: false,
             },

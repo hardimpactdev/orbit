@@ -15,8 +15,9 @@ curl -s "$HUB/api/v1/projects/acme/dependencies"
 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the [`tasks`](/concepts/tasks) extension to be enabled (`409 extension.disabled` when off).
-- **Public source**: For a repository that GitHub's webhooks say is public, the lockfiles at the head of the Project's default branch, read with the GitHub App. `source.type` is `project`.
-- **Any other source**: The lockfiles in the checkout of the Project's `default` Instance. `source.type` is `instance`. GitHub is not asked, also when there is no such Instance or it cannot be read. This includes a repository that Orbit has had no webhook about yet.
+- **Checkout first**: The lockfiles that are committed in the Project's `default` Instance, while it is on the default branch. Local edits there do not count. Nobody outside the fleet is asked.
+- **GitHub for a public source**: Without such a checkout, Orbit asks GitHub which repositories the App has, without naming one. It reads the head of the default branch only if GitHub lists the repository as public. For any other source the read is refused, and no request names the Project.
+- **Commit**: `source.commit` is the commit that every lockfile was read from.
 - **Advisories**: The node that runs [Metrics](/concepts/metrics#public-advisories) matches the packages in public feeds that it downloads whole. No package name or version leaves the fleet.
 - **Unknown is not clean**: `advisory_ids` is `[]` only when a current feed has no advisory for the version. It is `null` when the version cannot be compared, such as `dev-main`, when the lockfile does not prove that the package comes from the [public registry](/concepts/metrics#public-advisories), when the feed is missing, or when a stale feed names none. `advisory_feeds` gives the state, revision and licences of each feed.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `project-dependencies-show` when `tasks` is enabled.
@@ -29,8 +30,9 @@ curl -s "$HUB/api/v1/projects/acme/dependencies"
 | `404` | `not_found` | Project not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `source.github_app_required` | The Project has no GitHub App source and no `default` Instance. |
-| `409` | `dependencies.checkout_required` | The repository is not known to be public, and the Project has no `default` Instance. |
-| `409` | `instance.workspace_unavailable` | The `default` Instance has no readable workspace. |
+| `409` | `dependencies.checkout_required` | The repository is not public, and the Project has no `default` Instance. |
+| `409` | `dependencies.checkout_unusable` | The repository is not public, and the `default` Instance is not on the default branch or its commit cannot be read. Wake it if its commit never came through Orbit. |
+| `409` | `instance.workspace_unavailable` | The repository is not public, and the `default` Instance has no readable workspace. |
 | `422` | `validation.failed` | Invalid identifier. |
 | `502` | `github.unavailable` | GitHub could not complete the read. |
 | `502` | `dependencies.agent_unavailable`, `dependencies.lockfile_unreadable` | The node of the `default` Instance could not read the lockfiles. |
