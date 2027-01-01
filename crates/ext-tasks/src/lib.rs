@@ -624,6 +624,9 @@ impl Extension for Tasks {
                 || changes.contains_key(maintenance::settings::TASK_MODE)
             {
                 maintenance::settings::update(project, &changes).await?;
+                if changes.contains_key(maintenance::settings::AUTO_MERGE) {
+                    owner::resume_after_commit().await?;
+                }
             }
             if changes.contains_key(runner::EXECUTION)
                 || changes.contains_key(runner::PROJECT_SETTING)
@@ -817,6 +820,7 @@ pub async fn clear_attention(task: i64) -> HostResult<bool> {
         let changed = store::clear(task, Utc::now()).await?;
         if changed {
             tasks::publish(tasks::UPDATED, task).await?;
+            owner::resume_after_commit().await?;
         }
         Ok(changed)
     })

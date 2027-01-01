@@ -444,6 +444,36 @@ pub(crate) fn start(task: i64) -> futures::future::BoxFuture<'static, ()> {
     })
 }
 
+/// Starts `tasks`' requested Mac wakes in priority order in the background, waiting only for each task's fast
+/// admission before moving to the next so an owner's published pull request claims its slot ahead of an unpublished wake.
+pub(crate) fn start_many(tasks: Vec<i64>) -> futures::future::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let state = state().await;
+        let pending = Pending::enter(state);
+        laravel::task::spawn(async move {
+            let _pending = pending;
+            let Ok(host) = laravel::resolve::<dyn Host>().await else {
+                return;
+            };
+            let host: Arc<dyn Host> = host.into();
+            for task in tasks {
+                let key = format!("wake:{task}");
+                let Ok(lock) = host.try_lock(SLUG, &key) else {
+                    start(task).await;
+                    continue;
+                };
+                if let Err(error) = admit_requested(&host, task, lock).await {
+                    tracing::warn!(
+                        task,
+                        code = error.code,
+                        "The task instance wake did not start"
+                    );
+                }
+            }
+        });
+    })
+}
+
 /// Whether waking the Linux task instance `facts` takes `task_slots`: only a sleeping restricted one does.
 fn takes_slot(facts: &InstanceFacts) -> bool {
     facts.restricted && !facts.production && facts.power != "awake"
