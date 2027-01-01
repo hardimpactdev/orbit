@@ -488,6 +488,8 @@ pub(crate) struct ConnMacApp {
     /// Task previews offered to hosted web panels, and the panel routes tasks claimed.
     panel_routes: panel_route::HostedPanelRoutes,
     right_panel_add_menu_open: bool,
+    /// Where that menu and its "+" are.
+    right_panel_add_menu_place: crate::panels::tab_menu::MenuPlace,
     right_panel_maximized: bool,
     /// The terminal drawer under the chat is open, and its height.
     terminal_drawer_open: bool,
@@ -1345,6 +1347,7 @@ impl ConnMacApp {
             brief_submissions: brief_submit::BriefSubmissions::default(),
             panel_routes: panel_route::HostedPanelRoutes::default(),
             right_panel_add_menu_open: false,
+            right_panel_add_menu_place: crate::panels::tab_menu::MenuPlace::default(),
             right_panel_maximized: false,
             terminal_drawer_open: false,
             terminal_drawer_height: TERMINAL_DRAWER_DEFAULT_PX,

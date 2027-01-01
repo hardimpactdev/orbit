@@ -528,6 +528,8 @@ pub(crate) struct PanelHeaderProps<'a> {
     pub(crate) owns_window_leading_edge: bool,
     pub(crate) panel_open: bool,
     pub(crate) add_menu_open: bool,
+    /// Told where the add menu and its "+" are, for a root that closes it for a press beside them.
+    pub(crate) add_menu_place: &'a MenuPlace,
     /// Surfaces the add menu offers as enabled; the rest show dimmed, as in Conn.
     pub(crate) available_tabs: &'a [RightPanelTab],
     /// Discovered web-panel add-ons offered in the add menu and used for add-on tab labels/icons.
@@ -551,6 +553,8 @@ pub(crate) struct PanelHeaderCallbacks {
     /// A tab was dropped on another one, whose place it takes.
     pub(crate) on_move_tab: Rc<dyn Fn(TabId, TabId, &mut Window, &mut App)>,
     pub(crate) on_toggle_add_menu: Rc<dyn Fn(&mut Window, &mut App)>,
+    /// Closes the add menu, open or not.
+    pub(crate) on_dismiss_add_menu: Rc<dyn Fn(&mut Window, &mut App)>,
     pub(crate) on_add_tab: Rc<dyn Fn(RightPanelTab, &mut Window, &mut App)>,
     pub(crate) on_toggle_maximize: Rc<dyn Fn(&mut Window, &mut App)>,
     pub(crate) on_toggle_panel: Rc<dyn Fn(&mut Window, &mut App)>,
@@ -1029,21 +1033,21 @@ pub(crate) fn render_panel_header_with(
             items: panel_menu_items(props.available_tabs, props.addons, props.has_project),
             addons: props.addons,
             window_height: props.room.map(|(_, window)| window.viewport_size().height),
-            place: None,
+            place: Some(props.add_menu_place.clone()),
             top: look.add_button + look.menu_gap,
             on_add_tab: callbacks.on_add_tab,
-            on_dismiss: callbacks.on_toggle_add_menu.clone(),
+            on_dismiss: callbacks.on_dismiss_add_menu,
             windows: windows.map(|windows| windows.add_menu),
         })
         .into_any_element()
     });
-    let add_anchor = render_add_button(
+    let add_anchor = props.add_menu_place.trigger(render_add_button(
         look,
         "Add panel tab",
         None,
         callbacks.on_toggle_add_menu,
         add_menu,
-    );
+    ));
 
     let mut left_strip = h_flex()
         .flex_1()
