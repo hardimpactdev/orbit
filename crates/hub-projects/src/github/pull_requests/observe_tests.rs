@@ -61,8 +61,6 @@ struct GitHub {
     /// What the installation lets a token hold.
     grants: Vec<&'static str>,
     head: &'static str,
-    /// The head of `main`, and when it was pushed.
-    main: (&'static str, &'static str),
     /// The heads of the pull requests that are not at `head`.
     heads: BTreeMap<i64, &'static str>,
     /// Runs when GitHub gets such a read, before it answers.
@@ -199,8 +197,7 @@ impl GitHub {
             Read::Diff | Read::Commit => unreachable!("a diff is no GraphQL read"),
         };
         let mut answer = json!({"data": {"repository": {
-            "databaseId": REPOSITORY, "nameWithOwner": "client/app", "pushedAt": self.main.1,
-            "defaultBranchRef": {"name": "main", "target": readable.then(|| json!({"oid": self.main.0}))},
+            "databaseId": REPOSITORY, "nameWithOwner": "client/app",
             "pullRequests": {"pageInfo": {"hasNextPage": more, "endCursor": end.to_string()}, "nodes": pull_requests},
             "pullRequest": pull_request,
         }}});
@@ -371,7 +368,6 @@ impl Loop {
                 "actions",
             ],
             head: HEAD,
-            main: (HEAD, "2027-01-01T10:00:00Z"),
             heads: BTreeMap::new(),
             during: None,
             dropped: None,
@@ -582,45 +578,6 @@ fn check(status: &str, conclusion: Value) -> Value {
 
 fn known(state: &str, passed: i64, total: i64) -> (Option<String>, Option<(i64, i64)>) {
     (Some(state.to_owned()), Some((passed, total)))
-}
-
-/// Each sync tells where the default branch is, so a missed `push` is made up for. The last push counts, whoever tells of it and
-/// whichever commit it left the branch at.
-#[laravel::test(app = crate::app::testing)]
-async fn a_sync_and_a_push_tell_the_head_of_the_default_branch(_app: Application) {
-    use crate::db::branch_heads::{known, learn_push};
-
-    let mut observer = Loop::start().await;
-    let push = async |branch: &str, head: &str, time: &str| {
-        let pushed_at = chrono::DateTime::parse_from_rfc3339(time)
-            .unwrap()
-            .timestamp();
-        let body = json!({"ref": format!("refs/heads/{branch}"), "after": head, "repository": {
-            "full_name": "Client/App", "default_branch": "main", "pushed_at": pushed_at,
-        }});
-        learn_push(body.to_string().as_bytes()).await.unwrap();
-    };
-    let main = async || known("client/app", "main").await.unwrap();
-    assert_eq!(main().await, None);
-    observer.run(Duration::from_secs(1)).await;
-    assert_eq!(main().await.as_deref(), Some(HEAD));
-
-    push("main", OTHER_HEAD, "2027-01-01T11:00:00Z").await;
-    assert_eq!(main().await.as_deref(), Some(OTHER_HEAD));
-    // A delivery from before, and an answer that GitHub gave before.
-    push("main", HEAD, "2027-01-01T09:00:00Z").await;
-    observer.run(PERIOD).await;
-    assert_eq!(main().await.as_deref(), Some(OTHER_HEAD));
-
-    // The branch went back, and no webhook told.
-    lock(&observer.github).main = (HEAD, "2027-01-01T12:00:00Z");
-    observer.run(PERIOD).await;
-    assert_eq!(main().await.as_deref(), Some(HEAD));
-    // No other branch is kept, and nothing of a branch that is gone.
-    push("feature", OTHER_HEAD, "2027-01-01T13:00:00Z").await;
-    push("main", &"0".repeat(40), "2027-01-01T13:00:00Z").await;
-    assert_eq!(known("client/app", "feature").await.unwrap(), None);
-    assert_eq!(main().await.as_deref(), Some(HEAD));
 }
 
 /// Before the fix no read asked for `contents`, and every rollup of a private repository came back as null.

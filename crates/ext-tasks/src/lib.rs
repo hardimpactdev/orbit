@@ -194,7 +194,6 @@ use orbit_extension::{Api, Caller, Extension, Host, HostResult, Refusal, Registr
 use serde_json::{Map, Value, json};
 
 pub use brief_review::{BriefVerdict, VerdictSubmission, submit as submit_brief_verdict};
-pub use maintenance::observe::undo as project_observations;
 pub use model::{AttentionReason, TaskMode};
 pub use pulls::PullRequestReactions;
 
@@ -357,7 +356,11 @@ impl Extension for Tasks {
                 .into();
             // The queue first: a resumed start can wait for whoever holds its task.
             queue::wake_linux(&host).await;
-            lifecycle::resume_waiting(&host, Some(project), lifecycle::Claim::Wait).await
+            let resumed =
+                lifecycle::resume_waiting(&host, Some(project), lifecycle::Claim::Wait).await;
+            // A create or deploy of the default can have moved its checkout to another commit.
+            maintenance::observe::source_changed(project).await?;
+            resumed
         })
     }
 
@@ -654,6 +657,7 @@ impl Extension for Tasks {
             wake::settled_claims().await;
             queue::settled().await;
             park::settled().await;
+            maintenance::observe::settled().await;
         })
     }
 
@@ -1258,6 +1262,9 @@ mod tests {
             })
             .with_migrations(migrations)
             .with_services(orbit_extension::testing::register)
+            .with_services(|services| {
+                services.instance(maintenance::observe::Refreshes::default());
+            })
     }
 
     async fn task(parent: Option<(i64, i64)>) -> i64 {

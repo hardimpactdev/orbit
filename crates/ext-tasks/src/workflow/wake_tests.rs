@@ -153,9 +153,11 @@ pub(super) struct ReviewScopes {
 #[derive(Default)]
 pub(crate) struct Fake {
     pub(crate) hub_access_checks: std::sync::atomic::AtomicUsize,
-    /// The Projects there are, each with what its default Instance has committed. Without that its node never answers.
+    /// What the default Instance of each Project has committed. Without that its node never answers.
     pub(crate) sources:
         Mutex<std::collections::BTreeMap<i64, Option<orbit_proto::dependencies::Inventory>>>,
+    /// The Projects whose default Instance was asked for that, in order.
+    pub(crate) scans: Mutex<Vec<i64>>,
     pub(crate) power: Mutex<&'static str>,
     /// An `instance.sleep` still runs: the power reads awake until it ends, and nothing reaches the task instance.
     sleeping: Mutex<bool>,
@@ -739,17 +741,6 @@ impl Host for Fake {
         unreachable!("project")
     }
 
-    fn projects(&self) -> BoxFuture<'_, HostResult<Vec<ProjectFacts>>> {
-        let ids: Vec<i64> = self.sources.lock().unwrap().keys().copied().collect();
-        Box::pin(async move {
-            let mut projects = Vec::new();
-            for id in ids {
-                projects.extend(self.project_by_id(id).await?);
-            }
-            Ok(projects)
-        })
-    }
-
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>> {
         let missing = self.missing_projects.lock().unwrap().contains(&id);
         let serves_web = self.serves_web.load(std::sync::atomic::Ordering::SeqCst);
@@ -769,17 +760,6 @@ impl Host for Fake {
         })
     }
 
-    /// Each default Instance is up to date.
-    fn github_branch_head<'a>(
-        &'a self,
-        project: &'a ProjectFacts,
-        _branch: &'a str,
-    ) -> BoxFuture<'a, HostResult<Option<String>>> {
-        let committed = self.sources.lock().unwrap()[&project.id].clone();
-        let head = committed.and_then(|inventory| inventory.head);
-        Box::pin(async move { Ok(Some(head.map_or_else(String::new, |head| head.commit))) })
-    }
-
     fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>> {
         unreachable!("github_queue_access")
     }
@@ -788,7 +768,7 @@ impl Host for Fake {
         &self,
         project: i64,
     ) -> BoxFuture<'_, HostResult<GitHubContentsAccess>> {
-        unreachable!("github_contents_access")
+        Box::pin(async { Err(Refusal::conflict("source.protected", "It is private.")) })
     }
 
     fn github_runner_registration<'a>(
@@ -981,11 +961,21 @@ impl Host for Fake {
         instance: &'a InstanceFacts,
         branch: &'a str,
     ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
-        let committed = self.sources.lock().unwrap()[&instance.project_id].clone();
+        self.scans.lock().unwrap().push(instance.project_id);
+        let committed = self
+            .sources
+            .lock()
+            .unwrap()
+            .get(&instance.project_id)
+            .cloned();
         Box::pin(async move {
             match committed {
-                Some(inventory) => Ok(inventory),
-                None => std::future::pending().await,
+                Some(Some(inventory)) => Ok(inventory),
+                Some(None) => std::future::pending().await,
+                None => Err(Refusal::conflict(
+                    "dependencies.checkout_unusable",
+                    "No checkout.",
+                )),
             }
         })
     }

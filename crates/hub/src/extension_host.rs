@@ -556,17 +556,6 @@ impl Resources for HubResources {
         })
     }
 
-    fn projects(&self) -> BoxFuture<'_, HostResult<Vec<ProjectFacts>>> {
-        Box::pin(async move {
-            Ok(projects::get_projects()
-                .await
-                .map_err(db_error)?
-                .into_iter()
-                .map(project_facts)
-                .collect())
-        })
-    }
-
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>> {
         Box::pin(async move {
             Ok(projects::get_project_by_id(id)

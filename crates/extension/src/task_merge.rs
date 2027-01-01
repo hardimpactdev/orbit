@@ -299,8 +299,12 @@ pub enum MergeEvent {
     Push {
         /// The branch that moved.
         branch: String,
+        /// Its tip until then, if supplied by the delivery.
+        before: Option<Commit>,
         /// Its new tip.
         head: Commit,
+        /// GitHub's time of the last push to the repository, in seconds, if supplied by the delivery.
+        pushed_at: Option<i64>,
     },
     /// A pull request became ready or changed its head.
     PullRequest {

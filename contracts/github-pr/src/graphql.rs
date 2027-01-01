@@ -32,8 +32,6 @@ pub mod installation {
   repository(owner: $owner, name: $name) {
     databaseId
     nameWithOwner
-    pushedAt
-    defaultBranchRef { name target { oid } }
     pullRequests(
       states: $states
       first: $first
@@ -880,8 +878,6 @@ mod tests {
             TypeKind::Object(&[
                 ("databaseId", "Int"),
                 ("nameWithOwner", "String!"),
-                ("pushedAt", "DateTime"),
-                ("defaultBranchRef", "Ref"),
                 ("mergeCommitAllowed", "Boolean!"),
                 ("squashMergeAllowed", "Boolean!"),
                 ("rebaseMergeAllowed", "Boolean!"),
@@ -891,11 +887,6 @@ mod tests {
                 ("pullRequest", "PullRequest"),
             ]),
         );
-        s.insert(
-            "Ref",
-            TypeKind::Object(&[("name", "String!"), ("target", "GitObject")]),
-        );
-        s.insert("GitObject", TypeKind::Object(&[("oid", "GitObjectID!")]));
         s.insert(
             "PageInfo",
             TypeKind::Object(&[("hasNextPage", "Boolean!"), ("endCursor", "String")]),

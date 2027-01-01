@@ -577,12 +577,6 @@ pub async fn fetch_repository_list_page(
     } else {
         repo_name.to_owned()
     };
-    // The list is as good without it, and the next one tells it again.
-    if let Some(head) = crate::db::branch_heads::Head::listed(repo_node)
-        && let Err(error) = head.learn().await
-    {
-        tracing::warn!(%error, "could not record the head of a default branch");
-    }
     // Without the connection the page proves nothing, not even that no pull request is open.
     let prs = repo_node
         .get("pullRequests")

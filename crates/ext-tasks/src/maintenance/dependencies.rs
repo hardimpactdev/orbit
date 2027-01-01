@@ -8,7 +8,10 @@ use orbit_proto::{
 };
 use serde::Serialize;
 
-use super::advisories::{self, Matches};
+use super::{
+    advisories::{self, Matches},
+    observe::Snapshot,
+};
 use crate::github::{Error, RepositoryClient};
 
 /// The Instance that holds a Project's own checkout.
@@ -73,7 +76,7 @@ pub(super) async fn project(
         .project(&slug)
         .await?
         .ok_or_else(|| Refusal::new(404, "project.not_found", "The Project does not exist."))?;
-    let (source, inventory) = default_branch(&*host, &project).await?;
+    let (source, inventory) = default_branch(&*host, &project, None).await?;
     let source = Source::Project {
         project_id: project.id,
         branch: source.branch,
@@ -103,17 +106,18 @@ pub(super) async fn instance(
 ///
 /// The Project's own checkout in the fleet comes first, and nobody outside is asked then, also when its lockfiles are refused: a
 /// request would tell something of what they have. Without a usable checkout, GitHub is asked, but only if it says that the
-/// repository is public. Of any other source it never hears.
+/// repository is public. Of any other source it never hears. If that is still at the commit of `known`, its inventory is reused.
 pub(super) async fn default_branch(
     host: &dyn Host,
     project: &ProjectFacts,
+    known: Option<&Snapshot>,
 ) -> HostResult<(ProjectSource, Inventory)> {
     let unusable = match in_fleet(host, project).await {
         Err(refusal) if UNUSABLE.contains(&refusal.code) => refusal,
         decided => return decided,
     };
     match host.github_contents_access(project.id).await {
-        Ok(access) => at_github(host, project, access).await,
+        Ok(access) => at_github(host, project, access, known).await,
         Err(refusal) if refusal.code == "source.protected" => Err(unusable),
         Err(refusal) if refusal.code == "source.github_app_required" => {
             let missing = unusable.code == CHECKOUT_REQUIRED;
@@ -123,8 +127,19 @@ pub(super) async fn default_branch(
     }
 }
 
-/// What is committed in the checkout of the default Instance. It counts only while that is on the default branch, and at the commit
-/// that GitHub told the Hub last for a Project of the App: after a push the checkout is behind until someone updates it.
+/// The branch that `project` is configured for, or that its own checkout is for. `None` when only GitHub knows it.
+pub(super) async fn configured_branch(
+    host: &dyn Host,
+    project: &ProjectFacts,
+) -> HostResult<Option<String>> {
+    if project.default_branch.is_some() {
+        return Ok(project.default_branch.clone());
+    }
+    let checkout = host.instance_named(project.id, DEFAULT_INSTANCE).await?;
+    Ok(checkout.and_then(|checkout| checkout.branch))
+}
+
+/// What is committed in the checkout of the default Instance. It counts only while that is on the default branch.
 async fn in_fleet(
     host: &dyn Host,
     project: &ProjectFacts,
@@ -149,13 +164,6 @@ async fn in_fleet(
             "The node of the Project's default Instance is offline.",
         ));
     }
-    // Also found out before a lockfile is read, so that none decides whether GitHub is asked.
-    let told = project.github_repository.is_some();
-    if told && host.github_branch_head(project, wanted).await?.is_none() {
-        return Err(unusable(
-            "GitHub has not told Orbit yet which commit the default branch is at.",
-        ));
-    }
     let mut inventory = host.committed_dependencies(&checkout, wanted).await?;
     let head = inventory.head.take();
     let head = head.and_then(|head| Some((head.branch?, head.commit)));
@@ -164,12 +172,6 @@ async fn in_fleet(
             "The Project's default Instance is not on the default branch, or its agent does not tell where it is.",
         )
     })?;
-    // A push may have come in meanwhile.
-    if told && host.github_branch_head(project, &branch).await?.as_ref() != Some(&commit) {
-        return Err(unusable(
-            "The Project's default Instance is not at the commit of the default branch.",
-        ));
-    }
     Ok((ProjectSource { branch, commit }, inventory))
 }
 
@@ -177,6 +179,7 @@ async fn at_github(
     host: &dyn Host,
     project: &ProjectFacts,
     access: GitHubContentsAccess,
+    known: Option<&Snapshot>,
 ) -> HostResult<(ProjectSource, Inventory)> {
     let mut client = RepositoryClient::new(&access.api, &access.repository, access.token.expose())
         .map_err(github_error)?
@@ -191,6 +194,12 @@ async fn at_github(
         None => client.default_branch().await.map_err(github_error)?,
     };
     let commit = client.branch_head(&branch).await.map_err(github_error)?;
+    // An older agent does not say which packages it cannot verify, so its inventory is not the same.
+    if let Some(known) =
+        known.filter(|known| known.source.commit == commit && known.inventory.registries)
+    {
+        return Ok((ProjectSource { branch, commit }, known.inventory.clone()));
+    }
     // Every name is asked for, whatever is there: which requests GitHub gets says nothing about the inventory.
     let reads = join_all(Lockfile::ALL.map(|file| client.lockfile(&commit, file))).await;
     let mut files: Vec<(Lockfile, Vec<Package>)> = Vec::new();

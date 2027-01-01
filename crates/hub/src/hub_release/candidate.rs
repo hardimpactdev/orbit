@@ -1,9 +1,8 @@
 //! A Hub that a release has just started on a database the previous Hub still knows, before it is certain to stay.
 //!
 //! `2026_12_29_000000_node_wire_names` lets the nodes move to identities that an earlier release refuses, as
-//! `2026_12_28_990000_node_ids`, `2026_12_27_130000_scaleset_macos_agent_slot` and
-//! `2027_01_01_960000_rebuild_project_observations` changed how what one reads is recorded, and that release's own helper
-//! switches back to it when this Hub does not become healthy. So this Hub leaves the database alone while the helper
+//! `2026_12_28_990000_node_ids` and `2026_12_27_130000_scaleset_macos_agent_slot` changed how what one reads is recorded, and
+//! that release's own helper switches back to it when this Hub does not become healthy. So this Hub leaves the database alone while the helper
 //! decides: it rehearses the upgrade on a copy, reaches the broker and answers `/health`.
 //!
 //! That verdict is provisional. This Hub then upgrades the database and starts in full, and only a start that ends and
@@ -19,7 +18,6 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use axum::{Json, Router, http::StatusCode, routing::get};
-use orbit_ext_tasks::project_observations;
 use orbit_hub_core::{
     app::agent_slot_migration::RENAMES,
     db::{hub_names, node_ids, node_wire},
@@ -76,7 +74,7 @@ pub(crate) async fn stand_by(
         swap::dispatch,
     )
     .await?;
-    candidate.begin().await?;
+    candidate.begin()?;
     Ok(Some(candidate))
 }
 
@@ -115,16 +113,11 @@ async fn has_table(table: &'static str) -> Result<bool> {
     Ok(found.await.map_err(laravel_error)? == Some(true))
 }
 
-/// The migrations after which an earlier release does not read the live database any more. One without the first cannot use a
-/// backup either.
-const PRESENT: [&str; 2] = [hub_names::MIGRATION, project_observations::MIGRATION];
-
 /// Whether this database records what this Hub reads as this Hub does.
 async fn is_upgraded() -> Result<bool> {
     let found = async {
-        db::sql("SELECT count(*) = 2 FROM migrations WHERE migration IN (?1, ?2)")?
-            .bind(PRESENT[0])
-            .bind(PRESENT[1])
+        db::sql("SELECT EXISTS (SELECT 1 FROM migrations WHERE migration = ?1)")?
+            .bind(hub_names::MIGRATION)
             .scalar::<bool>()
             .await
     };
@@ -170,10 +163,8 @@ impl Provisional {
         Ok(true)
     }
 
-    /// Records that the upgrade begins, and what the previous Hub migrated itself.
-    async fn begin(&self) -> Result<()> {
-        let previous = last_batch().await.map_err(laravel_error)?;
-        self.plan.record_previous_batch(previous)?;
+    /// Records that the upgrade begins.
+    fn begin(&self) -> Result<()> {
         self.plan.record_upgrade(&Upgrade::Started)
     }
 
@@ -218,7 +209,7 @@ impl Provisional {
     ) -> anyhow::Error {
         tracing::error!(operation = %self.plan.operation, "{reason}; switching back");
         let given = async {
-            undo_upgrade(&self.database, self.plan.previous_batch()?)
+            undo_upgrade(&self.database)
                 .await
                 .context("undo the database upgrade")?;
             self.plan.withdraw(reason.clone())?;
@@ -233,15 +224,8 @@ impl Provisional {
     }
 }
 
-/// The batch of the newest migration in the database, which an upgrade of it comes after.
-async fn last_batch() -> laravel::Result<i64> {
-    let last = db::sql("SELECT max(batch) FROM migrations")?;
-    Ok(last.scalar::<Option<i64>>().await?.flatten().unwrap_or(0))
-}
-
-/// Puts back what the previous Hub reads and keeps every row. What that Hub migrated itself, up to the batch `previous`, stays. The
-/// next upgrade runs the other migrations again.
-async fn undo_upgrade(database: &Path, previous: i64) -> Result<()> {
+/// Puts back what the previous Hub reads and keeps every row. The next upgrade runs the migrations again.
+async fn undo_upgrade(database: &Path) -> Result<()> {
     const UNDO: &str = "undo";
     laravel::db::manager().add_connection(
         UNDO,
@@ -251,7 +235,7 @@ async fn undo_upgrade(database: &Path, previous: i64) -> Result<()> {
         let connection = laravel::db::default_connection()?;
         let undone = connection
             .schema()
-            .without_foreign_key_constraints(async |tx| undo_migrations(tx, previous).await)
+            .without_foreign_key_constraints(undo_migrations)
             .await;
         connection.close().await;
         undone
@@ -260,36 +244,38 @@ async fn undo_upgrade(database: &Path, previous: i64) -> Result<()> {
     .map_err(laravel_error)
 }
 
-async fn undo_migrations(
-    tx: &mut laravel::db::Transaction<'_>,
-    previous: i64,
-) -> laravel::Result<()> {
-    // The newest first. An upgrade that was cut off did only some of them.
-    for migration in [
-        project_observations::MIGRATION,
-        hub_names::MIGRATION,
-        node_ids::upgrade::MIGRATION,
-        hub_names::AGENT_SLOT,
-    ] {
-        let upgraded = tx
-            .query("DELETE FROM migrations WHERE migration = ?1 AND batch > ?2")
+async fn undo_migrations(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
+    let batch = async |tx: &mut laravel::db::Transaction<'_>, migration: &'static str| {
+        tx.query("SELECT batch FROM migrations WHERE migration = ?1")
             .bind(migration)
-            .bind(previous)
-            .update()
+            .scalar::<i64>()
+            .await
+    };
+    let Some(upgrade) = batch(tx, hub_names::MIGRATION).await? else {
+        return Ok(());
+    };
+    node_wire::undo(tx).await?;
+    // A previous Hub that ran an earlier migration itself reads what that one made.
+    let identified = batch(tx, node_ids::upgrade::MIGRATION).await? == Some(upgrade);
+    let renamed = batch(tx, hub_names::AGENT_SLOT).await? == Some(upgrade);
+    if identified {
+        node_ids::upgrade::undo(tx).await?;
+    }
+    if renamed {
+        for (_, undo) in RENAMES.iter().rev() {
+            tx.query(*undo).statement().await?;
+        }
+    }
+    let undone = [
+        Some(hub_names::MIGRATION),
+        identified.then_some(node_ids::upgrade::MIGRATION),
+        renamed.then_some(hub_names::AGENT_SLOT),
+    ];
+    for migration in undone.into_iter().flatten() {
+        tx.query("DELETE FROM migrations WHERE migration = ?1")
+            .bind(migration)
+            .statement()
             .await?;
-        if upgraded == 0 {
-            continue;
-        }
-        match migration {
-            project_observations::MIGRATION => project_observations::undo(tx).await?,
-            hub_names::MIGRATION => node_wire::undo(tx).await?,
-            node_ids::upgrade::MIGRATION => node_ids::upgrade::undo(tx).await?,
-            _ => {
-                for (_, undo) in RENAMES.iter().rev() {
-                    tx.query(*undo).statement().await?;
-                }
-            }
-        }
     }
     Ok(())
 }
@@ -377,33 +363,26 @@ async fn rehearse(database: &Path, serving: Option<&orbit_hub_core::Serving>) ->
     );
     let upgraded = laravel::db::using_connection(REHEARSAL, async {
         let upgraded = async {
-            let previous = last_batch().await?;
             app::migrate().await?;
             db::secrets::reencrypt().await?;
             if let Some(serving) = serving {
                 crate::access::record_serving(serving).await?;
             }
-            Ok(previous)
+            Ok(())
         }
         .await;
         laravel::db::default_connection()?.close().await;
         upgraded
     })
     .await;
-    undo_upgrade(&copy, upgraded.map_err(laravel_error)?).await
+    upgraded.map_err(laravel_error)?;
+    undo_upgrade(&copy).await
 }
 
-/// Whether the Hub `binary` can read the database it would serve from: the one this Hub serves from, or with `restore` the backup
-/// that it left itself. A release from before the [`PRESENT`] records does not read the first. One from before their names reads no
-/// backup either, as a restore copies the live fleet rollout into it. A binary holds the names of its migrations.
-pub(super) fn reads_database(binary: &Path, restore: bool) -> Result<bool> {
-    let needed = if restore { &PRESENT[..1] } else { &PRESENT[..] };
-    for migration in needed {
-        if !contains(binary, migration.as_bytes())? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+/// Whether the Hub `binary` knows the present records. A release from before them reads neither the database this Hub serves
+/// from nor a backup, into which a restore copies the live fleet rollout. A binary holds the names of its migrations.
+pub(super) fn reads_database(binary: &Path) -> Result<bool> {
+    contains(binary, hub_names::MIGRATION.as_bytes())
 }
 
 fn contains(file: &Path, needle: &[u8]) -> Result<bool> {
@@ -520,7 +499,7 @@ mod tests {
     }
 
     /// The subjects that the upgrade only adds on top of the identities, read from the schemas with and without the
-    /// migrations that do. The rebuilt observations are no addition: the way back takes all of them away.
+    /// migrations that do.
     fn added() -> &'static BTreeSet<String> {
         static ADDED: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
             let subjects = |left_out: Vec<&'static str>| {
@@ -541,7 +520,7 @@ mod tests {
                     .collect::<BTreeSet<_>>()
             };
             let without = subjects(app::built_on_identities());
-            &subjects(vec![project_observations::MIGRATION]) - &without
+            &subjects(Vec::new()) - &without
         });
         &ADDED
     }
@@ -590,20 +569,14 @@ mod tests {
                     workflow_path, git_ref, head_sha, workflow_run_id, run_attempt, job_name, job_id, technician_slot,
                     phase, created_at, updated_at)
                     VALUES ('mac', 'run', 'n1', 0, 'acme', 1, 2, 'acme/app', 3, 'set', 1, 'ci.yml', 'refs/heads/main',
-                        'sha', 4, 1, 'job', 5, 'slot-0', 'quarantined', 't', 't');
-                 INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
-                    VALUES (1, 'App', 'app', 'APP', 'generic', 'none', 't', 't');
-                 INSERT INTO task_project_observations VALUES (1, 'acme/app', 'main', 'sha',
-                    '{{\"packages\":[{{\"ecosystem\":\"npm\",\"name\":\"a\",\"version\":\"1.0.0\"}},{{\"ecosystem\":\"npm\",\"name\":\"a\",\"version\":\"2.0.0\"}}]}}',
-                    '[{{\"ecosystem\":\"npm\",\"name\":\"a\",\"version\":\"2.0.0\",\"latest\":\"2.1.0\"}}]',
-                    '[{{\"ecosystem\":\"npm\",\"name\":\"a\",\"version\":\"1.0.0\",\"id\":\"GHSA-1\"}}]');"
+                        'sha', 4, 1, 'job', 5, 'slot-0', 'quarantined', 't', 't');"
             ),
         );
         launch(layout, database, operation, TARGET);
         Ok(())
     }
 
-    /// What the previous Hub reads of its fleet rollout, automation, releases, macOS assignments and Project observations.
+    /// What the previous Hub reads of its fleet rollout, automation, releases and macOS assignments.
     fn previous_reads(database: &Path) -> Vec<Vec<String>> {
         [
             "SELECT latest ->> '$.gateway_sha' || ' ' || (latest ->> '$.status') || ' ' || last_rolled_out_hub_sha
@@ -611,8 +584,6 @@ mod tests {
             "SELECT host_slot || ' ' || technician_slot || ' ' || phase FROM ci_scaleset_macos_assignments",
             "SELECT enabled || ' ' || revision FROM hub_release_automation WHERE id = 1",
             "SELECT id || ' ' || operation_id || ' ' || sha || ' ' || outcome FROM hub_releases ORDER BY id",
-            "SELECT repository || branch || commit_sha || inventory || pending_updates || pending_advisories
-             FROM task_project_observations",
         ]
         .map(|query| rows(database, query))
         .into()
@@ -725,7 +696,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-                candidate.begin().await.unwrap();
+                candidate.begin().unwrap();
                 let journal = swap::journal(&candidate.plan.root, operation);
 
                 let failed = candidate
@@ -777,85 +748,6 @@ mod tests {
             .unwrap();
     }
 
-    /// The release before the observations were rebuilt has every earlier record already. A start that fails gives it those
-    /// back, with the identities of the nodes as they are.
-    #[tokio::test]
-    async fn a_start_that_fails_undoes_only_what_it_upgraded() {
-        let dir = tempfile::tempdir().unwrap();
-        let database = &dir.path().join(backup::DATABASE);
-        let layout = &install::layout(dir.path(), "orbit");
-        let operation = Uuid::new_v4();
-        hub(database)
-            .scope(async || {
-                app::leave_out(&[project_observations::MIGRATION]).await?;
-                app::migrate().await?;
-                app::to_present_names().await?;
-                let node = "00000000-0000-4000-8000-000000000001";
-                write(
-                    database,
-                    &format!(
-                        r#"INSERT INTO nodes (id, name, host, created_at) VALUES ('{node}', 'n1', '10.0.0.1', 't');
-                         INSERT INTO operations (id, node, kind, params, status, created_at)
-                            VALUES ('{operation}', '{node}', 'hub.release', '{{}}', 'running', 't');
-                         INSERT INTO hub_releases (id, operation_id, sha, trigger, previous, outcome, created_at, updated_at)
-                            VALUES (5, '{operation}', '{TARGET}', 'deploy', '{PREVIOUS}', 'running', 't', 't');
-                         INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
-                            VALUES (1, 'App', 'app', 'APP', 'generic', 'none', 't', 't');
-                         INSERT INTO task_project_observations VALUES (1, 'acme/app', 'main', 'sha',
-                            '{{"lockfiles":[],"packages":[{{"ecosystem":"npm","name":"a","version":"1.0.0"}},{{"ecosystem":"npm","name":"a","version":"2.0.0"}}]}}',
-                            '[{{"ecosystem":"npm","name":"a","version":"2.0.0","latest":"2.1.0"}}]',
-                            '[{{"ecosystem":"npm","name":"a","version":"1.0.0","id":"GHSA-1"}}]', '{{"npm":"revision"}}');"#
-                    ),
-                );
-                launch(layout, database, operation, TARGET);
-                let reads = || {
-                    [
-                        "SELECT migration || ' ' || batch FROM migrations ORDER BY migration",
-                        "SELECT id || name || ifnull(legacy_wire_name, '-') FROM nodes WHERE name = 'n1'",
-                        "SELECT node FROM operations",
-                        "SELECT repository || commit_sha || inventory || pending_updates || pending_advisories || evidence
-                         FROM task_project_observations",
-                    ]
-                    .map(|query| rows(database, query))
-                };
-                let former = (schema(database), reads());
-                let recover = async |plan: &Plan| {
-                    assert_eq!((schema(database), reads()), former, "the database first");
-                    Ok(put_back(plan))
-                };
-
-                let candidate = waiting(layout, database, TARGET).await.unwrap();
-                let candidate = candidate.expect("the previous Hub may still need the database");
-                rehearse(database, None).await.unwrap();
-                verified(&candidate.plan);
-                candidate.begin().await.unwrap();
-                // It stops before it has upgraded anything, and the next one after it has.
-                let interrupted = Provisional { plan: open_release(layout).await.unwrap().unwrap(), database: database.clone() };
-                interrupted.give_way("stopped".into(), recover).await;
-                assert_eq!((schema(database), reads()), former);
-                verified(&candidate.plan);
-                let start = async {
-                    app::migrate().await?;
-                    assert_ne!(schema(database), former.0);
-                    Err(laravel::Error::msg("no broker"))
-                };
-                let failed = candidate.finish(start, recover).await.unwrap_err();
-                assert!(failed.to_string().contains("no broker"), "{failed:#}");
-                assert_eq!((schema(database), reads()), former);
-
-                // The release after that upgrades the same database.
-                app::migrate().await?;
-                assert!(is_upgraded().await.unwrap());
-                assert_eq!(
-                    rows(database, "SELECT pending_updates || pending_advisories || evidence FROM task_project_observations"),
-                    [r#"[{"package_index":1,"latest":"2.1.0"}][{"package_index":0,"id":"GHSA-1"}]{"npm":"revision"}"#]
-                );
-                Ok::<_, laravel::Error>(())
-            })
-            .await
-            .unwrap();
-    }
-
     /// A Hub that died before its start was confirmed, or that starts and does not serve, gives way too; one that serves
     /// is confirmed, and later starts leave the database alone.
     #[tokio::test]
@@ -873,7 +765,7 @@ mod tests {
                     let (former, reads) = (schema(database), previous_reads(database));
                     let candidate = waiting(layout, database, TARGET).await.unwrap().unwrap();
                     verified(&candidate.plan);
-                    candidate.begin().await.unwrap();
+                    candidate.begin().unwrap();
                     let candidate = candidate
                         .finish(app::migrate(), async |_| panic!("the start ended"))
                         .await
@@ -1026,7 +918,7 @@ mod tests {
 
                 let candidate = waiting(layout, database, TARGET).await.unwrap().unwrap();
                 verified(&candidate.plan);
-                candidate.begin().await.unwrap();
+                candidate.begin().unwrap();
                 let state = started().await;
                 state.wires.stand_by();
                 let candidate = candidate
@@ -1320,28 +1212,18 @@ mod tests {
     }
 
     #[test]
-    fn a_binary_from_before_the_present_records_does_not_read_the_live_database() {
+    fn a_binary_from_before_the_present_names_reads_no_database() {
         let dir = tempfile::tempdir().unwrap();
-        let [earlier, flat, present] =
-            ["earlier", "flat", "present"].map(|name| dir.path().join(name));
+        let [earlier, present] = ["earlier", "present"].map(|name| dir.path().join(name));
         // Across a block boundary, among other bytes.
         let mut bytes = vec![b'x'; 1024 * 1024 - 7];
         fs::write(&earlier, &bytes).unwrap();
         bytes.extend_from_slice(hub_names::MIGRATION.as_bytes());
         bytes.push(b'x');
-        fs::write(&flat, &bytes).unwrap();
-        bytes.extend_from_slice(project_observations::MIGRATION.as_bytes());
         fs::write(&present, bytes).unwrap();
-        // The Hub itself holds the markers, as every one that runs the migrations does.
-        let this = std::env::current_exe().unwrap();
-        for (binary, live, backup) in [
-            (earlier, false, false),
-            (flat, false, true),
-            (present, true, true),
-            (this, true, true),
-        ] {
-            assert_eq!(reads_database(&binary, false).unwrap(), live, "{binary:?}");
-            assert_eq!(reads_database(&binary, true).unwrap(), backup, "{binary:?}");
-        }
+        assert!(!reads_database(&earlier).unwrap());
+        assert!(reads_database(&present).unwrap());
+        // The Hub itself holds the marker, as every one that runs the migration does.
+        assert!(reads_database(&std::env::current_exe().unwrap()).unwrap());
     }
 }

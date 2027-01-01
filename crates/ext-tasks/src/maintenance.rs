@@ -6,8 +6,8 @@
 //! - Dependencies: `GET /projects/{project}/dependencies` (`project:dependencies:show`) and
 //!   `GET /instances/{instance}/dependencies` (`instance:dependencies:show`); see [`dependencies`].
 //! - Public advisories: the Metrics node downloads them whole and matches locked packages in its copy; see [`advisories`].
-//! - The hourly observation of every Project ([`observe`]), and the weekly maintenance round of each one with `maintenance` on
-//!   ([`routine`]).
+//! - The inventory of every Project and what the feeds say about it ([`observe`]), and the weekly maintenance round of each one with
+//!   `maintenance` on ([`routine`]).
 //! - Project settings: `auto_merge` and `maintenance`; see [`settings`].
 
 pub(crate) mod advisories;
@@ -52,6 +52,7 @@ pub(super) fn routes(route: &mut Api<'_>) {
 
 pub(super) fn services(services: &mut Registrar) {
     services.instance(facts::Follower::default());
+    services.instance(observe::Refreshes::default());
     services.instance_as::<dyn CiPlaces>(Arc::new(runners::Pool));
     services.instance_as::<dyn TaskInsights>(Arc::new(insights::Rolling));
     services.instance_as::<dyn TaskMergePolicy>(Arc::new(settings::Policy));

@@ -932,17 +932,8 @@ pub trait Host: Transactions {
     ) -> BoxFuture<'a, HostResult<Option<DatabaseCredential>>>;
     /// A Project by slug.
     fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>>;
-    /// Every Project, by ID.
-    fn projects(&self) -> BoxFuture<'_, HostResult<Vec<ProjectFacts>>>;
     /// A Project by its stable ID.
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>>;
-    /// The commit that `branch`, the default branch of `project`, is at, as GitHub told the Hub last. It asks nobody. `None` for a
-    /// Project without a GitHub App repository, and while GitHub did not tell.
-    fn github_branch_head<'a>(
-        &'a self,
-        project: &'a ProjectFacts,
-        branch: &'a str,
-    ) -> BoxFuture<'a, HostResult<Option<String>>>;
     /// Returns the Hub's shared rate-limit-aware GitHub API service when available so extension
     /// callers share the same installation quota ledger, priority reservation, and conditional `ETag`
     /// cache as core Hub GitHub callers.

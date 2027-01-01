@@ -696,8 +696,6 @@ pub trait Resources: Send + Sync + 'static {
 
     fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>>;
 
-    fn projects(&self) -> BoxFuture<'_, HostResult<Vec<ProjectFacts>>>;
-
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>>;
 
     fn projects_by_id<'a>(&'a self, ids: &'a [i64])
@@ -1153,27 +1151,8 @@ impl<S: Resources> Host for HubHost<S> {
         self.resources.project(slug)
     }
 
-    fn projects(&self) -> BoxFuture<'_, HostResult<Vec<ProjectFacts>>> {
-        self.resources.projects()
-    }
-
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>> {
         self.resources.project_by_id(id)
-    }
-
-    fn github_branch_head<'a>(
-        &'a self,
-        project: &'a ProjectFacts,
-        branch: &'a str,
-    ) -> BoxFuture<'a, HostResult<Option<String>>> {
-        Box::pin(async move {
-            let Some(repository) = &project.github_repository else {
-                return Ok(None);
-            };
-            db::branch_heads::known(repository, branch)
-                .await
-                .map_err(db_error)
-        })
     }
 
     fn database_credentials(&self) -> BoxFuture<'_, HostResult<Vec<DatabaseCredential>>> {
