@@ -9,7 +9,6 @@ use super::*;
 async fn a_member_change_waits_until_the_router_can_let_go_of_a_detached_member(app: Application) {
     use orbit_proto::action;
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -90,7 +89,6 @@ async fn a_member_change_waits_until_the_router_can_let_go_of_a_detached_member(
 /// The LAN way that a kept proxy uses is denied, and the one without it is open: the next change recovers the Router by itself.
 #[laravel::test(app = router_agent)]
 async fn the_next_member_change_recovers_a_router_whose_new_way_is_open(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -109,7 +107,6 @@ async fn the_next_member_change_recovers_a_router_whose_new_way_is_open(app: App
 /// A detached member comes back while the Router still has its proxy and could not do without it. The dial never changes.
 #[laravel::test(app = router_agent)]
 async fn a_member_rejoins_a_router_that_missed_its_detachment(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -143,7 +140,6 @@ async fn a_member_rejoins_a_router_that_missed_its_detachment(app: Application) 
 /// deactivated Router keeps its proxies until the way without them is open.
 #[laravel::test(app = router_agent)]
 async fn a_site_of_the_router_outlives_a_detach_and_a_deactivation(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -208,7 +204,6 @@ async fn a_site_of_the_router_outlives_a_detach_and_a_deactivation(app: Applicat
 /// activation and the Router change are refused before the candidate gets anything.
 #[laravel::test(app = router_agent)]
 async fn a_router_candidate_keeps_the_dials_of_its_sites_on_refusal(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -240,7 +235,6 @@ async fn a_router_candidate_keeps_the_dials_of_its_sites_on_refusal(app: Applica
 /// zone before the Router loses its proxy.
 #[laravel::test(app = router_agent)]
 async fn a_recovered_router_takes_the_last_private_name_out_of_dns(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     live_cluster(&s).await;
     without_tld().await;
@@ -292,7 +286,6 @@ async fn a_recovered_router_takes_the_last_private_name_out_of_dns(app: Applicat
 /// owes stays on record: the Router's answer from the holder itself, then the member's rule for the Router alone.
 #[laravel::test(app = router_agent)]
 async fn a_failed_detach_owes_the_routers_answer_and_the_members_rule(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -352,7 +345,6 @@ async fn a_failed_detach_owes_the_routers_answer_and_the_members_rule(app: Appli
 /// join is refused too. Then the holder confirms the Router's answer, and only after that the member admits the Router alone.
 #[laravel::test(app = router_agent)]
 async fn a_later_join_settles_a_failed_detach_first(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -403,7 +395,6 @@ async fn a_later_join_settles_a_failed_detach_first(app: Application) {
 /// neither admits it nor believes its headers.
 #[laravel::test(app = router_agent)]
 async fn a_member_that_owes_its_rule_is_no_router_to_the_others(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     live_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -431,7 +422,6 @@ async fn a_member_that_owes_its_rule_is_no_router_to_the_others(app: Application
 
 #[laravel::test(app = router_agent)]
 async fn a_deactivation_takes_a_missed_last_name_out_of_dns(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     let change = (
         Method::POST,
@@ -443,7 +433,6 @@ async fn a_deactivation_takes_a_missed_last_name_out_of_dns(app: Application) {
 
 #[laravel::test(app = router_agent)]
 async fn a_later_join_takes_a_missed_last_name_out_of_dns(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     let change = (Method::PUT, FRESH_MEMBER, "cluster.node_add");
     takes_the_name_out(&app, &s, change).await;
@@ -453,7 +442,6 @@ async fn a_later_join_takes_a_missed_last_name_out_of_dns(app: Application) {
 /// the Router in over the LAN for as long as that one keeps the proxy.
 #[laravel::test(app = router_agent)]
 async fn a_deactivated_routers_site_reaches_an_ingress_owner_until_it_let_go(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -500,7 +488,6 @@ async fn a_deactivated_routers_site_reaches_an_ingress_owner_until_it_let_go(app
 /// it misses that last step it is asked again, and no Router gets in through the firewall for it.
 #[laravel::test(app = router_agent)]
 async fn a_detached_ingress_member_ends_with_wireguard_alone(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -579,20 +566,17 @@ async fn a_detached_ingress_member_ends_with_wireguard_alone(app: Application) {
 
 #[laravel::test(app = router_agent)]
 async fn a_denied_way_keeps_an_ingress_owner_open_to_the_deactivated_router(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     deactivated_with_a_denied_way(&app, Facing::Ingress).await;
 }
 
 #[laravel::test(app = router_agent)]
 async fn a_denied_way_keeps_a_public_owner_open_to_the_deactivated_router(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     deactivated_with_a_denied_way(&app, Facing::PublicRoute).await;
 }
 
 /// F7: the Router is offline. The deactivation finishes without it, and the ingress owner still knows the way it comes back by.
 #[laravel::test(app = router_agent)]
 async fn an_offline_router_is_deactivated_and_finds_its_way_back(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -630,7 +614,6 @@ async fn an_offline_router_is_deactivated_and_finds_its_way_back(app: Applicatio
 /// admitting it beside the Router until the same request got further.
 #[laravel::test(app = router_agent)]
 async fn a_candidate_that_keeps_its_proxies_stays_admitted(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -663,7 +646,6 @@ async fn a_candidate_that_keeps_its_proxies_stays_admitted(app: Application) {
 /// Router gets no new one, before anything goes to its Caddy, and one with another domain keeps the site it has.
 #[laravel::test(app = router_agent)]
 async fn a_private_site_waits_until_its_member_admits_the_router(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     strict_member(&s).await;
@@ -729,7 +711,6 @@ async fn a_private_site_waits_until_its_member_admits_the_router(app: Applicatio
 /// will dial. When it has to keep the earlier one, a strict member refuses the site and Caddy gets nothing.
 #[laravel::test(app = router_agent)]
 async fn a_new_site_of_an_outdated_router_is_checked_by_its_next_dial(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -819,7 +800,6 @@ async fn holds_cluster(s: &TestState, method: Method, path: &str, body: Value, k
 /// Router: a strict member that denies it keeps the upstream it serves.
 #[laravel::test(app = router_agent)]
 async fn a_private_upstream_changes_only_while_its_member_admits_the_router(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -853,7 +833,6 @@ async fn a_private_upstream_changes_only_while_its_member_admits_the_router(app:
 async fn a_private_target_changes_only_while_its_member_admits_the_router(app: Application) {
     use db::instances::{self as idb, status};
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let now = Utc::now();
@@ -931,7 +910,6 @@ async fn a_private_target_changes_only_while_its_member_admits_the_router(app: A
 async fn the_fleet_mailpit_waits_until_its_member_admits_the_router(app: Application) {
     use orbit_proto::firewall::exposure::Zone;
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     routed_cluster(&s, "direct-shop.orbit").await;
     activate(&s).await;
@@ -981,7 +959,6 @@ async fn a_private_route_moves_only_where_its_router_gets_in(app: Application) {
     use orbit_hub_core::firewall::fake::{queue_strict, until_waiting};
     use orbit_proto::action;
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     routed_dev_nodes(&s).await;
     web_project(&s).await;
@@ -1055,7 +1032,6 @@ async fn a_member_switches_while_the_candidate_prepares(
     use orbit_hub_core::firewall::fake::{queue_strict, until_waiting};
     use orbit_proto::{action, firewall::exposure::Access};
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -1160,7 +1136,6 @@ async fn a_private_route_waits_for_a_switch_without_the_cluster_that_a_move_need
     use orbit_hub_core::firewall::fake::{queue_strict, until_waiting};
     use orbit_proto::action;
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     routed_dev_nodes(&s).await;
     web_project(&s).await;
@@ -1216,7 +1191,6 @@ async fn a_private_route_waits_for_a_switch_without_the_cluster_that_a_move_need
 /// relocation of another member's apps, to it or from it.
 #[laravel::test(app = router_agent)]
 async fn no_node_joins_a_cluster_beside_the_relocation_of_a_members_apps(app: Application) {
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     live_cluster(&s).await;
     for (to, from) in [("existing", "fresh"), ("fresh", "existing")] {
@@ -1252,7 +1226,6 @@ enum Reverted {
 async fn a_recovery_outlives_a_reverted_switch(app: Application, reverted: Reverted, beside: bool) {
     use orbit_hub_core::firewall::fake::queue_strict;
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     two_owner_cluster(&s).await;
     let caddies = app.resolve::<Caddies>().await;
@@ -1349,7 +1322,6 @@ async fn the_proxies_of_a_router_wait_for_a_switch(app: Application, change: Pro
     use orbit_hub_core::firewall::fake::{queue_strict, until_waiting};
     use orbit_proto::{action, firewall::exposure::Access};
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     let (router, member, domain, from) = match change {
         Proxied::JoiningMember => ("router", "joining", "joining.orbit", LAN),
@@ -1468,7 +1440,6 @@ async fn a_lan_change_waits_for_the_switch_of_a_member(
 ) {
     use orbit_hub_core::firewall::fake::queue_strict;
 
-    let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
     router_lan_cluster(&s).await;
     make_switchable(&s, "existing").await;
