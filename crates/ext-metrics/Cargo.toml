@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# A scrape waits less for a silent message bus, so the tests of `orbit-hub` see it while the Hub is still connected.
+test-fixtures = []
+
 [dependencies]
 axum.workspace = true
 chrono.workspace = true

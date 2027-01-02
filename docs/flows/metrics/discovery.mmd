@@ -10,7 +10,7 @@ sequenceDiagram
   participant C as Caddy · 19101
   participant F as FrankenPHP · 19180
   P->>G: GET /api/v1/metrics/discovery over WireGuard
-  %%> - only the node Metrics was placed on may read it (`403 metrics.scraper_required`), also after it was renamed. A placement whose node is gone gives no other node that takes the name any access. The same holds for `metrics:task-insights` and `metrics:counters`, which peers with Hub access may read too, and for the peers Grafana's node vouches for
+  %%> - only the node Metrics was placed on may read it (`403 metrics.scraper_required`), also after it was renamed. A placement whose node is gone gives no other node that takes the name any access. The same holds for `metrics:task-insights`, `metrics:counters` and `metrics:bus`, which peers with Hub access may read too, and for the peers Grafana's node vouches for
   Note over G: Omit disabled exporter selections<br/>Host exporters and node-level Caddy metrics include eligible app-dev nodes
   opt Online host exporter with a Caddy metrics listener
     G->>A: Read listener and awake routed Instance IDs
@@ -18,7 +18,7 @@ sequenceDiagram
   end
   Note over G: Filter FrankenPHP targets to awake routed Instances with effective metrics enabled<br/>Unset defaults to true for production and false for development
   G-->>P: Target groups with job, node and metrics path labels
-  %%> The Hub itself is a target of the jobs `task-insights` and `event-counters`. The Metrics node computes the first one, and is no target for it, so no series comes twice. See `metrics/task-insights`
+  %%> The Hub itself is a target of the jobs `task-insights`, `event-counters` and `bus`. The Metrics node computes the first one, and is no target for it, so no series comes twice. See `metrics/task-insights`. The Hub answers the last one for the message bus, which is no target itself. See `metrics/bus`
   opt Linux host exporter and configured Caddy metrics listener
     opt Active edge cache Routes
       A->>A: Count Varnish outcomes by site and bounded page key, omit purges

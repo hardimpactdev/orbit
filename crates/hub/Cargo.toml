@@ -85,6 +85,7 @@ orbit-caddy = { path = "../caddy" }
 orbit-bus = { path = "../orbit-bus" }
 orbit-bus-client.workspace = true
 orbit-ext-ai-router = { path = "../ext-ai-router", features = ["test-fixtures"] }
+orbit-ext-metrics = { path = "../ext-metrics", features = ["test-fixtures"] }
 orbit-broker-handoff = { path = "../broker-handoff", features = ["test-support"] }
 # The Orbit Agent library the scale set, Conn relay, interactive task and dependency tests drive.
 orbit-agent = { path = "../agent", features = ["test-fixtures"] }

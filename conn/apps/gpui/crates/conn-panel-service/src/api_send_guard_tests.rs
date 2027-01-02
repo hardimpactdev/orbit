@@ -77,9 +77,15 @@ const NAMED: [(&str, &str, &str); 19] = [
 /// name and JSON schema type (or `no-store` marker) rather than exempting an entire operation.
 /// Adding a real secret field beside an exempted boolean or changing its type still fails CI.
 /// Also parsed by `contracts/test_hub_inventory.py` so OpenAPI edits fail fast on Linux.
-const NOT_A_CREDENTIAL_SIGNALS: [(&str, &str, &str, &str); 3] = [
+const NOT_A_CREDENTIAL_SIGNALS: [(&str, &str, &str, &str); 4] = [
     (
         "metrics-counters",
+        "no-store",
+        "",
+        "a Prometheus scrape sent with Cache-Control: no-store; it has no credential field",
+    ),
+    (
+        "metrics-bus",
         "no-store",
         "",
         "a Prometheus scrape sent with Cache-Control: no-store; it has no credential field",
@@ -402,6 +408,7 @@ fn every_spelling_of_a_listed_path_is_refused() {
         "/api/v1/nodes/nick",
         "/api/v1/metrics/task-insights",
         "/api/v1/metrics/counters",
+        "/api/v1/metrics/bus",
         "/api/v2/github/token",
         "/github/token",
     ] {

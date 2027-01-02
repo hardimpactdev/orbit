@@ -1,6 +1,7 @@
 //! Orbit’s Prometheus and Grafana stack and exporter discovery.
 
 mod api;
+mod bus;
 mod counters;
 pub mod dashboard;
 mod exporters;
@@ -27,6 +28,9 @@ const SLUG: &str = "metrics";
 const DISCOVERY_PATH: &str = "/metrics/discovery";
 const TASK_INSIGHTS_PATH: &str = "/metrics/task-insights";
 const COUNTERS_PATH: &str = "/metrics/counters";
+const BUS_PATH: &str = "/metrics/bus";
+/// The Prometheus job that scrapes [`BUS_PATH`].
+const BUS_JOB: &str = "bus";
 const AUTHORIZE_PATH: &str = "/metrics/grafana/authorize";
 
 laravel::db::migrations!(fn metrics_migrations = "database/migrations");
@@ -78,6 +82,7 @@ impl Extension for Metrics {
             api::task_insights,
         );
         route.peer_get("metrics:counters", COUNTERS_PATH, api::counters);
+        route.peer_get("metrics:bus", BUS_PATH, api::bus);
         route.get(
             "metrics:credentials",
             "/metrics/credentials",
