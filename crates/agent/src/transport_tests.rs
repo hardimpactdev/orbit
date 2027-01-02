@@ -13,14 +13,15 @@ use tokio_util::task::AbortOnDropHandle;
 use super::*;
 use crate::bus::{HubOrigin, Pace, Settings};
 use crate::lane::HubKey;
-use crate::orders::ClaimBusy;
+use crate::orders::{ACK_WAIT, ClaimBusy};
 use crate::test_bus::{Fleet, Http, NODE, SOON, endpoint, eventually, logs, public};
 use crate::test_nats::Nats;
 
 const PREFIX: &str = "orbit";
 const SECRET: &str = "synthetic-hunter2";
-/// Long enough for a busy machine, and short enough to wait for.
-const ACK_WAIT: Duration = Duration::from_secs(2);
+/// For a test that waits until JetStream sends an unacknowledged order again. A busy machine may take longer for an order, so
+/// every other test has the wait of production.
+const SHORT_ACK_WAIT: Duration = Duration::from_secs(2);
 
 /// What the node does with its orders. Copies share it, as the handlers of one agent do.
 #[derive(Clone)]
@@ -92,6 +93,8 @@ struct World {
     js: jetstream::Context,
     journal: tempfile::TempDir,
     seal: Arc<SealKey>,
+    /// The acknowledgement wait of the node's consumer.
+    ack_wait: Duration,
 }
 
 /// One run of an agent that leaves NATS.
@@ -99,12 +102,14 @@ struct Agent {
     platform: Platform,
     /// Every client it had.
     clients: Arc<Mutex<Vec<async_nats::Client>>>,
+    /// How long it may take to leave: an order that comes again after [`SHORT_ACK_WAIT`] is soon, and a slow disk has time.
+    patience: Duration,
     leaves: AbortOnDropHandle<anyhow::Result<()>>,
 }
 
 impl Agent {
     async fn left(self) {
-        let left = tokio::time::timeout(SOON, self.leaves).await;
+        let left = tokio::time::timeout(self.patience, self.leaves).await;
         left.expect("the agent leaves NATS").unwrap().unwrap();
         for client in self.clients.lock().unwrap().iter() {
             assert!(
@@ -138,6 +143,10 @@ use futures::FutureExt as _;
 
 impl World {
     async fn new() -> Self {
+        Self::with_ack_wait(ACK_WAIT).await
+    }
+
+    async fn with_ack_wait(ack_wait: Duration) -> Self {
         let nats = Nats::start().await;
         let hub = async_nats::connect(&nats.url).await.unwrap();
         let world = Self {
@@ -146,6 +155,7 @@ impl World {
             nats,
             journal: tempfile::tempdir().unwrap(),
             seal: Arc::new(SealKey::generate()),
+            ack_wait,
         };
         world
             .stream(stream::orders(PREFIX), subject::orders_all(PREFIX))
@@ -176,7 +186,7 @@ impl World {
             durable_name: Some(name.clone()),
             filter_subject: subject::orders(PREFIX, NODE),
             ack_policy: consumer::AckPolicy::Explicit,
-            ack_wait: ACK_WAIT,
+            ack_wait: self.ack_wait,
             max_ack_pending: stream::ORDER_ACK_PENDING,
             ..Default::default()
         };
@@ -229,7 +239,7 @@ impl World {
             NODE,
             Journal::open(self.journal.path()).unwrap(),
             Arc::clone(&self.seal),
-            ACK_WAIT,
+            self.ack_wait,
         );
         let clients: Arc<Mutex<Vec<async_nats::Client>>> = Arc::default();
         let (handler, held) = (platform.clone(), Arc::clone(&clients));
@@ -244,6 +254,7 @@ impl World {
         Agent {
             platform: platform.clone(),
             clients,
+            patience: SOON.max(self.ack_wait * 2),
             leaves: AbortOnDropHandle::new(leaves),
         }
     }
@@ -262,6 +273,8 @@ fn session(client: async_nats::Client, handler: &Platform) -> Session<Platform> 
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_each_queued_order_runs_once_and_then_the_connection_closes() {
     let world = World::new().await;
+    let consumer = world.consumer().await;
+    assert_eq!(consumer.cached_info().config.ack_wait, ACK_WAIT);
     let ids: Vec<_> = (0..20).map(|at| format!("op.ping.{at:02}")).collect();
     for id in &ids {
         world.send(id).await;
@@ -282,7 +295,7 @@ async fn live_nats_each_queued_order_runs_once_and_then_the_connection_closes() 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_an_order_a_former_process_left_unacknowledged_is_finished_first() {
-    let world = World::new().await;
+    let world = World::with_ack_wait(SHORT_ACK_WAIT).await;
     world.send("op.former.0").await;
     let taken = async_nats::connect(&world.nats.url).await.unwrap();
     let mut former = DirectPull::new(
@@ -309,7 +322,7 @@ async fn live_nats_an_order_a_former_process_left_unacknowledged_is_finished_fir
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_a_restart_at_any_step_loses_and_repeats_nothing() {
-    let world = World::new().await;
+    let world = World::with_ack_wait(SHORT_ACK_WAIT).await;
     world
         .js
         .delete_stream(stream::receipts(PREFIX))
@@ -380,7 +393,7 @@ async fn live_nats_a_drain_waits_for_an_unreachable_server_and_goes_on_after_a_l
         NODE,
         Journal::open(world.journal.path()).unwrap(),
         Arc::clone(&world.seal),
-        ACK_WAIT,
+        world.ack_wait,
     );
     let (platform, tries) = (Platform::new(1000), AtomicUsize::new(0));
     let (loses, mut lost) = tokio::sync::oneshot::channel();
@@ -421,7 +434,7 @@ async fn live_nats_an_agent_on_nats_keeps_its_connection_until_it_leaves() {
         NODE,
         Journal::open(world.journal.path()).unwrap(),
         Arc::clone(&world.seal),
-        ACK_WAIT,
+        world.ack_wait,
     ));
     let never = || async { Err::<Session<Platform>, _>(anyhow!("it dials nothing")) };
     let client = async_nats::connect(&world.nats.url).await.unwrap();
