@@ -185,21 +185,21 @@ pub enum OrderReceiptOutcome {
 
 /// An order ready for the transport it is pinned to. Nothing sends it, or its cancellation, over the other one.
 #[derive(Debug)]
-pub(super) enum Dispatch {
+pub(super) enum Dispatch<'a> {
     /// Sealed to `recipient`, the node's public seal key, for the token that `open` holds until it ended.
     Nats {
         recipient: String,
         order: Order,
         open: crate::node_wire::Held,
     },
-    Bus(bus_orders::Signed),
+    Bus(bus_orders::Ready<'a>),
 }
 
-impl Dispatch {
+impl Dispatch<'_> {
     fn cancellation(&self) -> rpc::CancelOrder {
         let (id, kind) = match self {
             Self::Nats { order, .. } => (&order.id, &order.kind),
-            Self::Bus(order) => (&order.id, &order.kind),
+            Self::Bus(bus_orders::Ready { order, .. }) => (&order.id, &order.kind),
         };
         rpc::CancelOrder {
             id: id.clone(),
@@ -219,9 +219,9 @@ impl Dispatch {
                 let sent = state.bus.send(node, &open.token, order, timeout).await;
                 super::own_result(node, &open.token, sent)
             }
-            Self::Bus(order) => {
-                let sent = bus_orders::send(&state.bus_link, node, order, timeout, resend).await;
-                super::own_result(node, &order.node, sent)
+            Self::Bus(ready) => {
+                let sent = bus_orders::send(&state.bus_link, node, ready, timeout, resend).await;
+                super::own_result(node, &ready.order.node, sent)
             }
         }
     }
@@ -230,23 +230,34 @@ impl Dispatch {
 /// How long one try to cancel an order may take.
 const CANCEL_CALL: Duration = Duration::from_secs(5);
 
+/// The job that runs here, while a cancellation of it goes to the order that it sends.
+fn cancellable() -> Option<Arc<Run>> {
+    let run = STEPS.try_with(|s| Arc::clone(&s.run)).ok()?;
+    // Let the job's existing failure path finish its cleanup after it observes cancellation.
+    (!is_settling() && !run.stopped.load(Ordering::Acquire)).then_some(run)
+}
+
+/// The outcome of an order that ended with `receipt` before it was to be sent again. Nobody is asked to cancel it.
+pub(super) fn answered(receipt: ActionResult) -> OrderReceiptOutcome {
+    match cancellable() {
+        Some(run) => settled(&run, receipt),
+        None => OrderReceiptOutcome::Receipt(receipt),
+    }
+}
+
 pub(super) async fn send_outcome(
     state: &AppState,
     node: &str,
-    order: &Dispatch,
+    order: &Dispatch<'_>,
     timeout: Duration,
     cancel_retry_budget: Duration,
 ) -> Result<OrderReceiptOutcome, JobError> {
     let deadline = Instant::now() + timeout;
     let resend = AsyncMutex::new(());
     let send = order.send(state, node, timeout, &resend);
-    let Ok(run) = STEPS.try_with(|s| Arc::clone(&s.run)) else {
+    let Some(run) = cancellable() else {
         return send.await.map(OrderReceiptOutcome::Receipt);
     };
-    // Let the job's existing failure path finish its cleanup after it observes cancellation.
-    if is_settling() || run.stopped.load(Ordering::Acquire) {
-        return send.await.map(OrderReceiptOutcome::Receipt);
-    }
     tokio::pin!(send);
     let result = tokio::select! {
         biased;

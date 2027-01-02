@@ -1311,3 +1311,329 @@ fn runtimes_are_prepared_only_before_the_first_send() {
         }
     }));
 }
+
+tokio::task_local! {
+    /// What the task asks the database, and nothing that runs beside it.
+    static ASKED: Arc<Mutex<Vec<String>>>;
+}
+
+fn listen() {
+    laravel::db::listen(|query| {
+        let _ = ASKED.try_with(|asked| asked.lock().unwrap().push(query.sql.to_string()));
+    });
+}
+
+/// What `work` asks the database once somebody does [`listen`].
+async fn asked_by<T>(work: impl Future<Output = T>) -> (T, Vec<String>) {
+    let asked = Arc::new(Mutex::default());
+    let done = ASKED.scope(Arc::clone(&asked), work).await;
+    let statements = std::mem::take(&mut *asked.lock().unwrap());
+    (done, statements)
+}
+
+/// Each of `statements` is the one that `starts` says, in this order.
+fn assert_statements(statements: &[String], starts: &[&str]) {
+    assert_eq!(statements.len(), starts.len(), "{statements:#?}");
+    for (statement, start) in statements.iter().zip(starts) {
+        assert!(statement.starts_with(start), "{statement} is not {start}");
+    }
+}
+
+/// The Hub has one connection to its database, which every order waits for.
+#[laravel::test(app = app)]
+async fn a_new_order_on_the_bus_takes_five_statements_in_two_writes(app: Application) {
+    let state = &(*crate::testing::state(&app).await).clone();
+    let bus = live_bus(state).await;
+    node(state, "n1", "10.44.0.22").await;
+    let n1 = join(&bus, state, "n1").await;
+    listen();
+    let id = new_order("n1").await;
+    let (sent, statements) = within("the order", asked_by(ping(state, "n1", &id))).await;
+    assert_eq!(sent.unwrap(), json!({"over": "bus"}));
+    // Beside the five there is only the beginning of the one transaction. That the order ended is a write of its own.
+    assert_statements(
+        &statements,
+        &[
+            "SELECT id, seal_key FROM nodes",
+            "SELECT n.name, n.wireguard_ip FROM node_roles",
+            "BEGIN",
+            "WITH target AS",
+            "SELECT private_key FROM hub_signing_key",
+            "UPDATE order_transports SET unfinished_until = NULL",
+        ],
+    );
+    assert_eq!(n1.orders.ran(), [id]);
+    assert_eq!(unfinished("n1").await, 0);
+}
+
+/// A node that only the records have on the bus: whatever is sent there waits.
+async fn on_silent_bus(state: &AppState) {
+    node(state, "a", "10.44.0.21").await;
+    db::set_role("a", orbit_proto::BUS_ROLE, "active", Utc::now())
+        .await
+        .unwrap();
+    node(state, "n1", "10.44.0.22").await;
+    presence::test_bus(state, "n1", Some(1)).await;
+}
+
+async fn records() -> String {
+    let rows = db::sql(
+        "SELECT json_group_array(json_array(rowid, order_id, node, transport, kind, unfinished_until, secrets, receipt))
+         FROM order_transports",
+    );
+    rows.unwrap().scalar::<String>().await.unwrap().unwrap()
+}
+
+/// Whether somebody is told to look for an order that nobody waits for any more.
+fn abandoned(state: &AppState) -> bool {
+    use futures::FutureExt as _;
+    state.bus_link.abandoned().now_or_never().is_some()
+}
+
+#[laravel::test(app = app)]
+async fn an_order_that_cannot_be_signed_leaves_the_records_as_they_were(app: Application) {
+    let state = &(*crate::testing::state(&app).await).clone();
+    on_silent_bus(state).await;
+    db::hub_key::signing_key().await.unwrap();
+    let to = db::node_ids::require("n1").await.unwrap();
+    let (new, sent, ended) = (
+        new_order("n1").await,
+        new_order("n1").await,
+        new_order("n1").await,
+    );
+    let until = Utc::now() + Duration::from_secs(5);
+    for id in [&sent, &ended] {
+        let bus = Some(Transport::Bus);
+        let begun = db::order_transports::pin_and_begin(id, to, "n1", bus, "before", until, false);
+        begun.await.unwrap();
+    }
+    db::order_transports::ended(&ended, "n1", None)
+        .await
+        .unwrap();
+    let before = records().await;
+    let rename = async |statement: &'static str| {
+        db::sql(statement).unwrap().statement().await.unwrap();
+    };
+    let small = json!({"password": SECRET});
+    let large = json!({"password": SECRET.repeat(orbit_bus_proto::MAX_PAYLOAD / SECRET.len())});
+    let long = Duration::from_secs(u64::try_from(order::LONGEST).unwrap());
+    for id in [&new, &sent, &ended] {
+        let refused = async |params: &Value, timeout| {
+            let bus = Some(Transport::Bus);
+            let begun = begin_order(state, (to, "n1"), id, bus, action::PING, params, timeout);
+            let error = begun.await.err().expect("it cannot be sent");
+            assert!(!format!("{error} {error:?}").contains(SECRET));
+            assert_eq!(records().await, before, "{error}");
+            assert!(!state.bus_link.waits(id, "n1"));
+            assert!(!abandoned(state), "nobody gave an order up");
+            error
+        };
+        let error = refused(&small, long).await;
+        assert_eq!(error.code(), "operation.too_long");
+        let error = refused(&large, ACTION_TIMEOUT).await;
+        assert_eq!(error.code(), "order.too_large");
+        rename("ALTER TABLE hub_signing_key RENAME TO away").await;
+        let error = refused(&small, ACTION_TIMEOUT).await;
+        assert!(error.message().contains("database error"), "{error}");
+        // So it is for whoever sends one.
+        let error = ping(state, "n1", id).await.unwrap_err();
+        assert!(error.message().contains("database error"), "{error}");
+        assert_eq!(records().await, before);
+        rename("ALTER TABLE away RENAME TO hub_signing_key").await;
+    }
+    assert_eq!(unfinished("n1").await, 1, "the one from before");
+    let bus = Some(Transport::Bus);
+    let begun = begin_order(state, (to, "n1"), &new, bus, "ping", &small, ACTION_TIMEOUT).await;
+    assert!(matches!(begun, Ok(Begun::Bus(_))));
+    assert_eq!(unfinished("n1").await, 2);
+    assert!(state.bus_link.waits(&new, "n1"));
+    drop(begun);
+    assert!(abandoned(state), "it may have gone out");
+}
+
+#[laravel::test(app = app)]
+async fn an_order_on_nats_has_nobody_look_for_orders_on_the_bus(app: Application) {
+    let state = &(*crate::testing::state(&app).await).clone();
+    node(state, "n1", "10.44.0.22").await;
+    for _ in 0..2 {
+        let id = new_order("n1").await;
+        let sent = within("the order", ping(state, "n1", &id)).await;
+        assert_eq!(sent.unwrap(), json!({"over": "nats"}));
+        assert!(!state.bus_link.waits(&id, "n1"));
+        assert!(!abandoned(state));
+    }
+}
+
+/// The job was cancelled before it sends its order again, which has its receipt. Nobody is asked about it, as nobody may be there.
+#[laravel::test(app = app)]
+async fn a_cancelled_job_takes_the_receipt_of_its_order_and_asks_nobody(app: Application) {
+    let state = &(*crate::testing::state(&app).await).clone();
+    on_silent_bus(state).await;
+    listen();
+    let id_of_n1 = identity("n1").await;
+    let worked = ActionResult::success(Uuid::nil(), json!({"state": {"node": id_of_n1}}));
+    let cancelled = JobError::coded(rpc::CANCELLED, format!("stopped at {SECRET}"));
+    let cancelled = ActionResult::failure(Uuid::nil(), cancelled);
+    for (result, status) in [(worked, Status::Succeeded), (cancelled, Status::Cancelled)] {
+        let op = record("n1", kind::ACTION, json!({})).await.unwrap();
+        let (operation, id) = (op.id, first_order_id(op.id, REMOVE));
+        let to = db::node_ids::require("n1").await.unwrap();
+        let (bus, until) = (Some(Transport::Bus), Utc::now() + Duration::from_secs(300));
+        let begun = db::order_transports::pin_and_begin(&id, to, "n1", bus, REMOVE, until, true);
+        begun.await.unwrap();
+        let stored = async {
+            db::sql("UPDATE operations SET status = 'running' WHERE id = ?1")
+                .unwrap()
+                .bind(operation.to_string())
+                .statement()
+                .await
+                .unwrap();
+            db::order_transports::store_receipt(&id, "n1", REMOVE, &result).await
+        };
+        assert!(stored.await.unwrap());
+        db::sql("UPDATE operations SET status = 'queued' WHERE id = ?1")
+            .unwrap()
+            .bind(operation.to_string())
+            .statement()
+            .await
+            .unwrap();
+
+        let (go, gate) = tokio::sync::oneshot::channel::<()>();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let notes = Arc::clone(&asked);
+        let given = id.clone();
+        run(state, op, move |s| async move {
+            gate.await.unwrap();
+            let params = json!({"password": SECRET});
+            let sends = send_order(&s, "n1", REMOVE, params, given);
+            let (sent, statements) = asked_by(sends).await;
+            *notes.lock().unwrap() = statements;
+            sent
+        });
+        within("the request", async {
+            while !state.operation_runs.request(operation) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        go.send(()).unwrap();
+        let soon = Duration::from_secs(5);
+        let ended = tokio::time::timeout(soon, wait_settled(state, operation, LIMIT)).await;
+        let ended = ended.expect("nobody is asked").unwrap();
+        assert_eq!(ended.status, status, "{ended:?}");
+        assert!(!json!(ended).to_string().contains(SECRET), "{ended:?}");
+        if status == Status::Succeeded {
+            assert_eq!(ended.result.unwrap(), json!({"state": {"node": "n1"}}));
+        } else {
+            assert_eq!(ended.error_code.as_deref(), Some(rpc::CANCELLED));
+        }
+        assert_statements(
+            &asked.lock().unwrap(),
+            &[
+                "SELECT id, seal_key FROM nodes",
+                "SELECT n.name, n.wireguard_ip FROM node_roles",
+                "BEGIN",
+                "WITH target AS",
+            ],
+        );
+        assert!(!state.bus_link.waits(&id, "n1"));
+        assert!(!abandoned(state));
+    }
+    assert!(over_nats(state).is_empty());
+}
+
+/// What was decided before counts before anything is proposed, where the proposal could refuse the order.
+#[laravel::test(app = app)]
+async fn an_order_that_its_node_could_refuse_is_looked_up_first(app: Application) {
+    let state = &(*crate::testing::state(&app).await).clone();
+    on_silent_bus(state).await;
+    // It is on nothing but the bus that it runs itself.
+    db::insert_node("own", "own", &[], Utc::now())
+        .await
+        .unwrap();
+    db::access::set_address("own", Some("10.44.0.23"))
+        .await
+        .unwrap();
+    db::set_nats_key("own", "own").await.unwrap();
+    db::delete_role("a", orbit_proto::BUS_ROLE).await.unwrap();
+    db::set_role("own", orbit_proto::BUS_ROLE, "active", Utc::now())
+        .await
+        .unwrap();
+    presence::test_bus(state, "own", Some(2)).await;
+    let op = record("own", kind::ACTION, json!({})).await.unwrap();
+    let id = first_order_id(op.id, action::ROLE_REMOVE);
+    let begins = async |node: &str, kind: &str, params: Value, id: &str| {
+        let mut sends = Box::pin(send_order(state, node, kind, params, id.to_owned()));
+        let begun = async {
+            while unfinished(node).await == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            ended = &mut sends => Err(ended.unwrap_err()),
+            () = within("the order", begun) => Ok(()),
+        }
+    };
+    let stop = || json!({"role": "bus", "purge": false});
+    let refused = begins("own", action::ROLE_REMOVE, stop(), &id).await;
+    assert_eq!(refused.unwrap_err().code(), "bus.node_not_on_nats");
+    assert_eq!(saved(&id).await, None);
+    let bus = db::order_transports::pin(&id, "own", Some(Transport::Bus)).await;
+    assert_eq!(bus.unwrap(), Transport::Bus);
+    begins("own", action::ROLE_REMOVE, stop(), &id)
+        .await
+        .unwrap();
+
+    // A node without a seal key gets what goes over the bus, and nothing else.
+    db::insert_node("open", "open", &[], Utc::now())
+        .await
+        .unwrap();
+    db::set_nats_key("open", "open").await.unwrap();
+    let (first, second) = (new_order("open").await, new_order("open").await);
+    let ping = || json!({"password": SECRET});
+    presence::test_bus(state, "open", Some(3)).await;
+    begins("open", action::PING, ping(), &first).await.unwrap();
+    presence::test_bus(state, "open", None).await;
+    presence::test_connect(state, "open", ConnId::new("test", 1), Utc::now()).await;
+    db::order_transports::ended(&first, "open", None)
+        .await
+        .unwrap();
+    let refused = begins("open", action::PING, ping(), &second).await;
+    let refused = refused.unwrap_err();
+    assert!(
+        refused.message().contains("has no seal key yet"),
+        "{refused}"
+    );
+    assert_eq!(saved(&second).await, None, "nothing is decided");
+    begins("open", action::PING, ping(), &first).await.unwrap();
+    assert_eq!(saved(&first).await.as_deref(), Some("bus"));
+    assert!(over_nats(state).is_empty());
+}
+
+/// A request found its node by name, and the name is another node's by the time it sends the order.
+#[laravel::test(app = app)]
+async fn an_order_never_goes_to_the_next_node_of_a_name(app: Application) {
+    let state = &(*crate::testing::state(&app).await).clone();
+    on_silent_bus(state).await;
+    let n1 = db::node_ids::require("n1").await.unwrap();
+    let id = new_order("n1").await;
+    let request = crate::node_rename::request(state, async {
+        let target = db::node_dispatch_target("n1").await.unwrap().unwrap();
+        assert_eq!(target.0, n1);
+        assert_eq!(target.1, db::node_seal_key("n1").await.unwrap().unwrap());
+        let renaming = crate::node_rename::Renaming::begin(state).await;
+        db::transaction(async move |_| renaming.rename(n1, "n3").await)
+            .await
+            .unwrap();
+        db::insert_node("n1", "n1", &[], Utc::now()).await.unwrap();
+        db::set_nats_key("n1", "next").await.unwrap();
+        presence::test_bus(state, "n1", Some(4)).await;
+        assert_eq!(db::node_dispatch_target("n1").await.unwrap(), None);
+        let error = ping(state, "n1", &id).await.unwrap_err();
+        assert!(error.message().contains("node n1 not found"), "{error}");
+        assert_eq!(saved(&id).await, None);
+    });
+    request.await;
+    let next = db::node_dispatch_target("n1").await.unwrap().unwrap();
+    assert_ne!(next.0, n1, "a later request means the next one");
+}

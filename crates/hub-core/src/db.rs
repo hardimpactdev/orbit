@@ -778,6 +778,19 @@ pub async fn node_seal_key(name: &str) -> Result<Option<Option<String>>> {
     row.map(|r| r.try_get::<Option<String>>(0)).transpose()
 }
 
+/// Whom an order for the node called `name` goes to, and its public seal key, if it has one. As [`node_ids::find`], nobody
+/// within a request when another node had the name as it began.
+pub async fn node_dispatch_target(name: &str) -> Result<Option<(NodeId, Option<String>)>> {
+    let row = sql("SELECT id, seal_key FROM nodes WHERE name = ?1")?
+        .bind(name)
+        .select_one()
+        .await?;
+    let target = row
+        .map(|row| Ok::<_, laravel::Error>((NodeId::read(&row, 0)?, row.try_get(1)?)))
+        .transpose()?;
+    Ok(target.filter(|_| !crate::node_rename::outdated(name)))
+}
+
 // ---- roles ----
 
 fn role_row(r: &Row) -> Result<Role> {

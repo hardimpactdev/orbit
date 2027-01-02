@@ -111,6 +111,15 @@ impl Dialed {
 pub(crate) struct Waits<'a> {
     link: &'a Link,
     order: (String, String),
+    /// Its end wakes [`Link::abandoned`].
+    notify: bool,
+}
+
+impl Waits<'_> {
+    /// Ends the wait for an order that did not go out over the bus. Nobody gave one up, so nobody looks for what became of it.
+    pub(crate) fn dismiss(mut self) {
+        self.notify = false;
+    }
 }
 
 impl Drop for Waits<'_> {
@@ -127,7 +136,9 @@ impl Drop for Waits<'_> {
             }
         }
         drop(waits);
-        self.link.abandoned.notify_one();
+        if self.notify {
+            self.link.abandoned.notify_one();
+        }
     }
 }
 
@@ -186,7 +197,11 @@ impl Link {
         let order = (id.to_owned(), node.to_owned());
         let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
         *waits.entry(order.clone()).or_default() += 1;
-        Waits { link: self, order }
+        Waits {
+            link: self,
+            order,
+            notify: true,
+        }
     }
 
     /// Whether somebody waits for the order `id` of `node`.
@@ -2072,5 +2087,22 @@ mod tests {
         hold("a").await;
         let at = endpoint(&state).await.unwrap().unwrap();
         assert_eq!(at.to_string(), "quic://10.44.0.21:4470");
+    }
+
+    /// Only who gave up on an order has somebody look for what became of it.
+    #[test]
+    fn a_dismissed_wait_ends_without_a_word() {
+        use futures::FutureExt as _;
+        let link = Link::default();
+        let told = || link.abandoned().now_or_never().is_some();
+        let (one, two) = (link.wait_for("op.0", "n1"), link.wait_for("op.0", "n1"));
+        one.dismiss();
+        assert!(link.waits("op.0", "n1"), "somebody else still does");
+        two.dismiss();
+        assert!(!link.waits("op.0", "n1"));
+        assert!(!told());
+        drop(link.wait_for("op.0", "n1"));
+        assert!(!link.waits("op.0", "n1"));
+        assert!(told());
     }
 }
