@@ -1,8 +1,14 @@
-// Every node: the measured ones with their load, then the others.
+// Every node: how busy they were, as the Dashboard has it, then each as it is now.
 import { useState } from "react";
+import { PeriodFilter, useFleet, useLinks, useRowState } from "../recording/fleet";
+import type { History } from "../recording/history";
+import { KnownCell, knownOf, knownOrder, type Known } from "../recording/Known";
+import { fillingOf } from "../recording/outlook";
+import { Recording } from "../recording/Recording";
+import { rowsOn } from "../recording/Rows";
+
+import { plural, start } from "../recording/words";
 import {
-  Card,
-  Cards,
   EmptyState,
   Failed,
   Loading,
@@ -15,16 +21,39 @@ import {
   type Column,
   type PageProps,
 } from "../shared";
-import { NODE_RECORDS, needsAttention, nodeStatus, type Metrics, type NodeRecord } from "./fixture";
+import { DISK_FULL, FULL, NODE_RECORDS, needsAttention, nodesIn, nodeStatus, type Metrics, type NodeRecord } from "./fixture";
 import "./nodes.css";
 
-const FILTERS: readonly { readonly name: string; readonly has: (node: NodeRecord) => boolean }[] = [
+/** A node with what the list says of it beside its own record. */
+interface NodeRow extends NodeRecord {
+  /** Nothing where Orbit does not know it. */
+  readonly restart?: boolean | undefined;
+  readonly packages?: boolean | undefined;
+  readonly tools?: number | undefined;
+  readonly vulnerabilities?: Known | undefined;
+  /** Its disk is full before long, as its row over the list says. */
+  readonly filling: boolean;
+}
+const rowOf = (node: NodeRecord, { safety, machines }: History, known: boolean): NodeRow => ({
+  ...node,
+  filling: machines.some(({ id, now, size, daily }) => id === node.id && fillingOf(now.disk, size, daily).soon),
+  vulnerabilities: knownOf(safety, known, node.id),
+  ...(known &&
+    node.connection !== "Offline" && {
+      restart: safety.restarts.includes(node.id),
+      packages: safety.lateNodes.includes(node.id),
+      tools: safety.lateTools[node.id] ?? 0,
+    }),
+});
+const FILTERS: readonly { readonly name: string; readonly has: (node: NodeRow) => boolean }[] = [
   { name: "All", has: () => true },
   { name: "Online", has: (node) => node.connection === "Online" },
-  { name: "Attention", has: needsAttention },
+  { name: "Attention", has: (node) => needsAttention(node) || !!node.restart || !!node.vulnerabilities?.urgent || isFull(node) },
 ];
 
 const average = (cores: readonly number[]) => cores.reduce((sum, core) => sum + core, 0) / cores.length;
+/** Its memory or its disk is as good as used up. */
+const isFull = ({ metrics, filling }: NodeRow) => filling || (!!metrics && (share(metrics.memory) >= FULL.bad || share(metrics.disk) >= DISK_FULL.warn));
 export const share = ([used, total]: readonly [number, number]) => used / total;
 
 export const NodeStatus = ({ node }: { node: NodeRecord }) => {
@@ -36,62 +65,102 @@ export const NodeStatus = ({ node }: { node: NodeRecord }) => {
   );
 };
 
-const name: Column<NodeRecord> = { key: "name", label: "Name", flex: true, cell: (node) => node.name, sort: (node) => node.name };
-const status: Column<NodeRecord> = {
-  key: "status",
-  label: "Status",
-  width: "112px",
-  cell: (node) => <NodeStatus node={node} />,
-  sort: (node) => nodeStatus(node).label,
-};
-const wireguard: Column<NodeRecord> = {
-  key: "wireguard",
-  label: "WireGuard IP",
-  width: "120px",
-  cell: (node) => node.wireguard,
-  sort: (node) => node.wireguard,
-};
-
-function load(key: string, label: string, ratio: (metrics: Metrics) => number, limits: { warn?: number; bad?: number } = {}): Column<NodeRecord> {
+const none = <span className="mcx-nodes-none">—</span>;
+function load(key: string, label: string, ratio: (metrics: Metrics) => number, from?: number): Column<NodeRow> {
   return {
     key,
     label,
     flex: true,
-    cell: ({ metrics }) => (metrics ? <Meter ratio={ratio(metrics)} {...limits} /> : <span className="mcx-nodes-none">—</span>),
+    ...(from && { from }),
+    cell: ({ metrics }) => (metrics ? <Meter ratio={ratio(metrics)} {...FULL} /> : none),
     sort: ({ metrics }) => (metrics ? ratio(metrics) : -1),
   };
 }
-const TRACKED: readonly Column<NodeRecord>[] = [
-  name,
-  status,
+/** What is behind on a node, in words. */
+const behind = ({ restart, packages, tools = 0 }: NodeRow) =>
+  [packages && !restart && "packages", tools && plural(tools, "tool")].filter(Boolean).join(", ");
+const Updates = (node: NodeRow) => {
+  if (node.tools === undefined) return none;
+  const late = behind(node);
+  return (
+    <span className="mcx-recording-asks">
+      {node.restart && <Status state="attention">Restart</Status>}
+      <span>{late ? `${start(late)} behind` : !node.restart && "None behind"}</span>
+    </span>
+  );
+};
+/** Both in one line. */
+const asksOf = (node: NodeRow) => {
+  const known = node.vulnerabilities;
+  const late = behind(node);
+  return [
+    node.restart && "Needs a restart",
+    late && `${node.restart ? late : start(late)} behind`,
+    !!known?.known && (known.urgent ? plural(known.urgent, "vulnerability needs you", "vulnerabilities need you") : plural(known.known, "vulnerability", "vulnerabilities")),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+};
+const free = ([used, total]: readonly [number, number]) => {
+  const left = total - used;
+  return left < 1000 ? `${Math.round(left)}G free` : `${(left / 1000).toFixed(1)}T free`;
+};
+const COLUMNS: readonly Column<NodeRow>[] = [
+  { key: "name", label: "Name", width: "112px", cell: (node) => <span data-tip={node.roles.join(", ")}>{node.name}</span>, sort: (node) => node.name },
+  { key: "status", label: "Status", width: "112px", cell: (node) => <NodeStatus node={node} />, sort: (node) => nodeStatus(node).label },
+  load("cpu", "CPU now", ({ cores }) => average(cores)),
+  load("memory", "Memory now", ({ memory }) => share(memory), 480),
   {
-    key: "roles",
-    label: "Roles",
-    from: 760,
-    width: "64px",
-    cell: (node) => <span data-tip={node.roles.join(", ")}>{node.roles.length}</span>,
-    sort: (node) => node.roles.length,
+    key: "disk",
+    label: "Disk",
+    flex: true,
+    cell: ({ metrics, filling }) =>
+      metrics ? (
+        <span className="mcx-nodes-free">
+          <Meter ratio={share(metrics.disk)} reading={free(metrics.disk)} {...DISK_FULL} {...(filling && { warn: 0 })} />
+        </span>
+      ) : (
+        none
+      ),
+    sort: ({ metrics }) => (metrics ? share(metrics.disk) : -1),
   },
-  { ...wireguard, from: 620 },
-  load("cpu", "CPU", ({ cores }) => average(cores)),
-  load("memory", "Mem", ({ memory }) => share(memory)),
-  load("disk", "Disk", ({ disk }) => share(disk), { warn: 0.8, bad: 0.9 }),
-  { key: "uptime", label: "Uptime", from: 700, width: "80px", muted: true, cell: (node) => node.metrics?.uptime ?? "—" },
+  {
+    key: "updates",
+    label: "Updates",
+    from: 980,
+    width: "176px",
+    cell: Updates,
+    sort: ({ restart, tools }) => (tools === undefined ? -1 : (restart ? 1000 : 0) + tools),
+  },
+  {
+    key: "vulnerabilities",
+    label: "Vulnerabilities",
+    from: 980,
+    width: "184px",
+    cell: ({ vulnerabilities: known }) => <KnownCell known={known} />,
+    sort: ({ vulnerabilities: known }) => knownOrder(known),
+  },
+  { key: "wireguard", label: "WireGuard IP", from: 1200, width: "116px", cell: (node) => node.wireguard, sort: (node) => node.wireguard },
+  { key: "uptime", label: "Uptime", from: 1200, width: "84px", align: "end", cell: (node) => node.metrics?.uptime ?? "—" },
 ];
-const OTHER: readonly Column<NodeRecord>[] = [
-  name,
-  status,
-  { key: "architecture", label: "Architecture", from: 480, flex: true, muted: true, cell: (node) => node.architecture, sort: (node) => node.architecture },
-  { ...wireguard, flex: true },
-];
+/** The rows of the recording that name nodes. What is behind and what is vulnerable are columns here: per node they are
+ *  a fact, not a trend. */
+const ROWS = ["cpu", "memory", "disk"];
+const KEY = "node:";
 
 export function NodesList({ open }: Pick<PageProps, "open">) {
+  const fleet = useFleet();
+  const { history, scene, state } = fleet;
   const all = NODE_RECORDS.use();
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("All");
-  const state = useLabChoice("Mission Control", "nodesState", "Nodes", ["ready", "loading", "error", "empty"]);
+  const list = useLabChoice("Mission Control", "nodesState", "Nodes", ["ready", "loading", "error", "empty"]);
   const measured = useLabChoice("Mission Control", "nodesMetrics", "Node metrics", ["ready", "unavailable"]) === "ready";
-  const nodes = state === "ready" ? (measured ? all : all.map(({ metrics: _, ...node }): NodeRecord => node)) : [];
+  const { waiting, notes: missing } = useRowState(fleet, "disk", "Disks");
+  const links = useLinks((node: NodeRow) => KEY + node.id);
+  const loading = waiting || list === "loading";
+  const known = history.open.total !== undefined;
+  const nodes = nodesIn(all, scene, history).map((node) => rowOf(measured ? node : (({ metrics: _, ...rest }) => rest)(node), history, known));
   const words = search.trim().toLowerCase();
   const shown = nodes.filter(
     (node) =>
@@ -101,27 +170,40 @@ export function NodesList({ open }: Pick<PageProps, "open">) {
         .toLowerCase()
         .includes(words),
   );
-  const table = (label: string, tracked: boolean, columns: readonly Column<NodeRecord>[]) => {
-    const rows = shown.filter((node) => node.tracked === tracked);
-    return (
-      <Card title={label} count={rows.length}>
-        <div className="mcx-nodes-list mcx-nodes-even" data-tracked={tracked || undefined}>
-          <Table
-            label={label}
-            columns={columns}
-            rows={rows}
-            rowId={(node) => node.id}
-            onOpen={(node) => open({ item: node.id })}
-            detail={(node) => (tracked ? [node.wireguard, node.roles.join(", ")].join(" · ") : node.architecture)}
-            empty={words || filter !== "All" ? "No node matches." : "None."}
-          />
-        </div>
-      </Card>
-    );
+  const notes = {
+    ...(!measured && Object.fromEntries(ROWS.map((id) => [id, "Nothing is measured. Prometheus does not answer."]))),
+    ...missing,
   };
+  const create = () => open({ item: "new" });
+  const add = <PanelBarButton icon="add" label="Create node" onClick={create} />;
+  if (state === "error" || list === "empty")
+    return (
+      <Page label="Nodes" title={<span aria-hidden="true">Nodes</span>} actions={add}>
+        {list === "empty" ? (
+          <EmptyState icon="server" title="No nodes" action={{ label: "Create node", icon: "add", onClick: create }}>
+            Add the first machine to the fleet.
+          </EmptyState>
+        ) : (
+          <Failed title="Nodes not loaded" message="The Hub did not answer in time." retry={() => {}} />
+        )}
+      </Page>
+    );
   return (
     <Page
       label="Nodes"
+      period={<PeriodFilter />}
+      rows={
+        <Recording
+          history={history}
+          tracks={rowsOn(fleet, { view: "nodes", itemOf: (name) => name }, ROWS)}
+          waiting={loading}
+          notes={notes}
+          {...links.rows}
+          lineTo={(key) => ({ view: "nodes", item: key.slice(KEY.length) })}
+          open={open}
+        />
+      }
+      line={false}
       search={search}
       onSearch={setSearch}
       filters={
@@ -143,23 +225,26 @@ export function NodesList({ open }: Pick<PageProps, "open">) {
               }}
             />
           )}
-          <PanelBarButton icon="add" label="Create node" onClick={() => open({ item: "new" })} />
+          {add}
         </>
       }
     >
-      {state === "loading" ? (
+      {loading ? (
         <Loading />
-      ) : state === "error" ? (
+      ) : list === "error" ? (
         <Failed title="Nodes not loaded" message="The Hub did not answer in time." retry={() => {}} />
-      ) : state === "empty" ? (
-        <EmptyState icon="server" title="No nodes" action={{ label: "Create node", icon: "add", onClick: () => open({ item: "new" }) }}>
-          Add the first machine to the fleet.
-        </EmptyState>
       ) : (
-        <Cards>
-          {table("Tracked nodes", true, TRACKED)}
-          {table("Other nodes", false, OTHER)}
-        </Cards>
+        <Table
+          label="Nodes"
+          columns={COLUMNS}
+          rows={shown}
+          rowId={(node) => node.id}
+          onOpen={(node) => open({ item: node.id })}
+          {...links.list}
+          // Without their columns, what is behind and what is vulnerable stand under all of the row
+          detail={(node, out) => (out.includes("updates") && asksOf(node)) || null}
+          empty={words || filter !== "All" ? "No node matches." : "None."}
+        />
       )}
     </Page>
   );

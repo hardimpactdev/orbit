@@ -10,34 +10,52 @@
 .mcx-nodes-even .mcx-table th[style*="%"] {
   width: auto !important;
 }
-@container mc-page (min-width: 640px) {
-  .mcx-nodes-list .mcx-table th:first-child {
-    width: 148px !important;
-  }
+/* The list: every column its own width, what is left is for the meters. */
+.mcx[aria-label="Nodes"] .mcx-body > .mcx-table table {
+  table-layout: fixed;
 }
-.mcx-nodes-list .mcx-meter {
+.mcx[aria-label="Nodes"] .mcx-body > .mcx-table th[style*="%"] {
+  width: auto !important;
+}
+.mcx[aria-label="Nodes"] .mcx-body > .mcx-table .mcx-meter {
   display: flex;
 }
-.mcx-nodes-list .mcx-meter > i {
+.mcx[aria-label="Nodes"] .mcx-body > .mcx-table .mcx-meter > i {
   flex: 1;
 }
-.mcx-nodes-list .mcx-meter > span:last-child {
+.mcx[aria-label="Nodes"] .mcx-body > .mcx-table .mcx-meter > span:last-child {
   min-width: 4ch;
 }
-/* A narrow list has room for the figures, not for their tracks, and its bar for the filters' words. */
+/* How much is free takes more words than a share: its readings end on one line. */
+.mcx[aria-label="Nodes"] .mcx-nodes-free .mcx-meter > span:last-child {
+  min-width: 62px;
+}
+/* Without room for their tracks the figures stand alone. */
 @container mc-page (max-width: 639.98px) {
-  .mcx-nodes-list .mcx-meter > i {
+  .mcx[aria-label="Nodes"] .mcx-body > .mcx-table .mcx-meter > i {
     display: none;
   }
-  .mcx-nodes-list .mcx-table th:nth-child(2) {
+  .mcx[aria-label="Nodes"] .mcx-nodes-free .mcx-meter > span:last-child {
+    min-width: 0;
+  }
+  .mcx[aria-label="Nodes"] .mcx-body > .mcx-table th:first-child {
+    width: auto !important;
+  }
+  .mcx[aria-label="Nodes"] .mcx-body > .mcx-table th:nth-child(2) {
     width: 100px !important;
   }
-  .mcx-nodes-list[data-tracked] .mcx-table th[style*="%"]:not(:first-child) {
-    width: 46px !important;
+  .mcx[aria-label="Nodes"] .mcx-body > .mcx-table th[style*="%"] {
+    width: 78px !important;
+  }
+  .mcx[aria-label="Nodes"] .mcx-body > .mcx-table th[aria-label="Memory now"] {
+    width: 116px !important;
+  }
+  .mcx[aria-label="Nodes"] .mcx-body > .mcx-table th[style*="%"]:last-child {
+    width: 88px !important;
   }
 }
 @container mc-page (max-width: 419.98px) {
-  .mcx-nodes-filter > small {
+  .mcx .mcx-nodes-filter > small {
     display: none;
   }
 }
@@ -108,6 +126,7 @@
 }
 .mcx-nodes-actions {
   display: inline-flex;
+  vertical-align: top;
 }
 .mcx-table [data-differs] {
   color: var(--state-warning);

@@ -143,7 +143,7 @@ export function NodeTools({ node, say }: { node: NodeRecord; say: (result: Resul
             }
             columns={[
               { key: "package", label: "Package", flex: true, cell: (tool) => <span data-tip={tool.name && tool.package}>{displayName(tool)}</span>, sort: displayName },
-              { key: "manager", label: "Manager", from: 480, muted: true, cell: (tool) => tool.manager, sort: (tool) => tool.manager },
+              { key: "manager", label: "Manager", from: 480, cell: (tool) => tool.manager, sort: (tool) => tool.manager },
               { key: "recorded", label: "Recorded", from: 420, cell: (tool) => tool.version },
               {
                 key: "observed",
@@ -154,14 +154,14 @@ export function NodeTools({ node, say }: { node: NodeRecord; say: (result: Resul
                   return <span data-differs={(seen && version !== tool.version && version !== "not scanned") || undefined}>{version}</span>;
                 },
               },
-              { key: "constraint", label: "Constraint", from: 700, muted: true, cell: (tool) => tool.constraint ?? "—" },
+              { key: "constraint", label: "Constraint", from: 700, cell: (tool) => tool.constraint ?? "—" },
               {
                 key: "status",
                 label: "Status",
                 cell: (tool) => <Status {...(tool.failure && { state: "failed" })}>{tool.failure ? "Failed" : "Installed"}</Status>,
                 sort: (tool) => (tool.failure ? "Failed" : "Installed"),
               },
-              { key: "failure", label: "Failure", from: 780, flex: true, muted: true, cell: (tool) => <span data-tip={tool.failure}>{tool.failure ?? "—"}</span> },
+              { key: "failure", label: "Failure", from: 780, flex: true, cell: (tool) => (tool.failure ? <span data-tip={tool.failure}>{tool.failure}</span> : "—") },
               {
                 key: "actions",
                 label: "",
@@ -188,11 +188,11 @@ export function NodeTools({ node, say }: { node: NodeRecord; say: (result: Resul
                 detail={(entry) => `observed ${entry.version} · ${entry.dependency ? "dependency" : "root"} · ${entry.block ?? "supported"}`}
                 columns={[
                   { key: "package", label: "Package", flex: true, cell: (entry) => entry.package, sort: (entry) => entry.package },
-                  { key: "manager", label: "Manager", muted: true, cell: (entry) => entry.manager, sort: (entry) => entry.manager },
-                  { key: "kind", label: "Kind", from: 420, muted: true, cell: (entry) => entry.kind, sort: (entry) => entry.kind },
+                  { key: "manager", label: "Manager", cell: (entry) => entry.manager, sort: (entry) => entry.manager },
+                  { key: "kind", label: "Kind", from: 420, cell: (entry) => entry.kind, sort: (entry) => entry.kind },
                   { key: "observed", label: "Observed", from: 480, cell: (entry) => entry.version },
-                  { key: "dependency", label: "Dependency", from: 620, muted: true, cell: (entry) => (entry.dependency ? "Yes" : "—") },
-                  { key: "support", label: "Support", from: 560, flex: true, muted: true, cell: (entry) => entry.block ?? "supported" },
+                  { key: "dependency", label: "Dependency", from: 620, cell: (entry) => (entry.dependency ? "Yes" : "—") },
+                  { key: "support", label: "Support", from: 560, flex: true, cell: (entry) => entry.block ?? "supported" },
                   {
                     key: "adopt",
                     label: "",

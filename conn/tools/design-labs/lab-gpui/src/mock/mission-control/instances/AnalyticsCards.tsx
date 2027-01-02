@@ -1,18 +1,16 @@
 // An instance's visitors: its figures and its most visited pages. In production for a period, with what the
 // cache and sleeping did to each page.
-import { useState } from "react";
-import { Card, Nothing, PanelBarButton, PanelBarGroup, Property, PropertyList, Table, type Column } from "../shared";
+import { Card, Nothing, Property, PropertyList, Table, type Column } from "../shared";
 import type { AnalyticsPage, InstanceRecord, Period } from "./fixture";
 
-const PERIODS: Readonly<Record<Period, string>> = { "24h": "Today", "7d": "7d", "30d": "30d" };
-const all = Object.keys(PERIODS) as Period[];
+const all: readonly Period[] = ["24h", "7d", "30d"];
 const number = new Intl.NumberFormat("en-US");
 const percent = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 1 });
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const days = (period: Period) => (period === "7d" ? 7 : 30);
 
-export function AnalyticsCards({ record, unavailable }: { record: InstanceRecord; unavailable: boolean }) {
-  const [period, setPeriod] = useState<Period>("24h");
+/** `period` is the page's: that of the rows over it. */
+export function AnalyticsCards({ record, unavailable, period }: { record: InstanceRecord; unavailable: boolean; period: Period }) {
   const { analytics } = record;
   if (!analytics?.enabled) return null;
   const error = unavailable ? "Stats cannot be read." : analytics.error;
@@ -37,67 +35,45 @@ export function AnalyticsCards({ record, unavailable }: { record: InstanceRecord
     },
     ...(production
       ? ([
-          {
-            key: "hits",
-            label: "Cache hit rate",
-            align: "end",
-            from: 380,
-            cell: (page) => (page.hitRate === null ? "—" : percent.format(page.hitRate)),
-            sort: (page) => page.hitRate ?? -1,
-          },
-          {
-            key: "wakes",
-            label: "Wakes",
-            align: "end",
-            from: 380,
-            cell: (page) => number.format(page.wakes[period]),
-            sort: (page) => page.wakes[period],
-          },
-        ] satisfies Column<AnalyticsPage>[])
+        {
+          key: "hits",
+          label: "Cache hit rate",
+          align: "end",
+          from: 380,
+          cell: (page) => (page.hitRate === null ? "—" : percent.format(page.hitRate)),
+          sort: (page) => page.hitRate ?? -1,
+        },
+        {
+          key: "wakes",
+          label: "Wakes",
+          align: "end",
+          from: 380,
+          cell: (page) => number.format(page.wakes[period]),
+          sort: (page) => page.wakes[period],
+        },
+      ] satisfies Column<AnalyticsPage>[])
       : []),
   ];
   return (
     <>
-      <Card title="Analytics">
-        <PropertyList>
-          <Property icon="globe" label="Site">
-            <span className="mc-cut">{record.domain}</span>
-          </Property>
-          <Property icon="activity" label="Live visitors">
-            {number.format(analytics.live)}
-          </Property>
-          {production ? (
-            <>
-              <Property icon="users" label={`Visitors · ${PERIODS[period]}`}>
-                {number.format(analytics.visitors[period])}
-              </Property>
-              <Property icon="show" label={`Pageviews · ${PERIODS[period]}`}>
-                {number.format(analytics.pageviews[period])}
-              </Property>
-            </>
-          ) : (
-            all.map((range) => (
+      {/* In production the rows over it have who came, and its address stands under the title */}
+      {!production && (
+        <Card title="Analytics">
+          <PropertyList>
+            <Property icon="activity" label="Live visitors">
+              {number.format(analytics.live)}
+            </Property>
+            {all.map((range) => (
               <Property key={range} icon="users" label={`Past ${range}`}>
                 {number.format(analytics.visitors[range])}
               </Property>
-            ))
-          )}
-        </PropertyList>
-      </Card>
+            ))}
+          </PropertyList>
+        </Card>
+      )}
       <Card
         title="Top pages"
         {...(pages.length > 0 && { count: pages.length })}
-        actions={
-          production && (
-            <PanelBarGroup role="group" aria-label="Analytics period">
-              {all.map((choice) => (
-                <PanelBarButton key={choice} label={PERIODS[choice]} aria-pressed={choice === period} onClick={() => setPeriod(choice)}>
-                  {PERIODS[choice]}
-                </PanelBarButton>
-              ))}
-            </PanelBarGroup>
-          )
-        }
       >
         <Table
           label="Top pages"
@@ -111,12 +87,12 @@ export function AnalyticsCards({ record, unavailable }: { record: InstanceRecord
               ? "Plausible recorded no pages for this period."
               : period === "24h"
                 ? "No pageviews yet today."
-                : `No pages in the previous ${days(period)} full days. Select Today to see today's visits.`
+                : `No pages in the previous ${days(period)} full days.`
           }
         />
         {production && pages.length > 0 && (
           <p className="mcx-instances-note">
-            {period === "24h" ? `Cache hits and wakes since midnight (${zone}).` : `Previous ${days(period)} full days through yesterday (${zone}).`}
+            {number.format(analytics.pageviews[period])} pageviews. Cache hits and wakes {period === "24h" ? "since midnight" : `of the previous ${days(period)} full days`} ({zone}).
           </p>
         )}
       </Card>

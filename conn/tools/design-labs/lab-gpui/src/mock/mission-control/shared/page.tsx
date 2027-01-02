@@ -1,4 +1,5 @@
-// A list page: its bar (search, filters, actions) over what scrolls.
+// A list page: its bar (search, filters, actions) over what scrolls. With rows on top the page's name and period have a
+// bar of their own, and the other one goes with the list, right over what it searches.
 import { Children, Fragment, isValidElement, type ReactNode } from "react";
 import { Menu } from "../../Menu";
 import { ConnectionStatus } from "../../MissionControlConnection";
@@ -6,7 +7,7 @@ import { PanelBar, PanelBarDivider, PanelBarFilter, PanelBarGroup, PanelBarSearc
 import "./shared.css";
 
 /** A fragment's parts count one by one. */
-const parts = (children: ReactNode): ReactNode[] =>
+export const parts = (children: ReactNode): ReactNode[] =>
   Children.toArray(children).flatMap((child) =>
     isValidElement<{ children?: ReactNode }>(child) && child.type === Fragment ? parts(child.props.children) : [child],
   );
@@ -18,11 +19,17 @@ export function Page({
   searchLabel = `Search ${label.toLowerCase()}`,
   filters,
   actions,
+  title,
   line = true,
+  rows,
+  period,
+  tools,
   children,
 }: {
   /** The page's name: a heading that is read, not drawn. */
   label: string;
+  /** What stands where the search would, in a bar that has filters or actions but no search: the name, drawn. */
+  title?: ReactNode;
   search?: string;
   /** Gives the bar a search. */
   onSearch?: (value: string) => void;
@@ -31,10 +38,44 @@ export function Page({
   filters?: ReactNode;
   /** `PanelBarButton`s; they share one container. */
   actions?: ReactNode;
-  /** A line under the bar. Without it a `roomy` table's headings stand in one surface with the bar. */
+  /** A line under the bar. Without it a table's headings stand in one surface with the bar. */
   line?: boolean;
+  /** The rows of the recording that the page opens with. */
+  rows?: ReactNode;
+  /** The rows' period, at the end of the page's bar. */
+  period?: ReactNode;
+  /** With rows: a bar of the list's own, in place of search, filters and actions. */
+  tools?: ReactNode;
   children: ReactNode;
 }) {
+  if (rows)
+    return (
+      <section className="mcx" aria-label={label}>
+        <h2 className="mcx-sr">{label}</h2>
+        <PanelBar line label={`${label} period`} className="mcx-page-bar">
+          <PanelBarText className="mcx-bar-title">
+            <span aria-hidden="true">{label}</span>
+          </PanelBarText>
+          <PanelBarSpacer />
+          <PanelBarGroup>{period}</PanelBarGroup>
+          <span className="mcx-bar-connection">
+            <ConnectionStatus />
+          </span>
+        </PanelBar>
+        <div className="mcx-body mcx-body-rows">
+          {rows}
+          <div className="mcx-list-bar">
+            {tools ?? (
+              <PanelBar line={line} label={`${label} toolbar`}>
+                {onSearch ? <PanelBarSearch label={searchLabel} value={search} onChange={onSearch} clearable /> : <PanelBarSpacer />}
+                <Controls filters={filters} actions={actions} />
+              </PanelBar>
+            )}
+          </div>
+          {children}
+        </div>
+      </section>
+    );
   return (
     <section className="mcx" aria-label={label}>
       <h2 className="mcx-sr">{label}</h2>
@@ -52,19 +93,12 @@ export function Page({
           {onSearch ? (
             <PanelBarSearch label={searchLabel} value={search} onChange={onSearch} clearable />
           ) : (
-            <PanelBarSpacer />
+            <>
+              {title && <PanelBarText className="mcx-bar-title">{title}</PanelBarText>}
+              <PanelBarSpacer />
+            </>
           )}
-          {filters && (
-            <PanelBarGroup>
-              {parts(filters).map((filter, index) => (
-                <Fragment key={index}>
-                  {index > 0 && <PanelBarDivider />}
-                  {filter}
-                </Fragment>
-              ))}
-            </PanelBarGroup>
-          )}
-          {actions && <PanelBarGroup>{actions}</PanelBarGroup>}
+          <Controls filters={filters} actions={actions} />
           <span className="mcx-bar-connection">
             <ConnectionStatus />
           </span>
@@ -74,6 +108,22 @@ export function Page({
     </section>
   );
 }
+
+const Controls = ({ filters, actions }: { filters: ReactNode; actions: ReactNode }) => (
+  <>
+    {filters && (
+      <PanelBarGroup>
+        {parts(filters).map((filter, index) => (
+          <Fragment key={index}>
+            {index > 0 && <PanelBarDivider />}
+            {filter}
+          </Fragment>
+        ))}
+      </PanelBarGroup>
+    )}
+    {actions && <PanelBarGroup>{actions}</PanelBarGroup>}
+  </>
+);
 
 /** One choice in a page's bar. An empty value is all of them. In a narrow bar only the icon stays. */
 export function Filter({

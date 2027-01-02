@@ -1,4 +1,5 @@
 // The operations of the shared fleet: the orders Hub gave its nodes, with their steps and output. Invented.
+import type { Scene } from "../recording/history";
 import { instanceById, instanceName, nodeById } from "../shared/fleet";
 import { PROCESSES } from "../processes/fixture";
 import { before, clock } from "../processes/workload";
@@ -21,6 +22,8 @@ export interface Step {
 export interface Target {
   readonly type: "instance" | "node" | "process" | "schedule" | "task" | "route";
   readonly id: string;
+  /** The name of what is not there any more, as the instance of a task that is done. */
+  readonly gone?: string;
 }
 
 export interface Operation {
@@ -105,7 +108,7 @@ const PLANS: Readonly<Record<string, readonly StepPlan[]>> = {
 
 const RELEASE = { release: "20261229143102", commit: "4c1f09a7be21" };
 
-function operation(
+export function operation(
   id: number,
   kind: string,
   target: Target,
@@ -164,7 +167,7 @@ function operation(
     ...rest,
   };
 }
-const on = (type: Target["type"], id: string): Target => ({ type, id });
+export const on = (type: Target["type"], id: string): Target => ({ type, id });
 const MINUTE = 60;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
@@ -209,62 +212,62 @@ export const OPERATIONS: readonly Operation[] = [
   operation(8835, "tasks.check", on("task", "482"), "succeeded", 51 * MINUTE, 312, "orbit-agent", "node-1", {
     result: { passed: "9", failed: "0" },
   }),
-  operation(8834, "instance.wake", on("instance", "lumen-dev"), "succeeded", 78 * MINUTE, 6, "dev-two", "node-3"),
-  operation(8833, "tasks.copy_turn", on("task", "489"), "succeeded", 100 * MINUTE, 3, "orbit-agent", "node-2"),
-  operation(8832, "instance.create", on("instance", "task-489"), "succeeded", 2 * HOUR, 19, "orbit-agent", "node-1", {
+  operation(8833, "instance.wake", on("instance", "lumen-dev"), "succeeded", 78 * MINUTE, 6, "dev-two", "node-3"),
+  operation(8832, "tasks.copy_turn", on("task", "489"), "succeeded", 100 * MINUTE, 3, "orbit-agent", "node-2"),
+  operation(8830, "instance.create", on("instance", "task-489"), "succeeded", 2 * HOUR, 19, "orbit-agent", "node-1", {
     input: { project: "orbit", branch: "tasks/489", placement: "node-2" },
     result: { domain: "task-489.orbit.example.test" },
   }),
-  operation(8831, "instance.deploy", on("instance", "lumen-production"), "cancelled", 3 * HOUR, 23, "dev-two", "node-3", {
+  operation(8828, "instance.deploy", on("instance", "lumen-production"), "cancelled", 3 * HOUR, 23, "dev-two", "node-3", {
     at: 2,
     cancelRequested: true,
     input: { branch: "main", commit: "18fa77d0c93b" },
   }),
-  operation(8830, "instance.sleep", on("instance", "quill-dev"), "succeeded", 5 * HOUR, 3, "orbit-hub", undefined),
-  operation(8829, "instance.setup", on("instance", "harbor-dev"), "failed", 6 * HOUR, 44, "dev-two", "node-3", {
+  operation(8826, "instance.sleep", on("instance", "quill-dev"), "succeeded", 5 * HOUR, 3, "orbit-hub", undefined),
+  operation(8825, "instance.setup", on("instance", "harbor-dev"), "failed", 6 * HOUR, 44, "dev-two", "node-3", {
     at: 1,
     stderr: ["Class \"HarborSeeder\" does not exist"],
     errorCode: "instance.setup_step_failed",
     error: "php artisan db:seed exited 1",
   }),
-  operation(8828, "schedule.run", on("schedule", "orbit-production-backup"), "succeeded", 11 * HOUR + 32 * MINUTE, 34, "orbit-hub", undefined),
-  operation(8827, "node.converge", on("node", "node-4"), "failed", 17 * HOUR, 61, "orbit-hub", undefined, {
+  operation(8822, "schedule.run", on("schedule", "orbit-production-backup"), "succeeded", 11 * HOUR + 32 * MINUTE, 34, "orbit-hub", undefined),
+  operation(8816, "node.converge", on("node", "node-4"), "failed", 17 * HOUR, 61, "orbit-hub", undefined, {
     at: 0,
     output: [],
     errorCode: "node.offline",
     error: "The node did not answer within 60 seconds.",
     input: { role: "app-dev", reason: "release" },
   }),
-  operation(8826, "instance.rollback", on("instance", "harbor-production"), "succeeded", 18 * HOUR, 14, "dev-one", "node-2", {
+  operation(8814, "instance.rollback", on("instance", "harbor-production"), "succeeded", 18 * HOUR, 14, "dev-one", "node-2", {
     input: { release: "20261228" },
     result: { release: "20261228", commit: "6ad0f1e922c7" },
   }),
-  operation(8825, "instance.deploy", on("instance", "harbor-production"), "succeeded", 18 * HOUR + 9 * MINUTE, 71, "dev-one", "node-2", {
+  operation(8813, "instance.deploy", on("instance", "harbor-production"), "succeeded", 18 * HOUR + 9 * MINUTE, 71, "dev-one", "node-2", {
     input: { branch: "main", commit: "e2b81f40a6d9" },
     result: RELEASE,
   }),
-  operation(8824, "tasks.check", on("task", "476"), "interrupted", 21 * HOUR, 140, "orbit-agent", "node-1", {
+  operation(8812, "tasks.check", on("task", "476"), "interrupted", 21 * HOUR, 140, "orbit-agent", "node-1", {
     at: 1,
     errorCode: "operation.interrupted",
     error: "The node restarted while the checks ran.",
   }),
-  operation(8823, "node.converge", on("node", "node-1"), "succeeded", 23 * HOUR, 96, "orbit-hub", undefined, {
+  operation(8810, "node.converge", on("node", "node-1"), "succeeded", 23 * HOUR, 96, "orbit-hub", undefined, {
     input: { role: "hub", reason: "release" },
     result: { changed: "2", unchanged: "12" },
   }),
-  operation(8822, "instance.deploy", on("instance", "ledger-production"), "succeeded", 26 * HOUR, 83, "dev-two", "Removed Node (7)", {
+  operation(8807, "instance.deploy", on("instance", "ledger-production"), "succeeded", 26 * HOUR, 83, "dev-two", "Removed Node (7)", {
     input: { branch: "main", commit: "0c44be7a913f" },
     result: RELEASE,
   }),
-  operation(8821, "instance.create", on("instance", "ledger-invoice-export"), "succeeded", DAY + 5 * HOUR, 22, "dev-one", "node-2", {
+  operation(8805, "instance.create", on("instance", "ledger-invoice-export"), "succeeded", DAY + 5 * HOUR, 22, "dev-one", "node-2", {
     input: { project: "ledger", branch: "invoice-export", placement: "node-2" },
     result: { domain: "invoice-export.ledger.example.test" },
   }),
-  operation(8820, "instance.deploy", on("instance", "orbit-production"), "succeeded", 2 * DAY + HOUR, 94, "dev-one", "node-2", {
+  operation(8793, "instance.deploy", on("instance", "orbit-production"), "succeeded", 2 * DAY + HOUR, 94, "dev-one", "node-2", {
     input: { branch: "main", commit: "77d1c0b5e8f2" },
     result: RELEASE,
   }),
-  operation(8819, "node.converge", on("node", "node-2"), "succeeded", 2 * DAY + 3 * HOUR, 71, "orbit-hub", undefined),
+  operation(8792, "node.converge", on("node", "node-2"), "succeeded", 2 * DAY + 3 * HOUR, 71, "orbit-hub", undefined),
 ];
 
 /** What the inspector opens: one operation in every state. */
@@ -272,10 +275,10 @@ export const EXAMPLES: Readonly<Record<string, string>> = {
   queued: "8844",
   running: "8841",
   failed: "8836",
-  "node offline": "8827",
-  interrupted: "8824",
-  cancelled: "8831",
-  succeeded: "8825",
+  "node offline": "8816",
+  interrupted: "8812",
+  cancelled: "8828",
+  succeeded: "8813",
   "no steps": "8842",
   gone: "8100",
 };
@@ -288,7 +291,8 @@ export const titleOf = ({ kind }: Operation) =>
   kind === "instance.deploy" ? "Deploy" : kind === "instance.rollback" ? "Rollback" : "Operation";
 
 /** A target in words: `relay/production`, `node-3`, `task 482`. */
-export function targetName({ type, id }: Target) {
+export function targetName({ type, id, gone }: Target) {
+  if (gone) return gone;
   if (type === "instance") return instanceName(instanceById(id)!);
   if (type === "node") return nodeById(id)!.name;
   if (type === "process") return PROCESSES.find((process) => process.id === id)?.name ?? `process ${id}`;
@@ -296,8 +300,8 @@ export function targetName({ type, id }: Target) {
   return `${type} ${id}`;
 }
 /** The page of a target, for those that have one. */
-export const targetView = ({ type }: Target) =>
-  ({ instance: "instances", node: "nodes", process: "processes", schedule: "schedules" } as Record<string, string>)[type];
+export const targetView = ({ type, gone }: Target) =>
+  gone ? undefined : ({ instance: "instances", node: "nodes", process: "processes", schedule: "schedules" } as Record<string, string>)[type];
 
 /** What happened, line by line: each step with what it wrote, then how it ended. */
 export function logOf(operation: Operation) {

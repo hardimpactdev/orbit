@@ -1,32 +1,35 @@
-// A provider: its accounts, what is left of each, and whether the router uses them.
-import { useEffect, useState, type ReactNode } from "react";
+// A provider: its accounts, how much of their limits is used, and whether the router uses them.
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import {
   Card,
   Cards,
   Detail,
   DetailNotice,
   PanelBarGroup,
+  Properties,
   Property,
-  PropertyList,
   Status,
   Switch,
   Table,
   usePrompt,
+  type PageProps,
 } from "../shared";
+import { Ahead } from "../recording/Ahead";
+import { PeriodFilter, useLinks, useRowState, type Fleet } from "../recording/fleet";
+import { accountOutlooks } from "../recording/outlook";
+import { tokensOf } from "../recording/provider";
+import { Recording } from "../recording/Recording";
 import type { Account, Provider } from "./fixture";
-import { PACE_LEGEND, paced, pooled, QuotaBars, QuotaResets, remainingText, resetText } from "./quota";
+import { limitColumns, limitWords, usedText } from "./limits";
 
-/** What the last reading of an account gave. */
-const collected = (account: Account) =>
-  account.error ?? (account.disabled ? "Disabled" : account.windows.length ? "Cached" : "No quota reported");
-
+/** Whether an account is used, and why its limits are not known. */
 const AccountState = ({ account }: { account: Account }) =>
   account.disabled ? (
     <Status>Disabled</Status>
   ) : account.error ? (
-    <Status state="failed">Error</Status>
+    <Status state="failed">{account.error}</Status>
   ) : (
-    <Status>OK</Status>
+    <Status>{account.windows.length ? "OK" : "No limit reported"}</Status>
   );
 
 export function ProviderDetail({
@@ -35,15 +38,19 @@ export function ProviderDetail({
   refresh,
   fails,
   onSwitch,
+  fleet,
+  open,
   onBack,
 }: {
   provider: Provider;
   updated: string;
-  /** The button that reads the quotas again. */
+  /** The button that reads the limits again. */
   refresh: ReactNode;
   /** The router refuses to switch an account. */
   fails: boolean;
   onSwitch: (id: string, disabled: boolean) => void;
+  fleet: Fleet;
+  open: PageProps["open"];
   onBack: () => void;
 }) {
   const said = usePrompt();
@@ -60,14 +67,26 @@ export function ProviderDetail({
     }, 600);
     return () => clearTimeout(timer);
   }, [switching]);
-  const windows = pooled(provider.accounts);
+  const tokens = tokensOf(fleet.history, provider.id);
+  const ahead = fleet.state === "new" ? [] : accountOutlooks(provider.accounts);
+  const opening = useRowState(fleet, "tokens", "Tokens");
+  const links = useLinks((account: Account) => `account:${account.id}`);
   return (
     <Detail
       list="AI router"
       current={provider.name}
       onBack={onBack}
       title={provider.name}
-      actions={<PanelBarGroup>{refresh}</PanelBarGroup>}
+      actions={
+        <>
+          {tokens && (
+            <PanelBarGroup>
+              <PeriodFilter />
+            </PanelBarGroup>
+          )}
+          <PanelBarGroup>{refresh}</PanelBarGroup>
+        </>
+      }
       notices={
         refused ? (
           <DetailNotice tone="error" lead="Account not switched">
@@ -77,79 +96,65 @@ export function ProviderDetail({
           said.view
         )
       }
-      properties={
-        <PropertyList>
-          <Property icon="clock" label="Cache updated">
+    >
+      {tokens && <Recording history={fleet.history} tracks={[tokens]} open={open} {...opening} />}
+      {ahead.length > 0 && (
+        <Ahead waiting={opening.waiting} providers={ahead} open={open} label={ahead.length > 1 ? "Fullest account" : "Account limit"} kind="account" to={null} pointed={links.pointed} onPoint={links.rows.onPoint} />
+      )}
+      <Cards>
+        <Properties>
+          <Property icon="clock" label="Limits read">
             {updated}
           </Property>
-          <Property icon="usage" label="Windows">
-            {windows.map(remainingText).join(" · ") || "No quota reported"}
+          <Property icon="usage" label="Used">
+            {usedText(provider.accounts) || "No limit reported"}
           </Property>
-        </PropertyList>
-      }
-    >
-      <div className="mcx-ai-router-parts">
-        <Cards>
-          <Card title="Accounts" count={provider.accounts.length}>
-            <Table
-              label="Accounts"
-              rows={provider.accounts}
-              rowId={(account) => account.id}
-              empty="No accounts in this pool."
-              detail={(account) => (
-                <>
-                  {account.error && <span className="mcx-ai-router-error">{account.error} · </span>}
-                  {[
-                    account.windows.length && `Resets in ${account.windows.map(resetText).join(", ")}`,
-                    account.label,
-                    !account.error && collected(account),
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </>
-              )}
-              columns={[
-                { key: "account", label: "Account", flex: true, cell: (account) => account.id },
-                { key: "label", label: "Label", flex: true, cell: (account) => account.label, muted: true, from: 880 },
-                { key: "state", label: "State", cell: (account) => <AccountState account={account} />, from: 400 },
-                {
-                  key: "quota",
-                  label: "Quota remaining",
-                  flex: true,
-                  cell: (account) => <QuotaBars windows={paced(account.windows)} />,
-                },
-                {
-                  key: "resets",
-                  label: "Resets in",
-                  cell: (account) => <QuotaResets windows={account.windows} />,
-                  muted: true,
-                  from: 640,
-                },
-                { key: "collection", label: "Collection", cell: collected, muted: true, from: 880 },
-                {
-                  key: "control",
-                  label: "Enabled",
-                  align: "end",
-                  cell: (account) => (
-                    <span className="mcx-ai-router-switch">
-                      <Switch
-                        label={`Use ${account.id}`}
-                        checked={switching?.id === account.id ? account.disabled : !account.disabled}
-                        disabled={!!switching}
-                        onChange={() => {
-                          setRefused(false);
-                          setSwitching(account);
-                        }}
-                      />
-                    </span>
-                  ),
-                },
-              ]}
-            />
-          </Card>
-          <p className="mcx-ai-router-foot">{PACE_LEGEND}</p>
-        </Cards>
-      </div>
+        </Properties>
+        <Card title="Accounts" count={provider.accounts.length}>
+          <Table
+            label="Accounts"
+            {...links.list}
+            rows={provider.accounts}
+            rowId={(account) => account.id}
+            empty="No accounts in this pool."
+            detail={(account, out) =>
+              [
+                out.includes("state") && (account.error || account.disabled || !account.windows.length) && <AccountState account={account} />,
+                // An account that is not used has its limits, but they do not count
+                ...limitWords([{ ...account, disabled: false }], out),
+                out.includes("label") && account.label,
+              ]
+                .filter(Boolean)
+                .map((part, index) => <Fragment key={index}>{index > 0 && " · "}{part}</Fragment>)
+            }
+            columns={[
+              { key: "account", label: "Account", flex: true, cell: (account) => account.id, sort: (account) => account.id },
+              { key: "label", label: "Label", flex: true, cell: (account) => account.label, from: 1000 },
+              { key: "state", label: "State", width: "152px", cell: (account) => <AccountState account={account} />, from: 720 },
+              ...limitColumns<Account>((account) => [{ ...account, disabled: false }]),
+              {
+                key: "control",
+                label: "Enabled",
+                align: "end",
+                width: "88px",
+                cell: (account) => (
+                  <span className="mcx-ai-router-switch">
+                    <Switch
+                      label={`Use ${account.id}`}
+                      checked={switching?.id === account.id ? account.disabled : !account.disabled}
+                      disabled={!!switching}
+                      onChange={() => {
+                        setRefused(false);
+                        setSwitching(account);
+                      }}
+                    />
+                  </span>
+                ),
+              },
+            ]}
+          />
+        </Card>
+      </Cards>
     </Detail>
   );
 }

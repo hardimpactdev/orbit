@@ -1,10 +1,4 @@
 /* The Operations page: what its shared parts and `../processes/processes.css` do not have. */
-/* This list has more columns than the others, so they go sooner. */
-@container mc-page (max-width: 799px) {
-  .mcx-operations-list .mcx-table th:first-child {
-    width: auto !important;
-  }
-}
 .mcx-operations-number {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
@@ -21,7 +15,7 @@
 }
 /* Input and result: the names are the order's own, so they are written as code and have no icons. */
 .panel .mcx-operations-data .mc-properties {
-  padding-inline-start: 8px;
+  padding-inline-start: var(--mcx-text);
 }
 .panel .mcx-operations-data dt {
   font: 12px/20px "JetBrains Mono", ui-monospace, monospace;

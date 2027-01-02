@@ -1,0 +1,29 @@
+/* The Pull requests page's own rules, each under a class of its own (`.mcx-pulls-…`): its list is the one of
+   `PullRequestsPanel.css`, in two parts, and scrolls with the rows over it. */
+.pr-list.mcx-pulls-part {
+  height: auto;
+  min-height: 0;
+}
+.mcx-pulls-part > .pr-list-rows {
+  flex: none;
+  overflow: visible;
+}
+/* Its filters keep their words as long as the list's own rules say. */
+@container pr-list (min-width: 400px) {
+  .mcx .mcx-list-bar .mcx-pulls-part .pr-filter > span:not(.icon) {
+    display: block;
+  }
+}
+/* The marks stand under what the rows over them begin with. */
+.mcx-pulls-part .pr-list-row {
+  --badge-behind: var(--side);
+  padding-inline: var(--recording-start) var(--recording-end);
+}
+.mcx-pulls-part .pr-list-row:is(:hover, :focus-visible),
+.mcx-pulls-part > .pr-list-rows > [data-marked] > .pr-list-row {
+  --badge-behind: color-mix(in srgb, var(--ink) 5%, var(--side));
+}
+.panel .mcx-pulls-part > p.pr-list-empty {
+  margin: 0;
+  padding: 32px 8px;
+}

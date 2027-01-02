@@ -99,14 +99,14 @@ function Usage({ task }: { task: BoardTask }) {
 
 const DASH = "–";
 
-export const prIcons = {
+const prIcons = {
   open: { name: "pull-request", label: "Open" },
   merged: { name: "merge", label: "Merged" },
   closed: { name: "pull-request-closed", label: "Closed" },
 } as const;
 
 /** Lines added and removed in the compact form; the tooltip and label give the exact numbers. */
-export function DiffStat({ added, removed }: { added: number; removed: number }) {
+function DiffStat({ added, removed }: { added: number; removed: number }) {
   const label = `${exact(added)} lines added, ${exact(removed)} removed`;
   return (
     <span className="td-diff" data-tip={label}>
@@ -181,7 +181,7 @@ export function Brief({ source }: { source: string }) {
   return <div className="td-brief">{blocks}</div>;
 }
 
-export function MetaRow({ icon, label, children }: { icon: string; label: string; children: ReactNode }) {
+function MetaRow({ icon, label, children }: { icon: string; label: string; children: ReactNode }) {
   return (
     <div className="td-meta-row">
       <dt>
@@ -201,7 +201,7 @@ interface PanelProps {
   onNavigate?: ((section: string) => void) | undefined;
 }
 
-export function Nav({
+function Nav({
   task,
   onBack,
   children,
@@ -277,7 +277,7 @@ export function Unavailable({ id, onBack }: Pick<PanelProps, "id" | "onBack">) {
 }
 
 /** Acceptance criteria in position order. They have no status, agent, branch or page of their own. */
-export function ObjectivesList({ objectives }: { objectives: readonly TaskObjective[] }) {
+function ObjectivesList({ objectives }: { objectives: readonly TaskObjective[] }) {
   if (!objectives.length) return <p className="td-empty">No objectives yet.</p>;
   const ordered = [...objectives].sort((a, b) => a.position - b.position);
   return (

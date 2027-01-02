@@ -9,11 +9,11 @@ import {
   Loading,
   Menu,
   nodeById,
-  PanelBarGroup,
   PanelBarButton,
+  PanelBarGroup,
+  Properties,
   Property,
   PropertyLink,
-  PropertyList,
   Status,
   Table,
   useConfirm,
@@ -26,6 +26,10 @@ import { formatAge } from "../../pullRequestFixture";
 import { Dependencies } from "../projects/Dependencies";
 import { PROCESSES, processState, type Process } from "../processes/fixture";
 import { AnalyticsCards } from "./AnalyticsCards";
+import { PeriodFilter, useEachMeasured, useFleet, useLinks, useRowState } from "../recording/fleet";
+import { deploymentsOf, visitorsOf } from "../recording/project";
+import { Recording } from "../recording/Recording";
+import { tracksOfInstance } from "../recording/workload";
 import { ApplicationLog } from "./ApplicationLog";
 import { DeploymentStatus } from "./DeploymentDetail";
 import {
@@ -59,8 +63,9 @@ const processStatus = (process: Process) => {
   const { words, state } = processState(process);
   return <Status state={state}>{words}</Status>;
 };
-const Processes = ({ rows, onOpen }: { rows: readonly Process[]; onOpen: (row: Process) => void }) => (
+const Processes = ({ rows, onOpen, ...links }: { rows: readonly Process[]; onOpen: (row: Process) => void } & Pick<Parameters<typeof Table<Process>>[0], "marked" | "onPoint">) => (
   <Table
+    {...links}
     label="Processes"
     rows={rows}
     rowId={(row) => row.id}
@@ -73,7 +78,7 @@ const Processes = ({ rows, onOpen }: { rows: readonly Process[]; onOpen: (row: P
         key: "cpu",
         label: "CPU",
         align: "end",
-        muted: true,
+        
         cell: (row) => (row.cpu === undefined ? "—" : `${Math.round(row.cpu * 100)}%`),
         sort: (row) => row.cpu ?? -1,
       },
@@ -81,7 +86,7 @@ const Processes = ({ rows, onOpen }: { rows: readonly Process[]; onOpen: (row: P
         key: "memory",
         label: "Mem",
         align: "end",
-        muted: true,
+        
         cell: (row) => (row.memory === undefined ? "—" : `${(row.memory / 1024 ** 3).toFixed(1)}G`),
         sort: (row) => row.memory ?? -1,
       },
@@ -98,7 +103,7 @@ const Schedules = ({ rows, onOpen }: { rows: readonly InstanceSchedule[]; onOpen
     empty="None."
     columns={[
       { key: "name", label: "Name", cell: (row) => row.name, sort: (row) => row.name },
-      { key: "calendar", label: "Calendar", muted: true, cell: (row) => row.calendar, sort: (row) => row.calendar },
+      { key: "calendar", label: "Calendar", cell: (row) => row.calendar, sort: (row) => row.calendar },
       {
         key: "last",
         label: "Last run",
@@ -120,14 +125,14 @@ const Deployments = ({ rows, onOpen }: { rows: readonly Deployment[]; onOpen: (r
     columns={[
       { key: "started", label: "Started", flex: true, cell: (row) => <span data-tip={stamp(row.minutesAgo)}>{formatAge(row.minutesAgo)}</span>, sort: (row) => -row.minutesAgo },
       { key: "release", label: "Release", mono: true, cell: releaseOf, sort: releaseOf },
-      { key: "branch", label: "Branch", from: 640, muted: true, cell: (row) => row.branch, sort: (row) => row.branch },
-      { key: "commit", label: "Commit", from: 640, muted: true, mono: true, cell: (row) => row.commit.slice(0, 7), sort: (row) => row.commit },
-      { key: "by", label: "By", from: 640, muted: true, cell: (row) => row.by, sort: (row) => row.by },
+      { key: "branch", label: "Branch", from: 640, cell: (row) => row.branch, sort: (row) => row.branch },
+      { key: "commit", label: "Commit", from: 640, mono: true, cell: (row) => row.commit.slice(0, 7), sort: (row) => row.commit },
+      { key: "by", label: "By", from: 640, cell: (row) => row.by, sort: (row) => row.by },
       {
         key: "duration",
         label: "Duration",
         from: 640,
-        muted: true,
+        
         align: "end",
         cell: (row) => (row.seconds === undefined ? "—" : `${row.seconds}s`),
         sort: (row) => row.seconds ?? -1,
@@ -155,63 +160,70 @@ function OperationCard({ operation, onOpen }: { operation: Operation; onOpen: ()
               return <Status {...(state && { state })}>{row.status}</Status>;
             },
           },
-          { key: "error", label: "Error", muted: true, cell: (row) => row.error ?? "—" },
+          { key: "error", label: "Error", cell: (row) => row.error ?? "—" },
         ]}
       />
     </Card>
   );
 }
 
-/** What the real page's Properties holds beside what is under the title: how it is set up. */
-function Setup({ record, wide }: { record: InstanceRecord; wide: boolean }) {
+/** What it belongs to, and how it is set up. */
+function Setup({ record, node, wide, open }: { record: InstanceRecord; node: string; wide: boolean } & Pick<PageProps, "open">) {
   const live = record.deployments.find((deployment) => deployment.status === "Succeeded");
   const { analytics } = record;
   return (
-    <Card title="Properties" wide={wide}>
-      <PropertyList>
-        {live && (
-          <Property icon="tag" label="Release">
-            <span className="mc-cut">{releaseOf(live)}</span>
-            <Copy value={releaseOf(live)} label="Copy release" />
-          </Property>
-        )}
-        {analytics?.enabled && (
-          <>
-            {analytics.hosts.map((host) => (
-              <Property key={host.domain} icon="chart" label="Analytics">
-                {host.error ? (
-                  <span className={`mc-cut ${host.status === "failed" ? "mc-alarm" : "mc-warn"}`} data-tip={host.error}>
-                    {host.domain} · {host.status}
-                  </span>
-                ) : (
-                  <PropertyLink onClick={() => {}} tip="Open the tracking script">
-                    <span className="mc-cut">{host.domain}</span>
-                  </PropertyLink>
-                )}
-              </Property>
-            ))}
-            <Property icon="apps" label="Dashboard">
-              <PropertyLink onClick={() => {}} tip="Open the dashboard">
-                <span className="mc-cut">{analytics.dashboard}</span>
-              </PropertyLink>
+    <Properties wide={wide}>
+      <Property icon="folder-git" label="Project">
+        <PropertyLink onClick={() => open({ view: "projects", item: record.projectId })}>{record.projectId}</PropertyLink>
+      </Property>
+      <Property icon="server" label="Node">
+        <PropertyLink onClick={() => open({ view: "nodes", item: record.nodeId })}>{node}</PropertyLink>
+      </Property>
+      <Property icon="layers" label="Placement">
+        {placementOf(record)}
+      </Property>
+      {live && (
+        <Property icon="tag" label="Release">
+          <span className="mc-cut">{releaseOf(live)}</span>
+          <Copy value={releaseOf(live)} label="Copy release" />
+        </Property>
+      )}
+      {analytics?.enabled && (
+        <>
+          {analytics.hosts.map((host) => (
+            <Property key={host.domain} icon="chart" label="Analytics">
+              {host.error ? (
+                <span className={`mc-cut ${host.status === "failed" ? "mc-alarm" : "mc-warn"}`} data-tip={host.error}>
+                  {host.domain} · {host.status}
+                </span>
+              ) : (
+                <PropertyLink onClick={() => {}} tip="Open the tracking script">
+                  <span className="mc-cut">{host.domain}</span>
+                </PropertyLink>
+              )}
             </Property>
-          </>
-        )}
-        <Property icon="folder-open" label="Checkout">
-          <span className="mc-cut">{record.checkout}</span>
-          <Copy value={record.checkout} label="Copy path" />
-        </Property>
-        <Property icon="branch" label="Selected branch">
-          <span className="mc-cut" data-tip={record.branch}>
-            {shortName(record.branch)}
-          </span>
-          <Copy value={record.branch} label="Copy branch name" />
-        </Property>
-        <Property icon="list" label="Deploy steps">
-          {record.steps} steps
-        </Property>
-      </PropertyList>
-    </Card>
+          ))}
+          <Property icon="apps" label="Dashboard">
+            <PropertyLink onClick={() => {}} tip="Open the dashboard">
+              <span className="mc-cut">{analytics.dashboard}</span>
+            </PropertyLink>
+          </Property>
+        </>
+      )}
+      <Property icon="folder-open" label="Checkout">
+        <span className="mc-cut">{record.checkout}</span>
+        <Copy value={record.checkout} label="Copy path" />
+      </Property>
+      <Property icon="branch" label="Selected branch">
+        <span className="mc-cut" data-tip={record.branch}>
+          {shortName(record.branch)}
+        </span>
+        <Copy value={record.branch} label="Copy branch name" />
+      </Property>
+      <Property icon="list" label="Deploy steps">
+        {record.steps} steps
+      </Property>
+    </Properties>
   );
 }
 
@@ -257,6 +269,16 @@ export function InstanceDetail({
   const power = () =>
     start("Operation", asleep ? "Wake" : "Sleep", {}, () => ({ power: asleep ? "Awake" : "Asleep" }));
   const { analytics } = record;
+  const fleet = useFleet();
+  const { history } = fleet;
+  const each = useEachMeasured();
+  const production = record.kind === "production";
+  const overview = section !== "dependencies" && state !== "loading";
+  /** In production who came and what went live, else how much of its node it takes. */
+  const tracks = !overview ? [] : production ? [visitorsOf(history, record.projectId), deploymentsOf(history, record.projectId)].flatMap((track) => track ?? []) : each ? tracksOfInstance(history, record) : [];
+  const whole = overview && !production && !each && history.machines.some(({ id }) => id === record.nodeId);
+  const rows = useRowState(fleet, tracks[0]?.id ?? "", tracks[0]?.label ?? "");
+  const links = useLinks(({ id }: { readonly id: string }) => `process:${id}`);
   const processes = PROCESSES.filter(({ owner }) => owner.type === "instance" && owner.id === record.id).map((process) =>
     asleep ? unread(process) : process.status || !node.online ? process : { ...process, status: "active", cpu: 0.02, memory: 180 * 1024 ** 2 },
   );
@@ -269,25 +291,31 @@ export function InstanceDetail({
         onBack={() => open({})}
         title={name}
         actions={
-          <PanelBarGroup>
-            <Menu
-              label={`Actions for ${name}`}
-              entries={[
-                ...(analytics && !analytics.enabled
-                  ? [
+          <>
+            {tracks.length > 0 && (
+              <PanelBarGroup>
+                <PeriodFilter />
+              </PanelBarGroup>
+            )}
+            <PanelBarGroup>
+              <Menu
+                label={`Actions for ${name}`}
+                entries={[
+                  ...(analytics && !analytics.enabled
+                    ? [
                       {
                         label: "Enable analytics",
                         icon: "chart",
                         run: () => start("Operation", "Analytics enable", {}, (now) => ({ analytics: enabledAnalytics(now) })),
                       },
                     ]
-                  : []),
-                { label: "Deploy", icon: "rocket", run: deploy },
-                { label: "Profile", icon: "usage", run: () => setProfiles(true) },
-                "separator",
-                { label: asleep ? "Wake" : "Sleep", icon: asleep ? "snooze-off" : "snooze", run: power },
-                ...(analytics?.enabled
-                  ? ([
+                    : []),
+                  { label: "Deploy", icon: "rocket", run: deploy },
+                  { label: "Profile", icon: "usage", run: () => setProfiles(true) },
+                  "separator",
+                  { label: asleep ? "Wake" : "Sleep", icon: asleep ? "snooze-off" : "snooze", run: power },
+                  ...(analytics?.enabled
+                    ? ([
                       "separator",
                       {
                         label: "Disable analytics",
@@ -304,12 +332,25 @@ export function InstanceDetail({
                           }),
                       },
                     ] as const)
-                  : []),
-              ]}
-            >
-              {(opener) => <PanelBarButton icon="more-horizontal" label="Actions" {...opener} />}
-            </Menu>
-          </PanelBarGroup>
+                    : []),
+                ]}
+              >
+                {(opener) => <PanelBarButton icon="more-horizontal" label="Actions" {...opener} />}
+              </Menu>
+            </PanelBarGroup>
+          </>
+        }
+        facts={
+          <>
+            <InstanceStatus status={record.status} />
+            {record.power}
+            <span className="mcx-fact">
+              <PropertyLink onClick={() => {}} tip={`Open https://${record.domain}`}>
+                <span className="mc-cut">{record.domain}</span>
+              </PropertyLink>
+              <Copy value={`https://${record.domain}`} label="Copy URL" />
+            </span>
+          </>
         }
         notices={
           <>
@@ -320,33 +361,6 @@ export function InstanceDetail({
               </DetailNotice>
             )}
           </>
-        }
-        properties={
-          <PropertyList>
-            <Property icon="folder-git" label="Project">
-              <PropertyLink onClick={() => open({ view: "projects", item: record.projectId })}>{record.projectId}</PropertyLink>
-            </Property>
-            <Property icon="server" label="Node">
-              <PropertyLink onClick={() => open({ view: "nodes", item: node.id })}>{node.name}</PropertyLink>
-            </Property>
-            <Property icon="layers" label="Placement">
-              {placementOf(record)}
-            </Property>
-            <Property icon="globe" label="Domain">
-              <PropertyLink onClick={() => {}} tip={`Open https://${record.domain}`}>
-                <span className="mc-cut">{record.domain}</span>
-              </PropertyLink>
-              <Copy value={`https://${record.domain}`} label="Copy URL" />
-            </Property>
-            <Property icon="circle" label="Status">
-              <InstanceStatus status={record.status} />
-            </Property>
-            {record.power && (
-              <Property icon="power" label="Power">
-                {record.power}
-              </Property>
-            )}
-          </PropertyList>
         }
         tabs={[
           { id: "overview", label: "Overview" },
@@ -360,28 +374,32 @@ export function InstanceDetail({
         ) : section === "dependencies" ? (
           <Dependencies project={record.projectId} instance={record.id} />
         ) : (
-          <Cards columns>
-            <AnalyticsCards record={record} unavailable={unavailable} />
-            <Setup record={record} wide={!deployments.length} />
-            {deployments.length > 0 && (
-              <Card title="Deployments" count={record.deployments.length > MOST ? `Latest ${MOST}` : record.deployments.length}>
-                <Scroller>
-                  <Deployments rows={deployments} onOpen={(row) => open({ item: record.id, section: "deployment", sub: String(row.id) })} />
-                </Scroller>
+          <>
+            {tracks.length > 0 && <Recording history={history} tracks={tracks} open={open} {...rows} {...links.rows} />}
+            {whole && <p className="mcx-recording-whole">{node.name} knows its load as a whole, not what each instance takes.</p>}
+            <Cards columns>
+              <Setup record={record} node={node.name} wide={!deployments.length && !analytics?.enabled} open={open} />
+              <AnalyticsCards record={record} unavailable={unavailable} period={fleet.period} />
+              {deployments.length > 0 && (
+                <Card title="Deployments" count={record.deployments.length > MOST ? `Latest ${MOST}` : record.deployments.length}>
+                  <Scroller>
+                    <Deployments rows={deployments} onOpen={(row) => open({ item: record.id, section: "deployment", sub: String(row.id) })} />
+                  </Scroller>
+                </Card>
+              )}
+              {record.operation && (
+                <OperationCard operation={record.operation} onOpen={() => open({ view: "operations", item: String(record.operation!.id) })} />
+              )}
+              <Card title="Processes" count={processes.length}>
+                <Processes rows={processes} onOpen={(row) => open({ view: "processes", item: row.id })} {...links.list} />
               </Card>
-            )}
-            {record.operation && (
-              <OperationCard operation={record.operation} onOpen={() => open({ view: "operations", item: String(record.operation!.id) })} />
-            )}
-            <Card title="Processes" count={processes.length}>
-              <Processes rows={processes} onOpen={(row) => open({ view: "processes", item: row.id })} />
-            </Card>
-            <Card title="Schedules" count={record.schedules.length}>
-              <Schedules rows={record.schedules} onOpen={(row) => open({ view: "schedules", item: `${record.id}-${row.name}` })} />
-            </Card>
-            {record.queue && !unavailable && <QueueCards queue={record.queue} />}
-            <ApplicationLog record={record} unavailable={unavailable} />
-          </Cards>
+              <Card title="Schedules" count={record.schedules.length}>
+                <Schedules rows={record.schedules} onOpen={(row) => open({ view: "schedules", item: `${record.id}-${row.name}` })} />
+              </Card>
+              {record.queue && !unavailable && <QueueCards queue={record.queue} />}
+              <ApplicationLog record={record} unavailable={unavailable} />
+            </Cards>
+          </>
         )}
       </Detail>
       {confirm.view}

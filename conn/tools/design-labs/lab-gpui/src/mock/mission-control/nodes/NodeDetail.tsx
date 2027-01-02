@@ -14,7 +14,8 @@ import {
 import { copyFeedText } from "../../../../../lab-ios/src/components/copyFeedText";
 import { later } from "../firewall/fixture";
 import { useActionsFail } from "../firewall/RuleDialog";
-import { inState, NODE_RECORDS, NODE_STATES, nodeStatus, type NodeRecord } from "./fixture";
+import { PeriodFilter, useFleet } from "../recording/fleet";
+import { inState, NODE_RECORDS, NODE_STATES, nodesIn, nodeStatus, type NodeRecord } from "./fixture";
 import { NodeFirewall } from "./NodeFirewall";
 import { NodeOverview, type NodeOperation } from "./NodeOverview";
 import { NodeTools, type Result } from "./NodeTools";
@@ -35,16 +36,25 @@ function Notice({ node, refreshFailed }: { node: NodeRecord; refreshFailed: bool
         at {node.failure.step} ({node.failure.code}).
       </DetailNotice>
     );
-  if (!node.reason) return null;
   return (
-    <DetailNotice tone={state === "failed" ? "error" : "question"} lead={`${label}.`}>
-      {node.reason}
-    </DetailNotice>
+    <>
+      {node.reason && (
+        <DetailNotice tone={state === "failed" ? "error" : "question"} lead={`${label}.`}>
+          {node.reason}
+        </DetailNotice>
+      )}
+      {node.reboot && (
+        <DetailNotice tone="question" lead="Restart needed.">
+          Its updates are installed and wait for it.
+        </DetailNotice>
+      )}
+    </>
   );
 }
 
 export function NodeDetail({ item, section, open }: PageProps) {
-  const record = NODE_RECORDS.use().find(({ id }) => id === item);
+  const fleet = useFleet();
+  const record = nodesIn(NODE_RECORDS.use(), fleet.scene, fleet.history).find(({ id }) => id === item);
   const state = useLabChoice("Mission Control", "node", "Node", [...NODE_STATES, "refresh failed"]);
   const fails = useActionsFail();
   const prompt = usePrompt();
@@ -81,6 +91,7 @@ export function NodeDetail({ item, section, open }: PageProps) {
   }
   const command = `orbit node:ssh ${node.name}`;
   const firewall = node.platform === "linux";
+  const tab = section === "firewall" && !firewall ? "" : section;
   return (
     <Detail
       list="Nodes"
@@ -88,25 +99,32 @@ export function NodeDetail({ item, section, open }: PageProps) {
       onBack={() => open({})}
       title={node.name}
       actions={
-        <PanelBarGroup>
-          <Menu
-            label="Node actions"
-            entries={[
-              { label: "Run doctor", icon: "diagnostics", disabled: checking, run: check },
-              {
-                label: "Copy SSH command",
-                icon: "terminal",
-                run: async () => {
-                  if (await copyFeedText(command)) say({ ok: true, text: `Copied ${command}. Run it in a terminal.` });
+        <>
+          {!tab && node.metrics && (
+            <PanelBarGroup>
+              <PeriodFilter />
+            </PanelBarGroup>
+          )}
+          <PanelBarGroup>
+            <Menu
+              label="Node actions"
+              entries={[
+                { label: "Run doctor", icon: "diagnostics", disabled: checking, run: check },
+                {
+                  label: "Copy SSH command",
+                  icon: "terminal",
+                  run: async () => {
+                    if (await copyFeedText(command)) say({ ok: true, text: `Copied ${command}. Run it in a terminal.` });
+                  },
                 },
-              },
-              "separator",
-              { label: "Converge", icon: "refresh", run: converge },
-            ]}
-          >
-            {(opener) => <PanelBarButton icon="more-horizontal" label="Node actions" {...opener} />}
-          </Menu>
-        </PanelBarGroup>
+                "separator",
+                { label: "Converge", icon: "refresh", run: converge },
+              ]}
+            >
+              {(opener) => <PanelBarButton icon="more-horizontal" label="Node actions" {...opener} />}
+            </Menu>
+          </PanelBarGroup>
+        </>
       }
       notices={
         <>
@@ -120,16 +138,17 @@ export function NodeDetail({ item, section, open }: PageProps) {
         </>
       }
       tabs={[{ id: "overview", label: "Overview" }, { id: "tools", label: "Tools" }, ...(firewall ? [{ id: "firewall", label: "Firewall" }] : [])]}
-      section={section === "firewall" && !firewall ? "" : section}
+      section={tab}
       onSection={(next) => open({ item, section: next === "overview" ? "" : next })}
     >
-      {section === "tools" ? (
+      {tab === "tools" ? (
         <NodeTools node={node} say={say} />
-      ) : section === "firewall" && firewall ? (
+      ) : tab === "firewall" ? (
         <NodeFirewall node={node} say={say} open={open} />
       ) : (
         <NodeOverview
           node={node}
+          fleet={fleet}
           started={started}
           report={report}
           checking={checking}

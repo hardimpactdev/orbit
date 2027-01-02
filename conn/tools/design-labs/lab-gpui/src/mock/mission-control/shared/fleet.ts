@@ -1,6 +1,7 @@
 // The invented fleet every page shares, so that a name on one page is the same thing on the next. Pages add
 // their own records in their `fixture.ts` and point at these by `id`.
 import { generatedName } from "../../generatedName";
+import type { Scene } from "../recording/history";
 
 export interface FleetNode {
   readonly id: string;
@@ -80,8 +81,36 @@ export const INSTANCES: readonly FleetInstance[] = [
   })),
 ];
 
-export const nodeById = (id: string) => NODES.find((node) => node.id === id);
+/* What a larger fleet has more. Lists show it in the states "15 machines" and "real amounts"; it has no page. */
+export const MORE_NODES: readonly FleetNode[] = (
+  [
+    ["node-5", "linux", ["app-prod"]],
+    ["node-6", "macos", ["app-dev"]],
+    ["node-7", "linux", ["app-prod", "database"]],
+    ["node-8", "linux", ["runner"]],
+    ["node-9", "linux", ["app-dev"]],
+    ["node-10", "macos", ["app-dev", "runner"]],
+    ["node-11", "macos", ["runner"]],
+    ["node-12", "linux", ["app-prod"]],
+    ["node-13", "linux", ["hub"]],
+    ["node-14", "linux", ["app-dev", "runner"]],
+    ["node-15", "macos", ["app-dev"]],
+  ] as const
+).map(([id, platform, roles]) => ({ id, name: id, platform, roles, online: true }));
+const MORE_PROJECTS = "aspen birch cedar cobalt coral cypress delta ember fern flint grove hazel indigo juniper larch maple onyx pebble quartz sorrel willow".split(" ");
+const PROD = ["node-5", "node-7", "node-12"];
+const DEV = ["node-6", "node-9", "node-10", "node-14", "node-15"];
+/** With the fleet's own, thirty projects and 61 instances. */
+export const MORE_INSTANCES: readonly FleetInstance[] = MORE_PROJECTS.flatMap((slug, index) => [
+  { id: `${slug}-production`, projectId: slug, nodeId: PROD[index % PROD.length]!, name: "production", kind: "production" as const, domain: `${slug}.example.com` },
+  ...(index ? [{ id: `${slug}-dev`, projectId: slug, nodeId: DEV[index % DEV.length]!, name: "dev", kind: "development" as const, domain: `${slug}.example.test` }] : []),
+]);
+/** The instances as the state of the fleet has them: a new one has its first. */
+export const instancesIn = ({ fresh = false, real = false }: Scene): readonly FleetInstance[] =>
+  fresh ? INSTANCES.slice(0, 1) : real ? [...INSTANCES, ...MORE_INSTANCES] : INSTANCES;
+
+export const nodeById = (id: string) => NODES.find((node) => node.id === id) ?? MORE_NODES.find((node) => node.id === id);
 export const projectById = (id: string) => PROJECTS.find((project) => project.id === id);
-export const instanceById = (id: string) => INSTANCES.find((instance) => instance.id === id);
+export const instanceById = (id: string) => INSTANCES.find((instance) => instance.id === id) ?? MORE_INSTANCES.find((instance) => instance.id === id);
 /** `project/instance`, as the real panel writes it. */
 export const instanceName = (instance: FleetInstance) => `${instance.projectId}/${instance.name}`;

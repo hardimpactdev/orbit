@@ -219,9 +219,12 @@ export function Composer({
     if (!next.ultracode) setUltracode(false);
     setModel(next);
   }
-  function send() {
+  /** ⌘ with Enter or a click does the other of the two (`composer.sendAlternate`). */
+  const otherFollowup = followup === "Queue" ? "Steer" : "Queue";
+  function send(event: { metaKey: boolean; ctrlKey: boolean }) {
     if (!draft.trim() && !attachments) return;
-    onSend(draft.trim(), followup);
+    const other = event.metaKey || event.ctrlKey;
+    onSend(draft.trim(), other ? otherFollowup : followup);
     setDraft("");
   }
   return (
@@ -249,7 +252,7 @@ export function Composer({
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              send();
+              send(e);
             }
           }}
         />
@@ -304,6 +307,10 @@ export function Composer({
                       : "forward"
                     : "arrow-up"
               }
+              {...(running &&
+                !editing && {
+                  "data-tip": `Click to ${followup.toLowerCase()}, ⌘-click or ⌘Enter to ${otherFollowup.toLowerCase()}`,
+                })}
               onClick={send}
               disabled={!draft.trim() && !attachments}
             />

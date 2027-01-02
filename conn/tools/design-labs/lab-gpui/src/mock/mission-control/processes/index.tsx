@@ -1,22 +1,24 @@
-// The Processes page: what runs on every node, and one process with its log.
+// The Processes page: what was started again and what takes most, then everything that runs; and one process with its log.
 import { useMemo, useState } from "react";
+import { PeriodFilter, useEachMeasured, useFleet, useLinks, useRowState } from "../recording/fleet";
+import { ownerShort, processRows } from "../recording/processes";
+import { Recording } from "../recording/Recording";
+import { bytes } from "../recording/words";
+import { tracksOfProcess } from "../recording/workload";
 import {
-  Card,
   Cards,
   Detail,
-  DetailNotice,
   EmptyState,
   Failed,
   Filter,
   Loading,
   Menu,
   Missing,
-  Nothing,
   Page,
   PanelBarButton,
   PanelBarGroup,
+  Properties,
   Property,
-  PropertyList,
   Status,
   Table,
   useConfirm,
@@ -27,20 +29,19 @@ import {
   type PageProps,
 } from "../shared";
 import { More } from "../../MissionControlProperties";
-import { awayReason, isProblem, isRunning, LAST_WORDS, logOf, processState, PROCESSES, type Process } from "./fixture";
+import { awayReason, isProblem, isRunning, LAST_WORDS, logOf, processesIn, processState, PROCESSES, type Process } from "./fixture";
 import {
   before,
   clock,
   Copied,
   matches,
-  NODE_NAMES,
+  namesOf,
   NodeLink,
   orderBy,
   OwnerLink,
   ownerName,
   ownerNode,
   ownerProject,
-  perNode,
   PROJECT_NAMES,
   RecordLog,
   Unread,
@@ -57,23 +58,24 @@ const ProcessStatus = ({ process }: { process: Process }) => {
   );
 };
 const cpuOf = ({ cpu }: Process) => (cpu === undefined ? "—" : `${(cpu * 100).toFixed(0)}%`);
-const memoryOf = ({ memory }: Process) => (memory === undefined ? "—" : `${(memory / 1024 ** 3).toFixed(1)}G`);
+const memoryOf = ({ memory }: Process) => (memory === undefined ? "—" : bytes(memory));
+/** What it runs in. A node's own runs in none. */
+const instanceOf = (process: Process) => (process.owner.type === "node" ? "—" : ownerShort(process));
 
 const COLUMNS: readonly Column<Process>[] = [
-  { key: "name", label: "Name", cell: (process) => process.name, sort: (process) => process.name },
-  {
-    key: "owner",
-    label: "Owner",
-    width: "32%",
-    from: 600,
-    cell: (process) => ownerName(process.owner),
-    sort: (process) => ownerName(process.owner),
-  },
-  { key: "runtime", label: "Runtime", width: "14%", from: 600, muted: true, cell: (process) => process.runtime, sort: (process) => process.runtime },
-  { key: "status", label: "Status", width: "184px", cell: (process) => <ProcessStatus process={process} />, sort: statusOf },
-  { key: "cpu", label: "CPU", width: "72px", align: "end", from: 600, cell: cpuOf, sort: (process) => process.cpu ?? -1 },
-  { key: "memory", label: "Mem", width: "72px", align: "end", from: 600, cell: memoryOf, sort: (process) => process.memory ?? -1 },
+  { key: "name", label: "Name", flex: true, cell: (process) => process.name, sort: (process) => process.name },
+  { key: "instance", label: "Instance", flex: true, from: 640, cell: instanceOf, sort: (process) => (process.owner.type === "node" ? "" : ownerName(process.owner)) },
+  { key: "node", label: "Node", width: "96px", from: 640, cell: (process) => ownerNode(process.owner).name, sort: (process) => ownerNode(process.owner).name },
+  { key: "runtime", label: "Runtime", width: "112px", from: 960, cell: (process) => process.runtime, sort: (process) => process.runtime },
+  { key: "status", label: "Status", width: "208px", cell: (process) => <ProcessStatus process={process} />, sort: statusOf },
+  { key: "cpu", label: "CPU now", width: "104px", align: "end", from: 760, cell: cpuOf, sort: (process) => process.cpu ?? -1 },
+  { key: "memory", label: "Memory now", width: "128px", align: "end", from: 760, cell: memoryOf, sort: (process) => process.memory ?? -1 },
 ];
+/** A narrow row's second line: where it runs, and what it takes. */
+const detail = (process: Process, out: readonly string[]) =>
+  [out.includes("node") && ownerNode(process.owner).name, out.includes("instance") && instanceOf(process), out.includes("cpu") && cpuOf(process), out.includes("memory") && memoryOf(process)]
+    .filter((part) => part && part !== "—")
+    .join(" · ") || null;
 
 /** What a link to the page can ask for: `section` of the list. */
 const STATES: Readonly<Record<string, (process: Process) => boolean>> = {
@@ -98,6 +100,16 @@ const EXAMPLES: Readonly<Record<string, string>> = {
 type Action = "start" | "stop" | "restart";
 const DONE: Readonly<Record<Action, string>> = { start: "started", stop: "stopped", restart: "restarted" };
 
+/** The tab that was chosen last on each process, for as long as the lab is open. */
+const chosen = new Map<string, "log" | "overview">();
+/** What is wrong with a process, or why nobody can say, in a few words after its state. */
+const reasonOf = (process: Process) =>
+  process.errorCode || process.failedStep
+    ? [process.failedStep && `at ${process.failedStep}`, process.errorCode].filter(Boolean).join(", ")
+    : process.status
+      ? undefined
+      : awayReason(process)?.replace(/\.$/, "");
+
 function ProcessPage({
   process,
   section,
@@ -119,11 +131,11 @@ function ProcessPage({
         ...(action === "stop"
           ? { desired: "stopped", status: process.runtime === "docker" ? "exited" : "inactive", cpu: undefined, memory: undefined }
           : {
-              desired: "running",
-              status: process.runtime === "docker" ? "running" : "active",
-              cpu: process.cpu ?? example.cpu,
-              memory: process.memory ?? example.memory,
-            }),
+            desired: "running",
+            status: process.runtime === "docker" ? "running" : "active",
+            cpu: process.cpu ?? example.cpu,
+            memory: process.memory ?? example.memory,
+          }),
       });
       return `Process ${process.name} ${DONE[action]}.`;
     });
@@ -145,6 +157,13 @@ function ProcessPage({
       onClick={() => act(action)}
     />
   );
+  const fleet = useFleet();
+  const each = useEachMeasured();
+  const tracks = tracksOfProcess(fleet.history, process);
+  const opening = useRowState(fleet, "cpu", "CPU");
+  // It is mostly opened for its log. An address that names a tab opens that one
+  const tab = section ? (section === "log" ? "log" : "overview") : (chosen.get(process.id) ?? "log");
+  const measured = each || process.owner.type === "node";
   return (
     <>
       <Detail
@@ -154,6 +173,11 @@ function ProcessPage({
         title={process.name}
         actions={
           <>
+            {tab === "overview" && tracks.length > 0 && measured && (
+              <PanelBarGroup>
+                <PeriodFilter />
+              </PanelBarGroup>
+            )}
             <PanelBarGroup>
               {button("restart", "retry", "Restart")}
               {running ? button("stop", "stop", "Stop") : button("start", "play", "Start")}
@@ -184,46 +208,47 @@ function ProcessPage({
             </PanelBarGroup>
           </>
         }
-        notices={
+        facts={
           <>
-            {process.errorCode && (
-              <DetailNotice tone="error" lead={process.failedStep ? `Failed at ${process.failedStep}` : "Failed"}>
-                {process.errorCode}
-              </DetailNotice>
-            )}
-            {outcome.view}
+            <ProcessStatus process={process} />
+            {reasonOf(process)}
           </>
         }
-        properties={
-          <PropertyList>
-            <Property icon="circle-dot" label="Runtime status">
-              <ProcessStatus process={process} />
-            </Property>
-            <Property icon="package" label="Owner">
-              <OwnerLink owner={process.owner} open={open} />
-            </Property>
-            <Property icon="server" label="Node">
-              <NodeLink owner={process.owner} open={open} />
-            </Property>
-            <Property icon="cpu" label="CPU">
-              <span className="mcx-processes-figure">{cpuOf(process)}</span>
-            </Property>
-            <Property icon="memory" label="Memory">
-              <span className="mcx-processes-figure">{memoryOf(process)}</span>
-            </Property>
-          </PropertyList>
-        }
+        notices={outcome.view}
         tabs={[
           { id: "log", label: "Log" },
-          { id: "details", label: "Details" },
+          { id: "overview", label: "Overview" },
         ]}
-        section={section}
-        onSection={(next) => open({ item: process.id, section: next })}
+        section={tab}
+        onSection={(next) => {
+          chosen.set(process.id, next === "log" ? "log" : "overview");
+          open({ item: process.id, section: next });
+        }}
       >
-        {section === "details" ? (
-          <Cards>
-            <Card label="Details">
-              <PropertyList>
+        {tab === "log" ? (
+          <RecordLog fill lines={lines} next={next} live={running} />
+        ) : (
+          <>
+            {tracks.length > 0 &&
+              (measured ? (
+                <Recording history={fleet.history} tracks={tracks} open={open} {...opening} />
+              ) : (
+                <p className="mcx-recording-whole">{ownerNode(process.owner).name} knows its load as a whole, not what each process takes.</p>
+              ))}
+            <Cards>
+              <Properties>
+                <Property icon="package" label="Owner">
+                  <OwnerLink owner={process.owner} open={open} />
+                </Property>
+                <Property icon="server" label="Node">
+                  <NodeLink owner={process.owner} open={open} />
+                </Property>
+                <Property icon="cpu" label="CPU now">
+                  <span className="mcx-processes-figure">{cpuOf(process)}</span>
+                </Property>
+                <Property icon="memory" label="Memory now">
+                  <span className="mcx-processes-figure">{memoryOf(process)}</span>
+                </Property>
                 <Property icon="tag" label="Name">
                   <Copied value={process.name} label="name" />
                 </Property>
@@ -254,11 +279,9 @@ function ProcessPage({
                     <Copied value={process.errorCode} label="error code" mono bad />
                   </Property>
                 )}
-              </PropertyList>
-            </Card>
-          </Cards>
-        ) : (
-          <RecordLog lines={lines} next={next} live={running} />
+              </Properties>
+            </Cards>
+          </>
         )}
       </Detail>
       {confirm.view}
@@ -280,14 +303,25 @@ export default function ProcessesPage({ item, section, open }: PageProps) {
   const [search, setSearch] = useState("");
   const [node, setNode] = useState("");
   const [project, setProject] = useState("");
-  const [order, setOrder] = useState<Order>();
+  // What runs in one instance stands together, the nodes' own first
+  const [order, setOrder] = useState<Order>({ key: "instance" });
   const [failed, setFailed] = useState(true);
   const status = stateNamed(section);
+  const fleet = useFleet();
+  const each = useEachMeasured();
+  // Where only the machines are measured, nobody knows what one process of an instance takes
+  const all = useMemo(
+    () => processesIn(processes, fleet.scene).map((process) => (each || process.owner.type === "node" ? process : { ...process, cpu: undefined, memory: undefined })),
+    [processes, fleet.scene, each],
+  );
+  const tracks = useMemo(() => processRows(fleet, all, each), [fleet.history, all, each]);
+  const opening = useRowState(fleet, "restarts", "Restarts");
+  const links = useLinks((process: Process) => `process:${process.id}`);
 
   if (item && (state === "loading" || (state === "error" && failed)))
     return <Unread list="Processes" what="Process" loading={state === "loading"} retry={() => setFailed(false)} onBack={() => open({})} />;
   if (item) {
-    const process = processes.find((other) => other.id === item);
+    const process = all.find((other) => other.id === item);
     return process ? (
       <ProcessPage
         key={item}
@@ -303,7 +337,20 @@ export default function ProcessesPage({ item, section, open }: PageProps) {
     );
   }
 
-  const shown = processes.filter(
+  if (fleet.state === "error" || state === "empty")
+    return (
+      <Page label="Processes" title={<span aria-hidden="true">Processes</span>}>
+        {state === "empty" ? (
+          <EmptyState icon="cpu" title="No processes">
+            Nothing runs on the nodes of this fleet.
+          </EmptyState>
+        ) : (
+          <Failed title="Processes not loaded" message="The Hub did not answer in time." retry={() => {}} />
+        )}
+      </Page>
+    );
+  const loading = opening.waiting || state === "loading";
+  const shown = all.filter(
     (process) =>
       (!node || ownerNode(process.owner).name === node) &&
       (!project || ownerProject(process.owner) === project) &&
@@ -322,49 +369,55 @@ export default function ProcessesPage({ item, section, open }: PageProps) {
   return (
     <Page
       label="Processes"
+      period={<PeriodFilter />}
+      rows={
+        <Recording
+          history={fleet.history}
+          tracks={tracks}
+          open={open}
+          waiting={loading}
+          notes={opening.notes}
+          {...links.rows}
+          lineTo={(key) => ({ view: "processes", item: key.slice("process:".length), section: "overview" })}
+          things="the processes"
+          long
+        />
+      }
+      line={false}
       search={search}
       onSearch={setSearch}
       filters={
         <>
-          {status && (
-            <Filter label="Status" icon="circle-dot" value={status} options={[status]} onChange={() => open({})} />
-          )}
-          <Filter label="Node" icon="server" value={node} options={NODE_NAMES} onChange={setNode} />
+          <Filter
+            label="Status"
+            icon="circle-dot"
+            value={status}
+            options={Object.keys(STATES)}
+            counts={Object.fromEntries(Object.entries(STATES).map(([name, has]) => [name, all.filter(has).length]))}
+            onChange={(next) => open({ section: next.toLowerCase() })}
+          />
+          <Filter label="Node" icon="server" value={node} options={namesOf(all)} onChange={setNode} />
           <Filter label="Project" icon="folder-git" value={project} options={PROJECT_NAMES} onChange={setProject} />
         </>
       }
     >
-      {state === "loading" ? (
+      {loading ? (
         <Loading label="Connecting to the Orbit Hub…" />
       ) : state === "error" && failed ? (
         <Failed title="Processes not loaded" message="The Hub did not answer in time." retry={() => setFailed(false)} />
-      ) : state === "empty" ? (
-        <EmptyState icon="cpu" title="No processes">
-          Nothing runs on the nodes of this fleet.
-        </EmptyState>
-      ) : shown.length === 0 ? (
-        <Nothing>No process matches.</Nothing>
       ) : (
-        <div className="mcx-processes-list">
-          <Cards>
-            {perNode(shown).map(({ node, rows }) => (
-              <Card key={node.id} title={node.name} count={rows.length}>
-                <Table
-                  label={`Processes on ${node.name}`}
-                  rows={rows}
-                  rowId={(process) => process.id}
-                  onOpen={(process) => open({ item: process.id })}
-                  columns={COLUMNS}
-                  order={order}
-                  onOrder={(next) => setOrder(orderBy(next, order, ["cpu", "memory"]))}
-                  detail={(process) =>
-                    [ownerName(process.owner), process.runtime, cpuOf(process), memoryOf(process)].filter((part) => part !== "—").join(" · ")
-                  }
-                />
-              </Card>
-            ))}
-          </Cards>
-        </div>
+        <Table
+          label="Processes"
+          {...links.list}
+          rows={shown}
+          rowId={(process) => process.id}
+          onOpen={(process) => open({ item: process.id })}
+          columns={COLUMNS}
+          order={order}
+          onOrder={(next) => setOrder(orderBy(next, order, ["cpu", "memory"]))}
+          detail={detail}
+          empty="No process matches."
+        />
       )}
     </Page>
   );

@@ -191,7 +191,8 @@
   height: 14px;
   background: var(--line);
 }
-.panel-bar .panel-bar-button[data-text]:has(~ .panel-bar-divider) {
+/* Words alone keep their room at both sides. The condition adds no weight: other rules take this room away. */
+.panel-bar .panel-bar-button[data-text]:where(:has(> [data-glyph="chevron-down"])):has(~ .panel-bar-divider) {
   padding-right: 2px;
 }
 .panel-bar .panel-bar-text:has(~ .panel-bar-divider) {
@@ -268,7 +269,7 @@
 .panel-bar :is(.panel-bar-tabs, .panel-bar-box) > .panel-bar-button:hover:not([aria-pressed="true"], [aria-expanded="true"]) {
   --bar-hover: color-mix(in oklab, var(--side) 94%, var(--ink));
 }
-/* `underline`: the colours and the line of the tabs in Conn's pull request panel (`.detail-tabs`), in the size of
+/* `underline`: the colours and the line of the tabs of a pull request in Conn, in the size of
    what stands in a field. A tab is as wide as a filled one, so its line starts under the first container of the
    bar above. The chosen one's 2px cover the bar's own line. The row has one more inset at its top than others, except
    a nested one, right under a line. */

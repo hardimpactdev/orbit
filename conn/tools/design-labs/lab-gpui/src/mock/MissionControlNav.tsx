@@ -1,6 +1,6 @@
 // Mission Control's section navigation, measured on the running app: a sidebar from 720px of panel
 // width, one bar with a section menu below that.
-import { Fragment, useId, useRef, useState } from "react";
+import { Fragment, useId, useRef, useState, useSyncExternalStore } from "react";
 import { IconButton } from "./Button";
 import { Icon } from "./Icon";
 import "./Menu.css";
@@ -8,10 +8,11 @@ import { BreadcrumbTrail, type Trail } from "./MissionControlBreadcrumb";
 import { INSTANCES } from "./mission-control/shared/fleet";
 import { ConnectionStatus } from "./MissionControlConnection";
 import { PULL_REQUESTS } from "./pullRequestFixture";
+import { readChoice, subscribe } from "./labState";
 import { BOARD_TASKS } from "./tasksFixture";
 import "./MissionControlNav.css";
 
-export const TASKS_IN_PROGRESS = BOARD_TASKS.filter((task) => task.lane === "In progress").length;
+const TASKS_IN_PROGRESS = BOARD_TASKS.filter((task) => task.lane === "In progress").length;
 
 interface Section {
   readonly id: string;
@@ -48,11 +49,11 @@ const groups: readonly { readonly heading?: string; readonly sections: readonly 
         // The overview's Open count.
         count: PULL_REQUESTS.filter((pr) => pr.state === "open" || pr.state === "draft").length,
       },
-      { id: "projects", label: "Projects", icon: "folder-git", count: 9 },
+      { id: "projects", label: "Projects", icon: "folder-git", count: 9, problem: "error" },
       { id: "instances", label: "Instances", icon: "package", count: INSTANCES.length, problem: "error" },
       { id: "processes", label: "Processes", icon: "cpu", count: 30, problem: "error" },
       { id: "schedules", label: "Schedules", icon: "scheduled", count: 15, problem: "error" },
-      { id: "databases", label: "Databases", icon: "database", count: 6, problem: "error" },
+      { id: "databases", label: "Databases", icon: "database", count: 12, problem: "error" },
     ],
   },
   {
@@ -70,7 +71,12 @@ const sections = groups.flatMap((group) => group.sections);
 /** The section a `view` opens: Tasks unless it names another one. */
 export const openSection = (view: string) => sections.find((entry) => entry.id === view)?.id ?? "tasks";
 
+/** The Dashboard's states in which it says "All is well." While it does, no section has a dot. */
+const WELL = ["all clear", "all safe", "new"];
+
 function Row({ section, current, onOpen }: { section: Section; current: string; onOpen: (id: string) => void }) {
+  const well = useSyncExternalStore(subscribe, () => WELL.includes(readChoice("Mission Control", "dashboardState", ""))) && current === "dashboard";
+  const problem = well ? undefined : section.problem;
   return (
     <button
       type="button"
@@ -79,10 +85,10 @@ function Row({ section, current, onOpen }: { section: Section; current: string; 
     >
       <Icon name={section.icon} />
       <span className="mc-nav-label">{section.label}</span>
-      {(section.count !== undefined || section.problem) && (
+      {(section.count !== undefined || problem) && (
         <span className="mc-nav-count">
-          {section.problem && (
-            <i data-tone={section.problem} role="img" aria-label="Needs attention" data-tip="Needs attention" />
+          {problem && (
+            <i data-tone={problem} role="img" aria-label="Needs attention" data-tip="Needs attention" />
           )}
           {section.count}
         </span>

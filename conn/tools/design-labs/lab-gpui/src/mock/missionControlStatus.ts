@@ -1,4 +1,4 @@
-// What Mission Control's redesigned pages say about a task: one state, in plain words.
+// What Mission Control's pages say about a task: one state, in plain words.
 import type { StateName } from "./StateIcon";
 import type { Revision, TaskRecord } from "./missionControlTasks";
 import { findPullRequest, formatAge, type PullRequestRecord, type ReviewDecision } from "./pullRequestFixture";

@@ -1,96 +1,201 @@
-/* The Runners page's own rules, each under a class of its own (`.mcx-runners-…`). */
+/* The Runners page's own rules, each under a class of its own (`.mcx-runners-…`). Its rows are the recording's. */
 
-/* The nodes, and right under them what their cells mean. */
-.mcx-runners-nodes {
-  display: grid;
-  gap: 8px;
+/* The sentence: as large as a page's title. It stands right under the bar's line, whether the list is there or not. */
+.mcx .mcx-body.mcx-body-rows > section.mcx-runners-verdict:first-child {
+  margin-top: 0;
 }
-.mcx .mcx-runners-legend {
+.mcx-runners-verdict {
+  display: grid;
+  align-content: center;
+  gap: 2px;
+  box-sizing: border-box;
+  min-height: 76px;
+  padding: 14px var(--recording-end) 15px var(--recording-start);
+  border-bottom: 1px solid var(--list-line);
+}
+.mcx-runners-verdict[data-state] {
+  grid-template-columns: max-content minmax(0, 1fr);
+  column-gap: 8px;
+}
+.mcx-runners-verdict > .state-icon {
+  height: 24px;
+  margin-inline-start: -2px;
+  align-items: center;
+}
+.mcx-runners-verdict[data-state] > :is(h3, p) {
+  grid-column: 2;
+}
+.mcx .mcx-runners-verdict > .mcx-loading {
+  padding: 0;
+}
+.panel .mcx-runners-verdict > h3 {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: 18px;
+  font-weight: 500;
+  line-height: 24px;
+  letter-spacing: -0.005em;
+  text-wrap: pretty;
+}
+.panel .mcx-runners-verdict > p {
+  margin: 0;
+  padding: 0;
+  color: var(--muted);
+}
+:is(.mcx-runners-verdict, .mcx-runners-end) a {
+  border-radius: 4px;
+  color: inherit;
+  text-decoration: underline 1px color-mix(in srgb, currentColor 28%, transparent);
+  text-underline-offset: 0.22em;
+}
+:is(.mcx-runners-verdict, .mcx-runners-end) a:is(:hover, :focus-visible) {
+  text-decoration-color: currentColor;
+}
+:is(.mcx-runners-verdict, .mcx-runners-end) a:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: 2px;
+}
+/* It has a line more there, before it is known too. */
+@container mc-page (max-width: 859.98px) {
+  .mcx-runners-verdict {
+    min-height: 100px;
+  }
+}
+@container mc-page (max-width: 519.98px) {
+  .mcx-runners-verdict {
+    min-height: 120px;
+  }
+}
+@container mc-page (max-width: 439.98px) {
+  .mcx-runners-verdict {
+    min-height: 144px;
+  }
+}
+
+/* What a runner does, and quietly how far it is: that goes as a whole where it has no room. */
+.mcx-runners-now {
   display: flex;
   flex-wrap: wrap;
-  gap: 0 16px;
-  margin: 0;
-  padding: 0 12px;
-  color: var(--muted);
-  font-size: 12px;
+  gap: 0 8px;
+  height: 20px;
+  overflow: hidden;
 }
-.mcx-runners-legend > span {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+.mcx-runners-now > .mcx-status {
+  max-width: 100%;
+}
+.mcx-runners-quiet {
+  color: var(--muted);
+}
+/* What waits and the runners are two things: each under its title, with the room between them that groups have. */
+.mcx-runners-group {
+  --mcx-text: var(--recording-start);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+}
+.mcx-runners-group + .mcx-runners-group {
+  margin-top: 12px;
+}
+/* Under a title they are as high as in any group, not as right under a bar. */
+.mcx .mcx-body > section.mcx-runners-group > .mcx-table th {
+  height: var(--mcx-head);
+  padding-bottom: 1px;
+}
+/* What is not in the list. */
+.panel .mcx-runners-end {
+  margin: 0;
+  padding: 9px var(--recording-end) 12px var(--recording-start);
+  border-top: 1px solid var(--list-line);
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.mcx-runners-labels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 
-/* A node's figures: a word, then a bar as wide as there is room for, and all readings in one column. The words
-   start where those of the runners under them do. */
-.panel .mcx .mcx-runners-usage {
+/* A workflow's last runs, small in its line of the list and large on its page. */
+.mcx-runners-strip {
+  display: block;
+  overflow: visible;
+}
+.mcx-runners-bar[data-tone="done"] {
+  fill: color-mix(in srgb, var(--native-mutedForeground) 50%, var(--side));
+}
+.mcx-runners-bar[data-tone="failed"] {
+  fill: var(--state-bad);
+}
+.mcx-runners-bar[data-tone="runs"] {
+  fill: var(--state-busy);
+}
+.mcx-runners-bar[data-back] {
+  opacity: 0.35;
+}
+.mcx-runners-usual {
+  stroke: color-mix(in srgb, var(--ink) 45%, transparent);
+  stroke-dasharray: 3 3;
+}
+.mcx-runners-passes {
+  --recording-start: var(--page-pad);
   display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: 4px 12px;
-  margin: 4px 0 8px;
-  padding: 0 var(--mcx-text);
+  flex: none;
+  grid-template-columns: var(--what) minmax(0, 1fr) 260px;
+  min-height: 93px;
+  border-block: 1px solid var(--list-line);
+  font-size: 13px;
 }
-.panel .mcx .mcx-runners-usage :is(dt, dd) {
-  width: auto;
+.mcx-runners-columns {
+  position: relative;
+  border-inline: 1px solid var(--list-line);
+  touch-action: pan-y;
+}
+.mcx-runners-columns > svg {
+  position: absolute;
+  inset: 0;
+}
+.mcx-runners-columns:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: -2px;
+}
+.mcx-runners-pass {
+  display: grid;
+  align-content: start;
+  gap: 2px;
   min-width: 0;
-  margin: 0;
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 20px;
+  padding: 8px var(--recording-end) 7px;
+  color: inherit;
+  text-decoration: none;
 }
-.panel .mcx .mcx-runners-usage dd {
-  display: flex;
-  align-items: center;
+.mcx-runners-pass > span:first-child {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.panel .mcx .mcx-runners-usage .mcx-runners-none {
-  grid-column: 1 / -1;
+.mcx-runners-pass > small {
+  color: var(--muted);
+  font-size: 12px;
 }
-.mcx-runners-usage .mcx-meter {
-  display: flex;
-  flex: 1;
-  gap: 12px;
+.mcx-runners-pass:is(:hover, :focus-visible) {
+  background: var(--hover);
 }
-.mcx-runners-usage .mcx-meter > i,
-.mcx-runners-places {
-  flex: 1;
+.mcx-runners-pass:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: -2px;
 }
-.mcx-runners-usage .mcx-meter > span,
-.mcx-runners-reading {
-  flex: none;
-  min-width: 124px;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
+@container mc-page (max-width: 639.98px) {
+  .mcx-runners-passes {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    grid-template-rows: auto 80px;
+  }
+  .mcx-runners-columns {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    border: 0;
+  }
 }
-
-/* A place: full with a job, half with a proof copy, only its line while it is free. */
-.mcx-runners-places {
-  display: flex;
-  gap: 4px;
-}
-.mcx-runners-place {
-  width: 8px;
-  height: 8px;
-  border-radius: 2px;
-}
-.mcx-runners-place[data-holds="job"] {
-  background: var(--ink);
-}
-.mcx-runners-place[data-holds="proof"] {
-  background: color-mix(in srgb, var(--muted) 65%, transparent);
-}
-.mcx-runners-place[data-holds="free"] {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--muted) 60%, transparent);
-}
-
-.mcx-runners-failed {
-  color: inherit;
-}
-.mcx .mcx-runners-note {
-  margin: 0;
-  padding: 4px 12px;
-}
-.mcx .mcx-card > .mcx-runners-note {
-  padding: 4px var(--mcx-text);
+/* Muted words on what is hovered are darker in light, for 4.5:1. */
+.desktop[data-theme="light"] .mcx .mcx-runners-pass:is(:hover, :focus-visible) {
+  --muted: color-mix(in oklab, var(--native-textMuted) 90%, #000);
 }

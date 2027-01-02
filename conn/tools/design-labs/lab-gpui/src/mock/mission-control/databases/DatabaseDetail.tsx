@@ -9,9 +9,9 @@ import {
   nodeById,
   PanelBarButton,
   PanelBarGroup,
+  Properties,
   Property,
   PropertyLink,
-  PropertyList,
   Status,
   Table,
   useConfirm,
@@ -19,7 +19,11 @@ import {
   type PageProps,
 } from "../shared";
 import { copyFeedText } from "../../../../../lab-ios/src/components/copyFeedText";
-import type { Database, DatabaseUser } from "./fixture";
+import { serverPage } from "../recording/databases";
+import { useFleet } from "../recording/fleet";
+import { NOW } from "../recording/outlook";
+import { bytes, moment } from "../recording/words";
+import { backupOf, type Database, type DatabaseUser } from "./fixture";
 
 /** A long list ends in "…"; its tooltip has all of it. */
 const privilegesOf = ({ privileges }: DatabaseUser) => {
@@ -42,6 +46,7 @@ export function DatabaseDetail({
 }) {
   const confirm = useConfirm();
   const said = usePrompt();
+  const backup = backupOf(database, useFleet().scene);
   const node = nodeById(database.nodeId)!;
   const command = `orbit database:query ${database.slug}`;
   const query = async () =>
@@ -88,14 +93,28 @@ export function DatabaseDetail({
         </PanelBarGroup>
       }
       notices={said.view}
-      properties={
-        <PropertyList>
+    >
+      <Cards columns>
+        <Properties wide>
           <Property icon="layers" label="Driver">
             {database.driver}
           </Property>
+          {database.server && (
+            <Property icon="database" label="Server">
+              <PropertyLink onClick={() => open(serverPage(database.server!))}>{database.server}</PropertyLink>
+            </Property>
+          )}
           <Property icon="server" label="Node">
             <PropertyLink onClick={() => open({ view: "nodes", item: node.id })}>{node.name}</PropertyLink>
           </Property>
+          <Property icon="disk" label="Size">
+            {bytes(database.size)}
+          </Property>
+          {(backup || database.production) && (
+            <Property icon="history" label="Last backup">
+              {backup ? moment(backup, NOW) : <Status state="attention">No backup</Status>}
+            </Property>
+          )}
           {database.host && (
             <Property icon="plug" label="Host">
               {copied(database.host, "host")}
@@ -121,50 +140,45 @@ export function DatabaseDetail({
               <span aria-label="Set, not shown">••••••••</span>
             </Property>
           )}
-        </PropertyList>
-      }
-    >
-      <div className="mcx-databases-parts">
-        <Cards columns>
-          <Card title="Tables" {...(tables === "ready" && database.tables.length > 0 && { count: database.tables.length })}>
-            {tables === "loading" ? (
-              <Loading />
-            ) : tables === "failed" ? (
-              <p className="mcx-databases-failed">
-                <Status state="attention">Could not load tables: the server did not answer.</Status>
-              </p>
-            ) : (
-              <Table
-                label="Tables"
-                rows={database.tables}
-                rowId={(table) => table}
-                empty="No tables."
-                columns={[{ key: "table", label: "Table", flex: true, cell: (table) => table }]}
-              />
-            )}
-          </Card>
-          <Card title="Users" {...(users === "ready" && database.users.length > 0 && { count: database.users.length })}>
-            {users === "failed" ? (
-              <p className="mcx-databases-failed">
-                <Status state="attention">Database users unavailable right now.</Status>
-              </p>
-            ) : (
-              <Table
-                label="Users"
-                rows={database.users}
-                rowId={(user) => user.username}
-                empty="No users recorded."
-                detail={(user) => user.createdBy && `Created by ${user.createdBy}`}
-                columns={[
-                  { key: "username", label: "Username", flex: true, cell: (user) => user.username },
-                  { key: "privileges", label: "Privileges", flex: true, cell: privilegesOf, muted: true },
-                  { key: "created", label: "Created by", flex: true, cell: (user) => user.createdBy ?? "—", muted: true, from: 480 },
-                ]}
-              />
-            )}
-          </Card>
-        </Cards>
-      </div>
+        </Properties>
+        <Card title="Tables" {...(tables === "ready" && database.tables.length > 0 && { count: database.tables.length })}>
+          {tables === "loading" ? (
+            <Loading />
+          ) : tables === "failed" ? (
+            <p className="mcx-databases-failed">
+              <Status state="attention">Could not load tables: the server did not answer.</Status>
+            </p>
+          ) : (
+            <Table
+              label="Tables"
+              rows={database.tables}
+              rowId={(table) => table}
+              empty="No tables."
+              columns={[{ key: "table", label: "Table", flex: true, cell: (table) => table }]}
+            />
+          )}
+        </Card>
+        <Card title="Users" {...(users === "ready" && database.users.length > 0 && { count: database.users.length })}>
+          {users === "failed" ? (
+            <p className="mcx-databases-failed">
+              <Status state="attention">Database users unavailable right now.</Status>
+            </p>
+          ) : (
+            <Table
+              label="Users"
+              rows={database.users}
+              rowId={(user) => user.username}
+              empty="No users recorded."
+              detail={(user) => user.createdBy && `Created by ${user.createdBy}`}
+              columns={[
+                { key: "username", label: "Username", flex: true, cell: (user) => user.username },
+                { key: "privileges", label: "Privileges", flex: true, cell: privilegesOf },
+                { key: "created", label: "Created by", flex: true, cell: (user) => user.createdBy ?? "—", from: 480 },
+              ]}
+            />
+          )}
+        </Card>
+      </Cards>
       {confirm.view}
     </Detail>
   );

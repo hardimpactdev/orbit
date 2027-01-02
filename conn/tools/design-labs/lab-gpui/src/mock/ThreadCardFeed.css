@@ -11,6 +11,30 @@
   --m-hl10: color-mix(in srgb, var(--color-foreground) 10%, transparent);
   position: static;
   background: transparent;
+  /* A card's corners are the composer's; what is in it runs parallel, less the 3px between them. */
+  --thread-card-radius: var(--composer-radius);
+  /* Its letters are as large as those of the 14px text around it. */
+  --thread-code: 13px;
+}
+.desktop-card-feed .m-thread .m-feed .m-md-code {
+  font-size: calc(1em * 13 / 14);
+}
+.desktop-card-feed .m-feed .m-review-code {
+  font-size: var(--thread-code);
+}
+.desktop-card-feed .m-feed .m-code-body {
+  /* On the line of the card's icon and words, 14px from its edge. */
+  padding: 13px calc(14px - var(--thread-card-inset));
+}
+/* A message of one's own has a card's corners, and so has what is in it. */
+.desktop-card-feed .m-thread .m-feed .m-user-bubble {
+  border-radius: var(--thread-card-radius);
+}
+.desktop-card-feed .m-thread .m-feed .m-user-gallery {
+  border-radius: calc(var(--thread-card-radius) - var(--thread-card-inset));
+}
+.desktop-card-feed .m-user-bubble .m-code-body {
+  border-radius: calc(var(--thread-card-radius) - 2 * var(--thread-card-inset));
 }
 .desktop-card-feed .m-feed,
 .desktop-card-feed .m-feed-inner,
@@ -57,12 +81,61 @@
 .desktop-request-dock .m-composer-panel {
   max-block-size: 65dvh;
 }
-.desktop-request-dock .m-composer-approval .m-composer-decision-actions button {
-  min-height: 32px;
+/* A request stands on the composer's line: its icon, its words and what is at the left of its buttons start where the
+   message under it does. The card's own padding is part of that. */
+.desktop-request-dock .m-composer-panel {
+  --request-line: calc(var(--composer-text) - var(--thread-card-inset, 3px));
+  --approval-command-inset: var(--request-line);
+  --composer-panel-content-padding: 12px var(--request-line);
 }
-.desktop-request-dock .m-composer-decision-actions button:not([data-decision="cancel"]) {
+.desktop-request-dock .m-composer-panel-header {
+  box-sizing: border-box;
+  height: 34px;
+  min-height: 0;
+  padding: 0 var(--request-line);
+}
+/* The icons are drawn 1px into their box, the narrow pin 3px. */
+.desktop-request-dock .m-composer-panel-header > svg:first-child {
+  margin-inline: -1px 1px;
+}
+.desktop-request-dock [data-kind="secret"] .m-composer-panel-header > svg:first-child {
+  margin-inline: -3px 3px;
+}
+/* Its buttons have the shape of the composer's own, 6px from the card's edges. */
+.desktop-request-dock .m-composer-panel-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--control-inset);
+  padding: calc(6px - var(--thread-card-inset, 3px));
+}
+.desktop-request-dock .m-composer-panel-actions button:is(*, [data-decision]) {
+  min-height: 28px;
+  margin: 0;
+  padding: 0 12px;
+  border-radius: var(--control-inner-corner);
   font-size: 13px;
-  line-height: 18px;
+  line-height: 20px;
+}
+/* Without a fill, the words stand on the line, and the shape that shows on hover around them. */
+.desktop-request-dock .m-composer-panel-actions button.m-composer-text-action {
+  padding: 0 8px;
+}
+.desktop-request-dock .m-composer-panel-actions button.m-composer-text-action:first-child {
+  margin-inline-start: calc(var(--composer-text) - 6px - 8px);
+}
+.desktop-request-dock .m-composer-panel-actions button.m-composer-text-action:not(:has(~ .m-composer-text-action)) {
+  margin-inline-end: auto;
+}
+.desktop-request-dock .m-composer-panel-actions button.m-composer-text-action:hover {
+  background: var(--hover);
+}
+.desktop-request-dock .m-q-options {
+  margin-inline: -8px;
+}
+.desktop-request-dock .m-q-option {
+  padding: 8px;
+  border-radius: var(--control-inner-corner);
 }
 .desktop-request-status {
   position: absolute;

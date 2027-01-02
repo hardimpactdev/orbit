@@ -1,6 +1,7 @@
 // The processes of the shared fleet: what runs on a node, for an instance or for the node itself. Invented.
+import type { Scene } from "../recording/history";
 import { healthState } from "../shared/health";
-import { INSTANCES, nodeById } from "../shared/fleet";
+import { INSTANCES, instancesIn, MORE_INSTANCES, MORE_NODES, nodeById, type FleetInstance } from "../shared/fleet";
 import { ownerName, ownerNode, type Owner } from "./workload";
 
 export interface Process {
@@ -66,10 +67,13 @@ const EXCEPTIONS: Readonly<Record<string, Partial<Process>>> = {
   "harbor-dev-vite": { desired: "stopped", status: "inactive", cpu: undefined, memory: undefined },
 };
 
+/** Since how many hours one that should run does not, and one that was stopped on purpose. */
+export const STOPPED: Readonly<Record<string, number>> = { "harbor-production-queue": 1, "ledger-dev-queue": 5, "harbor-dev-vite": 6 };
+
 const megabytes = (count: number) => count * 1024 ** 2;
 
-const ofInstances = INSTANCES.flatMap((instance) =>
-  (OF_INSTANCE[instance.id] ?? []).map(([name, cpu, memory]): Process => {
+const ofInstance = (instance: FleetInstance, readings: readonly Reading[]) =>
+  readings.map(([name, cpu, memory]): Process => {
     const read = nodeById(instance.nodeId)!.online && !ASLEEP.has(instance.id);
     return {
       id: `${instance.id}-${name}`,
@@ -85,8 +89,8 @@ const ofInstances = INSTANCES.flatMap((instance) =>
       memory: read ? megabytes(memory) : undefined,
       ...EXCEPTIONS[`${instance.id}-${name}`],
     };
-  }),
-);
+  });
+const ofInstances = INSTANCES.flatMap((instance) => ofInstance(instance, OF_INSTANCE[instance.id] ?? []));
 const ofNode = (node: string, name: string, image: string, cpu: number, memory: number): Process => ({
   id: `${node}-${name}`,
   name,
@@ -108,6 +112,30 @@ export const PROCESSES: readonly Process[] = [
   ofNode("node-3", "valkey", "valkey/valkey:8 valkey-server", 0.01, 64),
   ...ofInstances,
 ];
+
+/** What a larger fleet runs more. */
+const MORE: readonly Process[] = [
+  ...MORE_NODES.filter(({ roles }) => roles.includes("app-prod")).map(({ id }, index) => ofNode(id, "caddy", "caddy:2 caddy run --config /etc/caddy/Caddyfile", 0.02 + index / 100, 72 + index * 9)),
+  ofNode("node-7", "postgres", "postgres:17 postgres", 0.26, 1980),
+  ofNode("node-7", "valkey", "valkey/valkey:8 valkey-server --save 60 1", 0.03, 180),
+];
+const MORE_OF_INSTANCES = MORE_INSTANCES.flatMap((instance, index) => {
+  const more = (index * 7) % 11;
+  return ofInstance(instance, instance.kind === "production" ? [["horizon", 0.03 + more / 90, 260 + more * 31], ["queue", 0.01 + more / 300, 120 + more * 6], ["reverb", 0.01 + more / 250, 150 + more * 8]] : [["queue", 0.01, 110 + more * 4], ["vite", 0.02 + more / 160, 330 + more * 12]]);
+});
+/** The processes as the state of the fleet has them: a new one has those of its first machine and instance, in a calm one
+ *  all run that should, and a large one has more. */
+export function processesIn(processes: readonly Process[], scene: Scene): readonly Process[] {
+  const instances = new Set(instancesIn(scene).map(({ id }) => id));
+  const shown = [...processes, ...(scene.large ? MORE : []), ...(scene.real ? MORE_OF_INSTANCES : [])].filter(({ owner }) => (owner.type === "instance" ? instances.has(owner.id) : !scene.fresh || owner.id === "node-1"));
+  if (!scene.calm) return shown;
+  return shown.map((process) => {
+    if (!isProblem(process)) return process;
+    const like = PROCESSES.find((other) => other.name === process.name && other.cpu)!;
+    const { failedStep: _, errorCode: __, ...rest } = process;
+    return { ...rest, desired: "running", status: "active", cpu: process.cpu ?? like.cpu, memory: process.memory ?? like.memory };
+  });
+}
 
 /** What a process's state means. Only one that was read can be down. */
 export type Health = "healthy" | "not observed" | "failed" | "stopped" | "unexpected";

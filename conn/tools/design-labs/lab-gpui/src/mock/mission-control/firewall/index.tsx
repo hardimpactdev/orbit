@@ -1,5 +1,9 @@
-// The Firewall page: every rule in the fleet, and one rule's own page.
-import { useState } from "react";
+// The Firewall page: who was kept out and which rules are not in place, then every rule in the fleet; and one rule's
+// own page.
+import { useMemo, useState } from "react";
+import { firewallRows } from "../recording/firewall";
+import { PeriodFilter, useFleet, useLinks, useRowState } from "../recording/fleet";
+import { Recording } from "../recording/Recording";
 import {
   EmptyState,
   Failed,
@@ -14,7 +18,7 @@ import {
   useLabChoice,
   type PageProps,
 } from "../shared";
-import { FIREWALL_NODES, RULES, identity, portOf, ruleNode, ruleState, type FirewallRule, type RuleAction } from "./fixture";
+import { FIREWALL_NODES, firewallsIn, RULES, identity, portOf, ruleNode, rulesIn, ruleState, type FirewallRule, type RuleAction } from "./fixture";
 import { RuleDialog } from "./RuleDialog";
 import { RulePage, SwitchIncomplete, type FailedSwitch } from "./RulePage";
 import "./firewall.css";
@@ -28,7 +32,13 @@ const matches = (rule: FirewallRule, search: string) =>
     .includes(search.trim().toLowerCase());
 
 export default function FirewallPage({ item, open }: PageProps) {
-  const rules = RULES.use();
+  const all = RULES.use();
+  const fleet = useFleet();
+  const rules = useMemo(() => rulesIn(all, fleet.scene), [all, fleet.scene]);
+  const nodes = firewallsIn(fleet.scene).map(({ name }) => name);
+  const tracks = useMemo(() => firewallRows(fleet, rules, nodes), [fleet.history, rules]);
+  const opening = useRowState(fleet, "blocked", "Blocked attempts");
+  const links = useLinks((rule: FirewallRule) => [`rule:${rule.id}`, `node:${rule.nodeId}`]);
   const [search, setSearch] = useState("");
   const [node, setNode] = useState("");
   const [adding, setAdding] = useState<RuleAction | null>(null);
@@ -47,24 +57,50 @@ export default function FirewallPage({ item, open }: PageProps) {
       </Missing>
     );
   }
-  const shown = state === "empty" ? [] : rules.filter((rule) => (!node || ruleNode(rule) === node) && matches(rule, search));
+  const shown = rules.filter((rule) => (!node || ruleNode(rule) === node) && matches(rule, search));
+  const actions = (
+    <>
+      <PanelBarButton icon="shield-check" label="Allow" className="mcx-firewall-add" data-tip="Allow traffic" onClick={() => setAdding("allow")}>
+        <span className="mcx-firewall-word">Allow</span>
+      </PanelBarButton>
+      <PanelBarButton icon="shield-off" label="Deny" className="mcx-firewall-add" data-tip="Deny traffic" onClick={() => setAdding("deny")}>
+        <span className="mcx-firewall-word">Deny</span>
+      </PanelBarButton>
+    </>
+  );
+  const dialog = adding && (
+    <RuleDialog
+      action={adding}
+      startNode={FIREWALL_NODES.find(({ name }) => name === node)?.id ?? FIREWALL_NODES[0]!.id}
+      onAdded={setAdded}
+      onClose={() => setAdding(null)}
+    />
+  );
+  if (fleet.state === "error" || state === "empty")
+    return (
+      <Page label="Firewall" title={<span aria-hidden="true">Firewall</span>} {...(state === "empty" && { actions })}>
+        {state === "empty" ? (
+          <EmptyState icon="shield" title="No rules">
+            Allow or deny traffic to add the first one.
+          </EmptyState>
+        ) : (
+          <Failed title="Rules not loaded" message="The Hub did not answer in time." retry={() => {}} />
+        )}
+        {dialog}
+      </Page>
+    );
+  const loading = opening.waiting || state === "loading";
   return (
     <Page
       label="Firewall"
+      period={<PeriodFilter />}
+      rows={<Recording history={fleet.history} tracks={tracks} open={open} waiting={loading} notes={opening.notes} {...links.rows} />}
+      line={false}
       search={search}
       onSearch={setSearch}
       searchLabel="Search rules"
-      filters={<Filter label="Node" icon="server" value={node} options={FIREWALL_NODES.map(({ name }) => name)} onChange={setNode} />}
-      actions={
-        <>
-          <PanelBarButton icon="shield-check" label="Allow" className="mcx-firewall-add" data-tip="Allow traffic" onClick={() => setAdding("allow")}>
-            <span className="mcx-firewall-word">Allow</span>
-          </PanelBarButton>
-          <PanelBarButton icon="shield-off" label="Deny" className="mcx-firewall-add" data-tip="Deny traffic" onClick={() => setAdding("deny")}>
-            <span className="mcx-firewall-word">Deny</span>
-          </PanelBarButton>
-        </>
-      }
+      filters={<Filter label="Node" icon="server" value={node} options={nodes} onChange={setNode} />}
+      actions={actions}
     >
       {failed && <SwitchIncomplete failed={failed} onChange={setFailed} />}
       {added && (
@@ -73,28 +109,26 @@ export default function FirewallPage({ item, open }: PageProps) {
           <span>{added}</span>
         </p>
       )}
-      {state === "loading" ? (
+      {loading ? (
         <Loading />
       ) : state === "error" ? (
         <Failed title="Rules not loaded" message="The Hub did not answer in time." retry={() => {}} />
-      ) : state === "empty" ? (
-        <EmptyState icon="shield" title="No rules">
-          Allow or deny traffic to add the first one.
-        </EmptyState>
       ) : (
-        <div className="mcx-firewall-list">
+        <div className="mcx-list mcx-firewall-list">
           <Table
             label="Firewall"
+            {...links.list}
             rows={shown}
             rowId={(rule) => rule.id}
             onOpen={(rule) => open({ item: rule.id })}
-            detail={(rule) => [`${ACTION[rule.action]} ${rule.source}`, rule.label].filter(Boolean).join(" · ")}
+            detail={(rule, out) => [out.includes("source") && `${ACTION[rule.action]} ${rule.source}`, rule.label].filter(Boolean).join(" · ") || null}
             empty="No rule matches."
             columns={[
               { key: "node", label: "Node", cell: ruleNode, sort: ruleNode, flex: true },
+              { key: "label", label: "Label", cell: (rule) => rule.label ?? "—", sort: (rule) => rule.label ?? "", from: 720, flex: true },
               { key: "port", label: "Port", cell: portOf, sort: (rule) => Number.parseInt(rule.port) || 0, flex: true },
               { key: "action", label: "Action", cell: (rule) => ACTION[rule.action], sort: (rule) => rule.action, from: 560, flex: true },
-              { key: "source", label: "Source", cell: (rule) => rule.source, sort: (rule) => rule.source, from: 560, muted: true, flex: true },
+              { key: "source", label: "Source", cell: (rule) => rule.source, sort: (rule) => rule.source, from: 560, flex: true },
               {
                 key: "status",
                 label: "Status",
@@ -108,14 +142,7 @@ export default function FirewallPage({ item, open }: PageProps) {
           />
         </div>
       )}
-      {adding && (
-        <RuleDialog
-          action={adding}
-          startNode={FIREWALL_NODES.find(({ name }) => name === node)?.id ?? FIREWALL_NODES[0]!.id}
-          onAdded={setAdded}
-          onClose={() => setAdding(null)}
-        />
-      )}
+      {dialog}
     </Page>
   );
 }

@@ -1,7 +1,4 @@
 /* The Activity page's own rules, each under a class of its own (`.mcx-activity-…`). */
-.mcx-activity-figures {
-  font-variant-numeric: tabular-nums;
-}
 .mcx .mcx-activity-mono {
   font: 12px/20px "JetBrains Mono", ui-monospace, monospace;
 }
@@ -17,32 +14,16 @@
   margin: 4px 0 0;
 }
 
-/* What came in while the reader was further down. It takes no room and stays at the top. */
+/* What came in while the reader was further down. It takes no room and stays under the list's bar and headings. */
 .mcx-body > .mcx-activity-new {
   position: sticky;
-  z-index: 2;
-  top: 0;
+  z-index: 4;
+  top: calc(var(--mcx-list-bar) + var(--mcx-head) + 4px);
   display: flex;
   justify-content: center;
   height: 0;
-  margin-bottom: -12px;
 }
 
-/* How much is loaded, and what loads more. */
-.mcx-activity-end {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: var(--bar-control);
-  padding: 0 var(--control-inset) 0 12px;
-  color: var(--muted);
-}
-
-/* As far under the properties as one block of a detail page is from the next. */
-.mcx-activity-stored {
-  padding: 20px var(--control-inset) 0;
-}
 /* What was stored with a record: a name and its value on a line, as much of it as there is. */
 .panel .mcx-activity-values {
   display: grid;

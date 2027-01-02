@@ -1,4 +1,5 @@
 // The Instances page's invented records, one for every instance of the shared fleet.
+import type { Scene } from "../recording/history";
 import { hexOf } from "../../generatedName";
 import { SCHEDULES } from "../schedules/fixture";
 import { INSTANCES, type FleetInstance } from "../shared";
@@ -392,7 +393,7 @@ const special: Readonly<Record<string, (fleet: FleetInstance) => Partial<Instanc
   "harbor-dev": () => ({
     status: "Failed",
     power: "Awake",
-    operation: { id: 8829, kind: "Operation", status: "Failed", error: "instance.setup_step_failed", by: "dev-two", caller: "node-3" },
+    operation: { id: 8825, kind: "Operation", status: "Failed", error: "instance.setup_step_failed", by: "dev-two", caller: "node-3" },
     log: [],
   }),
   "relay-dev": (fleet) => ({ ...asleep, log: log(fleet, 24, 4400) }),
@@ -415,3 +416,15 @@ export const RECORDS: readonly InstanceRecord[] = INSTANCES.map((fleet) => ({
   ...(fleet.kind === "production" ? production(fleet) : development(fleet)),
   ...special[fleet.id]?.(fleet),
 }));
+
+/** The instances as the state of the fleet has them: nothing failed in a calm one, and a new one has its first. */
+export function recordsIn(records: readonly InstanceRecord[], { calm = false, fresh = false }: Scene): readonly InstanceRecord[] {
+  const shown = fresh ? records.filter(({ id }) => id === "orbit-production") : records;
+  if (!calm) return shown;
+  return shown.map(({ operation, ...record }) => ({
+    ...record,
+    status: record.status === "Failed" ? "Active" : record.status,
+    deployments: record.deployments.map(({ failedStep: _, errorCode: __, ...deployment }) => ({ ...deployment, status: deployment.status === "Failed" ? "Succeeded" : deployment.status })),
+    ...(operation && operation.status !== "Failed" && { operation }),
+  }));
+}

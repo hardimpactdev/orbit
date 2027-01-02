@@ -32,7 +32,7 @@ import {
   type DocumentEntry,
   type DocumentVersion,
   type Documents,
-} from "./documents";
+} from "./documentStore";
 import { useFixture } from "./useFixture";
 
 type View = "content" | "versions" | "details";

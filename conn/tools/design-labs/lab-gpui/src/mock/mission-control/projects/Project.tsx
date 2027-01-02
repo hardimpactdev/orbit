@@ -22,6 +22,10 @@ import {
   type PageProps,
   stateOf,
 } from "../shared";
+import { PeriodFilter, useFleet, useRowState, type Fleet } from "../recording/fleet";
+import { tracksOfProject } from "../recording/project";
+import { Recording } from "../recording/Recording";
+import type { Track } from "../recording/tracks";
 import { Dependencies } from "./Dependencies";
 import { Documents } from "./Documents";
 import { instancesOf, schedulesOf, type ProjectRecord, type ProjectSchedule } from "./fixture";
@@ -37,6 +41,8 @@ export function Project({ project, item, section, sub, open, onCode }: Props) {
   const [extension] = useFixture("documentsExtension", "Documents extension", ["on", "loading", "off"]);
   const go = (next: string) => open({ item, section: next === "overview" ? "" : next });
   const command = `orbit project:show ${project.slug}`;
+  const fleet = useFleet();
+  const tracks = tracksOfProject(fleet.history, project.id);
   return (
     <>
       <Detail
@@ -45,26 +51,33 @@ export function Project({ project, item, section, sub, open, onCode }: Props) {
         onBack={() => open({})}
         title={project.name}
         actions={
-          <Menu
-            label={`Actions for ${project.slug}`}
-            entries={[
-              { heading: project.slug },
-              {
-                label: "Copy show command",
-                icon: "terminal",
-                run: () => {
-                  void copyFeedText(command);
-                  prompt.tell(`${command} is copied. This page shows the same.`);
-                },
-              },
-            ]}
-          >
-            {(opener) => (
+          <>
+            {(!section || section === "overview") && tracks.length > 0 && (
               <PanelBarGroup>
-                <PanelBarButton icon="more-horizontal" label={`Actions for ${project.slug}`} {...opener} />
+                <PeriodFilter />
               </PanelBarGroup>
             )}
-          </Menu>
+            <Menu
+              label={`Actions for ${project.slug}`}
+              entries={[
+                { heading: project.slug },
+                {
+                  label: "Copy show command",
+                  icon: "terminal",
+                  run: () => {
+                    void copyFeedText(command);
+                    prompt.tell(`${command} is copied. This page shows the same.`);
+                  },
+                },
+              ]}
+            >
+              {(opener) => (
+                <PanelBarGroup>
+                  <PanelBarButton icon="more-horizontal" label={`Actions for ${project.slug}`} {...opener} />
+                </PanelBarGroup>
+              )}
+            </Menu>
+          </>
         }
         notices={prompt.view}
         tabs={[
@@ -96,12 +109,20 @@ export function Project({ project, item, section, sub, open, onCode }: Props) {
             onDraft={setDraft}
           />
         ) : (
-          <Overview project={project} open={open} onCode={onCode} onSaid={prompt.tell} />
+          <>
+            {tracks.length > 0 && <Opening fleet={fleet} tracks={tracks} open={open} />}
+            <Overview project={project} open={open} onCode={onCode} onSaid={prompt.tell} />
+          </>
         )}
       </Detail>
       {confirm.view}
     </>
   );
+}
+
+/** Its rows of the recording. */
+function Opening({ fleet, tracks, open }: { fleet: Fleet; tracks: readonly Track[]; open: PageProps["open"] }) {
+  return <Recording history={fleet.history} tracks={tracks} open={open} {...useRowState(fleet, tracks[0]!.id, tracks[0]!.label)} />;
 }
 
 function Overview({
@@ -110,7 +131,7 @@ function Overview({
   onCode,
   onSaid,
 }: Pick<Props, "project" | "open" | "onCode"> & { onSaid: (text: string) => void }) {
-  const instances = instancesOf(project.id);
+  const instances = instancesOf(project.id, useFleet().scene);
   const schedules = schedulesOf(project.id);
   return (
     <Cards>
@@ -146,9 +167,9 @@ function Overview({
           detail={(instance) => `${instance.kind} · ${instance.domain}`}
           columns={[
             { key: "name", label: "Name", cell: (i) => <span data-tip={i.name}>{i.name}</span>, sort: (i) => i.name, flex: true },
-            { key: "node", label: "Node", cell: (i) => nodeById(i.nodeId)?.name ?? "—", sort: (i) => i.nodeId, width: "12%", muted: true },
-            { key: "placement", label: "Placement", cell: (i) => i.kind, sort: (i) => i.kind, from: 640, width: "14%", muted: true },
-            { key: "domain", label: "Domain", cell: (i) => i.domain, sort: (i) => i.domain, from: 640, flex: true, muted: true },
+            { key: "node", label: "Node", cell: (i) => nodeById(i.nodeId)?.name ?? "—", sort: (i) => i.nodeId, width: "12%" },
+            { key: "placement", label: "Placement", cell: (i) => i.kind, sort: (i) => i.kind, from: 640, width: "14%" },
+            { key: "domain", label: "Domain", cell: (i) => i.domain, sort: (i) => i.domain, from: 640, flex: true },
             {
               key: "status",
               label: "Status",
@@ -189,8 +210,8 @@ function Overview({
                 </>
               ),
             },
-            { key: "instance", label: "Instance", cell: (s) => s.instance, sort: (s) => s.instance, width: "26%", muted: true },
-            { key: "calendar", label: "Calendar", cell: (s) => s.calendar, sort: (s) => s.calendar, from: 640, flex: true, muted: true },
+            { key: "instance", label: "Instance", cell: (s) => s.instance, sort: (s) => s.instance, width: "26%" },
+            { key: "calendar", label: "Calendar", cell: (s) => s.calendar, sort: (s) => s.calendar, from: 640, flex: true },
             {
               key: "last",
               label: "Last run",

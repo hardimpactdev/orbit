@@ -1,30 +1,15 @@
 // What Mission Control's detail pages share: their property icons and their property list.
-import {
-  createContext,
-  useContext,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Glyph } from "./Glyph";
-import { Icon } from "./Icon";
 import type { PullRequestState } from "./pullRequestFixture";
 import { formatCount } from "./tasksFixture";
 import "./MissionControlProperties.css";
 
-export const PROPERTY_ICONS = ["balanced", "original", "none"] as const;
-export type PropertyIcons = (typeof PROPERTY_ICONS)[number];
-/** The State inspector's switch: one drawn size, each glyph as it was, or labels alone. */
-export const PropertyIconsContext = createContext<PropertyIcons>("balanced");
-
 /** A property's icon, centred on the lowercase letters of the label beside it. */
-export function PropertyIcon({ name, original }: { name: string; original?: string }) {
-  const icons = useContext(PropertyIconsContext);
-  if (icons === "none") return null;
+export function PropertyIcon({ name }: { name: string }) {
   return (
     <span className="mc-property-icon">
-      {icons === "balanced" ? <Glyph name={name} /> : <Icon name={original ?? name} />}
+      <Glyph name={name} />
     </span>
   );
 }
@@ -53,19 +38,17 @@ export function PropertyList({ children }: { children: ReactNode }) {
 /** A property. Leave it out when there is no value to show. */
 export function Property({
   icon,
-  original,
   label,
   children,
 }: {
   icon: string;
-  original?: string;
   label: string;
   children: ReactNode;
 }) {
   return (
     <div>
       <dt>
-        <PropertyIcon name={icon} {...(original ? { original } : {})} />
+        <PropertyIcon name={icon} />
         {label}
       </dt>
       <dd>{children}</dd>

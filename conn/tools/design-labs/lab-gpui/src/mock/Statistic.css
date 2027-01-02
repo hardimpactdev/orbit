@@ -18,13 +18,6 @@
   color: var(--muted);
   white-space: nowrap;
 }
-.board-metric-label > small {
-  margin-inline-start: 6px;
-  font-size: 12px;
-  /* Smaller words on the name's baseline would otherwise make its line a pixel higher. */
-  line-height: 1;
-  opacity: 0.75;
-}
 .board-metric-summary {
   display: flex;
   align-items: baseline;
@@ -36,4 +29,31 @@
 .board-metric-summary strong {
   font-size: 18px;
   font-weight: 500;
+}
+.board-metric-summary > span,
+.board-metric-summary small {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--muted);
+}
+.board-metric-summary [data-tone="good"] {
+  color: light-dark(#197447, #77c997);
+}
+.board-metric-summary [data-tone="bad"] {
+  color: var(--native-errorForeground);
+}
+.board-metric-change {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.board-metric-change i {
+  width: 12px;
+  height: 12px;
+  background: currentColor;
+  mask: url("../../../../../apps/gpui/crates/conn-assets/assets/icons/superhero/16/solid/trend-up.svg")
+    center / contain no-repeat;
+}
+.board-metric-change [data-direction="down"] {
+  mask-image: url("../../../../../apps/gpui/crates/conn-assets/assets/icons/superhero/16/solid/trend-down.svg");
 }

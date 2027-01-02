@@ -10,7 +10,7 @@
 // The parts are described in README.md, "Mission Control parts". Needs Chrome: `CHROME_PATH`, or
 // `AGENT_BROWSER_EXECUTABLE_PATH`, or the usual places.
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -105,7 +105,8 @@ function audit(view, tones) {
   const visible = (element) => {
     if (!element.checkVisibility({ visibilityProperty: true })) return false;
     const box = element.getBoundingClientRect();
-    return box.width > 1 && box.height > 1 && !element.closest(".board-sr, .td-sr");
+    // The rows over the list of pull requests are those of every page with rows, and held by their check
+    return box.width > 1 && box.height > 1 && !element.closest(".board-sr, .td-sr, .mcx-recording, .mcx-findings");
   };
   const radii = (style, box) =>
     ["TopLeft", "TopRight", "BottomRight", "BottomLeft"].map((corner) => {
@@ -249,7 +250,7 @@ function audit(view, tones) {
       // with their corners.
       // What a popover holds is not part of the bar it opens from.
       const inBar = element.closest(".panel-bar, .mc-crumbs, .mc-bar") && !element.closest("[popover]");
-      const corner = inBar || element.closest(".mc-detail") ? 10 : 0;
+      const corner = inBar || element.closest(".mc-detail, .mcx") ? 10 : 0;
       const tall = corner ? 28 : 32;
       const shaped = corner ? radii(style, box).every((r) => r === corner) : isPill(style, box);
       const frame = shaped && parseFloat(style.borderTopWidth) === 1 && fill && edge;
@@ -497,7 +498,7 @@ function audit(view, tones) {
   // links, a detail page's buttons and the board's lanes, which run parallel to the panel's corners, with the cards
   // that fill them.
   const tens =
-    ".panel-bar-group, .panel-bar-field, .mc-bar-sections, .panel-bar-button, .mc-connection > .lab-button, .mc-detail .lab-button, .mc-detail .lab-icon-button, .mc-row, .mc-nav-group button, .mc-trail > a, .mc-property-link, .board-lanes > section, .board-card";
+    ".panel-bar-group, .panel-bar-field, .mc-bar-sections, .panel-bar-button, .mc-connection > .lab-button, .mc-detail .lab-button, .mc-detail .lab-icon-button, .mcx .lab-button, .mc-row, .mc-nav-group button, .mc-trail > a, .mc-property-link, .board-lanes > section, .board-card";
   for (const element of root.querySelectorAll("*")) {
     if (element instanceof SVGElement) continue;
     const style = getComputedStyle(element);
@@ -1073,8 +1074,8 @@ async function visitQueue(page) {
   })()`);
   const has = (text, ...words) => words.filter((word) => !text.includes(word));
   await open("&view=pull-requests&section=queued");
-  expect("the overview lists both", await page.evaluate(`document.querySelectorAll(".mc-page li").length`), 2);
-  expect("an overview row has the icon and its place", has(await around(".mc-page li"), "In merge queue · 2nd"), []);
+  expect("the overview lists both", await page.evaluate(`document.querySelectorAll(".mc-page .pr-list-rows li").length`), 2);
+  expect("an overview row has the icon and its place", has(await around(".mc-page .pr-list-rows li"), "In merge queue · 2nd"), []);
   await open("&view=pull-requests");
   await page.evaluate(`press("Open")`);
   expect("the Open menu counts them", await page.evaluate(`[...document.querySelectorAll(":popover-open button")].map((b) => b.innerText.replace(/\\s+/g, " ").trim()).filter((t) => /queue|All/.test(t))`), ["All open 20", "In merge queue 2"]);
@@ -1472,6 +1473,11 @@ for (const view of tabbed) {
   if (said !== undefined && count(label) !== (said === "0" ? "" : (said ?? ""))) complain("tabs", `counter "${count(label)}", the tab says "${summary}"`, label, view);
 }
 problems.push(...stuck);
+// A Mac takes `./Documents` for `./documents` too, and of two such files the .ts: each module of the labs has its own name.
+const labs = fileURLToPath(new URL("../..", import.meta.url));
+const modules = ["lab-gpui/src", "lab-ios/src", "lab-shared"].flatMap((folder) => readdirSync(join(labs, folder), { recursive: true }).map((path) => `${folder}/${path}`)).filter((path) => /\.m?[jt]sx?$/.test(path));
+for (const same of Map.groupBy(modules, (path) => path.replace(/\.\w+$/, "").toLowerCase()).values())
+  if (same.length > 1) problems.push({ rule: "file names", what: `${same.join(" and ")} are one on a Mac`, where: "", view: "the files of the labs" });
 for (const crash of new Set(crashes)) problems.push({ rule: "crash", what: crash.split("\n")[0], where: "", view: "" });
 
 const total = (key) => results.reduce((sum, view) => sum + view.counts[key], 0);

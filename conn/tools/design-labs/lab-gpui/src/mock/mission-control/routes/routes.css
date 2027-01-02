@@ -16,10 +16,6 @@
   padding: 0 calc(var(--control-inset) + var(--field-pad) + 2px);
   color: var(--muted);
 }
-/* A route has no tabs: its parts stand as far under the properties as those would. */
-.mcx-routes-parts {
-  padding-top: 16px;
-}
 .mcx-routes-code {
   font: 12px/20px "JetBrains Mono", ui-monospace, monospace;
 }

@@ -882,3 +882,17 @@ export function checksSummary(pr: Pick<PullRequestRecord, "checks">) {
     failed > 0 ? "failed" : passed < counted.length ? "running" : "passed";
   return { passed, failed, total: counted.length, result };
 }
+
+/** The states the State inspector switches between, by the pull request that shows each. */
+export const PULL_REQUEST_STATES = {
+  running: "example-org/orbit#4890",
+  ready: "example-org/orbit#4879",
+  failing: "example-studio/relay#318",
+  conflicts: "example-org/orbit#4882",
+  draft: "example-labs/ledger#54",
+  approval: "example-org/atlas#233",
+  queued: "example-org/orbit#4887",
+  merged: "example-org/atlas#211",
+  closed: "example-org/orbit#1928",
+  long: "example-research-collective/harbor-search-service#88",
+} as const;

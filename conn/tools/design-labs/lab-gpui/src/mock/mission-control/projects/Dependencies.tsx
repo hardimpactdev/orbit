@@ -21,7 +21,7 @@ import {
   type DependencyFinding,
   type DependencyPackage,
   type DependencyResults,
-} from "./dependencies";
+} from "./dependenciesFixture";
 import "./projects.css";
 
 const PAGE = 40;
@@ -32,9 +32,9 @@ const relation = (entry: DependencyPackage) => (entry.direct ? "Direct" : "Trans
 const packageColumns: readonly Column<DependencyPackage>[] = [
   { key: "name", label: "Package", cell: (p) => p.name, sort: (p) => p.name, flex: true },
   { key: "version", label: "Version", cell: (p) => p.version, sort: (p) => p.version, width: "16%" },
-  { key: "relation", label: "Relation", cell: relation, sort: relation, from: 640, muted: true },
-  { key: "origin", label: "Origin", cell: (p) => p.origin, sort: (p) => p.origin, from: 640, muted: true },
-  { key: "scope", label: "Scope", cell: (p) => p.scopes.join(", "), sort: (p) => p.scopes.join(", "), from: 640, muted: true },
+  { key: "relation", label: "Relation", cell: relation, sort: relation, from: 640 },
+  { key: "origin", label: "Origin", cell: (p) => p.origin, sort: (p) => p.origin, from: 640 },
+  { key: "scope", label: "Scope", cell: (p) => p.scopes.join(", "), sort: (p) => p.scopes.join(", "), from: 640 },
 ];
 
 const evidence = (finding: DependencyFinding) =>
@@ -64,7 +64,7 @@ const findingColumns: readonly Column<DependencyFinding>[] = [
     sort: evidence,
     from: 760,
     flex: true,
-    muted: true,
+    
   },
 ];
 
@@ -234,9 +234,8 @@ function Results({
           </button>
         </p>
       )}
-      <PanelBar line label="Dependency report toolbar" className="mcx-projects-views">
+      <PanelBar label="Dependency report toolbar" className="mcx-projects-views">
         <PanelBarTabs<View>
-          underline
           label="Dependency report view"
           active={view}
           onPick={setView}

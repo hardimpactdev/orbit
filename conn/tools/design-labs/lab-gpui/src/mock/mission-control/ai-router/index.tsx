@@ -1,5 +1,6 @@
-// The AI router page: the providers whose accounts Orbit pools, and what is left of their quotas.
-import { useEffect, useState } from "react";
+// The AI router page: what the models took and when a limit runs out, then the providers whose accounts Orbit pools and
+// how much of their limits is used.
+import { Fragment, useEffect, useState } from "react";
 import {
   EmptyState,
   Failed,
@@ -8,19 +9,37 @@ import {
   Missing,
   Page,
   PanelBarButton,
-  StateIcon,
+  Status,
   Table,
   useLabChoice,
   type PageProps,
 } from "../shared";
-import { COLLECTED_AT, PROVIDERS, type Provider } from "./fixture";
+import { Ahead } from "../recording/Ahead";
+import { PeriodFilter, useFleet, useLinks, useRowState } from "../recording/fleet";
+import { limitsOf, NOW, outlooks, providersIn } from "../recording/outlook";
+import { Recording } from "../recording/Recording";
+import { tokensOf } from "../recording/provider";
+import { rowsOn } from "../recording/Rows";
+import type { Pointed } from "../recording/tracks";
+import { moment } from "../recording/words";
+import { COLLECTED_AT, type Provider } from "./fixture";
 import { ProviderDetail } from "./ProviderDetail";
-import { PACE_LEGEND, pooled, QuotaBars, QuotaResets } from "./quota";
+import { limitColumns, limitWords } from "./limits";
 import "./ai-router.css";
 
 const STATES = ["ready", "loading", "error", "empty", "extension loading", "extension off", "not set up", "switch fails"];
 
-const accounts = (count: number) => `${count} ${count === 1 ? "account" : "accounts"}`;
+/** How many accounts a provider has, and what is not as it was meant: those that could not be read, or are off. */
+function accountsOf({ accounts }: Provider) {
+  const unread = accounts.filter((account) => !account.disabled && account.error).length;
+  const on = accounts.filter((account) => !account.disabled).length;
+  if (unread) return { words: `${unread} of ${accounts.length} not read`, wrong: true };
+  return { words: on < accounts.length ? `${on} of ${accounts.length} on` : String(accounts.length), wrong: false };
+}
+function Accounts({ provider }: { provider: Provider }) {
+  const { words, wrong } = accountsOf(provider);
+  return wrong ? <Status state="attention">{words}</Status> : words;
+}
 
 export default function AiRouterPage({ item, open }: PageProps) {
   const state = useLabChoice("Mission Control", "aiRouterState", "AI router", STATES);
@@ -30,6 +49,11 @@ export default function AiRouterPage({ item, open }: PageProps) {
   const [refreshed, setRefreshed] = useState(false);
   /** The accounts that were switched, by whether they are off now. */
   const [switched, setSwitched] = useState<Readonly<Record<string, boolean>>>({});
+  const fleet = useFleet();
+  const opening = useRowState(fleet, "tokens", "Tokens");
+  const links = useLinks((provider: Provider) => `provider:${provider.id}`);
+  /** What is pointed at in the week ahead. */
+  const [later, setLater] = useState<Pointed>([]);
   // Reading every account takes a moment
   useEffect(() => {
     if (!refreshing) return;
@@ -65,11 +89,11 @@ export default function AiRouterPage({ item, open }: PageProps) {
     );
   }
 
-  const providers: readonly Provider[] = PROVIDERS.map((provider) => ({
+  const providers: readonly Provider[] = providersIn(!!fleet.scene.calm).map((provider) => ({
     ...provider,
     accounts: provider.accounts.map((account) => ({ ...account, disabled: switched[account.id] ?? account.disabled })),
   }));
-  const updated = refreshed ? "just now" : COLLECTED_AT;
+  const updated = moment(refreshed ? NOW : COLLECTED_AT, NOW);
   const refresh = (
     <PanelBarButton
       icon={refreshing ? "spinner" : "refresh"}
@@ -89,6 +113,8 @@ export default function AiRouterPage({ item, open }: PageProps) {
         refresh={refresh}
         fails={state === "switch fails"}
         onSwitch={(id, disabled) => setSwitched((before) => ({ ...before, [id]: disabled }))}
+        fleet={fleet}
+        open={open}
         onBack={() => open({})}
       />
     ) : (
@@ -106,67 +132,103 @@ export default function AiRouterPage({ item, open }: PageProps) {
         value.toLowerCase().includes(words),
       ),
   );
+  if (fleet.state === "error" || state === "empty")
+    return (
+      <Page label="AI router" title={<span aria-hidden="true">AI router</span>} actions={refresh}>
+        {state === "empty" ? (
+          <EmptyState icon="ai" title="No providers">
+            There are no provider pools in the snapshot.
+          </EmptyState>
+        ) : (
+          <Failed title="AI router not loaded" message="The Hub did not answer in time." retry={() => {}} />
+        )}
+      </Page>
+    );
+  const loading = opening.waiting || state === "loading";
+  const ahead = fleet.state === "new" ? [] : outlooks(providers);
+  const [tokens] = rowsOn(fleet, { view: "ai-router" }, ["tokens"]);
+  /** A model stands for its provider, whose part is all of its models'. */
+  const row = {
+    ...tokens!,
+    parts: [
+      ...tokens!.parts,
+      ...providers.flatMap(({ id, name }) => {
+        const track = tokensOf(fleet.history, id);
+        return track ? [{ key: `provider:${id}`, name, values: track.values }] : [];
+      }),
+    ],
+    entries: (at?: number, pointed?: Pointed) =>
+      tokens!.entries!(at, pointed).map((entry) => {
+        const provider = fleet.history.models.find(({ id }) => entry.key === `model:${id}`)?.provider;
+        return { ...entry, ...(provider && { of: [`provider:${provider}`] }) };
+      }),
+  };
   return (
-    <Page label="AI router" search={search} onSearch={setSearch} searchLabel="Search providers and accounts" actions={refresh}>
-      {state === "loading" ? (
+    <Page
+      label="AI router"
+      period={<PeriodFilter />}
+      rows={
+        <>
+          <Recording history={fleet.history} tracks={[row]} open={open} waiting={loading} notes={opening.notes} marked={links.rows.marked ?? later} onPoint={links.rows.onPoint} />
+          {ahead.length > 0 && (
+            <Ahead
+              waiting={loading}
+              providers={ahead}
+              open={open}
+              to={null}
+              pointed={links.pointed}
+              onPoint={(keys) => {
+                setLater(keys);
+                links.rows.onPoint(keys);
+              }}
+            />
+          )}
+        </>
+      }
+      line={false}
+      search={search}
+      onSearch={setSearch}
+      searchLabel="Search providers and accounts"
+      actions={refresh}
+    >
+      {loading ? (
         <Loading />
       ) : state === "error" && !retried ? (
-        <Failed title="Quotas not loaded" message="The Hub did not answer in time." retry={() => setRetried(true)} />
-      ) : state === "empty" ? (
-        <EmptyState icon="ai" title="No providers">
-          There are no provider pools in the snapshot.
-        </EmptyState>
+        <Failed title="Limits not loaded" message="The Hub did not answer in time." retry={() => setRetried(true)} />
       ) : (
         <>
           <Table
             label="AI router"
+            {...links.list}
             rows={shown}
             rowId={(provider) => provider.id}
             onOpen={(provider) => open({ item: provider.id })}
-            detail={(provider) => accounts(provider.accounts.length)}
+            // As the names over it: the fullest first
+            sortedBy={{ key: "long", descending: true }}
+            detail={(provider, out) => {
+              const { words, wrong } = accountsOf(provider);
+              const accounts = out.includes("accounts") && (wrong ? <Status state="attention">{words}</Status> : `${words} ${provider.accounts.length === 1 ? "account" : "accounts"}`);
+              return [...limitWords(provider.accounts, out), accounts].filter(Boolean).flatMap((part, index) => (index ? [" · ", <Fragment key={index}>{part}</Fragment>] : [<Fragment key={index}>{part}</Fragment>]));
+            }}
             empty="No providers match the search."
             columns={[
               {
                 key: "provider",
                 label: "Provider",
                 width: "168px",
-                cell: ({ icon, name, accounts: all }) => (
+                cell: ({ icon, name }) => (
                   <span className="mcx-ai-router-provider">
                     <Icon name={icon} />
                     {name}
-                    {all.some((account) => !account.disabled && account.error) && (
-                      <StateIcon state="attention" label="An account could not be read" />
-                    )}
                   </span>
                 ),
+                sort: ({ name }) => name,
               },
-              {
-                key: "quota",
-                label: "Quota remaining",
-                flex: true,
-                cell: (provider) => <QuotaBars windows={pooled(provider.accounts)} />,
-              },
-              {
-                key: "accounts",
-                label: "Accounts",
-                align: "end",
-                cell: (provider) => provider.accounts.length,
-                sort: (provider) => provider.accounts.length,
-                muted: true,
-                from: 560,
-              },
-              {
-                key: "resets",
-                label: "Resets in",
-                cell: (provider) => <QuotaResets windows={pooled(provider.accounts)} />,
-                muted: true,
-              },
+              ...limitColumns<Provider>(({ accounts }) => accounts),
+              { key: "accounts", label: "Accounts", width: "152px", from: 720, cell: (provider) => <Accounts provider={provider} />, sort: (provider) => provider.accounts.length },
             ]}
           />
-          <p className="mcx-ai-router-foot">
-            <span>Cache updated {updated}</span>
-            <span>{PACE_LEGEND}</span>
-          </p>
+          <p className="mcx-ai-router-foot">Limits read {updated[0]!.toLowerCase() + updated.slice(1)}. {shown.some(({ accounts }) => limitsOf(accounts).some(({ out }) => out)) && "Amber: used up before it resets."}</p>
         </>
       )}
     </Page>
