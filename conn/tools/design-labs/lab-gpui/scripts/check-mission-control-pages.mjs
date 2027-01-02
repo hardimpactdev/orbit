@@ -176,7 +176,10 @@ const look = () => {
     if (head ? box.height < 27.5 || box.height > 29.5 : box.height < 30.9) fail("table", `${head ? "headings" : "a row"} ${box.height}px high`, cell.closest("table"));
   }
 
-  // The words of every row stand in its middle, on one line, whatever stands beside them: 19px under the row's top.
+  // The words of every row stand in its middle, on one line, whatever stands beside them: 19px under the row's top. A Mac
+  // has its own font here, whose height is rounded for each size: there they may be a pixel off, and from each other.
+  const off = navigator.platform.startsWith("Mac") ? 1.3 : 0.3;
+  const lines = new Map();
   for (const cell of root.querySelectorAll(".mcx-table tbody td")) {
     if (!visible(cell)) continue;
     const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
@@ -189,7 +192,13 @@ const look = () => {
     line.append(words, foot);
     const at = foot.getBoundingClientRect().bottom - cell.getBoundingClientRect().top;
     line.replaceWith(words);
-    if (Math.abs(at - 19) > 0.3) fail("table", `"${words.data.trim().slice(0, 24)}" stands ${at.toFixed(1)}px under its row's top, not 19`, cell.closest("table"));
+    const said = words.data.trim().slice(0, 24);
+    if (Math.abs(at - 19) > off) fail("table", `"${said}" stands ${at.toFixed(1)}px under its row's top, not 19`, cell.closest("table"));
+    lines.set(cell.parentElement, [...(lines.get(cell.parentElement) ?? []), { at, said }]);
+  }
+  for (const [row, texts] of lines) {
+    const [high, low] = [Math.min, Math.max].map((end) => texts.find(({ at }) => at === end(...texts.map(({ at }) => at))));
+    if (low.at - high.at > off) fail("table", `"${low.said}" stands ${(low.at - high.at).toFixed(1)}px lower than "${high.said}" in its row`, row.closest("table"));
   }
   // What stands beside them has its middle on theirs, 15px under the row's top.
   for (const part of root.querySelectorAll(".mcx-table tbody td :is(.icon, .state-icon, .lab-inline-button, .mcx-switch, .mcx-meter > i)")) {
