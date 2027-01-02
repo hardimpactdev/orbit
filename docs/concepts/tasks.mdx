@@ -415,7 +415,7 @@ Orbit also sends the thread each event of the task. The thread shows the task's 
 - `start_failed`, `check_failed` and `publish_failed`: the task needs attention for that reason.
 - `merged` and `cancelled`: the task ended. The thread hears nothing more about it.
 
-Events wait while the thread's Conn Server is away and arrive in order once it returns. A thread that no longer owns a task is told only that, and it stops following the task's agents, which go on with their work. If the thread is missing or archived, or its Instance or node was removed, Orbit flags the task. The flag holds up no turn, check or retry. Once nothing of the task runs, Orbit parks it, so the owner's next task can start.
+Events wait while the thread's Conn Server is away. Once it returns, the turns and every outcome that still holds arrive in order. A thread that no longer owns a task is told only that, and it stops following the task's agents, which go on with their work. If the thread is missing or archived, or its Instance or node was removed, Orbit flags the task. The flag holds up no turn, check or retry. Once nothing of the task runs, Orbit parks it, so the owner's next task can start.
 
 <div className="flow-at" data-chart="task/owner-delivery"></div>
 

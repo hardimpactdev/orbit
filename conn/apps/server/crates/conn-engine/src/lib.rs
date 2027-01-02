@@ -110,8 +110,9 @@ pub use guard::{
     CommitDecision, CommitGate, DispatchGuard, GuardRule, OwnedMessage, is_frozen_message,
 };
 pub use orbit_tasks::{
-    OrbitAgentTurn, OrbitChainEnd, OrbitCompletion, OrbitSettleTarget, OrbitTaskChange,
-    OrbitTaskSync, OrbitTasksSynced, OrbitWakeOutcome, is_orbit_run, orbit_wake_id, scoped_id,
+    OrbitAgentTurn, OrbitChainEnd, OrbitCompletion, OrbitResult, OrbitSettleTarget,
+    OrbitTaskChange, OrbitTaskSync, OrbitTasksSynced, OrbitWakeOutcome, is_orbit_run,
+    orbit_wake_id, scoped_id,
 };
 pub use restart::RestartPolicy;
 pub use retention::{
@@ -1045,12 +1046,14 @@ pub trait Engine: Send + Sync {
 
     /// Dispatches the message event `event_key` of delivery `sync` wakes its thread with. The
     /// write that admits it also records the event, once ever per thread, and refuses it when
-    /// the delivery is superseded or the thread archived.
+    /// the delivery is superseded or the thread archived. `lasting`: the kind of a wake that no
+    /// later wake of another kind replaces while it waits.
     fn post_orbit_wake(
         &self,
         _command: Command,
         _sync: &OrbitTaskSync,
         _event_key: &str,
+        _lasting: Option<&str>,
     ) -> BoxFuture<'_, Result<OrbitWakeOutcome, EngineError<DispatchCommandError>>> {
         unsupported("Orbit task wakes")
     }
@@ -1058,12 +1061,14 @@ pub trait Engine: Send + Sync {
     /// Attaches the agent turn that delivery `sync` names as a remote task of the thread, once per
     /// thread and turn. Answers the task that follows the turn, for the caller to follow, or
     /// `None` when the turn's end wakes nobody here. `label` names the turn's environment.
+    /// `result` ends the turn in the same write, unless it has a result.
     fn attach_orbit_agent(
         &self,
         _thread_id: &str,
         _sync: &OrbitTaskSync,
         _turn: &OrbitAgentTurn,
         _label: &str,
+        _result: Option<&OrbitResult>,
     ) -> BoxFuture<'_, Result<Option<String>, String>> {
         Box::pin(std::future::ready(Err(
             "Orbit tasks are not supported.".into()

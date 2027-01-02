@@ -2288,7 +2288,7 @@ async fn explicit_settle_ignores_later_queue_entries_cancelled_before_start() {
         .unwrap();
         assert_eq!(
             engine
-                .post_orbit_wake(command, &sync, &event)
+                .post_orbit_wake(command, &sync, &event, None)
                 .await
                 .unwrap(),
             OrbitWakeOutcome::Posted

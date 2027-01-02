@@ -4,8 +4,8 @@ use conn_contract::ThreadOrbitTask;
 
 use super::*;
 use crate::{
-    OrbitAgentTurn, OrbitChainEnd, OrbitCompletion, OrbitSettleTarget, OrbitTaskChange,
-    OrbitTaskSync, OrbitTasksSynced, OrbitWakeOutcome, orbit_wake_id,
+    OrbitAgentTurn, OrbitChainEnd, OrbitCompletion, OrbitResult, OrbitSettleTarget,
+    OrbitTaskChange, OrbitTaskSync, OrbitTasksSynced, OrbitWakeOutcome, orbit_wake_id,
 };
 
 const AT: &str = "2026-01-01T00:00:00Z";
@@ -92,7 +92,7 @@ async fn post(
     key: &str,
 ) -> Result<OrbitWakeOutcome, EngineError<conn_contract::DispatchCommandError>> {
     engine
-        .post_orbit_wake(wake(sync.task_id, key), sync, key)
+        .post_orbit_wake(wake(sync.task_id, key), sync, key, None)
         .await
 }
 
@@ -1559,7 +1559,7 @@ async fn attach(
     turn: &OrbitAgentTurn,
 ) -> Option<String> {
     engine
-        .attach_orbit_agent("t1", sync, turn, "Task copy")
+        .attach_orbit_agent("t1", sync, turn, "Task copy", None)
         .await
         .unwrap()
 }
@@ -1605,13 +1605,6 @@ async fn an_orbit_agent_turn_is_attached_once_to_an_idle_owner_and_wakes_it() {
     dispatch(&engine, create("t1", "c1")).await;
     let first = turn("agent", "run:agent:1");
     let ready = owned(&engine, 1, 1).await;
-    assert_eq!(
-        attach(&engine, &ready, &first).await,
-        None,
-        "no run can hold it yet"
-    );
-    assert!(engine.subagent_rows("t1").await.unwrap().is_empty());
-
     post(&engine, &ready, "ready:1").await.unwrap();
     run_to_end(&engine, "t1", "run:t1:1").await;
     let task = attach(&engine, &ready, &first).await.unwrap();
@@ -2001,4 +1994,89 @@ async fn a_run_beside_an_open_orbit_turn_is_the_tasks_too() {
     assert_eq!(engine.open_remote_tasks(10).await.unwrap().len(), 2);
     apply(&engine, change(1, 2, AT, OrbitTaskChange::Unbound)).await;
     assert!(engine.open_remote_tasks(10).await.unwrap().is_empty());
+}
+
+/// A thread that never ran has no run to show the turn under. It gets the turn all the same, and
+/// the turn's end starts its first run, or a wake that comes first does.
+#[tokio::test(flavor = "current_thread")]
+async fn a_thread_without_a_run_takes_an_orbit_agent_turn() {
+    for woken in [false, true] {
+        let db = TempDb::new(&format!("orbit-agent-no-run-{woken}"));
+        let (engine, _) = open(&db);
+        dispatch(&engine, create("t1", "c1")).await;
+        let sync = owned(&engine, 1, 1).await;
+        let task = attach(&engine, &sync, &turn("agent", "run:agent:1"))
+            .await
+            .unwrap();
+        let again = attach(&engine, &sync, &turn("agent", "run:agent:1")).await;
+        assert_eq!(again.as_ref(), Some(&task));
+        let p = projection(&engine, "t1").await;
+        assert!(p["runs"].as_array().unwrap().is_empty());
+        let row = subagent(&engine, &task).await;
+        assert!(row["runId"].is_null());
+        assert_eq!(
+            (row["status"].as_str(), row["completionWake"].as_str()),
+            (Some("running"), Some("always"))
+        );
+        assert_eq!(engine.open_remote_tasks(10).await.unwrap().len(), 1);
+        let mut run = 1;
+        if woken {
+            post(&engine, &sync, "check:1").await.unwrap();
+            run_to_end(&engine, "t1", "run:t1:1").await;
+            run = 2;
+        }
+        ends(&engine, "done", &task, "The first summary").await;
+        run_to_end(&engine, "t1", &format!("run:t1:{run}")).await;
+        assert_eq!(told(&engine, "The first summary").await, 1);
+        assert_eq!(subagent(&engine, &task).await["status"], "completed");
+    }
+    // It goes with the task as any other.
+    let db = TempDb::new("orbit-agent-no-run-released");
+    let (engine, _) = open(&db);
+    dispatch(&engine, create("t1", "c1")).await;
+    let sync = owned(&engine, 1, 1).await;
+    attach(&engine, &sync, &turn("agent", "run:agent:1"))
+        .await
+        .unwrap();
+    apply(&engine, change(1, 2, AT, OrbitTaskChange::Cancelled)).await;
+    assert!(engine.open_remote_tasks(10).await.unwrap().is_empty());
+}
+
+/// A result ends the turn in one write, and adds it first where the thread never had it. It is
+/// no way around the ownership, and the first result stands.
+#[tokio::test(flavor = "current_thread")]
+async fn a_result_the_hub_brings_ends_the_turn_once() {
+    let db = TempDb::new("orbit-agent-result");
+    let (engine, _) = open(&db);
+    dispatch(&engine, create("t1", "c1")).await;
+    dispatch(&engine, message("t1", "c2", "hello")).await;
+    run_to_end(&engine, "t1", "run:t1:1").await;
+    let sync = owned(&engine, 1, 1).await;
+    let brings = async |sync: &OrbitTaskSync, run: &str, text: &str, attach: bool| {
+        let result = OrbitResult {
+            status: "completed".into(),
+            text: text.into(),
+            attach,
+        };
+        engine
+            .attach_orbit_agent("t1", sync, &turn("agent", run), "Task copy", Some(&result))
+            .await
+            .unwrap()
+    };
+    assert_eq!(brings(&sync, "run:agent:1", "Unasked", false).await, None);
+    let task = brings(&sync, "run:agent:1", "The result", true)
+        .await
+        .unwrap();
+    run_to_end(&engine, "t1", "run:t1:2").await;
+    brings(&sync, "run:agent:1", "Another result", true).await;
+    let row = subagent(&engine, &task).await;
+    assert_eq!(row["result"], "The result");
+    assert_eq!(row["remoteChild"]["stoppedThere"], true);
+    assert_eq!(told(&engine, "The result").await, 1);
+    assert_eq!(told(&engine, "Another result").await, 0);
+    assert!(engine.open_remote_tasks(10).await.unwrap().is_empty());
+
+    apply(&engine, change(1, 2, AT, OrbitTaskChange::Unbound)).await;
+    assert_eq!(brings(&sync, "run:agent:2", "Too late", true).await, None);
+    assert_eq!(engine.subagent_rows("t1").await.unwrap().len(), 1);
 }

@@ -23,9 +23,14 @@ struct StandIn {
     gone_calls: std::sync::atomic::AtomicUsize,
     /// Orbit does not list its environments now.
     unlisted: std::sync::atomic::AtomicBool,
-    /// How `conn_thread_send` delivers; `started` when empty. A queued run ends as the newest of
-    /// the thread, so a wait on an earlier one names it as the thread's answer.
+    /// How `conn_thread_send` delivers; `started` when empty.
     delivery: Mutex<&'static str>,
+    /// The peer's thread as a real one: its runs in order, each with its status. A wait on a run
+    /// ends with it, or, until the thread's work settles, with the last of them. Empty: see
+    /// `release`.
+    runs: Mutex<Vec<(&'static str, &'static str)>>,
+    /// Notified when `runs` changes.
+    moved: tokio::sync::Notify,
     /// Notified when a call reaches the barrier.
     waiting: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -134,6 +139,32 @@ impl Peers for StandIn {
                 "conn_thread_wait" if call.arguments["threadId"] == "busy" => Ok(json!({
                     "threadId": "busy", "runId": "long", "status": "running", "timedOut": true,
                 })),
+                "conn_thread_wait" if !crate::lock(&self.runs).is_empty() => {
+                    let settled =
+                        call.arguments.get("untilDelegatedWorkSettled") == Some(&json!(true));
+                    loop {
+                        let moved = self.moved.notified();
+                        let mut moved = std::pin::pin!(moved);
+                        moved.as_mut().enable();
+                        let runs = crate::lock(&self.runs).clone();
+                        let ended = |status: &str| ["completed", "failed"].contains(&status);
+                        let (run, status) = *runs
+                            .iter()
+                            .find(|(run, _)| call.arguments["runId"] == *run)
+                            .expect("a run of the thread");
+                        let all = runs.iter().all(|(_, status)| ended(status));
+                        if ended(status) && (all || !settled) {
+                            let (last, last_status) = runs[runs.len() - 1];
+                            let mut out = json!({"threadId": "thread-4225", "runId": run,
+                                "status": status, "timedOut": false});
+                            if settled {
+                                out["resultRun"] = json!({"runId": last, "status": last_status});
+                            }
+                            return Ok(out);
+                        }
+                        moved.await;
+                    }
+                }
                 "conn_thread_wait" if read.is_some() => {
                     self.waiting.notify_one();
                     self.release.notified().await;
@@ -142,14 +173,9 @@ impl Peers for StandIn {
                         .arguments
                         .get("runId")
                         .unwrap_or(&read["thread"]["latestRunId"]);
-                    let result = if delivery == "queued" {
-                        &json!("second")
-                    } else {
-                        run
-                    };
                     Ok(
                         json!({"threadId": "thread-4225", "runId": run, "status": "completed",
-                        "timedOut": false, "resultRun": {"runId": result, "status": "completed"}}),
+                        "timedOut": false, "resultRun": {"runId": run, "status": "completed"}}),
                     )
                 }
                 "conn_thread_send" if read.is_some() => Ok(json!({
@@ -2429,7 +2455,7 @@ async fn a_scan_follows_an_open_orbit_agent_turn_again() {
         .service
         .config
         .engine
-        .attach_orbit_agent(&parent, &sync, &orbit_turn("first"), "Peer")
+        .attach_orbit_agent(&parent, &sync, &orbit_turn("first"), "Peer", None)
         .await
         .unwrap()
         .unwrap();
@@ -2540,51 +2566,172 @@ fn stops(peers: &StandIn) -> Vec<Value> {
         .collect()
 }
 
-/// A message that waits behind the first turn starts a run of its own, which is a follow-up
-/// while that turn still runs. Each run then tells its own result. One that steers the turn
-/// starts none.
-#[tokio::test(flavor = "current_thread")]
-async fn a_send_queued_behind_an_orbit_turn_is_tracked_as_its_own_run() {
-    let (f, peers, parent) = attachment_fixture("orbit-queued", remote_read("first")).await;
-    let engine = &f.service.config.engine;
+/// The peer's thread runs `runs`, in order, and waits on `requests`.
+fn thread_stands(peers: &StandIn, runs: &[(&'static str, &'static str)], requests: Value) {
+    let active = runs
+        .iter()
+        .find(|(_, status)| ["running", "waiting"].contains(status))
+        .map(|(run, _)| *run);
+    let mut read = remote_read("first");
+    read["thread"]["activeRunId"] = json!(active);
+    read["thread"]["latestRunId"] = json!(runs[runs.len() - 1].0);
+    read["thread"]["pendingRequests"] = requests;
+    *crate::lock(&peers.read) = Some(read);
+    *crate::lock(&peers.runs) = runs.to_vec();
+    peers.moved.notify_waiters();
+}
+
+async fn until_result(f: &Fixture, parent: &str, task: &str) -> (Value, usize, usize) {
+    for _ in 0..500 {
+        let stored = stored_task(f, parent, task);
+        if stored.0["result"].is_string() {
+            return stored;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{task} has no result: {}", stored_task(f, parent, task).0);
+}
+
+/// Attaches `first` of the peer's thread, and queues `second` behind it once the first follower
+/// waits. Answers both tasks.
+async fn queued_behind(
+    name: &str,
+    first: &'static str,
+) -> (Fixture, Arc<StandIn>, String, [String; 2]) {
+    let (f, peers, parent) = attachment_fixture(name, remote_read("first")).await;
+    thread_stands(&peers, &[("first", first)], json!([]));
     let sync = orbit_task(&f, &parent, 1, true).await;
     f.service
         .attach_orbit_agent(&parent, &sync, &orbit_turn("first"))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), peers.waiting.notified())
-        .await
-        .unwrap();
-    let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
-    let send = json!({"environmentId": "env-peer", "threadId": "thread-4225", "message": "Also"});
-
-    *crate::lock(&peers.delivery) = "steered";
-    let steered = agent.ok("conn_thread_send", send.clone()).await;
-    assert!(steered["taskId"].is_null(), "{steered}");
-    assert_eq!(engine.subagent_rows(&parent).await.unwrap().len(), 1);
-
-    *crate::lock(&peers.delivery) = "queued";
-    let mut tasks = vec![format!("{ORBIT_TASK}first")];
-    for _ in 0..2 {
-        let queued = agent.ok("conn_thread_send", send.clone()).await;
-        let task = queued["taskId"].as_str().expect("a follow-up task");
-        tasks.push(task.to_owned());
-    }
-    assert_eq!(tasks[1], tasks[2], "the same run again");
-    assert_eq!(engine.subagent_rows(&parent).await.unwrap().len(), 2);
     for _ in 0..500 {
-        peers.release.notify_one();
-        if engine.open_remote_tasks(10).await.unwrap().is_empty() {
+        if tools_called(&peers).contains(&"conn_thread_wait".to_owned()) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    for (task, report) in [(&tasks[0], "First report"), (&tasks[1], "Second report")] {
-        let (row, results, wakes) = stored_task(&f, &parent, task);
-        assert_eq!(row["result"], report, "{row}");
-        assert_eq!((results, wakes), (1, 1), "{task}");
+    thread_stands(&peers, &[("first", first), ("second", "queued")], json!([]));
+    *crate::lock(&peers.delivery) = "queued";
+    let sent = {
+        let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
+        let send =
+            json!({"environmentId": "env-peer", "threadId": "thread-4225", "message": "Also"});
+        let sent = agent.ok("conn_thread_send", send.clone()).await;
+        let again = agent.ok("conn_thread_send", send).await;
+        assert_eq!(sent["taskId"], again["taskId"], "the same run again");
+        sent
+    };
+    let second = sent["taskId"]
+        .as_str()
+        .expect("a follow-up task")
+        .to_owned();
+    let tasks = [format!("{ORBIT_TASK}first"), second];
+    let rows = f.service.config.engine.subagent_rows(&parent).await;
+    assert_eq!(rows.unwrap().len(), 2);
+    (f, peers, parent, tasks)
+}
+
+/// A message that waits behind the first turn starts a run of its own, a follow-up while that
+/// turn still runs. Each run tells its own result when it ends: the first does not wait for a
+/// second that works for long or waits for an approval. One that steers the turn starts none.
+#[tokio::test(flavor = "current_thread")]
+async fn a_send_queued_behind_an_orbit_turn_is_tracked_as_its_own_run() {
+    for second in ["running", "waiting", "queued"] {
+        let (f, peers, parent, tasks) =
+            queued_behind(&format!("orbit-queued-{second}"), "running").await;
+        // As soon as the first run ends, and while the second goes on.
+        thread_stands(
+            &peers,
+            &[("first", "completed"), ("second", second)],
+            json!([]),
+        );
+        let (row, results, wakes) = until_result(&f, &parent, &tasks[0]).await;
+        assert_eq!(row["result"], "First report", "{second}");
+        assert_eq!((results, wakes), (1, 1), "{second}");
+        assert!(stored_task(&f, &parent, &tasks[1]).0["result"].is_null());
+
+        thread_stands(
+            &peers,
+            &[("first", "completed"), ("second", "completed")],
+            json!([]),
+        );
+        let (row, results, wakes) = until_result(&f, &parent, &tasks[1]).await;
+        assert_eq!(row["result"], "Second report", "{second}");
+        assert_eq!((results, wakes), (1, 1), "{second}");
+        assert_eq!(stored_task(&f, &parent, &tasks[0]).2, 1, "{second}");
+
+        *crate::lock(&peers.delivery) = "steered";
+        let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
+        let steered = agent
+            .ok(
+                "conn_thread_send",
+                json!({"environmentId": "env-peer", "threadId": "thread-4225", "message": "And"}),
+            )
+            .await;
+        assert!(steered["taskId"].is_null(), "{steered}");
+        let rows = f.service.config.engine.subagent_rows(&parent).await;
+        assert_eq!(rows.unwrap().len(), 2);
+        f.service.stop_remote_tasks().await;
     }
-    f.service.stop_remote_tasks().await;
+}
+
+/// A question or approval belongs to the run that waits for it. Beside a queued one, whose
+/// follower reads the same thread, the owner is asked once, and again once the second run asks.
+#[tokio::test(flavor = "current_thread")]
+async fn a_request_is_told_by_the_run_that_waits_for_it() {
+    for named in [false, true] {
+        for kind in ["user_input", "command"] {
+            let (f, peers, parent, tasks) =
+                queued_behind(&format!("orbit-asks-{named}-{kind}"), "running").await;
+            // A Conn Server from before it named the run of a request still says which run is at work.
+            let request = |id: &str, run: &str| {
+                let mut request = json!({"requestId": id, "kind": kind});
+                if named {
+                    request["runId"] = json!(run);
+                }
+                json!([request])
+            };
+            let pending = |task: &str| {
+                stored_task(&f, &parent, task).0["remoteChild"]["pendingRequest"].clone()
+            };
+            let look = async || {
+                // A scan follows every open task again, as after a restart.
+                for task in &tasks {
+                    for _ in 0..2 {
+                        let follow = f.service.follow_for_test(&parent, task);
+                        let _ = tokio::time::timeout(Duration::from_millis(60), follow).await;
+                    }
+                }
+            };
+            thread_stands(
+                &peers,
+                &[("first", "waiting"), ("second", "queued")],
+                request("q1", "first"),
+            );
+            look().await;
+            assert_eq!(pending(&tasks[0])["requestId"], "q1");
+            assert!(pending(&tasks[1]).is_null(), "{}", pending(&tasks[1]));
+            let wakes = remote_request_wakes(&f, &parent, &tasks[0]).await;
+            assert_eq!(wakes.len(), 1, "{wakes:?}");
+            assert!(
+                remote_request_wakes(&f, &parent, &tasks[1])
+                    .await
+                    .is_empty()
+            );
+
+            thread_stands(
+                &peers,
+                &[("first", "completed"), ("second", "waiting")],
+                request("q2", "second"),
+            );
+            until_result(&f, &parent, &tasks[0]).await;
+            look().await;
+            assert_eq!(pending(&tasks[1])["requestId"], "q2");
+            assert_eq!(remote_request_wakes(&f, &parent, &tasks[1]).await.len(), 1);
+            f.service.stop_remote_tasks().await;
+        }
+    }
 }
 
 /// A cancel reaches a turn only while it runs and the thread owns its task: after that, the

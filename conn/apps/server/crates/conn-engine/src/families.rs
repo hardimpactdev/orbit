@@ -1981,22 +1981,23 @@ pub(crate) fn remote_request(tx: &mut Tx<'_>, mut c: Value) -> Outcome {
     let Some(parent_run) = run.filter(|run| bound && !run["rootNodeId"].is_null()) else {
         return reject(format!("Parent run {parent_run_id} is not active."));
     };
-    record_remote(tx, &c, &command_id, &parent, &parent_run)?;
+    record_remote(tx, &c, &command_id, &parent, Some(&parent_run))?;
     Ok(vec![])
 }
 
-/// Writes the node, row and turn item of the remote task `key` that `c` asks for, under
-/// `parent_run` of `parent`.
+/// Writes the row of the remote task `key` that `c` asks for, and its node and turn item under
+/// `parent_run` of `parent`. A thread that never ran has no run to show it in: then the row
+/// stands alone, as an adopted child's does, and its end starts the first run.
 pub(crate) fn record_remote(
     tx: &mut Tx<'_>,
     c: &Value,
     key: &str,
     parent: &Value,
-    parent_run: &Value,
+    parent_run: Option<&Value>,
 ) -> StoreResult<()> {
     let command_id = c["commandId"].as_str().unwrap_or_default();
     let parent_id = parent["id"].as_str().unwrap_or_default();
-    let parent_run_id = parent_run["id"].as_str().unwrap_or_default();
+    let parent_run_id = parent_run.and_then(|run| run["id"].as_str());
     let task = c["task"].as_str().unwrap_or_default().trim();
     let remote = &c["remoteChild"];
     let node_id = task_node_id(key);
@@ -2007,25 +2008,28 @@ pub(crate) fn record_remote(
     let instance = model["instanceId"].as_str().map(str::to_owned);
     let draft = |event_type, payload| {
         Draft::new(parent_id, event_type, payload)
-            .run(Some(parent_run_id))
+            .run(parent_run_id)
             .node(Some(&node_id))
             .command(Some(command_id))
             .provider_instance(instance.as_deref())
     };
-    tx.append(draft(
-        "node.updated",
-        json!({
-            "id": node_id, "threadId": parent_id, "runId": parent_run_id,
-            "parentNodeId": c["parentNodeId"], "rootNodeId": parent_run["rootNodeId"],
-            "kind": "subagent", "status": "running", "countsForRun": false,
-            "providerThreadId": null, "providerTurnId": null, "nativeItemRef": null,
-            "runtimeRequestId": null, "checkpointScopeId": null, "startedAt": now,
-            "completedAt": null,
-        }),
-    ))?;
+    if let Some(parent_run) = parent_run {
+        tx.append(draft(
+            "node.updated",
+            json!({
+                "id": node_id, "threadId": parent_id, "runId": parent_run_id,
+                "parentNodeId": c["parentNodeId"], "rootNodeId": parent_run["rootNodeId"],
+                "kind": "subagent", "status": "running", "countsForRun": false,
+                "providerThreadId": null, "providerTurnId": null, "nativeItemRef": null,
+                "runtimeRequestId": null, "checkpointScopeId": null, "startedAt": now,
+                "completedAt": null,
+            }),
+        ))?;
+    }
     let mut row = json!({
         "id": node_id, "threadId": parent_id, "runId": parent_run_id,
-        "parentNodeId": c["parentNodeId"], "origin": "app_owned", "createdBy": "agent",
+        "parentNodeId": if parent_run.is_some() { c["parentNodeId"].clone() } else { json!(node_id) },
+        "origin": "app_owned", "createdBy": "agent",
         "driver": driver, "providerInstanceId": model["instanceId"], "providerThreadId": null,
         "childThreadId": null, "remoteChild": remote, "nativeTaskRef": null, "prompt": task,
         "title": title, "model": model["model"], "modelSelection": model, "status": "running",
@@ -2038,21 +2042,23 @@ pub(crate) fn record_remote(
         row[crate::orbit_tasks::ROW_TASK] = c[crate::orbit_tasks::ROW_TASK].clone();
     }
     tx.append(draft("subagent.updated", row))?;
-    let parent_title = parent["title"].as_str().unwrap_or("Thread");
-    tx.append(draft(
-        "turn-item.updated",
-        json!({
-            "id": format!("turn-item:delegated-task:{key}"), "threadId": parent_id,
-            "runId": parent_run_id, "nodeId": node_id,
-            "providerThreadId": parent_run["providerThreadId"], "providerTurnId": null,
-            "nativeItemRef": null, "parentItemId": null, "ordinal": 0, "status": "running",
-            "title": title.unwrap_or_else(|| child_title(None, task, parent_title)),
-            "startedAt": now, "completedAt": null, "updatedAt": now, "type": "subagent",
-            "subagentId": node_id, "origin": "app_owned", "driver": driver,
-            "providerInstanceId": model["instanceId"], "childThreadId": null,
-            "remoteChild": remote, "prompt": task, "result": null,
-        }),
-    ))?;
+    if let Some(parent_run) = parent_run {
+        let parent_title = parent["title"].as_str().unwrap_or("Thread");
+        tx.append(draft(
+            "turn-item.updated",
+            json!({
+                "id": format!("turn-item:delegated-task:{key}"), "threadId": parent_id,
+                "runId": parent_run_id, "nodeId": node_id,
+                "providerThreadId": parent_run["providerThreadId"], "providerTurnId": null,
+                "nativeItemRef": null, "parentItemId": null, "ordinal": 0, "status": "running",
+                "title": title.unwrap_or_else(|| child_title(None, task, parent_title)),
+                "startedAt": now, "completedAt": null, "updatedAt": now, "type": "subagent",
+                "subagentId": node_id, "origin": "app_owned", "driver": driver,
+                "providerInstanceId": model["instanceId"], "childThreadId": null,
+                "remoteChild": remote, "prompt": task, "result": null,
+            }),
+        ))?;
+    }
     Ok(())
 }
 
@@ -2089,7 +2095,7 @@ fn owe_remote_stop(tx: &mut Tx<'_>, parent: &str, mut row: Value) -> StoreResult
 
 /// Ends a remote task here with its result: the row, its node and turn item. `delivery` is the
 /// wake state: `pending` wakes the parent, `disposed` (a Stop of the parent) does not.
-fn finish_remote(
+pub(crate) fn finish_remote(
     tx: &mut Tx<'_>,
     parent: &str,
     mut row: Value,

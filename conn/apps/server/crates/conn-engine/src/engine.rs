@@ -3381,10 +3381,11 @@ impl Engine for SqliteEngine {
         command: Command,
         sync: &crate::OrbitTaskSync,
         event_key: &str,
+        lasting: Option<&str>,
     ) -> BoxFuture<'_, Result<crate::OrbitWakeOutcome, EngineError<DispatchCommandError>>> {
         let is_message = matches!(command, Command::MessageDispatch(_));
         let mut message = to_json(&command);
-        crate::orbit_tasks::mark_wake(&mut message, sync, event_key);
+        crate::orbit_tasks::mark_wake(&mut message, sync, event_key, lasting);
         Box::pin(async move {
             if !is_message {
                 return Err(EngineError::Internal("expected message.dispatch".into()));
@@ -3409,8 +3410,9 @@ impl Engine for SqliteEngine {
         sync: &crate::OrbitTaskSync,
         turn: &crate::OrbitAgentTurn,
         label: &str,
+        result: Option<&crate::OrbitResult>,
     ) -> BoxFuture<'_, Result<Option<String>, String>> {
-        let command = turn.command(thread_id, sync, label);
+        let command = turn.command(thread_id, sync, label, result);
         let (thread_id, turn) = (thread_id.to_owned(), turn.clone());
         Box::pin(async move {
             match self.inner.dispatch_value(command).await {

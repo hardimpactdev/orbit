@@ -343,7 +343,7 @@ impl McpService {
             }
         };
         let task = engine
-            .attach_orbit_agent(parent, sync, turn, &label)
+            .attach_orbit_agent(parent, sync, turn, &label, None)
             .await?;
         if let Some(task) = &task {
             self.follow_remote_task(parent, task);
@@ -351,31 +351,40 @@ impl McpService {
         Ok(task.is_some())
     }
 
-    /// Ends the task that follows `turn` with the result the Hub read before the task instance
-    /// went to sleep: its follower cannot read it there any more, and Conn wakes no instance.
-    /// The first result stands, so nothing changes when the follower was faster, and nothing
-    /// when the thread does not follow the turn.
+    /// Ends the task that follows `turn` with the result the Hub read while the task instance was
+    /// awake: its follower cannot read it there any more, and Conn wakes no instance. The first
+    /// result stands, so nothing changes when the follower was faster. A thread without the turn
+    /// gets it with its result when that asks for it ([`conn_engine::OrbitResult::attach`]):
+    /// nothing is left to follow, so its environment need not be listed or exist any more.
     pub async fn finish_orbit_agent(
         &self,
         parent: &str,
+        sync: &conn_engine::OrbitTaskSync,
         turn: &conn_engine::OrbitAgentTurn,
-        status: &str,
-        result: &str,
+        result: &conn_engine::OrbitResult,
     ) -> Result<(), String> {
-        let rows = self.config.engine.subagent_rows(parent).await?;
-        let Some(task) = turn
-            .followed(&rows)
-            .filter(|row| row["result"].is_null())
-            .and_then(|row| row["id"].as_str())
-        else {
-            return Ok(());
-        };
-        self.complete_remote(parent, task, status, result, Some("ran-out"), None, None)
+        let engine = &self.config.engine;
+        // Only a name to show: a turn of an unlisted environment goes by the environment's id.
+        let label = match self.links() {
+            Some(peers)
+                if turn
+                    .followed(&engine.subagent_rows(parent).await?)
+                    .is_none() =>
+            {
+                peers
+                    .get(&turn.environment_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|link| link.label)
+            }
+            _ => None,
+        }
+        .unwrap_or_else(|| turn.environment_id.clone());
+        engine
+            .attach_orbit_agent(parent, sync, turn, &label, Some(result))
             .await
-            .map_err(|step| match step {
-                Step::Defect(message) => message,
-                Step::Peer(failure) => failure.message,
-            })
+            .map(drop)
     }
 
     /// The parent thread's projection, or `None` when it is gone.
@@ -633,7 +642,18 @@ impl McpService {
     /// when it changed (`delegated_task.remote.pending`): a new one wakes the parent here, one
     /// that cleared cancels that wake. A failed read changes nothing; the next step reads
     /// again. A thread there on a server that does not list its requests reports none.
-    async fn report_pending(&self, scope: &Scope, parent: &str, task: &str, remote: &Value) {
+    ///
+    /// The peer lists the requests of the whole thread. An Orbit agent's task is one run of it, so
+    /// it reports only what that run waits on ([`asks`]); `rows` are the parent's tasks.
+    async fn report_pending(
+        &self,
+        scope: &Scope,
+        parent: &str,
+        task: &str,
+        row: &Value,
+        rows: &[Value],
+    ) {
+        let remote = &row["remoteChild"];
         let environment = remote["environmentId"].as_str().unwrap_or_default();
         let mut args = Map::new();
         args.insert("threadId".into(), remote["threadId"].clone());
@@ -654,7 +674,15 @@ impl McpService {
         };
         let request = read["thread"]["pendingRequests"]
             .as_array()
-            .and_then(|requests| requests.first())
+            .and_then(|requests| {
+                requests.iter().find(|request| {
+                    // A server from before requests named their run: only the run at work waits.
+                    let run = request["runId"]
+                        .as_str()
+                        .or(read["thread"]["activeRunId"].as_str());
+                    asks(row, rows, run)
+                })
+            })
             .filter(|r| r["requestId"].is_string() && r["kind"].is_string())
             .map_or(
                 Value::Null,
@@ -811,7 +839,7 @@ impl McpService {
     /// `followOnce`: one wait on the task's thread there; true once the task here is done. A
     /// task completed here first (cancelled, or its parent stopped) is stopped there.
     async fn follow_once(self: &Arc<Self>, parent: &str, task: &str) -> StepResult<bool> {
-        // Subscribed before the read, so an end here after the read is seen.
+        // Subscribed before the read, so an end here after the read is seen, and so is a later run.
         let mut stream = self.parent_stream(parent).await?;
         let Some((projection, row)) = self.read_remote_task(parent, task).await? else {
             return Ok(true);
@@ -860,7 +888,13 @@ impl McpService {
         }
         // A question or approval there blocks its run, so the wait below only times out:
         // each step first records what the thread there waits on.
-        self.report_pending(&scope, parent, task, &remote).await;
+        let rows = self
+            .config
+            .engine
+            .subagent_rows(parent)
+            .await
+            .map_err(Step::Defect)?;
+        self.report_pending(&scope, parent, task, &row, &rows).await;
         let environment = remote["environmentId"].as_str().unwrap_or_default();
         let mut args = Map::new();
         args.insert("threadId".into(), remote["threadId"].clone());
@@ -868,13 +902,28 @@ impl McpService {
             args.insert("runId".into(), remote["runId"].clone());
         }
         args.insert("timeoutMs".into(), json!(FOLLOW_WAIT_MS));
-        // A thread there whose run ended may still wait on its own tasks.
-        args.insert("untilDelegatedWorkSettled".into(), json!(true));
+        // A thread there whose run ended may still wait on its own tasks. But it waits on its next
+        // runs too, and a later run of an Orbit agent is a task of its own here: then this one is
+        // over with its run, however long the other works or waits for somebody.
+        let alone = !has_later_run(&row, &rows);
+        if alone {
+            args.insert("untilDelegatedWorkSettled".into(), json!(true));
+        }
         let waited = tokio::select! {
+            biased;
+            () = ended_or_joined(&mut stream, &row, alone) => return Ok(false),
             waited = self.there(&scope, environment, "conn_thread_wait", args) => waited?,
-            () = ended_here(&mut stream, task) => return Ok(false),
         };
         if waited["timedOut"] == true {
+            return Ok(false);
+        }
+        // A task that ended or was let go here during the wait asks nothing more of its thread
+        // there. The stream can still be about to say so, so the record decides.
+        if self
+            .read_remote_task(parent, task)
+            .await?
+            .is_none_or(|(_, row)| !row["result"].is_null())
+        {
             return Ok(false);
         }
         // A task recorded without its run waits on the thread's latest; a thread there with
@@ -965,10 +1014,74 @@ type ParentStream = conn_engine::Subscription<
     conn_contract::GetThreadProjectionError,
 >;
 
-/// Resolves when the parent's stream reports a result for `task` (`endedHere`). A stream that
-/// ends never resolves: the wait there ends the step instead.
-async fn ended_here(stream: &mut Option<ParentStream>, task: &str) {
-    updated_here(stream, task, |row| !row["result"].is_null()).await
+/// Resolves when the parent's stream reports a result for the task `row` (`endedHere`), or, for
+/// one that is `alone` in its agent's thread, a task for another run there. A stream that ends
+/// never resolves: the wait there ends the step instead.
+async fn ended_or_joined(stream: &mut Option<ParentStream>, row: &Value, alone: bool) {
+    row_here(stream, |other| {
+        if other["id"] == row["id"] {
+            !other["result"].is_null()
+        } else {
+            alone && shares_agent(row, other)
+        }
+    })
+    .await
+}
+
+/// Whether `row` and `other` stand for two runs of one Orbit agent's thread.
+fn shares_agent(row: &Value, other: &Value) -> bool {
+    conn_engine::is_orbit_run(row)
+        && row["id"] != other["id"]
+        && other["detachedAt"].is_null()
+        && other["remoteChild"]["environmentId"] == row["remoteChild"]["environmentId"]
+        && other["remoteChild"]["threadId"] == row["remoteChild"]["threadId"]
+}
+
+/// Whether a later run of the agent's thread is a task of the parent too. `rows` are in the order
+/// they were recorded.
+fn has_later_run(row: &Value, rows: &[Value]) -> bool {
+    rows.iter()
+        .skip_while(|other| other["id"] != row["id"])
+        .any(|other| shares_agent(row, other))
+}
+
+/// The place of a run in its thread, by Conn's `run:<thread>:<n>`.
+fn place(run: &str) -> Option<(&str, u64)> {
+    let (thread, n) = run.strip_prefix("run:")?.rsplit_once(':')?;
+    Some((thread, n.parse().ok()?))
+}
+
+/// Whether a request that `run` of the thread waits on is the task `row`'s to report. An Orbit
+/// agent's task reports for its run, and for a run that no task here stands for and that its own
+/// led to: one of its background work, say. Every other task reports for its whole thread.
+fn asks(row: &Value, rows: &[Value], run: Option<&str>) -> bool {
+    let (true, Some(own)) = (
+        conn_engine::is_orbit_run(row),
+        row["remoteChild"]["runId"].as_str(),
+    ) else {
+        return true;
+    };
+    let others: Vec<&str> = rows
+        .iter()
+        .filter(|other| shares_agent(row, other))
+        .filter_map(|other| other["remoteChild"]["runId"].as_str())
+        .collect();
+    let Some(run) = run else {
+        return others.is_empty();
+    };
+    if run == own || others.contains(&run) {
+        return run == own;
+    }
+    match (place(own), place(run)) {
+        (Some((thread, own)), Some((same, run))) if thread == same => {
+            own < run
+                && !others
+                    .iter()
+                    .filter_map(|other| place(other))
+                    .any(|(_, other)| own < other && other < run)
+        }
+        _ => others.is_empty(),
+    }
 }
 
 /// A blocking wait on a remote task also ends on a question or approval its thread there
@@ -979,6 +1092,11 @@ fn ended_or_asked(row: &Value) -> bool {
 
 /// Resolves when the parent's stream reports a row of `task` that meets `done`.
 async fn updated_here(stream: &mut Option<ParentStream>, task: &str, done: fn(&Value) -> bool) {
+    row_here(stream, |row| row["id"] == task && done(row)).await
+}
+
+/// Resolves when the parent's stream reports a task's row that meets `done`.
+async fn row_here(stream: &mut Option<ParentStream>, done: impl Fn(&Value) -> bool) {
     let Some(stream) = stream else {
         return std::future::pending().await;
     };
@@ -987,10 +1105,7 @@ async fn updated_here(stream: &mut Option<ParentStream>, task: &str, done: fn(&V
             Some(Ok(item)) => {
                 let item = conn_contract::to_json(&item);
                 let event = &item["event"];
-                if event["type"] == "subagent.updated"
-                    && event["payload"]["id"] == task
-                    && done(&event["payload"])
-                {
+                if event["type"] == "subagent.updated" && done(&event["payload"]) {
                     return;
                 }
             }

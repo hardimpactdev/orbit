@@ -6,7 +6,6 @@ use orbit_proto::conn::{
     DeliveredAgent, DeliveredPullRequest, DeliveredTask, FinishedAgent, MAC_WORKSPACE_ROOT,
     TaskEventKind, workspace_project_id,
 };
-use orbit_proto::instance_check::Commit;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -67,6 +66,13 @@ pub(super) struct Seen {
     /// The last agent turn this owner was told, also once it ended.
     #[serde(default)]
     turn: Option<DeliveredAgent>,
+}
+
+impl Seen {
+    /// The agent turn that ran then.
+    pub(super) fn active_agent(&self) -> Option<&DeliveredAgent> {
+        self.task.active_agent.as_ref()
+    }
 }
 
 pub(super) struct Facts {
@@ -760,12 +766,15 @@ pub(super) async fn live(
             recorded.as_deref() == Some(turn.run_id.as_str())
                 && super::stall_still_live(queued, turn.last_progress_at, super::LONG_TURN)
         }
-        // The end of a passing check is news while its commit goes on.
+        // The end of a passing check is news while its commit is the task's: under review, decided on or published.
         Kind::ImplementFinished if task.gate.is_none() => {
-            let standing = gate::standing(row.id).await?;
-            standing.gate.is_none()
-                && task.commit.is_some()
-                && standing.commit.as_ref().map(Commit::as_str) == task.commit.as_deref()
+            let standing = gate::standing(row.id).await?.commit;
+            let published = publish::pull_request(row.id).await?.map(|pull| pull.commit);
+            task.commit.is_some()
+                && [standing, published]
+                    .iter()
+                    .flatten()
+                    .any(|commit| Some(commit.as_str()) == task.commit.as_deref())
         }
         Kind::ImplementFinished | Kind::ReviewFinished | Kind::PostPublishAttention => {
             gate::standing(row.id)

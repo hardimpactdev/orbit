@@ -425,8 +425,8 @@ both again. Optional fields can be left out or null.
 {"environmentId":"env-2","threadId":"t9","runId":"run:t9:3","role":"implementer","title":"Implementer agent · Fix the menu"}
 ```
 
-`task.finishedAgent` brings the result of a turn whose task instance sleeps. It has the same fields, a `status` of
-`completed`, `failed` or `interrupted`, and the run's last reply as `summary`.
+`task.finishedAgent` brings the result of a turn whose task instance sleeps or is gone. It has the same fields, a
+`status` of `completed`, `failed` or `interrupted`, the run's last reply as `summary`, and an optional `attach`.
 
 - The engine keeps one record per thread and task, also after `owner_unbound`, `merged` or `cancelled` removed the
   task. A delivery changes it only when `sequence`, then `updatedAt` to the nanosecond, then being `merged` or
@@ -434,6 +434,9 @@ both again. Optional fields can be left out or null.
 - An older delivery is dropped when it or the newer record removed the task. The writes that link the pull request and
   admit the wake check this again, so a removal that lands in between stops them too. An older state of a task the
   thread still owns changes no record but still wakes the thread once.
+- A newer wake of a task cancels one that still waits behind a busy thread. A wake without a `gate` of the kinds
+  `instance_ready`, `implement_finished` and `pr_published` tells an outcome that stays true: only a newer one of its
+  kind, or the end of the ownership, cancels it.
 - `bind_orbit_task` writes the record with `sequence` 0. Any delivery replaces it, and it changes no record that a
   delivery wrote: the thread then shows the task again with the Hub's next delivery.
 - `orbitTasks` shows the 100 owned tasks that changed last. Every decision reads all the records.
@@ -454,17 +457,21 @@ both again. Optional fields can be left out or null.
     instead. Only the newest recorded delivery of a task attaches its turn.
   - `orbitTaskId` in the row ties it to the task, also in a reused one. Each such row stands for one run of the agent's
     thread. A `conn_thread_send` that starts or queues another run there adds a row of its own, also while the first run
-    goes on. One that steers the run adds none.
-  - The turn is attached after the event's wake, under the thread's active run, else its latest one.
+    goes on. One that steers the run adds none. A row ends with its own run, whatever a later run of the thread does,
+    and reports only the requests its run waits on.
+  - The turn is attached after the event's wake, under the thread's active run, else its latest one. In a thread that
+    never ran the row stands alone, and the turn's end can start the first run.
   - The agent's thread gets no call and no `delegatedFrom`: Orbit started it, and its events must stay those of an
     undelegated thread. Conn never wakes a sleeping Instance to follow it.
   - The answer's `attached` is `true` when the end of that turn wakes, or woke, the thread from here. The Hub then sends
-    `review_finished` and `turn_failed` about it without a `wake`. It is `false` when the thread has no run yet, is
-    archived or settled, or let this turn go before, and when Orbit lists no such environment. An event without
+    `review_finished` and `turn_failed` about it without a `wake`. It is `false` when the thread is archived or settled, or
+    let this turn go before, and when Orbit lists no such environment. An event without
     `activeAgent`, and a dropped one, answer no `attached`. A failed listing is no such answer: for a turn the thread
     does not follow yet, the delivery answers `500` and the Hub retries it.
 - `finishedAgent` ends the subagent of that turn with its result, which wakes the thread as its follower would have. The
-  first result stands. It changes nothing when the thread does not follow the turn.
+  first result stands. With `attach: true` a thread without the turn gets the row with its result in the same write.
+  Nothing is left to follow then, so the environment need not be listed any more. Otherwise a run the thread does not
+  follow changes nothing.
 - A Stop of the thread with its subagents, and `task_cancel`, stop the run that such a row stands for and no other. They
   pass over a row that has its result or was let go, as the agent's thread can run another turn by then.
 - `owner_unbound`, `merged` and `cancelled` let the task's subagents go in the write that removes the task, with the

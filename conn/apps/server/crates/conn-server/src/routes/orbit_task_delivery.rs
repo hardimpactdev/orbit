@@ -11,8 +11,8 @@ use axum::{
 };
 use conn_contract::{ThreadOrbitTask, from_json};
 use conn_engine::{
-    Engine, EngineError, OrbitAgentTurn, OrbitChainEnd, OrbitCompletion, OrbitSettleTarget,
-    OrbitTaskChange, OrbitTaskSync, OrbitWakeOutcome, orbit_wake_id,
+    Engine, EngineError, OrbitAgentTurn, OrbitChainEnd, OrbitCompletion, OrbitResult,
+    OrbitSettleTarget, OrbitTaskChange, OrbitTaskSync, OrbitWakeOutcome, orbit_wake_id,
 };
 use conn_source_control::registry::{
     parse_change_request_url,
@@ -80,6 +80,9 @@ struct FinishedTurn {
     turn: OrbitAgentTurn,
     status: String,
     summary: String,
+    /// The thread gets the turn with its result when it does not have it.
+    #[serde(default)]
+    attach: bool,
 }
 
 #[derive(Deserialize)]
@@ -212,7 +215,12 @@ impl Delivery {
         else {
             return Ok(());
         };
-        mcp.finish_orbit_agent(&self.thread_id, &ended.turn, &ended.status, &ended.summary)
+        let result = OrbitResult {
+            status: ended.status.clone(),
+            text: ended.summary.clone(),
+            attach: ended.attach,
+        };
+        mcp.finish_orbit_agent(&self.thread_id, sync, &ended.turn, &result)
             .await
             .map_err(|error| failed(&error))
     }
@@ -318,7 +326,10 @@ impl Delivery {
             "dispatchMode": {"type": "queue_after_active"}, "createdBy": "user", "creationSource": "server",
         }))
         .map_err(|error| failed(&error.to_string()))?;
-        match engine.post_orbit_wake(command, sync, &self.event_key).await {
+        match engine
+            .post_orbit_wake(command, sync, &self.event_key, self.lasting())
+            .await
+        {
             Ok(outcome) => Ok(outcome),
             // The state is synced; the message waits until someone unarchives the thread.
             Err(EngineError::Rejected(error))
@@ -337,6 +348,16 @@ impl Delivery {
                 Err(failed(&format!("{error:?}")))
             }
         }
+    }
+
+    /// The event's kind when it tells an outcome that stays true whatever follows: the task
+    /// instance is ready, a check passed or a head was published. The Hub sends each only while
+    /// it holds. Every other wake, a gate's too, says where the task stands, which a later one
+    /// replaces.
+    fn lasting(&self) -> Option<&str> {
+        let outcome = ["instance_ready", "implement_finished", "pr_published"];
+        (self.task.gate.is_none() && outcome.contains(&self.event_kind.as_str()))
+            .then_some(self.event_kind.as_str())
     }
 
     /// The wake. It names the task by its key only: the numeric id reads like the key's number.

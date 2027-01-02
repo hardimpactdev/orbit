@@ -2054,14 +2054,11 @@ mod tasks {
     async fn an_orbit_agent_that_cannot_be_followed_is_answered_as_not_attached() {
         let instance = TaskInstance::new();
         let rig = Rig::new().await.with_instance(&instance);
-        // Nothing ran in the thread yet, and a silent event starts nothing.
-        let silent = rig.turn_event("turn:1", "state_changed", false, 1, 1);
-        assert_eq!(rig.deliver(&silent).await, attached(false, false));
         let mut unknown = rig.turn_event("ready:1", "instance_ready", true, 2, 1);
         unknown["task"]["activeAgent"]["environmentId"] = json!("env-gone");
         assert_eq!(rig.deliver(&unknown).await, attached(true, false));
         assert!(rig.subagents().await.is_empty());
-        // The next event about the same turn finds a run to hold it.
+        // The next event about the same turn names the environment it runs in.
         let again = rig.turn_event("turn:2", "state_changed", false, 3, 1);
         assert_eq!(rig.deliver(&again).await, attached(false, true));
 
@@ -2079,6 +2076,7 @@ mod tasks {
         let mut ended = event["task"]["activeAgent"].take();
         ended["status"] = json!(status);
         ended["summary"] = json!(format!("Summary of turn {run}."));
+        ended["attach"] = json!(false);
         event["task"]["finishedAgent"] = ended;
         event
     }
@@ -2179,6 +2177,148 @@ mod tasks {
         assert_eq!(rig.deliver(&again).await, attached(false, true));
         assert_eq!(rig.subagents().await.len(), 1);
         assert_eq!(rig.heard("instance_ready").await, 1);
+    }
+
+    /// The outage began before the owner's first wake, and that wake is no longer due. The thread
+    /// has no run, but it gets the turn, and the turn's summary starts its first one.
+    #[tokio::test]
+    async fn a_new_owner_without_a_run_still_gets_the_turn_and_its_summary() {
+        let instance = TaskInstance::new();
+        let rig = Rig::new().await.with_instance(&instance);
+        let accepted = rig.turn_event("turn:1", "state_changed", false, 1, 1);
+        for _ in 0..2 {
+            assert_eq!(rig.deliver(&accepted).await, attached(false, true));
+        }
+        assert!(
+            rig.projection().await["runs"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let rows = rig.subagents().await;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0]["runId"].is_null());
+        // The Hub's outcome follows at once, and its wake starts a run of its own.
+        let mut checked = sequenced(rig.event("check:1", "implement_finished", true), 2);
+        checked["task"]["gate"] = Value::Null;
+        checked["task"]["pullRequest"] = Value::Null;
+        assert_eq!(rig.deliver(&checked).await, answer(true));
+        instance.ended.add_permits(1);
+        rig.until_heard("Summary of turn 1.").await;
+        rig.until_idle().await;
+        assert_eq!(rig.heard("Summary of turn 1.").await, 1);
+        assert_eq!(rig.heard("implement_finished").await, 1);
+        let rows = rig.subagents().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["status"], "completed");
+    }
+
+    /// The owner works when the Hub's outcomes come in. None takes back another that still holds.
+    /// A newer one of its kind does, and a gate that is over is replaced as before.
+    #[tokio::test]
+    async fn outcomes_that_still_hold_wait_side_by_side_behind_a_busy_owner() {
+        let rig = Rig::new().await.with_mcp();
+        rig.send_user_message("active", "hang").await;
+        rig.wait_provider_turn_running().await;
+        let event = |key: &str, kind: &str, sequence: u64, gate: Value| {
+            let mut event = sequenced(rig.event(key, kind, true), sequence);
+            event["task"]["gate"] = gate;
+            event["task"]["pullRequest"] = Value::Null;
+            event
+        };
+        let outcomes = [
+            ("gate:1", "review_finished", json!("review_finished")),
+            ("check:1", "implement_finished", Value::Null),
+            ("pr:1", "pr_published", Value::Null),
+            ("pr:2", "pr_published", Value::Null),
+            (
+                "gate:2",
+                "post_publish_attention",
+                json!("post_publish_attention"),
+            ),
+        ];
+        for (sequence, (key, kind, gate)) in (1..).zip(outcomes) {
+            let event = event(key, kind, sequence, gate);
+            assert_eq!(rig.deliver(&event).await, answer(true), "{key}");
+        }
+        let projection = rig.projection().await;
+        let waiting: Vec<String> = projection["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|run| run["status"] == "queued")
+            .map(|run| {
+                let messages = projection["messages"].as_array().unwrap();
+                let message = messages.iter().find(|m| m["id"] == run["userMessageId"]);
+                let text = message.unwrap()["text"].as_str().unwrap();
+                text.lines().next().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(
+            waiting,
+            [
+                "Orbit task ACME-3 · implement_finished",
+                "Orbit task ACME-3 · pr_published",
+                "Orbit task ACME-3 · post_publish_attention"
+            ]
+        );
+        // The task leaves the thread: nothing about it waits any more.
+        let mut over = sequenced(rig.event("over", "owner_unbound", false), 9);
+        over["task"]["pullRequest"] = Value::Null;
+        rig.deliver(&over).await;
+        let runs = rig.projection().await["runs"].clone();
+        let mut runs = runs.as_array().unwrap().iter();
+        assert!(runs.all(|run| run["status"] != "queued"));
+    }
+
+    /// The outage covers the review, the park and the merge, and the task instance is gone when
+    /// the owner's server is back. The turn and its result arrive all the same, before the thread
+    /// settles. Nothing is asked of an environment that is not there, and one that the Hub only
+    /// says is at work stays refused.
+    #[tokio::test]
+    async fn a_result_arrives_after_its_task_instance_is_gone() {
+        for busy in [false, true] {
+            let instance = TaskInstance::new();
+            let rig = Rig::new().await.with_instance(&instance);
+            let text = if busy { "hang" } else { "hello" };
+            rig.send_user_message("earlier", text).await;
+            if busy {
+                rig.wait_provider_turn_running().await;
+            } else {
+                rig.until_idle().await;
+            }
+            let gone = |mut event: Value| {
+                for field in ["activeAgent", "finishedAgent"] {
+                    if event["task"][field].is_object() {
+                        event["task"][field]["environmentId"] = json!("env-gone");
+                    }
+                }
+                event
+            };
+            let accepted = gone(rig.turn_event("turn:1", "state_changed", false, 1, 1));
+            assert_eq!(rig.deliver(&accepted).await, attached(false, false));
+            assert!(rig.subagents().await.is_empty(), "it cannot be followed");
+            let mut ended = gone(finished(&rig, "turn:1:end", 2, 1, "completed"));
+            ended["task"]["finishedAgent"]["attach"] = json!(true);
+            for _ in 0..2 {
+                assert_eq!(rig.deliver(&ended).await, answer(false));
+            }
+            let mut merged = sequenced(rig.merged("m:1", true), 3);
+            merged["task"]["pullRequest"] = Value::Null;
+            assert_eq!(rig.deliver(&merged).await, answer(true));
+            let rows = rig.subagents().await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["status"], "completed");
+            assert_eq!(rows[0]["result"], "Summary of turn 1.");
+            assert!(rig.engine().open_remote_tasks(10).await.unwrap().is_empty());
+            if busy {
+                rig.on_thread("run.interrupt", "free", json!({"runId": "run:t1:1"}))
+                    .await;
+            }
+            rig.wait_settled().await;
+            assert_eq!(rig.heard("Summary of turn 1.").await, 1, "busy: {busy}");
+            assert!(instance.calls().is_empty(), "{:?}", instance.calls());
+        }
     }
 }
 

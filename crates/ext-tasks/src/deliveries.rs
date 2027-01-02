@@ -29,6 +29,7 @@ use self::dispatch::is_recovering;
 pub(crate) use self::dispatch::settled;
 pub(crate) use self::dispatch::{Dispatcher, recovering, retry_due, returned};
 use self::facts::{Facts, Seen};
+pub(crate) use self::turns::{confirm, threads};
 use crate::{
     owner::Owner,
     store::{self, Row, sql},
@@ -158,8 +159,19 @@ async fn tell(task: &Row, told: Option<Told>) -> HostResult<()> {
             .map_err(store::Error::from)?;
         return Ok(());
     };
-    if facts.asleep() && kind != Some(TaskEventKind::Cancelled) {
-        let running = facts.active_agent().map(|agent| agent.run_id.as_str());
+    // Nobody can read the agents' threads in an instance that sleeps, or that the end of the task removes.
+    let gone = facts.asleep() || kind == Some(TaskEventKind::Merged);
+    if gone && kind != Some(TaskEventKind::Cancelled) {
+        // The end of the task cut off the turn that ran when its owner was last told.
+        let cut_off = told
+            .as_ref()
+            .and_then(|told| told.seen.as_ref())
+            .filter(|_| ended)
+            .and_then(Seen::active_agent);
+        let running = facts
+            .active_agent()
+            .or(cut_off)
+            .map(|agent| agent.run_id.as_str());
         for result in turns::take_results(task.id, running).await? {
             let run = result.agent.run_id.clone();
             let about = About {
@@ -221,8 +233,9 @@ struct About<'a> {
     ended: Option<&'a str>,
 }
 
-/// Replace only pending snapshots of this task lifetime. A silent update must leave any wake or settlement intact, and
-/// only the end of the ownership or a cancel takes back what waits about a turn. Answers the event's sequence.
+/// Replace only pending snapshots of this task lifetime, and an earlier event of the same kind. Each wake is an outcome of
+/// its own: another one does not replace it, and the sender drops it once it no longer holds. A settlement replaces them
+/// all, but only the end of the ownership or a cancel takes back what waits about a turn. Answers the event's sequence.
 async fn enqueue(
     owner: &Owner,
     row: &Row,
@@ -250,16 +263,20 @@ async fn enqueue_at(
     }
     sql("DELETE FROM task_deliveries
          WHERE state = 'pending' AND environment_id = ?1 AND thread_id = ?2 AND task_id = ?3 AND created_at >= ?4
-           AND (?5 OR kind = 'state_changed') AND (?6 OR turn_run IS NULL)")?
+           AND (?5 OR kind = 'state_changed' OR kind = ?7) AND (?6 OR turn_run IS NULL)")?
     .bind(&owner.environment_id)
     .bind(&owner.thread_id)
     .bind(row.id)
     .bind(store::ts(row.created_at))
-    .bind(kind.wakes() || kind == TaskEventKind::OwnerUnbound)
+    .bind(matches!(
+        kind,
+        TaskEventKind::OwnerUnbound | TaskEventKind::Cancelled | TaskEventKind::Merged
+    ))
     .bind(matches!(
         kind,
         TaskEventKind::OwnerUnbound | TaskEventKind::Cancelled
     ))
+    .bind(kind.as_str())
     .statement()
     .await
     .map_err(store::Error::from)?;

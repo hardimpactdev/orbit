@@ -742,7 +742,10 @@ async fn retention_orbit_task_wake_stays_delivered_after_its_receipt_expired() {
         let mut wake = message("t1", id, "hello");
         wake["dispatchMode"] = json!({"type": "queue_after_active"});
         let wake = from_json(wake).unwrap();
-        engine.post_orbit_wake(wake, &sync, "m").await.unwrap()
+        engine
+            .post_orbit_wake(wake, &sync, "m", None)
+            .await
+            .unwrap()
     };
     let first = Some(OrbitSettleTarget::AfterRun("run:t1:1".into()));
     assert_eq!(post(&engine).await, OrbitWakeOutcome::Posted);

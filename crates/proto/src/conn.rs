@@ -832,6 +832,10 @@ pub struct FinishedAgent {
     pub status: TurnEnd,
     /// The run's last reply, redacted, or why there is none.
     pub summary: String,
+    /// The Hub sent the run its prompt, so the thread gets the turn with its result also when it never had it. Otherwise
+    /// the result is only for a subagent the thread has: its own message, or the agent's background work, started the run.
+    #[serde(default)]
+    pub attach: bool,
 }
 
 /// How the run of a [`FinishedAgent`] ended, in Conn's words for a delegated task.
@@ -1010,6 +1014,7 @@ mod tests {
 
         ended["status"] = "completed".into();
         ended["summary"] = "The menu is fixed.".into();
+        ended["attach"] = true.into();
         wire["task"]["finishedAgent"] = ended.clone();
         let delivery: TaskDelivery = serde_json::from_value(wire).unwrap();
         let finished = delivery.task.finished_agent.unwrap();
