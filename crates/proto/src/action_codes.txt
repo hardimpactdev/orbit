@@ -738,7 +738,6 @@ ipv4.dhcp.ranges
 ipv4.nat
 ipv6.address
 kern.bootsessionuuid
-kern.boottime
 kern.hv_vmm_present
 lan_peers.allowed_ips
 lan_peers.endpoint
