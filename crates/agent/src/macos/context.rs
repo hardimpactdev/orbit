@@ -9,6 +9,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use orbit_agent::bus::HubOrigin;
 use orbit_agent::lane::HubKey;
+use orbit_agent::package_evidence::MAC_BREW_PREFIXES;
 use orbit_agent_tools::agent_install::{self, launchd};
 use orbit_proto::state::NodeState;
 use tokio::sync::Notify;
@@ -33,6 +34,35 @@ fn conn_server_observation() -> Option<orbit_proto::conn_server::ConnServerObser
 
 /// Reads a Mac's LAN addresses.
 pub(crate) type LanAddresses = Box<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>;
+
+/// Reads the Tools of every package manager, for the primary user.
+type ScanTools = dyn Fn(Option<&str>) -> Result<host::FullToolScan, String> + Send + Sync;
+/// Reads the version of each installed Orbit app, given the state folder and the primary user.
+type ScanOrbitApps = dyn Fn(&Path, Option<&str>) -> BTreeMap<String, String> + Send + Sync;
+/// Reads what the Mac reports about its provider CLIs, given the primary user and the state folder.
+type ScanProviderClis =
+    dyn Fn(Option<&str>, &Path) -> Option<orbit_proto::provider_cli::Report> + Send + Sync;
+
+/// Reads what is installed on this Mac: [`HostScans::live`], except in a test that controls it.
+pub(crate) struct HostScans {
+    pub(crate) tools: Box<ScanTools>,
+    pub(crate) orbit_apps: Box<ScanOrbitApps>,
+    pub(crate) provider_clis: Box<ScanProviderClis>,
+    /// Where Homebrew, whose install receipts `tool.scan` reads, can be.
+    pub(crate) brew_prefixes: Vec<PathBuf>,
+}
+
+impl HostScans {
+    /// The scanners of the Mac the agent runs on.
+    pub(crate) fn live() -> Self {
+        Self {
+            tools: Box::new(|user| host::scan_all_tools(user, host::ScanMode::LocalOnly)),
+            orbit_apps: Box::new(super::app_scan::scan_installed_orbit_apps),
+            provider_clis: Box::new(super::providers::report),
+            brew_prefixes: MAC_BREW_PREFIXES.map(PathBuf::from).to_vec(),
+        }
+    }
+}
 
 pub struct MacContext {
     /// What the Hub calls the node in the orders that name it.
@@ -69,6 +99,8 @@ pub struct MacContext {
     pub lan_peers_trigger: Arc<Notify>,
     /// Reads the LAN addresses this Mac reports: [`super::lan_peers::current_lan_addresses`], except in a test that controls them.
     pub(crate) lan_addresses: LanAddresses,
+    /// Reads what is installed on this Mac.
+    pub(crate) scans: HostScans,
 }
 
 impl MacContext {
@@ -77,7 +109,7 @@ impl MacContext {
         if self.awaiting_fixed_path {
             return None;
         }
-        super::providers::report(self.primary_user.as_deref(), Path::new(&self.state_dir))
+        (self.scans.provider_clis)(self.primary_user.as_deref(), Path::new(&self.state_dir))
     }
 
     /// Where the agent Tool lives on this Mac.
@@ -109,7 +141,7 @@ impl MacContext {
         let scan = if self.awaiting_fixed_path {
             host::FullToolScan::default()
         } else {
-            host::scan_all_tools(user, host::ScanMode::LocalOnly).unwrap_or_default()
+            (self.scans.tools)(user).unwrap_or_default()
         };
         let mut tools: BTreeMap<String, BTreeMap<String, String>> = scan
             .observed_managers
@@ -125,9 +157,7 @@ impl MacContext {
         }
         let mut local_caps = self.local_capabilities();
         if !self.awaiting_fixed_path {
-            for (pkg, version) in
-                super::app_scan::scan_installed_orbit_apps(Path::new(&self.state_dir), user)
-            {
+            for (pkg, version) in (self.scans.orbit_apps)(Path::new(&self.state_dir), user) {
                 if pkg != agent_install::PACKAGE {
                     orbit_tools.insert(pkg, version);
                 }
@@ -416,6 +446,7 @@ pub(super) mod tests {
             wireguard,
             lan_peers_trigger,
             lan_addresses: Box::new(lan_peers::current_lan_addresses),
+            scans: HostScans::live(),
         }
     }
 

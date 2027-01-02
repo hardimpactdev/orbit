@@ -586,6 +586,7 @@ mod tests {
             wireguard: wg,
             lan_peers_trigger,
             lan_addresses: Box::new(Vec::new),
+            scans: crate::macos::context::HostScans::live(),
         };
         for (kind, params) in [
             (action::METRICS_EXPORTER_CONVERGE, json!({})),

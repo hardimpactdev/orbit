@@ -6,6 +6,7 @@
 //! The VMs belong to a stand-in for VMPal's CLI, the devices to a fixture Mac. Signing, installs and scale sets end at their own
 //! checks, as this host is trusted with none of them.
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -29,7 +30,7 @@ use serde_json::{Value, json};
 use tokio_util::bytes::Bytes;
 
 use super::calls::{MacRpcHandler, conn_relay};
-use super::context::MacContext;
+use super::context::{HostScans, MacContext};
 use super::orders::{InFlight, MacOrderHandler};
 use super::remote_control_terminal::tests as terminal;
 use super::*;
@@ -42,7 +43,7 @@ use crate::test_bus::{Line, NODE, OTHER, SOON, eventually, logs, now, public};
 use crate::test_nats::Nats;
 
 const SECRET: &str = "synthetic-hunter2";
-/// How long an answer may take that scans this host.
+/// How long an answer to a call may take.
 const PATIENCE: Duration = Duration::from_secs(60);
 /// How long short work may take beside something that stands still.
 const BESIDE: Duration = Duration::from_secs(10);
@@ -108,12 +109,76 @@ esac
     file.display().to_string()
 }
 
+/// What is installed on the fixture Mac. What the host has may change between two calls.
+#[derive(Clone)]
+struct Installed {
+    tools: host::FullToolScan,
+    orbit_apps: BTreeMap<String, String>,
+    provider_clis: Option<orbit_proto::provider_cli::Report>,
+}
+
+impl Installed {
+    /// Software of several managers, with Homebrew's receipt of its formula below `prefix`.
+    fn on(prefix: &Path) -> Self {
+        let keg = prefix.join("Cellar/sample-formula/1.2.0");
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::create_dir_all(&keg).unwrap();
+        std::fs::write(prefix.join("bin/brew"), "").unwrap();
+        let receipt = json!({"arch": "arm64", "source": {"tap": "sample/tap"}});
+        std::fs::write(keg.join("INSTALL_RECEIPT.json"), receipt.to_string()).unwrap();
+
+        let tool = |kind: &str, name: &str, package: Option<&str>, version: &str| host::ToolItem {
+            name: name.into(),
+            kind: kind.into(),
+            package: package.map(str::to_owned),
+            current: version.into(),
+            latest: version.into(),
+            ..Default::default()
+        };
+        let items = vec![
+            tool("formula", "sample-formula", None, "1.2.0"),
+            tool("mas", "Sample App", Some("1000000001"), "3.4"),
+            tool("npm", "sample-cli", None, "5.6.7"),
+        ];
+        let packages = items.iter().map(|item| {
+            let versions = vec![item.current.clone()];
+            let versions = BTreeMap::from([(item.package_key().to_owned(), versions)]);
+            (item.manager().to_owned(), versions)
+        });
+        Self {
+            tools: host::FullToolScan {
+                packages: packages.collect(),
+                observed_managers: ["brew", "mas", "npm", "cargo"].map(Into::into).into(),
+                items,
+                tool_updates: BTreeMap::new(),
+            },
+            orbit_apps: [("remote-control".into(), "a".repeat(40))].into(),
+            provider_clis: Some(orbit_proto::provider_cli::Report {
+                active: [("codex".into(), "0.1.0".into())].into(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Scans that find what `installed` holds at each call, and nothing of the host's.
+    fn scans(installed: &Arc<Mutex<Self>>, prefix: PathBuf) -> HostScans {
+        let [tools, apps, clis] = std::array::from_fn(|_| Arc::clone(installed));
+        HostScans {
+            tools: Box::new(move |_| Ok(tools.lock().unwrap().tools.clone())),
+            orbit_apps: Box::new(move |_, _| apps.lock().unwrap().orbit_apps.clone()),
+            provider_clis: Box::new(move |_, _| clis.lock().unwrap().provider_clis.clone()),
+            brew_prefixes: vec![prefix],
+        }
+    }
+}
+
 /// A Mac that has both ways to its Hub, and shares the claims and the journal between them as an agent does.
 struct World {
     line: Line,
     ctx: Arc<MacContext>,
     /// The LAN addresses the Mac sees. The host's own may change between two calls.
     lan: Arc<Mutex<Vec<Ipv4Addr>>>,
+    installed: Arc<Mutex<Installed>>,
     devices: DevicesOrder,
     handler: MacOrderHandler,
     calls: Arc<MacRpcHandler>,
@@ -187,6 +252,9 @@ impl World {
         let lan = Arc::new(Mutex::new(vec![Ipv4Addr::new(192, 0, 2, 10)]));
         let seen = Arc::clone(&lan);
         ctx.lan_addresses = Box::new(move || seen.lock().unwrap().clone());
+        let prefix = dir.path().join("homebrew");
+        let installed = Arc::new(Mutex::new(Installed::on(&prefix)));
+        ctx.scans = Installed::scans(&installed, prefix);
         let ctx = Arc::new(ctx);
         let journal = Journal::open(&context::journal_dir(&state)).unwrap();
         let handler = MacOrderHandler {
@@ -224,6 +292,7 @@ impl World {
             line,
             ctx,
             lan,
+            installed,
             devices,
             handler,
             calls,
@@ -284,6 +353,12 @@ impl World {
         let receipts = self.nats.receipts.0.lock().unwrap();
         let receipt = receipts.iter().rfind(|receipt| receipt.order == id);
         receipt.unwrap().result.clone()
+    }
+
+    /// The steady answers to a call over NATS and over the bus.
+    async fn both(&self, request: &[u8]) -> [Value; 2] {
+        let nats = rpc::answer_request(Arc::clone(&self.calls), request).await;
+        [said(&nats), said(&self.call(request.to_vec()).await)]
     }
 
     /// The answer to a call over the bus.
@@ -819,17 +894,99 @@ fn the_doctor_tells_the_same_lan_addresses_over_both() {
             ["192.0.2.10", "203.0.113.4"],
         ] {
             *mac.lan.lock().unwrap() = lan.map(|ip| ip.parse().unwrap()).to_vec();
-            let nats = said(&rpc::answer_request(Arc::clone(&mac.calls), &request).await);
-            let bus = said(&mac.call(request.clone()).await);
+            let [nats, bus] = mac.both(&request).await;
             assert_eq!(nats["ok"]["lan_addresses"], json!(lan));
             assert_eq!(bus, nats);
-            answers.push((nats, bus));
+            answers.push([nats, bus]);
         }
-        let (before, _) = &answers[0];
-        let (_, mut after) = answers[1].clone();
-        assert_ne!(&after, before);
-        after["ok"]["lan_addresses"] = before["ok"]["lan_addresses"].clone();
-        assert_eq!(&after, before);
+        // A side that still told the former addresses would not pass for the other.
+        let [before, after] = &answers[..] else {
+            unreachable!("one of each");
+        };
+        for (stale, fresh) in [(&before[0], &after[1]), (&before[1], &after[0])] {
+            assert_ne!(stale, fresh);
+            let mut stale = stale.clone();
+            stale["ok"]["lan_addresses"] = fresh["ok"]["lan_addresses"].clone();
+            assert_eq!(&stale, fresh);
+        }
+    });
+}
+
+/// Both tell what the fixture has installed and nothing of the host's, whose Tools, apps and CLIs may change at any time. The
+/// comparison of the transports covers each of them: an answer from before a change does not pass for one from after it.
+#[test]
+fn the_doctor_and_the_tool_scan_tell_only_what_the_fixture_has_installed() {
+    on_a_mac(async |mac| {
+        let doctor = request(kind::NODE_DOCTOR, json!({}));
+        let scan = request(kind::TOOL_SCAN, json!({}));
+
+        let [nats, bus] = mac.both(&doctor).await;
+        assert_eq!(bus, nats);
+        let told = &nats["ok"];
+        let tools = json!({
+            "brew": {"sample-formula": "1.2.0"}, "mas": {"1000000001": "3.4"}, "npm": {"sample-cli": "5.6.7"},
+            "cargo": {}, "orbit": {"remote-control": "a".repeat(40)},
+        });
+        assert_eq!(told["tools"], tools);
+        assert_eq!(
+            told["tool_names"],
+            json!({"mas": {"1000000001": "Sample App"}})
+        );
+        let installed = mac.installed.lock().unwrap().clone();
+        assert_eq!(told["packages"], json!(installed.tools.packages));
+        assert_eq!(told["provider_clis"], json!(installed.provider_clis));
+
+        let [nats, bus] = mac.both(&scan).await;
+        assert_eq!(bus, nats);
+        let mut reply: rpc::ToolScanReply = serde_json::from_value(nats["ok"].clone()).unwrap();
+        for scan in &mut reply.managers {
+            orbit_proto::packages::unpack(&mut scan.facts).unwrap();
+        }
+        let complete = |scan: &&rpc::ManagerScan| scan.scan_state == rpc::ScanState::Complete;
+        let found = reply.managers.iter().filter(complete);
+        let found = found.map(|scan| (&*scan.manager, scan.facts["packages"].clone()));
+        let receipt = json!([{
+            "version": "1.2.0", "architecture": "arm64", "provenance": [{"origin": "sample/tap"}],
+        }]);
+        let expected = BTreeMap::from([
+            (
+                "brew",
+                json!([{"name": "sample-formula", "version": "1.2.0", "installed": receipt}]),
+            ),
+            (
+                "mas",
+                json!([{"name": "1000000001", "display_name": "Sample App", "version": "3.4",
+                    "installed": [{"version": "3.4"}]}]),
+            ),
+            (
+                "npm",
+                json!([{"name": "sample-cli", "version": "5.6.7", "installed": [{"version": "5.6.7"}]}]),
+            ),
+            ("cargo", json!([])),
+        ]);
+        assert_eq!(found.collect::<BTreeMap<_, _>>(), expected);
+
+        let app: fn(&mut Installed) = |mac| {
+            mac.orbit_apps
+                .insert("remote-control".into(), "b".repeat(40));
+        };
+        let tool: fn(&mut Installed) = |mac| mac.tools.items[2].current = "5.6.8".into();
+        let cli: fn(&mut Installed) = |mac| mac.provider_clis = None;
+        for (what, change, calls) in [
+            ("an app", app, &[&doctor][..]),
+            ("a Tool", tool, &[&doctor, &scan]),
+            ("a provider CLI", cli, &[&doctor]),
+        ] {
+            for call in calls {
+                *mac.installed.lock().unwrap() = installed.clone();
+                let before = mac.both(call).await;
+                change(&mut mac.installed.lock().unwrap());
+                let after = mac.both(call).await;
+                assert_eq!(after[0], after[1], "{what}");
+                assert_ne!(before[0], after[1], "{what}");
+                assert_ne!(before[1], after[0], "{what}");
+            }
+        }
     });
 }
 
