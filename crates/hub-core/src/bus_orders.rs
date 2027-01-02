@@ -35,7 +35,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::asks::{self, Failure, Refusal};
 use crate::bus::jittered_backoff;
-use crate::bus_link::Link;
+use crate::bus_link::{Link, Waits};
 use crate::node_id::NodeId;
 use crate::operations::{JobError, db_err};
 use crate::presence::Transport;
@@ -43,7 +43,8 @@ use crate::{AppState, db};
 
 mod secrets;
 
-use secrets::{code_of, holds_secrets, withhold};
+pub(crate) use secrets::holds_secrets;
+use secrets::{code_of, withhold};
 
 /// The first and the longest pause before the bus is asked again. Tests give a node seconds to come to the bus instead of minutes,
 /// so the longest is as much shorter there: a node that comes in time is asked in time.
@@ -75,9 +76,70 @@ pub struct Signed {
     pub node: String,
     /// Wiped when they are dropped.
     bytes: Bytes,
-    expires_at: DateTime<Utc>,
-    /// Its parameters may be secret.
+}
+
+/// Whoever is about to send an order, from before the records say that it may run: so nobody else asks about it meanwhile, and no
+/// receipt is missed that is stored from then on.
+pub(crate) struct Waiting<'a> {
+    waits: Waits<'a>,
+    /// Counts the receipts that were stored.
+    receipts: watch::Receiver<u64>,
+    /// The count before the records were read.
+    count: u64,
+}
+
+impl<'a> Waiting<'a> {
+    pub(crate) fn begin(link: &'a Link, id: &str, node: &str) -> Self {
+        let (waits, receipts) = (link.wait_for(id, node), link.receipts());
+        let count = *receipts.borrow();
+        Self {
+            waits,
+            receipts,
+            count,
+        }
+    }
+
+    /// Nothing goes out over the bus.
+    pub(crate) fn dismiss(self) {
+        self.waits.dismiss();
+    }
+
+    /// The signed `order` may go out: the records count it as unfinished, and had no receipt of it. `secrets`: it may hold one now, or
+    /// did when it was sent before ([`db::order_transports::PinAndBegin::secrets`]).
+    pub(crate) fn sends(self, order: Signed, secrets: bool) -> Ready<'a> {
+        Ready {
+            order,
+            secrets,
+            waiting: self,
+        }
+    }
+}
+
+/// An order that the records count as unfinished, ready to be sent ([`send`]).
+pub(crate) struct Ready<'a> {
+    pub(crate) order: Signed,
     secrets: bool,
+    waiting: Waiting<'a>,
+}
+
+impl std::fmt::Debug for Ready<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.order.fmt(f)
+    }
+}
+
+/// `receipt` of the order `id` of `kind`, as [`send`] returns it. `secrets` as in [`Waiting::sends`].
+pub(crate) fn answered(
+    node: &str,
+    id: &str,
+    kind: &str,
+    secrets: bool,
+    mut receipt: ActionResult,
+) -> ActionResult {
+    if secrets {
+        withhold(node, id, kind, &mut receipt);
+    }
+    receipt
 }
 
 /// How long one call for an order may stay open.
@@ -139,7 +201,6 @@ pub async fn sign(
         ));
     }
     let key = db::hub_key::signing_key().await.map_err(db_err)?;
-    let secrets = holds_secrets(kind, params);
     let params = serde_json::to_vec(params)
         .map_err(|_| JobError::coded("order.invalid", "the parameters are no JSON"))?;
     let mut order = order::Order {
@@ -162,8 +223,6 @@ pub async fn sign(
         kind: order.kind,
         node: order.node,
         bytes: Bytes::from_owner(signed),
-        expires_at,
-        secrets,
     })
 }
 
@@ -278,6 +337,16 @@ impl<'a> Stored<'a> {
         }
     }
 
+    /// As the records were when `ready` was made so: without a receipt.
+    fn since(ready: &'a Ready<'_>, node: &'a str) -> Self {
+        Self {
+            id: &ready.order.id,
+            node,
+            news: ready.waiting.receipts.clone(),
+            read: Some(ready.waiting.count),
+        }
+    }
+
     /// The receipt, if it is stored by now. Reads the records only when they may have got one since the last time.
     async fn now(&mut self) -> Option<ActionResult> {
         let count = *self.news.borrow_and_update();
@@ -337,31 +406,22 @@ impl Pause {
     }
 }
 
-/// Sends `order` to `node` and waits up to `wait` for its result. While somebody else holds `resend`, the order is not sent
-/// again: a cancellation that has no answer yet must not start what it is to stop. An order with a receipt is not sent at all.
+/// Sends the order `ready` to `node` and waits up to `wait` for its result. While somebody else holds `resend`, the order is not sent
+/// again: a cancellation that has no answer yet must not start what it is to stop. An order that gets its receipt before is not sent
+/// at all.
 ///
 /// # Errors
 /// `operation.timed_out` when no answer came, also because the bus or the node was away the whole time, or the code with which
 /// the node refused the order.
-pub async fn send(
+pub(crate) async fn send(
     link: &Link,
     node: &str,
-    order: &Signed,
+    ready: &Ready<'_>,
     wait: Duration,
     resend: &Mutex<()>,
 ) -> Result<ActionResult, ActionError> {
-    // From before the records say that it may run, so that nobody else asks about it meanwhile.
-    let _waits = link.wait_for(&order.id, node);
-    let secrets = db::order_transports::begin(
-        &order.id,
-        node,
-        &order.kind,
-        order.expires_at,
-        order.secrets,
-    )
-    .await;
-    let secrets = secrets.map_err(db_err)?;
-    let mut result = match deliver(link, node, order, wait, resend).await {
+    let order = &ready.order;
+    let result = match deliver(link, node, ready, wait, resend).await {
         Ok(result) => {
             ended(&order.id, node, None).await;
             result
@@ -379,10 +439,13 @@ pub async fn send(
         }
         Err(error) => return Err(error),
     };
-    if secrets {
-        withhold(node, &order.id, &order.kind, &mut result);
-    }
-    Ok(result)
+    Ok(answered(
+        node,
+        &order.id,
+        &order.kind,
+        ready.secrets,
+        result,
+    ))
 }
 
 /// The records may keep an order that ended: [`settle`] asks for it then.
@@ -403,12 +466,13 @@ async fn ended_there(id: &str, node: &str, kind: &str, worked: bool) {
 async fn deliver(
     link: &Link,
     node: &str,
-    order: &Signed,
+    ready: &Ready<'_>,
     wait: Duration,
     resend: &Mutex<()>,
 ) -> Result<ActionResult, ActionError> {
-    let mut stored = Stored::of(link, &order.id, node);
-    let subject = subject(node, fleet::ORDER).await.map_err(db_err)?;
+    let order = &ready.order;
+    let mut stored = Stored::since(ready, node);
+    let subject = fleet::to_node(&order.node, fleet::ORDER);
     let deadline = Instant::now() + wait;
     let mut pause = Pause::new();
     let mut why = AWAY.to_owned();
@@ -892,5 +956,51 @@ mod tests {
         let refusal = orbit_bus_proto::Refusal::new("synthetic.hunter", "no");
         assert_eq!(reason(&refusal.into()), "bus.refused");
         assert_eq!(reason(&Error::Lost(SECRET.into())), AWAY);
+    }
+
+    /// The records were read as the order began. They are read again only once a receipt was stored since, and none is missed.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_receipt_between_the_beginning_and_the_sending_of_an_order_counts(
+        _app: laravel::Application,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const REMOVE: &str = action::NODE_REMOVE;
+        db::insert_node("n1", "n1", &[], Utc::now()).await.unwrap();
+        let node = db::node_ids::require("n1").await.unwrap();
+        let (link, id) = (Link::default(), format!("removal-{}", uuid::Uuid::new_v4()));
+        let expires_at = Utc::now() + TimeDelta::minutes(5);
+        let waiting = Waiting::begin(&link, &id, "n1");
+        let bus = Some(Transport::Bus);
+        let begun =
+            db::order_transports::pin_and_begin(&id, node, "n1", bus, REMOVE, expires_at, false);
+        assert_eq!(begun.await.unwrap().receipt, None);
+        let signed = sign(node, id.clone(), REMOVE, &json!({}), expires_at).await;
+        let ready = waiting.sends(signed.unwrap(), false);
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&reads);
+        laravel::db::listen(move |query| {
+            if query.sql.starts_with("SELECT receipt") {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let mut stored = Stored::since(&ready, "n1");
+        for _ in 0..2 {
+            assert_eq!(stored.now().await, None);
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "nothing was stored since");
+
+        let result = ActionResult::success(uuid::Uuid::nil(), json!({"unit": "orbit-agent"}));
+        let taken = db::order_transports::store_receipt(&id, "n1", REMOVE, &result).await;
+        assert!(taken.unwrap());
+        link.receipt_stored();
+        assert_eq!(stored.now().await.as_ref(), Some(&result));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        // The Hub is on no bus, so only the records can answer.
+        let (wait, resend) = (Duration::from_secs(60), Mutex::new(()));
+        let sent = send(&link, "n1", &ready, wait, &resend);
+        let sent = tokio::time::timeout(Duration::from_secs(5), sent).await;
+        assert_eq!(sent.expect("it is there").unwrap(), result);
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
     }
 }

@@ -28,6 +28,7 @@ pub(crate) mod former_names {
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Mutex, time::Duration};
 
 use chrono::Utc;
+use futures::future::BoxFuture;
 use orbit_proto::firewall::confirm;
 use orbit_proto::{Order, action, instance_exec::Exec, rpc};
 use serde_json::Value;
@@ -37,6 +38,7 @@ use crate::bus::Callee;
 use crate::{
     AppState, bus_orders,
     db::{self, Operation, Status},
+    node_id::NodeId,
     presence::{Liveness, Transport},
 };
 
@@ -1640,16 +1642,20 @@ pub async fn send_step(
 /// mid-restart within the 15 s presence TTL) or has an active node-level lock (such as an in-flight
 /// `tool.update`, `tool.converge`, or `node.converge`). Genuinely offline idle nodes fail fast.
 pub async fn call_retry_window(state: &AppState, node: &str) -> crate::db::Result<Duration> {
-    let held = async || -> crate::db::Result<bool> {
-        Ok(db::node_ids::find(node)
-            .await?
-            .is_some_and(|id| state.locks.held(&crate::locks::Key::node(id))))
-    };
-    Ok(if state.presence.is_online(node) || held().await? {
+    if state.presence.is_online(node) {
+        return Ok(crate::bus::NO_RESPONDERS_RETRY_BUDGET);
+    }
+    let id = db::node_ids::find(node).await?;
+    Ok(id.map_or(Duration::ZERO, |id| retry_window(state, node, id)))
+}
+
+/// [`call_retry_window`] of the node `id`, which is called `node`.
+fn retry_window(state: &AppState, node: &str, id: NodeId) -> Duration {
+    if state.presence.is_online(node) || state.locks.held(&crate::locks::Key::node(id)) {
         crate::bus::NO_RESPONDERS_RETRY_BUDGET
     } else {
         Duration::ZERO
-    })
+    }
 }
 
 /// Asks `node` one call ([`orbit_proto::rpc`]) over the transport that reaches it ([`crate::bus::Callee`]) and returns its
@@ -1750,9 +1756,26 @@ async fn send_order_to(
         .configure_order(kind, &mut params.0, snapshot)?;
     crate::bulk::configure_order(state, node, kind, &mut params.0).await?;
     let timeout = order_timeout(kind, &params.0);
-    let order = match route(state, node, &id, bus_work(kind, &params.0)).await? {
+    let Some((to, seal_key)) = db::node_dispatch_target(node).await.map_err(db_err)? else {
+        return Err(format!("node {node} not found").into());
+    };
+    let work = bus_work(kind, &params.0);
+    // The usual order needs no look at what was saved before: whatever is proposed for it, that counts ([`begin_order`]).
+    let pinned = if work == BusWork::None && seal_key.is_some() {
+        None
+    } else {
+        let pinned = db::order_transports::pinned(&id, node).await;
+        pinned.map_err(db_err)?
+    };
+    let reached = match pinned {
+        Some(pinned) => Some(pinned),
+        None => propose(state, node, seal_key.is_some(), work).await?,
+    };
+    let begun = begin_order(state, (to, node), &id, reached, kind, &params.0, timeout).await?;
+    let order = match begun {
         // The params are sealed to the node's key: no secret is ever plain text on NATS.
-        Route::Nats { recipient } => {
+        Begun::Nats => {
+            let recipient = seal_key.ok_or_else(|| unsealed(node))?;
             let open = crate::node_wire::hold(state, node).await?;
             if token.is_some_and(|token| token != open.token) {
                 return Err(crate::node_wire::moving(node));
@@ -1773,18 +1796,16 @@ async fn send_order_to(
                 recipient,
             }
         }
-        Route::Bus => {
-            bus_orders::fits(timeout)?;
-            let expires_at = Utc::now() + timeout;
-            let to = db::node_ids::require(node).await.map_err(db_err)?;
-            let signed = bus_orders::sign(to, id, kind, &params.0, expires_at).await?;
-            cancel::Dispatch::Bus(signed)
+        Begun::Bus(ready) => cancel::Dispatch::Bus(ready),
+        Begun::Answered(receipt) => {
+            let receipt = own_result(node, &to.to_string(), Ok(receipt))?;
+            return Ok(cancel::answered(receipt));
         }
     };
     // Zeroize and release plaintext JSON params before awaiting the potentially long order run.
     drop(params);
     // Keep the order and cancellation RPC futures off the stack of multi-step jobs.
-    let retry_budget = call_retry_window(state, node).await.map_err(db_err)?;
+    let retry_budget = retry_window(state, node, to);
     Box::pin(cancel::send_outcome(
         state,
         node,
@@ -1793,6 +1814,86 @@ async fn send_order_to(
         retry_budget,
     ))
     .await
+}
+
+/// An order whose transport is saved.
+enum Begun<'a> {
+    Nats,
+    /// Signed, and unfinished in the records from now on.
+    Bus(bus_orders::Ready<'a>),
+    /// It went over the bus before, and ended with this receipt.
+    Answered(orbit_proto::ActionResult),
+}
+
+/// Saves the transport of the order `id` for the node `to`, its identity and its name, and makes it ready if that is the bus. One
+/// transaction does both: an order that cannot be signed leaves the records as they were.
+///
+/// It boxes its future itself. That is a large one, and would otherwise be on the stack of every multi-step job, if only on its way
+/// into a box of the caller's.
+fn begin_order<'s, 'a: 's>(
+    state: &'a AppState,
+    (to, node): (NodeId, &'s str),
+    id: &'s str,
+    reached: Option<Transport>,
+    kind: &'s str,
+    params: &'s Value,
+    timeout: Duration,
+) -> BoxFuture<'s, Result<Begun<'a>, JobError>> {
+    Box::pin(async move {
+        let secrets = bus_orders::holds_secrets(kind, params);
+        let waiting = bus_orders::Waiting::begin(&state.bus_link, id, node);
+        let begun = in_transaction(async || {
+            // The time it may take begins when the database has its turn for it.
+            let expires_at = Utc::now() + timeout;
+            let begun = db::order_transports::pin_and_begin(
+                id, to, node, reached, kind, expires_at, secrets,
+            );
+            let begun = begun.await.map_err(db_err)?;
+            if begun.transport == Transport::Nats || begun.receipt.is_some() {
+                return Ok((begun, None));
+            }
+            bus_orders::fits(timeout)?;
+            let signed = bus_orders::sign(to, id.to_owned(), kind, params, expires_at).await?;
+            Ok((begun, Some(signed)))
+        })
+        .await;
+        match begun {
+            Ok((begun, Some(signed))) => Ok(Begun::Bus(waiting.sends(signed, begun.secrets))),
+            Ok((begun, None)) => {
+                waiting.dismiss();
+                Ok(match begun.receipt {
+                    Some(receipt) => Begun::Answered(bus_orders::answered(
+                        node,
+                        id,
+                        kind,
+                        begun.secrets,
+                        receipt,
+                    )),
+                    None => Begun::Nats,
+                })
+            }
+            Err(error) => {
+                waiting.dismiss();
+                Err(error)
+            }
+        }
+    })
+}
+
+/// Runs `work` in one database transaction. Any error rolls its writes back.
+async fn in_transaction<T>(work: impl AsyncFnOnce() -> Result<T, JobError>) -> Result<T, JobError> {
+    let mut refused = None;
+    let done = db::transaction(async |_| {
+        work().await.map_err(|error| {
+            refused = Some(error);
+            laravel::Error::msg("rolled back")
+        })
+    })
+    .await;
+    match refused {
+        Some(error) => Err(error),
+        None => Ok(done.map_err(db_err)?),
+    }
 }
 
 /// The transport an order is pinned to ([`db::order_transports`]), with what it needs there.
@@ -1868,33 +1969,45 @@ async fn choose(
     })
 }
 
-/// The way order `id` goes to `node`, saved before anything of it is sent. It never changes afterwards: when the node cannot be
-/// reached there, the order fails there.
-async fn route(state: &AppState, node: &str, id: &str, work: BusWork) -> Result<Route, JobError> {
+fn unsealed(node: &str) -> JobError {
+    JobError::from(format!(
+        "node {node} has no seal key yet: its agent sends one with its first heartbeat"
+    ))
+}
+
+/// What [`choose`] says for an order that was never sent, unless that needs a seal key and the node is not `sealed`.
+async fn propose(
+    state: &AppState,
+    node: &str,
+    sealed: bool,
+    work: BusWork,
+) -> Result<Option<Transport>, JobError> {
+    let chosen = choose(state, node, work).await?;
+    if !sealed && chosen != Some(Transport::Bus) {
+        // Nothing can be sent, so nothing is decided either. An order on the bus needs no key.
+        return Err(unsealed(node));
+    }
+    Ok(chosen)
+}
+
+/// The way order `id` goes to `node`, for whoever only asks about it. It is saved before anything is sent, and never changes
+/// afterwards: when the node cannot be reached there, the order fails there.
+async fn route(state: &AppState, node: &str, id: &str) -> Result<Route, JobError> {
     let Some(seal_key) = db::node_seal_key(node).await.map_err(db_err)? else {
         return Err(format!("node {node} not found").into());
-    };
-    let unsealed = || {
-        JobError::from(format!(
-            "node {node} has no seal key yet: its agent sends one with its first heartbeat"
-        ))
     };
     let pinned = db::order_transports::pinned(id, node).await;
     let pinned = match pinned.map_err(db_err)? {
         Some(pinned) => pinned,
         None => {
-            let chosen = choose(state, node, work).await?;
-            if seal_key.is_none() && chosen != Some(Transport::Bus) {
-                // Nothing can be sent, so nothing is decided either. An order on the bus needs no key.
-                return Err(unsealed());
-            }
+            let chosen = propose(state, node, seal_key.is_some(), BusWork::None).await?;
             let pinned = db::order_transports::pin(id, node, chosen).await;
             pinned.map_err(db_err)?
         }
     };
     match pinned {
         Transport::Nats => Ok(Route::Nats {
-            recipient: seal_key.ok_or_else(unsealed)?,
+            recipient: seal_key.ok_or_else(|| unsealed(node))?,
         }),
         Transport::Bus => Ok(Route::Bus),
     }
@@ -1930,7 +2043,7 @@ pub async fn cancel_order(
     wait: Duration,
     retry: Duration,
 ) -> Result<rpc::CancelOrderReply, String> {
-    let route = route(state, node, &order.id, BusWork::None).await;
+    let route = route(state, node, &order.id).await;
     match route.map_err(|error| error.to_string())? {
         Route::Nats { recipient } => {
             let wire = crate::node_wire::token(node).await;
@@ -1995,7 +2108,7 @@ pub async fn recall_order_journal(
             format_args!("order id {order_id} is not 1 to 100 letters, digits, '-' or '.'"),
         ));
     }
-    let recipient = match route(state, node, order_id, BusWork::None).await? {
+    let recipient = match route(state, node, order_id).await? {
         Route::Nats { recipient } => recipient,
         Route::Bus => {
             let retry = call_retry_window(state, node)

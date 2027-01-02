@@ -9,10 +9,26 @@ use orbit_proto::ActionResult;
 use uuid::Uuid;
 
 use super::{Result, sql};
+use crate::node_id::NodeId;
 use crate::presence::Transport;
 
 const NATS: &str = "nats";
 const BUS: &str = "bus";
+
+const fn saved_as(transport: Transport) -> &'static str {
+    match transport {
+        Transport::Nats => NATS,
+        Transport::Bus => BUS,
+    }
+}
+
+fn read_transport(saved: &str) -> Transport {
+    // The table takes no other text.
+    match saved {
+        BUS => Transport::Bus,
+        _ => Transport::Nats,
+    }
+}
 
 /// The Operation that the order `id` names (`<operation>.<kind>.<step>`). Any other id is made for one send and never sent
 /// again after a restart.
@@ -31,27 +47,90 @@ fn operation(id: &str) -> Option<Uuid> {
 /// # Errors
 /// The records cannot be read or written, or `node` is not in them. Nothing may be sent then.
 pub async fn pin(id: &str, node: &str, reached: Option<Transport>) -> Result<Transport> {
-    let reached = reached.map(|transport| match transport {
-        Transport::Nats => NATS,
-        Transport::Bus => BUS,
-    });
-    // One statement decides, so of two calls at once the second finds what the first one saved.
-    sql("INSERT INTO order_transports (order_id, node, transport) VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), CASE
+    // One statement decides, so of two calls at once the second finds what the first one saved. The update changes nothing: without
+    // one, a transport that was saved before would not come back.
+    let saved = sql("INSERT INTO order_transports (order_id, node, transport) VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), CASE
              WHEN ?3 IS NOT NULL AND NOT EXISTS (SELECT 1 FROM operations WHERE id = ?3 AND orders_pinned = 1)
              THEN 'nats'
              ELSE coalesce(?4,
                  (SELECT transport FROM order_transports WHERE node = (SELECT id FROM nodes WHERE name = ?2) ORDER BY rowid DESC LIMIT 1),
                  'nats')
              END)
-         ON CONFLICT (order_id, node) DO NOTHING")?
+         ON CONFLICT (order_id, node) DO UPDATE SET transport = order_transports.transport RETURNING transport")?
     .bind(id)
     .bind(node)
     .bind(operation(id).map(|id| id.to_string()))
-    .bind(reached)
-    .statement()
+    .bind(reached.map(saved_as))
+    .scalar::<String>()
     .await?;
     let missing = || laravel::Error::msg(format!("the transport of order {id} is not saved"));
-    pinned(id, node).await?.ok_or_else(missing)
+    saved.as_deref().map(read_transport).ok_or_else(missing)
+}
+
+/// What [`pin_and_begin`] saved, or found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinAndBegin {
+    pub transport: Transport,
+    /// On the bus, whether the order's parameters may be secret now, or may have been when it was sent before.
+    pub secrets: bool,
+    /// The order ended with it, and is not sent again.
+    pub receipt: Option<ActionResult>,
+}
+
+/// [`pin`] and, for an order on the bus, [`begin`], in one statement: what goes out next is either all in the records or not at all.
+/// An order on NATS, also one that was pinned there before, is only pinned. `node_name` must still be the name of the node
+/// `node_id`, as whoever settles the order finds it by that.
+///
+/// The caller runs it in the transaction in which it makes the order ready, so nothing stays of an order that cannot be sent.
+///
+/// # Errors
+/// The records cannot be read or written, the receipt is malformed, or no node `node_id` has that name. Nothing may be sent then.
+pub async fn pin_and_begin(
+    id: &str,
+    node_id: NodeId,
+    node_name: &str,
+    reached: Option<Transport>,
+    kind: &str,
+    until: DateTime<Utc>,
+    secrets: bool,
+) -> Result<PinAndBegin> {
+    // The transport in the records decides, and the one proposed now can be the other. So an update takes its values from the
+    // parameters, never from `excluded`, which has those for the proposed one.
+    let row = sql("WITH target AS (
+             SELECT n.id AS node, CASE
+                 WHEN ?4 IS NOT NULL AND NOT EXISTS (SELECT 1 FROM operations WHERE id = ?4 AND orders_pinned = 1)
+                 THEN 'nats'
+                 ELSE coalesce(?5, (SELECT t.transport FROM order_transports t WHERE t.node = n.id ORDER BY t.rowid DESC LIMIT 1), 'nats')
+                 END AS transport
+             FROM nodes n WHERE n.id = ?2 AND n.name = ?3)
+         INSERT INTO order_transports (order_id, node, transport, kind, unfinished_until, secrets)
+         SELECT ?1, node, transport, CASE transport WHEN 'bus' THEN ?6 END, CASE transport WHEN 'bus' THEN ?7 END,
+             CASE transport WHEN 'bus' THEN ?8 ELSE 0 END
+         FROM target WHERE true
+         ON CONFLICT (order_id, node) DO UPDATE SET
+             kind = CASE WHEN order_transports.transport = 'bus' AND order_transports.receipt IS NULL
+                 THEN ?6 ELSE order_transports.kind END,
+             unfinished_until = CASE WHEN order_transports.transport <> 'bus' THEN order_transports.unfinished_until
+                 WHEN order_transports.receipt IS NULL THEN max(coalesce(order_transports.unfinished_until, 0), ?7) END,
+             secrets = CASE order_transports.transport WHEN 'bus' THEN max(order_transports.secrets, ?8)
+                 ELSE order_transports.secrets END
+         RETURNING transport, secrets, receipt")?
+    .bind(id)
+    .bind(node_id.to_string())
+    .bind(node_name)
+    .bind(operation(id).map(|id| id.to_string()))
+    .bind(reached.map(saved_as))
+    .bind(kind)
+    .bind(until.timestamp())
+    .bind(secrets)
+    .select_one()
+    .await?
+    .ok_or_else(|| laravel::Error::msg(format!("node {node_name} not found")))?;
+    Ok(PinAndBegin {
+        transport: read_transport(&row.try_get::<String>(0)?),
+        secrets: row.try_get(1)?,
+        receipt: read_receipt(id, row.try_get(2)?)?,
+    })
 }
 
 /// The transport that [`pin`] saved for the order `id` of `node`; none when it was never sent.
@@ -64,11 +143,7 @@ pub async fn pinned(id: &str, node: &str) -> Result<Option<Transport>> {
         .bind(node)
         .scalar::<String>()
         .await?;
-    // The table takes no other text.
-    Ok(saved.map(|saved| match saved.as_str() {
-        BUS => Transport::Bus,
-        _ => Transport::Nats,
-    }))
+    Ok(saved.as_deref().map(read_transport))
 }
 
 /// How long an order on the bus counts as unfinished after its time was over, when its node never says what became of it. NATS
@@ -227,7 +302,7 @@ fn read_receipt(id: &str, receipt: Option<String>) -> Result<Option<ActionResult
 }
 
 /// Gives up waiting for the order `id` of `node`, unless it has its receipt, which it answers then. Otherwise [`store_receipt`] takes
-/// none any more, until the order is sent again ([`begin`]). One statement decides between the two.
+/// none any more, until the order is sent again ([`pin_and_begin`]). One statement decides between the two.
 ///
 /// # Errors
 /// The records cannot be written, or the receipt is malformed.
@@ -309,10 +384,7 @@ pub async fn open(operation: Uuid) -> Result<Vec<Open>> {
         Ok(Open {
             id: row.try_get(0)?,
             node: row.try_get(1)?,
-            transport: match row.try_get::<String>(2)?.as_str() {
-                BUS => Transport::Bus,
-                _ => Transport::Nats,
-            },
+            transport: read_transport(&row.try_get::<String>(2)?),
             kind: row.try_get(3)?,
             until: row.try_get(4)?,
         })
@@ -343,7 +415,7 @@ pub async fn may_have_reached(operation: Uuid, node: &str) -> Result<bool> {
 ///
 /// # Errors
 /// The records cannot be read.
-pub async fn open_on_nats(node: crate::node_id::NodeId) -> Result<bool> {
+pub async fn open_on_nats(node: NodeId) -> Result<bool> {
     let open = sql("SELECT EXISTS (SELECT 1 FROM order_transports t
              JOIN operations o ON o.id = substr(t.order_id, 1, instr(t.order_id, '.') - 1)
              WHERE t.node = ?1 AND t.transport = 'nats' AND o.status IN ('queued', 'running'))")?
@@ -756,5 +828,228 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(pin(&id, "n3", ON_NATS).await.unwrap(), Transport::Bus);
+    }
+
+    /// The whole row of the order `id`, with its place among the orders.
+    async fn row(id: &str) -> Option<String> {
+        sql(
+            "SELECT json_array(rowid, node, transport, kind, unfinished_until, secrets, receipt)
+             FROM order_transports WHERE order_id = ?1",
+        )
+        .unwrap()
+        .bind(id)
+        .scalar::<String>()
+        .await
+        .unwrap()
+    }
+
+    /// Transport, action, time and secrets of the order `id`.
+    async fn noted(id: &str) -> (String, Option<String>, Option<i64>, bool) {
+        let row = sql(
+            "SELECT transport, kind, unfinished_until, secrets FROM order_transports WHERE order_id = ?1",
+        );
+        let row = row.unwrap().bind(id).select_one().await.unwrap().unwrap();
+        (
+            row.try_get(0).unwrap(),
+            row.try_get(1).unwrap(),
+            row.try_get(2).unwrap(),
+            row.try_get(3).unwrap(),
+        )
+    }
+
+    async fn id_of(node: &str) -> NodeId {
+        db::node_ids::require(node).await.unwrap()
+    }
+
+    const fn went(transport: Transport, secrets: bool) -> PinAndBegin {
+        PinAndBegin {
+            transport,
+            secrets,
+            receipt: None,
+        }
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_new_order_is_pinned_and_on_the_bus_begun_at_once(_app: laravel::Application) {
+        node("n1").await;
+        let (n1, now) = (id_of("n1").await, Utc::now());
+        let at = now.timestamp();
+        let send = async |id: &str, reached| {
+            let begun = pin_and_begin(id, n1, "n1", reached, "ping", now, true).await;
+            (begun.unwrap(), noted(id).await)
+        };
+        let on_bus = (
+            went(Transport::Bus, true),
+            ("bus".to_owned(), Some("ping".to_owned()), Some(at), true),
+        );
+        let on_nats = (
+            went(Transport::Nats, false),
+            ("nats".to_owned(), None, None, false),
+        );
+        // Nobody reaches the node, and it never had an order. From then on it is where the last one went.
+        assert_eq!(send(&order().await, None).await, on_nats);
+        for (reached, expected) in [(ON_BUS, &on_bus), (ON_NATS, &on_nats), (ON_BUS, &on_bus)] {
+            for id in [order().await, format!("firewall-{}", Uuid::new_v4())] {
+                assert_eq!(&send(&id, reached).await, expected);
+            }
+            assert_eq!(&send(&order().await, None).await, expected);
+        }
+        // An Operation from a Hub that saved no transports, and one that the records do not have.
+        let old = order().await;
+        sql("UPDATE operations SET orders_pinned = 0 WHERE id = ?1")
+            .unwrap()
+            .bind(operation(&old).unwrap().to_string())
+            .statement()
+            .await
+            .unwrap();
+        let gone = operations::first_order_id(Uuid::new_v4(), "ping");
+        for id in [old, gone] {
+            for _ in 0..2 {
+                assert_eq!(send(&id, ON_BUS).await, on_nats);
+            }
+        }
+    }
+
+    /// The transport that is proposed for an order that has the other one changes nothing about what is saved of it.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_order_sent_again_keeps_its_transport_and_what_belongs_to_it(
+        _app: laravel::Application,
+    ) {
+        node("n1").await;
+        let (n1, now) = (id_of("n1").await, Utc::now());
+        let later = now + TimeDelta::hours(1);
+        let send = async |id: &str, reached, kind: &str, until, secrets| {
+            let begun = pin_and_begin(id, n1, "n1", reached, kind, until, secrets);
+            begun.await.unwrap()
+        };
+        let bus = |kind: &str, until: DateTime<Utc>, secrets| {
+            let until = Some(until.timestamp());
+            ("bus".to_owned(), Some(kind.to_owned()), until, secrets)
+        };
+        let rowid = async |id: &str| {
+            let rowid = sql("SELECT rowid FROM order_transports WHERE order_id = ?1");
+            let rowid = rowid.unwrap().bind(id).scalar::<i64>().await;
+            rowid.unwrap().unwrap()
+        };
+
+        // Only pinned so far, as `stops_its_own_bus` leaves it.
+        let id = order().await;
+        pin(&id, "n1", ON_BUS).await.unwrap();
+        pin(&order().await, "n1", ON_NATS).await.unwrap();
+        let place = rowid(&id).await;
+        for (reached, kind, until, secrets, expected) in [
+            (ON_NATS, "ping", now, false, bus("ping", now, false)),
+            (ON_NATS, "pong", later, true, bus("pong", later, true)),
+            // An earlier end and harmless parameters take nothing back.
+            (ON_NATS, "ping", now, false, bus("ping", later, true)),
+            (None, "ping", now, false, bus("ping", later, true)),
+            (ON_BUS, "ping", now, false, bus("ping", later, true)),
+        ] {
+            let begun = send(&id, reached, kind, until, secrets).await;
+            assert_eq!(begun, went(Transport::Bus, expected.3));
+            assert_eq!(noted(&id).await, expected);
+        }
+        ended(&id, "n1", None).await.unwrap();
+        assert_eq!(unfinished_on("n1", now).await.unwrap(), 0);
+        send(&id, ON_NATS, "ping", now, false).await;
+        assert_eq!(noted(&id).await, bus("ping", now, true), "begun once more");
+        assert_eq!(rowid(&id).await, place);
+
+        let id = order().await;
+        pin(&id, "n1", ON_NATS).await.unwrap();
+        let before = row(&id).await;
+        for reached in [ON_BUS, None, ON_NATS] {
+            let begun = send(&id, reached, "ping", now, true).await;
+            assert_eq!(begun, went(Transport::Nats, false));
+            assert_eq!(row(&id).await, before);
+        }
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_order_with_a_receipt_is_answered_and_not_begun_again(_app: laravel::Application) {
+        const REMOVE: &str = orbit_proto::action::NODE_REMOVE;
+        node("n1").await;
+        let (n1, now) = (id_of("n1").await, Utc::now());
+        let id = format!("removal-{}", Uuid::new_v4());
+        let send = async |reached, kind: &str, secrets| {
+            pin_and_begin(&id, n1, "n1", reached, kind, now, secrets).await
+        };
+        send(ON_BUS, REMOVE, false).await.unwrap();
+        let result = ActionResult::success(Uuid::nil(), json!({"unit": "orbit-agent"}));
+        let stored = store_receipt(&id, "n1", REMOVE, &result).await;
+        assert!(stored.unwrap());
+        let before = row(&id).await;
+        for reached in [ON_BUS, ON_NATS, None] {
+            let begun = send(reached, "ping", false).await.unwrap();
+            assert_eq!(begun.receipt.as_ref(), Some(&result));
+            assert_eq!((begun.transport, begun.secrets), (Transport::Bus, false));
+            assert_eq!(row(&id).await, before);
+        }
+        assert!(send(ON_BUS, "ping", true).await.unwrap().secrets);
+        let ended = ("bus".to_owned(), Some(REMOVE.to_owned()), None, true);
+        assert_eq!(noted(&id).await, ended);
+
+        sql("UPDATE order_transports SET receipt = '\"synthetic-hunter2\"'")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        let error = send(ON_BUS, REMOVE, false).await.unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("synthetic-hunter2"));
+    }
+
+    /// Whoever settles an order finds it by the node's name, so the name must still be that node's as the order begins.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_order_for_a_node_that_was_renamed_meanwhile_is_not_saved(
+        _app: laravel::Application,
+    ) {
+        node("n1").await;
+        let (n1, now) = (id_of("n1").await, Utc::now());
+        let id = order().await;
+        let send =
+            async |to, name: &str| pin_and_begin(&id, to, name, ON_BUS, "ping", now, false).await;
+        db::transaction(async |_| db::node_settings::rename(n1, "n3").await)
+            .await
+            .unwrap();
+        for next in [false, true] {
+            if next {
+                node("n1").await;
+            }
+            let error = send(n1, "n1").await.unwrap_err();
+            assert!(error.to_string().contains("node n1 not found"), "{error}");
+            assert_eq!(row(&id).await, None);
+        }
+        send(n1, "n3").await.unwrap();
+        assert_eq!(unfinished_on("n3", now).await.unwrap(), 1);
+        assert!(send(n1, "n1").await.is_err(), "also one that is saved");
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn pinning_again_is_one_statement_that_changes_nothing(_app: laravel::Application) {
+        node("n1").await;
+        let id = order().await;
+        begin_on_bus(&id).await;
+        pin(&order().await, "n1", ON_NATS).await.unwrap();
+        let before = row(&id).await;
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&count);
+        laravel::db::listen(move |_| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        for reached in [ON_NATS, None, ON_BUS] {
+            assert_eq!(pin(&id, "n1", reached).await.unwrap(), Transport::Bus);
+        }
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(row(&id).await, before);
+        // The newest order still says where the node is.
+        assert_eq!(
+            pin(&order().await, "n1", None).await.unwrap(),
+            Transport::Nats
+        );
+    }
+
+    async fn begin_on_bus(id: &str) {
+        pin(id, "n1", ON_BUS).await.unwrap();
+        begin(id, "n1", "ping", Utc::now(), true).await.unwrap();
     }
 }

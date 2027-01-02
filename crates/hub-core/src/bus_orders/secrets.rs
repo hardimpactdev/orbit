@@ -33,7 +33,7 @@ fn is_name(key: &str) -> bool {
 }
 
 /// Whether the `params` of an order of `kind` may hold a secret: any text that is not under the key of a name, or anything at all under one that says so.
-pub(super) fn holds_secrets(kind: &str, params: &Value) -> bool {
+pub(crate) fn holds_secrets(kind: &str, params: &Value) -> bool {
     !PUBLIC.contains(&kind) && holds(params, false, false)
 }
 
