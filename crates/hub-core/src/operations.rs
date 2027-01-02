@@ -922,14 +922,14 @@ pub async fn hold_node(state: &AppState, id: Uuid, kind: &str, node: &str) -> Re
 
 /// Spawns the job of an Operation [`record`] stored, holding `guard` (a lock claim, a host lock) until the
 /// Operation's outcome is stored. Another request that waits on the guard then reads the settled Operation,
-/// never the running one.
+/// never the running one. Its claims are released with the commit of that outcome ([`OperationGuard`]).
 pub fn run_held<G, Fut>(
     state: &AppState,
     op: Operation,
     guard: G,
     job: impl FnOnce(AppState) -> Fut,
 ) where
-    G: Send + 'static,
+    G: OperationGuard,
     Fut: Future<Output = JobResult> + Send + 'static,
 {
     drop(spawn(state, op, job(state.clone()), guard, true));
@@ -939,12 +939,12 @@ pub fn run_held<G, Fut>(
 /// ([`run_held`]).
 pub struct Resumed {
     job: Job,
-    guard: Box<dyn std::any::Any + Send>,
+    guard: Box<dyn OperationGuard>,
     claim: bool,
 }
 
 impl Resumed {
-    pub fn held<G: Send + 'static>(guard: G, job: Job) -> Self {
+    pub fn held<G: OperationGuard>(guard: G, job: Job) -> Self {
         Self {
             job,
             guard: Box::new(guard),
@@ -988,60 +988,102 @@ pub async fn run_held_and_wait<G, Fut>(
     job: impl FnOnce(AppState) -> Fut,
 ) -> Result<Operation, tokio::task::JoinError>
 where
-    G: Send + 'static,
+    G: OperationGuard,
     Fut: Future<Output = JobResult> + Send + 'static,
 {
     spawn(state, op, job(state.clone()), guard, true).await
 }
 
-/// Transfers a [`crate::locks::Claim`] (or [`orbit_extension::HostLock`] wrapping one) into
-/// Operation `op_id`'s hold set so `db::finish_operation`'s `after_commit` hook releases it
-/// atomically alongside the terminal Operation status. Any non-claim guard stays alive on the
-/// spawned task until `finish` returns.
-fn adopt_operation_guard<G: std::any::Any + Send + 'static>(
-    locks: &crate::locks::Locks,
-    op_id: Uuid,
-    guard: G,
-) -> Box<dyn Send> {
-    let mut boxed: Box<dyn std::any::Any + Send> = Box::new(guard);
-    boxed = match boxed.downcast::<Box<dyn std::any::Any + Send>>() {
-        Ok(inner) => *inner,
-        Err(other) => other,
-    };
-    boxed = match boxed.downcast::<crate::locks::Claim>() {
-        Ok(claim) => {
-            locks.attach_claim_to_operation(op_id, *claim);
-            return Box::new(());
+/// What a held Operation keeps until its outcome is stored ([`run_held`]).
+///
+/// Every [`crate::locks::Claim`] in it moves into the Operation's hold set, so `db::finish_operation`'s `after_commit`
+/// hook releases it together with the terminal status. Everything else stays on the spawned task until `finish`
+/// returned.
+///
+/// There is deliberately no blanket implementation: a guard of a new shape compiles only once its type says which of its
+/// parts are claims. Implement it for a guard without claims by returning `self`. A guard with claims hands each of them
+/// to its own `adopt`.
+pub trait OperationGuard: Send + 'static {
+    /// Attaches every claim in this guard to Operation `op_id` and returns what the task still has to keep.
+    fn adopt(self: Box<Self>, locks: &crate::locks::Locks, op_id: Uuid) -> Box<dyn Send>;
+}
+
+impl OperationGuard for () {
+    fn adopt(self: Box<Self>, _: &crate::locks::Locks, _: Uuid) -> Box<dyn Send> {
+        self
+    }
+}
+
+impl OperationGuard for crate::locks::Claim {
+    fn adopt(self: Box<Self>, locks: &crate::locks::Locks, op_id: Uuid) -> Box<dyn Send> {
+        locks.attach_claim_to_operation(op_id, *self);
+        Box::new(())
+    }
+}
+
+/// Keeps its [`Drop`] for after the stored outcome: the timer must look only once another node can answer.
+impl OperationGuard for db::certificates::Follow {
+    fn adopt(self: Box<Self>, _: &crate::locks::Locks, _: Uuid) -> Box<dyn Send> {
+        self
+    }
+}
+
+/// An extension cannot name a claim, so its lock hides what it holds: one claim ([`orbit_extension::Host::lock`]), or the
+/// locks of a group.
+impl OperationGuard for orbit_extension::HostLock {
+    fn adopt(self: Box<Self>, locks: &crate::locks::Locks, op_id: Uuid) -> Box<dyn Send> {
+        let lock = match self.into_inner::<crate::locks::Claim>() {
+            Ok(claim) => return Box::new(claim).adopt(locks, op_id),
+            Err(lock) => lock,
+        };
+        match lock.into_inner::<Vec<Self>>() {
+            Ok(group) => Box::new(group).adopt(locks, op_id),
+            Err(lock) => Box::new(lock),
         }
-        Err(other) => other,
-    };
-    boxed = match boxed.downcast::<Option<crate::locks::Claim>>() {
-        Ok(claim) => {
-            if let Some(claim) = *claim {
-                locks.attach_claim_to_operation(op_id, claim);
-            }
-            return Box::new(());
-        }
-        Err(other) => other,
-    };
-    boxed = match boxed.downcast::<(crate::locks::Claim, crate::locks::Claim)>() {
-        Ok(claims) => {
-            let (first, second) = *claims;
-            locks.attach_claim_to_operation(op_id, first);
-            locks.attach_claim_to_operation(op_id, second);
-            return Box::new(());
-        }
-        Err(other) => other,
-    };
-    match boxed.downcast::<orbit_extension::HostLock>() {
-        Ok(host_lock) => match host_lock.into_inner::<crate::locks::Claim>() {
-            Ok(claim) => {
-                locks.attach_claim_to_operation(op_id, claim);
-                Box::new(())
-            }
-            Err(other_host_lock) => Box::new(other_host_lock),
-        },
-        Err(other) => other,
+    }
+}
+
+/// The guard of a [`Resumed`] job.
+impl OperationGuard for Box<dyn OperationGuard> {
+    fn adopt(self: Box<Self>, locks: &crate::locks::Locks, op_id: Uuid) -> Box<dyn Send> {
+        (*self).adopt(locks, op_id)
+    }
+}
+
+impl<G: OperationGuard> OperationGuard for Option<G> {
+    fn adopt(self: Box<Self>, locks: &crate::locks::Locks, op_id: Uuid) -> Box<dyn Send> {
+        Box::new(self.map(|guard| Box::new(guard).adopt(locks, op_id)))
+    }
+}
+
+impl<G: OperationGuard> OperationGuard for Vec<G> {
+    fn adopt(self: Box<Self>, locks: &crate::locks::Locks, op_id: Uuid) -> Box<dyn Send> {
+        let kept: Vec<_> = self
+            .into_iter()
+            .map(|guard| Box::new(guard).adopt(locks, op_id))
+            .collect();
+        Box::new(kept)
+    }
+}
+
+impl<A: OperationGuard, B: OperationGuard> OperationGuard for (A, B) {
+    fn adopt(self: Box<Self>, locks: &crate::locks::Locks, op_id: Uuid) -> Box<dyn Send> {
+        let (a, b) = *self;
+        Box::new((
+            Box::new(a).adopt(locks, op_id),
+            Box::new(b).adopt(locks, op_id),
+        ))
+    }
+}
+
+impl<A: OperationGuard, B: OperationGuard, C: OperationGuard> OperationGuard for (A, B, C) {
+    fn adopt(self: Box<Self>, locks: &crate::locks::Locks, op_id: Uuid) -> Box<dyn Send> {
+        let (a, b, c) = *self;
+        Box::new((
+            Box::new(a).adopt(locks, op_id),
+            Box::new(b).adopt(locks, op_id),
+            Box::new(c).adopt(locks, op_id),
+        ))
     }
 }
 
@@ -1055,7 +1097,7 @@ pub fn run_local(
 ) {
     let id = op.id;
     let locks = state.locks.clone();
-    let guard = adopt_operation_guard(&locks, id, lock);
+    let guard = Box::new(lock).adopt(&locks, id);
     let settle_release = state.hooks.settle_release;
     laravel::task::spawn(async move {
         let _op_lock = OperationLockGuard { locks, id };
@@ -1073,7 +1115,7 @@ pub fn run_internal(
 ) {
     let id = op.id;
     let locks = state.locks.clone();
-    let guard = adopt_operation_guard(&locks, id, lock);
+    let guard = Box::new(lock).adopt(&locks, id);
     let settle_release = state.hooks.settle_release;
     spawn_job(state, id, async move {
         let _op_lock = OperationLockGuard { locks, id };
@@ -1100,12 +1142,12 @@ fn spawn(
     state: &AppState,
     mut op: Operation,
     job: impl Future<Output = JobResult> + Send + 'static,
-    guard: impl Send + 'static,
+    guard: impl OperationGuard,
     claim: bool,
 ) -> tokio::task::JoinHandle<Operation> {
     let id = op.id;
     let locks = state.locks.clone();
-    let guard = adopt_operation_guard(&locks, id, guard);
+    let guard = Box::new(guard).adopt(&locks, id);
     let settle_release = state.hooks.settle_release;
     spawn_job(state, id, async move {
         // Dropped when this block ends, after `finish` stored the outcome.
@@ -2610,6 +2652,12 @@ mod run_held_tests {
 
         pub struct Guard;
 
+        impl super::OperationGuard for Guard {
+            fn adopt(self: Box<Self>, _: &crate::locks::Locks, _: uuid::Uuid) -> Box<dyn Send> {
+                self
+            }
+        }
+
         impl Drop for Guard {
             fn drop(&mut self) {
                 GUARD_DROPPED.store(true, Ordering::SeqCst);
@@ -2644,6 +2692,11 @@ mod run_held_tests {
         let op = record("n1", kinds::HUB_RELEASE, json!({})).await.unwrap();
         let (done, finished) = tokio::sync::oneshot::channel::<()>();
         struct Signal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl OperationGuard for Signal {
+            fn adopt(self: Box<Self>, _: &crate::locks::Locks, _: Uuid) -> Box<dyn Send> {
+                self
+            }
+        }
         impl Drop for Signal {
             fn drop(&mut self) {
                 let _ = self.0.take().map(|done| done.send(()));
@@ -2659,6 +2712,157 @@ mod run_held_tests {
             order::STORED_WHILE_HELD.load(Ordering::SeqCst),
             "the guard was released before the outcome was stored"
         );
+    }
+
+    mod settled {
+        use std::sync::Mutex;
+
+        use super::{Key, OperationGuard, ResourceKind};
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub enum Event {
+            /// The outcome was stored, and whether each of [`keys`] could be claimed right then.
+            Stored([bool; 2]),
+            GuardDropped,
+        }
+
+        pub static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+
+        pub fn keys() -> [Key; 2] {
+            [
+                Key::new(ResourceKind::Cluster, "settled"),
+                Key::new(ResourceKind::Extension("settled"), "member"),
+            ]
+        }
+
+        /// A guard without a claim, which tells when it is dropped.
+        pub struct Guard;
+
+        impl OperationGuard for Guard {
+            fn adopt(self: Box<Self>, _: &crate::locks::Locks, _: uuid::Uuid) -> Box<dyn Send> {
+                self
+            }
+        }
+
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                EVENTS.lock().unwrap().push(Event::GuardDropped);
+            }
+        }
+
+        /// Stores the outcome as every Operation does, and looks at the keys before the task can drop anything.
+        pub fn store<'a>(
+            op: &'a mut crate::db::Operation,
+            outcome: super::JobResult,
+        ) -> futures::future::BoxFuture<'a, crate::db::Result<()>> {
+            Box::pin(async move {
+                super::conclude(op, outcome);
+                crate::db::finish_operation(op).await?;
+                let state = laravel::container::resolve::<crate::AppState>().await?;
+                let free = keys().map(|key| state.locks.try_claim([key]).is_ok());
+                EVENTS.lock().unwrap().push(Event::Stored(free));
+                Ok(())
+            })
+        }
+    }
+
+    fn look_at_the_keys_once_stored() -> laravel::Application {
+        crate::testing::testing_with(|state| state.hooks.settle_release = Some(settled::store))
+    }
+
+    /// Every claim inside a compound guard is free once the outcome is stored, however the Operation ends and whichever
+    /// way the guard came in. The rest of the guard is dropped only after that.
+    #[laravel::test(app = look_at_the_keys_once_stored)]
+    async fn the_claims_of_a_compound_guard_are_free_once_the_outcome_is_stored(
+        app: laravel::Application,
+    ) {
+        use settled::{EVENTS, Event, Guard, keys};
+
+        #[derive(Clone, Copy, Debug)]
+        enum By {
+            Held,
+            HeldAndWait,
+            Resumed,
+            HostLocks,
+        }
+        let s = crate::api::tests::state(&app).await;
+        crate::db::insert_node("n1", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        for (by, end) in [
+            (By::Held, Status::Succeeded),
+            (By::Held, Status::Failed),
+            (By::Held, Status::Cancelled),
+            (By::HeldAndWait, Status::Succeeded),
+            (By::Resumed, Status::Succeeded),
+            (By::HostLocks, Status::Succeeded),
+        ] {
+            EVENTS.lock().unwrap().clear();
+            let op = record("n1", kinds::HUB_RELEASE, json!({})).await.unwrap();
+            let id = op.id;
+            let [cluster, member] = keys().map(|key| s.locks.try_claim([key]).unwrap());
+            let (go, wait) = tokio::sync::oneshot::channel::<()>();
+            let job = async move {
+                cancel::wait(async {
+                    wait.await.unwrap();
+                    Ok::<(), JobError>(())
+                })
+                .await?;
+                match end {
+                    Status::Failed => Err(JobError::from("the job failed".to_owned())),
+                    _ => Ok(json!({})),
+                }
+            };
+            let certificates = db::certificates::changes();
+            // What a Cluster change holds, beside a guard that tells when it goes.
+            let follow = db::certificates::Follow;
+            let mut waiting = None;
+            match by {
+                By::Held => run_held(&s, op, ((cluster, member, follow), Guard), |_| job),
+                By::HeldAndWait => {
+                    let s = s.clone();
+                    waiting = Some(laravel::task::spawn(async move {
+                        let guard = (Some(cluster), (member, follow), Guard);
+                        run_held_and_wait(&s, op, guard, |_| job).await.unwrap()
+                    }));
+                    tokio::task::yield_now().await;
+                }
+                By::Resumed => {
+                    let guard = ((cluster, member, follow), Guard);
+                    let resumed = Resumed::held(guard, Box::pin(job));
+                    drop(spawn(&s, op, resumed.job, resumed.guard, resumed.claim));
+                }
+                By::HostLocks => {
+                    let group = vec![
+                        orbit_extension::HostLock::new(cluster),
+                        orbit_extension::HostLock::new(member),
+                    ];
+                    let guard = (orbit_extension::HostLock::new(group), follow, Guard);
+                    run_held(&s, op, guard, |_| job);
+                }
+            }
+            for key in keys() {
+                assert!(s.locks.try_claim([key]).is_err(), "{by:?} {end:?}");
+            }
+            assert_eq!(*EVENTS.lock().unwrap(), [], "{by:?} {end:?}");
+            if end == Status::Cancelled {
+                assert!(s.operation_runs.request(id));
+            } else {
+                go.send(()).unwrap();
+            }
+            if let Some(waiting) = waiting {
+                assert_eq!(waiting.await.unwrap().status, end);
+            }
+            s.operation_runs.wait_for_exit(id).await;
+            assert_eq!(
+                *EVENTS.lock().unwrap(),
+                [Event::Stored([true, true]), Event::GuardDropped],
+                "{by:?} {end:?}"
+            );
+            assert!(certificates.has_changed().unwrap(), "{by:?} {end:?}");
+            let stored = crate::db::get_operation(id).await.unwrap().unwrap();
+            assert_eq!(stored.status, end, "{stored:?}");
+        }
     }
 
     /// A resumed job holds its guard the same way.
