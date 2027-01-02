@@ -802,6 +802,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_refused_or_unreachable_release_leaves_the_local_build_and_a_bad_one_is_an_error() {
+        for error in [
+            crate::github::release::DOWNLOAD_REFUSED,
+            GitHubError::Unavailable,
+        ] {
+            assert_eq!(release_or_local::<()>(Err(error)), Ok(None));
+        }
+        let bad = GitHubError::Invalid("release asset checksum");
+        assert_eq!(release_or_local::<()>(Err(bad)), Err(bad.to_string()));
+    }
+
     fn testing() -> Application {
         crate::app::testing_builder(|_| {})
             .with_config(|config, _| {

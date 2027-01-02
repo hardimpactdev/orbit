@@ -310,6 +310,34 @@ async fn a_transient_mint_failure_keeps_other_grants_and_allows_retry() {
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn the_read_cache_tells_a_reused_token_from_a_minted_one() {
+    use laravel::http::client;
+    use orbit_hub_test_support::github::store_app;
+    use read_cache::{Permission, ReadCache, TokenOrigin};
+
+    store_app(TEST_KEY).await;
+    let cache = ReadCache::default();
+    let repo = Repository::parse("a/shop").unwrap();
+    let http = client::fake()
+        .with("*/installation", json!({"id": 5}))
+        .with("*/access_tokens", mint(json!({"contents": "read"}), 3500))
+        .prevent_stray_requests();
+    for forgotten in [false, true] {
+        if forgotten {
+            cache.forget(&repo);
+        }
+        for expected in [TokenOrigin::Minted, TokenOrigin::Cached] {
+            let (_, origin) = cache
+                .token_with_origin(DEFAULT_API, &repo, Permission::Contents)
+                .await
+                .unwrap();
+            assert_eq!(origin, expected);
+        }
+    }
+    http.assert_sent_count(4);
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn newly_signed_app_jwts_observe_the_same_mint_backoff() {
     use laravel::http::client;
     let http = client::fake()

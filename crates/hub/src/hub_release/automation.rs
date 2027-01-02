@@ -2833,6 +2833,158 @@ mod tests {
         assert!(download_retry().await.unwrap().is_none());
     }
 
+    /// Admits a release of [`GREEN`], settles it with what `release` gives and answers the code it paused with.
+    async fn paused_by(
+        release: impl AsyncFnOnce(&Record) -> super::super::ResultRecord,
+    ) -> Option<String> {
+        change(Change::Resume).await.unwrap();
+        assert!(state().await.unwrap().pause.is_none());
+        let (mut op, record) = db::transaction(async |_| {
+            records::admit(
+                SERVING_NODE,
+                Admission {
+                    commit: GREEN,
+                    trigger: Trigger::Auto,
+                    previous: CURRENT,
+                    restore_from: None,
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        let result = release(&record).await;
+        super::super::finish_hub_release(&mut op, Ok(json!(result)))
+            .await
+            .unwrap();
+        let pause = state().await.unwrap().pause.unwrap();
+        assert_eq!(pause.reason, PauseReason::ReleaseFailed);
+        assert_eq!(pause.record, Some(record.id));
+        pause.error_code
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_failed_release_after_its_download_pauses_with_its_own_code() {
+        use super::super::ResultRecord;
+        record_serving().await;
+        for (outcome, code) in [
+            (Outcome::Failed, "hub.release_journal_invalid"),
+            (Outcome::Failed, "hub.release_swap_failed"),
+            (Outcome::Failed, "hub.release_rollback_failed"),
+            (Outcome::SwitchedBack, "hub.release_switched_back"),
+        ] {
+            let paused = paused_by(async |_| {
+                ResultRecord::error(outcome, code, "test".into(), Some("/test/backup".into()))
+            });
+            assert_eq!(paused.await.as_deref(), Some(code));
+        }
+    }
+
+    /// The release job itself, with GitHub answering: what is wrong with the build pauses, and the log says where the
+    /// download failed without the token, the storage's signed URL or an answer's body.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_bad_hub_download_pauses_and_logs_its_stage_without_secrets() {
+        use laravel::http::client;
+        use orbit_hub_test_support::github::{TEST_KEY, store_app};
+        use std::sync::{Arc, Mutex};
+        use tracing::instrument::WithSubscriber as _;
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        record_serving().await;
+        store_app(TEST_KEY).await;
+        let releases = tempfile::tempdir().unwrap();
+        let mut service = (*super::super::service().await.unwrap()).clone();
+        service.settings = service.settings.with_releases_in(releases.path());
+        service.settings.retain_release(CURRENT, b"hub");
+
+        let name = format!("orbit-hub-{GREEN}-linux-x86_64");
+        let listing = json!([
+            {"id": 1, "name": name, "size": 3, "state": "uploaded"},
+            {"id": 2, "name": format!("{name}.sha256"), "size": 140, "state": "uploaded"},
+        ]);
+        let checksum = format!("{}  {name}\n", "0".repeat(64));
+        let signed = || {
+            client::response().status(302).header(
+                "location",
+                "https://127.0.0.1:1/hub?sig=synthetic-signature",
+            )
+        };
+        let refused = || client::response().status(403).body("raw-github-body");
+        for (listing, binary, logged) in [
+            (json!([]), client::sequence(), &[][..]),
+            (
+                json!({"message": "raw-github-body"}),
+                client::sequence(),
+                &["asset listing: malformed answer"],
+            ),
+            (
+                listing.clone(),
+                client::sequence().push("abc"),
+                &["invalid release asset checksum"],
+            ),
+            // The storage is out of reach once. The next attempt meets a refusal, with a token this release minted.
+            (
+                listing,
+                client::sequence().push(signed()).push(refused()),
+                &[
+                    "asset storage: no complete answer",
+                    "asset download: HTTP 403",
+                ],
+            ),
+        ] {
+            crate::github::read_cache::resolve().await.unwrap().clear();
+            let _http = client::fake()
+                .with("*/installation", json!({"id": 5}))
+                .with(
+                    "*/access_tokens",
+                    json!({
+                        "token": "synthetic-token", "permissions": {"contents": "read"},
+                        "expires_at": (Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339(),
+                    }),
+                )
+                .with("*/releases/tags/builds-main", json!({"id": 1}))
+                .with("*/releases/1/assets?*", listing)
+                .with("*/releases/assets/2", checksum.clone())
+                .with("*/releases/assets/1", binary)
+                .prevent_stray_requests();
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let paused = paused_by(async |record| {
+                let result = super::super::release(&service, "https://api.github.com", record)
+                    .with_subscriber(subscriber)
+                    .await;
+                assert!(!format!("{result:?}").contains("synthetic"));
+                assert!(!format!("{result:?}").contains("raw-github-body"));
+                result
+            })
+            .await;
+            assert_eq!(paused.as_deref(), Some("hub.release_prepare_failed"));
+            let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            for line in logged {
+                assert!(log.contains(line), "{line} in {log}");
+            }
+            for secret in ["synthetic-token", "synthetic-signature", "raw-github-body"] {
+                assert!(!log.contains(secret), "{secret} in {log}");
+            }
+        }
+    }
+
     #[laravel::test(app = crate::app::testing)]
     async fn transient_github_unavailable_returns_source_unavailable_and_backs_off_in_webhook_mode(
         app: Application,

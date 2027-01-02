@@ -227,11 +227,15 @@ async fn token(settings: &Settings, api: &str, permission: Permission) -> Result
         .await
 }
 
+/// Whether GitHub turned the token itself down. It also says "too many requests" with 403.
+fn token_rejected(status: StatusCode, rate_limited: bool) -> bool {
+    matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) && !rate_limited
+}
+
 /// Evicts cached read credentials for `repository` when GitHub rejects a cached token
 /// (non-rate-limited 401/403), while keeping rate-limited tokens and backoff state intact.
 async fn evict_if_rejected(repository: &Repository, status: StatusCode, rate_limited: bool) {
-    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-        && !rate_limited
+    if token_rejected(status, rate_limited)
         && let Ok(cache) = read_cache::resolve().await
     {
         cache.forget(repository);
@@ -277,7 +281,7 @@ impl<'a> Source<'a> {
     ) -> Result<Inspection> {
         let builds = assets::Builds::open(self.settings, self.api, self.token.clone())
             .await
-            .map_err(assets::lookup_error)?;
+            .map_err(assets::Failure::lookup)?;
         newest_green(
             |start| async move { self.commits(&start).await },
             deployed,

@@ -94,6 +94,21 @@ impl Permission {
     }
 }
 
+/// Whether a token was minted for this request or reused from an earlier one, which GitHub may have revoked since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenOrigin {
+    Cached,
+    Minted,
+}
+
+/// A scoped token with the installation it belongs to.
+struct EntryToken {
+    secret: String,
+    origin: TokenOrigin,
+    installation_id: i64,
+    app_slug: Option<String>,
+}
+
 struct Installation {
     app_id: i64,
     id: i64,
@@ -125,21 +140,22 @@ impl Installation {
         &mut self,
         permission: Permission,
         mint: impl FnOnce(BTreeMap<String, String>) -> F,
-    ) -> std::result::Result<String, E> {
+    ) -> std::result::Result<(String, TokenOrigin), E> {
         if self.refused.contains(&permission) {
             return Err(GitHubError::NotInstalled.into());
         }
-        let token = match self.tokens.get(&permission) {
-            Some(token) if token.usable(Instant::now(), Utc::now()) => token,
+        let (token, origin) = match self.tokens.get(&permission) {
+            Some(token) if token.usable(Instant::now(), Utc::now()) => (token, TokenOrigin::Cached),
             _ => {
                 let token = CachedToken::new(mint(permission.grant()).await?)?;
-                self.tokens.entry(permission).insert_entry(token).into_mut()
+                let token = self.tokens.entry(permission).insert_entry(token).into_mut();
+                (&*token, TokenOrigin::Minted)
             }
         };
         orbit_github_api::GitHubApi::resolve_current()
             .await
             .bind_token_installation(token.secret(), self.id);
-        Ok(token.secret().to_owned())
+        Ok((token.secret().to_owned(), origin))
     }
 }
 
@@ -172,7 +188,19 @@ impl ReadCache {
     ) -> std::result::Result<(String, i64), TokenError> {
         self.entry_token(api, repository, permission)
             .await
-            .map(|(token, id, _)| (token, id))
+            .map(|token| (token.secret, token.installation_id))
+    }
+
+    /// Gets a scoped token and whether it was minted just now, for a caller that replaces a cached token GitHub rejects.
+    pub async fn token_with_origin(
+        &self,
+        api: &str,
+        repository: &Repository,
+        permission: Permission,
+    ) -> std::result::Result<(String, TokenOrigin), TokenError> {
+        self.entry_token(api, repository, permission)
+            .await
+            .map(|token| (token.secret, token.origin))
     }
 
     /// Tasks merge driver's token with the App's slug. Both are reused while the installation's entry lasts, so
@@ -182,10 +210,13 @@ impl ReadCache {
         api: &str,
         repository: &Repository,
     ) -> Result<(String, String)> {
-        let (token, _, slug) = self
+        let token = self
             .entry_token(api, repository, Permission::MergeQueue)
             .await?;
-        Ok((token, slug.ok_or(GitHubError::Unavailable)?))
+        Ok((
+            token.secret,
+            token.app_slug.ok_or(GitHubError::Unavailable)?,
+        ))
     }
 
     /// Resolves the repository for Actions reads that mint by repository ID.
@@ -222,7 +253,7 @@ impl ReadCache {
         api: &str,
         repository: &Repository,
         permission: Permission,
-    ) -> std::result::Result<(String, i64, Option<String>), TokenError> {
+    ) -> std::result::Result<EntryToken, TokenError> {
         let slot = self.slot(key(repository));
         let mut entry = slot.lock().await;
         let (installation, credentials) = Self::installation(&mut entry, api, repository).await?;
@@ -234,7 +265,12 @@ impl ReadCache {
             })
             .await;
         match result {
-            Ok(token) => Ok((token, id, installation.app_slug.clone())),
+            Ok((secret, origin)) => Ok(EntryToken {
+                secret,
+                origin,
+                installation_id: id,
+                app_slug: installation.app_slug.clone(),
+            }),
             Err(error) => {
                 match error {
                     TokenError::Failed(GitHubError::NotInstalled) => {
@@ -284,7 +320,7 @@ impl ReadCache {
             Err(ReadError::NotAuthorized(_)) => *entry = None,
             _ => {}
         }
-        result
+        result.map(|(token, _)| token)
     }
 
     /// Drops the tokens of one repository of an installation, by ID, after GitHub refused one.
