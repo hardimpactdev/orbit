@@ -46,9 +46,9 @@ const HOST_CONN_TIMEOUT: Duration = Duration::from_secs(10);
 const HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most a Conn Server answer may hold. Its descriptor, session and client list are small JSON documents.
 const HOST_BODY_LIMIT: usize = 1024 * 1024;
-/// The built-in labels of the admin session an Agent issues for the Hub: today's, and the one before the rename, which an
-/// Agent that has not updated yet still issues. A new registration ends the earlier sessions under either.
-const REGISTRATION_LABELS: [&str; 2] = ["Orbit Hub", "Orbit Gateway"];
+/// The built-in label of the admin session an Agent issues for the Hub. A new registration ends the earlier sessions
+/// under it.
+const REGISTRATION_LABEL: &str = "Orbit Hub";
 /// Names the label of a deployment that registers under its own.
 const HUB_LABEL_VAR: &str = "ORBIT_HUB_LABEL";
 /// The subject Conn Server gives a session its CLI issues without `--subject`, as an Orbit Agent issues the Hub's
@@ -224,12 +224,12 @@ pub(crate) fn hub_label() -> Option<String> {
 }
 
 /// Whether a listed session is an earlier registration of the Hub, not the one that asks: a CLI session under the
-/// `configured` label or a built-in one.
+/// `configured` label or the built-in one.
 fn is_prior_registration(entry: &Value, configured: Option<&str>) -> bool {
     entry["current"].as_bool() != Some(true)
         && entry["subject"].as_str() == Some(SUBJECT_CLI_SESSION)
         && entry["client"]["label"].as_str().is_some_and(|label| {
-            REGISTRATION_LABELS.contains(&label) || (!label.is_empty() && configured == Some(label))
+            label == REGISTRATION_LABEL || (!label.is_empty() && configured == Some(label))
         })
 }
 
@@ -1213,15 +1213,15 @@ mod tests {
     }
 
     #[test]
-    fn earlier_registrations_count_under_the_configured_and_built_in_labels() {
+    fn earlier_registrations_count_under_the_configured_and_the_built_in_label() {
         for configured in [None, Some("Fleet Hub")] {
             let counts = |label: &str, subject: &str, current: bool| {
                 let entry =
                     json!({"subject": subject, "current": current, "client": {"label": label}});
                 is_prior_registration(&entry, configured)
             };
-            for other in ["Orbit Gateway", "Orbit Hub", "Fleet Hub", "Phone", ""] {
-                let expected = other.starts_with("Orbit ") || configured == Some(other);
+            for other in ["Orbit Hub", "Fleet Hub", "Orbit Other", "Phone", ""] {
+                let expected = other == "Orbit Hub" || configured == Some(other);
                 assert_eq!(
                     counts(other, "cli-issued-session", false),
                     expected,
