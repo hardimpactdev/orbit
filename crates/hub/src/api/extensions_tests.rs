@@ -1365,12 +1365,17 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
     let app = crate::app::testing_mcp_with(move |state| state.nats = nats.clone());
     app.scope(async || {
         let s = state(&app).await;
+        // Taken over already, so each collection below is one this test asked for.
+        crate::db::sql("INSERT INTO ai_router_snapshots (id, taken_over_at) VALUES (1, '')")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
         let setup = async || {
             let (status, body) = call(&s, Method::POST, AI_ROUTER_PATH, Some(input.clone())).await;
             assert_eq!(status, StatusCode::OK, "{body}");
         };
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
-        ai_router_taken_over().await;
         setup().await;
         let snapshot = async |used: f64| {
             let (_, stored) = snapshot_when(|_, snapshot| {
@@ -1420,7 +1425,7 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
             "disable cancels the HTTP response"
         );
         let (_, revision, retained) = stored_snapshot().await.unwrap();
-        assert_eq!(retained.unwrap()["accounts"], second["accounts"]);
+        assert_eq!(retained.unwrap(), second);
 
         // Enabling with persisted setup starts a fresh worker without another setup call.
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
