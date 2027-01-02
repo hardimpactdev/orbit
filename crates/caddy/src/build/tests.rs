@@ -674,6 +674,36 @@ fn a_protected_private_proxy_checks_the_original_peer_before_proxying() {
     );
 }
 
+/// The Hub's order is decoded before the agent acts on it, so a site it cannot protect never reaches a configuration.
+#[test]
+fn a_protected_site_needs_a_valid_hub() {
+    let order = |authorization: Value| {
+        serde_json::from_value::<Site>(json!({
+            "id": 8, "domain": "protected.orbit", "publication": "private",
+            "upstream": "http://127.0.0.1:13000", "authorization": authorization
+        }))
+    };
+    let path = "/api/v1/example/authorize";
+    let current = json!({"hub": "10.44.0.7:8080", "path": path});
+    let site = order(current.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&site).unwrap()["authorization"],
+        current
+    );
+    for (authorization, reason) in [
+        (json!({"path": path}), "missing field `hub`"),
+        (json!({"hub": null, "path": path}), "invalid type"),
+        (
+            json!({"hub": "not an address", "path": path}),
+            "invalid socket address",
+        ),
+        (json!({"hub": "10.44.0.7:8080"}), "missing field `path`"),
+    ] {
+        let error = order(authorization).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
 #[test]
 fn public_production_proxy_dials_local_cluster_member_and_members_trust_router() {
     let mut b = base(80, 443);

@@ -414,6 +414,54 @@ async fn a_failed_state_write_patches_back_every_changed_release_route() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
+async fn a_restart_serves_the_saved_sites_and_a_refused_state_leaves_them_serving() {
+    let live = Live::start().await;
+    let (app, hub) = (backend("app").await, backend("hub").await);
+    let protected = Live::site(
+        json!({"id": 3, "domain": "protected.orbit", "publication": "private",
+        "upstream": format!("http://127.0.0.1:{app}"),
+        "authorization": {"hub": format!("127.0.0.1:{hub}"), "path": "/api/v1/example/authorize"}}),
+    );
+    let open = || custom(4, "open.orbit", app);
+    live.caddy
+        .reconcile(vec![protected, open()], &[])
+        .await
+        .unwrap();
+    let state_path = live.path().join("agent/caddy.json");
+    let restart = || Caddy::new(live.caddy.admin().socket(), live.caddy.base(), &state_path);
+    let restarted = restart();
+    assert_eq!(restarted.bootstrap(false).await.unwrap(), Applied::Loaded);
+    for domain in ["protected.orbit", "open.orbit"] {
+        serves(live.http, domain, 200, "app").await;
+    }
+
+    let config: Value = live.caddy.admin().get("").await.unwrap();
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    saved["sites"]["3"]["authorization"]
+        .as_object_mut()
+        .unwrap()
+        .remove("hub");
+    std::fs::write(&state_path, saved.to_string()).unwrap();
+    let refused = restart();
+    for answer in [
+        refused.bootstrap(false).await,
+        refused.reconcile(vec![open()], &[]).await,
+    ] {
+        let error = answer.unwrap_err();
+        assert!(error.starts_with("caddy.state_invalid"), "{error}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&state_path).unwrap(),
+        saved.to_string()
+    );
+    assert_eq!(live.caddy.admin().get::<Value>("").await.unwrap(), config);
+    for domain in ["protected.orbit", "open.orbit"] {
+        serves(live.http, domain, 200, "app").await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_CADDY"]
 async fn a_transferred_release_is_recorded_before_its_routes_and_served_once_they_publish() {
