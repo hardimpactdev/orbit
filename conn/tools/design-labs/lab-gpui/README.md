@@ -10,16 +10,31 @@ The default is the conversation with the right panel closed. Use `?panel=browser
 `?panel=terminal`, `?panel=files`, `?panel=diff`, `?panel=pull-requests`, `?panel=devices`, `?panel=tasks`, `?panel=mcp`, `?panel=api`, or `?panel=mission-control` to open a panel. `?panel-group=<panel>` shows a [panel group](#panel-groups) in its own window on a bare desktop. Use `?theme=light` for the light appearance. Select a
 thread to update the link, or pass its fixture ID in `?thread=`.
 
+## Start it from a fresh `main`
+
+In a new Orbit Instance of the Project `orbit`, on the branch `main`:
+
+```bash
+cd /srv/workspace/conn/tools/design-labs
+npm ci
+VITE_BASE=/__orbit/vite/ PORT=5173 npm run lab:gpui
+```
+
+- **The lab** is at the Instance's own address (`ORBIT_URL` in `/etc/orbit/instance`) with `/__orbit/vite/` behind it. The Instance passes that path on to port 5173, and a change shows at once.
+- **Mission Control:** add `?panel=mission-control`, and `&view=nodes` or another section for one of its pages. The links in this file start with `http://127.0.0.1:5800/`: put the lab's address in its place.
+- **Anywhere else** `npm run lab:gpui` alone does, at http://127.0.0.1:5800/.
+- **Before a commit,** in the same folder: `npm run typecheck`, `npm run build:gpui` and [`npm run check:mission-control`](#the-check). When the last one finds no Chrome in an Instance, put `CHROME_PATH=/opt/orbit-runtime/chrome-headless-shell/current/chrome-headless-shell` before it.
+
 ## Approved for building
 
-These designs are approved for the Mac app:
+These designs are approved:
 
 - **Conn's own window:** [Window](#window), [Thread list](#thread-list), [Composer](#composer), [Thread details](#thread-details), [Thread hover card](#thread-hover-card) and [Settings](#settings).
 - **Panels:** [Browser](#browser), [Database](#database), [Files](#files), [Devices](#devices), [MCP](#mcp), [API](#api), [Terminal](#terminal) and [Diff](#diff).
-- **Mission Control:** its [navigation](#navigation), the [Dashboard](#dashboard), [Nodes](#nodes), [Projects](#projects), [Instances](#instances) and [Activity](#activity), each with the pages of what is in it.
+- **Mission Control:** its [navigation](#navigation) and all of its pages: [Dashboard](#dashboard), [Nodes](#nodes), Routes, Firewall, [Runners](#runners), [Tasks](#board), [Pull requests](#pull-requests), [Projects](#projects), [Instances](#instances), Processes, Schedules, Databases, Operations, [Activity](#activity) and AI router, each with the pages of what is in it. All of them are live. The source of the real pages is `hardimpactdev/orbit-panel`, and they can differ from the lab in details where the Hub does not have a number.
 - **[Panel groups](#panel-groups):** besides the one that every thread has, more of them in windows of their own, without a thread.
 
-Still being designed, so not to be built from the lab yet: Mission Control's other pages (Routes, Firewall, Runners, Processes, Schedules, Databases, Operations, AI router), Tasks and Pull requests.
+How to read this file:
 
 - **What they share** is under [Shared design](#shared-design): the measures, the colours, the bar and the parts. What is particular to one of them is in its own section, with a link to its states.
 - **How they work stays as it is in the app** unless a section says otherwise: what a control does, its shortcuts, its words for screen readers, what is saved. What the app has and the lab does not draw stays too, in the shared measures and parts.
@@ -30,7 +45,7 @@ Still being designed, so not to be built from the lab yet: Mission Control's oth
 What is approved has its links in its own section. The others:
 
 - [Files walkthrough](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Http/Controllers/OrderController.php&start=16&end=20). ⌘click a PHP symbol or Laravel view, or focus it and press Enter. Select text in the editor, then choose Add selection. Right-click a tree row for its menu. The source link in chat reveals the Blade template.
-- [Mission Control](http://127.0.0.1:5800/?panel=mission-control): [the approved pages](#the-approved-pages-of-mission-control), and [Tasks and Pull requests](#mission-control-pages), still being designed. In the URL `view` is the section (`tasks`, `pull-requests`), `item` what is open in it, `section` that item's tab and `file` the file of the Code tab. The State inspector's Mission Control section opens every state of a task, of its review and of a pull request; their fixtures are in `missionControlTasks.ts`, `tasksFixture.ts` and `pullRequestFixture.ts`. It opens maximized (`state.shell.panel=normal|maximized`). `state.mission-control.pages=current` shows the detail pages that ship today and `state.mission-control.propertyIcons=original|none` other property icons, to compare; nothing below describes those.
+- [Mission Control](http://127.0.0.1:5800/?panel=mission-control): [its pages](#the-approved-pages-of-mission-control), and [Tasks, Pull requests and Runners](#mission-control-pages). In the URL `view` is the section (`tasks`, `pull-requests`), `item` what is open in it, `section` that item's tab and `file` the file of the Code tab. The State inspector's Mission Control section opens every state of a task, of its review and of a pull request; their fixtures are in `missionControlTasks.ts`, `tasksFixture.ts` and `pullRequestFixture.ts`. It opens maximized (`state.shell.panel=normal|maximized`).
 - [Task ORB-287 objectives](http://127.0.0.1:5800/?thread=stalled-threads&panel=tasks&item=476&section=objectives).
 - [Pull requests](http://127.0.0.1:5800/?panel=pull-requests), its [Closed view](http://127.0.0.1:5800/?panel=pull-requests&section=closed) ([design](#overview)) and [PR #1931 changed files](http://127.0.0.1:5800/?panel=pull-requests&item=example-org%2Forbit%231931&section=code).
 
@@ -39,8 +54,6 @@ What is approved has its links in its own section. The others:
 ## Shared design
 
 The measures, the colours, the bar and the parts of the window and of every page and panel. All values are CSS pixels, sizes include the border, text is written size/line height. "Page width" is the width of the page beside Mission Control's sidebar, "panel width" that of the whole panel. Dark values come before light ones.
-
-What is only in Mission Control is still being designed.
 
 ### Measures
 
@@ -654,7 +667,7 @@ The bar over a thread's right panel stays as it is, 44px high, also when the pan
 | A tab's menu | opens in a window, or closes | closes |
 | The last tab closes | the right panel is hidden | the window closes |
 
-**Unlike the app today:** its tabs have 8px corners and its "+" is 24px; in a window of its own they are 10px and 28px, as here. It moves a dragged tab when it is let go on another one, not while it is dragged.
+**Unlike the app:** it moves a dragged tab when it is let go on another one, not while it is dragged.
 
 ### States of such a window
 
@@ -681,11 +694,11 @@ None of this is the design.
 - **All panels are named by their kind,** so two Browsers have the same name.
 - **The URL** has the groups in `panel-group`, over a thread in `state.panel-group.opened`: a dot between two panels, a comma between two windows, a star after the panel that shows when it is not the first.
 
-**The lab leaves open:** where a window opens and how large, and whether it comes back after a restart; which project a panel without a thread works on (Database's own connection, MCP's servers); where annotations from Browser and Devices go; a key to switch tabs, also while the bar is hidden.
+**Decided in the app,** and not drawn here: the first window opens at 1000 by 720px and later ones as large as the last; all come back after a restart; MCP, Database and API use their General scope; such a window offers no annotations ([how it works](../../../docs/apps/desktop.mdx#panels-in-windows-of-their-own)). Still open is a key to switch tabs.
 
 ## The approved pages of Mission Control
 
-The [Dashboard](#dashboard), [Nodes](#nodes), [Projects](#projects), [Instances](#instances) and [Activity](#activity), each with the pages of what is in it. The sidebar and the breadcrumbs around them are under [Navigation](#navigation), bars, buttons and fields under [Parts](#parts). Everything shown is invented. How a page is made in the lab, and which file has which data, is in [its guide](src/mock/mission-control/README.md).
+Five of them have a section of their own: the [Dashboard](#dashboard), [Nodes](#nodes), [Projects](#projects), [Instances](#instances) and [Activity](#activity). Routes, Firewall, Processes, Schedules, Databases, Operations and AI router are made of what all share, and [the guide](src/mock/mission-control/README.md#rows-on-a-resources-page) says which rows each opens with. Tasks, Pull requests and Runners are [below](#mission-control-pages). The sidebar and the breadcrumbs around them are under [Navigation](#navigation), bars, buttons and fields under [Parts](#parts). Everything shown is invented. How a page is made in the lab, and which file has which data, is in [its guide](src/mock/mission-control/README.md).
 
 They were made for a panel that fills the window; every width below is the page's, without the sidebar (209px with its line).
 
@@ -736,186 +749,29 @@ A screen reader hears of the axis the moment and every row's number, of a chart 
 
 **States of all of them,** for the whole fleet, so they hold from page to page: `state.mission-control.dashboardState` is `ready`, `one warning`, `all clear`, `all safe`, `gap` (a machine was not measured for a while), `new` (installed an hour ago), `15 machines`, `real amounts`, `lookup failed`, `one part failed`, `loading` or `error`; `dashboardPeriod` is `24h`, `7d` or `30d`. While it loads a row has its name, a dash and its place. A row that did not load says so in its chart's place, with Try again, and the list stays; a list that did not load leaves its rows.
 
-#### What Orbit cannot measure yet
+#### Where the numbers come from
 
-The lab invents every number. This is what Orbit has of each, page by page: a page is built from what is answered, and leaves out the rest: no zero, no guess. Checked on 31 December 2026 against `main` at `0a892bfa8`: the contract (`docs/openapi.json`), the code, and real answers of a fleet of that day.
+The lab invents every number. The real pages have theirs from the Hub, and leave out what it does not know: no zero, no guess. Checked on 2 January 2027 against `main` at `c7e1fd324`.
 
-- **Answered:** a read of the Hub has it. The read and its field are named.
-- **Needs a read:** it is measured or recorded already, in Prometheus or in the Hub's own database, and no read gives it out.
-- **Not counted:** nobody knows it. Named are the counter, its labels and where it would be raised.
-
-| Page | Can be built today | Missing |
+| Page | Read of the Hub | What it does not have |
 | --- | --- | --- |
-| [Pull requests](#pull-requests-today) | all three rows, from the list itself | the stages of what no task opened; since when one is stuck |
-| [AI router](#ai-router-today) | nearly whole | what a model spent in one column; the chart of one provider |
-| [Dashboard](#dashboard-today) | ten of eleven rows, most of them with fewer names | Vulnerabilities; visitors by hour in 7 days; the line of a disk |
-| [Nodes](#nodes-today) | list, CPU, memory, and how full a disk is | the line of a disk; what runs on a machine; uptime |
-| [Operations](#operations-today) | both rows, without their names | which kinds, and with them what runs too long; a target and a step in the list |
-| [Instances](#instances-today) | in production, but for visitors in 7 days | in development CPU and memory |
-| [Projects](#projects-today) | list, and deployments by paging | vulnerabilities as a number; one project's charts |
-| [Schedules](#schedules-today) | the list with its last run | both rows, though most of it is recorded |
-| [Routes](#routes-today) | the list | both rows, though both are measured; certificates |
-| [Activity](#activity-today) | the list | all three rows, though all of it is recorded |
-| [Firewall](#firewall-today) | the list, and how many rules are not in place | blocked attempts |
-| [Databases](#databases-today) | the list with sizes, a query for each | both rows, last backup |
-| [Processes](#processes-today) | what Orbit wants of each | both rows, and whether a process runs |
+| Dashboard | `insights-dashboard` | how many packages are vulnerable, and how badly: `project-dependencies-show` names the advisories of one project, without a severity; visitors by hour in 7 days; how full a disk was earlier |
+| Nodes | `insights-dashboard` (`machines`, `now.disks`), `node-list` | what of a machine's load is whose; how full a disk was earlier |
+| Routes | `insights-routes`, `route-list` with the certificate | |
+| Firewall | `firewall-rule-list` | blocked attempts: what no rule names is refused and not counted |
+| Runners | `insights-ci`, `ci-jobs`, `ci-inventory` | |
+| Tasks | `task-insights` | |
+| Pull requests | `insights-pull-requests`, `pull-request-list` | why one waited earlier and since when; where the time went for those that no task opened |
+| Projects | `insights-dashboard` (`projects`), `deployment-list`, `project-dependencies-show` | how bad an advisory is |
+| Instances | `instance-analytics-stats`, `deployment-list` | CPU and memory of an instance as a whole |
+| Processes | `insights-processes`, `process-list` | |
+| Schedules | `insights-schedules`, `schedule-list` | |
+| Databases | `insights-databases`, `database-list` with the sizes | the last backup |
+| Operations | `insights-dashboard` (`operation_kinds`), `operation-list` | which machine is slow: how long operations took is known for the whole fleet |
+| Activity | `insights-activity`, `activity-list` | |
+| AI router | `insights-dashboard` (`models`, `now.ai_limits`), `ai-router-provider-list` | a model's part over time; tokens by account |
 
-**What holds for every row:**
-
-- **One read has most of it:** `insights-dashboard`, `GET /api/v1/insights/dashboard?period=24h`, `7d` or `30d`. Its columns are those of the lab, 24 of an hour, 56 of three hours and 30 days, each with the period before. In `data.series[]` a metric has `current.values` for the chart, `current.value` for the number, `previous` and `change`.
-- **It answers for all that the caller reaches,** never for one project, one machine or one kind. The question that the Hub passes on to the Metrics node has a scope for one project and for one node already (`Scope`, `crates/proto/src/dashboard.rs`): the read lacks only the parameter.
-- **`null` is not known,** and `coverage` and `reasons` say why. The Hub's counters began with the release of 30 December: in a real answer of the 31st, 8 of 56 of their columns were known, and none had a period before. Machines had both.
-- **30 days have nothing to compare with:** Prometheus keeps 32 days, at most 20 GB. In that period leave out the change. Only what the Hub keeps itself goes further back: it deletes neither operations nor activity.
-- **Numbers are estimates** with a fraction, "10.99 deployments". Round each by itself; the names then need not come to the row's number to the last one.
-- **It counts what has ended,** when it ended: a deployment and an operation at their finish, tokens at the end of their task. What still runs is in no number.
-- **Names at a moment** are known only for machines, and for sites where they have columns. Elsewhere the names keep the period's numbers, or stand back.
-
-##### Dashboard, today
-
-| Shown | | Where |
-| --- | --- | --- |
-| Verdict, Critical, Warnings | **answered,** but for what is vulnerable | `insights-dashboard`: `now.restarts`, `now.disks`, `now.ai_limits`, `now.blockers`, `items.failed_deploys`, `items.failed_operations`; `node-list` `online` and `health`, `instance-list` and `route-list` `status`, `firewall-rule-list` `drift` |
-| Tasks finished | **answered** | `series` `task_results`, `completed`. In progress and waiting: `task-insights` `open.by_status`. By project: `task-insights` `projects[].throughput.completed`, without the period before |
-| Operations | **answered** | `series` `operations`: `succeeded`, `failed`, `cancelled`. "Took in all" by kind **needs a read:** `orbit_operation_duration_seconds_sum` by `kind` |
-| Busiest CPU, Fullest memory | **answered,** as means | `machines[].cpu` and `.memory`, `current.values`. A column is the mean of its hours, not their highest, so the row is flatter than here. The highest **needs a read:** the same series with `max_over_time` |
-| Fullest disk | **answered** for now | `now.disks[].fullest`: `used`, `available_bytes`, and `forecast.at`, when it is full. In the real answer all fourteen said `too_large`; since that day's `56bf2824b` the read looks at one week only, so look again. The line over time **needs a read:** `node_filesystem_avail_bytes` by `node` and `mountpoint` |
-| Vulnerabilities | **not counted** | `project-dependencies-show` scans the lockfiles of one project while one waits, and has `packages[].advisory_ids`: no severity, no fixed version, no date. See [Projects](#projects-today) |
-| Updates by Orbit | **answered,** a read for each machine | made: `node-maintenance-receipts` `items[]` with `status` `updated`, by `completed_at`, the 100 newest. Behind: `tool-list` `available_version`. To restart: `now.restarts`. Since when and how many were behind earlier is **not counted:** a gauge `orbit_tools_behind` by `node` and `manager`, from the table `tools`, exposed with the other counters (`crates/ext-metrics/src/counters.rs`) |
-| Visitors | **answered** in 24 hours and 30 days | `sites[].current.value` and `.values`. In 7 days `values` is always `null` (`unsupported_granularity`): Plausible has to be asked by the hour or by the day, so draw seven days, not 56 columns. One who visits two sites is in both, so the sum is no number of people |
-| Production deployments | **answered** | `series` `production_deploys`, and `merge_to_production_seconds` `p50`. By project: `deployment-list` with `status`, `finished_from` and `finished_before` has every one with its `project`, up to 50 for each instance. The time by project **needs a read:** `orbit_merge_to_production_seconds` by `project_id` |
-| Tokens spent | **answered** | `series` `tokens`, four types that add up. By model `models.found[]` has the period and the one before, no columns. For each task: `task-insights` `tokens_per_merged_pr` |
-| Fullest AI limit | **answered** | `now.ai_limits[].windows[]`: `used_percent`, `resets_at`. When it runs out the page works out from both and the window's length |
-
-##### Nodes, today
-
-| Shown | | Where |
-| --- | --- | --- |
-| CPU, memory, disk | as on the [Dashboard](#dashboard-today) | |
-| Status, roles, restart, kernel | **answered** | `node-list`: `online`, `health`, `roles`, `reboot_required`, `kernel`. "Updating": `operation-list` with `node` and `status=running` |
-| CPU now, memory now | **answered** | the last column of 24 hours: the mean of the hour that runs |
-| Updates | **answered** | `tool-list` for each machine |
-| Vulnerabilities | **answered** for the kernel only | `kernel.security_update_available`, Ubuntu only. Of a machine's other packages it is **not counted** |
-| WireGuard IP | **answered** with access to the Hub | `vpn-show` `peers[].address`. `node-list` does not have it |
-| Uptime | **needs a read** | `node_boot_time_seconds` |
-| What ran on it | **needs a read,** Linux only | cAdvisor's `container_cpu_usage_seconds_total` and `container_memory_working_set_bytes` for each instance (its number is in `id`) and each Docker container (`name`). Macs, and instances on them, are not measured: "Not measured per instance" ([node](http://127.0.0.1:5800/?panel=mission-control&view=nodes&item=node-1&state.mission-control.eachInstance=not%20measured), [instance](http://127.0.0.1:5800/?panel=mission-control&view=instances&item=orbit-instance-filters&state.mission-control.eachInstance=not%20measured)) |
-| Metrics now: cores, swap | **needs a read** | node_exporter, on Linux and macOS |
-| Tools, Firewall, Doctor | **answered** | `tool-list`, `firewall-rule-list`, `doctor` |
-
-##### Projects, today
-
-| Shown | | Where |
-| --- | --- | --- |
-| Production deployments | **answered,** by paging | the names as on the Dashboard. One project's chart: count its lines of `deployment-list`, or give `insights-dashboard` the parameter |
-| What it waited for | **needs a read** | from merge to live: `orbit_merge_to_production_seconds` by `project_id`. How much of it was waiting: the Hub has `tasks.merge_time`, the first release of each merge (`task_first_releases`) and `deployments.started_at`, and nothing puts them together |
-| Vulnerabilities | **not counted** | each project is scanned when asked. A row needs a scan a day that is kept: advisory, project, severity, first and last seen. Then a gauge `orbit_advisories` by `project_id` and `severity`. What is accepted, exposed or being fixed nobody records |
-| Tasks finished | **answered** | `task-insights` with `project_id` |
-| Last deployment, instances | **answered** | `deployment-list`, `instance-list` |
-
-##### Instances, today
-
-| Shown | | Where |
-| --- | --- | --- |
-| Visitors, and top pages | **answered,** but for the columns of 7 days | `insights-dashboard` `sites[]` by its `ref`, at most 50 sites; `instance-analytics-stats` with `period`: `pages`, `live_visitors`. A page over time is **not** there |
-| Production deployments | **answered** | `instance-deployment-list`: the 50 newest, with `duration_seconds`. 30 days of a busy one can be more |
-| CPU and memory in development | **needs a read,** Linux only | cAdvisor by the instance's number, as on [Nodes](#nodes-today) |
-| By its processes | measured, then **thrown away** | cAdvisor reports every service inside an instance, and the scrape rule drops it (`kept`, `crates/ext-metrics/src/scrape.rs`). Keeping `/lxc.payload.*/system.slice/orbit-process-*` is enough; it costs a series of each kind for each process |
-| Status, awake, domain, log, schedules, processes | **answered** | `instance-show` `status` and `power`, `instance-logs`, `schedule-list`, `process-list` |
-| Queue and its jobs | **not counted** | no read has them |
-
-##### Routes, today
-
-| Shown | | Where |
-| --- | --- | --- |
-| Requests | **needs a read** | Prometheus has `caddy_http_requests_total` by `node` and `host`. Caddy counts a request once for each handler that it passes, so take one `handler`, not the sum |
-| Failed answers | **needs a read** | `caddy_http_request_duration_seconds_count` with `code` from 500, by `host`, again of one `handler`. What never reached Caddy is in neither |
-| Certificate | private: **needs a read;** public: **not counted** | private: the machine's own certificate, `node_pki.not_after` in the Hub, renewed 90 days before its end. Public: Caddy keeps it and has no figure for it; the agent can read the file and write `orbit_certificate_not_after_seconds` by `host` for the node exporter, as it writes `orbit_site_*` |
-| Domain, target, publication, status | **answered** | `route-list` |
-
-##### Firewall, today
-
-| Shown | | Where |
-| --- | --- | --- |
-| Blocked attempts | **not counted** | what no rule names falls to the table's `policy drop`, which has no counter. `firewall-audit` has `rules.items[].packets` of the rules that have a name, since the table was last loaded, which many changes do. It needs a last rule that counts by port (`crates/firewall/src/policy.rs`), as `observe.rs` does for what is let in, and `orbit_firewall_refused_packets_total` by `port` from the agent. A machine in `coexist` mode refuses nothing |
-| Rules not in place | **answered** for now | `firewall-rule-list`: `status`, `error_code`, `drift`, `drift_at`. The Hub reads a table only after a change of its own or with `live=true`, so what someone changed on the machine shows late. Earlier numbers are **not counted:** a gauge by `node` and `drift` |
-| The rules | **answered** | the same read |
-
-##### Processes, today
-
-| Shown | | Where |
-| --- | --- | --- |
-| Status | **not known** | `process-list` has what Orbit wants (`desired_state`) and what the last action of Orbit left behind (`runtime_status`). No machine reports its processes, so one that has crashed since still says `active`. Say "Wanted running", never "Active", until the agent reports them |
-| Restarts | planned: **needs a read;** after a crash: **not counted** | planned: `orbit_operations_total` with `kind="process.restart"` has the machine, not the process; the Hub's own operation has it. A crash that systemd or Docker repaired nobody sees. The agent reads `NRestarts` already while it checks one (`crates/agent/src/executor/processes/check.rs`): let it write `orbit_process_restarts_total` and `orbit_process_up` by `process` every minute |
-| CPU, memory | Docker: **needs a read;** systemd: **thrown away,** or not measured | cAdvisor by `name="orbit-process-<id>-<name>"`. Inside an instance as on [Instances](#instances-today). On a Mac nothing measures it ([the page then](http://127.0.0.1:5800/?panel=mission-control&view=processes&state.mission-control.eachInstance=not%20measured)) |
-| Name, instance, node, runtime, log | **answered** | `process-list`, `process-logs` |
-
-##### Schedules, today
-
-| Shown | | Where |
-| --- | --- | --- |
-| Runs, and failed ones | **needs a read,** for those of a project | `project-schedule-runs` has each run of one Project schedule: `status`, `started_at`, `finished_at`. Over all of them the Hub would have to answer sums by hour from `project_schedule_runs`. Of any other schedule, and of runs by hand, only the last is kept: **not counted.** Yet the end of each run reaches the Hub with its start and how it ended: `orbit_schedule_runs_total` by `schedule` and `status`, raised where that is recorded (`crates/hub-schedules/src/schedule_runs.rs`) |
-| Longest run | the same | `orbit_schedule_run_seconds`, a histogram by `schedule`, at the same place. Its limit is answered: `timeout_seconds` |
-| Last run, timer | **answered** | `schedule-list`: `last_run_at`, `last_run_status`, `last_run_exit_code`, `timer_state`. The code has them, `docs/openapi.json` does not: correct that first |
-| Took | **needs a read** | of a project's from its last run; of any other the start is not kept |
-| Next run | **answered** for what the Hub starts | `project-schedule-list` `next_run_at`. A machine's timer has its own (`NextElapseUSecRealtime`), which its agent could report beside `timer_state`; until then show the calendar |
-
-##### Databases, today
-
-| Shown | | Where |
-| --- | --- | --- |
-| Size | **answered,** a query for each | `database-query`, which reads only: PostgreSQL `SELECT pg_database_size('<database>')`; MySQL the sum of `data_length + index_length` in `information_schema.tables`. Its rules let both pass (`crates/agent-database/src/sql.rs`); not tried on a server. Valkey takes no queries. For a list better one read that has them all |
-| Connections | over time **not counted** | those of now by the same query: `SELECT count(*) FROM pg_stat_activity` and `SHOW max_connections`, or `SHOW STATUS LIKE 'Threads_connected'`. For the row the agent, which has the server's admin login, asks once a minute and writes `orbit_database_connections` and `orbit_database_connections_max` by `server`. CPU and memory of a server's container are in Prometheus and **need a read:** cAdvisor by `name="<prefix>-db-<slug>"` |
-| Slow queries | **not counted** | `pg_stat_statements` or MySQL's `Slow_queries`, as `orbit_database_slow_queries_total` by `server` and `database`. Never the queries: they can hold what people wrote |
-| Last backup | **not known** | Orbit backs up the Hub's database only. A project's backup is a schedule whose command means nothing to Orbit: someone has to say which databases it copies, then its `last_run_at` is the answer |
-| Name, server, engine, node, status, users, tables | **answered** | `database-list`, `database-server-list`, `database-user-list`, `database-tables` |
-
-##### Operations, today
-
-| Shown | | Where |
-| --- | --- | --- |
-| Operations, and failed ones | **answered** | `series` `operations`. Which kinds failed **needs a read:** `orbit_operations_total` with `status="failed"`, by `kind` |
-| Duration | **answered,** with access to the whole fleet | `series` `operation_seconds`: `p50` is "usually", `p95` the slowest 5%. By kind it **needs a read:** `orbit_operation_duration_seconds` by `kind`. Its steps end at 1, 5, 15 and 30 seconds, 1, 2, 5, 10, 20 and 30 minutes, 1 and 2 hours: what lies between is an estimate, so round to minutes from two minutes on. The average is exact, `_sum` by `_count` |
-| What takes longer than it did | as Duration | the page compares the two periods. For a kind it needs the same read |
-| What still runs | **answered** | `operation-list` with `status=running`: `kind` and `created_at`. What is usual for its kind needs the read above |
-| The list | **answered** in part | `operation-list` has kind, node, status, `error`, `created_at`, `finished_at`. Target, step and error code are only in `operation-show`; until they are in the list, show the node |
-| Narrowing it | **answered** in part | by node, kind, status, and by when it ended. It lacks the slowest first, and how many there are |
-| What a label more would give | **not counted** | `status` on the histogram: what failed early makes "usually" shorter. `node` on it: which machine is slow, and a duration for who reaches only some. When it began: an operation has when it was made and ended, so what it waited for its turn is in its time, and the list has to count the same way |
-
-##### Activity, today
-
-| Shown | | Where |
-| --- | --- | --- |
-| Failed, Commands, Duration | **needs a read,** better a counter | the Hub keeps each record with `command`, `caller_node`, `status`, `error_code` and `duration_ms`, and an index by time. `activity-list` gives 200 at a time: 200 real ones were 85 minutes, so 7 days are some 24,000. Adding those up on each look is work for the Hub; a counter is not: `orbit_commands_total` by `command`, `caller` and `status`, `orbit_command_errors_total` by `command` and `code`, `orbit_command_duration_seconds` by `command`, raised where the record ends (`crates/hub-core/src/db/activities.rs`). 24 commands and 5 callers in the sample: a few hundred series. Half of them took 2ms at most, so its steps begin at 1ms |
-| What stands out | the same | the page compares the two periods. Who gives it: `caller_node` of the newest records |
-| The list | **answered** | `activity-list`. A target has a type and a number, `operation_id` leads to its job. Successful reads are left out of it, and out of the counters |
-| Narrowing it | **answered** in part | by command, caller, status, target and `since`. It lacks an end (`until`), the error's code, "no caller", the slowest first, and how many there are |
-
-##### AI router, today
-
-| Shown | | Where |
-| --- | --- | --- |
-| Tokens spent | **answered** | `series` `tokens`; by model `models.found[]` with its `provider`, for the period and the one before. A model's part of a column, and a provider's chart, **need a read:** `orbit_task_tokens_total` by `provider` and `model`. Counted are the tasks' tokens, not those of other threads, and not by account |
-| The week ahead | **answered** | `now.ai_limits[]`, or `ai-router-provider-list` |
-| Providers and accounts | **answered** with access to the Hub | `ai-router-provider-show`: for each account `label`, `disabled`, `status`, and `windows[]` with `used_percent` and `resets_at`. `docs/openapi.json` has no fields for this answer: write them first |
-
-##### Pull requests, today
-
-Checked on 1 January 2027 against `main` at `8e8815c25`. The Hub has a row for each pull request of every connected repository, and deletes none: when it was opened, merged and closed, and how it stands now. It has no history of how it stood. When a repository is connected the Hub reads the open ones and the 30 last closed, and from then on all.
-
-| Shown | | Where |
-| --- | --- | --- |
-| Open, and what holds them | **answered** | `pull-request-list` with `state=open`: `checksState`, `mergeability`, `reviewDecision`, `isInMergeQueue`, `isDraft`. The page sorts them into one reason each. That someone's workflows wait for an approval is **not recorded** |
-| "asks you" | **answered** | `viewerReviewRequested`, for who has connected a GitHub account |
-| How many were open earlier | **answered,** by paging | open at a moment is what was opened before and not merged or closed by then: `createdAt`, `mergedAt`, `closedAt`. The list is ordered by `updatedAt`, which is never before these, so `state=all` is read until that lies before the two periods: 100 a page. One read that answers sums by column would do it once for all |
-| What held them earlier, and since when one is stuck | **not recorded** | only for tasks: `task-insights` has the red check that is oldest (`open.oldest_red_pr`), the Hub the time of each (`task_pull_state.failed_at`), which needs a read |
-| Merged, opened, by project and by author | **answered,** by paging | the same pages. It goes back further than 32 days, so 30 days have something to compare with |
-| Time to merge, and the slowest 5% | **answered,** by paging | `mergedAt` less `createdAt`, exact |
-| Checks and review, waiting to be queued, in merge queue | **answered** for tasks | `task-insights` with `period`, and with `project_id` for one project: `pr_review_wait_ms`, `pr_ready_to_enqueue_ms`, `pr_queue_wait_ms`, each a median of the period, in `hourly[]` of 24 hours and in `daily[]` of 7 and 30 days. Of what people and bots opened it is **not recorded** |
-| How many are there now | **answered** | from the reasons |
-| GitHub refused | **answered** | `sync.degraded`, `sync.notice`, `sync.lastSyncedAt`. Until when is kept (`pr_sources.retry_after`) and **needs a read** |
-| By station: how long the checks took | **needs a read** | the Hub keeps the jobs of 30 days with their pull request, start, end and result (`ci_actions_jobs`); `ci-inventory` gives those of 24 hours, 200 at most |
-| By station: how long the review took | **not recorded** | GitHub's reviews are read for the page of one, and not kept |
-| By station: who is in the queue, and for how long | place **answered,** time **needs a read** | `mergeQueuePosition`; for tasks `task_publications.pr_enqueued_at` |
-| Which check fails most | **needs a read** | of 30 days, by workflow: `ci_actions_attempts.workflow` and the jobs' `conclusion`. A job's own name is not kept |
+What holds for all of them: `null` is not known, and `coverage` and `reasons` say why. Most numbers are estimates with a fraction, so round each by itself. Prometheus keeps 32 days, so 30 days have mostly nothing to compare with. [`insights:dashboard`](../../../../docs/api/insights/dashboard.mdx) explains the rest, and the other reads are beside it.
 
 ### Dashboard
 
@@ -1103,8 +959,8 @@ The other columns are as wide as their words. What is left out stands in the sec
 
 ## Mission Control pages
 
-The navigation is approved. The rest of this section is about Tasks, Pull requests and [Runners](#runners), which are still being designed: do not build from it yet. Every other page is a folder in
-[`src/mock/mission-control/`](src/mock/mission-control/README.md), which says how to build one in the lab; of these the [approved ones](#the-approved-pages-of-mission-control) have their own section.
+The navigation around all pages, and Tasks, Pull requests and [Runners](#runners). The others are [above](#the-approved-pages-of-mission-control). Every page is a folder in
+[`src/mock/mission-control/`](src/mock/mission-control/README.md), which says how to build one in the lab; only the board and the pages of one task and of one pull request, `MissionControlTaskPage.tsx` and `MissionControlPullRequestPage.tsx`, are in `src/mock/`.
 
 ### Navigation
 
@@ -1249,9 +1105,7 @@ The overview's own steps are in [Overview](#overview). The title keeps 140px bes
 
 ### Pull requests
 
-Still being designed: the overview over the list, in two versions. The list under it is the [approved one](#overview).
-
-**Recommended,** [three rows](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests) on the time axis of [every page with rows](#rows-of-the-recording). They answer in this order: what waits and what is stuck, whether work gets through, and how long that takes.
+Over the [list](#overview) stand [three rows](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests) on the time axis of [every page with rows](#rows-of-the-recording). They answer in this order: what waits and what is stuck, whether work gets through, and how long that takes.
 
 | Row | Number, and beside it | Words under it | Chart | Names |
 | --- | --- | --- | --- | --- |
@@ -1264,22 +1118,15 @@ Still being designed: the overview over the list, in two versions. The list unde
 - **The chart of the time** has one mark. As on Operations, a column up to the slowest with a light line at what is usual was tried: one that took three days pressed every usual day to the floor.
 - **A press narrows the list,** a second one shows all open ones again. A reason and a stage show who is there now, the red number the stuck ones, a project what of it was merged in the period, the number of Merged all of that, the number of the time the slowest 5% first, and a moment what was merged in it. The list's bar says it: the reason in the place of "Open", with its count; for the merged ones Closed, "Last 7 days" or the moment, and "45 of 88", which shows all again. Each of these says "Merged after 1d 9h". Below 900px one line under the bar says it all.
 - **At a moment** the numbers, the projects and the stages are those of then. What held the open ones then nobody knows: a dash.
-- **Under Open** the menu has the reasons in place of "In progress" and "Checks passed", so that its counts come to all. `section` has their ids: `ready`, `review`, `changes-requested`, `in-progress`, `queued`, `checks-failed`, `conflicts`, `draft`, and `stuck`, `on-the-way`, `not-ready`, `checks`, `reviews`, `merging` for several.
+- **Under Open** the menu has the reasons in place of "In progress" and "Checks passed", so that its counts come to all. `section` has their ids: `ready`, `review`, `changes-requested`, `in-progress`, `queued`, `checks-failed`, `conflicts`, `draft`, and `stuck`, `on-the-way`, `not-ready` for several.
 - **The list** scrolls with the rows, its bar stays. Its marks stand 16px in, under the words of the rows. 50 load at a time.
 
-**The alternative,** [by station](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsOverview=by%20station): a row for each station on the way, Checks, Review and Merge, with how long one usually stays there over time. Its words say how many are there, its names are the pull requests themselves, what is stuck first and then the longest open, and each leads to its page. It shows better where the time goes and who stands there; it does not say how many are open, whether they become more, or how many get through.
-
-**Why the first:** one look says how much waits, why, and whether it gets less, and nearly all of it can be real today. Of the alternative the two longest stations are not recorded apart.
-
-| State | Recommended | By station |
-| --- | --- | --- |
-| Usual | [20 open](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests) | [the same](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsOverview=by%20station) |
-| Nothing open | [none](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=nothing%20open) | [none](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsOverview=by%20station&state.mission-control.pullRequestsState=nothing%20open) |
-| Many open | [184](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=many%20open) | [184](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsOverview=by%20station&state.mission-control.pullRequestsState=many%20open) |
-| Nothing known over time yet | ["Known from now on"](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=nothing%20yet) | [the same](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsOverview=by%20station&state.mission-control.pullRequestsState=nothing%20yet) |
-| One project only | [by author](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=one%20project) | [one project](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsOverview=by%20station&state.mission-control.pullRequestsState=one%20project) |
-| GitHub refuses | [since when, until when](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=GitHub%20refused) | [the same](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsOverview=by%20station&state.mission-control.pullRequestsState=GitHub%20refused) |
-| Not there | [no access](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=no%20access), [loading](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=loading), [failed](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=error) | the same |
+| State | |
+| --- | --- |
+| Usual | [20 open](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests) |
+| Much and little | [184 open](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=many%20open), [nothing open](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=nothing%20open), [one project only](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=one%20project), by author |
+| Little known | [nothing over time yet](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=nothing%20yet), "Known from now on"; [GitHub refuses](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=GitHub%20refused), since when and until when |
+| Not there | [no access](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=no%20access), [loading](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=loading), [failed](http://127.0.0.1:5800/?panel=mission-control&view=pull-requests&state.mission-control.pullRequestsState=error) |
 
 ### Overview
 
@@ -1293,7 +1140,7 @@ The list of pull requests. It follows its own page width.
 
 ### Runners
 
-Still being designed. [The page](http://127.0.0.1:5800/?panel=mission-control&view=runners) answers in this order: what is wrong with CI now, how many jobs ran and failed, how long one had to wait, what waits now, and what every runner does. It is made of the same parts as Processes or Activity: [rows](#rows-of-the-recording) with the period of all pages, and one list under them.
+[The page](http://127.0.0.1:5800/?panel=mission-control&view=runners) answers in this order: what is wrong with CI now, how many jobs ran and failed, how long one had to wait, what waits now, and what every runner does. It is made of the same parts as Processes or Activity: [rows](#rows-of-the-recording) with the period of all pages, and one list under them.
 
 - **The sentence,** 18/24 medium under the bar, at least 76px with its second line (100, 120 and 144px below 860, 520 and 440px of page width): two problems at most, each a link. First a job that cannot start, with the runner that would have to come back; then a workflow whose last three runs or more failed; then a wait of more than 15 minutes; then a runner that is offline. Else "All is well." Under it (13/20, muted) when a new job would start: "in about 19m on a Mac, and at once anywhere else".
 - **Jobs:** how many ran, the failed ones in red with their share, and the workflows in which they failed. A name leads to the workflow.
@@ -1323,23 +1170,6 @@ Offline ones come first, then those that take too long; the others keep their pl
 | Little known | [GitHub refuses](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.runnersState=GitHub%20refused), [offline](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.connection=offline), [new installation](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.dashboardState=new&state.mission-control.dashboardPeriod=24h) |
 | Much and little | [fifteen machines](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.dashboardState=15%20machines), [no runner](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.runnersState=no%20runners), [nothing has run yet](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.runnersState=nothing%20yet) |
 | Not there | [loading](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.runnersState=loading), [one row failed](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.dashboardState=one%20part%20failed), [no access](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.runnersState=no%20access), [failed](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.runnersState=error) |
-
-**What Orbit has of it.** Checked on 31 December 2026 against `docs/openapi.json`, `ci_inventory.rs` and `db/actions.rs`. "Has" is in `GET /ci/inventory` today, "cheap" needs no new measuring.
-
-| Shown | |
-| --- | --- |
-| Runners with system and labels, online or busy now, and what each runs | has, of the repositories the Hub observes. A system GitHub calls `unknown` follows from the labels |
-| What waits now, what for, and when it or a new job would start | cheap: from the labels of the waiting jobs and of the runners, and what is usual. GitHub's runner groups can still refuse a runner, which nothing here knows |
-| Jobs and failed ones over time, by workflow and by runner | cheap. The answer ends at 200 jobs of 24 hours, but the Hub keeps every job for 30 days. It would raise a counter when a job ends, by workflow, runner and result, which Prometheus keeps as it does the task figures. Skipped jobs do not count |
-| Longest wait | cheap, the same way: a histogram of the time from `created_at` to `started_at` by system. Its steps say "over 30 minutes"; the exact time of those that still wait is in the answer |
-| In use | half. For how long a runner worked follows from its jobs, as a counter of seconds. For how long it was online is not kept: GitHub only says how it is now, and the Hub would note each change it sees. Until then the share is of all the time |
-| Offline since | lacks it, for the same reason. Show "Offline" alone |
-| "9m of about 14m", what a workflow usually takes, speed | cheap, with the job's name. GitHub sends it and the Hub reads it, but does not keep it, and without it a workflow's 20 seconds and its 10 minutes are one kind |
-| A workflow's last 30 runs | cheap: a few numbers for each run when it ends |
-| The node of a runner | lacks it. Orbit knows it of runners that it sets up itself; of others a name can only be a guess, so leave it out |
-| The pull request of a run in the merge queue | lacks it: `pull_request` is empty there. The branch name that GitHub sends has the number |
-| When GitHub may be asked again | cheap: the Hub keeps `retry_after`, and the answer leaves it out |
-| Jobs that went to GitHub because no runner of one's own was free | not shown, though it is how too few runners show themselves on Linux: such a job never waits. The Hub decides it (`POST /ci/runner-lease`) and could count it |
 
 A job that GitHub never ended stays `in_progress` in the answer for weeks. Leave it out of what runs: on GitHub's machines from 6 hours on, where every job is stopped, and on a runner of one's own once that runner is offline, idle or has a newer job.
 

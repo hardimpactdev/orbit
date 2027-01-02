@@ -15,8 +15,9 @@ mission-control/<view>/
 `instances`, `processes`, `schedules`, `databases`, `operations`, `activity`, `ai-router`. The
 registry finds the folder and loads it on demand. More files in your folder are fine.
 
-**Source.** The real pages are in the Orbit panel, which is not in this repository. Take from it what
-a page shows and does; take how it looks from this lab.
+**Source.** All of these pages are approved and live. The source of the real ones is `hardimpactdev/orbit-panel`; they
+can differ in details where the Hub does not have a number. Take from there what a page shows and does, and from this
+lab how it looks.
 
 **Do not touch** anything outside your folder: not `shared/`, `registry.tsx`, `types.ts`, this file,
 `MissionControl*`, `tasks*`, `PanelBar*`, `main.tsx`, `Panel.tsx` or `desktop.css`. Those carry every
@@ -177,7 +178,7 @@ addresses.
 
 ## The Dashboard
 
-What it shows, its measures, its states and what Orbit cannot measure yet are specified in
+What it shows, its measures and its states are specified in
 [the lab's README](../../../README.md#dashboard). It says how it is going, what is changing and whether everything is
 safe, never what there is: do not add a list or a bare count to it. In the lab:
 
@@ -214,8 +215,8 @@ them. A page for which nothing is measured has none. How they look and work is
 | Firewall | blocked attempts, rules not in place | – |
 
 - **Rows of one page:** what only one page tells is in a file of its own beside the Dashboard's rows, `recording/routes.ts`.
-  `countedRow` makes one that counts: what went wrong is named first, in red. Its line in the README's table says where
-  the number would come from.
+  `countedRow` makes one that counts: what went wrong is named first, in red. The README's table says which read
+  of the Hub has a page's numbers.
 - **Rows that narrow the list** (Activity, Operations): `choose` and `is` in `recording/activity.ts` and
   `recording/operations.ts` are one choice and whether it is made. What such a list has, its count, the line under its
   bar, its pages and its end, is in `recording/Narrowed.tsx`, and so is the sentence over the rows (`Findings`). A name has it as its `run` and `pressed`, a row's number as its `press`, and a moment as the recording's `chosen`
