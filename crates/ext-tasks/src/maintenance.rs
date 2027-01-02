@@ -6,7 +6,8 @@
 //! - Dependencies: `GET /projects/{project}/dependencies` (`project:dependencies:show`) and
 //!   `GET /instances/{instance}/dependencies` (`instance:dependencies:show`); see [`dependencies`].
 //! - Public advisories: the Metrics node downloads them whole and matches locked packages in its copy; see [`advisories`].
-//! - The inventory of every Project and what the feeds say about it ([`observe`]), and the weekly maintenance round of each one with
+//! - The inventory of every Project and what the feeds say about it ([`observe`]), that of every deployed production or default Instance
+//!   ([`observe::deployed`]), and the weekly maintenance round of each one with
 //!   `maintenance` on ([`routine`]).
 //! - Project settings: `auto_merge` and `maintenance`; see [`settings`].
 
@@ -59,11 +60,12 @@ pub(super) fn services(services: &mut Registrar) {
     services.instance_as::<dyn TaskGroupFinished>(Arc::new(GroupFinished));
 }
 
-/// Restarts the CI runners in the background and closes the maintenance rounds whose tasks ended while no Hub
-/// listened. Does nothing while Tasks is disabled.
+/// Restarts the CI runners in the background, closes the maintenance rounds whose tasks ended while no Hub
+/// listened, and takes in the deployments from then. Does nothing while Tasks is disabled.
 pub(super) async fn reconcile() -> HostResult<()> {
     runners::schedule_reconcile();
-    routine::reconcile().await
+    let rounds = routine::reconcile().await;
+    rounds.and(observe::deployed::reconcile().await)
 }
 
 /// Refuses while Project `project` still has CI runners assigned.

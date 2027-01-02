@@ -57,6 +57,22 @@ pub struct DeploymentSettled {
     pub settled_at: DateTime<Utc>,
 }
 
+/// A deploy or rollback of an Instance that succeeded ([`crate::Extension::instance_deployed`]). The Instance is a production one or
+/// the default of its Project, also when that has both. A feature or task Instance never sends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the Hub fills in every field from the deployment record"
+)]
+pub struct InstanceDeployed {
+    /// The Instance that runs it now.
+    pub instance_id: i64,
+    /// The deployment. A later one of an Instance has a higher ID, also when it goes back to an earlier release.
+    pub deployment_id: i64,
+    /// The commit that it deployed or went back to, when known.
+    pub commit: Option<String>,
+}
+
 /// A deploy of a production Instance that succeeded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(

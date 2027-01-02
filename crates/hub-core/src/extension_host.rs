@@ -955,6 +955,17 @@ impl<S: Resources> Host for HubHost<S> {
         })
     }
 
+    fn deployed_instances(
+        &self,
+    ) -> BoxFuture<'_, HostResult<Vec<orbit_extension::InstanceDeployed>>> {
+        Box::pin(async {
+            outside_transaction()?;
+            db::deployments::deployed_instances()
+                .await
+                .map_err(db_error)
+        })
+    }
+
     fn production_releases(
         &self,
         project: i64,

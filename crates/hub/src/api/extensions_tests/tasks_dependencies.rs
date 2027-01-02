@@ -281,6 +281,202 @@ async fn reconcile() {
     hour().await;
 }
 
+/// The hourly tick when every source is due again. Answers what the reads of the sources were refused with.
+async fn refusals() -> Vec<String> {
+    let log = Arc::<Mutex<Vec<u8>>>::default();
+    let writer = Arc::clone(&log);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || Log(Arc::clone(&writer)))
+        .finish();
+    let logged = tracing::subscriber::set_default(subscriber);
+    reconcile().await;
+    drop(logged);
+    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    log.lines()
+        .filter(|line| line.contains("Project observation failed"))
+        .map(|line| {
+            let code = line.split_once("code=\"").unwrap().1;
+            code.split_once('"').unwrap().0.to_owned()
+        })
+        .collect()
+}
+
+/// A read over HTTP of what `path` has recorded, which MCP answers alike. It starts no Operation and has no Instance read.
+async fn read(
+    app: &laravel::Application,
+    path: &str,
+    name: &str,
+    args: Value,
+) -> (StatusCode, Value) {
+    let s = state(app).await;
+    let before = (operation_count().await, agent_scans(app).await);
+    let (status, http) = call(&s, Method::GET, path, None).await;
+    let (body, is_error) = tool(&s, name, args).await;
+    assert_eq!(is_error, status != StatusCode::OK, "{body}");
+    if is_error {
+        assert_eq!(code(&body), code(&http));
+    } else {
+        assert_eq!(body, http);
+    }
+    assert_eq!((operation_count().await, agent_scans(app).await), before);
+    (status, http)
+}
+
+async fn read_project(app: &laravel::Application) -> (StatusCode, Value) {
+    let args = json!({"project":"probe-project"});
+    read(app, PROJECT_PATH, PROJECT_TOOL, args).await
+}
+
+async fn read_instance(app: &laravel::Application, instance: i64) -> (StatusCode, Value) {
+    let path = format!("/api/v1/instances/{instance}/dependencies");
+    read(app, &path, INSTANCE_TOOL, json!({"instance":instance})).await
+}
+
+/// Each package of a read with its advisories.
+fn packages(body: &Value) -> Vec<(String, Value)> {
+    let packages = body["data"]["packages"].as_array().unwrap().iter();
+    packages
+        .map(|package| {
+            let name = package["name"].as_str().unwrap();
+            (name.to_owned(), package["advisory_ids"].clone())
+        })
+        .collect()
+}
+
+/// A `deploy` or `rollback` of `instance` to `commit` ends as Orbit records it. Answers once all that follows from it has ended.
+async fn end(
+    app: &laravel::Application,
+    instance: i64,
+    kind: &str,
+    commit: &str,
+    succeeded: bool,
+) -> String {
+    let id = begin(instance, kind, commit, succeeded).await;
+    ended(app).await;
+    id
+}
+
+/// As [`end`], and what follows goes on.
+async fn begin(instance: i64, kind: &str, commit: &str, succeeded: bool) -> String {
+    use orbit_hub_core::operations::{
+        self,
+        kinds::{INSTANCE_ROLLBACK, instances::DEPLOY},
+    };
+    let now = Utc::now();
+    let rollback = kind == db::deployments::kind::ROLLBACK;
+    let operation = if rollback { INSTANCE_ROLLBACK } else { DEPLOY };
+    let input = json!({"instance_id":instance});
+    let mut op = operations::record(NODE, operation, input).await.unwrap();
+    let id = op.id.to_string();
+    let start = db::deployments::Start {
+        instance_id: instance,
+        operation: &id,
+        kind,
+        origin: db::deployments::origin::MANUAL,
+        branch: Some("main"),
+        commit: Some(commit),
+        from_commit: None,
+    };
+    db::deployments::open(&start, now).await.unwrap();
+    let finish = db::deployments::Finish {
+        succeeded,
+        ..Default::default()
+    };
+    db::deployments::finish(&id, &finish, now).await.unwrap();
+    op.status = if succeeded {
+        db::Status::Succeeded
+    } else {
+        db::Status::Failed
+    };
+    op.finished_at = Some(now);
+    db::finish_operation(&op).await.unwrap();
+    id
+}
+
+async fn ended(app: &laravel::Application) {
+    crate::api::tests::admission_signals_settled(app).await;
+    crate::extensions::settle_background().await;
+}
+
+async fn minute() {
+    let work = crate::extensions::registry()
+        .find("tasks")
+        .unwrap()
+        .scheduled_work();
+    crate::extensions::schedule::tick("tasks", &work[6])
+        .await
+        .unwrap();
+    crate::extensions::settle_background().await;
+}
+
+/// Lets `hours` pass for what Tasks recorded of deployed Instances.
+async fn pass(hours: i64) {
+    db::sql(
+        "UPDATE task_instance_observations
+         SET next_at = strftime('%Y-%m-%dT%H:%M:%fZ', next_at, '-' || ?1 || ' hours'),
+             observed_at = strftime('%Y-%m-%dT%H:%M:%fZ', observed_at, '-' || ?1 || ' hours')",
+    )
+    .unwrap()
+    .bind(hours)
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// Everything that is recorded of a deployed Instance but its times.
+async fn evidence(instance: i64) -> Option<Value> {
+    let row = db::sql(
+        "SELECT json_object(
+            'project', project_id, 'deployment', deployment_id, 'commit', deployed_commit,
+            'of', observed_deployment_id, 'dated', observed_at IS NOT NULL, 'waits', next_at IS NOT NULL,
+            'error', last_error, 'observed', json(observed), 'inventory', json(inventory))
+         FROM task_instance_observations WHERE instance_id = ?1",
+    );
+    let row = row.unwrap().bind(instance).scalar::<String>();
+    row.await
+        .unwrap()
+        .map(|row| serde_json::from_str(&row).unwrap())
+}
+
+/// Another Instance of `project` on the node of its `default`.
+async fn instance(project: i64, name: &str, production: bool) -> i64 {
+    let instance = instances::NewInstance {
+        project_id: project,
+        node: NODE.into(),
+        worker_node: None,
+        name: name.into(),
+        branch: Some("main".into()),
+        root: None,
+        domain: None,
+        source_instance_id: None,
+        environment: Default::default(),
+    };
+    let id = instances::insert(&instance, Utc::now()).await.unwrap().id;
+    if production {
+        db::sql("UPDATE instances SET kind = 'production' WHERE id = ?1")
+            .unwrap()
+            .bind(id)
+            .statement()
+            .await
+            .unwrap();
+    }
+    id
+}
+
+/// What an agent finds in an Instance that runs `commit` with `crates`, each with its version.
+fn running(commit: &str, crates: &[(&str, &str)]) -> Value {
+    let crates = crates
+        .iter()
+        .map(|(name, version)| json!({"ecosystem":"cargo","name":name,"version":version}));
+    json!({
+        "lockfiles":["Cargo.lock"],
+        "packages":crates.collect::<Vec<_>>(),
+        "registries":true,
+        "observed":{"commit":commit,"release":null,"installed":[]},
+    })
+}
+
 /// The hourly maintenance routine. Answers how many rounds there are.
 async fn routine() -> i64 {
     let work = crate::extensions::registry()
@@ -531,6 +727,13 @@ async fn tasks_project_dependencies_read_github_and_advisories_over_http_and_mcp
         enable_tasks(&s).await;
         let project_id = create_project(&s).await;
         store_app(&s, false).await;
+        // Without an observation the packages are not known, and a read does not look for them.
+        let (status, missing) = read_project(&app).await;
+        assert_eq!((status, code(&missing)), (StatusCode::CONFLICT, "dependencies.checkout_required"));
+        assert_eq!(fixtures.scans.load(Ordering::Relaxed), 0);
+        hour().await;
+        assert_eq!(fixtures.scans.load(Ordering::Relaxed), 1);
+        fixtures.asked();
         let before = operation_count().await;
         let unavailable = async || {
             let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
@@ -574,6 +777,7 @@ async fn tasks_project_dependencies_read_github_and_advisories_over_http_and_mcp
         }}));
         assert!(tool_names(&s).await.contains(&PROJECT_TOOL.to_owned()));
         assert_eq!(operation_count().await, before);
+        assert!(fixtures.asked().is_empty(), "a read asks GitHub nothing");
 
         // An outage leaves the last good copy: what it names holds, and the rest is unknown.
         feeds.fail(Some(Failure::Interrupted));
@@ -604,12 +808,16 @@ async fn tasks_project_dependencies_without_the_app_come_from_the_checkout_in_th
             .unwrap().bind(project).statement().await.unwrap();
         let metrics = MetricsNode::place(&app, &s).await;
         metrics.follow(&feeds).await;
-        let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
-        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "source.github_app_required"));
+        assert_eq!(refusals().await, ["source.github_app_required"]);
+        let (status, body) = read_project(&app).await;
+        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "dependencies.checkout_required"));
 
         let inventory = Arc::new(Mutex::new(scanned(COMMIT, "main")));
         checkout(&app, project, Arc::clone(&inventory), inventory).await;
-        let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
+        let (status, body) = read_project(&app).await;
+        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "dependencies.checkout_unusable"));
+        assert_eq!(refusals().await, Vec::<String>::new());
+        let (status, body) = read_project(&app).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"]["source"], json!({"type":"project","project_id":project,"branch":"main","commit":COMMIT}));
         assert_eq!(body["data"]["packages"], json!([
@@ -652,12 +860,14 @@ async fn tasks_dependencies_of_a_protected_source_come_from_the_checkout_in_the_
             }
         };
         let refused = async |expected: &str| {
-            let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
-            assert_eq!((status, code(&body)), (StatusCode::CONFLICT, expected));
-            let (body, is_error) = tool(&s, PROJECT_TOOL, json!({"project":"probe-project"})).await;
-            assert!(is_error);
-            assert_eq!(code(&body), expected);
-            observe().await;
+            assert_eq!(refusals().await, [expected]);
+            let (status, body) = read_project(&app).await;
+            if observed().await.is_none() {
+                assert_eq!((status, code(&body)), (StatusCode::CONFLICT, expected));
+            } else {
+                // What was recorded last stays, with the commit that it is of.
+                assert_eq!((status, &body["data"]["source"]["commit"]), (StatusCode::OK, &json!(COMMIT)));
+            }
         };
 
         // Without a checkout there is no answer, and no request names the Project: whether nobody told of it, a webhook from
@@ -678,9 +888,8 @@ async fn tasks_dependencies_of_a_protected_source_come_from_the_checkout_in_the_
         edit["packages"] = json!([{"ecosystem":"cargo","name":"collides","version":"1.0.0"}]);
         let instance = checkout(&app, project, Arc::clone(&committed), Arc::new(Mutex::new(edit))).await;
         let read = async |commit: &str| {
-            let (status, http) = call(&s, Method::GET, PROJECT_PATH, None).await;
+            let (status, http) = read_project(&app).await;
             assert_eq!(status, StatusCode::OK, "{http}");
-            assert_eq!(tool(&s, PROJECT_TOOL, json!({"project":"probe-project"})).await, (http.clone(), false));
             assert_eq!(http["data"]["source"], json!({"type":"project","project_id":project,"branch":"main","commit":commit}));
             http["data"]["packages"].clone()
         };
@@ -689,15 +898,18 @@ async fn tasks_dependencies_of_a_protected_source_come_from_the_checkout_in_the_
         for private in [true, false] {
             tell_visibility(&s, private).await;
             fixtures.listed_private.store(private, Ordering::Relaxed);
-            assert_eq!(read(COMMIT).await, itoa);
             observe().await;
+            assert_eq!(read(COMMIT).await, itoa);
             assert!(asked().is_empty(), "the checkout is enough");
         }
         let good = observed().await;
         let advisories = r#"[{"ecosystem":"cargo","name":"itoa","version":"1.0.15","id":"RUSTSEC-2000-0001"}]"#;
         assert_eq!(good, Some(format!("acme/probe-project main {COMMIT} {advisories}")));
-        // The read of the Instance itself shows what is in its workspace.
-        let (_, workspace) = call(&s, Method::GET, &format!("/api/v1/instances/{instance}/dependencies"), None).await;
+        // What the Project has says nothing of the Instance. Its own read shows what its workspace had after it was deployed.
+        let (status, unknown) = read_instance(&app, instance).await;
+        assert_eq!((status, code(&unknown)), (StatusCode::CONFLICT, "instance.workspace_unavailable"));
+        end(&app, instance, "deploy", COMMIT, true).await;
+        let (_, workspace) = read_instance(&app, instance).await;
         assert_eq!(workspace["data"]["packages"][0]["name"], "collides");
         assert_eq!(workspace["data"]["source"]["type"], "instance");
 
@@ -714,6 +926,7 @@ async fn tasks_dependencies_of_a_protected_source_come_from_the_checkout_in_the_
         }
         // For a source that is public now, GitHub has the default branch.
         fixtures.listed_private.store(false, Ordering::Relaxed);
+        observe().await;
         let packages = read(COMMIT).await;
         assert_eq!(packages.as_array().unwrap().len(), 2, "{packages}");
         assert!(!asked().is_empty());
@@ -788,18 +1001,16 @@ async fn tasks_dependencies_refused_in_the_checkout_are_not_looked_up_at_github(
                 (kind == <rpc::DependencyScan as rpc::Call>::KIND).then(|| answer.clone().map_err(Into::into))
             });
         };
-        let refusals = [
-            (workspace(&"x".repeat(30)), StatusCode::UNPROCESSABLE_ENTITY, "dependencies.inventory_too_large"),
-            ("lockfileVersion: '99.0'\n".to_owned(), StatusCode::UNPROCESSABLE_ENTITY, "dependencies.lockfile_invalid"),
+        let invalid = [
+            (workspace(&"x".repeat(30)), "dependencies.inventory_too_large"),
+            ("lockfileVersion: '99.0'\n".to_owned(), "dependencies.lockfile_invalid"),
         ];
-        for (lockfile, status, expected) in refusals {
+        for (lockfile, expected) in invalid {
             answers(lockfile);
-            let http = call(&s, Method::GET, PROJECT_PATH, None).await;
-            assert_eq!((http.0, code(&http.1)), (status, expected));
-            let (body, is_error) = tool(&s, PROJECT_TOOL, json!({"project":"probe-project"})).await;
-            assert!(is_error);
-            assert_eq!(code(&body), expected);
-            observe().await;
+            assert_eq!(refusals().await, [expected]);
+            // A read still has the commit that was recorded before.
+            let (status, body) = read_project(&app).await;
+            assert_eq!((status, &body["data"]["source"]["commit"]), (StatusCode::OK, &json!(COMMIT)));
             assert_eq!(findings(project).await, found);
             assert!(!confirmed().await, "{expected}");
             assert!(fixtures.requests.lock().unwrap().is_empty(), "{expected}: GitHub was asked");
@@ -812,16 +1023,15 @@ async fn tasks_dependencies_refused_in_the_checkout_are_not_looked_up_at_github(
             agent.answers_for(NODE, move |kind, _| {
                 (kind == <rpc::DependencyScan as rpc::Call>::KIND).then(|| Err(error.to_owned().into()))
             });
-            let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
-            assert_eq!((status, code(&body)), (StatusCode::BAD_GATEWAY, expected));
-            observe().await;
+            assert_eq!(refusals().await, [expected]);
+            assert_eq!(read_project(&app).await.0, StatusCode::OK);
             assert!(fixtures.requests.lock().unwrap().is_empty(), "{expected}: GitHub was asked");
         }
         answers(workspace(""));
-        let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
+        observe().await;
+        let (status, body) = read_project(&app).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["data"]["packages"].as_array().unwrap().len(), 8_000);
-        observe().await;
         assert!(confirmed().await);
         assert!(fixtures.requests.lock().unwrap().is_empty());
 
@@ -833,7 +1043,8 @@ async fn tasks_dependencies_refused_in_the_checkout_are_not_looked_up_at_github(
             agent.answers_for(NODE, move |kind, _| {
                 (kind == <rpc::DependencyScan as rpc::Call>::KIND).then(|| Err(error.to_owned().into()))
             });
-            let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
+            observe().await;
+            let (status, body) = read_project(&app).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["data"]["source"]["commit"], COMMIT);
             assert!(!std::mem::take(&mut *fixtures.requests.lock().unwrap()).is_empty());
@@ -842,7 +1053,8 @@ async fn tasks_dependencies_refused_in_the_checkout_are_not_looked_up_at_github(
         answers(workspace(&"x".repeat(30)));
         let scans = agent_scans(&app).await;
         crate::presence::test_go_offline(&*crate::api::tests::state(&app).await, NODE, Utc::now()).await;
-        let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
+        observe().await;
+        let (status, body) = read_project(&app).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(agent_scans(&app).await, scans);
         assert!(!fixtures.requests.lock().unwrap().is_empty());
@@ -970,8 +1182,8 @@ async fn tasks_dependencies_keep_every_package_of_a_large_workspace_without_regi
             assert_eq!(packages[7], json!({"ecosystem":"npm","name":"@example/module-0007","version":"1.0.0","advisory_ids":null}));
             assert!(packages.iter().all(|package| package["advisory_ids"].is_null() && package.as_object().unwrap().len() == 4));
         };
+        hour().await;
         unknown(PROJECT_PATH).await;
-        crate::extensions::schedule::tick("tasks", &crate::extensions::registry().find("tasks").unwrap().scheduled_work()[3]).await.unwrap();
         let stored = db::sql("SELECT inventory FROM task_project_observations WHERE evidence IS NOT NULL")
             .unwrap().scalar::<String>().await.unwrap().expect("the observation is recorded");
         let stored: Inventory = serde_json::from_str(&stored).unwrap();
@@ -979,6 +1191,7 @@ async fn tasks_dependencies_keep_every_package_of_a_large_workspace_without_regi
 
         let inventory = Arc::new(Mutex::new(inventory));
         let instance = checkout(&app, project, Arc::clone(&inventory), inventory).await;
+        end(&app, instance, "deploy", COMMIT, true).await;
         unknown(&format!("/api/v1/instances/{instance}/dependencies")).await;
     }).await;
     server.abort();
@@ -2688,28 +2901,408 @@ async fn tasks_routine_waits_for_evidence_that_is_current() {
     server.abort();
 }
 
-/// The agent of a node that has the Instance and runs Metrics.
-struct Workspace(u64, Arc<Store>);
+/// The default and production Instances of a Project, one for a feature and one of a task, whose node finds in each what the map says.
+struct Deployed {
+    default: i64,
+    production: i64,
+    feature: i64,
+    task: i64,
+    project: i64,
+    metrics: MetricsNode,
+    finds: Arc<Mutex<BTreeMap<i64, Result<Value, &'static str>>>>,
+}
 
-impl rpc::Handler for Workspace {
+impl Deployed {
+    async fn start(app: &laravel::Application, feeds: &Feeds) -> Self {
+        let s = state(app).await;
+        enable_tasks(&s).await;
+        let project = create_project(&s).await;
+        db::sql("UPDATE projects SET source_access = 'manual' WHERE id = ?1")
+            .unwrap()
+            .bind(project)
+            .statement()
+            .await
+            .unwrap();
+        let metrics = MetricsNode::place(app, &s).await;
+        metrics.follow(feeds).await;
+        let committed = Arc::new(Mutex::new(scanned(COMMIT, "main")));
+        let default = checkout(app, project, Arc::clone(&committed), committed).await;
+        let finds = Arc::<Mutex<BTreeMap<i64, Result<Value, &'static str>>>>::default();
+        let found = Arc::clone(&finds);
+        let agent = Arc::clone(crate::api::tests::state(app).await.bus.agent().unwrap());
+        agent.answers_for(NODE, move |kind, params| {
+            (kind == <rpc::DependencyScan as rpc::Call>::KIND).then(|| {
+                if params["branch"].is_string() {
+                    return Ok(scanned(COMMIT, "main"));
+                }
+                let instance = params["instance_id"].as_i64().unwrap();
+                found.lock().unwrap()[&instance]
+                    .clone()
+                    .map_err(|error| error.to_owned().into())
+            })
+        });
+        Self {
+            default,
+            production: instance(project, "production", true).await,
+            feature: instance(project, "feature-x", false).await,
+            task: instance(project, "task-7-copy", false).await,
+            project,
+            metrics,
+            finds,
+        }
+    }
+
+    fn finds(&self, instance: i64, found: Result<Value, &'static str>) {
+        self.finds.lock().unwrap().insert(instance, found);
+    }
+}
+
+/// The Instances whose workspace was read since `before` calls of the agent.
+async fn scanned_since(app: &laravel::Application, before: usize) -> Vec<i64> {
+    let state = crate::api::tests::state(app).await;
+    let runs = state.bus.agent().unwrap().runs();
+    let scans = runs.iter().skip(before).filter(|run| {
+        run.kind == <rpc::DependencyScan as rpc::Call>::KIND && !run.params["branch"].is_string()
+    });
+    scans
+        .map(|run| run.params["instance_id"].as_i64().unwrap())
+        .collect()
+}
+
+async fn agent_calls(app: &laravel::Application) -> usize {
+    let state = crate::api::tests::state(app).await;
+    state.bus.agent().unwrap().runs().len()
+}
+
+#[tokio::test]
+async fn tasks_instance_dependencies_follow_successful_deployments_and_nothing_else() {
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub("http://127.0.0.1:9"));
+    app.scope(async || {
+        let d = Deployed::start(&app, &feeds).await;
+        reconcile().await;
+        let itoa = ("itoa".to_owned(), json!(["RUSTSEC-2000-0001"]));
+        let ryu = ("ryu".to_owned(), json!([]));
+        let of_project = read_project(&app).await;
+        assert_eq!(packages(&of_project.1), std::slice::from_ref(&itoa));
+        // No Instance has that installed for all that is known.
+        for instance in [d.default, d.production, d.feature, d.task] {
+            let (status, body) = read_instance(&app, instance).await;
+            assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "instance.workspace_unavailable"));
+        }
+
+        // Each deployment has only its own Instance read, also that of the default beside a production Instance.
+        let (a, b) = (COMMIT, NEXT_COMMIT);
+        d.finds(d.default, Ok(running(b, &[("ryu", "1.0.20")])));
+        let mut live = running(a, &[("itoa", "1.0.15")]);
+        live["observed"]["release"] = json!("instance-7-fixture");
+        live["observed"]["installed"] = json!([{"ecosystem":"cargo","missing":[],"extra":[]}]);
+        d.finds(d.production, Ok(live.clone()));
+        let mut calls = agent_calls(&app).await;
+        end(&app, d.default, "deploy", b, true).await;
+        assert_eq!(scanned_since(&app, calls).await, [d.default]);
+        assert_eq!(evidence(d.production).await, None);
+        calls = agent_calls(&app).await;
+        end(&app, d.production, "deploy", a, true).await;
+        assert_eq!(scanned_since(&app, calls).await, [d.production]);
+        let recorded = evidence(d.production).await.unwrap();
+        assert_eq!(recorded["observed"], live["observed"]);
+        assert_eq!(recorded["inventory"]["lockfiles"], json!(["Cargo.lock"]));
+        assert_eq!((&recorded["project"], &recorded["commit"]), (&json!(d.project), &json!(a)));
+        assert_eq!((&recorded["of"], &recorded["dated"]), (&recorded["deployment"], &json!(1)));
+
+        // The answer has the schema and values that it had, and each read its own revision.
+        let (status, mut body) = read_instance(&app, d.default).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        credit(&body, &feeds, "cargo", "current");
+        body["data"].as_object_mut().unwrap().remove("advisory_feeds");
+        assert_eq!(body, json!({"data":{
+            "source":{"type":"instance","project_id":d.project,"instance_id":d.default,"branch":"main"},
+            "lockfiles":["Cargo.lock"],
+            "packages":[{"ecosystem":"cargo","name":"ryu","version":"1.0.20","advisory_ids":[]}],
+        }}));
+        assert_eq!(packages(&read_instance(&app, d.production).await.1), std::slice::from_ref(&itoa));
+
+        // Production goes on and back. Nothing of the default changes with it.
+        let default = evidence(d.default).await;
+        d.finds(d.production, Ok(running(b, &[("ryu", "1.0.20")])));
+        end(&app, d.production, "deploy", b, true).await;
+        assert_eq!(packages(&read_instance(&app, d.production).await.1), std::slice::from_ref(&ryu));
+        d.finds(d.production, Ok(live));
+        calls = agent_calls(&app).await;
+        let back = end(&app, d.production, "rollback", a, true).await;
+        assert_eq!(scanned_since(&app, calls).await, [d.production]);
+        assert_eq!(packages(&read_instance(&app, d.production).await.1), std::slice::from_ref(&itoa));
+        assert_eq!(evidence(d.default).await, default);
+
+        // Nothing else has an Instance read: what failed, a feature or task Instance, a success that is told of again, a Hub start,
+        // or the time.
+        let recorded = (default, evidence(d.production).await);
+        calls = agent_calls(&app).await;
+        end(&app, d.production, "deploy", b, false).await;
+        end(&app, d.production, "rollback", b, false).await;
+        end(&app, d.default, "deploy", a, false).await;
+        end(&app, d.feature, "deploy", a, true).await;
+        end(&app, d.task, "deploy", a, true).await;
+        let kind = orbit_hub_core::operations::kinds::INSTANCE_ROLLBACK;
+        let again = db::deployments::deployed(kind, &back).await.unwrap().unwrap();
+        orbit_hub_core::extensions::spawn_instance_deployed(again).await;
+        ended(&app).await;
+        let tasks = crate::extensions::registry().find("tasks").unwrap();
+        tasks.reconcile_runtime().await.unwrap();
+        ended(&app).await;
+        pass(6).await;
+        reconcile().await;
+        minute().await;
+        assert_eq!(scanned_since(&app, calls).await, Vec::<i64>::new());
+        for instance in [d.feature, d.task] {
+            assert_eq!(evidence(instance).await, None);
+            assert_eq!(read_instance(&app, instance).await.0, StatusCode::CONFLICT);
+        }
+
+        // Nor does a feed that changed. What is recorded is matched in it at the next read.
+        let collides = advisory("RUSTSEC-2000-0009", Ecosystem::Cargo, "ryu", &json!([{"introduced":"0"}]));
+        feeds.publish(Ecosystem::Cargo, &[collides]);
+        d.metrics.refresh(Utc::now() + TimeDelta::hours(25)).await;
+        hour().await;
+        minute().await;
+        let changed = [("ryu".to_owned(), json!(["RUSTSEC-2000-0009"]))];
+        assert_eq!(packages(&read_instance(&app, d.default).await.1), changed);
+        assert_eq!(packages(&read_instance(&app, d.production).await.1), [("itoa".to_owned(), json!([]))]);
+        assert_eq!(packages(&read_project(&app).await.1), [("itoa".to_owned(), json!([]))]);
+        assert_eq!(scanned_since(&app, calls).await, Vec::<i64>::new());
+        assert_eq!((evidence(d.default).await, evidence(d.production).await), recorded);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tasks_instance_dependencies_are_stale_and_not_clean_until_a_retry_succeeds() {
+    const AWAY: &str = "rpc.failed: synthetic-secret";
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub("http://127.0.0.1:9"));
+    app.scope(async || {
+        let d = Deployed::start(&app, &feeds).await;
+        let both = [("itoa", "1.0.15"), ("ryu", "1.0.20")];
+        let itoa = ("itoa".to_owned(), json!(["RUSTSEC-2000-0001"]));
+        let clean = [itoa.clone(), ("ryu".to_owned(), json!([]))];
+        let stale = [itoa, ("ryu".to_owned(), Value::Null)];
+        d.finds(d.production, Ok(running(COMMIT, &both)));
+        d.finds(d.default, Err(AWAY));
+        end(&app, d.production, "deploy", COMMIT, true).await;
+        assert_eq!(packages(&read_instance(&app, d.production).await.1), clean);
+        // It was never read, so the lockfiles of the Project do not stand in for it, also once they are recorded.
+        end(&app, d.default, "deploy", COMMIT, true).await;
+        reconcile().await;
+        assert_eq!(read_project(&app).await.0, StatusCode::OK);
+        let (status, body) = read_instance(&app, d.default).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "instance.workspace_unavailable")
+        );
+
+        // Both sleep. The evidence of the deployment before stays, and proves nothing to be clean.
+        db::sql("UPDATE instances SET power = 'asleep'")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        d.finds(d.production, Err(AWAY));
+        end(&app, d.production, "deploy", NEXT_COMMIT, true).await;
+        let (status, body) = read_instance(&app, d.production).await;
+        assert_eq!((status, packages(&body)), (StatusCode::OK, stale.to_vec()));
+        let owed = evidence(d.production).await.unwrap();
+        assert_eq!(
+            (&owed["error"], &owed["waits"]),
+            (&json!("dependencies.agent_unavailable"), &json!(1))
+        );
+        assert_ne!(owed["of"], owed["deployment"]);
+        assert!(!format!("{owed}{body}").contains("synthetic-secret"));
+
+        // A retry waits for its time, and has only those read that are owed. One that still fails does not hold up the other.
+        let calls = agent_calls(&app).await;
+        d.finds(d.production, Ok(running(NEXT_COMMIT, &both)));
+        minute().await;
+        assert_eq!(scanned_since(&app, calls).await, Vec::<i64>::new());
+        pass(1).await;
+        minute().await;
+        let mut asked = scanned_since(&app, calls).await;
+        asked.sort_unstable();
+        assert_eq!(asked, [d.default, d.production]);
+        assert_eq!(packages(&read_instance(&app, d.production).await.1), clean);
+
+        // Once the agent of the node is back, only what is still owed is read, and at once.
+        let calls = agent_calls(&app).await;
+        d.finds(d.default, Ok(running(COMMIT, &both)));
+        orbit_hub_core::extensions::spawn_node_agent_returned(NODE.into()).await;
+        ended(&app).await;
+        assert_eq!(scanned_since(&app, calls).await, [d.default]);
+        assert_eq!(packages(&read_instance(&app, d.default).await.1), clean);
+
+        // Nobody was woken for it.
+        let asleep = db::sql("SELECT count(*) FROM instances WHERE power = 'asleep'").unwrap();
+        assert_eq!(asleep.scalar::<i64>().await.unwrap(), Some(4));
+        let wakes = db::sql("SELECT count(*) FROM operations WHERE kind LIKE '%wake%'").unwrap();
+        assert_eq!(wakes.scalar::<i64>().await.unwrap(), Some(0));
+
+        // An agent from before tells of no release. What it finds is known, and nothing is proven by it.
+        let mut older = running(NEXT_COMMIT, &both);
+        older.as_object_mut().unwrap().remove("observed");
+        d.finds(d.production, Ok(older));
+        end(&app, d.production, "deploy", NEXT_COMMIT, true).await;
+        assert_eq!(
+            evidence(d.production).await.unwrap()["observed"],
+            Value::Null
+        );
+        assert_eq!(packages(&read_instance(&app, d.production).await.1), stale);
+
+        // A stale feed still says so, and a missing one.
+        feeds.fail(Some(Failure::Refused));
+        d.metrics.refresh(Utc::now() + TimeDelta::hours(25)).await;
+        let (_, body) = read_instance(&app, d.default).await;
+        credit(&body, &feeds, "cargo", "stale");
+        assert_eq!(packages(&body), stale);
+        d.metrics
+            .fail(Some("rpc.unknown: no call metrics.advisories"));
+        let (status, body) = read_instance(&app, d.default).await;
+        assert_eq!(
+            (status, code(&body)),
+            (
+                StatusCode::BAD_GATEWAY,
+                "dependencies.advisories_unavailable"
+            )
+        );
+    })
+    .await;
+}
+
+/// A grant to the node of an Instance opens the read of that one and of its Project, and of no Instance or Project elsewhere.
+#[tokio::test]
+async fn tasks_dependencies_recorded_of_one_instance_need_a_grant_to_its_node() {
+    const OPERATOR: [u8; 4] = [10, 44, 0, 40];
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub("http://127.0.0.1:9"));
+    app.scope(async || {
+        let d = Deployed::start(&app, &feeds).await;
+        let now = Utc::now();
+        for node in ["operator", "elsewhere"] {
+            db::insert_node(node, "ssh.example.com", &[], now).await.unwrap();
+        }
+        db::access::set_address("operator", Some("10.44.0.40")).await.unwrap();
+        d.finds(d.default, Ok(running(COMMIT, &[("itoa", "1.0.15")])));
+        d.finds(d.production, Ok(running(COMMIT, &[("collides", "1.0.0")])));
+        reconcile().await;
+        for instance in [d.default, d.production] {
+            end(&app, instance, "deploy", COMMIT, true).await;
+        }
+        db::sql("UPDATE instances SET node = (SELECT id FROM nodes WHERE name = 'elsewhere') WHERE id = ?1")
+            .unwrap().bind(d.production).statement().await.unwrap();
+        let peer = async |path: String| {
+            let answer = app.get(path).with_ip(OPERATOR).await;
+            (answer.status(), answer.text())
+        };
+        let s = state(&app).await;
+        let other = json!({"slug":"other-project", "type":"generic"});
+        assert_eq!(call(&s, Method::POST, "/api/v1/projects", Some(other)).await.0, StatusCode::CREATED);
+        let other = "/api/v1/projects/other-project/dependencies".to_owned();
+        let path = |instance: i64| format!("/api/v1/instances/{instance}/dependencies");
+        for path in [path(d.default), path(d.production), PROJECT_PATH.to_owned(), other.clone()] {
+            assert_eq!(peer(path).await.0, StatusCode::FORBIDDEN);
+        }
+        db::access::add_grant("operator", NODE, now).await.unwrap();
+        for path in [path(d.default), PROJECT_PATH.to_owned()] {
+            let (status, body) = peer(path).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.contains("itoa") && !body.contains("collides"), "{body}");
+        }
+        for path in [path(d.production), other] {
+            let (status, body) = peer(path).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(!body.contains("collides") && !body.contains("itoa"), "{body}");
+        }
+    })
+    .await;
+}
+
+/// The agent of a node that has the Instances and runs Metrics. Each workspace is a folder here, named after its Instance.
+struct Workspaces {
+    root: std::path::PathBuf,
+    feeds: Arc<Store>,
+    /// The Instances whose workspace was read.
+    scans: Mutex<Vec<u64>>,
+    /// The next read of a workspace goes on once the sender is gone.
+    held: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// It tells no more than an agent from before did.
+    older: AtomicBool,
+}
+
+impl Workspaces {
+    /// Has `instance` run `commit`: the public crates, or for a release the public Composer packages and the record of the `installed` ones.
+    fn deploy(&self, instance: i64, commit: &str, release: Option<&str>) {
+        let root = self.root.join(instance.to_string());
+        let _ = std::fs::remove_dir_all(&root);
+        for folder in [".git", "vendor/composer"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let write = |path: &str, bytes: &[u8]| std::fs::write(root.join(path), bytes).unwrap();
+        match release {
+            None => {
+                write(".git/HEAD", commit.as_bytes());
+                write("Cargo.lock", CARGO);
+            }
+            Some(installed) => {
+                write(
+                    ".orbit-release",
+                    format!("commit={commit}\ninstance_id={instance}\n").as_bytes(),
+                );
+                write("composer.lock", COMPOSER);
+                write("vendor/composer/installed.json", installed.as_bytes());
+            }
+        }
+    }
+
+    fn scans(&self) -> Vec<u64> {
+        std::mem::take(&mut *self.scans.lock().unwrap())
+    }
+}
+
+impl rpc::Handler for Workspaces {
     fn metrics_advisories(&self, query: advisories::Query) -> Result<advisories::Reply, String> {
-        self.1.answer(&query, Utc::now())
+        self.feeds.answer(&query, Utc::now())
     }
 
     async fn metrics_advisories_refresh(
         &self,
         _: advisories::Refresh,
     ) -> Result<Vec<advisories::Feed>, String> {
-        self.1.refresh(Utc::now()).await;
-        Ok(self.1.feeds(Utc::now()))
+        self.feeds.refresh(Utc::now()).await;
+        Ok(self.feeds.feeds(Utc::now()))
     }
 
     fn dependency_scan(&self, call: rpc::DependencyScan) -> Result<Inventory, String> {
-        assert_eq!(call.instance_id, self.0);
-        assert!(!call.production);
-        orbit_agent::dependencies::scan(
-            |file| Ok((file == Lockfile::Cargo).then(|| CARGO.to_vec())),
-        )
+        if call.branch.is_some() {
+            return Err("dependencies.checkout_unusable: synthetic".into());
+        }
+        let root = self.root.join(call.instance_id.to_string());
+        let read = |path: &str| std::fs::read(root.join(path)).ok();
+        let release = call
+            .production
+            .then(|| format!("instance-{}-fixture", call.instance_id));
+        let scan = || orbit_agent::dependencies::scan(|file| Ok(read(file.name())));
+        let found = orbit_agent::dependencies::observe(release, read, scan);
+        self.scans.lock().unwrap().push(call.instance_id);
+        let held = self.held.lock().unwrap().take();
+        if let Some(held) = held {
+            let _ = held.recv();
+        }
+        let older = self.older.load(Ordering::Relaxed);
+        found.map(|found| Inventory {
+            observed: found.observed.filter(|_| !older),
+            ..found
+        })
     }
 
     fn process_logs(&self, _: rpc::ProcessLogs) -> Result<rpc::ProcessLogsReply, String> {
@@ -2758,53 +3351,178 @@ async fn live_nats_tasks_instance_dependencies_round_trip_through_the_agent_rpc(
         db::record_seal_key(NODE, &seal.public()).await.unwrap();
         // The test's agent knows itself by its node's name, as one from before the identities does.
         db::node_wire::test_legacy(NODE, None).await;
-        let instance = instances::insert(&instances::NewInstance {
-            project_id: project, node: NODE.into(), worker_node: None, name: "work".into(), branch: Some("work".into()),
-            root: None, domain: None, source_instance_id: None, environment: Default::default(),
-        }, now).await.unwrap();
+        let default = instance(project, "default", false).await;
+        let production = instance(project, "production", true).await;
+        let feature = instance(project, "feature-x", false).await;
+        let task = instance(project, "task-7-copy", false).await;
         db::set_role(NODE, "app-dev", "active", now).await.unwrap();
         db::sql(
             "INSERT INTO metrics_stack (id, node, domain, deployment, readiness)
              VALUES (1, (SELECT id FROM nodes WHERE name = ?1), 'metrics.orbit', 'd', 'ready')",
         ).unwrap().bind(NODE).statement().await.unwrap();
-        let path = format!("/api/v1/instances/{}/dependencies", instance.id);
+        let agent = Arc::new(Workspaces {
+            root: folder.path().join("workspaces"), feeds: store,
+            scans: Mutex::default(), held: Mutex::default(), older: AtomicBool::new(false),
+        });
         let client = live.node(NODE, &node_key).await;
-        let subscriber = rpc::serve(client.clone(), "alt", NODE, seal, Arc::new(Workspace(instance.id.try_into().unwrap(), store)));
-        tokio::pin!(subscriber);
-        tokio::select! {
-            biased;
-            result = &mut subscriber => panic!("agent's call server ended: {result:?}"),
-            () = async {
-                client.flush().await.unwrap();
-                let before = operation_count().await;
-                // A read never has a feed checked, so the time of a request tells nothing either.
-                let (status, missing) = call(&s, Method::GET, &path, None).await;
-                assert_eq!(status, StatusCode::OK, "{missing}");
-                assert_eq!(missing["data"]["advisory_feeds"][0]["state"], "missing");
-                assert!(missing["data"]["packages"][1]["advisory_ids"].is_null());
-                assert!(feeds.requests().is_empty());
-                let minute = &crate::extensions::registry().find("tasks").unwrap().scheduled_work()[6];
-                crate::extensions::schedule::tick("tasks", minute).await.unwrap();
-                let (status, mut http) = call(&s, Method::GET, &path, None).await;
-                assert_eq!(status, StatusCode::OK, "{http}");
-                let args = json!({"instance":instance.id});
-                assert_eq!(tool(&s, INSTANCE_TOOL, args).await, (http.clone(), false));
-                credit(&http, &feeds, "cargo", "current");
-                http["data"].as_object_mut().unwrap().remove("advisory_feeds");
-                assert_eq!(http, json!({"data":{
-                    "source":{"type":"instance","project_id":project,"instance_id":instance.id,"branch":"work"},
-                    "lockfiles":["Cargo.lock"],
-                    "packages":[
-                        {"ecosystem":"cargo","name":"itoa","version":"1.0.15","advisory_ids":["RUSTSEC-2000-0001"]},
-                        {"ecosystem":"cargo","name":"ryu","version":"1.0.20","advisory_ids":[]},
-                    ]
-                }}));
-                assert_eq!(operation_count().await, before);
-                let asked: Vec<_> = feeds.requests().into_iter().map(|request| (request.uri, request.body)).collect();
-                let whole = ["/Packagist/all.zip", "/npm/all.zip", "/crates.io/all.zip"];
-                assert_eq!(asked, whole.map(|uri| (uri.to_owned(), Vec::new())));
-            } => {}
+        let mut serving = tokio::task::JoinSet::new();
+        let serve = async |serving: &mut tokio::task::JoinSet<_>| {
+            let (calls, seal, agent) = (client.clone(), Arc::clone(&seal), Arc::clone(&agent));
+            serving.spawn(async move { rpc::serve(calls, "alt", NODE, seal, agent).await });
+            // The subscription is there once somebody answers, whatever that says.
+            let subject = orbit_proto::subject::rpc("alt", NODE);
+            while live.hub.request(subject.clone(), "".into()).await.is_err() {
+                tokio::task::yield_now().await;
+            }
+        };
+        serve(&mut serving).await;
+        let id = |instance: i64| u64::try_from(instance).unwrap();
+        let of = async |instance: i64| {
+            let path = format!("/api/v1/instances/{instance}/dependencies");
+            let before = operation_count().await;
+            let (status, http) = call(&s, Method::GET, &path, None).await;
+            let (mcp, is_error) = tool(&s, INSTANCE_TOOL, json!({"instance":instance})).await;
+            assert_eq!(is_error, status != StatusCode::OK);
+            assert!(is_error || mcp == http);
+            assert_eq!(operation_count().await, before);
+            (status, http)
+        };
+        let whole = r#"{"packages":[{"name":"psr/container","version":"2.0.2"},{"name":"psr/log","version":"3.0.2"}]}"#;
+        let partly = r#"{"packages":[{"name":"psr/log","version":"3.0.2"}]}"#;
+
+        // A deployment has its own Instance read, and no other.
+        for instance in [default, production, feature, task] {
+            assert_eq!(of(instance).await.0, StatusCode::CONFLICT);
         }
+        agent.deploy(default, COMMIT, None);
+        agent.deploy(production, COMMIT, Some(partly));
+        end(&app, production, "deploy", COMMIT, true).await;
+        assert_eq!(agent.scans(), [id(production)]);
+        // Neither that nor a read has a feed checked, so the time of a request tells nothing either.
+        let (status, missing) = of(production).await;
+        assert_eq!(status, StatusCode::OK, "{missing}");
+        assert_eq!(missing["data"]["advisory_feeds"][0]["state"], "missing");
+        assert!(missing["data"]["packages"][1]["advisory_ids"].is_null());
+        assert!(feeds.requests().is_empty());
+        end(&app, default, "deploy", COMMIT, true).await;
+        assert_eq!(agent.scans(), [id(default)]);
+        let first = evidence(default).await.unwrap();
+        assert_eq!(first["observed"], json!({"commit":COMMIT,"release":null,"installed":[]}));
+        assert_eq!(first["inventory"]["lockfiles"], json!(["Cargo.lock"]));
+        let released = evidence(production).await.unwrap();
+        assert_eq!(released["inventory"]["lockfiles"], json!(["composer.lock"]));
+        assert_eq!(released["observed"], json!({
+            "commit":COMMIT, "release":format!("instance-{production}-fixture"),
+            "installed":[{"ecosystem":"composer","missing":[{"ecosystem":"composer","name":"psr/container","version":"2.0.2"}],"extra":[]}],
+        }));
+
+        minute().await;
+        let (status, mut http) = of(default).await;
+        assert_eq!(status, StatusCode::OK, "{http}");
+        credit(&http, &feeds, "cargo", "current");
+        http["data"].as_object_mut().unwrap().remove("advisory_feeds");
+        assert_eq!(http, json!({"data":{
+            "source":{"type":"instance","project_id":project,"instance_id":default,"branch":"main"},
+            "lockfiles":["Cargo.lock"],
+            "packages":[
+                {"ecosystem":"cargo","name":"itoa","version":"1.0.15","advisory_ids":["RUSTSEC-2000-0001"]},
+                {"ecosystem":"cargo","name":"ryu","version":"1.0.20","advisory_ids":[]},
+            ]
+        }}));
+        let asked: Vec<_> = feeds.requests().into_iter().map(|request| (request.uri, request.body)).collect();
+        let archives = ["/Packagist/all.zip", "/npm/all.zip", "/crates.io/all.zip"];
+        assert_eq!(asked, archives.map(|uri| (uri.to_owned(), Vec::new())));
+
+        // What failed, other Instances, the time and a success that comes twice have nothing read.
+        end(&app, production, "deploy", NEXT_COMMIT, false).await;
+        end(&app, production, "rollback", NEXT_COMMIT, false).await;
+        end(&app, feature, "deploy", COMMIT, true).await;
+        end(&app, task, "deploy", COMMIT, true).await;
+        pass(6).await;
+        hour().await;
+        minute().await;
+        for event in db::deployments::deployed_instances().await.unwrap() {
+            orbit_hub_core::extensions::spawn_instance_deployed(event).await;
+        }
+        ended(&app).await;
+        assert!(agent.scans().is_empty());
+        assert_eq!((evidence(default).await, evidence(production).await), (Some(first.clone()), Some(released)));
+
+        // The agent is gone once production was deployed, and both Instances sleep.
+        db::sql("UPDATE instances SET power = 'asleep'").unwrap().statement().await.unwrap();
+        serving.shutdown().await;
+        client.flush().await.unwrap();
+        agent.deploy(production, NEXT_COMMIT, Some(whole));
+        end(&app, production, "deploy", NEXT_COMMIT, true).await;
+        let owed = evidence(production).await.unwrap();
+        assert_eq!((&owed["commit"], &owed["observed"]["commit"]), (&json!(NEXT_COMMIT), &json!(COMMIT)));
+        assert_eq!((&owed["error"], &owed["waits"]), (&json!("dependencies.agent_unavailable"), &json!(1)));
+        serve(&mut serving).await;
+        let advisories = async |instance: i64| {
+            let (status, body) = of(instance).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            packages(&body)
+        };
+        let named = ("psr/log".to_owned(), json!(["GHSA-composer-fixture"]));
+        let stale = [("psr/container".to_owned(), Value::Null), named.clone()];
+        let clean = [("psr/container".to_owned(), json!([])), named];
+        assert_eq!(advisories(production).await, stale);
+        assert!(agent.scans().is_empty());
+
+        // While its retry is under way the default is deployed, and then production goes back. The late answer changes nothing.
+        let (release, held) = std::sync::mpsc::channel();
+        *agent.held.lock().unwrap() = Some(held);
+        pass(1).await;
+        let work = &crate::extensions::registry().find("tasks").unwrap().scheduled_work()[6];
+        crate::extensions::schedule::tick("tasks", work).await.unwrap();
+        while agent.scans.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(agent.scans(), [id(production)]);
+        let until = async |instance: i64, commit: &str| loop {
+            let found = evidence(instance).await.unwrap();
+            if found["of"] == found["deployment"] && found["commit"] == commit {
+                break found;
+            }
+            tokio::task::yield_now().await;
+        };
+        agent.deploy(default, NEXT_COMMIT, None);
+        let finish = async {
+            until(default, NEXT_COMMIT).await;
+            agent.deploy(production, COMMIT, Some(partly));
+        };
+        tokio::join!(begin(default, "deploy", NEXT_COMMIT, true), finish);
+        begin(production, "rollback", COMMIT, true).await;
+        let back = until(production, COMMIT).await;
+        drop(release);
+        ended(&app).await;
+        assert_eq!(evidence(production).await, Some(back.clone()));
+        assert_eq!(back["observed"]["commit"], COMMIT);
+        assert_eq!(agent.scans(), [id(default), id(production)]);
+        assert_eq!(advisories(production).await, clean);
+
+        // After another outage that no deployment follows, the retry has only the affected one read.
+        serving.shutdown().await;
+        client.flush().await.unwrap();
+        agent.deploy(production, NEXT_COMMIT, Some(whole));
+        end(&app, production, "deploy", NEXT_COMMIT, true).await;
+        serve(&mut serving).await;
+        assert_eq!(advisories(production).await, stale);
+        pass(1).await;
+        minute().await;
+        assert_eq!(agent.scans(), [id(production)]);
+        assert_eq!(evidence(production).await.unwrap()["observed"]["installed"], json!([{"ecosystem":"composer","missing":[],"extra":[]}]));
+        assert_eq!(advisories(production).await, clean);
+
+        // An agent from before tells nothing of the release, so nothing is proven to be clean.
+        agent.older.store(true, Ordering::Relaxed);
+        end(&app, production, "deploy", NEXT_COMMIT, true).await;
+        assert_eq!(evidence(production).await.unwrap()["observed"], Value::Null);
+        assert_eq!(advisories(production).await, stale);
+        let asleep = db::sql("SELECT count(*) FROM instances WHERE power = 'asleep'").unwrap();
+        assert_eq!(asleep.scalar::<i64>().await.unwrap(), Some(4));
+        let wakes = db::sql("SELECT count(*) FROM operations WHERE kind LIKE '%wake%'").unwrap();
+        assert_eq!(wakes.scalar::<i64>().await.unwrap(), Some(0));
     }).await;
     assert!(live.violations().is_empty(), "{:?}", live.violations());
 }

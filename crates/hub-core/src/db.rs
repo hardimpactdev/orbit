@@ -1472,6 +1472,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         crate::operations::kinds::INSTANCE_TRANSFER | crate::operations::kinds::ROLE_RELOCATE
     );
     let deployment_settled = deployments::settled(&op.kind, &op.id.to_string()).await?;
+    let instance_deployed = deployments::deployed(&op.kind, &op.id.to_string()).await?;
     laravel::db::after_commit(move || async move {
         // The Operation ended: its holds go, and every waiter checks again.
         if let Ok(state) = laravel::container::resolve::<crate::AppState>().await {
@@ -1511,6 +1512,9 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         }
         if let Some(event) = deployment_settled {
             crate::extensions::spawn_deployment_settled(event).await;
+        }
+        if let Some(event) = instance_deployed {
+            crate::extensions::spawn_instance_deployed(event).await;
         }
         Ok(())
     })

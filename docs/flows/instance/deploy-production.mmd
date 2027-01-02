@@ -144,6 +144,7 @@ sequenceDiagram
     %%> Result:
     %%> - updates `container`, `address`, `release_live`, `release_old`, `release_artifact`, and Process records in one transaction from the agent's result and readback (a failed readback reports `deployment.selection_unconfirmed`): when the new release serves (including a failure after switching), planned Processes become `active` with their new specs and removed Project processes are deleted; when the previous release still serves, existing Process records stay as they were and only new `creating` rows inserted for this deploy are deleted
     %%> - settles the Deployment history row (a manual deploy pauses automatic deployment until re-enabled) and marks `instance.deploy` `succeeded` or `failed`
+    %%> - after a success, tells enabled extensions that the Instance was deployed: the tasks extension then reads its dependencies, outside this Operation
     loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       G-->>C: 200 OK<br/>running · succeeded · failed

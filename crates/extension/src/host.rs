@@ -1040,6 +1040,8 @@ pub trait Host: Transactions {
     fn recent_settled_deployments(
         &self,
     ) -> BoxFuture<'_, HostResult<Vec<crate::DeploymentSettled>>>;
+    /// The last deploy or rollback that succeeded of every production Instance and every default, from the deployment history.
+    fn deployed_instances(&self) -> BoxFuture<'_, HostResult<Vec<crate::InstanceDeployed>>>;
     /// The successful deploys of the production Instances of Project `project` that the deployment history still has. A
     /// default Instance is none, also when the Project has no production Instance, and neither is a rollback or a Hub release.
     fn production_releases(

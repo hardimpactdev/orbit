@@ -1,10 +1,13 @@
 //! Package inventories shared by Project and Instance dependency scans.
 
+mod installed;
 mod javascript;
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+
+pub use self::installed::{Installed, Manifest, Observed};
 
 /// Maximum bytes read from any one lockfile.
 pub const MAX_LOCKFILE_BYTES: usize = 8 * 1024 * 1024;
@@ -123,6 +126,10 @@ pub struct Inventory {
     /// The commit whose files were read. `None` for the files of a workspace, which can differ from any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<Head>,
+    /// What the scan of a workspace saw of the Instance itself, which no lockfile proves. `None` for the files of a commit, and from
+    /// an older agent, so then it is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<Observed>,
 }
 
 /// The commit that a checkout is at.
@@ -148,7 +155,18 @@ impl Inventory {
             packages: distinct(packages),
             registries: true,
             head: None,
+            observed: None,
         }
+    }
+
+    /// Leaves out what is installed when that does not fit in a reply anymore. It is unknown then, and the lockfiles are not.
+    pub fn bounded(mut self) -> Self {
+        if !self.fits_reply()
+            && let Some(observed) = &mut self.observed
+        {
+            observed.installed.clear();
+        }
+        self
     }
 
     /// Whether `package`, one of [`Self::packages`], is proven to be of the public registry of its ecosystem.
@@ -207,6 +225,19 @@ struct ComposerPackage {
     notification_url: Option<String>,
 }
 
+impl ComposerPackage {
+    fn identity(self) -> Package {
+        Package {
+            ecosystem: Ecosystem::Composer,
+            name: self.identity.name,
+            version: self.identity.version,
+            unverified: self
+                .notification_url
+                .is_none_or(|url| !COMPOSER_PUBLIC.contains(&url.as_str())),
+        }
+    }
+}
+
 /// The repositories that the public Packagist feed has advisories for.
 const COMPOSER_PUBLIC: [&str; 2] = [
     "https://packagist.org/downloads/",
@@ -224,14 +255,7 @@ fn composer(bytes: &[u8]) -> Option<Vec<Package>> {
         lock.packages
             .into_iter()
             .chain(lock.dev)
-            .map(|p| Package {
-                ecosystem: Ecosystem::Composer,
-                name: p.identity.name,
-                version: p.identity.version,
-                unverified: p
-                    .notification_url
-                    .is_none_or(|url| !COMPOSER_PUBLIC.contains(&url.as_str())),
-            })
+            .map(ComposerPackage::identity)
             .collect(),
     )
 }

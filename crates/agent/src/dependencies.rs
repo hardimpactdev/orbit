@@ -3,7 +3,9 @@
 use std::time::Instant;
 
 use orbit_git::{At, Committed, NodeSystem};
-use orbit_proto::dependencies::{Head, Inventory, Lockfile, MAX_LOCKFILE_BYTES};
+use orbit_proto::dependencies::{
+    Head, Installed, Inventory, Lockfile, MAX_LOCKFILE_BYTES, Manifest, Observed,
+};
 
 /// Where the checkout is whose Git folder `read` reads files of. `None` when that does not tell, as in a linked worktree.
 pub fn head(read: impl Fn(&str) -> Option<Vec<u8>>) -> Option<Head> {
@@ -88,6 +90,54 @@ pub fn committed(
     })?;
     inventory.head = Some(head);
     Ok(inventory)
+}
+
+/// The commit that a workspace is at, by its checkout or the stamp of a release without one. `read` reads a file under it.
+fn revision(read: impl Fn(&str) -> Option<Vec<u8>>) -> Option<String> {
+    if let Some(head) = head(|path| read(&format!(".git/{path}"))) {
+        return Some(head.commit);
+    }
+    let stamp = String::from_utf8(read(".orbit-release")?).ok()?;
+    let commit = stamp
+        .lines()
+        .find_map(|line| line.strip_prefix("commit="))?;
+    let hex = |byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    (matches!(commit.len(), 40 | 64) && commit.bytes().all(hex)).then(|| commit.to_owned())
+}
+
+/// Has `scan` read the lockfiles of a workspace, and adds what else it tells of the Instance: its commit, the `release` that it is,
+/// and what is installed. What cannot be read of that stays unknown and refuses nothing.
+///
+/// A workspace that goes to another commit meanwhile is refused, as its files can be of both.
+pub fn observe(
+    release: Option<String>,
+    read: impl Fn(&str) -> Option<Vec<u8>>,
+    scan: impl FnOnce() -> Result<Inventory, String>,
+) -> Result<Inventory, String> {
+    let commit = revision(&read);
+    let mut inventory = scan()?;
+    let manifests = inventory
+        .lockfiles
+        .iter()
+        .filter_map(|name| Manifest::of(name));
+    let installed = manifests
+        .filter_map(|manifest| {
+            let packages = manifest.parse(&read(manifest.path())?)?;
+            Some(Installed::of(manifest.ecosystem(), &inventory, packages))
+        })
+        .collect();
+    if revision(&read) != commit {
+        return Err(
+            "dependencies.checkout_unusable: the workspace went to another commit during the scan"
+                .into(),
+        );
+    }
+    inventory.observed = Some(Observed {
+        commit,
+        release,
+        installed,
+    });
+    Ok(inventory.bounded())
 }
 
 /// Reads and parses the supported files at the checkout root. The reader distinguishes absent
@@ -294,6 +344,66 @@ mod tests {
         assert!(
             refused.starts_with("dependencies.lockfile_invalid: "),
             "{refused}"
+        );
+    }
+
+    /// A workspace is read as it is, and says itself which release it is.
+    #[test]
+    fn a_workspace_tells_its_release_and_what_is_installed() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let read = |path: &str| std::fs::read(root.join(path)).ok();
+        let lockfiles = || scan(|file| Ok(read(file.name())));
+        let scanned =
+            |release: Option<&str>| observe(release.map(str::to_owned), read, lockfiles).unwrap();
+        write("Cargo.lock", &cargo("locked"));
+        write("package-lock.json", &npm("locked"));
+
+        // Nothing tells the commit or what is installed, and the lockfiles do not stand in for it.
+        let observed = scanned(None).observed.unwrap();
+        assert_eq!(observed, Observed::default());
+
+        // A release without a checkout has a stamp, and its npm left a record of something else.
+        let (stamped, commit) = ("1".repeat(40), "a".repeat(40));
+        write(
+            ".orbit-release",
+            &format!("commit={stamped}\ninstance_id=7\n"),
+        );
+        write("node_modules/.package-lock.json", &npm("installed"));
+        let inventory = scanned(Some("instance-7-fixture"));
+        assert_eq!(inventory.packages.len(), 2);
+        let observed = inventory.observed.unwrap();
+        assert_eq!(observed.commit, Some(stamped));
+        assert_eq!(observed.release.as_deref(), Some("instance-7-fixture"));
+        let [installed] = &*observed.installed else {
+            panic!("{observed:?}")
+        };
+        assert_eq!(installed.missing[0].name, "locked");
+        assert_eq!(installed.extra[0].name, "installed");
+
+        // A checkout counts before a stamp. A record that cannot be read tells nothing.
+        write(".git/HEAD", &format!("{commit}\n"));
+        write("node_modules/.package-lock.json", "synthetic-secret");
+        let observed = scanned(None).observed.unwrap();
+        assert_eq!(
+            (observed.commit, observed.installed),
+            (Some(commit), vec![])
+        );
+
+        // Files from before and after a deployment are of neither.
+        let moved = observe(None, read, || {
+            write(".git/HEAD", &format!("{}\n", "b".repeat(40)));
+            lockfiles()
+        })
+        .unwrap_err();
+        assert!(
+            moved.starts_with("dependencies.checkout_unusable: "),
+            "{moved}"
         );
     }
 }

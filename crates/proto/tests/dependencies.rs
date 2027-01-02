@@ -1,4 +1,6 @@
-use orbit_proto::dependencies::{Ecosystem, Inventory, Lockfile, Package};
+use orbit_proto::dependencies::{
+    Ecosystem, Installed, Inventory, Lockfile, Manifest, Observed, Package,
+};
 
 const COMPOSER: &[u8] = include_bytes!("fixtures/dependencies/composer.lock");
 const CARGO: &[u8] = include_bytes!("fixtures/dependencies/Cargo.lock");
@@ -227,4 +229,72 @@ fn a_large_lock_without_registries_still_fits_the_reply() {
     assert_eq!(read, inventory);
     assert_eq!(read.packages.len(), 8_000);
     assert!(read.packages.iter().all(|package| !read.is_public(package)));
+}
+
+#[test]
+fn what_is_installed_is_told_apart_from_what_is_locked() {
+    let lock = Lockfile::Composer.parse(COMPOSER).unwrap();
+    let inventory = Inventory::from_lockfiles([(Lockfile::Composer, lock)]);
+    let record = br#"{"packages":[
+        {"name":"psr/log","version":"3.0.2","notification-url":"https://packagist.org/downloads/"},
+        {"name":"acme/local","version":"1.0.0"}
+    ],"dev":false,"dev-package-names":[]}"#;
+    let manifest = Manifest::of("composer.lock").unwrap();
+    let installed = Installed::of(
+        manifest.ecosystem(),
+        &inventory,
+        manifest.parse(record).unwrap(),
+    );
+    assert_eq!(identities(&installed.missing), [("psr/container", "2.0.2")]);
+    assert_eq!(identities(&installed.extra), [("acme/local", "1.0.0")]);
+    // npm and pnpm keep a lockfile of what they installed.
+    for (lockfile, bytes) in [("package-lock.json", NPM), ("pnpm-lock.yaml", PNPM)] {
+        let manifest = Manifest::of(lockfile).unwrap();
+        assert_eq!(manifest.parse(bytes).unwrap().len(), 4, "{lockfile}");
+        assert_eq!(manifest.parse(b"secret-fixture"), None);
+    }
+    for unknown in ["Cargo.lock", "bun.lock", "bun.lockb", "other.lock"] {
+        assert_eq!(Manifest::of(unknown), None);
+    }
+}
+
+#[test]
+fn an_older_agent_leaves_unknown_what_it_does_not_tell() {
+    let older: Inventory =
+        serde_json::from_str(r#"{"lockfiles":["Cargo.lock"],"packages":[],"registries":true}"#)
+            .unwrap();
+    assert_eq!(older.observed, None);
+    let partly: Inventory =
+        serde_json::from_str(r#"{"lockfiles":[],"packages":[],"observed":{}}"#).unwrap();
+    assert_eq!(partly.observed, Some(Observed::default()));
+    // Without it the answer is the one that an older Hub reads.
+    let json = serde_json::to_value(&older).unwrap();
+    assert_eq!(
+        json.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["lockfiles", "packages", "registries"]
+    );
+}
+
+#[test]
+fn what_is_installed_goes_before_the_lockfiles_do_when_a_reply_is_full() {
+    let package = |index: usize| Package {
+        ecosystem: Ecosystem::Npm,
+        name: format!("@example/{}-{index}", "x".repeat(60)),
+        version: "1.0.0".into(),
+        unverified: false,
+    };
+    let mut inventory =
+        Inventory::from_lockfiles([(Lockfile::Npm, (0..5_000).map(package).collect())]);
+    inventory.observed = Some(Observed {
+        commit: Some("a".repeat(40)),
+        release: None,
+        installed: vec![Installed::of(Ecosystem::Npm, &inventory, Vec::new())],
+    });
+    assert!(!inventory.fits_reply());
+    let bounded = inventory.clone().bounded();
+    assert!(bounded.fits_reply());
+    assert_eq!(bounded.packages, inventory.packages);
+    let observed = bounded.observed.unwrap();
+    assert_eq!(observed.commit, Some("a".repeat(40)));
+    assert!(observed.installed.is_empty());
 }

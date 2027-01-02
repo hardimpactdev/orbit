@@ -142,6 +142,7 @@ sequenceDiagram
       end
       G->>D: Finish Operation<br/>Operation succeeded
       %%> - once the Operation's holds are released, sends enabled extensions the typed signal that copy admission may have reopened (the tasks extension rechecks waiting task starts)
+      %%> - also tells them that this default was deployed, whether or not the Project has a production Instance: the tasks extension then reads its dependencies, outside this Operation and without waking it
       opt Enabled development replicas
         G->>D: Invalidate earlier generations with the seed update
         G->>N: After success start one independent instance.replica per destination
