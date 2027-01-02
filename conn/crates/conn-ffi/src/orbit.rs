@@ -2169,7 +2169,7 @@ struct RealtimeHandle {
     /// Keeps the follower alive; the feed and the renewal task hold it weakly.
     follower: Arc<TasksFollower>,
     forward_task: JoinHandle<()>,
-    /// Checks the current profile binding; holds the follower only weakly.
+    /// Reads `/me` now and then; holds the follower only weakly.
     profile_channel_task: JoinHandle<()>,
     renewal_read: Arc<RenewalRead>,
     access: watch::Sender<HubAccess>,
@@ -2244,16 +2244,15 @@ impl RenewalRead {
     }
 }
 
-/// How often the app rereads the current profile binding.
+/// How often a running follower has `/conn/me` read, which tells whether the Hub still admits this device.
 const PROFILE_CHANNEL_RENEWAL: Duration = Duration::from_secs(5 * 60);
 /// The wait before trying `/conn/me` again after it failed.
 const PROFILE_CHANNEL_RETRY: Duration = Duration::from_secs(30);
 
-/// Hands the private profile channel that each `GET /api/v1/conn/me` read returns to the
-/// active realtime follower. Any read may rotate the key, so reads run one at a time, each
-/// from sending the request to applying its channel: answers apply in the order the Hub
-/// served them, and a slow read never moves the follower back to an older key. Only the `/me`
-/// read is inside the gate; what a caller reads after it (settings, the fleet) is not.
+/// Reads `GET /api/v1/conn/me` for everyone, and tells the active realtime follower when the Hub
+/// refuses this device. Reads run one at a time, so their answers come in the order the Hub served
+/// them. Only the `/me` read is inside the gate; what a caller reads after it (settings, the fleet)
+/// is not.
 #[derive(Debug, Default)]
 struct ProfileChannelFeed {
     gate: Arc<tokio::sync::Mutex<()>>,
@@ -2261,15 +2260,13 @@ struct ProfileChannelFeed {
 }
 
 impl ProfileChannelFeed {
-    /// `GET /api/v1/conn/me`, and its channel to the active follower before the next read
-    /// may start.
+    /// `GET /api/v1/conn/me`, and its refusal to the follower that was active when it was sent.
     ///
     /// Cancel-safe once sent: waiting for the gate can be cancelled, but the read itself runs
     /// in its own task that owns the gate. A caller that is dropped or aborted mid-read leaves the
-    /// request to finish and apply its channel to the follower attached by then, so no later read
-    /// overtakes a request the Hub may still be serving. Only a follower's own read ends with it
-    /// ([`Self::renew`]). The task holds only the client, the feed and the gate, never the
-    /// `OrbitCore`.
+    /// request to finish and to report a refusal, and no later read overtakes a request the Hub may
+    /// still be serving. Only a follower's own read ends with it ([`Self::renew`]). The task holds
+    /// only the client and the gate, never the `OrbitCore`.
     async fn read_me(
         self: &Arc<Self>,
         client: &OrbitProfileClient,
@@ -2294,32 +2291,23 @@ impl ProfileChannelFeed {
         client: &OrbitProfileClient,
     ) -> JoinHandle<conn_orbit::profile::ProfileResult<OrbitNode>> {
         let turn = Arc::clone(&self.gate).lock_owned().await;
-        let (feed, client) = (Arc::clone(self), client.clone());
+        let client = client.clone();
         let asking = self.attached().map(|follower| {
             let attempt = follower.attempt();
             (Arc::downgrade(&follower), attempt)
         });
         tokio::spawn(async move {
             let _turn = turn;
-            let node = match client.me().await {
-                Ok(node) => node,
-                Err(error) => {
-                    // Whoever asked: the follower that ran then reports it and asks no more.
-                    if let conn_orbit::ProfileError::Hub { code, status, .. } = &error
-                        && let Some(reason) = device_refusal(*status, code)
-                        && let Some((follower, attempt)) = asking
-                        && let Some(follower) = follower.upgrade()
-                    {
-                        follower.refused(attempt, reason);
-                    }
-                    return Err(error);
-                }
-            };
-            if let Some(follower) = feed.attached() {
-                follower.set_profile_channel(node.profile_channel.clone());
-                follower.set_profile_id(node.profile.as_ref().map(|profile| profile.id));
+            let answer = client.me().await;
+            // Whoever asked: the follower that ran then reports it and asks no more.
+            if let Err(conn_orbit::ProfileError::Hub { code, status, .. }) = &answer
+                && let Some(reason) = device_refusal(*status, code)
+                && let Some((follower, attempt)) = asking
+                && let Some(follower) = follower.upgrade()
+            {
+                follower.refused(attempt, reason);
             }
-            Ok(node)
+            answer
         })
     }
 
@@ -2337,7 +2325,7 @@ impl ProfileChannelFeed {
         self.follower.lock().ok().and_then(|weak| weak.upgrade())
     }
 
-    /// The follower that later answers go to. `start_realtime` calls it under the realtime
+    /// The follower that later refusals go to. `start_realtime` calls it under the realtime
     /// lock, with the handle it installs.
     fn attach(&self, follower: &Arc<TasksFollower>) {
         if let Ok(mut current) = self.follower.lock() {
@@ -2456,8 +2444,8 @@ impl OrbitCore {
         let mut status_rx = follower.status();
         let mut events_rx = follower.subscribe_events();
 
-        // A binding changed elsewhere needs a fresh grant. All /me reads reach the follower
-        // through the same ordered feed.
+        // `/me` may be the first to learn that the Hub refuses this device, so it is read by the
+        // clock too. Every `/me` read tells the follower of a refusal through the same feed.
         let profile_client = self.profile_client();
         let feed = Arc::clone(&self.profile_channels);
         // Attached before the renewal task starts, so its first read reaches this follower.
@@ -2727,8 +2715,7 @@ impl OrbitCore {
         let feed = Arc::clone(&self.profile_channels);
         let fleet = self
             .spawn_on_rt(async move {
-                // Its channel reaches the follower at once: the Node read below may fail. Only
-                // the Node registry decides which host Node is this device's, so an Instance or
+                // Only the Node registry decides which host Node is this device's, so an Instance or
                 // Project registry outage can neither hide its denial nor let a saved bearer in.
                 Ok(async {
                     feed.read_me(&profile).await?;
@@ -2890,10 +2877,7 @@ impl OrbitCore {
         let client = self.profile_client();
         let feed = Arc::clone(&self.profile_channels);
         let node = self
-            .spawn_on_rt(async move {
-                // A read may rotate the key: the live follower moves to it at once.
-                feed.read_me(&client).await.map_err(FfiError::from)
-            })
+            .spawn_on_rt(async move { feed.read_me(&client).await.map_err(FfiError::from) })
             .await?;
         Ok(node.into())
     }
@@ -3107,8 +3091,6 @@ impl OrbitCore {
         let client = self.profile_client();
         let feed = Arc::clone(&self.profile_channels);
         self.spawn_on_rt(async move {
-            // Its channel applies inside `read_me`, before the settings read: a slow settings
-            // answer can neither hold back nor later undo a key another read rotated meanwhile.
             let me = feed.read_me(&client).await.map_err(FfiError::from)?;
             let Some(profile) = me.profile else {
                 return Ok(None);
@@ -3778,8 +3760,8 @@ impl OrbitCore {
     }
 
     /// Starts Orbit's realtime follower (`conn_orbit::realtime`) and forwards what it hears to
-    /// `listener`. The follower decides the transport, asks for a full read on each new connection,
-    /// and polls only while it has none. Reads `GET /api/v1/conn/me` now and every 5 minutes.
+    /// `listener`. The follower hears the Hub over its message bus, asks for a full read on each new
+    /// connection, and polls only while it has none. Reads `GET /api/v1/conn/me` now and every 5 minutes.
     /// Replaces any active follower.
     pub fn start_realtime(&self, listener: Arc<dyn OrbitListener>) {
         self.install_follower(listener);
@@ -5915,18 +5897,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn realtime_subscription_polls_without_nats_url_and_reads_me() {
-        const PROFILE_CHANNEL: &str = "private-conn-profile.0123456789abcdef0123456789abcdef";
+    fn realtime_subscription_polls_without_a_bus_and_reads_me() {
         let me_calls = Arc::new(AtomicUsize::new(0));
         let me_counter = Arc::clone(&me_calls);
         let transport = MockHub::new(move |req| {
             let body = match req.path.as_str() {
-                "/realtime" => json!({ "data": {} }),
+                // What an older Hub still says for NATS leads nowhere.
+                "/realtime" => json!({ "data": {
+                    "url": "wss://nats.example.test:4223/",
+                    "subjects": { "fleet": "orbit.events.>", "profile": null },
+                    "auth_endpoint": "/api/v1/realtime/auth", "bus": null,
+                } }),
                 "/me" => {
                     me_counter.fetch_add(1, Ordering::SeqCst);
                     json!({ "data": {
                         "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
-                        "profile": null, "profile_channel": PROFILE_CHANNEL,
+                        "profile": null, "profile_channel": "private-conn-profile.0123456789abcdef",
                     } })
                 }
                 _ => json!({}),
@@ -5967,7 +5953,7 @@ pub(crate) mod tests {
         }
         assert!(
             saw_polling,
-            "follower should transition to Polling without nats_url"
+            "follower should transition to Polling without a bus"
         );
 
         let me_deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -6396,10 +6382,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn overlapping_me_reads_serialize_and_apply_latest_channel() {
-        const KEY_A: &str = "private-conn-profile.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        const KEY_B: &str = "private-conn-profile.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-
+    fn overlapping_me_reads_run_one_at_a_time() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -6435,8 +6418,7 @@ pub(crate) mod tests {
                             Ok(HubResponse {
                                 status: 200,
                                 body: json!({ "data": {
-                                    "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
-                                    "profile": null, "profile_channel": KEY_A,
+                                    "name": "first", "profile": null,
                                 } })
                                 .to_string(),
                             })
@@ -6446,8 +6428,7 @@ pub(crate) mod tests {
                         Ok(HubResponse {
                             status: 200,
                             body: json!({ "data": {
-                                "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
-                                "profile": null, "profile_channel": KEY_B,
+                                "name": "second", "profile": null,
                             } })
                             .to_string(),
                         })
@@ -6467,14 +6448,8 @@ pub(crate) mod tests {
             first_started_tx: Mutex::new(Some(first_started_tx)),
             release_first,
         });
-        let tasks_client = conn_orbit::OrbitTasksClient::new(Arc::clone(&transport));
         let profile_client = conn_orbit::OrbitProfileClient::new(transport);
-        let follower = Arc::new(conn_orbit::realtime::follow_orbit_tasks(
-            rt.handle(),
-            tasks_client,
-        ));
         let feed = Arc::new(ProfileChannelFeed::default());
-        feed.attach(&follower);
 
         let f1 = Arc::clone(&feed);
         let c1 = profile_client.clone();
@@ -6496,11 +6471,8 @@ pub(crate) mod tests {
         rt.block_on(async {
             let n1 = t1.await.expect("t1").expect("me1");
             let n2 = t2.await.expect("t2").expect("me2");
-            assert_eq!(n1.profile_channel.as_deref(), Some(KEY_A));
-            assert_eq!(n2.profile_channel.as_deref(), Some(KEY_B));
+            assert_eq!((n1.name.as_str(), n2.name.as_str()), ("first", "second"));
         });
-        assert_eq!(follower.current_profile_channel().as_deref(), Some(KEY_B));
-        drop(follower);
     }
 
     /// Concurrent `start_realtime()` calls: whichever handle ends up installed, the profile
@@ -6555,13 +6527,10 @@ pub(crate) mod tests {
         orbit.stop_realtime();
     }
 
-    /// A caller that is aborted leaves its in-flight /me to finish and apply its key to the
-    /// installed follower before the next read.
+    /// A caller that is aborted leaves its in-flight /me to finish, and to tell the follower of a
+    /// refusal, before the next read.
     #[test]
     fn an_aborted_feed_read_finishes_before_the_next_read() {
-        const KEY_OLD: &str = "private-conn-profile.22222222222222222222222222222222";
-        const KEY_NEW: &str = "private-conn-profile.33333333333333333333333333333333";
-
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -6593,13 +6562,10 @@ pub(crate) mod tests {
                             if let Some(rx) = rx {
                                 let _ = rx.await;
                             }
+                            let (status, body) = realtime_contract("access_required");
                             Ok(HubResponse {
-                                status: 200,
-                                body: json!({ "data": {
-                                    "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
-                                    "profile": null, "profile_channel": KEY_OLD,
-                                } })
-                                .to_string(),
+                                status,
+                                body: body.to_string(),
                             })
                         });
                     }
@@ -6607,8 +6573,7 @@ pub(crate) mod tests {
                         Ok(HubResponse {
                             status: 200,
                             body: json!({ "data": {
-                                "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
-                                "profile": null, "profile_channel": KEY_NEW,
+                                "name": "second", "profile": null,
                             } })
                             .to_string(),
                         })
@@ -6630,9 +6595,13 @@ pub(crate) mod tests {
         });
         let tasks_client = conn_orbit::OrbitTasksClient::new(Arc::clone(&transport));
         let profile_client = conn_orbit::OrbitProfileClient::new(transport);
-        let follower = Arc::new(conn_orbit::realtime::follow_orbit_tasks(
+        let (refused_tx, refused_rx) = std::sync::mpsc::channel();
+        let follower = Arc::new(follow_orbit_tasks_with_refusal(
             rt.handle(),
             tasks_client,
+            move |reason| {
+                let _ = refused_tx.send(reason);
+            },
         ));
         let feed = Arc::new(ProfileChannelFeed::default());
         feed.attach(&follower);
@@ -6656,8 +6625,11 @@ pub(crate) mod tests {
 
         let _ = release_tx.send(());
         let node = rt.block_on(async { next.await.expect("next join").expect("next me") });
-        assert_eq!(node.profile_channel.as_deref(), Some(KEY_NEW));
-        assert_eq!(follower.current_profile_channel().as_deref(), Some(KEY_NEW));
+        assert_eq!(node.name, "second");
+        assert_eq!(
+            refused_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(conn_orbit::TasksErrorReason::AccessRequired)
+        );
         drop(follower);
     }
 

@@ -163,8 +163,8 @@ impl ConnMacApp {
         }
     }
 
-    /// Checks the current profile binding periodically so the follower can pick up changes.
-    pub(super) fn start_orbit_profile_channel_renewal(cx: &mut Context<'_, Self>) {
+    /// Reads the current profile binding again every few minutes: one that changed elsewhere shows here.
+    pub(super) fn start_orbit_profile_renewal(cx: &mut Context<'_, Self>) {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -742,14 +742,12 @@ impl ConnMacApp {
                 if let Some(read) = result.project_sync.take() {
                     self.apply_project_sync(read, cx);
                 }
-                let profile_id = result.node.profile.as_ref().map(|profile| profile.id);
                 let profile_was_known = self.orbit.panel_profile_known();
                 let settings = result.settings.clone();
                 let settings_profile = settings.as_ref().map(|settings| settings.profile_id);
                 let effects =
                     self.orbit
                         .apply_fetch(result, self.tokens.appearance, allow_theme_adopt);
-                self.orbit_tasks.set_orbit_profile_id(profile_id);
                 self.sync_linked_environments(cx);
                 // Before the add-ons change: each profile's pages belong to its own registrations.
                 let switched = settings_profile.is_some_and(|id| self.show_profile(id, cx));
@@ -1228,7 +1226,6 @@ pub(crate) mod project_sync_tests {
                 name: account.to_owned(),
                 wireguard_ip: String::new(),
                 profile: None,
-                profile_channel: None,
             };
             let who = crate::orbit_sync::ConfirmedHubAccount::of(hub, &node).expect("confirmed");
             self.adopt_confirmed_account(&who, cx);

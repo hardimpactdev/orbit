@@ -46,8 +46,8 @@ and no manual pairing: the app connects only through Orbit.
 ### Live updates
 
 The root `CoreStore` owns the app's one Hub client and its one follower of Hub's change notices
-(`OrbitRealtime.swift`). Rust decides the transport, asks for a full read on each new connection and polls only without
-one. The app starts the follower with the workspace, stops it in the background, and starts it anew on the return and on
+(`OrbitRealtime.swift`). Rust hears them over `orbit-bus`, asks for a full read on each new connection and polls only
+without one. The app starts the follower with the workspace, stops it in the background, and starts it anew on the return and on
 each usable network path. Tasks and Pull requests subscribe while they are visible and read over HTTP when told; neither
 starts or stops it. A hidden screen reads when it appears. When Hub refuses the device, both show that and nothing asks
 again until the user pulls to refresh, the app comes back or the network changes. The
