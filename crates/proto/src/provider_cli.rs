@@ -19,6 +19,20 @@ use sha2::{Digest as _, Sha256};
 /// The agent CLIs, by the name orders and reports use.
 pub const CLIS: [&str; 4] = ["claude", "codex", "agy", "grok"];
 
+/// Maps a Conn Server provider driver (or default built-in provider instance ID) to its managed CLI
+/// name in [`CLIS`]. Custom provider instance IDs return `None` because only Conn Server knows
+/// which driver they run.
+#[must_use]
+pub fn cli_for_driver(driver: &str) -> Option<&'static str> {
+    match driver {
+        "claudeAgent" => Some("claude"),
+        "codex" => Some("codex"),
+        "antigravity" => Some("agy"),
+        "grok" => Some("grok"),
+        _ => None,
+    }
+}
+
 /// The error code a machine reports when it could not activate the approved set.
 pub const INSTALL_FAILED: &str = "conn.provider_install_failed";
 
@@ -305,6 +319,30 @@ impl Report {
             && (self.host == Some(HostUse::Pending) || self.active == approved.versions())
     }
 
+    /// Whether this report proves the machine holds the approved release of `cli` (or the whole
+    /// `approved` set when `cli` is `None`, as for a custom provider instance whose driver only
+    /// Conn Server knows).
+    #[must_use]
+    pub fn holds_approved(&self, approved: &ApprovedSet, cli: Option<&str>) -> bool {
+        let Some(reported) = self.approved.as_deref() else {
+            return false;
+        };
+        if let Some(held) = self.held.as_deref() {
+            if reported != held.digest() {
+                return false;
+            }
+            if reported == approved.digest() {
+                return true;
+            }
+            return cli.is_some_and(|cli| {
+                approved
+                    .release(cli)
+                    .is_some_and(|want| held.release(cli) == Some(want))
+            });
+        }
+        reported == approved.digest()
+    }
+
     /// Compares the report with `approved`. A failure counts only against the set the machine was asked to activate,
     /// and a machine is current only when every active version is the approved one.
     #[must_use]
@@ -541,5 +579,77 @@ mod tests {
         let mut set = synthetic();
         set.claude.version = "0.9.0".into();
         set
+    }
+
+    #[test]
+    fn holds_approved_scopes_to_the_requested_cli_when_held_set_is_reported() {
+        assert_eq!(cli_for_driver("claudeAgent"), Some("claude"));
+        assert_eq!(cli_for_driver("codex"), Some("codex"));
+        assert_eq!(cli_for_driver("antigravity"), Some("agy"));
+        assert_eq!(cli_for_driver("grok"), Some("grok"));
+        assert_eq!(cli_for_driver("codex-work"), None);
+
+        let approved = synthetic();
+        let other = synthetic_other(); // differs only in `claude`
+        let report = Report {
+            approved: Some(other.digest()),
+            held: Some(Box::new(other.clone())),
+            active: other.versions(),
+            failed: None,
+            host: None,
+        };
+        // Unchanged CLIs pass; changed CLI and unknown/custom instances wait.
+        assert!(report.holds_approved(&approved, Some("codex")));
+        assert!(report.holds_approved(&approved, Some("agy")));
+        assert!(report.holds_approved(&approved, Some("grok")));
+        assert!(!report.holds_approved(&approved, Some("claude")));
+        assert!(!report.holds_approved(&approved, None));
+        assert!(!report.holds_approved(&approved, Some("bogus")));
+
+        // An older digest-only agent (`held: None`) matches only when the full digest matches.
+        let digest_only = Report {
+            held: None,
+            ..report.clone()
+        };
+        assert!(!digest_only.holds_approved(&approved, Some("codex")));
+        let matching_digest_only = Report {
+            approved: Some(approved.digest()),
+            held: None,
+            active: approved.versions(),
+            failed: None,
+            host: None,
+        };
+        assert!(matching_digest_only.holds_approved(&approved, Some("codex")));
+        assert!(matching_digest_only.holds_approved(&approved, None));
+
+        // A mismatched or missing digest fails closed in both directions and never trusts `held`.
+        let mismatched_approved = Report {
+            approved: Some(approved.digest()),
+            held: Some(Box::new(other.clone())),
+            active: approved.versions(),
+            failed: None,
+            host: None,
+        };
+        assert!(!mismatched_approved.holds_approved(&approved, Some("claude")));
+        assert!(!mismatched_approved.holds_approved(&approved, Some("codex")));
+        assert!(!mismatched_approved.holds_approved(&approved, None));
+        let mismatched_held = Report {
+            approved: Some(other.digest()),
+            held: Some(Box::new(approved.clone())),
+            active: approved.versions(),
+            failed: None,
+            host: None,
+        };
+        assert!(!mismatched_held.holds_approved(&approved, Some("claude")));
+        assert!(!mismatched_held.holds_approved(&approved, Some("codex")));
+        assert!(!mismatched_held.holds_approved(&approved, None));
+        let setless = Report {
+            approved: None,
+            held: Some(Box::new(approved.clone())),
+            active: approved.versions(),
+            failed: None,
+            host: None,
+        };
+        assert!(!setless.holds_approved(&approved, Some("codex")));
     }
 }

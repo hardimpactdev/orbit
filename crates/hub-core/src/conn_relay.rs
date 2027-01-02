@@ -401,8 +401,8 @@ fn review_support(answer: Result<rpc::Answer<bool>, rpc::CallError>) -> HostResu
 pub async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskTurn> {
     let target = target(state, call.instance_id).await?;
     let callee = &target.callee;
-    if starts_agent(&call.target) {
-        require_approved_clis(state, &callee.node).await?;
+    if let Some(provider) = started_provider(&call.target) {
+        require_approved_clis(state, &callee.node, provider).await?;
     }
     let retry = crate::operations::call_retry_window(state, &callee.node)
         .await
@@ -425,31 +425,37 @@ pub async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskT
     })
 }
 
-/// Whether a turn picks the provider its thread runs on. A running thread keeps the CLI it has.
-fn starts_agent(target: &rpc::TaskTurnTarget) -> bool {
+/// The Conn provider instance a turn starts or switches its thread to. A running thread keeps the CLI it has.
+fn started_provider(target: &rpc::TaskTurnTarget) -> Option<&str> {
     match target {
-        rpc::TaskTurnTarget::Review { target, .. } => starts_agent(target),
-        rpc::TaskTurnTarget::New { .. } | rpc::TaskTurnTarget::Configure { .. } => true,
-        rpc::TaskTurnTarget::Existing { .. } => false,
+        rpc::TaskTurnTarget::Review { target, .. } => started_provider(target),
+        rpc::TaskTurnTarget::New { model, .. } | rpc::TaskTurnTarget::Configure { model, .. } => {
+            Some(model.instance_id.as_str())
+        }
+        rpc::TaskTurnTarget::Existing { .. } => None,
     }
 }
 
-/// Refuses a turn that starts an agent on a Linux node that does not hold the provider CLIs the Hub approves for it
-/// now. Such a node missed a rollout: its Agent compares only with the set it holds, and starts the withdrawn CLI. The
-/// Agent then checks that the set is active. A VM on a Mac runs its template's CLIs, which a task start checks.
-async fn require_approved_clis(state: &AppState, node: &str) -> HostResult<()> {
-    let linux = db::get_node(node)
-        .await
-        .map_err(api::ApiError::from)?
-        .is_some_and(|node| node.platform == "linux");
-    if !linux {
+/// Refuses a turn that starts an agent on a Linux node that does not hold the approved release of
+/// the turn's provider CLI yet. Such a node missed a rollout: its Agent compares only with the set
+/// it holds, and would start the withdrawn CLI. Unrelated CLIs that did not change do not block the
+/// turn, and a canary currently upgrading from the proven fleet set (`provider_approval.first`) may
+/// keep starting agents on the proven fleet release until its converge finishes. A custom provider
+/// instance whose driver only Conn Server knows requires the full approved set. The Agent then
+/// checks that the release is active on disk. A VM on a Mac runs its template's CLIs, which a task
+/// start checks.
+async fn require_approved_clis(state: &AppState, node: &str, provider: &str) -> HostResult<()> {
+    let Some(record) = db::get_node(node).await.map_err(api::ApiError::from)? else {
+        return Ok(());
+    };
+    if record.platform != "linux" {
         return Ok(());
     }
-    // Before the Hub knows its baseline no order carries a set, so there is none to hold.
-    let Some(approved) = db::provider_approval::of(node)
+    let approval = db::provider_approval::load()
         .await
-        .map_err(api::ApiError::from)?
-    else {
+        .map_err(api::ApiError::from)?;
+    // Before the Hub knows its baseline no order carries a set, so there is none to hold.
+    let Some(approved) = approval.of(&record) else {
         return Ok(());
     };
     // The state bucket keeps the last report of a node that was away. Only a node that never reported has none, and its
@@ -457,15 +463,30 @@ async fn require_approved_clis(state: &AppState, node: &str) -> HostResult<()> {
     let Some(report) = state.node_states.latest(node) else {
         return Ok(());
     };
-    let held = report.provider_clis.and_then(|clis| clis.approved);
-    if held == Some(approved.digest()) {
+    let cli = orbit_proto::provider_cli::cli_for_driver(provider);
+    let canary_for_node = approval
+        .first
+        .as_ref()
+        .is_some_and(|first| first.node == node);
+    let current = report.provider_clis.as_ref().is_some_and(|clis| {
+        clis.holds_approved(&approved, cli)
+            || (canary_for_node
+                && approval
+                    .fleet_of(&record)
+                    .is_some_and(|fleet| clis.holds_approved(&fleet, cli)))
+    });
+    if current {
         return Ok(());
     }
-    Err(Refusal::new(
-        502,
-        "conn.prompt_failed",
-        format!("conn.provider_cli_missing: {node} does not hold the approved provider CLIs yet"),
-    ))
+    let detail = match cli {
+        Some(cli) => {
+            format!("conn.provider_cli_missing: {node} does not hold the approved {cli} CLI yet")
+        }
+        None => format!(
+            "conn.provider_cli_missing: {node} does not hold the approved provider CLIs yet"
+        ),
+    };
+    Err(Refusal::new(502, "conn.prompt_failed", detail))
 }
 
 /// The longest Conn Server refusal text relayed, in UTF-8 bytes, counted before the code is added.
@@ -2145,5 +2166,153 @@ mod tests {
         ] {
             assert!(task_refusal(&message).is_none(), "{message:?}");
         }
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn require_approved_clis_scopes_to_provider_and_allows_canary_upgrade(
+        app: laravel::Application,
+    ) {
+        use crate::db::provider_approval::{self, Approval, First};
+        use chrono::Utc;
+        use orbit_proto::provider_cli::{ApprovedSet, Report};
+
+        let state = crate::testing::state(&app).await;
+        db::insert_node("sabre", "10.44.0.10", &[], Utc::now())
+            .await
+            .unwrap();
+        db::sql("UPDATE nodes SET platform = 'linux' WHERE name = 'sabre'")
+            .unwrap()
+            .update()
+            .await
+            .unwrap();
+
+        let holds = |set: &ApprovedSet| {
+            let report = Report {
+                approved: Some(set.digest()),
+                held: Some(Box::new(set.clone())),
+                active: set.versions(),
+                ..Report::default()
+            };
+            let observed = serde_json::json!({
+                "node": "sabre",
+                "observed_at": Utc::now(),
+                "roles": {},
+                "tools": {},
+                "settings": "s",
+                "role_settings": orbit_proto::RoleSettings::default().digest(),
+                "provider_clis": report,
+            });
+            state
+                .node_states
+                .record(serde_json::from_value(observed).unwrap(), Utc::now());
+        };
+
+        let fleet = ApprovedSet::core().without_linux_arm64();
+        let mut agy_grok_bump = fleet.clone();
+        agy_grok_bump.agy.version = "9.9.9".into();
+        agy_grok_bump.grok.version = "9.9.9".into();
+        let mut codex_bump = fleet.clone();
+        codex_bump.codex.version = "9.9.9".into();
+
+        // 1. Canary upgrading agy+grok: codex/claudeAgent unchanged, AND canary still holds proven fleet set.
+        provider_approval::store(&Approval {
+            clis: Some(fleet.clone()),
+            first: Some(First {
+                node: "sabre".into(),
+                clis: agy_grok_bump.clone(),
+            }),
+            ..Approval::default()
+        })
+        .await
+        .unwrap();
+        holds(&fleet);
+        require_approved_clis(&state, "sabre", "codex")
+            .await
+            .unwrap();
+        require_approved_clis(&state, "sabre", "claudeAgent")
+            .await
+            .unwrap();
+        require_approved_clis(&state, "sabre", "antigravity")
+            .await
+            .unwrap();
+        require_approved_clis(&state, "sabre", "codex-work")
+            .await
+            .unwrap();
+
+        // 2. Canary upgrading codex: while sabre still holds the proven fleet codex release, codex is allowed.
+        provider_approval::store(&Approval {
+            clis: Some(fleet.clone()),
+            first: Some(First {
+                node: "sabre".into(),
+                clis: codex_bump.clone(),
+            }),
+            ..Approval::default()
+        })
+        .await
+        .unwrap();
+        holds(&fleet);
+        require_approved_clis(&state, "sabre", "codex")
+            .await
+            .unwrap();
+
+        // 3. Canary aborted/reverted (`first = None`): sabre holding unproven `codex_bump` must wait for codex
+        //    and custom provider instances, while unchanged `claudeAgent` is still allowed.
+        provider_approval::store(&Approval {
+            clis: Some(fleet.clone()),
+            first: None,
+            ..Approval::default()
+        })
+        .await
+        .unwrap();
+        holds(&codex_bump);
+        let err = require_approved_clis(&state, "sabre", "codex")
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.starts_with(
+                "conn.provider_cli_missing: sabre does not hold the approved codex CLI yet"
+            ),
+            "{}",
+            err.message
+        );
+        let custom_err = require_approved_clis(&state, "sabre", "codex-work")
+            .await
+            .unwrap_err();
+        assert!(
+            custom_err.message.starts_with(
+                "conn.provider_cli_missing: sabre does not hold the approved provider CLIs yet"
+            ),
+            "{}",
+            custom_err.message
+        );
+        require_approved_clis(&state, "sabre", "claudeAgent")
+            .await
+            .unwrap();
+
+        // 4. Fleet rolled out `agy_grok_bump` while sabre was away: codex/claudeAgent pass, agy/grok refuse.
+        provider_approval::store(&Approval {
+            clis: Some(agy_grok_bump.clone()),
+            first: None,
+            ..Approval::default()
+        })
+        .await
+        .unwrap();
+        holds(&fleet);
+        require_approved_clis(&state, "sabre", "codex")
+            .await
+            .unwrap();
+        require_approved_clis(&state, "sabre", "claudeAgent")
+            .await
+            .unwrap();
+        let agy_err = require_approved_clis(&state, "sabre", "antigravity")
+            .await
+            .unwrap_err();
+        assert!(
+            agy_err.message.starts_with(
+                "conn.provider_cli_missing: sabre does not hold the approved agy CLI yet"
+            ),
+            "{}",
+            agy_err.message
+        );
     }
 }

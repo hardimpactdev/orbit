@@ -1103,24 +1103,67 @@ async fn a_new_agent_waits_until_a_returning_node_holds_the_approved_clis() {
             };
             crate::conn_relay::turn(&s, &call).await.map(|_| ()).map_err(|e| e.message)
         };
-        let model = || rpc::TaskTurnModel { instance_id: "codex".into(), model: "gpt-9-sol".into(), effort: None };
-        let new = || rpc::TaskTurnTarget::New { title: "Implementer agent".into(), model: model() };
-        let configure = || rpc::TaskTurnTarget::Configure { thread_id: "implementer".into(), model: model() };
+        let model = |provider: &str| rpc::TaskTurnModel {
+            instance_id: provider.into(),
+            model: "gpt-9-sol".into(),
+            effort: None,
+        };
+        let new = |provider: &str| rpc::TaskTurnTarget::New {
+            title: "Implementer agent".into(),
+            model: model(provider),
+        };
+        let configure = |provider: &str| rpc::TaskTurnTarget::Configure {
+            thread_id: "implementer".into(),
+            model: model(provider),
+        };
         let agent = s.bus.agent().unwrap();
         let before = agent.runs().len();
 
         let mut withdrawn = ApprovedSet::core().without_linux_arm64();
         withdrawn.claude.version = "0.0.1".into();
         holds(&withdrawn);
-        for target in [new(), configure()] {
+        // Changed CLI (`claude`) and custom provider instances wait; unchanged CLI (`codex`) proceeds.
+        for target in [
+            new("claudeAgent"),
+            configure("claudeAgent"),
+            new("codex-work"),
+            configure("codex-work"),
+        ] {
             let error = turn(target).await.unwrap_err();
             assert!(error.starts_with("conn.provider_cli_missing:"), "{error}");
         }
         assert_eq!(agent.runs().len(), before, "nothing reached the node");
-        turn(rpc::TaskTurnTarget::Existing { thread_id: "implementer".into() }).await.unwrap();
+        turn(rpc::TaskTurnTarget::Existing {
+            thread_id: "implementer".into(),
+        })
+        .await
+        .unwrap();
+        for target in [new("codex"), configure("codex")] {
+            turn(target).await.unwrap();
+        }
+
+        // Changing `codex` itself blocks `codex` until the node holds the approved release.
+        let mut withdrawn_codex = ApprovedSet::core().without_linux_arm64();
+        withdrawn_codex.codex.version = "0.0.1".into();
+        holds(&withdrawn_codex);
+        let before_codex = agent.runs().len();
+        for target in [new("codex"), configure("codex")] {
+            let error = turn(target).await.unwrap_err();
+            assert!(error.starts_with("conn.provider_cli_missing:"), "{error}");
+        }
+        assert_eq!(
+            agent.runs().len(),
+            before_codex,
+            "withdrawn codex turn must not reach the node"
+        );
 
         holds(&ApprovedSet::core().without_linux_arm64());
-        for target in [new(), configure()] {
+        for target in [
+            new("claudeAgent"),
+            configure("claudeAgent"),
+            new("codex"),
+            configure("codex"),
+        ] {
             turn(target).await.unwrap();
         }
     })
