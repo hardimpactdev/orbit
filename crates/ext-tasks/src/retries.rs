@@ -46,7 +46,8 @@ pub(crate) enum RetryKind {
     Cleanup,
     /// Consecutive active-turn probes the node's Conn agent did not answer; spent, they flag `node_offline`.
     Probe,
-    /// A saved agent prompt Conn did not acknowledge (`turn_failed` without a positive refusal).
+    /// A saved automated prompt that did not reach Conn or was not acknowledged. Waits without
+    /// flagging `turn_failed` while retries remain; flags `turn_failed` once retries exhaust.
     TurnDispatch,
     /// A correction delivery's Project check that never started.
     CheckStart,
@@ -343,6 +344,12 @@ pub(crate) async fn active(task: i64, kinds: &[RetryKind]) -> HostResult<bool> {
 /// wait rather than freezing and thawing the instance before the retry runs.
 pub(crate) async fn pending_stalled_turn(task: i64) -> HostResult<bool> {
     active(task, &[RetryKind::StalledTurn]).await
+}
+
+/// Whether `task` has an unspent automatic dispatch retry waiting to resend its turn, so parking
+/// must wait rather than freezing and thawing the instance before the retry runs.
+pub(crate) async fn pending_turn_dispatch(task: i64) -> HostResult<bool> {
+    active(task, &[RetryKind::TurnDispatch]).await
 }
 
 /// The automatic retries spent on `task`'s consecutive failed turns.
@@ -694,8 +701,18 @@ async fn verdict(task: &Row, kind: RetryKind) -> HostResult<Verdict> {
         RetryKind::Cleanup => unreachable!("handled above"),
         RetryKind::Probe => status.active(),
         RetryKind::TurnDispatch => {
-            matches!(reason, None | Some(AttentionReason::TurnFailed))
-                && workflow::dispatch_pending(task.id).await?
+            if !matches!(reason, None | Some(AttentionReason::TurnFailed))
+                || !workflow::dispatch_pending(task.id).await?
+            {
+                return Ok(Verdict::Drop);
+            }
+            // A wake that runs now, or waits for a task slot, resumes the pending turn when it ends; spend nothing while it waits.
+            if store::wake_operation(task.id).await?.is_some()
+                || store::wake_requested(task.id).await?
+            {
+                return Ok(Verdict::Wait);
+            }
+            true
         }
         RetryKind::CheckStart => reason.is_none() && workflow::check_start_pending(task.id).await?,
         RetryKind::TurnFailure => workflow::failed_turn_matches(task.id).await?,
@@ -758,7 +775,7 @@ pub(crate) async fn run(
     if retry.attempts >= policy.max_attempts {
         exhausted(&task, retry).await?;
         drop(lock);
-        if retry.kind == RetryKind::StalledTurn {
+        if matches!(retry.kind, RetryKind::StalledTurn | RetryKind::TurnDispatch) {
             crate::park::schedule(id).await;
         }
         return Ok(());
@@ -791,7 +808,15 @@ pub(crate) async fn run(
         // These run under the task lock, as the Hub's start runs them.
         RetryKind::TurnDispatch => {
             workflow::dispatch_with_host(host, id).await?;
-            settle(id, retry.kind).await?;
+            let attempt = if attempts >= policy.max_attempts {
+                DispatchAttempt::Final
+            } else {
+                DispatchAttempt::Retryable
+            };
+            if settle_turn_dispatch(id, attempt).await? {
+                drop(lock);
+                crate::park::schedule(id).await;
+            }
         }
         RetryKind::CheckStart => {
             if let Some(pending) = workflow::pending_check(id).await?
@@ -830,36 +855,82 @@ pub(crate) async fn claim(retry: &Retry, now: DateTime<Utc>) -> HostResult<bool>
     Ok(claimed == 1)
 }
 
-/// What the Hub's start does with a correction delivery whose check never started.
+/// Whether a `TurnDispatch` attempt is the last one in its retry budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CheckStart {
-    /// Start it now: no retry waits, or a due one was claimed.
-    Run,
+pub(crate) enum DispatchAttempt {
+    /// Retries remain after this attempt (or no retry row existed yet).
+    Retryable,
+    /// This attempt spent the final slot in the retry budget.
+    Final,
+}
+
+/// What Hub startup recovery does with a pending step that may have a waiting automatic retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingClaim {
+    /// Run it now: no retry waited (`DispatchAttempt::Retryable`), or a due one was claimed.
+    Run(DispatchAttempt),
     /// A retry waits for its backoff, or another caller claimed it.
     Wait,
     /// The retries are spent: the task is flagged for `task:start`.
     Spent,
 }
 
-/// Claims the start of `task`'s correction check through its `check_start` retry, under the caller's task lock, so a
-/// Hub restart keeps the retry's backoff and budget.
-pub(crate) async fn claim_check_start(task: &Row, now: DateTime<Utc>) -> HostResult<CheckStart> {
-    let kind = RetryKind::CheckStart;
+/// Claims `task`'s waiting retry of `kind` under the caller's task lock, so a Hub restart keeps
+/// the retry's backoff and budget.
+pub(crate) async fn claim_pending(
+    task: &Row,
+    kind: RetryKind,
+    now: DateTime<Utc>,
+) -> HostResult<PendingClaim> {
     if get(task.id, kind).await?.is_none() {
-        return Ok(CheckStart::Run);
+        return Ok(PendingClaim::Run(DispatchAttempt::Retryable));
+    }
+    if verdict(task, kind).await? == Verdict::Wait {
+        return Ok(PendingClaim::Wait);
     }
     let Some(retry) = due_row(task.id, kind, now).await? else {
-        return Ok(CheckStart::Wait);
+        return Ok(PendingClaim::Wait);
     };
     if retry.attempts >= kind.policy().max_attempts {
         exhausted(task, &retry).await?;
-        return Ok(CheckStart::Spent);
+        return Ok(PendingClaim::Spent);
     }
     Ok(if claim(&retry, now).await? {
-        CheckStart::Run
+        let attempt = if retry.attempts + 1 >= kind.policy().max_attempts {
+            DispatchAttempt::Final
+        } else {
+            DispatchAttempt::Retryable
+        };
+        PendingClaim::Run(attempt)
     } else {
-        CheckStart::Wait
+        PendingClaim::Wait
     })
+}
+
+/// Settles a `TurnDispatch` attempt that ran under the caller's task lock: drops the row once the
+/// turn moved on, leaves it waiting while a wake runs, or exhausts it right away when the final
+/// retry attempt already failed. Answers whether the retry was exhausted.
+pub(crate) async fn settle_turn_dispatch(task: i64, attempt: DispatchAttempt) -> HostResult<bool> {
+    let Some(row) = store::get(task).await? else {
+        return Ok(false);
+    };
+    match verdict(&row, RetryKind::TurnDispatch).await? {
+        Verdict::Drop => {
+            delete(task, RetryKind::TurnDispatch).await?;
+            return Ok(false);
+        }
+        Verdict::Wait => return Ok(false),
+        Verdict::Retry => {}
+    }
+    if attempt == DispatchAttempt::Final
+        && let Some(retry) = get(task, RetryKind::TurnDispatch).await?
+        && retry.attempts >= RetryKind::TurnDispatch.policy().max_attempts
+        && retry.last_error.is_some()
+    {
+        exhausted(&row, &retry).await?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Drops the row of a step that ran under the tick's lock once the task no longer fails that way.
@@ -879,6 +950,15 @@ const CHECK_START_MESSAGE: &str =
 
 /// The automatic retries of `retry` are spent: the row goes and the flag stays for its manual verb, saying so.
 async fn exhausted(task: &Row, retry: &Retry) -> HostResult<()> {
+    tracing::warn!(task = task.id, kind = %retry.kind, "Automatic task retries are exhausted");
+    if retry.kind == RetryKind::TurnDispatch {
+        return tasks::transaction(async {
+            delete(task.id, retry.kind).await?;
+            workflow::exhaust_dispatch(task.id, task.hold()).await?;
+            workflow::changed(task.id).await
+        })
+        .await;
+    }
     let (reason, message) = match task.hold() {
         Some(attention) => (
             attention.reason,
@@ -897,7 +977,6 @@ async fn exhausted(task: &Row, retry: &Retry) -> HostResult<()> {
             .trim_start()
             .to_owned()
     };
-    tracing::warn!(task = task.id, kind = %retry.kind, "Automatic task retries are exhausted");
     tasks::transaction(async {
         delete(task.id, retry.kind).await?;
         store::flag(task.id, reason, Some(&message), Utc::now()).await?;

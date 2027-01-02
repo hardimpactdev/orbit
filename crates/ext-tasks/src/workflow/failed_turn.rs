@@ -394,12 +394,10 @@ pub(crate) async fn retry_failed_turn(
     .await;
     if let Err(error) = &sent {
         // The prompt is saved with its request ID: the dispatch retry sends the same request, never another run.
-        tasks::transaction(retries::record(
-            task,
-            RetryKind::TurnDispatch,
-            &error.message,
-            None,
-        ))
+        tasks::transaction(async {
+            super::record_pending_dispatch_failure(task, error).await?;
+            retries::record(task, RetryKind::TurnDispatch, &error.message, None).await
+        })
         .await?;
     }
     sent

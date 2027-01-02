@@ -6623,6 +6623,7 @@ async fn a_replayed_end_keeps_its_checkpoint_apart_from_the_refresh(_app: Applic
         buffered: vec![BufferedObservation::from_observation(&finished(
             &thread, &run,
         ))],
+        last_failure: None,
     };
     store::save(group.id, &workflow).await.unwrap();
     *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(&thread, 50, 3));
@@ -7641,6 +7642,7 @@ async fn the_watchdog_buffers_no_stale_settle_for_a_turn_left_pending(_app: Appl
                 prompt: Some("Write the receipt.".into()),
                 event_id: None,
                 buffered: Vec::new(),
+                last_failure: None,
             };
         }
         store::save(task, &workflow).await.unwrap();
@@ -7823,8 +7825,7 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
         assert!(!state.contains(marker) && !state.contains("Mac VM routing"));
         assert_eq!(state.matches("Project policy v1").count(), 1);
         assert!(!state.contains("Receipt handoff ID:"));
-        let attention = tasks::find(group.id).await.unwrap().attention.unwrap();
-        assert!(!attention.message.unwrap().contains(marker));
+        assert!(tasks::find(group.id).await.unwrap().attention.is_none());
 
         tasks_store::sql("UPDATE projects SET slug = 'other', instructions = NULL")
             .unwrap()

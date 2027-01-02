@@ -2707,7 +2707,9 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_and_receipt_bootstr
                 let instance = show(&s, task).await["instance_id"].as_i64().unwrap();
                 settle_refused_park(&app, instance).await;
                 assert_recovery(&s, task).await;
-                assert_eq!(show(&s, task).await["attention"]["reason"], "turn_failed");
+                let shown = show(&s, task).await;
+                assert_eq!(shown["needs_attention"], false, "{shown}");
+                assert!(shown["attention"].is_null(), "{shown}");
                 let (agents, error) = tool(&s, "task-agent-list", json!({"task": task})).await;
                 assert!(!error);
                 assert!(agents["data"][0]["conn"]["thread_id"].is_null());

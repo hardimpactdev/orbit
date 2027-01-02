@@ -2851,8 +2851,9 @@ async fn a_refused_launch_shows_the_conn_server_model_refusal_and_start_resends_
 
 /// A first queued prompt the Conn Server refuses for the task's effort starts no run and can leave
 /// the launched thread idle. The task shows `effort_refused` and the text. A resend whose
-/// acknowledgement is lost takes the generic message, and the next one reuses the same thread and
-/// run without delivering the prompt twice.
+/// acknowledgement is lost keeps the automated task working without flagging `turn_failed` while
+/// its `turn_dispatch` retry waits (storing the generic message for exhaustion), and the next one
+/// reuses the same thread and run without delivering the prompt twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_first_send_shows_the_conn_server_effort_refusal_and_never_duplicates_the_prompt()
 {
@@ -2890,12 +2891,32 @@ async fn a_refused_first_send_shows_the_conn_server_effort_refusal_and_never_dup
         assert!(conn_state.by_request.lock().unwrap().is_empty());
         assert_eq!(task_instance_of(task_id).await, instance_id);
 
-        // Conn takes the resent prompt but its acknowledgement is lost.
+        // Conn takes the resent prompt but its acknowledgement is lost: the automated turn keeps
+        // working without flagging `turn_failed` while `turn_dispatch` retries wait, saving the
+        // generic diagnostic in its workflow for exhaustion.
         conn_state.drop_send_replies.store(1, Ordering::SeqCst);
         start_turn(&app, &s, &auto).await;
-        assert_attention(&s, task_id, Some(GENERIC), "failed").await;
+        assert_attention(&s, task_id, None, "working").await;
         let messages = attention_events(&app, task_id).await;
-        assert_eq!(messages.last(), Some(&json!(GENERIC)), "{messages:?}");
+        assert_eq!(messages.last(), Some(&Value::Null), "{messages:?}");
+        let workflow_state: String = db::sql("SELECT state FROM task_workflows WHERE task_id = ?1")
+            .unwrap()
+            .bind(task_id)
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(workflow_state.contains(GENERIC), "{workflow_state}");
+        let retries: i64 = db::sql(
+            "SELECT COUNT(*) FROM task_retries WHERE task_id = ?1 AND kind = 'turn_dispatch'",
+        )
+        .unwrap()
+        .bind(task_id)
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(retries, 1);
         assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
         assert_eq!(conn_state.sends.lock().unwrap().len(), 1);
 
@@ -3039,7 +3060,16 @@ async fn the_hub_checks_the_coded_refusal_again() {
 
         while answers.lock().unwrap().len() > 2 {
             start_turn(&app, &s, &auto).await;
-            assert_attention(&s, task_id, Some(GENERIC), "failed").await;
+            assert_attention(&s, task_id, None, "working").await;
+            let workflow_state: String =
+                db::sql("SELECT state FROM task_workflows WHERE task_id = ?1")
+                    .unwrap()
+                    .bind(task_id)
+                    .scalar()
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(workflow_state.contains(GENERIC), "{workflow_state}");
         }
         start_turn(&app, &s, &auto).await;
         assert_attention(

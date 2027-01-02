@@ -88,6 +88,15 @@ impl TurnFailure {
             "conn.prompt_failed" if error.message.starts_with("conn.instance_unavailable:") => {
                 "conn.instance_unavailable"
             }
+            "conn.prompt_failed" if error.message.starts_with("conn.environment_asleep:") => {
+                "conn.environment_asleep"
+            }
+            "conn.prompt_failed" if error.message.starts_with("conn.environment_missing:") => {
+                "conn.environment_missing"
+            }
+            "conn.prompt_failed" if error.message.starts_with("tasks.receipt_files_failed:") => {
+                "tasks.receipt_files_failed"
+            }
             "conn.prompt_failed" => {
                 if let Some((_, code)) = refused_tool(error) {
                     return Self {
@@ -101,9 +110,10 @@ impl TurnFailure {
             code => code,
         };
         let reason = match code {
-            "tasks.instance_unavailable" | "conn.instance_unavailable" => {
-                TurnFailureReason::InstanceUnavailable
-            }
+            "tasks.instance_unavailable"
+            | "conn.instance_unavailable"
+            | "conn.environment_asleep"
+            | "conn.environment_missing" => TurnFailureReason::InstanceUnavailable,
             // A person must restore these. A credential its node has not fetched yet only held the prompt back.
             "ai_router.credential_revoked" | "ai_router.credential_mismatch" => {
                 TurnFailureReason::AuthFailed
@@ -494,6 +504,24 @@ mod tests {
                 InstanceUnavailable,
                 None,
                 "instance_unavailable",
+            ),
+            (
+                "conn.environment_asleep: instance 7 is asleep TOKEN=synthetic-test-value",
+                InstanceUnavailable,
+                None,
+                "environment_asleep",
+            ),
+            (
+                "conn.environment_missing: instance 7 has no container /srv/private",
+                InstanceUnavailable,
+                None,
+                "environment_missing",
+            ),
+            (
+                "tasks.receipt_files_failed: disk full at /srv/private",
+                DispatchFailed,
+                None,
+                "receipt_files_failed",
             ),
         ] {
             let failure = dispatch(message);

@@ -635,10 +635,7 @@ async fn restore_failure_retries_before_relay_and_success_consumes_the_marker(_a
     next.review.restore = Some(commit(HEAD));
     store::save(task, &next).await.unwrap();
     dispatch_with_host(&host, task).await.unwrap();
-    assert_eq!(
-        attention(&tasks::find(task).await.unwrap()),
-        Some(AttentionReason::TurnFailed)
-    );
+    assert_eq!(attention(&tasks::find(task).await.unwrap()), None);
     assert!(
         retries::get(task, RetryKind::TurnDispatch)
             .await
@@ -747,10 +744,7 @@ async fn conflict_draft_reviewer_and_repair_retry_their_own_pending_turn(_app: A
         assert!(dispatch_pending(task).await.unwrap());
         *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(503, "conn.timeout", "Lost reply."));
         dispatch_with_host(&host, task).await.unwrap();
-        assert_eq!(
-            attention(&tasks::find(task).await.unwrap()),
-            Some(AttentionReason::TurnFailed)
-        );
+        assert_eq!(attention(&tasks::find(task).await.unwrap()), None);
         assert!(
             conflict_view(task)
                 .await

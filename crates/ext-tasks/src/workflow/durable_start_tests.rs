@@ -260,15 +260,14 @@ async fn a_first_turn_waits_for_the_instance_credential_and_its_retry_sends_it(_
     )
     .await;
 
-    // A restart recovers the saved first turn, which is refused before it reaches Conn.
+    // A restart recovers the saved first turn, which is refused before it reaches Conn:
+    // automated dispatch waits for `TurnDispatch` retries without flagging `turn_failed` or
+    // recording a `stopped` failure row.
     reconcile(&host).await.unwrap();
-    held(&fake, id, request_id, "credential_missing ").await;
-    turn_failures::assert_causes(id, &[("dispatch_failed", Some("credential_missing"))]).await;
-    assert!(
-        turn_failed(id)
-            .await
-            .ends_with("Orbit retries the agent prompt automatically; task:start retries it now.")
-    );
+    assert!(!fake.calls().contains(&"task_turn"), "{:?}", fake.calls());
+    assert_eq!(pending(id).await.0, request_id);
+    assert!(tasks::find(id).await.unwrap().attention.is_none());
+    turn_failures::assert_causes(id, &[]).await;
     // A node that fetches the credential later fixes it: the automatic retry is due.
     assert!(
         crate::retries::get(id, crate::retries::RetryKind::TurnDispatch)
@@ -283,6 +282,50 @@ async fn a_first_turn_waits_for_the_instance_credential_and_its_retry_sends_it(_
         .unwrap();
     assert_eq!(*fake.request_ids.lock().unwrap(), [request_id]);
     assert!(tasks::find(id).await.unwrap().attention.is_none());
+    turn_failures::assert_causes(id, &[]).await;
+}
+
+#[laravel::test(app = app)]
+async fn a_missing_instance_credential_flags_turn_failed_once_dispatch_retries_exhaust(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    ai_router_configured().await;
+    let (id, request_id) = bound().await;
+    credentials_sql(
+        "INSERT INTO ai_router_instance_credentials (instance_id, guarded, updated_at) VALUES (41, 1, 'now')",
+    )
+    .await;
+
+    reconcile(&host).await.unwrap();
+    assert!(tasks::find(id).await.unwrap().attention.is_none());
+    turn_failures::assert_causes(id, &[]).await;
+
+    let max = crate::retries::RetryKind::TurnDispatch
+        .policy()
+        .max_attempts;
+    for step in 1..=max {
+        crate::retries::tick_at(&host, Utc::now() + chrono::TimeDelta::days(i64::from(step)))
+            .await
+            .unwrap();
+    }
+    held(&fake, id, request_id, "credential_missing ").await;
+    turn_failures::assert_causes(id, &[("dispatch_failed", Some("credential_missing"))]).await;
+    let message = turn_failed(id).await;
+    assert!(
+        message.ends_with(&format!(
+            "Use task:start to retry the agent prompt. {}",
+            crate::retries::EXHAUSTED
+        )),
+        "{message}"
+    );
+    assert!(
+        crate::retries::get(id, crate::retries::RetryKind::TurnDispatch)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[laravel::test(app = app)]

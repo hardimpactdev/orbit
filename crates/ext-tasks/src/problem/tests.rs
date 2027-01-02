@@ -665,10 +665,21 @@ async fn a_recorded_hold_is_a_problem_until_the_task_moves_on(_app: Application)
     // The board's other clock does not move.
     assert_eq!(find(id).await.updated_at, updated);
 
-    // An agent at work, then a new head.
+    // An agent at work, a pending dispatch retry, then a new head.
     workflow(id, turn(Turn::Runs, Utc::now())).await;
     assert_eq!(problem(&host, id).await, Value::Null);
     workflow(id, json!({"Approved": HEAD})).await;
+    assert_eq!(problem(&host, id).await, first);
+    retries::record(
+        id,
+        RetryKind::TurnDispatch,
+        "conn.provider_cli_missing: x",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(problem(&host, id).await, Value::Null);
+    retries::done(id, RetryKind::TurnDispatch).await.unwrap();
     assert_eq!(problem(&host, id).await, first);
     publish(id, NEXT).await;
     assert_eq!(problem(&host, id).await, Value::Null);
