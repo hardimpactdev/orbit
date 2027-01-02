@@ -1416,12 +1416,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_sysctl_boottime() {
-        let boot = host::parse_boottime("{ sec = 1765350000, usec = 123456 } Thu Dec 10").unwrap();
-        assert_eq!(boot, 1_765_350_000);
-    }
-
-    #[test]
     fn dispatches_macos_orders_and_validates_power_actions() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _runtime = runtime.enter();
@@ -1454,6 +1448,11 @@ mod tests {
         let ping = orders::dispatch_order(&ctx, orbit_proto::action::PING, &serde_json::json!({}));
         assert!(ping.ok);
         assert_eq!(ping.output["platform"], "macos");
+        let hostname = ping.output["hostname"].as_str().unwrap();
+        assert!(!hostname.is_empty());
+        assert_eq!(hostname, hostname.trim());
+        assert!(ping.output["uptime_secs"].is_u64(), "{}", ping.output);
+        assert!(ping.output["agent_uptime_secs"].is_u64(), "{}", ping.output);
 
         let managers = orders::dispatch_order(
             &ctx,

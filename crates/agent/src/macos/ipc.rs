@@ -979,6 +979,22 @@ mod tests {
         );
     }
 
+    /// Status names the node as it was enrolled, and a Mac with no saved name by its own host name.
+    #[tokio::test]
+    async fn status_names_the_saved_node_or_else_this_host() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("agent.sock");
+        let st = state(dir.path());
+        tokio::spawn(serve(bind(&socket).unwrap(), Arc::clone(&st)));
+
+        let (status, _) = request(&socket, "status", json!({})).await;
+        assert_eq!(status["data"]["node"], host::local_hostname(), "{status}");
+
+        st.saved.lock().unwrap().node = Some("saved-node".into());
+        let (status, _) = request(&socket, "status", json!({})).await;
+        assert_eq!(status["data"]["node"], "saved-node", "{status}");
+    }
+
     /// `Orbit.app` sees what the agent observed. Only its "Allow" tests App Management or lets macOS prompt.
     #[tokio::test]
     async fn permissions_reach_the_app_and_only_allow_tests_them() {
@@ -1506,7 +1522,7 @@ mod tests {
         assert!(socket.exists(), "stale socket path remains on disk");
 
         // On macOS, `socket()` and `FIOCLEX` are separate syscalls, so a sibling test's short-lived
-        // subprocess (`scutil`/`sysctl`/`sh`) can transiently inherit the listening fd until it exits.
+        // subprocess (`sysctl`/`sh`) can transiently inherit the listening fd until it exits.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let rebound = loop {
             match bind(&socket) {
