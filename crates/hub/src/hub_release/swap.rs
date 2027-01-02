@@ -12,7 +12,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use uuid::Uuid;
 
 use super::install::{self, LAYOUT, Layout};
-use super::{Outcome, ResultRecord, backup, broker_config, records};
+use super::{Outcome, ResultRecord, backup, records};
 
 pub(super) const ARG: &str = "release-swap";
 const HEALTH_DEADLINE: Duration = Duration::from_secs(30);
@@ -321,7 +321,6 @@ fn is_stopped(success: bool, properties: &str) -> Result<bool> {
 trait Host {
     async fn is_stopped(&mut self) -> Result<bool>;
     async fn check_running(&mut self, commit: &str) -> Result<()>;
-    async fn apply_broker_config(&mut self, commit: &str) -> Result<()>;
     fn flip(&mut self, commit: &str) -> Result<()>;
     async fn stop(&mut self) -> Result<()>;
     async fn restore(&mut self, source: &Path) -> Result<()>;
@@ -331,20 +330,6 @@ trait Host {
 
 /// `interrupted` says why an already started swap only recovers the previous Hub.
 async fn switch(plan: &Plan, host: &mut impl Host, interrupted: Option<&str>) -> ResultRecord {
-    // Apply and reload the Hub host's own NATS broker config before flipping the Hub symlink
-    // or starting the new Hub. Rolling back the Hub does not revert the broker config because
-    // the newer broker config is a superset that the older Hub accepts.
-    if interrupted.is_none()
-        && !plan.rollback
-        && let Err(err) = host.apply_broker_config(&plan.target).await
-    {
-        return ResultRecord::error(
-            Outcome::Failed,
-            "hub.release_swap_failed",
-            format!("Could not apply the Hub's NATS broker config. {err:#}"),
-            Some(plan.snapshot.clone()),
-        );
-    }
     let candidate = async {
         if let Some(reason) = interrupted {
             anyhow::bail!("{reason}");
@@ -360,8 +345,6 @@ async fn switch(plan: &Plan, host: &mut impl Host, interrupted: Option<&str>) ->
     let Err(err) = candidate else {
         return ResultRecord::verified(plan.snapshot.clone());
     };
-    // Switching back to the previous Hub intentionally keeps any applied broker config in place:
-    // the newer broker config is a superset that the previous Hub accepts.
     let recovery: Result<()> = async {
         if plan.restore_from.is_some() {
             // If stop fails, confirm the target is down before replacing SQLite.
@@ -396,7 +379,6 @@ async fn switch(plan: &Plan, host: &mut impl Host, interrupted: Option<&str>) ->
 struct System<'a> {
     plan: &'a Plan,
     http: reqwest::Client,
-    hub_pid: Option<u32>,
 }
 
 impl Host for System<'_> {
@@ -415,21 +397,10 @@ impl Host for System<'_> {
 
     async fn check_running(&mut self, commit: &str) -> Result<()> {
         let layout = self.plan.layout();
-        self.hub_pid = Some(
-            service_pid(layout)
-                .await
-                .filter(|&pid| runs_binary(pid, &install::binary(layout, commit)))
-                .context("the Hub's unit is not running the selected Hub binary")?,
-        );
-        Ok(())
-    }
-
-    async fn apply_broker_config(&mut self, commit: &str) -> Result<()> {
-        let pid = self
-            .hub_pid
-            .context("running Hub process ID is unavailable")?;
-        let new_binary = install::binary(self.plan.layout(), commit);
-        broker_config::apply_on_host(&new_binary, pid, &self.plan.database, false).await?;
+        service_pid(layout)
+            .await
+            .filter(|&pid| runs_binary(pid, &install::binary(layout, commit)))
+            .context("the Hub's unit is not running the selected Hub binary")?;
         Ok(())
     }
 
@@ -468,7 +439,6 @@ impl<'a> System<'a> {
             http: orbit_http::hardened_client(Duration::from_secs(2), Duration::from_secs(2))
                 .timeout(Duration::from_secs(2))
                 .build()?,
-            hub_pid: None,
         })
     }
 
@@ -1016,7 +986,8 @@ mod tests {
         stop_failure: Option<bool>,
         database: Option<(PathBuf, Uuid)>,
         unhealthy: Vec<String>,
-        broker_config_error: Option<String>,
+        /// What the probe of an unhealthy Hub reports.
+        probe_error: Option<&'static str>,
     }
 
     impl Host for Fake {
@@ -1025,15 +996,6 @@ mod tests {
         }
 
         async fn check_running(&mut self, _: &str) -> Result<()> {
-            Ok(())
-        }
-
-        async fn apply_broker_config(&mut self, commit: &str) -> Result<()> {
-            self.events.push(format!("broker_config:{commit}"));
-            if let Some(err) = &self.broker_config_error {
-                anyhow::bail!("{err}");
-            }
-            self.events.push("broker_reload".into());
             Ok(())
         }
 
@@ -1071,7 +1033,8 @@ mod tests {
             self.events.push(format!("probe:{commit}"));
             ensure!(
                 !self.unhealthy.iter().any(|bad| bad == commit),
-                "unhealthy Hub"
+                "{}",
+                self.probe_error.unwrap_or("unhealthy Hub")
             );
             Ok(())
         }
@@ -1392,7 +1355,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forward_release_applies_and_reloads_broker_config_before_starting_new_hub() {
+    async fn forward_release_only_flips_and_probes_the_target() {
         let root = tempfile::tempdir().unwrap();
         let plan = plan(&install::layout(root.path(), "orbit"));
         let mut host = Fake::default();
@@ -1401,8 +1364,6 @@ mod tests {
         assert_eq!(
             host.events,
             [
-                format!("broker_config:{}", plan.target),
-                "broker_reload".into(),
                 format!("flip:{}", plan.target),
                 format!("probe:{}", plan.target),
             ]
@@ -1410,32 +1371,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broker_config_failure_fails_before_swap_so_old_hub_keeps_running() {
+    async fn a_failed_swap_records_its_error_without_credentials() {
         let root = tempfile::tempdir().unwrap();
         let plan = plan(&install::layout(root.path(), "orbit"));
-        let mut host = Fake {
-            broker_config_error: Some("nats-server -t failed Bearer synthetic-bridge-value".into()),
-            ..Fake::default()
-        };
-        let outcome = switch(&plan, &mut host, None).await;
-        assert_eq!(outcome.outcome, Outcome::Failed);
-        assert_eq!(
-            outcome.error_code.as_deref(),
-            Some("hub.release_swap_failed")
-        );
-        assert!(
-            outcome
-                .message
-                .as_deref()
-                .unwrap()
-                .contains("nats-server -t failed")
-        );
-        assert!(!outcome.message.unwrap().contains("synthetic-bridge-value"));
-        assert_eq!(host.events, [format!("broker_config:{}", plan.target)]);
+        for (unhealthy, outcome, code) in [
+            (
+                vec![plan.target.clone()],
+                Outcome::SwitchedBack,
+                "hub.release_switched_back",
+            ),
+            (
+                vec![plan.target.clone(), plan.previous.clone()],
+                Outcome::Failed,
+                "hub.release_rollback_failed",
+            ),
+        ] {
+            let mut host = Fake {
+                unhealthy,
+                probe_error: Some("probe refused Bearer synthetic-bridge-value"),
+                ..Fake::default()
+            };
+            let result = switch(&plan, &mut host, None).await;
+            assert_eq!(result.outcome, outcome);
+            assert_eq!(result.error_code.as_deref(), Some(code));
+            let message = result.message.unwrap();
+            assert!(message.contains("probe refused"), "{message}");
+            assert!(!message.contains("synthetic-bridge-value"));
+        }
     }
 
     #[tokio::test]
-    async fn explicit_rollback_does_not_revert_broker_config() {
+    async fn explicit_rollback_only_flips_and_probes_the_target() {
         let root = tempfile::tempdir().unwrap();
         let mut plan = plan(&install::layout(root.path(), "orbit"));
         plan.rollback = true;
@@ -1464,8 +1430,6 @@ mod tests {
         assert_eq!(
             host.events,
             [
-                format!("broker_config:{}", plan.target),
-                "broker_reload".into(),
                 format!("flip:{}", plan.target),
                 format!("probe:{}", plan.target),
                 format!("flip:{}", plan.previous),

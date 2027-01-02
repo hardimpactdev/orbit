@@ -601,23 +601,19 @@ mkdir -p hub-backups/proof; echo kept >hub-backups/proof/hub.db.age; touch -d '9
           expect(stored.result.outcome).toBe(prior.outcome);
           expect(stored.status).toBe(prior.phases.run.status);
         }
-        await until("broker effective configuration", 15, () => {
-          const broker = brokerSample(w);
-          facts.push({ broker });
-          expect(broker.pid).toBe(baseline.pid);
-          expect(broker.after).toBe(baseline.pid);
-          expect(broker.gid).toMatch(/^[1-9]\d*$/);
-          expect(broker.dir).toBe(`0:${broker.gid}:750`);
-          expect(broker.store).toBe(`${broker.uid}:${broker.gid}:700`);
-          for (const file of [broker.config, broker.auth, broker.pem_mode])
-            expect(file).toBe(`0:${broker.gid}:640`);
-          expect(broker.sha256).toBe(i ? baseline.clean : baseline.sha256);
-          return (
-            !i ||
-            (broker.max_connections === 65536 &&
-              Date.parse(broker.config_load_time) > Date.parse(baseline.config_load_time))
-          );
-        });
+        const broker = brokerSample(w);
+        facts.push({ broker });
+        expect(broker.pid).toBe(baseline.pid);
+        expect(broker.after).toBe(baseline.pid);
+        expect(broker.gid).toMatch(/^[1-9]\d*$/);
+        expect(broker.dir).toBe(`0:${broker.gid}:750`);
+        expect(broker.store).toBe(`${broker.uid}:${broker.gid}:700`);
+        for (const file of [broker.config, broker.auth, broker.pem_mode])
+          expect(file).toBe(`0:${broker.gid}:640`);
+        // Neither a deploy nor a way back may write or reload the broker's configuration.
+        expect(broker.sha256).toBe(baseline.sha256);
+        expect(broker.max_connections).toBe(baseline.max_connections);
+        expect(broker.config_load_time).toBe(baseline.config_load_time);
         await traffic(i);
       }
 
