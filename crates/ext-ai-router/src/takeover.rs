@@ -7,7 +7,14 @@
 //! The Hub tries in the background from its start, whatever the switch and the setup say. A request that needs the snapshot
 //! before that tries once itself, for a short time. NATS is asked outside every transaction and every lock of the collector.
 
-use std::{error::Error as _, sync::Arc, time::Duration};
+use std::{
+    error::Error as _,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use async_nats::{
     connection::State,
@@ -21,6 +28,7 @@ use laravel::{container::Inject, context::Context};
 use laravel_core::context::Internals as _;
 use orbit_extension::{Host, HostResult};
 use orbit_hub_core::{AppState, presence};
+use tokio::sync::Mutex;
 
 use crate::{
     runtime::Collector,
@@ -53,6 +61,21 @@ pub(crate) async fn ensure(host: &dyn Host) -> HostResult<()> {
     attempt(host, REQUEST_LIMIT).await
 }
 
+/// What this process knows of its takeover.
+#[derive(Debug, Default)]
+pub(crate) struct Progress {
+    /// Held while the takeover runs in the background.
+    running: Arc<Mutex<()>>,
+    /// Spares the background a look at the database before each try: a broker can be away for long.
+    ended: AtomicBool,
+}
+
+impl Progress {
+    pub(crate) fn end(&self) {
+        self.ended.store(true, Ordering::Release);
+    }
+}
+
 /// Starts the takeover in the background, unless it has ended or is running.
 pub(crate) async fn start(
     host: &Inject<dyn Host>,
@@ -61,7 +84,7 @@ pub(crate) async fn start(
     if store::taken_over(&**host).await.unwrap_or(false) {
         return Ok(());
     }
-    let Ok(running) = Arc::clone(&collector.takeover).try_lock_owned() else {
+    let Ok(running) = Arc::clone(&collector.takeover.running).try_lock_owned() else {
         return Ok(());
     };
     let state = laravel::resolve::<AppState>()
@@ -73,7 +96,10 @@ pub(crate) async fn start(
     let work = async move {
         let _running = running;
         let mut tries = 0;
-        while let Err(error) = attempt(&*host, ATTEMPT_LIMIT).await {
+        // A request can have ended it while this waited.
+        while !collector.takeover.ended.load(Ordering::Acquire)
+            && let Err(error) = attempt(&*host, ATTEMPT_LIMIT).await
+        {
             tracing::warn!(
                 code = error.code,
                 "the AI Router snapshot in NATS is not taken over yet"
@@ -97,10 +123,8 @@ pub(crate) async fn start(
     .map_err(|_| unavailable())
 }
 
+/// Asks the broker, and uses the database only once that has answered. The caller knows of no takeover that has ended.
 async fn attempt(host: &dyn Host, limit: Duration) -> HostResult<()> {
-    if store::taken_over(host).await? {
-        return Ok(());
-    }
     let nats = host.nats().map_err(|_| unavailable())?;
     // Only the wait for the broker is cut short, never the commit.
     let found = tokio::time::timeout(limit, fetch(nats))

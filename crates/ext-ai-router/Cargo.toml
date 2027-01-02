@@ -37,7 +37,7 @@ uuid.workspace = true
 # A Hub's own database, Host and live NATS server for the tests of the stored snapshot.
 orbit-hub-core = { path = "../hub-core", features = ["test-fixtures"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "net"] }
+tokio = { workspace = true, features = ["io-util", "net", "test-util"] }
 
 [lints]
 workspace = true

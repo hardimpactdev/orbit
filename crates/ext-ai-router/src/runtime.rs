@@ -31,8 +31,7 @@ pub(crate) struct Collector {
     worker: Mutex<Option<Worker>>,
     refresh: Arc<Notify>,
     publisher: Publisher,
-    /// Held while the takeover runs in the background.
-    pub(crate) takeover: Arc<Mutex<()>>,
+    pub(crate) takeover: takeover::Progress,
 }
 
 impl Collector {
@@ -75,6 +74,7 @@ impl Collector {
 
     /// The takeover from NATS ended: Conn gets the catalog it brought, and what was collected meanwhile is not lost.
     pub(crate) async fn taken_over(&self, host: &dyn Host) {
+        self.takeover.end();
         if self.publisher.seed(host).await.is_err() {
             tracing::warn!("the AI Router catalog from NATS could not be read");
         }

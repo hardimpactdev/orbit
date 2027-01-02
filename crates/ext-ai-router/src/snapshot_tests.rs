@@ -5,7 +5,7 @@
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -517,6 +517,40 @@ async fn takeover_refuses_everything_fast_while_the_broker_is_away() {
             configured().await;
             AiRouter.reconcile_runtime().await.unwrap();
             everything_waits_for_the_takeover().await;
+        })
+        .await;
+}
+
+/// The broker can be away for long. The Hub has one database connection, which others need meanwhile.
+#[tokio::test]
+async fn takeover_leaves_the_database_alone_while_the_broker_is_away() {
+    let disk = Disk::new().await;
+    disk.hub(None)
+        .scope(async || {
+            let statements = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&statements);
+            laravel::db::listen(move |query| sink.lock().unwrap().push(query.sql.clone()));
+            AiRouter.reconcile_runtime().await.unwrap();
+            // The start itself looks once whether the takeover has ended.
+            let marker = |sql: &String| sql.contains("ai_router_snapshots");
+            let looked = || {
+                statements
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|sql| marker(sql))
+                    .count()
+            };
+            assert_eq!(looked(), 1);
+            tokio::time::pause();
+            for _ in 0..20 {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                tokio::task::yield_now().await;
+            }
+            tokio::time::resume();
+            // It waits for the same connection, so a statement of the takeover would have run by now.
+            assert_eq!(setups().await, 0);
+            assert_eq!(looked(), 1);
         })
         .await;
 }
