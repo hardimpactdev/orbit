@@ -10,7 +10,7 @@ conn/ (Conn product root)
 ├── crates/                     # Workspace 1: Shared GPUI-free Rust core (Conn for Mac + iPhone)
 │   ├── conn-client             # Dedicated Tokio WebSocket RPC client (/ws?orchestrationProtocol=2)
 │   ├── conn-state              # Pure Rust reducers for workspaces, threads, turns, and panels
-│   ├── conn-orbit              # Orbit Hub HTTPS client, profile sync, Tasks & NATS WSS realtime
+│   ├── conn-orbit              # Orbit Hub HTTPS client, profile sync, Tasks & orbit-bus realtime
 │   ├── conn-ffi                # UniFFI bridge compiling ConnCore.xcframework for iOS
 │   ├── conn-theme              # Theme palettes, role colors, and shell tokens
 │   ├── conn-panel-proto        # Line-delimited JSON protocol for out-of-process declarative panels
@@ -67,7 +67,7 @@ Heavy native runtimes are isolated and loaded only when needed so idle memory st
 
 ### 4. Orbit Hub integration without node credentials
 
-When a Mac, iPhone, or Linux server is an **Orbit** node, it reaches the Hub at `https://hub.orbit` over WireGuard with plain HTTPS and **no bearer token** (the Hub identifies nodes by WireGuard peer IP). Both HTTPS (`OrbitHub`) and Orbit NATS WebSockets verify TLS natively through `rustls-platform-verifier`, trusting the Orbit Root CA installed in the macOS Keychain, iOS trust store, or Linux OS store. The Hub issues held sessions into each Conn Server, and no session bearer reaches logs. Where each client keeps them:
+When a Mac, iPhone, or Linux server is an **Orbit** node, it reaches the Hub at `https://hub.orbit` over WireGuard with plain HTTPS and **no bearer token** (the Hub identifies nodes by WireGuard peer IP). HTTPS (`OrbitHub`) verifies TLS natively through `rustls-platform-verifier`, trusting the Orbit Root CA installed in the macOS Keychain, iOS trust store, or Linux OS store. The Mac and iPhone apps hear live notices over Orbit's message bus (`orbit-bus`), with the root CA and the short-lived ticket the Hub gives them over HTTPS. The Hub issues held sessions into each Conn Server, and no session bearer reaches logs. Where each client keeps them:
 
 - **Conn Server** keeps the held sessions it reads for linked environments in memory only.
 - **Conn for Mac** caches them in `orbit-sessions.json` under Application Support (`conn-gpui/`, file mode `0600`) so it reconnects after a relaunch.

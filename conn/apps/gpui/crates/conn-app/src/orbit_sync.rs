@@ -1958,7 +1958,6 @@ pub(crate) mod tests {
             name: account.to_owned(),
             wireguard_ip: String::new(),
             profile: None,
-            profile_channel: None,
         };
         ConfirmedHubAccount::of(hub, &node).expect("confirmed")
     }
@@ -2341,7 +2340,6 @@ pub(crate) mod tests {
             name: " ".to_owned(),
             wireguard_ip: String::new(),
             profile: None,
-            profile_channel: None,
         };
         assert_eq!(
             ConfirmedHubAccount::of("https://hub.orbit", &unnamed),
@@ -2709,7 +2707,6 @@ pub(crate) mod tests {
                 name: "node".into(),
                 wireguard_ip: "10.0.0.1".into(),
                 profile: Some(profile),
-                profile_channel: None,
             },
             profiles: Vec::new(),
             fleet: Some(OrbitFleet::default()),
@@ -2823,7 +2820,6 @@ pub(crate) mod tests {
                 name: "node".to_owned(),
                 wireguard_ip: "10.0.0.1".to_owned(),
                 profile: None,
-                profile_channel: None,
             },
             profiles: Vec::new(),
             settings: None,

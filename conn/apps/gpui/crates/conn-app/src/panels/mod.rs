@@ -787,7 +787,7 @@ pub struct RightPanel {
     /// thread's environment is disconnected), synced in [`Self::set_context`] after `set_owner`
     /// so cross-environment switches never clobber parked web panels.
     web_panel_connection: Option<Connection>,
-    /// Shared app-level Orbit Tasks client and NATS follower.
+    /// Shared app-level Orbit Tasks client and realtime follower.
     orbit_tasks: Arc<crate::orbit_tasks::OrbitTasksRuntime>,
     environment_id: Option<String>,
     owner: Option<conn_state::PanelOwner>,

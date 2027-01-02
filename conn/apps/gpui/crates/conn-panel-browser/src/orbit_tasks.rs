@@ -1,5 +1,5 @@
-//! App-level Orbit Tasks client and the shared realtime follower. The follower decides whether it
-//! hears the Hub over `orbit-bus` or NATS.
+//! App-level Orbit Tasks client and the shared realtime follower, which hears the Hub over
+//! `orbit-bus`.
 //!
 //! Owned directly by `ConnMacApp` so Orbit fleet and profile notices stay alive even
 //! when the Tasks panel is not mounted, and shared with bundled web panels subscribing
@@ -142,13 +142,6 @@ impl OrbitTasksRuntime {
     #[must_use]
     pub fn subscribe_orbit_events(&self) -> Option<broadcast::Receiver<OrbitRealtimeEvent>> {
         self.follower.as_ref().map(TasksFollower::subscribe_events)
-    }
-
-    /// Updates the profile binding used by the shared Orbit realtime follower.
-    pub fn set_orbit_profile_id(&self, profile_id: Option<i64>) {
-        if let Some(follower) = &self.follower {
-            follower.set_profile_id(profile_id);
-        }
     }
 
     /// Subscribes to task list/detail invalidation events emitted by the shared follower.

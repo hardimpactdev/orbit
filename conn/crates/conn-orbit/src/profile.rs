@@ -111,9 +111,6 @@ pub struct OrbitNode {
     pub name: String,
     pub wireguard_ip: String,
     pub profile: Option<OrbitProfile>,
-    /// Profile event channel (`private-conn-profile.<key>`) carrying the NATS `PROFILE_NOTICES` key.
-    #[serde(default)]
-    pub profile_channel: Option<String>,
 }
 
 /// A saved workspace synced in the Orbit profile's `workspaces` list.
@@ -1241,15 +1238,9 @@ fn node_from_conn_me(me: conn_hub_api::contract::ConnMe, legacy: &Value) -> Orbi
     with_legacy_identity(me.name, profile, legacy)
 }
 
-/// A node with the `id`, `wireguard_ip` and `profile_channel` an older Hub sent in `data`.
-/// Orbit's current `/conn/me` sends none of them: `0`, `""` and `None`.
+/// A node with the `id` and `wireguard_ip` an older Hub sent in `data`. Orbit's current `/conn/me`
+/// sends neither: `0` and `""`.
 fn with_legacy_identity(name: String, profile: Option<OrbitProfile>, data: &Value) -> OrbitNode {
-    let profile_channel = data
-        .get("profile_channel")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
     OrbitNode {
         id: data.get("id").and_then(Value::as_i64).unwrap_or_default(),
         name,
@@ -1259,7 +1250,6 @@ fn with_legacy_identity(name: String, profile: Option<OrbitProfile>, data: &Valu
             .unwrap_or_default()
             .to_owned(),
         profile,
-        profile_channel,
     }
 }
 
@@ -2180,7 +2170,6 @@ mod tests {
         assert!(unbound.profile.is_none(), "a null profile is no binding");
         // Orbit's `/conn/me` names the node and its profile only.
         assert_eq!((unbound.id, unbound.wireguard_ip.as_str()), (0, ""));
-        assert!(unbound.profile_channel.is_none());
 
         let bound = client
             .bind_profile(1)
@@ -2241,7 +2230,7 @@ mod tests {
     }
 
     /// `GET /conn/me` answers from older and newer Hubs: extra fields, a missing `profile`,
-    /// and the legacy node `id`, `wireguard_ip` and `profile_channel` a Hub once sent.
+    /// and the legacy node `id` and `wireguard_ip` a Hub once sent. Its `profile_channel` is ignored.
     #[tokio::test]
     async fn me_reads_older_and_newer_hub_answers() {
         let home = OrbitProfile {
@@ -2250,35 +2239,34 @@ mod tests {
             settings_version: 1,
             updated_at: "2026-12-01T09:30:00+00:00".to_owned(),
         };
-        let node = |id, ip: &str, profile: Option<OrbitProfile>, channel: Option<&str>| OrbitNode {
+        let node = |id, ip: &str, profile: Option<OrbitProfile>| OrbitNode {
             id,
             name: "phone".to_owned(),
             wireguard_ip: ip.to_owned(),
             profile,
-            profile_channel: channel.map(str::to_owned),
         };
         let cases = [
             // No `profile` at all: an older Hub, read as unbound.
-            (json!({"data": {"name": "phone"}}), node(0, "", None, None)),
+            (json!({"data": {"name": "phone"}}), node(0, "", None)),
             // Extra fields at every level, including inside the profile.
             (
                 json!({"data": {"name": "phone", "kind": "phone", "profile": {
                     "id": 1, "name": "home", "settings_version": 1,
                     "updated_at": "2026-12-01T09:30:00+00:00", "owner": "x"
                 }}, "meta": {"v": 2}}),
-                node(0, "", Some(home.clone()), None),
+                node(0, "", Some(home.clone())),
             ),
-            // The legacy identity fields and the profile channel, kept as sent (channel trimmed).
+            // The legacy identity fields, kept as sent.
             (
                 json!({"data": {"id": 7, "name": "phone", "wireguard_ip": "10.44.0.9",
                     "profile": null, "profile_channel": " private-conn-profile.k1 "}}),
-                node(7, "10.44.0.9", None, Some("private-conn-profile.k1")),
+                node(7, "10.44.0.9", None),
             ),
-            // Legacy fields of the wrong type or a blank channel read as absent, not as a failure.
+            // Legacy fields of the wrong type read as absent, not as a failure.
             (
                 json!({"data": {"id": "7", "name": "phone", "wireguard_ip": 9,
-                    "profile": null, "profile_channel": "  "}}),
-                node(0, "", None, None),
+                    "profile": null, "profile_channel": 5}}),
+                node(0, "", None),
             ),
         ];
         for (body, expected) in cases {

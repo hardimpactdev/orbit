@@ -217,8 +217,7 @@ final class TasksModel {
         }
     }
 
-    /// Refreshes `/api/v1/conn/me` (applying any renewed `profile_channel` back to the active
-    /// follower in order) and pulls the bound profile's latest settings. Clears `boundProfile`
+    /// Reads `/api/v1/conn/me` and the bound profile's latest settings again. Clears `boundProfile`
     /// when the device is no longer bound, and preserves it on error or cancellation. Whose list
     /// is shown is checked again too.
     func refreshProfile() {

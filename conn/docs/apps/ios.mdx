@@ -21,7 +21,7 @@ ConnCore.xcframework (crates/conn-ffi)
   ├── Bounded foreground probing (ConnCore::probe(rebind_quic)) & snapshot coalescing
   ├── crates/conn-client  (QUIC/Binary WS v3 race + Effect 4 RPC v2 fallback)
   ├── crates/conn-state   (Pure Rust shell, thread, no-eviction history, and turn reducers)
-  └── crates/conn-orbit   (WireGuard HTTPS + NATS WSS + Profile/Theme/Workspace sync)
+  └── crates/conn-orbit   (WireGuard HTTPS + orbit-bus + Profile/Theme/Workspace sync)
 ```
 
 Hand-written Rust inside `crates/conn-ffi` remains free of `unsafe` (only UniFFI's generated scaffolding uses FFI `unsafe`).
@@ -32,7 +32,7 @@ Hand-written Rust inside `crates/conn-ffi` remains free of `unsafe` (only UniFFI
 - **Design system:** Self-contained SwiftUI components and hand-owned custom SF Symbols in `Conn/ConnSymbols.xcassets` + `Conn/ConnSymbolNames.swift` (no external `DesignKit` package; `check_project.py` enforces this).
 - **Deep linking (`orbit://`):** Registers the `orbit` URL scheme used by universal thread handoffs, and `conn`, whose `conn://thread/<environment>/<thread>` form Copy Thread Link writes. It still reads older `orbit://thread/…` links.
 - **Sessions & Keychain (`KeychainStore`):** Stores the Conn Server sessions Orbit's Hub issues securely in the iOS Keychain (`Security.framework`). The iPhone connects only through `OrbitConnectView` and the Hub's held sessions when it is on the Orbit WireGuard tailnet; it has no pairing links. A session saved by the removed manual pairing still decodes, and is discarded at launch.
-- **Orbit TLS trust:** `conn-orbit` uses `rustls-platform-verifier`, trusting the Orbit Root CA installed as an iOS configuration profile directly through `Security.framework` for both HTTPS and NATS WebSockets.
+- **Orbit TLS trust:** `conn-orbit` uses `rustls-platform-verifier`, trusting the Orbit Root CA installed as an iOS configuration profile directly through `Security.framework` for HTTPS. Live notices come over `orbit-bus` (QUIC), whose root CA the Hub names over that HTTPS connection.
 - **Voice dictation:** Requests `NSMicrophoneUsageDescription` and `NSSpeechRecognitionUsageDescription` for on-device voice-to-text composer input. The `audio` background mode keeps a recording the user started running while the iPhone is locked, on either engine. The timer counts captured audio. After a call or another interruption the recording goes on only when iOS recommends it. Coming back to the app never starts one.
 - **No remote push:** The app registers for no remote notifications and carries no APNs entitlement. Attention shows in the app, and the session refreshes when the app comes to the foreground.
 

@@ -4616,8 +4616,8 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     
     /**
      * Starts Orbit's realtime follower (`conn_orbit::realtime`) and forwards what it hears to
-     * `listener`. The follower decides the transport, asks for a full read on each new connection,
-     * and polls only while it has none. Reads `GET /api/v1/conn/me` now and every 5 minutes.
+     * `listener`. The follower hears the Hub over its message bus, asks for a full read on each new
+     * connection, and polls only while it has none. Reads `GET /api/v1/conn/me` now and every 5 minutes.
      * Replaces any active follower.
      */
     func startRealtime(listener: OrbitListener) 
@@ -5579,8 +5579,8 @@ open func startProjectThread(target: FfiOrbitProjectTarget, text: String, listen
     
     /**
      * Starts Orbit's realtime follower (`conn_orbit::realtime`) and forwards what it hears to
-     * `listener`. The follower decides the transport, asks for a full read on each new connection,
-     * and polls only while it has none. Reads `GET /api/v1/conn/me` now and every 5 minutes.
+     * `listener`. The follower hears the Hub over its message bus, asks for a full read on each new
+     * connection, and polls only while it has none. Reads `GET /api/v1/conn/me` now and every 5 minutes.
      * Replaces any active follower.
      */
 open func startRealtime(listener: OrbitListener)  {try! rustCall() {
@@ -32781,7 +32781,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_start_project_thread() != 49625) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_start_realtime() != 49998) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_start_realtime() != 41704) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_stop_realtime() != 50130) {

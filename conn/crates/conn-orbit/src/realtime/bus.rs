@@ -61,7 +61,7 @@ pub(super) struct Notice {
 }
 
 impl Notice {
-    /// Asks for what the same change asks for over NATS. A task that is not named may be any.
+    /// Asks for a read of what changed. A task that is not named may be any.
     pub(super) fn apply(&self, pending: &mut Pending) {
         let task = if self.task_id.is_null() {
             &self.id

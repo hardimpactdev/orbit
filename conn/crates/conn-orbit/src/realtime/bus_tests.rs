@@ -254,7 +254,7 @@ async fn eventually(what: &str, check: impl AsyncFn() -> bool) {
     assert!(timeout(SOON, held).await.is_ok(), "never happened: {what}");
 }
 
-/// A NATS address that only counts who comes.
+/// The NATS address that a Hub may still name. It only tells whether someone came.
 struct Nats {
     listener: std::net::TcpListener,
 }
@@ -334,7 +334,7 @@ fn an_offer_names_usable_endpoints_one_root_and_a_subject() {
     assert!(bus::Offer::read(&json!("quic://10.6.0.1:4470")).is_err());
 }
 
-/// The answers of a Hub with both transports and of one with the bus alone are followed alike.
+/// The answers of a Hub that still names NATS and of one with the bus alone are followed alike.
 #[tokio::test]
 async fn mixed_and_bus_only_answers_give_the_offer_and_the_ticket() {
     for (show, grant) in [
@@ -371,77 +371,79 @@ fn a_ticket_is_renewed_before_it_ends_whatever_the_clock_says() {
     }
 }
 
-/// Each notice on the bus asks for what the record event behind it asks for over NATS.
+/// Each notice asks for a read of what changed, and of nothing else.
 #[test]
-fn every_notice_asks_for_what_its_nats_event_asks_for() {
-    let same = |kind: &str, notice: Value, event: Value| {
-        let (mut bus, mut nats) = (Pending::default(), Pending::default());
-        let mut notice = notice;
-        notice["type"] = json!(kind);
+fn every_notice_asks_for_a_read_of_what_changed() {
+    use OrbitRealtimeEvent::{
+        AnnotationsInvalidated, FleetChanged, ProfileChanged, PullRequestsInvalidated,
+    };
+    let asks = |notice: Value| {
+        let mut pending = Pending::default();
         serde_json::from_value::<bus::Notice>(notice)
             .unwrap()
-            .apply(&mut bus);
-        let mut event = event;
-        event["type"] = json!(kind);
-        serde_json::from_value::<RecordNotice>(event)
-            .unwrap()
-            .apply(&mut nats);
-        let asks = |pending: &Pending| {
-            (
-                pending.batch,
-                pending.fleet_dirty,
-                pending.profile_dirty,
-                pending.pull_requests_dirty,
-                pending.annotations_dirty,
-            )
-        };
-        assert_eq!(asks(&bus), asks(&nats), "{kind}");
-        bus
+            .apply(&mut pending);
+        let events = [
+            (pending.fleet_dirty, FleetChanged),
+            (pending.profile_dirty, ProfileChanged),
+            (pending.pull_requests_dirty, PullRequestsInvalidated),
+            (pending.annotations_dirty, AnnotationsInvalidated),
+        ];
+        let events = events.into_iter().filter(|(dirty, _)| *dirty);
+        let asked: Vec<Heard> = pending
+            .batch
+            .map(Heard::Tasks)
+            .into_iter()
+            .chain(events.map(|(_, event)| Heard::App(event)))
+            .collect();
+        assert_eq!(pending.batch_at.is_some(), !asked.is_empty());
+        asked
     };
-    for kind in ["task.created", "task.updated", "task.deleted"] {
-        let pending = same(
-            kind,
-            json!({"id": 9, "task_id": 4}),
-            json!({"id": 9, "data": {"task_id": 4}}),
-        );
-        assert_eq!(pending.batch, Some(TasksInvalidation::Task(4)));
-        same(kind, json!({"id": 9}), json!({"id": 9, "data": {}}));
-    }
-    same(
-        "agent_thread.updated",
-        json!({"id": 9, "task_id": 4}),
-        json!({"id": 9, "data": {"task_group_id": 4}}),
-    );
-    same(
-        "task_group.updated",
-        json!({"id": 4}),
-        json!({"id": 4, "data": {"id": 4}}),
-    );
+    let task = |id| [Heard::Tasks(TasksInvalidation::Task(id))];
     for kind in [
-        "tasks.updated",
-        "node.created",
-        "node.updated",
-        "node.deleted",
-        "instance.created",
-        "instance.updated",
-        "instance.deleted",
-        "deployment.finished",
-        "conn.environment.updated",
-        "conn.profile.updated",
-        "pull_request.invalidated",
-        "annotation.invalidated",
-        "route.updated",
-        "activity.created",
+        "task.created",
+        "task.updated",
+        "task.deleted",
+        "agent_thread.updated",
     ] {
-        same(kind, json!({"id": null}), json!({"id": null, "data": {}}));
+        let notice = json!({"type": kind, "id": 9, "task_id": 4});
+        assert_eq!(asks(notice), task(4), "{kind}");
+    }
+    for kind in [
+        "task.created",
+        "task.updated",
+        "task.deleted",
+        "task_group.created",
+        "task_group.updated",
+    ] {
+        assert_eq!(asks(json!({"type": kind, "id": 9})), task(9), "{kind}");
     }
     // A task that only some may know can be any of them.
-    for kind in ["task.updated", "agent_thread.updated", "task_group.updated"] {
-        let mut pending = Pending::default();
-        let notice: bus::Notice =
-            serde_json::from_value(json!({"type": kind, "id": null})).unwrap();
-        notice.apply(&mut pending);
-        assert_eq!(pending.batch, Some(TasksInvalidation::List), "{kind}");
+    for kind in [
+        "tasks.updated",
+        "task.updated",
+        "agent_thread.updated",
+        "task_group.updated",
+    ] {
+        let all = [Heard::Tasks(TasksInvalidation::List)];
+        assert_eq!(asks(json!({"type": kind, "id": null})), all, "{kind}");
+    }
+    for (kind, event) in [
+        ("node.created", Some(FleetChanged)),
+        ("node.updated", Some(FleetChanged)),
+        ("node.deleted", Some(FleetChanged)),
+        ("instance.created", Some(FleetChanged)),
+        ("instance.updated", Some(FleetChanged)),
+        ("instance.deleted", Some(FleetChanged)),
+        ("deployment.finished", Some(FleetChanged)),
+        ("conn.environment.updated", Some(FleetChanged)),
+        ("conn.profile.updated", Some(ProfileChanged)),
+        ("pull_request.invalidated", Some(PullRequestsInvalidated)),
+        ("annotation.invalidated", Some(AnnotationsInvalidated)),
+        ("route.updated", None),
+        ("activity.created", None),
+    ] {
+        let expected: Vec<Heard> = event.map(Heard::App).into_iter().collect();
+        assert_eq!(asks(json!({"type": kind, "id": null})), expected, "{kind}");
     }
 }
 
@@ -464,7 +466,6 @@ async fn a_refused_device_asks_again_only_after_its_access_was_refreshed() {
             };
             let mut app = App::follow(&hub, Timing::default());
             eventually("the refusal", async || !lock(&app.refusals).is_empty()).await;
-            app.follower.set_profile_id(Some(3));
             let hour = Duration::from_secs(3600);
             assert_eq!(app.drain(hour).await, [], "a poll has others ask the Hub");
             assert_eq!(hub.asked(), before, "{case} {status}");
@@ -626,25 +627,13 @@ async fn an_offered_bus_without_a_ticket_or_with_a_bad_offer_is_asked_for_again_
     }
 }
 
+/// Whatever a Hub still says of NATS, one without a bus is polled and asked again, until it offers one.
 #[tokio::test(flavor = "multi_thread")]
-async fn only_a_hub_that_offers_no_bus_is_followed_over_nats() {
+async fn a_hub_without_a_bus_is_polled_and_asked_until_it_offers_one() {
     // A bus that takes what is sent and never answers.
     let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = silent.local_addr().unwrap();
     let nats = Arc::new(Nats::new());
-    let at = Arc::clone(&nats);
-    let hub = Hub::new(
-        move || beside(contract("bus_show"), &at, bus_at(address)),
-        || granted("ticket_grant"),
-    );
-    let mut app = App::follow(&hub, quick());
-    eventually("the bus is tried again", async || hub.asked().1 >= 3).await;
-    assert_ne!(*app.status.borrow(), TasksLiveStatus::Live);
-    // Nobody tells of a change, so the poll has it read.
-    app.hears(Heard::Tasks(TasksInvalidation::List)).await;
-    assert!(!nats.visited(), "a silent bus led to NATS");
-
-    // The Hub takes its bus back.
     for absent in [false, true] {
         let at = Arc::clone(&nats);
         let hub = Hub::new(
@@ -655,14 +644,54 @@ async fn only_a_hub_that_offers_no_bus_is_followed_over_nats() {
                 }
                 answer
             },
-            || granted("grant"),
+            || granted("ticket_grant"),
         );
-        let _app = App::follow(&hub, quick());
-        eventually("NATS is used", async || nats.visited()).await;
+        let mut app = App::follow(&hub, quick());
+        app.is(TasksLiveStatus::Polling).await;
+        // Nobody tells of a change, so the poll has it read, again and again.
+        for _ in 0..2 {
+            app.hears(Heard::Tasks(TasksInvalidation::List)).await;
+            app.hears(Heard::App(OrbitRealtimeEvent::ProfileChanged))
+                .await;
+        }
+        eventually("the Hub is asked again", async || hub.asked().0 >= 3).await;
+        assert_eq!(hub.asked().1, 0, "a grant without a bus to use it on");
+        assert_eq!(*app.status.borrow(), TasksLiveStatus::Polling);
+        assert!(*app.follower.admitted().borrow() > 0, "it is admitted");
+
+        // The Hub gets its bus: the follower goes there.
+        let at = Arc::clone(&nats);
+        hub.shows(move || beside(contract("bus_show"), &at, bus_at(address)));
+        eventually("the bus is tried again", async || hub.asked().1 >= 3).await;
+        assert_eq!(*app.status.borrow(), TasksLiveStatus::Polling);
+        app.hears(Heard::Tasks(TasksInvalidation::List)).await;
     }
-    let at = Arc::clone(&nats);
-    hub.shows(move || beside(contract("bus_show"), &at, Value::Null));
-    eventually("NATS is used once the bus is gone", async || nats.visited()).await;
+    assert!(!nats.visited(), "a Hub without a bus led to NATS");
+}
+
+/// The Hub is asked for a bus more often than the app polls. That does not put the poll off.
+#[tokio::test(start_paused = true)]
+async fn a_hub_that_never_offers_a_bus_is_polled_on_time() {
+    let hub = Hub::new(
+        || {
+            let mut answer = contract("bus_show");
+            answer.1["data"]["bus"] = Value::Null;
+            answer
+        },
+        || panic!("a grant without a bus to use it on"),
+    );
+    let timing = Timing {
+        longest_retry: RETRY,
+        poll: RETRY * 2,
+        ..Timing::default()
+    };
+    let mut app = App::follow(&hub, timing);
+    for _ in 0..5 {
+        let polled = app.hears(Heard::Tasks(TasksInvalidation::List));
+        let late = timing.poll + Duration::from_secs(1);
+        timeout(late, polled).await.expect("a poll is late");
+    }
+    assert!(hub.asked().0 >= 5, "the Hub is asked again and again");
 }
 
 // With a real `orbit-bus`.
@@ -885,6 +914,49 @@ async fn live_bus_notices_give_todays_events_without_a_poll() {
     assert_eq!(hub.asked(), asked, "a live follower asked the Hub again");
 }
 
+/// A Hub without a bus is polled, and followed once it has one and a ticket for it. NATS, which it still
+/// names, stays out of it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_BUS_SERVER"]
+async fn live_bus_a_hub_without_a_bus_is_polled_until_it_offers_one() {
+    let fleet = Arc::new(Fleet::new());
+    let nats = Nats::new();
+    let server = fleet.serve(free_address());
+    let hub_client = fleet.hub(server.address).await;
+    let (address, url) = (server.address, nats.url());
+    let offers = Arc::new(Mutex::new(false));
+    let (shows, grants) = (Arc::clone(&fleet), Arc::clone(&fleet));
+    let offered = Arc::clone(&offers);
+    let hub = Hub::new(
+        move || {
+            let mut answer = shows.show("bus_show", address);
+            answer.1["data"]["url"] = json!(url);
+            if !*lock(&offered) {
+                answer.1["data"]["bus"] = Value::Null;
+            }
+            answer
+        },
+        move || grants.grant("ticket_grant", 1, 900),
+    );
+    let mut app = App::follow(&hub, quick());
+    app.is(TasksLiveStatus::Polling).await;
+    for _ in 0..2 {
+        app.hears(Heard::Tasks(TasksInvalidation::List)).await;
+    }
+    assert_eq!(*app.status.borrow(), TasksLiveStatus::Polling);
+    assert_eq!(hub.asked().1, 0, "a grant without a bus to use it on");
+
+    *lock(&offers) = true;
+    app.is(TasksLiveStatus::Live).await;
+    app.reads_everything().await;
+    assert_eq!(apps(&hub_client).await.len(), 1);
+    app.hears_nothing().await;
+    tell(&hub_client, json!({"type": "task.updated", "id": 5})).await;
+    let task = Heard::Tasks(TasksInvalidation::Task(5));
+    assert_eq!(app.heard().await, task);
+    assert!(!nats.visited(), "a Hub without a bus led to NATS");
+}
+
 /// Whatever the app may have missed, it reads again: over one connection, and never over NATS.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires ORBIT_TEST_BUS_SERVER"]
@@ -1048,12 +1120,31 @@ async fn live_bus_hub_restart_keeps_the_connection_until_the_bus_is_really_gone(
     let settled = hub.asked();
     app.hears_nothing().await;
     assert_eq!(hub.asked(), settled, "it asks on although the Hub is back");
-    assert!(!nats.visited(), "a restart of the Hub led to NATS");
 
-    // The fleet gives its bus up, and nobody stops the server.
+    // The fleet gives its bus up, and nobody stops the server. The app stays for a while, then leaves.
     *lock(&offers) = false;
     drop(hub_client);
-    eventually("NATS is used", async || nats.visited()).await;
+    let gone = Instant::now();
+    app.is(TasksLiveStatus::Polling).await;
+    assert!(gone.elapsed() >= quick().unoffered, "it left at once");
+    for _ in 0..2 {
+        app.hears(Heard::Tasks(TasksInvalidation::List)).await;
+    }
+    let hub_client = fleet.hub(address).await;
+    eventually("the app left the bus", async || {
+        apps(&hub_client).await.is_empty()
+    })
+    .await;
+    assert_eq!(*app.status.borrow(), TasksLiveStatus::Polling);
+
+    // Once the Hub offers its bus again, the app is back.
+    *lock(&offers) = true;
+    app.is(TasksLiveStatus::Live).await;
+    app.reads_everything().await;
+    let second = apps(&hub_client).await;
+    assert!(second.len() == 1 && second != first, "{second:?}");
+    app.hears_nothing().await;
+    assert!(!nats.visited(), "a bus that is gone led to NATS");
 }
 
 /// The connection outlives its first ticket, and no ticket is logged or shown on the way.
@@ -1141,7 +1232,6 @@ async fn live_bus_a_late_ticket_a_revocation_and_a_refresh_leave_one_follower() 
     assert_eq!(*lock(&app.refusals), [TasksErrorReason::AccessRequired]);
     app.drain(Duration::from_millis(100)).await;
     let asked = hub.asked();
-    app.follower.set_profile_id(Some(3));
     app.hears_nothing().await;
     assert_eq!(
         hub.asked(),
