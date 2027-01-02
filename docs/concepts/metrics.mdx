@@ -8,19 +8,63 @@ description: "Prometheus and Grafana with native node exporters, HTTP Service Di
 
 | Mode | Exporters |
 | --- | --- |
-| `host` (default) | Native `node_exporter` on WireGuard port `9100` on online Linux and macOS nodes. On Linux, Orbit adds a cAdvisor Process on port `19102` when Docker is reachable. |
+| `host` (default) | Native `node_exporter` on WireGuard port `9100` on online Linux and macOS nodes. On Linux, Orbit adds a cAdvisor Process on port `19102` when Docker is reachable. A node that hosts Instances and has no Docker gets a native cAdvisor on port `19104`, or on the next free port when `node_exporter` is there. |
 | `external` | An independently managed `node_exporter` on the node's WireGuard address. Defaults to port `9100`. Works on nodes without an online Orbit agent. |
 | `docker` | Docker `node_exporter` on port `19100` and cAdvisor on port `19102`. Requires an online Linux agent and Docker. |
 
 On Linux, Orbit runs the Debian package as a systemd service. On macOS, Orbit installs `node_exporter` through Homebrew and runs it as a launchd job bound to the node's WireGuard address. If WireGuard is still coming up, launchd's `KeepAlive` restarts the exporter with a five-second throttle. While a macOS agent awaits fixed-path activation in `/opt/orbit-agent/live/bin/orbit-agent`, `metrics.exporter_converge` is deferred with `tool.agent_migration_pending` while `metrics.exporter_remove` remains permitted.
 
-When the Metrics stack is ready, a self-enrolled macOS node joins host-mode discovery after its first agent check-in and a successful scrape probe. On Linux, [`node:add`](/api/node/add) and [`node:converge`](/api/node/converge) enroll eligible Linux nodes in host mode. Node convergence reconciles existing enabled host selections and preserves external, Docker, and disabled selections. When Docker is reachable, node convergence creates or repairs a missing, stopped, or failed cAdvisor Process with the private WireGuard `/healthz` health check, and leaves an already active running cAdvisor Process and its stored spec unchanged. If an agent needs an upgrade, Orbit logs the exporter error and completes the node Operation. To reconcile an active running cAdvisor Process whose spec differs, move a Docker selection to host mode, or re-enable a disabled exporter, use [`metrics:exporter:enable`](/api/metrics/exporter-enable).
+When the Metrics stack is ready, a self-enrolled macOS node joins host-mode discovery after its first agent check-in and a successful scrape probe. On Linux, [`node:add`](/api/node/add) and [`node:converge`](/api/node/converge) enroll eligible Linux nodes in host mode. Node convergence reconciles existing enabled host selections and preserves external, Docker, and disabled selections. When Docker is reachable, node convergence creates or repairs a missing, stopped, or failed cAdvisor Process with the private WireGuard `/healthz` health check, and leaves an already active running cAdvisor Process and its stored spec unchanged. On a node that hosts Instances without Docker, it converges the native cAdvisor. If an agent needs an upgrade, Orbit logs the exporter error and completes the node Operation. To reconcile an active running cAdvisor Process whose spec differs, move a Docker selection to host mode, or re-enable a disabled exporter, use [`metrics:exporter:enable`](/api/metrics/exporter-enable).
 
 <div className="flow-at" data-chart="metrics/exporter-enable"></div>
 
 ## Scrape paths
 
-Prometheus scrapes host exporters over WireGuard, including on enabled `app-dev` nodes. Node exporter and cAdvisor enrollment follows the node's exporter mode and Docker availability. cAdvisor reports the node's Docker containers and root totals, not Incus containers or systemd units. On online host-mode nodes that serve Routes, Orbit configures a Caddy listener on port `19101` for the Metrics node's WireGuard IP. Prometheus reads Caddy metrics at `/metrics` and FrankenPHP metrics for each awake, routed Instance with `metrics` enabled at `/frankenphp/<id>`. Caddy forwards the Instance request to the guest's private metrics listener on port `19180`.
+Prometheus scrapes host exporters over WireGuard, including on enabled `app-dev` nodes. Node exporter and cAdvisor enrollment follows the node's exporter mode, its roles and Docker availability. See [Container metrics](#container-metrics) for what Prometheus keeps of cAdvisor. On online host-mode nodes that serve Routes, Orbit configures a Caddy listener on port `19101` for the Metrics node's WireGuard IP. Prometheus reads Caddy metrics at `/metrics` and FrankenPHP metrics for each awake, routed Instance with `metrics` enabled at `/frankenphp/<id>`. Caddy forwards the Instance request to the guest's private metrics listener on port `19180`.
+
+### Requests to Routes
+
+On each Linux node with that Caddy listener, `orbit-agent` counts the requests to the node's Routes and publishes them through the host exporter as `orbit_route_requests_total` and `orbit_route_failures_total`, the answers with a code from 500. `route` is the ID of the Route, which no other Route ever gets. [`insights:routes`](/api/insights/routes) adds them up and explains [what counts](/api/insights/routes#what-is-counted).
+
+`caddy_http_requests_total` counts something else. It knows hosts and not Routes, has a request once for each machine and handler that it passes, and starts at zero whenever Caddy's configuration changes.
+
+### Database servers
+
+Each Linux node measures its managed [database servers](/concepts/databases#measuring) once a minute and publishes them through the host exporter. `server` and `database` are the IDs of the Hub's records.
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `orbit_database_connections` | `server` | Connections beside the one of the measurement. |
+| `orbit_database_connections_max` | `server` | How many connections the server takes. |
+| `orbit_database_slow_queries_total` | `server`, `database` | Queries that took a second or longer. The series without `database` has those of which the server does not say where they were or that Orbit does not record, and all of a Valkey server. Add up both for a whole server. |
+| `orbit_database_slow_queries_start_timestamp_seconds` | `server`, `database` | When that counter began at zero. What it has when it is first scraped came since then. |
+| `orbit_database_slow_queries_unplaced_timestamp_seconds` | `server` | When the last slow query came of which the server did not say in which database it was. It is there once there was one. |
+| `orbit_database_size_bytes` | `server`, `database` | The size on disk, read once an hour. |
+
+A server has no series in a minute in which it was not measured. The native exporter and the one that Orbit runs in Docker both show them. An existing Docker exporter gets the folder for it when its node converges, or with [`metrics:exporter:enable`](/api/metrics/exporter-enable). An `external` exporter shows them when it reads `/var/lib/prometheus/node-exporter` with its textfile collector. [`insights:databases`](/api/insights/databases) reads them over time.
+
+### Processes
+
+On each Linux node with a managed host exporter, `orbit-agent` publishes what it sees of the node's [Processes](/concepts/processes#observed-states) once a minute, including those inside Instances.
+
+| Metric | Type | Labels | What it says |
+| --- | --- | --- | --- |
+| `orbit_process_up` | gauge | `process` | `1` while the Process is `running`, and `0` while it is `starting`, `restarting`, `stopped` or `failed`. |
+| `orbit_process_restarts_total` | counter | `process` | How often systemd or Docker started the Process again after it ended by itself. |
+
+`process` is the ID of the Process, which no other Process ever gets. Join it with [`process:list`](/api/process/list) for the name, the node and `desired_state`: a stopped Process has `0` too.
+
+Only restarts after a Process ended by itself count, with an error or without. A start, stop, restart, update or deploy by Orbit adds nothing. Orbit's own restarts are [Operations](/concepts/operations) of the kind `process.restart`, which `orbit_operations_total` counts by node and not by Process. [`insights:processes`](/api/insights/processes) reads the restarts over time, without those. The total stays when `orbit-agent` or the node restarts. These limits apply:
+
+- Restarts from before the first look of a node do not count.
+- Restarts between a restart by Orbit and the next look, at most a minute, can be counted too low and never too high.
+- A new Process shows zero restarts for its first two minutes, so that `increase()` sees its first ones.
+- A Process that the last look did not see has no series: it was removed, its Instance sleeps, or the node could not look. Its total continues if it is back within 30 days.
+- Both series disappear when `orbit-agent` stops. After a crash of the agent the last values stay. `node_textfile_mtime_seconds` for `orbit-processes.prom` says when it looked last.
+
+A node publishes two series for each Process.
+
+### Collection settings
 
 FrankenPHP scraping defaults to on for production Instances and off for development Instances, including existing Instances. Use [`instance:update`](/api/instance/update) to set `metrics` to `true` or `false`, or pass `null` to restore the default. Prometheus refreshes discovery every 30 seconds. An Instance needs the guest metrics listener on port `19180` for scraping to succeed.
 
@@ -29,6 +73,174 @@ The Instance setting controls only FrankenPHP discovery. Host exporters and node
 Enabling the stack refreshes its scraper address on online host nodes that serve Routes. Disabling the stack clears their Caddy metrics listeners and keeps the selected node exporters. Offline nodes and nodes whose listener updates fail reconcile their listeners on the next successful convergence.
 
 <div className="flow-at" data-chart="metrics/discovery"></div>
+
+## Container metrics
+
+Every Linux node that hosts Instances, so every node with an active `app-dev` or `app-prod` role, runs cAdvisor. Prometheus applies one rule to all of these nodes. It keeps CPU and memory of:
+
+- each whole Instance, as `id="/lxc.payload.<Incus project>_<container>"`
+- each Docker container of the node, with its `name` and `image`
+- the node itself, as `id="/"`
+
+Of what is inside an Instance, it keeps `container_cpu_usage_seconds_total` and `container_memory_working_set_bytes` of Orbit's own [Processes](/concepts/processes), as `id="/lxc.payload.<Incus project>_<container>/system.slice/orbit-process-<Process ID>-<name>.service"`. These are two series for each of them. It drops all other groups inside an Instance, such as its other services, user sessions and own Docker containers, and the node's systemd units. The rule does not touch nodes without Instances: there cAdvisor reports the Docker containers and the node, and Prometheus keeps every metric of it.
+
+| Metric | What it measures |
+| --- | --- |
+| `container_cpu_usage_seconds_total` | CPU time used, with `cpu="total"` |
+| `container_memory_usage_bytes` | Memory in use, with the page cache |
+| `container_memory_working_set_bytes` | Memory in use that cannot be reclaimed easily |
+| `container_spec_memory_limit_bytes` | Memory limit, `0` without one |
+| `machine_cpu_cores` | CPU cores of the node |
+| `machine_memory_bytes` | Memory of the node |
+
+There are no disk or network metrics per Instance. For the node, use `node_exporter`.
+
+A Docker Process is the container with `name="orbit-process-<Process ID>-<name>"`. [`insights:processes`](/api/insights/processes) reads the CPU and memory of both kinds over time, with the restarts.
+
+### Find an Instance
+
+The container's name holds the ID of the Instance, which stays the same when the Instance is renamed, sleeps, moves to another node or is deployed again. Read the ID from the `id` label, never a display name. The Incus project is part of the label:
+
+```promql
+sum by (node, orbit_instance) (
+  label_replace(
+    rate(container_cpu_usage_seconds_total{id=~"/lxc[.]payload[.][^/]+"}[5m]),
+    "orbit_instance", "$1", "id", "/lxc\\.payload\\.[^/_]+_instance-([0-9]+)(?:-[0-9a-f]+)?"
+  )
+)
+```
+
+cAdvisor finds Instances by itself as they come and go. An Instance that sleeps frozen keeps its series. One that is stopped has none until it wakes.
+
+### What a scrape costs
+
+cAdvisor can include cgroups by the start of their name, but cannot stop at whole Instances. So it still reads and sends every group inside them, and Prometheus drops all but the Processes before it stores them. That saves storage and makes queries faster. It does not reduce the work of cAdvisor, the traffic of a scrape or the parsing in Prometheus: each group takes about 4 KB of every scrape. Compare `scrape_samples_scraped{job="cadvisor"}` with `scrape_samples_post_metric_relabeling{job="cadvisor"}` to see both sides on a node.
+
+### Apply it to a node
+
+Run [`metrics:exporter:enable`](/api/metrics/exporter-enable) on one node at a time. When Prometheus does not have this rule, Orbit gives it to Prometheus first, which checks the new configuration before it takes the place of the current one. A Prometheus that you stopped gets it too and stays stopped. [`metrics:enable`](/api/metrics/enable) does the same. The `orbit-agent` on the Metrics node has to report that it can run this check. Otherwise the call fails with `process.startup_check_unsupported` and changes nothing, so update that agent first. Then Orbit updates the node's cAdvisor, which leaves a short gap in its series. When the check, an image or a replacement fails, the running Prometheus and cAdvisor stay. Repeating a successful call changes nothing.
+
+When Docker comes to a node with a native cAdvisor, the next convergence starts cAdvisor in Docker beside it. Orbit removes the native one only after the other answers. If Orbit loses contact with the node during such a change, Prometheus reads whichever cAdvisor answers, and the next convergence completes the change.
+
+## Event counters
+
+The Hub counts what happens in the fleet as it happens, and Prometheus reads the totals from [`metrics:counters`](/api/metrics/counters) as the job `event-counters`. Each event counts once, together with the record of its first outcome. An outcome that is recorded again, for example after a Hub restart, does not count again.
+
+| Metric | Labels | What it counts |
+| --- | --- | --- |
+| `orbit_operations_total` | `kind`, `node`, `status` | Finished [Operations](/concepts/operations). `status` is `succeeded`, `failed` or `cancelled`. |
+| `orbit_operation_duration_seconds` | `kind` | A histogram of the time from an Operation's creation to its finish, with buckets from 1 second to 2 hours. |
+| `orbit_production_deploys_total` | `project_id`, `result` | Finished deploys of production Instances, `succeeded` or `failed`. Rollbacks, development Instances and Hub releases do not count. |
+| `orbit_merge_to_production_seconds` | `project_id` | A histogram of the time from a task's merge to the finish of the first production deploy that contains it, with buckets from 1 minute to 30 days. |
+| `orbit_task_results_total` | `project_id`, `result` | Top-level tasks that were `completed` or `cancelled`. Subtasks do not count. |
+| `orbit_task_merges_total` | `project_id` | Top-level tasks whose pull request merged, counted when the merge is recorded. |
+| `orbit_task_reviews_total` | `project_id`, `verdict` | Reviews that gave a verdict, `approved` or `changes_requested`. |
+| `orbit_task_attention_total` | `project_id`, `cause` | Times a top-level task was flagged `needs_attention`, by reason. The same reason again while it stands does not count. |
+| `orbit_task_delivery_duration_seconds` | `project_id`, `until` | A histogram of the time from a task's start, with buckets from 5 minutes to 7 days. `until` is `merge` or `completion`. |
+| `orbit_task_tokens_total` | `provider`, `model`, `type` | Final tokens of those tasks. `type` is `input`, `output`, `other_input` or `other_output`. |
+| `orbit_task_unattributed_tokens_total` | `type` | Final tokens whose usage names no model. |
+| `orbit_commands_total` | `command`, `caller`, `status` | Commands that [`activity:list`](/api/activity/list) shows by default, `succeeded` or `failed`. `caller` is the name of the calling node, `orbit` or `unknown`. |
+| `orbit_command_errors_total` | `command`, `code` | The failed ones by error code. `code` is `unknown` when the record has none. |
+| `orbit_command_duration_seconds` | `command` | A histogram of how long those commands took, with buckets from 1 millisecond to 1 minute. |
+| `orbit_schedule_runs_total` | `schedule`, `status` | Ended runs of [Schedules](/concepts/schedules), `succeeded`, `failed` or `cancelled`. `schedule` is an ID. |
+| `orbit_schedule_run_duration_seconds` | `schedule` | A histogram of the time from a run's start to its end, with buckets from 1 second to 6 hours. |
+
+`orbit_merge_to_production_seconds` counts merges, not deploys: one deploy can bring several merges or none. Each merge counts once, when Orbit confirms the deploy, with the time at which the deploy finished. A rollback or a later deploy does not count it again. A merge does not count while its first production deploy is not known, for example because GitHub did not say whether an earlier deploy already had it, or while GitHub did not give the time of the merge. It never counts when that deploy finished before the merge. Deploys of a `default` Instance and Hub releases do not count here, also when they verify a task. A merge that was on a `default` Instance first counts at its first production deploy.
+
+The four token types add up to every token. Input includes cached input, output includes reasoning, and the `other` types hold what the provider counted apart for subagents. Every conversation of a task counts, also one that a retry replaced. A conversation with a turn whose usage is missing does not count.
+
+A task can merge days before it ends. `orbit_task_merges_total` and `until="merge"` count at the merge, `orbit_task_results_total` and `until="completion"` at the end. A merged task is in both, so do not add them up. A task without a recorded start has no duration.
+
+`node` is the target as the Operation recorded it: the node's ID, or `*` for an Operation on several nodes. It stays the same when the node is renamed or removed, and other exporters' `node` label holds the name instead. The first 128 Operation kinds and the first 64 provider and model pairs have their own series. So do the first 64 reasons for attention. Later ones share `other`.
+
+A command counts when its activity is recorded. Successful reads do not count, because Orbit records only a sample of them, but failed reads do. `caller` is the node's name at the time of the call, so a renamed node gets new series. It is `orbit` for what the Hub does itself, and `unknown` for a request that was refused before Orbit knew which node sent it. A command that starts an Operation counts when the Hub accepts it, and its duration is the time to that answer. `orbit_operation_duration_seconds` has the time of the work.
+
+A run counts when the Hub learns that it ended. A run on a node counts for its Schedule, whether the timer or a person started it. A run that the Hub starts itself, of an `operation`, a `task` or a `workflow`, counts for its Project schedule. These runs do not count:
+
+- a run that was `skipped`
+- a command that the node could not start, which is a failed `schedule.run` Operation
+- a run of a Schedule that is being removed
+- a run that ended more than 7 days before another one that its node reported first, which can happen when the node was away for that long; the history of its Project schedule still shows it
+
+A run without a known start counts without a duration.
+
+[`insights:activity`](/api/insights/activity) reads the commands over time, by command and by caller. [`insights:schedules`](/api/insights/schedules) reads the runs.
+
+The first 128 commands and the first 128 schedules have their own series, and later ones share `other`. The first 512 pairs of command and caller and the first 256 pairs of command and error code do too. In a later pair, only the caller or the code becomes `other`, so the total of the command stays right. No label holds what a request sent: a request to an unknown path does not count, and a value that does not look like a command, code, node or ID counts as `other`.
+
+The series of a Project or a schedule stay when it is destroyed, and no later one gets its ID.
+
+Counting goes on while the `metrics` or `tasks` extension is off, except that no merge is matched to a deploy while `tasks` is. The switches only hide series: `metrics` all of them, and `tasks` those of tasks, their tokens and their way to production.
+
+### Read increases across gaps
+
+Every series has an `epoch` label. The epoch stays the same over a Hub restart. When the Hub's database is restored, all counts start again at zero in another epoch, so the restored counts never look like an increase. `orbit_counter_epoch_start_timestamp_seconds` tells when the epoch started. The time between the backup and that start is a gap.
+
+Each counter also has a series that ends in `_baseline_timestamp_seconds`, which tells when the counter started. Its `baseline` label is `zero` when the counter stood at zero then, and `missing` when it appeared with its first count. Prometheus cannot see the first increase of a counter without a baseline. Events from before the counters existed are not in them. Treat every increase as an estimate, because Prometheus extrapolates between scrapes.
+
+To compare two periods across short gaps, compare the average per complete hour, as the [Dashboard read](/api/insights/dashboard#numbers) does. It leaves out each hour that misses anything, and compares nothing when that is more than 5% of a period or when a database was restored since the first of them began.
+
+This query shows the failed Operations of the last day by kind:
+
+```promql
+sum by (kind) (increase(orbit_operations_total{status="failed"}[1d]))
+```
+
+## Tasks report
+
+The Metrics node also computes the report of [`task:insights`](/api/task/task-insights), which the Tasks panel in Conn shows. Its medians and trends are exact, so they come from facts about each task and not from Prometheus.
+
+The Hub sends the node the facts of each top-level task that is open or had something happen in the last 12 weeks. Facts are IDs, states, times, counts, model names and error codes. Titles, briefs, messages and conversations stay on the Hub.
+
+The Hub keeps the task history, and the node only has a copy of these facts. The Hub sends what changed every 2 seconds. Until the node has it, the report answers `503` with the reason `catching_up`. When the node was away, the copy continues where it stopped. If you restore a backup of the Hub, Orbit makes a new copy. [`metrics:disable`](/api/metrics/disable) deletes it. A node that is offline then keeps an unused copy.
+
+<div className="flow-at" data-chart="metrics/task-facts"></div>
+
+## Public advisories
+
+The Metrics node also matches locked packages with public vulnerability advisories, for [`project:dependencies:show`](/api/task/project-dependencies-show), [`instance:dependencies:show`](/api/task/instance-dependencies-show) and [maintenance](/concepts/tasks#dependency-scanning-and-maintenance-rounds). It downloads the whole [OSV export](https://google.github.io/osv.dev/data/#data-dumps) for Packagist, npm and crates.io, about 250 MB together, and keeps about 35 MB of it in the agent's state folder.
+
+What it downloads is the same for every fleet. The Hub sends it the packages to match over the fleet's own connection, and the node keeps and logs none of them.
+
+| State | Meaning |
+| --- | --- |
+| `current` | The node confirmed the copy in the last 48 hours, and its last check neither failed nor was interrupted. |
+| `stale` | The last good copy, after a failed, interrupted or overdue check. Advisories it names still count. A package it does not name is unknown, not clean. |
+| `missing` | There is no copy yet, so every package is unknown. |
+
+The node checks each feed every six hours, and an hour after a failure. That does not depend on when Orbit reads a Project or an Instance. It downloads only an archive that changed. A new copy replaces the old one only when every record in it can be read. The first download starts within a minute after Tasks and Metrics are both on. The node must reach `osv-vulnerabilities.storage.googleapis.com` over HTTPS. To use a mirror with the same layout, set `ORBIT_ADVISORY_FEEDS_URL` for its `orbit-agent`. A copy belongs to the address it came from, so after a change every feed is `missing` until the new address was read.
+
+A public feed says nothing about a package of another registry, even one with the same name and version. So a package is matched only when its lockfile proves where it comes from, and is unknown otherwise:
+
+| Lockfile | Proof |
+| --- | --- |
+| `composer.lock` | `notification-url` is the one of Packagist or of Drupal |
+| `package-lock.json`, `npm-shrinkwrap.json` | `resolved` is at `registry.npmjs.org` or `registry.yarnpkg.com` |
+| `bun.lock`, `bun.lockb` | The registry is npm's: an empty text in `bun.lock`, the address in `bun.lockb` |
+| `Cargo.lock` | `source` is crates.io |
+| `pnpm-lock.yaml` | `tarball` is at `registry.npmjs.org`. pnpm writes it only with its setting `lockfileIncludeTarballUrl`, so without that every package is unknown |
+
+Each read names the source, revision and licences of the feeds it used. The databases are the GitHub Advisory Database (CC-BY 4.0), RustSec (CC0 1.0), OpenSSF Malicious Packages (Apache 2.0), the Drupal Advisory Database (MIT), the Erlang Ecosystem Foundation CNA (CC-BY 4.0) and the Global Security Database (CC0 1.0).
+
+<div className="flow-at" data-chart="metrics/advisories"></div>
+
+## Rolling task metrics
+
+Prometheus reads the last 30 days of task delivery from [`metrics:task-insights`](/api/task/metrics-task-insights) as the job `task-insights`. The Metrics node computes them from the same facts for every scrape, and the Hub only passes them on.
+
+| Metric | Labels | What it shows |
+| --- | --- | --- |
+| `orbit_task_throughput` | `project_id`, `outcome` | Tasks that `completed`, `failed` or `merged` |
+| `orbit_task_cycle_time_seconds` | `project_id`, `quantile` | Time from start to merge, or to completion without a merge in the window |
+| `orbit_task_cycle_time_samples` | `project_id` | How many tasks that is taken from |
+| `orbit_task_review_rounds` | `project_id` | Reviews of the tasks that completed, failed or merged |
+| `orbit_task_failures_by_cause` | `project_id`, `cause` | `needs_attention` flags by reason |
+
+These gauges are exact: the window ends at the scrape, and each quantile is the nearest rank of every sample. The [event counters](#event-counters) answer different questions. They show activity as it happens, and also start only with the release that added them. `histogram_quantile` over `orbit_task_delivery_duration_seconds` is an estimate within a bucket, so do not compare it with an exact quantile.
+
+When the Metrics node has no current answer, the scrape fails and the series have a gap. Check `up{job="task-insights"}`. An agent from before this release has no answer either, so update the `orbit-agent` on the Metrics node.
+
+<div className="flow-at" data-chart="metrics/task-insights"></div>
 
 ## Website efficiency
 
@@ -66,3 +278,4 @@ Prometheus receives a path digest. It receives no raw paths, queries, cookies or
 | [`metrics:credentials:reset`](/api/metrics/credentials-reset) | `metrics-credentials-reset` | Rotate the Grafana administrator password. |
 | [`metrics:grafana:authorize`](/api/metrics/grafana-authorize) | `metrics-grafana-authorize` | Check a WireGuard peer's Grafana access. |
 | [`metrics:discovery`](/api/metrics/discovery) | | Discover Prometheus scrape targets. |
+| [`metrics:counters`](/api/metrics/counters) | | Scrape the event counters. |

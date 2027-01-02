@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,9 @@ import check  # noqa: E402
 from check import ROOT, surfaces  # noqa: E402
 import gate_names  # noqa: E402  (tools/ci-plan, on sys.path through check)
 
+# Many tests plan a change to orbit-hub, whose whole source each plan reads.
+check.rust_code = cache(check.rust_code)
+
 # A direct unittest invocation resolves the real graphs before check.main() ever runs.
 check.ensure_metadata_cargo()
 GRAPHS = check._root_graphs()
@@ -32,6 +36,21 @@ TYPESCRIPT = "contracts/typescript"
 
 def select(*paths):
     return surfaces.select(set(paths), ROOT, GRAPHS)
+
+
+def core_test_readers(path: str) -> set[str]:
+    """The conn-core workspace packages whose tests read `path` via a fixed path (test-only)."""
+    readers = surfaces.included_by(ROOT).get(path, set())
+    tests_only = surfaces.test_readers(ROOT).get(path, set())
+    names: set[str] = set()
+    for source in readers:
+        if not surfaces.under(source, "conn"):
+            continue
+        package = GRAPHS.package_of("conn-core", source)
+        name = GRAPHS.members["conn-core"].get(package) if package else None
+        if name and source in tests_only:
+            names.add(name)
+    return names
 
 
 def load_module(rel):
@@ -1037,7 +1056,8 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertTrue(folder.startswith(("conn/", "contracts/")), folder)
                 if folder.startswith("contracts/"):
                     shared.add(folder)
-        self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/github-pr", "contracts/screen-transport"})
+        self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/bus-client", "contracts/bus-proto",
+                                  "contracts/github-pr", "contracts/screen-transport"})
         # Orbit reaches contracts/ only for the operations its Hub answers from (the shared ones
         # and the Hub's own), the message bus's wire format and client, and the shared pure PR helpers.
         # The crates sit below the root, so the root workspace resolves them as members: plan.py plans
@@ -1093,8 +1113,9 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertIn(provenance, files)
         tests = [p for p in files if p.startswith(f"{SHARED_OPERATIONS}/tests/")]
         self.assertTrue(any(p.endswith(".rs") for p in tests))
-        # conn-orbit's tests read the wake's fixture (include_str!): its own check, not its users'.
-        fixture_readers = {f"{SHARED_OPERATIONS}/tests/instance-wake.json": {"conn-orbit"}}
+        # Fixtures under tests/ that conn-core tests read (include_str!) run only those crates' checks, not their users'.
+        wake_fixture = f"{SHARED_OPERATIONS}/tests/instance-wake.json"
+        self.assertIn("conn-orbit", core_test_readers(wake_fixture))
         for path in files:
             if path == provenance:
                 continue
@@ -1103,7 +1124,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertTrue(result.contracts and result.hub_api and result.typescript)
                 self.assertFalse(result.full or result.unknown)
                 if path in tests:
-                    readers = fixture_readers.get(path, set())
+                    readers = core_test_readers(path)
                     self.assertEqual(result.core, readers)
                     self.assertEqual(heavy(result), {"remote-control", "conn-checks"} | ({"conn-gpui"} if readers else set()))
                     self.assertFalse(result.server or result.ios or result.server_release)
@@ -1178,9 +1199,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
 
     def test_the_shape_proofs_run_once_per_lane(self):
         """CI's contracts job runs check-shape.sh after fetching the locked dependencies (it is
-        offline); the api job runs check-hub-api.sh --no-negative, so not again. Locally the full
-        check-hub-api.sh runs it as step 5g, so check.py adds it to the contracts group only
-        when the API contract is not selected."""
+        offline), and check.py's contracts group runs it too, beside the API contract or without it."""
         import yaml
         jobs = yaml.safe_load((ROOT / ".github/workflows/conn-checks.yml").read_text())["jobs"]
         runs = [(job, step.get("run", "")) for job, spec in jobs.items() for step in spec.get("steps", [])]
@@ -1189,15 +1208,14 @@ class SelectorOnRealGraphs(unittest.TestCase):
         script = shape[0][1]
         self.assertLess(script.index("cargo fetch --locked"), script.index("hub-openapi/check-shape.sh"))
         api = " ".join(run for job, run in runs if job == "api")
-        self.assertIn("contracts/check-hub-api.sh --no-negative", api)
+        self.assertIn("contracts/check-hub-api.sh --keep-routes", api)
         label = "exporter shape proofs (hub-openapi/check-shape.sh)"
-        steps, _ = selected("contracts/Cargo.lock")
-        self.assertIn(("contracts", label), steps)
-        self.assertIn(("contracts", "fetch (check-shape.sh is offline)"), steps)
-        steps, _ = selected(f"{EXPORTER}/src/lib.rs")
-        self.assertNotIn(("contracts", label), steps)
-        self.assertTrue(any(g == "api-contract" and "negatives" in l for g, l in steps))
-        self.assertIn(("contracts-typescript", "check.sh (export current, tsc, runtime, negatives)"), steps)
+        for path, hub_api in (("contracts/Cargo.lock", False), (f"{EXPORTER}/src/lib.rs", True)):
+            labels = [(s.group, s.label) for s in check.plan([path])[0]]
+            self.assertEqual(any(l.startswith("contracts/check-hub-api.sh") for _, l in labels), hub_api, path)
+            self.assertEqual(labels.count(("contracts", label)), 1, path)
+            self.assertIn(("contracts", "fetch (check-shape.sh is offline)"), labels)
+        self.assertIn(("contracts-typescript", "check.sh (export current, tsc, runtime, negatives)"), labels)
 
     def test_the_typescript_contract_runs_its_own_check_only(self):
         """contracts/typescript is no Cargo package: every file in it runs check.sh in the panels lane
@@ -1258,21 +1276,26 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertFalse(result.server or result.server_release)
         self.assertEqual(heavy(result), {"conn-checks"})
         self.assertFalse(result.gpui or result.core or result.hub_api)
-        # Fixtures and the API checker run the Hub API contract; a fixture conn-orbit's tests
-        # read (its production clients' contract tests) runs conn-orbit's own check too, not its users'.
+        # Fixtures and the API checker run the Hub API contract; a fixture conn-core crates' tests
+        # read (their production clients' contract tests) runs only those packages' checks, not their users'.
         for path in ("contracts/conn-profiles.json", "contracts/realtime-auth.json", "contracts/check-hub-api.sh"):
             with self.subTest(path):
                 result = select(path)
                 self.assertTrue(result.hub_api)
                 self.assertFalse(result.contracts or result.server or result.ios or result.gpui)
                 fixture = path.endswith(".json")
-                self.assertEqual(result.core, {"conn-orbit"} if fixture else set())
-                self.assertEqual(heavy(result), {"conn-checks", "conn-gpui"} if fixture else {"conn-checks"})
+                expected_core = core_test_readers(path) if fixture else set()
+                if fixture:
+                    self.assertIn("conn-orbit", expected_core)
+                self.assertEqual(result.core, expected_core)
+                self.assertEqual(heavy(result), {"conn-checks", "conn-gpui"} if expected_core else {"conn-checks"})
         # A fixture a contract crate's tests read adds the contracts job.
         result = select("contracts/conn-me.json")
         self.assertTrue(result.hub_api and result.contracts)
         self.assertFalse(result.server or result.ios)
-        self.assertEqual(result.core, {"conn-orbit"})
+        me_readers = core_test_readers("contracts/conn-me.json")
+        self.assertIn("conn-orbit", me_readers)
+        self.assertEqual(result.core, me_readers)
         self.assertEqual(heavy(result), {"conn-checks", "conn-gpui"})
         # The boundary check and its tests run the contracts job only.
         for path in ("contracts/check_boundaries.py", "contracts/test_check_boundaries.py", "contracts/Cargo.lock"):
@@ -1485,7 +1508,9 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertTrue(session_fixture.gpui and "conn-orbit" in session_fixture.core)
         self.assertIn("conn-gpui", session_fixture.jobs())
         realtime_fixture = select("contracts/realtime-auth.json")
-        self.assertEqual(realtime_fixture.core, {"conn-orbit"})
+        realtime_readers = core_test_readers("contracts/realtime-auth.json")
+        self.assertIn("conn-orbit", realtime_readers)
+        self.assertEqual(realtime_fixture.core, realtime_readers)
         self.assertFalse(realtime_fixture.gpui or realtime_fixture.ios)
         self.assertIn("conn-gpui", realtime_fixture.jobs())
         orbit_realtime = select("conn/crates/conn-orbit/src/realtime.rs")
@@ -1875,13 +1900,15 @@ class HubInventorySelection(unittest.TestCase):
         # contracts/conn-session.json: conn-orbit's held-session tests and Desktop's conn-app tests
         # read it at run time from CARGO_MANIFEST_DIR; the iPhone mock's test runs in the API job.
         result = select("contracts/conn-session.json")
-        self.assertEqual(result.core, {"conn-orbit"})
+        session_readers = core_test_readers("contracts/conn-session.json")
+        self.assertIn("conn-orbit", session_readers)
+        self.assertEqual(result.core, session_readers)
         self.assertTrue(result.gpui and result.hub_api and result.contracts and result.typescript)
         self.assertFalse(result.ios or result.server or result.full or result.unknown)
         self.assertEqual(result.jobs(), {"conn-checks", "conn-gpui", "tooling"})
         steps, info = selected("contracts/conn-session.json")
         self.assertIn(("conn-core", "test"), steps)
-        self.assertEqual(info["conn_core"], ["conn-orbit"])
+        self.assertEqual(info["conn_core"], sorted(session_readers))
         self.assertIn(("conn-desktop", "test"), steps)
         self.assertEqual(info["orbit_releases"], [])
         # Every file outside conn/ that a Conn crate includes or reads at a fixed path selects that
@@ -2088,7 +2115,7 @@ class HubInventorySelection(unittest.TestCase):
                 self.assertFalse(result.full or result.unknown)
                 self.assertEqual(check.selection([path])[0].releases, [])
         steps, _ = selected(f"{orbit}/src/held_session.rs")
-        self.assertIn(("api-contract", "contracts/check-hub-api.sh (served document to generated client, negatives)"),
+        self.assertIn(("api-contract", "contracts/check-hub-api.sh (served document to generated client)"),
                       steps)
         # Focused: the rest of conn-orbit runs its own checks, not the API job.
         for path in (f"{orbit}/src/board.rs", f"{orbit}/src/tasks.rs", f"{orbit}/src/lib.rs"):
@@ -2131,13 +2158,12 @@ class LocalSteps(unittest.TestCase):
         # conn-hub-api is its own workspace, but the generator writes the library that
         # conn-orbit and conn-server build: an input change runs the contract and their checks.
         steps, info = selected("conn/apps/server/crates/conn-hub-api/operations.txt")
-        self.assertIn(("api-contract", "contracts/check-hub-api.sh (served document to generated client, negatives)"), steps)
+        self.assertIn(("api-contract", "contracts/check-hub-api.sh (served document to generated client)"), steps)
         self.assertIn(("api-contract", "operations against docs/openapi.json"), steps)
         self.assertTrue({"conn-checks", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-ios"}
                         <= set(info["jobs"]), info["jobs"])
         step = next(s for s in check.plan(["conn/apps/server/crates/conn-hub-api/operations.txt"])[0]
                     if s.label.startswith("contracts/check-hub-api.sh"))
-        # The local run keeps the negative proofs; hosted CI passes --no-negative.
         self.assertEqual((step.cwd, step.argv), (".", ["contracts/check-hub-api.sh"]))
 
     def test_mixed_api_change_selects_both_products(self):
@@ -2146,17 +2172,17 @@ class LocalSteps(unittest.TestCase):
         self.assertTrue({"orbit-docs", "api-contract", "orbit"} <= groups)
 
     def test_panel_change_checks_that_panel_and_stages_no_bundle(self):
-        steps, info = selected("conn/apps/gpui/panels/pull-request/src/lib/diff.ts")
-        self.assertEqual(info["panels"], ["apps/gpui/panels/pull-request"])
+        steps, info = selected("conn/apps/gpui/panels/linked-items/src/lib/diff.ts")
+        self.assertEqual(info["panels"], ["apps/gpui/panels/linked-items"])
         for script in ("install", "typecheck", "test", "build"):
-            self.assertIn(("conn-panels", f"apps/gpui/panels/pull-request: {script}"), steps)
+            self.assertIn(("conn-panels", f"apps/gpui/panels/linked-items: {script}"), steps)
         # Conn.app ships no panels, so nothing stages them.
         self.assertFalse(any("stage" in label or "bundle" in label for _, label in steps), steps)
 
     def test_panel_scripts_find_the_pinned_bun_first(self):
         os.environ["CONN_BUN"] = "/opt/bun-pinned/bin/bun"
         try:
-            steps, _ = check.plan(["conn/apps/gpui/panels/pull-request/src/lib/diff.ts"])
+            steps, _ = check.plan(["conn/apps/gpui/panels/linked-items/src/lib/diff.ts"])
         finally:
             del os.environ["CONN_BUN"]
         test = next(s for s in steps if s.label.endswith(": test"))
@@ -2193,7 +2219,7 @@ class TaskCheckProfile(unittest.TestCase):
     """--task-check, monorepo/task-check.sh's profile: the steps hosted CI runs on parallel runners are skipped
     with a reason; every other step, and plan and run without the flag, are unchanged."""
 
-    HUB_API = "contracts/check-hub-api.sh (served document to generated client, negatives)"
+    HUB_API = "contracts/check-hub-api.sh (served document to generated client)"
     DOCUMENT_DIFF = ("docs/openapi.json", "crates/hub/src/app.rs")
 
     @classmethod
@@ -2285,7 +2311,7 @@ esac
             with self.subTest(tools=tools), tempfile.TemporaryDirectory() as folder, \
                     patch.dict(os.environ, PATH=folder, RUSTFLAGS="synthetic-private"):
                 for name in tools:
-                    (Path(folder) / name).symlink_to("/bin/true")
+                    (Path(folder) / name).symlink_to(shutil.which("true", path=os.defpath))
                 server, _ = check.plan(["conn/apps/server/src/main.rs", "conn/crates/conn-orbit/src/lib.rs"],
                                        graphs=GRAPHS, workspace=WORKSPACE)
                 fixture, _ = check.plan(["conn/apps/server/fixtures/decode-check/src/lib.rs"],
@@ -2321,7 +2347,7 @@ esac
         }
         with tempfile.TemporaryDirectory() as folder:
             for name in ("mold", "ld.mold"):
-                (Path(folder) / name).symlink_to("/bin/true")
+                (Path(folder) / name).symlink_to(shutil.which("true", path=os.defpath))
             expected = f"-C link-arg=-fuse-ld=mold -C link-arg=-B{folder}"
             for arch, var in (
                 ("x86_64", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"),
@@ -2374,7 +2400,6 @@ esac
                 "conn-server-release-tools": ("conn-server-checks", "conn_server"),
                 "conn-ios": ("conn-ios", "conn_ios_rust" if step.label == "UniFFI bindings current" else "conn_ios"),
                 "api-contract": ("conn-checks", "conn_hub_api"),
-                "conn-hub-api": ("conn-checks", "conn_hub_api"),
                 "contracts": ("conn-checks", "conn_contracts"),
                 "remote-control": ("remote-control", None),
                 "orbit-core-yaml-nightly": ("rust", "core_yaml_nightly"),
@@ -2459,29 +2484,27 @@ esac
     def test_openapi_only_defers_heavy_tests_and_keeps_fast_lint_and_validators(self):
         doc = "docs/openapi.json"
         steps, _ = self.cli_steps(doc)
-        self.assert_owners([doc], steps, {"rust", "nats", "docs", "tooling", "conn-checks"})
+        self.assert_owners([doc], steps, {"rust", "nats", "docs", "tooling"})
         local = {(s.group, s.label) for s in steps if not s.deferred and not s.needs}
         deferred = {(s.group, s.label) for s in steps if s.deferred}
-        self.assertTrue({("orbit", "clippy"),
-                         ("api-contract", "operations against docs/openapi.json")} <= local, local)
+        self.assertTrue({("orbit", "clippy"), ("api-contract", self.HUB_API),
+                         ("api-contract", "operations against docs/openapi.json"),
+                         *check.LINUX_CONTRACTS_SHAPE_STEPS} <= local, local)
         self.assertNotIn(("orbit", "fmt"), local)
         self.assertIn(("orbit", "test"), deferred)
-        self.assertIn(("api-contract", self.HUB_API), deferred)
 
-    def test_generated_client_runs_standalone_and_keeps_independent_consumers(self):
+    def test_generated_client_runs_its_contract_and_keeps_independent_consumers(self):
         api = "conn/apps/server/crates/conn-hub-api"
         generated = [f"{api}/{p}" for p in ("src/types.rs", "src/ops.rs", "tests/pin.rs", "operations.txt")]
-        manifest = ["--manifest-path", "crates/conn-hub-api/Cargo.toml"]
         for paths in (*([p] for p in generated), [*generated, "docs/openapi.json"]):
             with self.subTest(paths=paths):
                 steps, _ = self.cli_steps(*paths)
                 local = [s for s in steps if not s.deferred and not s.needs]
                 self.assertFalse({"conn-core", "conn-server", "conn-ios"} & {s.group for s in local})
                 self.assertTrue(any(s.argv[-1] == "api-drift" for s in local))
-                self.assertEqual([(s.cwd, s.argv) for s in local if s.group == "conn-hub-api"], [
-                    ("conn/apps/server", ["cargo", "run", "--locked", "-q", *manifest, "--features", "gen", "--", "--check"])])
-                self.assertIn(("conn-hub-api", "test"), {(s.group, s.label) for s in steps if s.deferred})
-                self.assert_owners(paths, steps, {"conn-gpui", "conn-ios", "conn-server-checks", "conn-server-ci", "conn-checks"})
+                # It checks the generated client and runs the crate's tests.
+                self.assertIn(self.HUB_API, {s.label for s in local})
+                self.assert_owners(paths, steps, {"conn-gpui", "conn-ios", "conn-server-checks", "conn-server-ci"})
         for extra in (f"{api}/src/held_session.rs", f"{api}/Cargo.toml", "conn/crates/conn-ffi/src/lib.rs",
                       "conn/apps/server/crates/conn-server/src/lib.rs", "contracts/hub-shared-operations/src/lib.rs"):
             with self.subTest(extra=extra):
@@ -2522,21 +2545,43 @@ esac
             git("commit", "-qm", "base")
             git("mv", old, new)
             (Path(folder) / other).touch()
-            args = argparse.Namespace(paths=None, worktree=True, diff=None)
+            args = argparse.Namespace(paths=None, worktree=True, since=None, diff=None)
             self.assertEqual(check.changed_paths(args), sorted([old, new, other]))
             git("commit", "-qm", "rename")
             args.diff = "HEAD~1..HEAD"
             self.assertEqual(check.changed_paths(args), sorted([old, new]))
 
+    def test_since_keeps_a_file_whose_edit_the_working_tree_reverts(self):
+        import argparse
+        with tempfile.TemporaryDirectory() as folder, patch.object(check, "ROOT", Path(folder)):
+            def git(*args):
+                return check.git("-c", "user.name=test", "-c", "user.email=t@example.invalid", *args).strip()
+            committed, staged = Path(folder) / "committed", Path(folder) / "staged"
+            git("init", "-q")
+            for path in (committed, staged):
+                path.write_text("base")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            committed.write_text("edited")
+            git("commit", "-qam", "edit")
+            staged.write_text("edited")
+            git("add", ".")
+            for path in (committed, staged):
+                path.write_text("base")
+            self.assertEqual(git("diff", "--name-only", base), "")
+            args = argparse.Namespace(paths=None, worktree=False, since=base, diff=None)
+            self.assertEqual(check.changed_paths(args), ["committed", "staged"])
+
     def test_only_direct_orbit_crates_run_clippy_and_unit_tests(self):
         projects = "crates/hub-projects/src/github/actions/mod.rs"
         proto = "crates/proto/src/lib.rs"
-        for paths, direct in (
-            ([projects], ["orbit-hub-projects"]),
-            (["crates/agent/src/lib.rs"], ["orbit-agent"]),
-            ([proto], ["orbit-proto"]),
-            (["crates/ext-tasks/src/lib.rs"], ["orbit-ext-tasks"]),
-            ([proto, projects], ["orbit-hub-projects", "orbit-proto"]),
+        for paths, direct, action_codes in (
+            ([projects], ["orbit-hub-projects"], False),
+            (["crates/agent/src/lib.rs"], ["orbit-agent"], True),
+            ([proto], ["orbit-proto"], True),
+            (["crates/ext-tasks/src/lib.rs"], ["orbit-ext-tasks"], False),
+            ([proto, projects], ["orbit-hub-projects", "orbit-proto"], True),
         ):
             with self.subTest(paths=paths):
                 steps, info = self.cli_steps(*paths)
@@ -2544,11 +2589,13 @@ esac
                 packages = original["orbit_packages"]
                 self.assertIn("orbit-hub", packages)
                 if direct == ["orbit-agent"]:
-                    self.assertEqual(packages, ["orbit-agent", "orbit-hub"])
+                    # orbit-ext-metrics and orbit-ext-tasks test what the agent makes of theirs, so their tests depend on it.
+                    self.assertEqual(packages, ["orbit-agent", "orbit-ext-metrics", "orbit-ext-tasks", "orbit-hub"])
                 self.assertEqual(info["orbit_packages"], packages)
                 self.assertEqual(info["orbit_clippy_packages"], direct)
                 orbit_local = [s for s in steps if s.group == "orbit" and not s.deferred and not s.needs]
-                self.assertEqual([s.label for s in orbit_local], ["fmt", "clippy", check.DIRECT_TEST_LABEL])
+                expected_labels = ["fmt", "clippy", check.DIRECT_TEST_LABEL] + ([check.ACTION_CODES_LABEL] if action_codes else [])
+                self.assertEqual([s.label for s in orbit_local], expected_labels)
                 self.assertEqual(orbit_local[2].argv, ["dev/cargo.sh", "test", "--locked",
                                                        *(a for n in direct for a in ("-p", n)), "--lib", "--bins"])
                 self.assertEqual(orbit_local[1].argv, ["dev/cargo.sh", "clippy", "--locked",
@@ -2562,6 +2609,23 @@ esac
                     ["dev/cargo.sh", "clippy", "--locked", *(a for n in omitted for a in ("-p", n)),
                      "--tests", "--", "-D", "warnings"], {"CARGO_INCREMENTAL": "0"}, deferred=check.DEFERRED_REASON))
                 self.assert_owners(paths, steps, {"rust", "rust-clippy", "nats"})
+
+    def test_conn_orbit_runs_its_realtime_tests_with_a_real_bus(self):
+        """No CI job runs the ignored live_bus_* tests, so the task check never defers them, also when the change is
+        cross-cutting and every other Rust test is."""
+        orbit = "conn/crates/conn-orbit/src/realtime.rs"
+        for paths in ([orbit], [orbit, "conn/Cargo.toml", "conn/Cargo.lock"], [orbit, "monorepo/check.py"]):
+            with self.subTest(paths=paths):
+                steps, _ = self.cli_steps(*paths)
+                (bus,) = [s for s in steps if s.label == check.LIVE_BUS_LABEL]
+                self.assertEqual((bus.argv, bus.deferred, bus.needs),
+                                 (["conn/crates/conn-orbit/tests/live-bus.sh"], "", ""))
+                self.assertTrue(os.access(ROOT / bus.cwd / bus.argv[0], os.X_OK))
+        steps, _ = self.cli_steps("conn/crates/conn-theme/src/lib.rs")
+        self.assertNotIn(check.LIVE_BUS_LABEL, [s.label for s in steps])
+        with patch.object(check, "IS_LINUX", False):
+            (bus,) = [s for s in check.plan([orbit])[0] if s.label == check.LIVE_BUS_LABEL]
+            self.assertEqual((bool(bus.needs), bus.kind), (True, "platform"))
 
     def direct_tests(self, *paths):
         """The local unit test steps' arguments after `test --locked`, and the workspace test steps' reasons."""
@@ -2597,14 +2661,19 @@ esac
                 self.assertEqual(set(reasons.values()), {check.DEFERRED_REASON})
 
     def test_wide_changes_defer_every_unit_test_with_the_reason(self):
-        crates = [f"crates/{name}/src/lib.rs" for name in ("redact", "git", "host", "power")]
+        crates = [f"crates/{name}/src/lib.rs" for name in (
+            "ext-ai-router", "ext-analytics", "ext-conn", "ext-documents", "ext-metrics", "ext-tasks",
+            "ext-upcloud", "ext-vault", "extension", "github-api", "github-repository", "orbit-bus",
+        )]
         theme = "conn/crates/conn-theme/src/lib.rs"
         self.assertEqual(self.direct_tests(*crates)[0]["orbit"][1].count("-p"), check.DIRECT_TEST_LIMIT)
         wide = "the change is cross-cutting"
         for paths, reason in (
-            ([*crates, theme], "5 directly changed crates, over the limit of 4"),
-            (["Cargo.toml", crates[0]], wide), (["Cargo.lock", crates[0]], wide),
-            (["conn/Cargo.lock", theme], wide), (["contracts/Cargo.toml", crates[0]], wide),
+            ([*crates, theme], f"13 directly changed crates, over the limit of {check.DIRECT_TEST_LIMIT}"),
+            (["clippy.toml", crates[0]], wide), (["rust-toolchain.toml", crates[0]], wide),
+            (["conn/rust-toolchain.toml", theme], wide), (["conn/.cargo/config.toml", theme], wide),
+            (["contracts/rustfmt.toml", crates[0]], wide),
+            ([".github/workflows/conn-checks.yml", crates[0]], wide),
             (["tools/ci-plan/plan.py", crates[0]], None), (["tools/ci-plan/test_plan.py", crates[0]], wide),
         ):
             with self.subTest(paths=paths):
@@ -2615,6 +2684,648 @@ esac
                     self.assertTrue(deferred.startswith(check.DEFERRED_REASON), deferred)
                     if reason:
                         self.assertEqual(deferred, f"{check.DEFERRED_REASON}: {reason}")
+
+    def test_manifests_and_lockfiles_keep_direct_tests_running(self):
+        ext = "crates/ext-tasks/src/lib.rs"
+        theme = "conn/crates/conn-theme/src/lib.rs"
+        for paths, expected in (
+            (["Cargo.toml", ext], {"orbit": (".", ["-p", "orbit-ext-tasks", "--lib", "--bins"])}),
+            (["Cargo.lock", ext], {"orbit": (".", ["-p", "orbit-ext-tasks", "--lib", "--bins"])}),
+            (["conn/Cargo.toml", theme], {"conn-core": ("conn", ["-p", "conn-theme", "--lib", "--bins"])}),
+            (["conn/Cargo.lock", theme], {"conn-core": ("conn", ["-p", "conn-theme", "--lib", "--bins"])}),
+            (["contracts/Cargo.toml", ext], {"orbit": (".", ["-p", "orbit-ext-tasks", "--lib", "--bins"])}),
+            (["contracts/Cargo.lock", ext], {"orbit": (".", ["-p", "orbit-ext-tasks", "--lib", "--bins"])}),
+            (["Cargo.lock"], {}),
+            (["conn/Cargo.lock"], {}),
+        ):
+            with self.subTest(paths=paths):
+                local, reasons = self.direct_tests(*paths)
+                self.assertEqual(local, expected)
+                for group, deferred in reasons.items():
+                    if group == "contracts" and any(check.exporter_shape_input(p) for p in paths):
+                        self.assertEqual(deferred, "")
+                    else:
+                        self.assertEqual(deferred, check.DEFERRED_REASON)
+
+    def bus_proof(self, *paths, **kwargs):
+        """The suites of the agent bus proof that run, with their arguments, and the reasons of the `test` steps."""
+        with patch.dict(check.os.environ, {"ORBIT_TEST_NATS_SERVER": "/tools/nats-server"}):
+            steps, _ = self.cli_steps(*paths, **kwargs)
+        label = check.AGENT_BUS_PROOF_LABEL
+        self.assertFalse([s for s in steps if s.label.startswith(label) and (s.deferred or s.needs)])
+        return ({s.label.removeprefix(label).strip(): s.argv for s in steps if s.label.startswith(label)},
+                {s.group: s.deferred for s in steps if s.group in check.DIRECT_TEST_WORKSPACES and s.label == "test"})
+
+    def test_a_changed_agent_bus_module_runs_every_suite_also_in_a_wide_change(self):
+        def suite(package, target, first, *more):
+            return ["dev/cargo.sh", "test", "--locked", "-p", package, *target, first, "--", *more]
+        limit, library, binary = "--test-threads=4", ["--lib"], ["--bin", "orbit-agent"]
+        expected = {name: suite("orbit-agent", library, f"{name}::tests::", limit)
+                    for name in ("bus", "bus_orders", "hub_calls", "journal", "orders", "lane")}
+        # `orders::tests::` alone would also match the tests of bus_orders.
+        expected["orders"] += ["--skip", "bus_orders::tests::"]
+        expected |= {
+            "calls beside NATS": suite("orbit-agent", library, "hub_calls::tests::live_nats_", limit, "--ignored"),
+            "transport": suite("orbit-agent", library, "transport::tests::", limit),
+            "leaving NATS": suite("orbit-agent", library, "transport::tests::live_nats_", limit, "--ignored"),
+            "agent ways": suite("orbit-agent", binary, "ways::tests::live_nats_",
+                                "process_states::tests::live_nats_", limit, "--ignored"),
+            "agent start": suite("orbit-agent", binary, "ways::tests::the_bus_hears_", "ways::tests::an_agent_under_",
+                                 limit),
+            "agent and Hub": suite("orbit-hub", ["--bin", "orbit-hub"],
+                                   "core_tests::core_agent_transport::live_nats_", limit, "--ignored"),
+            "uplink": suite("orbit-ai-forwarder", library, "uplink::tests::", limit),
+            "agent calls and logs": suite("orbit-agent", binary, "executor::calls::", "executor::logs::",
+                                          "executor::database::", "executor::bus::",
+                                          "executor::hub_switch::bus_tests::", limit),
+            "agent settings": suite("orbit-agent", binary, "egress_policy::", "observer::websocket_apps::",
+                                    "ai_forwarder::", "github_credentials::", "wake::", limit,
+                                    *(part for name in check.AGENT_BUS_PROOF_SUITES["agent settings"].skip
+                                      for part in ("--skip", name))),
+            "agent reports": suite("orbit-agent", binary, "observer::state::", "schedule_reports::",
+                                   "process_states::", limit),
+            "agent firewall": suite("orbit-agent", binary, "executor::firewall::confirm::", limit),
+            "hub state": suite("orbit-hub-core", library, "presence::tests::a_node_",
+                               "bus_link::tests::a_node_is_certified_", limit)}
+        wide = f"{check.DEFERRED_REASON}: the change is cross-cutting"
+        bus = "crates/agent/src/bus.rs"
+        for paths, reason in (([bus], check.DEFERRED_REASON), (["Cargo.lock", bus], check.DEFERRED_REASON),
+                              (["clippy.toml", bus], wide),
+                              (["Cargo.lock", "crates/agent/Cargo.toml", "contracts/bus-client/src/client.rs",
+                                "monorepo/check.py", bus], None)):
+            with self.subTest(paths=paths):
+                suites, reasons = self.bus_proof(*paths)
+                self.assertEqual(suites, expected)
+                self.assertEqual(list(suites), list(expected))
+                # Beside the rule for every other test, which stays as it was.
+                self.assertTrue(reasons["orbit"].startswith(check.DEFERRED_REASON))
+                if reason:
+                    self.assertEqual(reasons["orbit"], reason)
+        for path in check.AGENT_BUS_PROOF_INPUTS:
+            self.assertTrue((check.ROOT / path).is_file(), path)
+            self.assertEqual(self.bus_proof(path)[0], expected)
+
+    def test_other_changes_and_profiles_run_no_agent_bus_proof(self):
+        for paths in (["crates/agent/src/lib.rs"], ["crates/agent/src/executor/bus.rs"], ["crates/orbit-bus/src/lib.rs"],
+                      ["contracts/bus-client/src/client.rs"], ["Cargo.lock", "crates/redact/src/lib.rs"],
+                      ["monorepo/check.py"], ["docs/flows/node/bus-certificate.mmd"]):
+            with self.subTest(paths=paths):
+                self.assertEqual(self.bus_proof(*paths)[0], {})
+        bus = "crates/agent/src/bus.rs"
+        self.assertEqual(self.bus_proof(bus, task_check=False)[0], {})
+        with patch.object(check, "IS_LINUX", False), patch.object(check, "IS_MAC", True):
+            self.assertEqual(self.bus_proof(bus)[0], {})
+
+    def test_the_agent_bus_proof_finds_a_nats_server_or_says_that_it_needs_one(self):
+        suite = check.AGENT_BUS_PROOF_SUITES["calls beside NATS"]
+        for given, found, server in (("/given", "/found", "/given"), (None, "/found", "/found"), (None, None, None)):
+            env = {k: v for k, v in os.environ.items() if k != "ORBIT_TEST_NATS_SERVER"}
+            env |= {"ORBIT_TEST_NATS_SERVER": given} if given else {}
+            with self.subTest(given=given, found=found), patch.dict(check.os.environ, env, clear=True), \
+                    patch.object(check.shutil, "which", return_value=found):
+                step = check.agent_bus_step("calls beside NATS", suite)
+                self.assertEqual(step.env.get("ORBIT_TEST_NATS_SERVER"), server)
+                # Without one a strict run fails: it is a missing tool, and no step that does not apply here.
+                self.assertEqual((bool(step.needs), step.kind), (server is None, "tool"))
+
+    def test_the_agent_bus_proof_names_tests_that_exist(self):
+        crates = {"orbit-agent": "agent", "orbit-ai-forwarder": "ai-forwarder", "orbit-hub": "hub",
+                  "orbit-hub-core": "hub-core"}
+        for name, suite in check.AGENT_BUS_PROOF_SUITES.items():
+            src = check.ROOT / "crates" / crates[suite.package] / "src"
+            for module in (m.removesuffix("::tests::") for m in suite.modules if m.endswith("::tests::")):
+                self.assertIn("mod tests", (src / f"{module}.rs").read_text())
+            for test in suite.required:
+                with self.subTest(suite=name, test=test):
+                    self.assertTrue(test.startswith(suite.modules))
+                    *folders, module, tests, function = test.split("::")
+                    base = src.joinpath(*folders)
+                    files = [base / f"{module}.rs", base / f"{module}_tests.rs", base / module / "mod.rs",
+                             base / module / f"{tests}.rs"]
+                    found = [path for path in files if path.is_file() and f"fn {function}(" in path.read_text()]
+                    self.assertEqual(len(found), 1, files)
+
+    HUB = "crates/hub/src"
+
+    def hub_filters(self, *paths):
+        """The module filters of the targeted orbit-hub step, or None without one."""
+        steps, _ = self.cli_steps(*paths)
+        found = [s for s in steps if s.label == check.HUB_TARGETED_TEST_LABEL]
+        if not found:
+            return None
+        step, = found
+        command = ["dev/cargo.sh", "test", "--locked", "-p", "orbit-hub", "--bin", "orbit-hub", "--", "--test-threads=4"]
+        self.assertEqual((step.group, step.cwd, step.argv[:len(command)], step.deferred), ("orbit", ".", command, ""))
+        suite, = [s for s in steps if (s.group, s.label) == ("orbit", "test")]
+        self.assertEqual((step.env, suite.deferred), (suite.env, check.DEFERRED_REASON))
+        self.assertLess(steps.index(step), steps.index(suite))
+        return step.argv[len(command):]
+
+    def integration_tests(self, *paths):
+        """The local integration test steps as {(group, crate): (folder, targets)}."""
+        steps, _ = self.cli_steps(*paths)
+        found = {}
+        for s in steps:
+            if not s.label.startswith(check.DIRECT_INTEGRATION_TEST_LABEL):
+                continue
+            head, tail = s.argv[:s.argv.index("--test")], s.argv[s.argv.index("--test"):]
+            name = head[-1]
+            cargo = "dev/cargo.sh" if s.group == "orbit" else "cargo"
+            self.assertEqual(head, [cargo, "test", "--locked", "-p", name])
+            self.assertEqual(s.label, f"{check.DIRECT_INTEGRATION_TEST_LABEL} ({name})")
+            self.assertEqual((tail[-2:], set(tail[:-2:2]), s.deferred), (["--", "--test-threads=4"], {"--test"}, ""))
+            suite, = [t for t in steps if (t.group, t.label) == (s.group, "test")]
+            self.assertTrue(suite.deferred)
+            self.assertEqual(s.env, suite.env)
+            self.assertLess(steps.index(s), steps.index(suite))
+            self.assertNotIn((s.group, name), found)
+            found[s.group, name] = (s.cwd, tail[1:-2:2])
+        return found
+
+    PACKAGE = '[package]\nname = "c"\n'
+
+    @contextlib.contextmanager
+    def rust_tree(self, files):
+        with tempfile.TemporaryDirectory() as folder, patch.object(check, "ROOT", Path(folder)):
+            for name, text in files.items():
+                (Path(folder) / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(folder) / name).write_text(text)
+            yield
+
+    def test_changed_hub_modules_run_their_own_unit_tests(self):
+        for paths, expected in (
+            (["api/resource_tests/route_publication.rs"], ["api::resource_tests::route_publication::"]),
+            # Nested #[path] modules whose names differ from their files.
+            (["api/extensions_tests/tasks_merge/eviction.rs"],
+             ["api::extensions::tests::tasks_merge::merge_queue::eviction::"]),
+            # A test file inside a changed module adds no second filter.
+            (["operations/relocate/dns.rs", "operations/relocate/dns_tests.rs"], ["operations::relocate::dns::"]),
+            # A module with too many tests is left out, not the proof beside it.
+            (["api/extensions.rs", "api/extensions_tests/tasks_insights.rs"],
+             ["api::extensions::tests::tasks_insights::"]),
+            (["api/mod.rs"], None), (["main.rs"], None),
+            # A helper without tests, and live NATS tests that are all ignored.
+            (["api/extensions_tests/tasks_merge/actions.rs"], None), (["core_tests/core_nats_config.rs"], None),
+            (["api/deleted_tests.rs"], None),
+        ):
+            with self.subTest(paths=paths):
+                self.assertEqual(self.hub_filters(*(f"{self.HUB}/{p}" for p in paths)), expected)
+        vault = "crates/hub/tests/support/vault.rs"
+        self.assertEqual(self.hub_filters(vault), ["vault_tests::"])
+        self.assertEqual(self.integration_tests(vault), {})
+
+    def test_targeted_hub_tests_keep_the_gate_of_direct_tests(self):
+        proof = f"{self.HUB}/api/resource_tests/route_publication.rs"
+        others = [f"crates/{name}/src/lib.rs" for name in (
+            "ext-ai-router", "ext-analytics", "ext-conn", "ext-documents", "ext-metrics", "ext-tasks",
+            "ext-upcloud", "ext-vault", "extension", "github-api", "github-repository", "orbit-bus",
+        )]
+        for extra in (["clippy.toml"], ["tools/ci-plan/plan.py"], others):
+            with self.subTest(extra=extra):
+                self.assertIsNone(self.hub_filters(proof, *extra))
+                self.assertEqual(self.integration_tests("crates/hub/tests/cli.rs", *extra), {})
+        self.assertEqual(self.hub_filters(proof, "Cargo.lock"), ["api::resource_tests::route_publication::"])
+        local, _ = self.direct_tests(proof, others[0])
+        self.assertEqual(local, {"orbit": (".", ["-p", "orbit-ext-ai-router", "--lib", "--bins"])})
+
+    def test_real_multi_module_hub_diff_fits_raised_budget(self):
+        filters = self.hub_filters(f"{self.HUB}/api/tests.rs", f"{self.HUB}/api/resource_tests/operation_list.rs")
+        self.assertEqual(filters, ["api::resource_tests::operation_list::", "api::tests::"])
+
+    def test_the_hub_budget_counts_what_the_filters_run(self):
+        def tests(count):
+            return "#[test]\nfn t() {}\n" * count
+        limit = check.HUB_TARGETED_TEST_LIMIT
+        with self.rust_tree({
+            "crates/hub/Cargo.toml": self.PACKAGE,
+            check.HUB_ROOT: "mod full; mod half; mod rest; mod one; mod wide; mod near; mod over_near;",
+            f"{self.HUB}/full.rs": tests(limit), f"{self.HUB}/half.rs": "mod inner;" + tests(limit // 2),
+            f"{self.HUB}/half/inner.rs": tests(1), f"{self.HUB}/rest.rs": tests(limit - limit // 2 - 1),
+            f"{self.HUB}/one.rs": tests(1), f"{self.HUB}/wide.rs": tests(limit + 1),
+            f"{self.HUB}/near.rs": tests(1), f"{self.HUB}/over_near.rs": tests(limit),
+        }):
+            for names, expected in (
+                (["full"], ["full::"]),
+                # Over budget: keep the smaller fitting module instead of dropping every module.
+                (["full", "one"], ["one::"]),
+                (["wide"], []), (["wide", "one"], ["one::"]),
+                # Exactly at the limit: the tests of half::inner count once.
+                (["half", "half/inner", "rest"], ["half::", "rest::"]),
+                (["half", "rest", "one"], ["one::", "rest::"]),
+                # libtest also runs over_near's tests for the filter `near::`.
+                (["near"], []),
+            ):
+                with self.subTest(names=names):
+                    filters = check.hub_test_filters([f"{self.HUB}/{name}.rs" for name in names])
+                    self.assertEqual([f"{m}::" for m in filters], expected)
+
+    def test_the_rust_module_walk_reads_only_what_linux_builds_and_runs(self):
+        with self.rust_tree({
+            "c/src/main.rs": '''
+                // mod line; #[test]
+                /* mod block; /* nested */ #[test] */
+                const A: &str = "mod quoted; #[test] {"; const B: &str = r#"mod raw; " #[test] {"#; const C: char = '"';
+                pub(crate) mod plain;
+                #[cfg(target_os = "macos")] mod mac;
+                #[cfg(target_os = "windows")] mod windows;
+                #[cfg(not(target_os = "linux"))] mod other;
+                #[cfg(not(test))] mod untested;
+                #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                #[path = "../shared/support.rs"] pub mod renamed;
+                mod missing;
+                #[path = "main.rs"] mod cycle;
+                #[cfg(test)] mod tests { mod deep; #[test] fn a() {} }
+                #[cfg(windows)] mod gone { mod deep; #[test] fn a() {} }
+            ''',
+            "c/src/plain/mod.rs": "mod child;", "c/src/plain/child.rs": "mod leaf;",
+            "c/src/plain/child/leaf.rs": '''
+                #[test] fn a() {}
+                #[tokio::test(flavor = "multi_thread")] async fn b() {}
+                #[laravel::test(app = app)] /// Documented.
+                #[cfg(target_os = "linux")] async fn c() {}
+                #[test] #[ignore = "live"] fn d() {}
+                #[ignore] #[test] fn e() {}
+                #[cfg(target_os = "macos")] #[test] fn f() {}
+                #[cfg(test)] fn g() {}
+                #[test_helper] fn h() {}
+            ''',
+            # A #[path] file looks for its modules beside itself.
+            "c/shared/support.rs": "mod beside;", "c/shared/beside.rs": "#[test] fn a() {}",
+            "c/src/tests/deep.rs": "#[test] fn a() {}",
+            **{f"c/src/{name}.rs": "#[test] fn a() {}" for name in
+               ("line", "block", "quoted", "raw", "mac", "windows", "other", "untested")},
+        }):
+            files, tests = check.rust_tests("c/src/main.rs", set())
+        self.assertEqual(files, {
+            "c/src/main.rs": [""], "c/src/plain/mod.rs": ["plain"], "c/src/plain/child.rs": ["plain::child"],
+            "c/src/plain/child/leaf.rs": ["plain::child::leaf"], "c/shared/support.rs": ["renamed"],
+            "c/shared/beside.rs": ["renamed::beside"], "c/src/tests/deep.rs": ["tests::deep"],
+        })
+        self.assertEqual(tests, {"plain::child::leaf": 3, "renamed::beside": 1, "tests": 1, "tests::deep": 1})
+
+    def test_changed_integration_test_targets_run(self):
+        for paths, expected in (
+            (["crates/hub/tests/extension_boundary.rs"], {("orbit", "orbit-hub"): (".", ["extension_boundary"])}),
+            (["crates/hub/tests/cli.rs", "crates/hub/tests/extension_boundary.rs", "crates/agent/tests/conn_relay.rs"],
+             {("orbit", "orbit-hub"): (".", ["cli", "extension_boundary"]),
+              ("orbit", "orbit-agent"): (".", ["conn_relay"])}),
+            # A folder is a target only with a main.rs.
+            (["crates/orbit-bus/tests/bus/fleet.rs"], {("orbit", "orbit-bus"): (".", ["bus"])}),
+            (["crates/proto/tests/support/mod.rs"], {}),
+            # A module of a target, in a folder without a main.rs.
+            (["conn/crates/conn-orbit/tests/restored_remote/reauthorization.rs"],
+             {("conn-core", "conn-orbit"): ("conn", ["restored_remote"])}),
+            # Built only with `runner`, a default feature of the crate.
+            (["conn/crates/conn-database/tests/helper_stdio.rs"],
+             {("conn-core", "conn-database"): ("conn", ["helper_stdio"])}),
+            (["conn/crates/conn-state/tests/reducers.rs"], {("conn-core", "conn-state"): ("conn", ["reducers"])}),
+            # Non-exporter contracts crate integration target runs through add_direct_tests.
+            (["contracts/target-notices/tests/legacy_exchange.rs"],
+             {("contracts", "orbit-target-notices"): ("contracts", ["legacy_exchange"])}),
+            # Exporter-input contracts tests run through the active `contracts` workspace `test` step.
+            (["contracts/hub-shared-operations/tests/session_contract.rs"], {}),
+            (["crates/agent/tests/deleted.rs"], {}), (["crates/orbit-bus/src/lib.rs"], {}),
+        ):
+            with self.subTest(paths=paths):
+                self.assertEqual(self.integration_tests(*paths), expected)
+
+    def test_integration_targets_need_a_runnable_test_and_a_main_file(self):
+        with self.rust_tree({
+            "c/Cargo.toml": self.PACKAGE,
+            "c/tests/plain.rs": "#[test] fn a() {}", "c/tests/ignored.rs": "#[test] #[ignore] fn a() {}",
+            "c/tests/mac.rs": '//! Doc.\n#![cfg(target_os = "macos")]\n#[test] fn a() {}',
+            "c/tests/feature.rs": '#![cfg(feature = "runner")]\n#[test] fn a() {}',
+            "c/tests/suite/main.rs": "mod part;", "c/tests/suite/part.rs": "#[test] fn a() {}",
+            "c/tests/empty/main.rs": "mod part;", "c/tests/empty/part.rs": "",
+            # The helper folder of a target never replaces the target.
+            "c/tests/plain/helper.rs": "", "c/tests/support/mod.rs": "#[test] fn a() {}", "c/tests/data.json": "{}", "cc/tests/other.rs": "#[test] fn a() {}",
+        }):
+            paths = [str(p.relative_to(check.ROOT)) for p in check.ROOT.rglob("*") if p.is_file()]
+            for order in (sorted(paths), sorted(paths, reverse=True)):
+                self.assertEqual(check.integration_targets([*order, "c/tests/deleted.rs"], "c"), ["plain", "suite"])
+
+    def test_integration_targets_are_the_ones_cargo_builds(self):
+        test = "#[test] fn a() {}"
+        declared = '''
+            [features]
+            default = ["on"]
+            on = []
+            off = []
+            [[test]]
+            name = "renamed"
+            path = "tests/original.rs"
+            [[test]]
+            name = "elsewhere"
+            path = "checks/run.rs"
+            [[test]]
+            name = "plain"
+            [[test]]
+            name = "folder"
+            [[test]]
+            name = "own_main"
+            harness = false
+            [[test]]
+            name = "enabled"
+            required-features = ["on"]
+            [[test]]
+            name = "disabled"
+            required-features = ["off"]
+        '''
+        files = {
+            "c/tests/original.rs": "mod shared; " + test, "c/checks/run.rs": "mod beside; " + test,
+            "c/checks/beside.rs": "", "c/tests/plain.rs": test, "c/tests/folder/main.rs": test,
+            "c/tests/own_main.rs": test, "c/tests/enabled.rs": test, "c/tests/disabled.rs": test,
+            "c/tests/found.rs": 'mod shared; #[path = "found/part.rs"] mod part;', "c/tests/found/part.rs": test,
+            "c/tests/shared.rs": "", "c/tests/suite/main.rs": test,
+        }
+        for autotests, discovered in (("", ["found", "suite"]), ("autotests = true\n", ["found", "suite"]),
+                                      ("autotests = false\n", [])):
+            with self.subTest(autotests=autotests), self.rust_tree(
+                    {**files, "c/Cargo.toml": self.PACKAGE + autotests + declared}):
+                for paths, expected in (
+                    (files, sorted(["elsewhere", "enabled", "folder", "plain", "renamed", *discovered])),
+                    (["c/tests/original.rs"], ["renamed"]), (["c/checks/beside.rs"], ["elsewhere"]),
+                    (["c/tests/found/part.rs"], [t for t in discovered if t == "found"]),
+                    # Every target that holds the changed module.
+                    (["c/tests/shared.rs"], sorted(["renamed", *(t for t in discovered if t == "found")])),
+                    (["c/tests/own_main.rs", "c/tests/disabled.rs"], []),
+                ):
+                    self.assertEqual(check.integration_targets(list(paths), "c"), expected)
+
+    def test_default_features_decide_what_is_built(self):
+        manifest = {"features": {
+            "default": ["a", "dep:x", "x/y", "x?/z"], "a": ["b", "implicit"], "b": ["a"], "off": ["other"], "other": []}}
+        self.assertEqual(check.default_features(manifest), {"default", "a", "b", "implicit"})
+        self.assertEqual(check.default_features({}), set())
+        self.assertEqual(check.default_features({"features": {"off": []}}), set())
+        table = '[features]\ndefault = ["on"]\non = ["deep"]\ndeep = []\noff = []\n'
+        gated = "".join(f'#[cfg(feature = "{name}")] mod {name}; ' for name in ("deep", "off"))
+        with self.rust_tree({
+            "c/Cargo.toml": self.PACKAGE + table, "crates/hub/Cargo.toml": self.PACKAGE + table,
+            check.HUB_ROOT: gated, **{f"{self.HUB}/{name}.rs": "#[test] fn a() {}" for name in ("deep", "off")},
+            **{f"c/tests/{name}.rs": f'#![cfg(feature = "{name}")]\n#[test] fn a() {{}}' for name in ("deep", "off")},
+            "c/tests/without.rs": '#[cfg(not(feature = "deep"))] #[test] fn a() {}',
+        }):
+            self.assertEqual(check.integration_targets(
+                [f"c/tests/{name}.rs" for name in ("deep", "off", "without")], "c"), ["deep"])
+            self.assertEqual(check.hub_test_filters([f"{self.HUB}/{name}.rs" for name in ("deep", "off")]), ["deep"])
+
+    def test_a_macro_that_writes_tests_has_no_known_count(self):
+        test = "#[test] fn a() {}"
+        for body, unbounded in (
+            ("{ ($($n:ident)*) => { $(#[test] fn $n() { if true {} })* }; }", True),
+            ("( ($n:ident) => [ #[tokio::test(start_paused = true)] async fn $n() {} ] );", True),
+            ("[ ($n:ident) => { #[laravel::test(app = app)] async fn $n() {} } ];", True),
+            ("{ ($n:ident) => { #[test] #[ignore] fn $n() {} }; }", False),
+            ('{ ($n:ident) => { #[cfg(target_os = "macos")] #[test] fn $n() {} }; }', False),
+            ("{ () => {{ let quoted = \"#[test] fn a() {}\"; quoted }}; }", False),
+        ):
+            with self.subTest(body=body), self.rust_tree({
+                "crates/hub/Cargo.toml": self.PACKAGE, "c/Cargo.toml": self.PACKAGE,
+                check.HUB_ROOT: "mod outer; mod beside;", f"{self.HUB}/beside.rs": test,
+                f"{self.HUB}/outer.rs": f"mod writer; mod plain; {test}",
+                f"{self.HUB}/outer/writer.rs": f"macro_rules! cases {body} mod caller; {test}",
+                f"{self.HUB}/outer/writer/caller.rs": "cases! { a } " + test, f"{self.HUB}/outer/plain.rs": test,
+                "c/tests/written.rs": f"macro_rules! cases {body} cases!(a);",
+            }):
+                def filters(*names):
+                    return check.hub_test_filters([f"{self.HUB}/{name}.rs" for name in names])
+                self.assertEqual(filters("outer", "beside"), ["beside"] if unbounded else ["beside", "outer"])
+                self.assertEqual(filters("outer/writer"), [] if unbounded else ["outer::writer"])
+                self.assertEqual(filters("outer/writer/caller"), [] if unbounded else ["outer::writer::caller"])
+                self.assertEqual(filters("outer/plain"), ["outer::plain"])
+                self.assertEqual(check.integration_targets(["c/tests/written.rs"], "c"), ["written"] if unbounded else [])
+        # The one macro of orbit-hub writes no test.
+        _, tests = check.rust_tests(check.HUB_ROOT, set())
+        self.assertNotIn(check.math.inf, tests.values())
+
+    def test_only_a_macro_that_writes_tests_and_escapes_its_module_defers_the_whole_crate(self):
+        test = "#[test] fn a() {}"
+        cases = "macro_rules! cases { ($n:ident) => { #[test] fn $n() {} }; }"
+        mac = '#![cfg(target_os = "macos")]'
+        everything, others = ["caller", "plain", "writer"], ["caller", "plain"]
+        for writer, expected in (
+            (cases, others),
+            (f"{cases} use cases as local; pub(crate) use other::thing;", others),
+            (f"#[macro_export] {cases}", []),
+            (f"{cases} pub(crate) use cases;", []),
+            (f"{cases} pub(super) use {{other, cases as renamed}};", []),
+            (f"{cases} mod inner {{ pub use super::*; }}", []),
+            (f"#[macro_use] mod inner {{ {cases} }} pub(crate) use cases;", []),
+            (f'{cases} #[cfg(target_os = "macos")] pub(crate) use cases;', others),
+            # Nothing a disabled module defines, calls or re-exports counts.
+            (f"mod mac {{ {mac} {cases} pub(crate) use cases; cases!(b); }}", everything),
+            # An ordinary macro of the same name, with or without a disabled one that writes tests.
+            ("macro_rules! cases { ($n:ident) => { fn $n() {} }; } pub(crate) use cases;", everything),
+            (f"mod mac {{ {mac} {cases} }} macro_rules! cases {{ () => {{}}; }} cases!();", everything),
+        ):
+            with self.subTest(writer=writer), self.rust_tree({
+                "crates/hub/Cargo.toml": self.PACKAGE, check.HUB_ROOT: "mod caller; mod plain; mod writer;",
+                f"{self.HUB}/writer.rs": f"{writer} {test}", f"{self.HUB}/plain.rs": test,
+                f"{self.HUB}/caller.rs": f"use crate::cases as generate; generate!(b); {test}",
+            }):
+                self.assertEqual(check.hub_test_filters([f"{self.HUB}/{name}.rs" for name in everything]), expected)
+        # The crate root's macros are visible everywhere. #[macro_use] hands a module's macros to its parent.
+        # A module that shadows a private macro of another one keeps its count.
+        shadow = "macro_rules! cases { () => {}; } cases!(); " + test
+        for root, expected in ((f"{cases} mod writer; mod plain;", []), ("#[macro_use] mod writer; mod plain;", []),
+                               ("mod writer; mod plain;", ["plain"])):
+            with self.subTest(root=root), self.rust_tree({
+                "crates/hub/Cargo.toml": self.PACKAGE, check.HUB_ROOT: root,
+                f"{self.HUB}/writer.rs": cases, f"{self.HUB}/plain.rs": shadow,
+            }):
+                self.assertEqual(check.hub_test_filters([f"{self.HUB}/plain.rs"]), expected)
+
+    def test_inner_cfgs_decide_for_their_file_or_inline_module(self):
+        mac = '#![cfg(target_os = "macos")]'
+        with self.rust_tree({
+            "c/Cargo.toml": self.PACKAGE, "c/tests/top.rs": f"//! Doc.\n#![allow(unused)]\n{mac}\n#[test] fn a() {{}}",
+            "c/tests/inline.rs": f"mod mac {{ {mac} mod part; #[test] fn a() {{}} mod deep {{ #[test] fn b() {{}} }} }}",
+            "c/tests/inline/mac/part.rs": "#[test] fn a() {}", "c/tests/mac/part.rs": "#[test] fn a() {}",
+            "c/tests/both.rs": f'''
+                mod mac {{ #![allow(unused)] {mac} #[test] fn a() {{}} }}
+                mod linux {{ #![cfg(target_os = "linux")] #[test] fn a() {{}} }}
+                #[test] fn a() {{}}
+            ''',
+        }):
+            self.assertEqual(check.integration_targets(
+                [p.relative_to(check.ROOT).as_posix() for p in check.ROOT.rglob("*.rs")], "c"), ["both"])
+            self.assertEqual(check.rust_tests("c/tests/both.rs", set())[1], {"linux": 1, "": 1})
+            self.assertEqual(check.rust_tests("c/tests/inline.rs", set()), ({"c/tests/inline.rs": [""]}, {}))
+            self.assertEqual(check.rust_tests("c/tests/top.rs", set()), ({}, {}))
+
+    def test_too_many_changed_integration_targets_stay_in_hosted_ci(self):
+        agent = [f"crates/agent/tests/{name}.rs" for name in
+                 ("action_codes", "cli", "conn_guest", "conn_relay", "provisioning_shell")]
+        paths = [*agent, "crates/hub/tests/cli.rs", "crates/hub/tests/extension_boundary.rs",
+                 "crates/proto/tests/dependencies.rs"]
+        found = self.integration_tests(*paths)
+        self.assertEqual(sum(len(targets) for _, targets in found.values()), check.DIRECT_INTEGRATION_TEST_LIMIT)
+        # The limit is shared by all workspaces, and leaves the unit tests alone.
+        paths.append("contracts/target-notices/tests/legacy_exchange.rs")
+        self.assertEqual(self.integration_tests(*paths), {})
+        self.assertEqual(set(self.direct_tests(*paths)[0]), {"orbit", "contracts"})
+
+    def test_fast_contract_constants_match_real_sources(self):
+        # ACTION_CODES_CRATES matches CRATES in crates/agent/tests/action_codes.rs exactly.
+        text = (ROOT / "crates/agent/tests/action_codes.rs").read_text()
+        match = re.search(r"const CRATES:\s*&\[&str\]\s*=\s*&\[(.*?)\];", text, re.S)
+        self.assertIsNotNone(match)
+        parsed = tuple(re.findall(r'"([^"]+)"', match.group(1)))
+        self.assertEqual(check.ACTION_CODES_CRATES, parsed)
+
+        # GitHub App event invariant filters match real runnable tests in orbit-hub-projects.
+        proj_features = check.default_features(check.ci_plan.read_toml(ROOT / "crates/hub-projects/Cargo.toml"))
+        _, proj_tests = check.rust_tests("crates/hub-projects/src/lib.rs", proj_features)
+        for prefix in check.GITHUB_APP_EVENTS_FILTERS:
+            matched = sum(n for name, n in proj_tests.items() if prefix in f"{name}::")
+            self.assertGreater(matched, 0, prefix)
+
+        # Hub route inventory filter matches the real test in orbit-hub.
+        hub_features = check.default_features(check.ci_plan.read_toml(ROOT / check.HUB_FOLDER / "Cargo.toml"))
+        _, hub_tests = check.rust_tests(check.HUB_ROOT, hub_features)
+        self.assertGreater(hub_tests["api::tests::route_inventory_tests"], 0)
+        self.assertIn("fn registered_routes_export_with_admission_and_idempotency(",
+                      (ROOT / "crates/hub/src/api/tests/route_inventory_tests.rs").read_text())
+
+    def test_agent_action_codes_runs_for_scanned_sources_and_skips_unrelated_and_duplicates(self):
+        expected_argv = ["dev/cargo.sh", "test", "--locked", "-p", "orbit-agent", "--test", "action_codes"]
+        for paths in (
+            ["crates/redact/src/lib.rs"],
+            ["crates/agent/src/lib.rs"],
+            ["contracts/bus-proto/src/order.rs"],
+            ["crates/proto/src/action_codes.txt"],
+            ["crates/proto/src/action_codes.rs"],
+            ["clippy.toml", "crates/redact/src/lib.rs"],
+        ):
+            with self.subTest(positive=paths):
+                steps, _ = self.cli_steps(*paths)
+                step, = [s for s in steps if s.label == check.ACTION_CODES_LABEL]
+                self.assertEqual((step.group, step.cwd, step.argv, step.deferred, step.needs),
+                                 ("orbit", ".", expected_argv, "", ""))
+                suite, = [s for s in steps if (s.group, s.label) == ("orbit", "test")]
+                self.assertLess(steps.index(step), steps.index(suite))
+        # Deduplicated when changed integration tests already run `orbit-agent --test action_codes`.
+        steps, _ = self.cli_steps("crates/agent/tests/action_codes.rs")
+        self.assertFalse(any(s.label == check.ACTION_CODES_LABEL for s in steps))
+        self.assertEqual(self.integration_tests("crates/agent/tests/action_codes.rs"),
+                         {("orbit", "orbit-agent"): (".", ["action_codes"])})
+        # When >8 integration targets drop direct integration tests, the fast action_codes check still runs.
+        many = [*(f"crates/agent/tests/{n}.rs" for n in ("action_codes", "cli", "conn_guest", "conn_relay", "provisioning_shell")),
+                "crates/hub/tests/cli.rs", "crates/hub/tests/extension_boundary.rs",
+                "crates/proto/tests/dependencies.rs", "contracts/target-notices/tests/legacy_exchange.rs"]
+        many_steps, _ = self.cli_steps(*many)
+        self.assertTrue(any(s.label == check.ACTION_CODES_LABEL and not s.deferred for s in many_steps))
+        # Negative controls: unrelated crates, test-named files, plain check, macOS.
+        for paths in (
+            ["crates/ext-tasks/src/lib.rs"],
+            ["crates/hub-projects/src/github/actions/mod.rs"],
+            ["crates/orbit-bus/src/lib.rs"],
+            ["crates/agent/src/bus_tests.rs"],
+            ["crates/agent/tests/cli.rs"],
+            ["contracts/github-pr/src/lib.rs"],
+        ):
+            with self.subTest(negative=paths):
+                steps, _ = self.cli_steps(*paths)
+                self.assertFalse(any(s.label == check.ACTION_CODES_LABEL for s in steps))
+        plain, _ = self.cli_steps("crates/redact/src/lib.rs", task_check=False)
+        self.assertFalse(any(s.label == check.ACTION_CODES_LABEL for s in plain))
+        with patch.object(check, "IS_LINUX", False), patch.object(check, "IS_MAC", True):
+            mac, _ = self.cli_steps("crates/redact/src/lib.rs")
+            self.assertFalse(any(s.label == check.ACTION_CODES_LABEL for s in mac))
+
+    def test_github_app_event_invariants_run_for_db_github_and_deduplicate_with_hub_projects(self):
+        db_github = "crates/hub-core/src/db/github.rs"
+        expected_argv = ["dev/cargo.sh", "test", "--locked", "-p", "orbit-hub-projects", "--lib", "--",
+                         "--test-threads=4", *check.GITHUB_APP_EVENTS_FILTERS]
+        for paths in ([db_github], ["Cargo.lock", db_github], ["clippy.toml", db_github]):
+            with self.subTest(paths=paths):
+                steps, _ = self.cli_steps(*paths)
+                step, = [s for s in steps if s.label == check.GITHUB_APP_EVENTS_LABEL]
+                self.assertEqual((step.group, step.cwd, step.argv, step.deferred, step.needs),
+                                 ("orbit", ".", expected_argv, "", ""))
+                suite, = [s for s in steps if (s.group, s.label) == ("orbit", "test")]
+                self.assertLess(steps.index(step), steps.index(suite))
+        # Deduplicated when orbit-hub-projects's own unit tests already run locally.
+        both, _ = self.cli_steps(db_github, "crates/hub-projects/src/github/actions/mod.rs")
+        self.assertFalse(any(s.label == check.GITHUB_APP_EVENTS_LABEL for s in both))
+        # Negative controls.
+        for path in ("crates/hub-core/src/lib.rs", "crates/hub-projects/src/github/actions/mod.rs"):
+            steps, _ = self.cli_steps(path)
+            self.assertFalse(any(s.label == check.GITHUB_APP_EVENTS_LABEL for s in steps))
+
+    def test_hub_route_inventory_runs_for_non_test_api_sources_and_deduplicates(self):
+        expected_argv = ["dev/cargo.sh", "test", "--locked", "-p", "orbit-hub", "--bin", "orbit-hub", "--",
+                         "--test-threads=4", check.HUB_ROUTE_INVENTORY_FILTER]
+        for paths in (
+            ["crates/hub/src/api/mod.rs"],
+            ["crates/hub/src/api/idempotency.rs"],
+            ["crates/hub/src/api/insights/routes.rs"],
+            ["clippy.toml", "crates/hub/src/api/mod.rs"],
+        ):
+            with self.subTest(positive=paths):
+                steps, _ = self.cli_steps(*paths)
+                step, = [s for s in steps if s.label == check.HUB_ROUTE_INVENTORY_LABEL]
+                self.assertEqual((step.group, step.cwd, step.argv, step.deferred, step.needs),
+                                 ("orbit", ".", expected_argv, "", ""))
+                suite, = [s for s in steps if (s.group, s.label) == ("orbit", "test")]
+                self.assertLess(steps.index(step), steps.index(suite))
+        # Deduplicated when contracts/check-hub-api.sh runs or targeted Hub tests already cover api::tests::.
+        for paths in (
+            ["crates/hub/src/api/mod.rs", "docs/openapi.json"],
+            ["crates/hub/src/api/mod.rs", "crates/hub/src/api/tests.rs"],
+            ["crates/hub/src/api/tests/route_inventory_tests.rs"],
+        ):
+            with self.subTest(dedup=paths):
+                steps, _ = self.cli_steps(*paths)
+                self.assertFalse(any(s.label == check.HUB_ROUTE_INVENTORY_LABEL for s in steps))
+        # Negative controls: test files under api/ and non-api Hub files.
+        for path in (
+            "crates/hub/src/app.rs",
+            "crates/hub/src/api/resource_tests/operation_list.rs",
+            "crates/hub/src/api/metrics_node_tests.rs",
+            "crates/hub/src/api/extensions_tests/tasks_insights.rs",
+        ):
+            with self.subTest(negative=path):
+                steps, _ = self.cli_steps(path)
+                self.assertFalse(any(s.label == check.HUB_ROUTE_INVENTORY_LABEL for s in steps))
+
+    def test_exporter_shape_inputs_keep_contracts_tests_and_shape_proofs_without_duplication(self):
+        for path in (
+            "docs/openapi.json",
+            "contracts/hub-shared-operations/src/wire.rs",
+            "contracts/hub-shared-operations/tests/session_contract.rs",
+            "contracts/hub-operations/src/task.rs",
+            "contracts/hub-openapi/src/lib.rs",
+            "contracts/Cargo.toml",
+            "contracts/Cargo.lock",
+        ):
+            with self.subTest(positive=path):
+                steps, _ = self.cli_steps(path)
+                local = {(s.group, s.label) for s in steps if not s.deferred and not s.needs}
+                self.assertTrue(check.LINUX_CONTRACTS_SHAPE_STEPS <= local, (path, local))
+                # No redundant direct/integration test steps for contracts or shared contract crates in orbit.
+                self.assertFalse(any(s.group == "contracts" and s.label == check.DIRECT_TEST_LABEL for s in steps))
+                self.assertFalse(any(s.group == "contracts"
+                                     and s.label.startswith(check.DIRECT_INTEGRATION_TEST_LABEL) for s in steps))
+                orbit_direct = [s for s in steps if s.group == "orbit" and s.label == check.DIRECT_TEST_LABEL]
+                self.assertEqual(orbit_direct, [])
+        # Negative controls: non-exporter contract crates, inert provenance docs, root Cargo.lock, and macOS.
+        for path in (
+            "contracts/github-pr/src/lib.rs",
+            "contracts/bus-proto/src/lib.rs",
+            "Cargo.lock",
+        ):
+            with self.subTest(negative=path):
+                steps, _ = self.cli_steps(path)
+                deferred = {(s.group, s.label) for s in steps if s.deferred}
+                self.assertTrue(check.LINUX_CONTRACTS_SHAPE_STEPS <= deferred, (path, deferred))
+        self.assertFalse(check.exporter_shape_input("contracts/hub-shared-operations/PROVENANCE.md"))
+        with patch.object(check, "IS_LINUX", False), patch.object(check, "IS_MAC", True):
+            for path in ("docs/openapi.json", "contracts/hub-openapi/src/lib.rs"):
+                steps, _ = self.cli_steps(path)
+                deferred = {(s.group, s.label) for s in steps if s.deferred}
+                self.assertTrue(check.LINUX_CONTRACTS_SHAPE_STEPS <= deferred, (path, deferred))
 
     def test_orbit_direct_clippy_includes_non_member_inputs_and_excludes_inert_sources(self):
         proto = "crates/proto/src/lib.rs"
@@ -2656,6 +3367,7 @@ esac
         ):
             with self.subTest(paths=paths):
                 steps, info = self.cli_steps(*paths)
+                steps = [s for s in steps if s.label not in (check.HUB_TARGETED_TEST_LABEL, check.ACTION_CODES_LABEL)]
                 full, original = check.plan(paths)
                 expected = [s for s in check.task_check_profile(full) if s.group == "orbit"]
                 expected[0].argv = fmt_argv
@@ -2845,7 +3557,7 @@ esac
             with self.subTest(extra=extra):
                 steps, _ = self.cli_steps(workflow, *extra)
                 local = [s for s in steps if not s.deferred]
-                groups = {"tooling", "conn-server-release-tools"}
+                groups = {"tooling", "conn-server-release-tools", "release-selection"}
                 if extra:
                     groups.add("hub-inventory")
                 self.assertEqual({s.group for s in local}, groups)
@@ -2856,6 +3568,32 @@ esac
         fast, = [s for s in steps if s.group == "conn-server" and not s.deferred]
         self.assertEqual(fast.argv, ["tools/check.sh", "--group", "fast-lint"])
         self.assertTrue(any(s.group == "conn-server-release-tools" and not s.deferred for s in steps))
+
+    def test_the_main_build_and_release_selection_tests_run_in_a_task_check(self):
+        """No other local step runs them, and what the publisher and the Hub's release code agree on is their subject."""
+        for path in (".github/workflows/ci.yml", "tools/main_deploy_ready.py", "tools/test_main_deploy_ready.py",
+                     "tools/ci-plan/github.py", "crates/hub-projects/src/github/release.rs",
+                     "crates/hub-projects/src/github/release/plan.rs"):
+            with self.subTest(path=path):
+                steps, _ = self.cli_steps(path)
+                python, *deployment, rust = [s for s in steps if s.group == "release-selection"]
+                self.assertEqual(len(deployment), path == "tools/main_deploy_ready.py")
+                self.assertEqual((python.deferred, rust.deferred), ("", ""))
+                self.assertEqual(python.argv[-5:], ["-s", "tools", "-p", "test_main_deploy_ready.py", "-v"])
+                self.assertEqual(rust.argv, [*check.orbit_cargo(), "test", "--locked", "-p", "orbit-hub-projects",
+                                             "--lib", "github::release::"])
+        fleet = "crates/agent/src/executor/instance/fleet"
+        source = (check.ROOT / fleet / "runtime.rs").read_text()
+        self.assertIn(f"fn {check.DEPLOYMENT_SELECTION_TEST}()", source)
+        for path in (f"{fleet}/runtime.rs", f"{fleet}/published.rs", f"{fleet}/published_selection.json"):
+            with self.subTest(path=path):
+                self.assertTrue((check.ROOT / path).is_file())
+                steps, _ = self.cli_steps(path)
+                python, deployment = [s for s in steps if s.group == "release-selection"]
+                self.assertEqual((python.deferred, deployment.deferred), ("", ""))
+                self.assertEqual(deployment.argv[-1], check.DEPLOYMENT_SELECTION_TEST)
+        steps, _ = self.cli_steps("tools/ci-plan/surfaces.py", "crates/agent/src/lib.rs")
+        self.assertFalse([s for s in steps if s.group == "release-selection"])
 
     def test_mixed_selector_and_agent_keep_exact_direct_commands_and_inventory(self):
         agent = "crates/agent/src/lib.rs"
@@ -2919,10 +3657,10 @@ esac
             self.assertEqual(step.env["CARGO_INCREMENTAL"], "0")
             self.assertFalse(step.needs)
 
-    def test_an_openapi_diff_defers_hub_api_and_orbit_tests_and_keeps_lint(self):
+    def test_an_openapi_diff_runs_the_hub_api_contract_and_lint_and_defers_orbit_tests(self):
         kept, deferred = self.profiled(*self.DOCUMENT_DIFF)
-        self.assertTrue({("api-contract", self.HUB_API), ("orbit", "test")} <= deferred, deferred)
-        self.assertTrue({("api-contract", "operations against docs/openapi.json"),
+        self.assertIn(("orbit", "test"), deferred)
+        self.assertTrue({("api-contract", self.HUB_API), ("api-contract", "operations against docs/openapi.json"),
                          ("orbit", "fmt"), ("orbit", "clippy")} <= kept, kept)
         # A document-only OpenAPI change selects no Conn Server check to defer.
         self.assertFalse(any(g == "conn-server" for g, _ in kept | deferred))
@@ -2934,10 +3672,16 @@ esac
                          ("conn-server", "musl release build")} <= deferred, deferred)
         self.assertIn(("conn-server", "tools/check.sh --group fast-lint"), kept)
 
-    def test_a_change_to_only_the_deferred_script_still_runs_checks(self):
-        kept, deferred = self.profiled("contracts/check-hub-api.sh")
-        self.assertEqual(deferred, {("api-contract", self.HUB_API)})
-        self.assertIn(("api-contract", "operations against docs/openapi.json"), kept)
+    def test_every_hub_api_input_runs_the_contract(self):
+        api = "conn/apps/server/crates/conn-hub-api"
+        for path in ("contracts/check-hub-api.sh", "docs/openapi.json", "contracts/conn-session.json",
+                     "contracts/hub-inventory/callers.json", f"{api}/src/types.rs", f"{api}/src/held_session.rs",
+                     "conn/crates/conn-orbit/src/profile.rs", "contracts/hub-shared-operations/src/wire.rs"):
+            with self.subTest(path):
+                steps, _ = self.cli_steps(path)
+                step, = [s for s in steps if s.argv == ["contracts/check-hub-api.sh"]]
+                self.assertEqual((step.label, step.deferred, step.needs), (self.HUB_API, "", ""))
+                self.assertFalse(check.static_step(step))
 
     def test_plan_and_run_without_the_flag_are_unchanged(self):
         for paths in (self.DOCUMENT_DIFF, ("conn/apps/server/src/main.rs",)):
@@ -2949,7 +3693,8 @@ esac
         self.assertNotIn("deferred", out)
         self.assertIn(f"    [api-contract] {self.HUB_API}", out)
         out = self.cli("plan", "--task-check", "--paths", *self.DOCUMENT_DIFF)
-        self.assertIn(f"SKIP ({check.DEFERRED_REASON})  [api-contract] {self.HUB_API}", out)
+        self.assertIn(f"    [api-contract] {self.HUB_API}", out)
+        self.assertIn(f"SKIP ({check.DEFERRED_REASON})  [orbit] test", out)
         self.assertIn('"deferred": [', out)
 
     def cli(self, *argv):
@@ -2960,11 +3705,10 @@ esac
         return out.getvalue()
 
     def fake_steps(self):
-        # The deferred programs' folder is `monorepo`, where neither script exists: run without the flag, they
+        # The deferred programs' folder is `monorepo`, where that script does not exist: run without the flag, they
         # are missing tools (setup failures), never the real 30-minute scripts.
         return [
             check.Step("api-contract", "drift", ".", ["true"]),
-            check.Step("api-contract", "script", "monorepo", ["contracts/check-hub-api.sh"]),
             check.Step("conn-server", "rust", ".", ["true"]),
             check.Step("conn-server", "flows", "monorepo", ["tools/check.sh", "--group", "flows"]),
             check.Step("conn-server", "musl", "monorepo", ["cargo", "build-musl-release"], needs="musl-gcc"),
@@ -2988,13 +3732,13 @@ esac
         self.assertEqual({k: document[k] for k in ("status", "exit_code", "failures")},
                          {"status": "passed", "exit_code": 0, "failures": {"check": 0, "setup": 0}})
         self.assertEqual([(r["step"], r["result"], r.get("reason")) for r in document["steps"]], [
-            ("plan", "passed", None), ("drift", "passed", None), ("script", "skipped", check.DEFERRED_REASON), ("rust", "passed", None),
+            ("plan", "passed", None), ("drift", "passed", None), ("rust", "passed", None),
             ("flows", "skipped", check.DEFERRED_REASON), ("musl", "skipped", check.DEFERRED_REASON)])
         self.assertIn(f"SKIP  [conn-server] flows: {check.DEFERRED_REASON}", out)
-        self.assertIn("2 passed, 0 inapplicable (platform or live), 3 deferred to hosted CI, 0 failed", out)
-        # Without the flag the same steps are run as before: here, three missing tools.
+        self.assertIn("2 passed, 0 inapplicable (platform or live), 2 deferred to hosted CI, 0 failed", out)
+        # Without the flag the same steps are run as before: here, two missing tools.
         code, out, document = self.strict_run(self.fake_steps(), task_check=False)
-        self.assertEqual((code, document["failures"]), (2, {"check": 0, "setup": 3}), out)
+        self.assertEqual((code, document["failures"]), (2, {"check": 0, "setup": 2}), out)
         self.assertFalse(any(r["result"] == "skipped" for r in document["steps"]))
 
     def test_a_task_check_run_that_executes_nothing_fails_without_strict(self):
@@ -3042,13 +3786,13 @@ esac
 
     def test_strict_failures_and_the_zero_executed_guard_hold(self):
         failing = check.Step("orbit", "clippy", ".", ["sh", "-c", "exit 3"])
-        code, out, document = self.strict_run([failing, *self.fake_steps()[1:2]])
+        code, out, document = self.strict_run([failing, *self.fake_steps()[2:3]])
         self.assertEqual((code, document["status"]), (1, "check_failure"), out)
         # Only deferred steps: nothing executed, a setup failure, never a pass.
-        code, out, document = self.strict_run([s for s in self.fake_steps() if s.label in ("script", "flows")])
+        code, out, document = self.strict_run([s for s in self.fake_steps() if s.label == "flows"])
         self.assertEqual((code, document["status"]), (2, "setup_failure"), out)
         self.assertEqual([(r["step"], r["result"]) for r in document["steps"]],
-                         [("plan", "passed"), ("script", "skipped"), ("flows", "skipped"), ("executed", "failed")])
+                         [("plan", "passed"), ("flows", "skipped"), ("executed", "failed")])
         self.assertIn("no check step ran", out)
 
     def test_linux_stops_at_first_failure_and_reports_it(self):
@@ -3294,7 +4038,8 @@ exit "$STATUS"
                                   graphs=GRAPHS, workspace=WORKSPACE)
             check.task_check_profile(steps)
             self.assertEqual({(s.group, s.label, s.deferred) for s in steps if s.deferred},
-                             {("api-contract", TaskCheckProfile.HUB_API, check.DEFERRED_REASON),
+                             {("contracts", "fetch (check-shape.sh is offline)", check.DEFERRED_REASON),
+                              ("contracts", "exporter shape proofs (hub-openapi/check-shape.sh)", check.DEFERRED_REASON),
                               ("orbit", "test", check.DEFERRED_REASON),
                               ("orbit", "live NATS tests", check.DEFERRED_REASON),
                               ("contracts", "test", check.DEFERRED_REASON)})

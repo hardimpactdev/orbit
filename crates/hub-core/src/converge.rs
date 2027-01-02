@@ -17,18 +17,21 @@ use std::ops::Deref;
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, TimeDelta, Utc};
+use orbit_proto::firewall::switch::Phase;
 use orbit_proto::firewall::{
     Applied, BootUnitState, FirewallState, PolicyMode, TransportPorts, Unconfirmed,
 };
 use orbit_proto::{
     InstallOutcome, ROLES,
     host_link::DevicesOrder,
+    remote_control::{REMOTE_CONTROL_TERMINAL_PORT, RemoteControlTerminalOrder},
     state::{
         AgentState, BrokerConnectionState, BrokerHealth, DesiredTool, DnsObservation,
         DnsProbeHealth, DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth,
         DnsResolutionObservation, HealthReason, HealthStatus, KernelObservation, KnownRoles,
-        NodeDevices, NodeState, PrivateRouteHealth, TimeObservation, WireGuardHealth,
-        WireGuardInterfaceState, WireGuardObservation, WireGuardPeerHealth,
+        NodeDevices, NodeRemoteControlTerminalStatus, NodeState, PrivateRouteHealth,
+        TimeObservation, WireGuardHealth, WireGuardInterfaceState, WireGuardObservation,
+        WireGuardPeerHealth,
     },
     tool_pins::{DEVICE_TOOLS, DeviceTool},
 };
@@ -117,8 +120,8 @@ impl NodeStates {
     /// keepalive puts return `false` and emit nothing.
     ///
     /// The previous state can be a converge receipt that already held the same content. Reads show a Mac's Screen and
-    /// device platform status from its last report alone ([`Self::reported`]), so a status new to those reports is a
-    /// change too: no event went out for the receipt.
+    /// device platform status, and a node's Terminal, from its last report alone ([`Self::reported`]), so a status new to
+    /// those reports is a change too: no event went out for the receipt.
     ///
     /// A report that a newer converge receipt holds back is kept as the last report only, so nothing else in it is a
     /// change.
@@ -134,7 +137,14 @@ impl NodeStates {
             .reported
             .write()
             .expect("node state write lock is not poisoned");
-        let shown = |state: &NodeState| (state.remote_control, state.devices);
+        let shown = |state: &NodeState| {
+            (
+                state.remote_control,
+                state.devices,
+                state.remote_control_terminal,
+                state.remote_control_terminal_digest.clone(),
+            )
+        };
         // A report has the time its reading began, so one that began before a converge can arrive after the receipt
         // of it. A time further ahead of the Hub's than synchronized clocks differ came
         // from a wrong clock and holds nothing back.
@@ -223,6 +233,17 @@ impl NodeStates {
             .get(node)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Whether `node`'s agent reported, and its last report did not advertise `capability`. False for a node that has not
+    /// reported since the Hub started: nobody knows what that one can do.
+    #[must_use]
+    pub fn reported_without(&self, node: &str, capability: &str) -> bool {
+        self.known_roles
+            .read()
+            .expect("node state read lock is not poisoned")
+            .get(node)
+            .is_some_and(|known| !known.supports(capability))
     }
 
     /// Returns all nodes whose latest state report advertised `capability`, sorted by node name.
@@ -474,6 +495,10 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         devices: Option<NodeDevices>,
         #[serde(skip_serializing_if = "Option::is_none")]
         device_settings: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remote_control_terminal: Option<orbit_proto::state::NodeRemoteControlTerminalStatus>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remote_control_terminal_digest: Option<&'a str>,
         vm_templates: &'a [String],
         #[serde(skip_serializing_if = "<[String]>::is_empty")]
         running_vm_templates: &'a [String],
@@ -495,6 +520,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         tool_names,
         tool_updates,
         tool_updates_checked_at: _,
+        // The Tools it says something of are in `tools`. No view of the node shows the rest.
+        packages: _,
         settings,
         reserved,
         apt_repositories,
@@ -517,9 +544,13 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         vm_observations,
         devices,
         device_settings,
+        remote_control_terminal,
+        remote_control_terminal_digest,
         vm_templates,
         running_vm_templates,
         vm_template_clis,
+        // An observation of its own. No view of the node shows it.
+        database_sizes: _,
         agent,
         boot_id: _,
         seq: _,
@@ -572,6 +603,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         remote_control,
         devices: *devices,
         device_settings: device_settings.as_deref(),
+        remote_control_terminal: *remote_control_terminal,
+        remote_control_terminal_digest: remote_control_terminal_digest.as_deref(),
         vm_observations,
         vm_templates,
         running_vm_templates,
@@ -621,6 +654,47 @@ pub fn mac_devices_pending(
     })
 }
 
+/// The Terminal order `node` should hold now: its login user, its WireGuard address and the addresses of the nodes with a
+/// direct grant to it. Off is always [`RemoteControlTerminalOrder::disabled`]. So is a node that lacks its login user or
+/// IPv4 address, which the settings refuse while the Terminal is on: it serves nobody.
+pub async fn terminal_order(node: &db::Node) -> db::Result<RemoteControlTerminalOrder> {
+    let account = node.login_user.as_deref().zip(node.wireguard_ipv4());
+    let Some((user, address)) = account.filter(|_| node.settings.serves_terminal()) else {
+        return Ok(RemoteControlTerminalOrder::disabled());
+    };
+    let peers = db::access::granted_addresses(node.id).await?;
+    Ok(RemoteControlTerminalOrder::enabled(user, address, peers))
+}
+
+/// Whether a node must still apply its Terminal order `wanted` ([`terminal_order`]): it does not report exactly that
+/// order, and its agent said it carries out `remote_control_terminal.converge`. The status plays no part: a node that
+/// holds the order and reports `not_installed` or `failed` would answer the same again.
+pub fn terminal_pending(
+    wanted: &RemoteControlTerminalOrder,
+    report: Option<&NodeState>,
+    agent: &KnownRoles,
+) -> bool {
+    agent.supports(orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY)
+        && report.and_then(|report| report.remote_control_terminal_digest.as_deref())
+            != Some(wanted.digest().as_str())
+}
+
+/// Where a node with a direct grant connects to the Terminal of a node that should hold `wanted`: only while that node is
+/// online and its last report says that it serves exactly this order.
+pub fn rex_url(
+    wanted: &RemoteControlTerminalOrder,
+    liveness: Liveness,
+    reported: Option<&NodeState>,
+) -> Option<String> {
+    let address = wanted.listen_ip?;
+    let serves = liveness.is_online()
+        && reported.is_some_and(|report| {
+            report.remote_control_terminal == Some(NodeRemoteControlTerminalStatus::Ready)
+                && report.remote_control_terminal_digest.as_deref() == Some(&wanted.digest())
+        });
+    serves.then(|| format!("http://{address}:{REMOTE_CONTROL_TERMINAL_PORT}"))
+}
+
 /// The installed version of `tool` when it is the wanted one. The report decides when it covers the manager, unless the
 /// Tool record changed after it: an install's receipt is newer than the last report.
 pub fn device_tool_version(
@@ -660,19 +734,45 @@ pub fn hub_key_pending(key: &str, agent: Option<&AgentState>, known: &KnownRoles
         && agent.is_some_and(|agent| agent.hub_public_key.as_deref() != Some(key))
 }
 
-/// Whether the Mac `node` needs a converge: to pin the Hub's key `hub_key` ([`hub_key_pending`]), which every Mac does, for
+/// Whether an agent that keeps the Hub's HTTP origin ([`orbit_proto::HUB_URL_CAPABILITY`]) reports in `agent` another one
+/// than `url`, or none. A Hub without a configured origin asks nobody, and as for the key ([`hub_key_pending`]) neither an
+/// agent that cannot keep it nor one that is not online gets an order for it.
+pub fn hub_url_pending(url: Option<&str>, agent: Option<&AgentState>, known: &KnownRoles) -> bool {
+    known.supports(orbit_proto::HUB_URL_CAPABILITY)
+        && url.is_some()
+        && agent.is_some_and(|agent| agent.hub_url.as_deref() != url)
+}
+
+/// What every node keeps of its Hub, as the orders that configure it carry it ([`crate::bulk::configure_order`]).
+#[derive(Debug, Clone, Copy)]
+pub struct HubFacts<'a> {
+    /// The Hub's public key ([`db::hub_key`]).
+    pub key: &'a str,
+    /// The Hub's HTTP origin ([`crate::AppState::hub_url`]).
+    pub url: Option<&'a str>,
+}
+
+impl HubFacts<'_> {
+    /// Whether `agent` has yet to report one of them ([`hub_key_pending`], [`hub_url_pending`]).
+    #[must_use]
+    pub fn pending(self, agent: Option<&AgentState>, known: &KnownRoles) -> bool {
+        hub_key_pending(self.key, agent, known) || hub_url_pending(self.url, agent, known)
+    }
+}
+
+/// Whether the Mac `node` needs a converge: to keep what it lacks of `hub` ([`HubFacts::pending`]), which every Mac does, for
 /// its host settings, or for the Tools its devices run on. A Tool that is installed but not recorded as wanted
 /// ([`device_tool_recorded`]) needs one too, which adopts it without an install.
 pub fn mac_pending(
     node: &db::Node,
-    hub_key: &str,
+    hub: HubFacts<'_>,
     devices: Option<&DevicesOrder>,
     records: &[db::tools::Tool],
     report: Option<&NodeState>,
     agent: Option<&AgentState>,
     known: &KnownRoles,
 ) -> bool {
-    hub_key_pending(hub_key, agent, known)
+    hub.pending(agent, known)
         || mac_screen_pending(node, report)
         || mac_devices_pending(devices, report, known)
         || (node.settings.offers_devices()
@@ -1160,6 +1260,9 @@ pub struct Desired {
     /// The Hub's public key the node should have pinned ([`db::hub_key`]), when planning a converge. `None` compares
     /// nothing, and neither does an agent that pins none ([`orbit_proto::HUB_KEY_PIN_CAPABILITY`]).
     pub hub_key: Option<String>,
+    /// The Hub's HTTP origin the node should keep ([`crate::AppState::hub_url`]), when planning a converge. `None` compares
+    /// nothing, and neither does an agent that keeps none ([`orbit_proto::HUB_URL_CAPABILITY`]).
+    pub hub_url: Option<String>,
     /// Hub transport configuration, when planning a converge.
     pub transport_ports: Option<TransportPorts>,
     /// The last firewall snapshot the Hub numbered for the node ([`crate::firewall::snapshot`]), which it should report.
@@ -1186,6 +1289,7 @@ impl Default for Desired {
             provider_clis: None,
             fleet_root_ca: None,
             hub_key: None,
+            hub_url: None,
             transport_ports: None,
             firewall: None,
             firewall_stale: false,
@@ -1464,6 +1568,7 @@ pub fn desired(
         provider_clis: provider_clis.cloned(),
         fleet_root_ca: fleet_root_ca.map(str::to_owned),
         hub_key: None,
+        hub_url: None,
         transport_ports: None,
         firewall: node.firewall.wanted,
         firewall_stale: node.firewall.stale,
@@ -1589,7 +1694,7 @@ fn compare_items(
         });
     }
     if let Some(firewall) = observed.and_then(|state| state.firewall.as_ref()) {
-        let snapshot = snapshot_drift(firewall.applied, desired, takes_snapshots);
+        let snapshot = snapshot_drift(firewall.applied, &desired.wanted(), takes_snapshots);
         out.push(firewall_item(firewall, ports, snapshot));
     }
     if let Some(disabled) = observed.and_then(|state| state.apt_auto_upgrades_disabled) {
@@ -1667,52 +1772,89 @@ fn transport_ports_mismatch(firewall: &FirewallState, ports: TransportPorts) -> 
         .is_some_and(|reported| ports.held_as(reported))
 }
 
-/// How the snapshot a node `applied` differs from the desired one. An agent that takes none, and was never sent any, is
+/// The snapshot a node should hold, as its row has it.
+pub(crate) struct Wanted {
+    pub applied: Option<Applied>,
+    pub stale: bool,
+    pub conflict: bool,
+}
+
+impl Desired {
+    fn wanted(&self) -> Wanted {
+        Wanted {
+            applied: self.firewall,
+            stale: self.firewall_stale,
+            conflict: self.firewall_conflict,
+        }
+    }
+}
+
+/// How the snapshot a node `applied` differs from the `wanted` one. An agent that takes none, and was never sent any, is
 /// compared by its table and ports alone.
-fn snapshot_drift(
+pub(crate) fn snapshot_drift(
     applied: Option<Applied>,
-    desired: &Desired,
+    wanted: &Wanted,
     takes_snapshots: bool,
 ) -> Option<&'static str> {
     use crate::firewall::snapshot::{REVISION_CONFLICT, REVISION_MISMATCH};
 
-    let wanted = desired.firewall;
-    if desired.firewall_conflict || applied.is_some_and(|held| held.conflicts_with(wanted)) {
+    let last = wanted.applied;
+    if wanted.conflict || applied.is_some_and(|held| held.conflicts_with(last)) {
         return Some(REVISION_CONFLICT);
     }
-    let settled = wanted.is_some() && applied == wanted && !desired.firewall_stale;
-    (!settled && (takes_snapshots || wanted.is_some())).then_some(REVISION_MISMATCH)
+    let settled = last.is_some() && applied == last && !wanted.stale;
+    (!settled && (takes_snapshots || last.is_some())).then_some(REVISION_MISMATCH)
 }
 
-fn firewall_item(
+/// The node could not bring `ufw` back after a retirement that was not kept, so Orbit's own table stays loaded.
+const UFW_RESTORE_FAILED: &str = "firewall.ufw_restore_failed";
+
+/// What is wrong with the firewall a node reported, beside its `snapshot`.
+pub(crate) struct FirewallDrift {
+    pub codes: Vec<&'static str>,
+    /// The report leaves out whether anything is.
+    pub unverifiable: bool,
+}
+
+pub(crate) fn firewall_drift(
     firewall: &FirewallState,
     ports: Option<TransportPorts>,
-    snapshot: Option<&str>,
-) -> Item {
+    snapshot: Option<&'static str>,
+) -> FirewallDrift {
     let mut drift = Vec::new();
     if firewall
         .detected_mode
         .is_some_and(|mode| mode != firewall.mode)
     {
-        drift.push("firewall.mode_mismatch".into());
+        drift.push("firewall.mode_mismatch");
     }
     // While a changed table waits for this Hub, the loaded one is not the confirmed one on purpose.
     if firewall.in_sync == Some(false) && firewall.unconfirmed != Some(Unconfirmed::Waiting) {
-        drift.push("firewall.table_drifted".into());
+        drift.push("firewall.table_drifted");
     }
     if firewall.unconfirmed.is_some() {
-        drift.push("firewall.unconfirmed".into());
+        drift.push("firewall.unconfirmed");
     }
     if firewall.emergency_open.is_some() {
-        drift.push("firewall.emergency_open".into());
+        drift.push("firewall.emergency_open");
     }
     if firewall.revoking {
-        drift.push("firewall.revoking".into());
+        drift.push("firewall.revoking");
+    }
+    // The node retired `ufw` without an end, and cannot tell that `ufw` protects it again. It tries that by itself.
+    if firewall.retirement.as_ref().is_some_and(|told| {
+        told.phase == Phase::Pending
+            && told
+                .failure
+                .as_ref()
+                .is_some_and(|f| f.code == UFW_RESTORE_FAILED)
+    }) {
+        drift.push(UFW_RESTORE_FAILED);
     }
     if ports.is_some_and(|ports| transport_ports_mismatch(firewall, ports)) {
-        drift.push("firewall.transport_ports_mismatch".into());
+        drift.push("firewall.transport_ports_mismatch");
     }
-    drift.extend(snapshot.map(str::to_owned));
+    drift.extend(snapshot);
     let mut boot_unknown = false;
     // `ufw` decides on a shared host, which has no such unit. No converge is due for one that lacks it: its agent
     // installs it by itself.
@@ -1720,22 +1862,37 @@ fn firewall_item(
         let boot = firewall.boot.as_ref();
         match boot.map_or(BootUnitState::Missing, |unit| unit.state) {
             BootUnitState::Enabled => {}
-            BootUnitState::Disabled => drift.push("firewall.boot_unit_disabled".into()),
-            BootUnitState::Missing => drift.push("firewall.boot_unit_missing".into()),
+            BootUnitState::Disabled => drift.push("firewall.boot_unit_disabled"),
+            BootUnitState::Missing => drift.push("firewall.boot_unit_missing"),
             BootUnitState::Unknown => boot_unknown = true,
         }
         if boot.is_some_and(|unit| unit.failure.is_some()) {
-            drift.push("firewall.boot_unit_failed".into());
+            drift.push("firewall.boot_unit_failed");
         }
     }
     let unverifiable = drift.is_empty()
         && (firewall.detected_mode.is_none() || firewall.in_sync.is_none() || boot_unknown);
     if firewall.detected_mode.is_none() {
-        drift.push("firewall.mode_unknown".into());
+        drift.push("firewall.mode_unknown");
     }
     if boot_unknown {
-        drift.push("firewall.boot_unit_unknown".into());
+        drift.push("firewall.boot_unit_unknown");
     }
+    FirewallDrift {
+        codes: drift,
+        unverifiable,
+    }
+}
+
+fn firewall_item(
+    firewall: &FirewallState,
+    ports: Option<TransportPorts>,
+    snapshot: Option<&'static str>,
+) -> Item {
+    let FirewallDrift {
+        codes,
+        unverifiable,
+    } = firewall_drift(firewall, ports, snapshot);
     Item {
         family: "firewall",
         resource: "host".to_owned(),
@@ -1745,9 +1902,9 @@ fn firewall_item(
             .as_str()
             .into(),
         observed: Some(firewall.mode.as_str().into()),
-        matches: drift.is_empty() && !unverifiable,
+        matches: codes.is_empty() && !unverifiable,
         unverifiable,
-        drift,
+        drift: codes.into_iter().map(str::to_owned).collect(),
     }
 }
 
@@ -1796,6 +1953,9 @@ pub struct Plan {
     /// Whether the node has yet to pin the Hub's public key, which every `node.converge` order carries.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hub_key: bool,
+    /// Whether the node has yet to keep the Hub's HTTP origin, which every `node.converge` order to it carries.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hub_url: bool,
     /// Items that match and get no work (`role:<name>`, `tool:<manager>/<package>`).
     pub unchanged: Vec<String>,
     /// Owned Tools already at an accepted version, to settle from the observation.
@@ -1846,6 +2006,7 @@ impl Plan {
             || self.unattended_apt
             || self.fleet_root_ca.is_some()
             || self.hub_key
+            || self.hub_url
     }
 }
 
@@ -1866,6 +2027,7 @@ pub fn plan(
         .hub_key
         .as_deref()
         .is_some_and(|key| hub_key_pending(key, agent, &desired.agent_roles));
+    let hub_url = hub_url_pending(desired.hub_url.as_deref(), agent, &desired.agent_roles);
     let reported = observed;
     let observed = observed.filter(|_| !full);
     let agent = agent.filter(|_| !full);
@@ -1877,7 +2039,7 @@ pub fn plan(
                     || (desired
                         .agent_roles
                         .supports(orbit_proto::FIREWALL_SNAPSHOT_CAPABILITY)
-                        && snapshot_drift(firewall.applied, desired, true).is_some())
+                        && snapshot_drift(firewall.applied, &desired.wanted(), true).is_some())
                     || firewall.detected_mode.is_none()
                     || firewall.needs_reconcile()
             })
@@ -1900,6 +2062,7 @@ pub fn plan(
         unattended_apt: observed.is_some_and(|s| s.apt_auto_upgrades_disabled == Some(false)),
         fleet_root_ca,
         hub_key,
+        hub_url,
         firewall,
         ..Plan::default()
     };
@@ -2124,6 +2287,7 @@ mod tests {
                 healthy: true,
                 outcome,
             }),
+            problem: None,
             provider_cli_pending: false,
             install: ConnServerInstall::Current,
             active: Some("new".into()),
@@ -2203,6 +2367,7 @@ mod tests {
         for pending in [false, true, false] {
             state.conn_server_observation = Some(orbit_proto::conn_server::ConnServerObservation {
                 host: None,
+                problem: None,
                 provider_cli_pending: pending,
                 install: orbit_proto::conn_server::ConnServerInstall::Missing,
                 active: None,
@@ -2232,7 +2397,10 @@ mod tests {
             vm_observations: Default::default(),
             devices: None,
             device_settings: None,
+            remote_control_terminal: None,
+            remote_control_terminal_digest: None,
             vm_templates: Vec::new(),
+            database_sizes: None,
             running_vm_templates: Vec::new(),
             vm_template_clis: None,
             lan_addresses: Vec::new(),
@@ -2244,6 +2412,7 @@ mod tests {
             tool_names: BTreeMap::new(),
             tool_updates: BTreeMap::new(),
             tool_updates_checked_at: None,
+            packages: Default::default(),
             roles: BTreeMap::from([
                 ("websocket".into(), role(true)),
                 ("database".into(), role(false)),
@@ -2367,6 +2536,9 @@ mod tests {
             revoking: false,
             ssh_ports: None,
             boot: Some(BootUnitState::Enabled.into()),
+            access: None,
+            switch: None,
+            retirement: None,
             wireguard_listen_port: None,
             applied: None,
         };
@@ -2408,6 +2580,9 @@ mod tests {
             revoking: false,
             ssh_ports: None,
             boot: Some(BootUnitState::Enabled.into()),
+            access: None,
+            switch: None,
+            retirement: None,
             wireguard_listen_port: None,
             applied: None,
         };
@@ -2440,6 +2615,31 @@ mod tests {
             ..healthy.clone()
         };
         assert_eq!(shown(revoking), ["firewall.revoking"]);
+        // Only `ufw` that does not come back needs somebody. A retirement on its way, or one that ended, is no drift.
+        let retiring = |phase, code: Option<&str>| FirewallState {
+            retirement: Some(orbit_proto::firewall::switch::Retirement {
+                order: "ufw-retire-1".into(),
+                candidate: Applied {
+                    revision: 5,
+                    digest: "ab".repeat(32).parse().unwrap(),
+                },
+                phase,
+                failure: code.map(|code| orbit_proto::firewall::switch::Failure {
+                    code: code.into(),
+                    reason: "synthetic".into(),
+                }),
+            }),
+            ..healthy.clone()
+        };
+        let stuck = retiring(Phase::Pending, Some(UFW_RESTORE_FAILED));
+        assert_eq!(shown(stuck), ["firewall.ufw_restore_failed"]);
+        for quiet in [
+            retiring(Phase::Pending, None),
+            retiring(Phase::Confirmed, None),
+            retiring(Phase::Reverted, Some(UFW_RESTORE_FAILED)),
+        ] {
+            assert!(firewall_item(&quiet, None, None).matches, "{quiet:?}");
+        }
         // A converge tries an unconfirmed table again. Only its time or the console ends an opening.
         assert!(!open.needs_reconcile());
     }
@@ -2553,6 +2753,9 @@ mod tests {
                 revoking: false,
                 ssh_ports: None,
                 boot: Some(BootUnitState::Enabled.into()),
+                access: None,
+                switch: None,
+                retirement: None,
                 wireguard_listen_port: None,
                 applied,
             });
@@ -2641,6 +2844,9 @@ mod tests {
                 revoking: false,
                 ssh_ports: None,
                 boot: Some(BootUnitState::Enabled.into()),
+                access: None,
+                switch: None,
+                retirement: None,
                 wireguard_listen_port: None,
                 applied: None,
             });
@@ -2682,6 +2888,46 @@ mod tests {
         }
         // Nothing is known of an agent that is not online.
         assert!(plan(&desired, Some(&state), None, false).is_empty());
+    }
+
+    #[test]
+    fn a_hub_url_plans_work_only_for_an_agent_that_takes_it_until_it_reports_it() {
+        const URL: &str = "https://hub.example.com:8443";
+        let mut desired = Desired {
+            hub_url: Some(URL.into()),
+            ..Default::default()
+        };
+        let mut state = observed();
+        state.roles.clear();
+        let mut agent = crate::presence::test_agent_state("seal".into());
+        desired.agent_roles.capabilities = orbit_proto::CAPABILITIES
+            .iter()
+            .map(|&c| c.to_owned())
+            .collect();
+        for full in [false, true] {
+            let work = plan(&desired, Some(&state), Some(&agent), full);
+            assert!(!work.hub_url && !work.has_node_work(), "{work:?}");
+        }
+
+        desired.agent_roles.capabilities = vec![orbit_proto::HUB_URL_CAPABILITY.into()];
+        for (kept, due) in [
+            (None, true),
+            (Some("https://hub.example.com"), true),
+            (Some(URL), false),
+        ] {
+            agent.hub_url = kept.map(str::to_owned);
+            let work = plan(&desired, Some(&state), Some(&agent), false);
+            assert_eq!(
+                (work.hub_url, work.has_node_work(), work.is_empty()),
+                (due, due, !due)
+            );
+            assert!(work.roles.is_empty() && work.tools.is_empty() && !work.hub_key);
+        }
+        agent.hub_url = None;
+        assert!(plan(&desired, Some(&state), None, false).is_empty());
+        // A Hub that is told no origin asks for none.
+        desired.hub_url = None;
+        assert!(plan(&desired, Some(&state), Some(&agent), false).is_empty());
     }
 
     #[test]
@@ -3058,6 +3304,9 @@ mod tests {
             revoking: false,
             ssh_ports: None,
             boot: Some(BootUnitState::Enabled.into()),
+            access: None,
+            switch: None,
+            retirement: None,
             wireguard_listen_port: None,
             applied: None,
         });
@@ -3217,6 +3466,159 @@ mod tests {
         );
     }
 
+    /// Only direct grants count: Hub authority admits nobody, and a node reaches its own Terminal with a grant to itself.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn terminal_order_holds_the_login_user_the_address_and_the_direct_grants(
+        _app: laravel::Application,
+    ) {
+        use crate::testing::SERVING_NODE;
+        crate::testing::record_serving().await;
+        let now = Utc::now();
+        for (name, ip) in [
+            ("beast", "10.44.0.20"),
+            ("phone", "10.44.0.30"),
+            ("laptop", "10.44.0.9"),
+            ("admin", "10.44.0.41"),
+        ] {
+            db::access::insert_operator_node(name, ip, "linux", now)
+                .await
+                .unwrap();
+        }
+        for (consumer, serving) in [
+            ("phone", "beast"),
+            ("laptop", "beast"),
+            ("admin", SERVING_NODE),
+            ("beast", "phone"),
+        ] {
+            db::access::add_grant(consumer, serving, now).await.unwrap();
+        }
+        let order = async |change: &dyn Fn(&mut db::Node)| {
+            let mut node = db::get_node("beast").await.unwrap().unwrap();
+            node.login_user = Some("nick".into());
+            node.settings.remote_control_terminal = Some(true);
+            change(&mut node);
+            terminal_order(&node).await.unwrap()
+        };
+        let peers = |last: &[u8]| {
+            let ip = |last: &u8| Ipv4Addr::new(10, 44, 0, *last);
+            RemoteControlTerminalOrder::enabled(
+                "nick",
+                Ipv4Addr::new(10, 44, 0, 20),
+                last.iter().map(ip),
+            )
+        };
+        let on = order(&|_| {}).await;
+        assert_eq!(on, peers(&[9, 30]));
+        assert_eq!(on.validate(), Ok(()));
+        db::access::add_grant("beast", "beast", now).await.unwrap();
+        assert_eq!(order(&|_| {}).await, peers(&[9, 20, 30]));
+
+        // Off needs neither account nor address, and one without them serves nobody.
+        type Change<'a> = &'a dyn Fn(&mut db::Node);
+        let changes: [Change<'_>; 5] = [
+            &|n| n.settings.remote_control_terminal = Some(false),
+            &|n| {
+                n.settings.remote_control_terminal = None;
+                (n.login_user, n.wireguard_ip) = (None, None);
+            },
+            &|n| n.login_user = None,
+            &|n| n.wireguard_ip = None,
+            &|n| n.wireguard_ip = Some("fd00::7".into()),
+        ];
+        for change in changes {
+            assert_eq!(order(change).await, RemoteControlTerminalOrder::disabled());
+        }
+    }
+
+    #[test]
+    fn terminal_is_pending_only_for_an_able_agent_with_another_digest() {
+        use NodeRemoteControlTerminalStatus as Status;
+        let able = KnownRoles {
+            capabilities: vec![orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY.into()],
+            ..KnownRoles::default()
+        };
+        let wanted = RemoteControlTerminalOrder::enabled("nick", Ipv4Addr::new(10, 44, 0, 2), []);
+        let mut report = observed();
+        for off in [None, Some(&report)] {
+            assert!(terminal_pending(&wanted, off, &able), "no digest");
+            let disabled = RemoteControlTerminalOrder::disabled();
+            assert!(terminal_pending(&disabled, off, &able));
+            assert!(!terminal_pending(&wanted, off, &KnownRoles::default()));
+        }
+        for status in [Status::Ready, Status::NotInstalled, Status::Failed] {
+            report.remote_control_terminal = Some(status);
+            report.remote_control_terminal_digest = Some(wanted.digest());
+            assert!(!terminal_pending(&wanted, Some(&report), &able));
+            report.remote_control_terminal_digest =
+                Some(RemoteControlTerminalOrder::disabled().digest());
+            assert!(terminal_pending(&wanted, Some(&report), &able));
+        }
+    }
+
+    #[test]
+    fn terminal_url_needs_an_online_ready_node_with_the_wanted_digest() {
+        use NodeRemoteControlTerminalStatus as Status;
+        let wanted = RemoteControlTerminalOrder::enabled("nick", Ipv4Addr::new(10, 44, 0, 2), []);
+        let report = |status, digest| {
+            let mut report = observed();
+            report.remote_control_terminal = status;
+            report.remote_control_terminal_digest = digest;
+            report
+        };
+        let ready = report(Some(Status::Ready), Some(wanted.digest()));
+        assert_eq!(
+            rex_url(&wanted, Liveness::Online, Some(&ready)).as_deref(),
+            Some("http://10.44.0.2:7297")
+        );
+        for away in [
+            Liveness::Agentless,
+            Liveness::NotSeen,
+            Liveness::Offline { since: None },
+        ] {
+            assert_eq!(rex_url(&wanted, away, Some(&ready)), None);
+        }
+        assert_eq!(rex_url(&wanted, Liveness::Online, None), None);
+        for status in [
+            None,
+            Some(Status::Off),
+            Some(Status::Starting),
+            Some(Status::NotInstalled),
+            Some(Status::Failed),
+        ] {
+            let report = report(status, Some(wanted.digest()));
+            assert_eq!(rex_url(&wanted, Liveness::Online, Some(&report)), None);
+        }
+        let off = RemoteControlTerminalOrder::disabled();
+        for digest in [None, Some(off.digest())] {
+            let report = report(Some(Status::Ready), digest);
+            assert_eq!(rex_url(&wanted, Liveness::Online, Some(&report)), None);
+        }
+        let stopped = report(Some(Status::Ready), Some(off.digest()));
+        assert_eq!(rex_url(&off, Liveness::Online, Some(&stopped)), None);
+    }
+
+    /// Readers see the Terminal of the last report alone, so the report after a receipt that said the same tells them.
+    #[test]
+    fn terminal_status_a_receipt_saw_first_still_emits_with_its_report() {
+        let states = NodeStates::default();
+        let start = Utc::now() - TimeDelta::minutes(1);
+        let at = |seconds: i64| start + TimeDelta::seconds(seconds);
+        let mut report = observed();
+        report.observed_at = at(0);
+        assert!(states.record(report.clone(), at(0)));
+        for (seconds, digest) in [(10, "one"), (20, "two")] {
+            report.remote_control_terminal = Some(NodeRemoteControlTerminalStatus::Ready);
+            report.remote_control_terminal_digest = Some(digest.into());
+            report.observed_at = at(seconds);
+            states.record_receipt(report.clone(), at(seconds));
+            for (later, changed) in [(1, true), (2, false)] {
+                report.observed_at = at(seconds + later);
+                report.seq += 1;
+                assert_eq!(states.record(report.clone(), at(seconds + later)), changed);
+            }
+        }
+    }
+
     /// An agent that carries out `devices.converge`.
     fn device_agent() -> KnownRoles {
         KnownRoles {
@@ -3307,6 +3709,8 @@ mod tests {
             status: "installed".into(),
             installed_version: Some(tool.version.unwrap_or("25.2.1").into()),
             previous_version: None,
+            managed: true,
+            observation: None,
             installed_at: None,
             delivery_attempts: 0,
             available_version: None,
@@ -3333,9 +3737,13 @@ mod tests {
     ) -> bool {
         let mut agent = crate::presence::test_agent_state("seal".into());
         agent.hub_public_key = Some("KEY".into());
+        let hub = HubFacts {
+            key: "KEY",
+            url: None,
+        };
         mac_pending(
             node,
-            "KEY",
+            hub,
             devices,
             records,
             Some(report),
@@ -3356,7 +3764,11 @@ mod tests {
         let report = observed();
         let mut agent = crate::presence::test_agent_state("seal".into());
         let pending = |agent: Option<&AgentState>, known: &KnownRoles| {
-            mac_pending(&bare, &key, None, &[], Some(&report), agent, known)
+            let hub = HubFacts {
+                key: &key,
+                url: None,
+            };
+            mac_pending(&bare, hub, None, &[], Some(&report), agent, known)
         };
         let former = KnownRoles {
             capabilities: vec![orbit_proto::PRESENT_NAMES_CAPABILITY.into()],
@@ -3640,6 +4052,7 @@ mod tests {
         let older_release = "2".repeat(64);
         let with_instance = |install, active: &str, state, target: &str| ConnServerObservation {
             host: None,
+            problem: None,
             provider_cli_pending: false,
             install,
             active: Some(active.to_owned()),
@@ -3717,6 +4130,7 @@ mod tests {
         let host = |install, active: Option<&str>, instances: &[(I, Option<&str>)]| {
             Some(ConnServerObservation {
                 host: None,
+                problem: None,
                 provider_cli_pending: false,
                 install,
                 active: active.map(str::to_owned),
@@ -3842,6 +4256,7 @@ mod tests {
             wireguard_ip: None,
             lan_ip: None,
             dns_server_override: None,
+            login_user: None,
             agent: true,
             settings: Default::default(),
             offline_since: None,

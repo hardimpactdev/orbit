@@ -309,6 +309,7 @@ impl Run {
                 root,
                 minor,
                 version,
+                arch,
                 archive,
             } => {
                 let changed = super::runtime::install_release(
@@ -316,12 +317,15 @@ impl Run {
                     Path::new(root),
                     minor,
                     version,
-                    archive,
+                    *arch,
+                    archive.as_ref(),
                     &orbit_host::NodeSystem::new(),
                 )?;
                 // A change marks the paths it names.
                 self.mark(root, changed);
-                self.mark(&archive.dest, changed);
+                if let Some(archive) = archive {
+                    self.mark(&archive.dest, changed);
+                }
                 Ok(changed)
             }
             Step::RuntimeTool(tool) => {

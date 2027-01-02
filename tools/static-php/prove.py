@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Prove one unpacked static PHP build on the CI runner. See docs/tech-stack.mdx (Static PHP build).
 
-  tools/static-php/prove.py build --bin DIR --config DIR  # glibc-only linkage, and the CLI-only extensions in the CLI only
+  tools/static-php/prove.py build --bin DIR --config DIR [--platform PLATFORM]  # ELF arch, glibc-only linkage, and CLI-only extensions in CLI only
 
 `build` reads the CLI-only extensions from the archive's build.json. It fails unless php, frankenphp and each CLI-only extension
-need only glibc, no newer than Ubuntu 26.04's. It then writes the CLI-only php-cli.ini that a container has into the config folder DIR,
-and fails unless `php -m` with it lists each CLI-only extension and a page that `frankenphp php-server` serves with it loads none.
+match the target Linux architecture and need only glibc, no newer than Ubuntu 26.04's. It then writes the CLI-only php-cli.ini
+that a container has into the config folder DIR, and fails unless `php -m` with it lists each CLI-only extension and a page that
+`frankenphp php-server` serves with it loads none.
 
 A manual run from main runs main's copy of this file, not the built branch's, so a branch's change to its own proof is never
 what proves it. Only a reviewed ref may run, because the ref's code runs in the same job. This file reads only the unpacked archive
@@ -29,9 +30,23 @@ import urllib.error
 import urllib.request
 
 # The shared libraries of glibc itself, the only ones a binary or a CLI-only extension may need: the containers have nothing else.
-GLIBC_LIBRARIES = {'libc.so.6', 'libm.so.6', 'libpthread.so.0', 'libdl.so.2', 'librt.so.1', 'libresolv.so.2', 'libutil.so.1',
-                   'ld-linux-x86-64.so.2'}
-LOADER = '/lib64/ld-linux-x86-64.so.2'
+COMMON_GLIBC_LIBRARIES = {'libc.so.6', 'libm.so.6', 'libpthread.so.0', 'libdl.so.2', 'librt.so.1', 'libresolv.so.2', 'libutil.so.1'}
+PLATFORMS = {
+    'linux-x86_64': {
+        'machine': 'Advanced Micro Devices X86-64',
+        'loader': '/lib64/ld-linux-x86-64.so.2',
+        'libraries': COMMON_GLIBC_LIBRARIES | {'ld-linux-x86-64.so.2'},
+    },
+    'linux-aarch64': {
+        'machine': 'AArch64',
+        'loader': '/lib/ld-linux-aarch64.so.1',
+        'libraries': COMMON_GLIBC_LIBRARIES | {'ld-linux-aarch64.so.1'},
+    },
+}
+HOST_PLATFORMS = {'x86_64': 'linux-x86_64', 'aarch64': 'linux-aarch64', 'arm64': 'linux-aarch64'}
+# Keep the x86_64 constants for callers that inspect them directly.
+GLIBC_LIBRARIES = PLATFORMS['linux-x86_64']['libraries']
+LOADER = PLATFORMS['linux-x86_64']['loader']
 # Ubuntu 26.04's glibc, which the containers run. It is pinned, not read from the runner with `ldd --version`: the limit is the
 # containers' glibc, and a runner image with a newer glibc must not raise it.
 GLIBC_CEILING = (2, 43)
@@ -44,14 +59,35 @@ class ProofError(Exception):
     pass
 
 
-def linkage_problems(name, readelf):
-    """Every way one file needs more than glibc no newer than Ubuntu 26.04's, read from
-    `readelf --wide --program-headers --dynamic --version-info`. A static-pie file has no interpreter and needs nothing."""
+def default_platform():
+    """The Linux platform matching the current runner."""
+    machine = os.uname().machine
+    if machine not in HOST_PLATFORMS:
+        raise ProofError(f'Unsupported host architecture {machine!r}; pass --platform explicitly.')
+    return HOST_PLATFORMS[machine]
+
+
+def platform_spec(platform):
+    if platform not in PLATFORMS:
+        supported = ', '.join(sorted(PLATFORMS))
+        raise ProofError(f'Unsupported platform {platform!r}; expected one of: {supported}.')
+    return PLATFORMS[platform]
+
+
+def linkage_problems(name, readelf, platform='linux-x86_64'):
+    """Every way one file mismatches `platform` or needs more than glibc no newer than Ubuntu 26.04's, read from
+    `readelf --wide --file-header --program-headers --dynamic --version-info`. A static-pie file has no interpreter and needs nothing."""
+    spec = platform_spec(platform)
     found = []
+    machine = re.search(r'^\s*Machine:\s+(.+?)\s*$', readelf, re.MULTILINE)
+    if not machine:
+        found.append(f'{name} reports no ELF machine header.')
+    elif machine.group(1).strip() != spec['machine']:
+        found.append(f'{name} is for ELF machine {machine.group(1).strip()}, not {spec["machine"]}.')
     interpreter = re.search(r'\[Requesting program interpreter: (.+?)\]', readelf)
-    if interpreter and interpreter.group(1) != LOADER:
-        found.append(f'{name} asks for the program interpreter {interpreter.group(1)}, not {LOADER}.')
-    other = sorted(set(re.findall(r'\(NEEDED\)\s+Shared library: \[(.+?)\]', readelf)) - GLIBC_LIBRARIES)
+    if interpreter and interpreter.group(1) != spec['loader']:
+        found.append(f'{name} asks for the program interpreter {interpreter.group(1)}, not {spec["loader"]}.')
+    other = sorted(set(re.findall(r'\(NEEDED\)\s+Shared library: \[(.+?)\]', readelf)) - spec['libraries'])
     if other:
         found.append(f'{name} needs {", ".join(other)}; only glibc may stay shared.')
     versions = [tuple(int(part) for part in version.split('.')) for version in re.findall(r'\bGLIBC_(\d+(?:\.\d+)+)\b', readelf)]
@@ -62,7 +98,7 @@ def linkage_problems(name, readelf):
 
 
 def readelf(path):
-    return subprocess.run(['readelf', '--wide', '--program-headers', '--dynamic', '--version-info', str(path)], check=True,
+    return subprocess.run(['readelf', '--wide', '--file-header', '--program-headers', '--dynamic', '--version-info', str(path)], check=True,
                           capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout
 
 
@@ -129,18 +165,24 @@ def serve(frankenphp, env, cli_extensions):
     return answer
 
 
-def prove(folder, config):
+def prove(folder, config, platform=None):
     """The CI proof of one unpacked build, whose `bin` folder is `folder`."""
+    platform = platform or default_platform()
+    platform_spec(platform)
     folder = folder.resolve()
-    cli_extensions = json.loads((folder.parent / 'build.json').read_text()).get('cli_extensions')
+    manifest = json.loads((folder.parent / 'build.json').read_text())
+    recorded_platform = manifest.get('platform')
+    if recorded_platform is not None and recorded_platform != platform:
+        raise ProofError(f'build.json names platform {recorded_platform!r}, expected {platform!r}.')
+    cli_extensions = manifest.get('cli_extensions')
     if not isinstance(cli_extensions, list):
         raise ProofError('build.json names no cli_extensions list: the archive is not a glibc build with CLI-only extensions.')
     modules = folder.parent / 'modules'
     files = [folder / 'php', folder / 'frankenphp', *(modules / f'{name}.so' for name in cli_extensions)]
-    problems = [problem for path in files for problem in linkage_problems(path.relative_to(folder.parent), readelf(path))]
+    problems = [problem for path in files for problem in linkage_problems(path.relative_to(folder.parent), readelf(path), platform)]
     if problems:
         raise ProofError('The static PHP build needs more than glibc:\n  ' + '\n  '.join(problems))
-    print('php, frankenphp and the CLI-only extensions need only glibc, no newer than Ubuntu 26.04\'s.')
+    print(f'php, frankenphp and the CLI-only extensions match {platform} and need only glibc, no newer than Ubuntu 26.04\'s.')
 
     # As in a container, the config folder holds php-cli.ini. The CLI reads it (SAPI name cli); the FrankenPHP server
     # (SAPI name frankenphp) never does.
@@ -162,9 +204,10 @@ def main():
     build_command = commands.add_parser('build')
     build_command.add_argument('--bin', required=True, type=Path)
     build_command.add_argument('--config', required=True, type=Path)
+    build_command.add_argument('--platform', choices=sorted(PLATFORMS))
     args = parser.parse_args()
     try:
-        prove(args.bin, args.config)
+        prove(args.bin, args.config, args.platform)
     except (ProofError, OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:
         print(f'static-php prove: {error}', file=sys.stderr)
         return 1

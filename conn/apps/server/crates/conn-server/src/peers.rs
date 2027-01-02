@@ -995,7 +995,8 @@ impl PeerLinks {
     }
 
     /// What `/mcp` knows of `environment_id` without asking it: Orbit's listing (full
-    /// access). Knowing an environment is not access: the call still asks Orbit.
+    /// access). Knowing an environment is not access: the call still asks Orbit. `None` is
+    /// Orbit's own answer; a listing that failed or took too long is an error.
     async fn info(&self, environment_id: &str) -> Result<Option<LinkInfo>, PeerLinkError> {
         if environment_id == self.own_id() {
             return Ok(None);
@@ -1006,7 +1007,10 @@ impl PeerLinks {
         let Ok(Ok(environments)) =
             tokio::time::timeout(ORBIT_LIST_TIMEOUT, hub.environments()).await
         else {
-            return Ok(None);
+            return Err(PeerLinkError::new(
+                "orbit",
+                "Orbit did not list its environments. Try again.",
+            ));
         };
         Ok(environments
             .into_iter()
@@ -2052,6 +2056,24 @@ mod tests {
         }
     }
 
+    /// Only Orbit's whole listing says that it has no such environment.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_listing_that_fails_is_no_missing_environment() {
+        let listed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answers = listed.clone();
+        let transport = fake_hub(Arc::default(), Duration::ZERO, move |path| {
+            if answers.load(Ordering::SeqCst) {
+                Ok(listing(path, vec![], vec![]))
+            } else {
+                Err("connection refused".into())
+            }
+        });
+        let peers = links_with_orbit("no-listing", Some(OrbitAccess::with_transport(transport)));
+        assert!(peers.info(PEER).await.is_err());
+        listed.store(true, Ordering::SeqCst);
+        assert_eq!(peers.info(PEER).await, Ok(None));
+    }
+
     /// Orbit's address must answer as the environment asked for before its bearer goes there.
     #[tokio::test(flavor = "current_thread")]
     async fn a_held_session_goes_only_to_the_environment_it_names() {
@@ -3011,6 +3033,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn preflight_knows_nothing_of_a_tokenless_link_orbit_misses() {
         for rows in [None, Some(Vec::<Value>::new())] {
+            let listed = rows.is_some();
             let transport = fake_hub(Arc::default(), Duration::ZERO, move |path| {
                 assert!(is_listing(path), "{path}");
                 match &rows {
@@ -3024,7 +3047,13 @@ mod tests {
             );
             store_link(&peers, dead_url(), now_ms() + 60_000).await;
             conn_support::secret_store::remove(&legacy_secrets(&peers), "peer-link-test").unwrap();
-            assert_eq!(McpPeers(peers).get(PEER).await.unwrap(), None);
+            // A failed listing is no answer about the environment, and the link gives none either.
+            let known = McpPeers(peers).get(PEER).await;
+            if listed {
+                assert_eq!(known, Ok(None));
+            } else {
+                assert!(known.is_err(), "{known:?}");
+            }
         }
     }
 

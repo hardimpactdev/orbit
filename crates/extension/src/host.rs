@@ -9,8 +9,11 @@ use orbit_proto::{HealthCheck, docker::DockerStartup, instance::AgentHomeFile};
 use uuid::Uuid;
 
 use crate::{
-    CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge, ExporterConverged, Refusal,
-    live::PendingEvent, task_groups::TaskEnd,
+    CaddyMetricsListener, CaddyMetricsTargets, CadvisorConverge, ExporterConverge,
+    ExporterConverged, Refusal,
+    counters::{BOUNDS, Bounds, EndedTask, EventCounters, ModelLabel, ReviewVerdict},
+    live::PendingEvent,
+    task_groups::TaskEnd,
 };
 
 /// The result of a Host call, including the core family's refusal.
@@ -36,6 +39,78 @@ impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Secret([REDACTED])")
     }
+}
+
+/// The bounds of [`BusCallDurationHistogram`]: a millisecond to 30 seconds.
+pub const BUS_CALL_BOUNDS: Bounds = [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 5000, 30_000];
+
+/// The message bus as the Hub sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "Metrics renders both sides of the link"
+)]
+pub struct BusMetrics {
+    /// The Hub's end of the link. Always there.
+    pub hub: BusHubMetrics,
+    /// What the bus said of itself just now. None while the Hub is not on the bus, and when the bus did not answer in time:
+    /// never an older report.
+    pub broker: Option<orbit_bus_proto::inspect::Report>,
+}
+
+/// What the Hub counted on its link to the message bus. Every count starts at zero with the Hub's process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "Metrics renders every field of it"
+)]
+pub struct BusHubMetrics {
+    /// Whether the Hub has a connection to the bus now.
+    pub connected: bool,
+    /// The connections that the Hub got to the bus.
+    pub connections_total: u64,
+    /// The Hub's calls that are open now.
+    pub in_flight_calls: u64,
+    /// The Hub's calls that ended.
+    pub calls: BusCallCounts,
+    /// How long the completed ones took.
+    pub call_durations: BusCallDurationHistogram,
+}
+
+/// The Hub's calls over the message bus by how they ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "Metrics renders a series for every outcome"
+)]
+pub struct BusCallCounts {
+    /// They were answered.
+    pub ok: u64,
+    /// Nobody answered in the time the Hub gave them.
+    pub timeout: u64,
+    /// The bus or who serves the subject refused them for any other reason.
+    pub refused: u64,
+    /// The Hub was not on the bus, or lost it meanwhile.
+    pub lost: u64,
+    /// A frame could not be read or written.
+    pub frame: u64,
+    /// The Hub gave them up before they ended.
+    pub cancelled: u64,
+}
+
+/// The time that the Hub's completed calls took, whatever came of them. One that the Hub gave up is not in it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "Metrics renders every part of the histogram"
+)]
+pub struct BusCallDurationHistogram {
+    /// Calls up to each of [`BUS_CALL_BOUNDS`], and then of every length. Each count includes the ones before it.
+    pub cumulative: [u64; BOUNDS + 1],
+    /// The sum of their times.
+    pub sum: Duration,
+    /// How many there are, the same as the last of `cumulative`.
+    pub count: u64,
 }
 
 /// A node's placement facts.
@@ -442,6 +517,8 @@ pub struct ProcessFacts {
     pub status: String,
     /// The latest runtime state reported through the Process family.
     pub runtime_status: Option<String>,
+    /// The arguments that its extension starts the container with.
+    pub arguments: Vec<String>,
 }
 
 /// What becomes of the unit of a native exporter that is removed.
@@ -670,6 +747,28 @@ impl OperationOutput {
     }
 }
 
+/// The turn on some nodes, before their next switch to strict access, of whoever opened ports there ([`Host::open_node_exposures`]). It
+/// ends when this is dropped.
+#[must_use = "a node can get strict access before the ports are used as soon as this is dropped"]
+pub struct OpenPorts {
+    _guard: Box<dyn std::any::Any + Send + Sync>,
+}
+
+impl OpenPorts {
+    /// Wraps the Hub's admission and takes ownership of its lifetime.
+    pub fn new(guard: impl Send + Sync + 'static) -> Self {
+        Self {
+            _guard: Box::new(guard),
+        }
+    }
+}
+
+impl std::fmt::Debug for OpenPorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenPorts").finish_non_exhaustive()
+    }
+}
+
 /// Holds an extension-scoped claim until dropped.
 pub struct HostLock {
     guard: Box<dyn std::any::Any + Send + Sync>,
@@ -746,6 +845,9 @@ pub struct ReviewedPullRequest {
     pub title: String,
     /// The body from the approved receipt.
     pub body: String,
+    /// Skip the body update on an existing open pull request. Opening still uses both title and body,
+    /// and ownership, head and draft checks and any Ready transition still apply.
+    pub preserve_body: bool,
     /// The task's recorded pull request, when it has one: only that pull request, still open, may carry the commit.
     /// Its publication fails rather than open another pull request when it closed or was replaced.
     pub pull_request: Option<u64>,
@@ -921,6 +1023,8 @@ pub trait Host: Transactions {
         self.github_queue_access(project)
     }
     /// Mints read-only access to a Project's GitHub App repository contents.
+    /// Refuses with `source.github_app_required` for a Project without an App repository, and with `source.protected` for one
+    /// whose repository is not known to be public, before anybody outside the fleet hears its name.
     fn github_contents_access(
         &self,
         project: i64,
@@ -989,7 +1093,7 @@ pub trait Host: Transactions {
         ancestor: &'a str,
         descendant: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<bool>>>;
-    /// The Projects on the Hub's configured release repository (`ORBIT_GATEWAY_RELEASE_REPOSITORY`): their live
+    /// The Projects on the Hub's configured release repository (`ORBIT_HUB_RELEASE_REPOSITORY`): their live
     /// release is the Hub itself, so a `hub.release`, not their default Instance, deploys their commits.
     fn hub_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>>;
     /// Whether the fleet runs everything besides the Hub that merged commit `commit` of Project `project`, on the Hub's
@@ -1008,6 +1112,19 @@ pub trait Host: Transactions {
     fn recent_settled_deployments(
         &self,
     ) -> BoxFuture<'_, HostResult<Vec<crate::DeploymentSettled>>>;
+    /// The last deploy or rollback that succeeded of Instance `id`, if that is a production one or a default.
+    fn deployed_instance(
+        &self,
+        id: i64,
+    ) -> BoxFuture<'_, HostResult<Option<crate::InstanceDeployed>>>;
+    /// The last deploy or rollback that succeeded of every production Instance and every default, from the deployment history.
+    fn deployed_instances(&self) -> BoxFuture<'_, HostResult<Vec<crate::InstanceDeployed>>>;
+    /// The successful deploys of the production Instances of Project `project` that the deployment history still has. A
+    /// default Instance is none, also when the Project has no production Instance, and neither is a rollback or a Hub release.
+    fn production_releases(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<crate::ProductionReleases>>;
     /// Mints an uncached, short-lived registration token for a private GitHub repository.
     fn github_runner_registration<'a>(
         &'a self,
@@ -1047,6 +1164,14 @@ pub trait Host: Transactions {
         &'a self,
         instance: &'a InstanceFacts,
     ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>>;
+    /// Reads the lockfiles of the commit that a development Instance's checkout is at on `branch`, which its local edits do not
+    /// change. The answer names the commit. Refuses with `dependencies.checkout_unusable` when it is not on that branch or its node
+    /// does not have the commit, whatever the lockfiles have.
+    fn committed_dependencies<'a>(
+        &'a self,
+        instance: &'a InstanceFacts,
+        branch: &'a str,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>>;
     /// Current relay environment on an online Node. Never starts an Instance or acquires a session.
     fn task_environment(&self, id: i64) -> BoxFuture<'_, HostResult<Option<String>>>;
     /// Submits a prompt to Conn on a restricted Instance and returns its accepted conversation and run.
@@ -1054,6 +1179,31 @@ pub trait Host: Transactions {
         &self,
         call: orbit_proto::rpc::TaskTurn,
     ) -> BoxFuture<'_, HostResult<AcceptedTaskTurn>>;
+    /// Creates or replays an idle owner thread on a registered host Conn Server.
+    fn task_owner_thread(
+        &self,
+        call: orbit_proto::rpc::TaskOwnerThread,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::rpc::TaskOwnerThreadReply>>;
+    /// Whether a host Conn Server has registered this environment.
+    fn host_conn_environment_exists<'a>(
+        &'a self,
+        environment_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>>;
+    /// Files an owner thread in the caller's transaction.
+    fn file_owner_thread<'a>(
+        &'a self,
+        environment_id: &'a str,
+        thread_id: &'a str,
+        project_id: i64,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> BoxFuture<'a, HostResult<()>>;
+    /// Sends one task event to the Conn Server that serves its environment, on a node or in a running Instance. Never
+    /// starts an Instance. A node that is unknown, offline or too old answers
+    /// [`orbit_proto::rpc::TaskDeliverReply::Retryable`].
+    fn task_deliver(
+        &self,
+        event: orbit_proto::conn::TaskDelivery,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::rpc::TaskDeliverReply>>;
     /// Runs a candidate check on the node owning an active restricted Instance. With `order_operation`, the order is the
     /// first `instance.check` that Operation sent, so a node still running it, or that already ran it, answers it from its
     /// journal instead of checking twice; without it, the current Operation's next order.
@@ -1065,6 +1215,13 @@ pub trait Host: Transactions {
         merge_round: Option<orbit_proto::instance_check::MergeRound>,
         order_operation: Option<Uuid>,
     ) -> BoxFuture<'_, HostResult<orbit_proto::instance_check::Checked>>;
+    /// Fast-forward a clean task checkout to its proven published head before resuming work.
+    fn sync_task_head(
+        &self,
+        id: i64,
+        delivered: orbit_proto::instance_check::Commit,
+        published: orbit_proto::instance_check::Commit,
+    ) -> BoxFuture<'_, HostResult<()>>;
     /// Fetches the pinned default-branch commit into an active restricted Instance from its node.
     fn prepare_task_merge(
         &self,
@@ -1100,13 +1257,14 @@ pub trait Host: Transactions {
         call: orbit_proto::rpc::TaskWork,
     ) -> BoxFuture<'_, HostResult<orbit_proto::conn::Work>>;
     /// Inspects the live state of an accepted Conn agent turn during startup or periodic
-    /// reconciliation.
+    /// reconciliation. The line diff compares the thread's checkout with `base_commit` when it is set.
     fn task_turn_status<'a>(
         &'a self,
         instance_id: i64,
         environment_id: &'a str,
         thread_id: &'a str,
         run_id: &'a str,
+        base_commit: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<TaskTurnStatus>>;
     /// The `task_slots` that the wake of Linux task Instance `instance` needs on its node, beside those that awake task
     /// Instances, incoming transfers and the other wakes take there. A wake counts once, whether core recorded its
@@ -1194,6 +1352,10 @@ pub trait Host: Transactions {
     ///
     /// `files` are the current [`RestrictedClone::files`]: a macOS VM's wake brings them and its Conn Server up to date
     /// before it answers. Empty updates neither.
+    ///
+    /// Refuses with `instance.task_capacity_reached`, and sends nothing, when a Linux task Instance sleeps on a node with
+    /// `task_slots` and its wake [claimed](crate::Extension::claimed_linux_wakes) none: it was awake when the wake was
+    /// admitted, and the Operation that held it put it to sleep.
     fn instance_wake(&self, id: i64, files: Vec<AgentHomeFile>) -> BoxFuture<'_, HostResult<()>>;
     /// Starts putting awake restricted Instance `id` to sleep for Tasks, freeze only: an `instance.sleep` Operation whose
     /// container is frozen, or keeps running when its memory does not fit in swap (`instance.sleep_would_stop`); it is
@@ -1228,6 +1390,12 @@ pub trait Host: Transactions {
         id: i64,
         process: DockerProcess,
     ) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
+    /// Whether [`Self::process_reconcile_docker`] would start a container now, for whoever has to open what that reads first.
+    fn process_reconcile_starts<'a>(
+        &'a self,
+        id: i64,
+        process: &'a DockerProcess,
+    ) -> BoxFuture<'a, HostResult<bool>>;
     /// Destroys a node-owned Process using the core Process family.
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
     /// The runtime state of a node-owned Docker Process, read directly from the node.
@@ -1240,10 +1408,13 @@ pub trait Host: Transactions {
     /// Opens node ports for the running Operation before it uses them, and waits until each strict node they are on lets
     /// their consumers through. They stay open until the Operation ends, and longer when
     /// [`crate::Extension::node_exposures`] names them by then. Fails with `firewall.path_not_open`.
+    ///
+    /// No node of them gets strict access while the caller keeps the answer: until whatever uses the ports was started. It waits for no
+    /// [`Self::lock`] meanwhile, and opens nothing on another node: somebody else can hold that lock and wait for such a switch.
     fn open_node_exposures(
         &self,
         exposures: Vec<crate::NodeExposure>,
-    ) -> BoxFuture<'_, HostResult<()>>;
+    ) -> BoxFuture<'_, HostResult<OpenPorts>>;
     /// Keeps node ports that are in use open until the running Operation ends, whatever the records say by then. Waits for no
     /// node.
     fn keep_node_exposures(
@@ -1262,6 +1433,15 @@ pub trait Host: Transactions {
         node: &'a str,
         unit: ExporterUnit,
     ) -> BoxFuture<'a, HostResult<()>>;
+    /// Applies the native cAdvisor of a node without Docker, and answers once it serves. The inner refusal is the agent's: the node
+    /// has the cAdvisor from before. The outer one means that no answer came, so nobody knows which one the node has.
+    fn metrics_cadvisor_converge<'a>(
+        &'a self,
+        node: &'a str,
+        input: CadvisorConverge,
+    ) -> BoxFuture<'a, HostResult<Result<(), Refusal>>>;
+    /// Removes the node's native cAdvisor, if there is one.
+    fn metrics_cadvisor_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>>;
     /// Updates the Caddy listener for a different scraper or removes it.
     fn metrics_caddy_configure<'a>(
         &'a self,
@@ -1273,6 +1453,82 @@ pub trait Host: Transactions {
         &'a self,
         node: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<CaddyMetricsTargets>>>;
+    /// What `scope` reaches for `caller`, and the epoch of the event counters in which that holds. One node or Project reaches
+    /// itself when the caller is that node or has access to it. All that is granted is the whole fleet with Hub access, and
+    /// otherwise the caller's own node, those it has a grant to and their Projects. `None` without access, and for a resource
+    /// that does not exist. The caller counts by its identity, whatever name it came with.
+    fn dashboard_access<'a>(
+        &'a self,
+        caller: &'a crate::Caller,
+        scope: crate::dashboard::Scope,
+    ) -> BoxFuture<'a, HostResult<Option<crate::dashboard::Access>>>;
+    /// Asks the node with the identity `node_id` a Dashboard question that its Metrics answers. It changes nothing there. When
+    /// the node gives no answer to it, the answer is a gap that says why.
+    fn metrics_dashboard<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::dashboard::Query,
+    ) -> BoxFuture<'a, HostResult<crate::dashboard::Reply>>;
+    /// Asks the node with the identity `node_id` about the requests to some Routes, as [`Self::metrics_dashboard`] does.
+    fn metrics_routes<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::dashboard::routes::Query,
+    ) -> BoxFuture<'a, HostResult<crate::dashboard::routes::Reply>>;
+    /// Asks the node with the identity `node_id` what ran, as [`Self::metrics_dashboard`] does.
+    fn metrics_runs<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::dashboard::runs::Query,
+    ) -> BoxFuture<'a, HostResult<crate::dashboard::runs::Reply>>;
+    /// Asks the node with the identity `node_id` how the database servers were used, as [`Self::metrics_dashboard`] does.
+    fn metrics_databases<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::dashboard::databases::Query,
+    ) -> BoxFuture<'a, HostResult<crate::dashboard::databases::Reply>>;
+
+    /// Asks the node with the identity `node_id` about some Processes over time, as [`Self::metrics_dashboard`] does.
+    fn metrics_processes<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::dashboard::processes::Query,
+    ) -> BoxFuture<'a, HostResult<crate::dashboard::processes::Reply>>;
+    /// Changes the copy of the task facts on the node with the identity `node_id`, or asks how far it is. Refuses with
+    /// [`crate::task_insights::Unavailable::Node`] when the node does not take it.
+    fn metrics_task_facts<'a>(
+        &'a self,
+        node_id: &'a str,
+        call: &'a crate::task_insights::FactsCall,
+    ) -> BoxFuture<'a, HostResult<crate::task_insights::Cursor>>;
+    /// Asks that node for the Tasks report, which it computes from its copy. It changes nothing there. Refuses as
+    /// [`Self::metrics_task_facts`] does.
+    fn metrics_task_report<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::task_insights::Query,
+    ) -> BoxFuture<'a, HostResult<crate::task_insights::Reply>>;
+    /// Asks that node for the rolling summary that Metrics scrapes, which it computes from the same copy. It changes nothing
+    /// there. Refuses as [`Self::metrics_task_facts`] does.
+    fn metrics_task_rolling<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::task_insights::RollingQuery,
+    ) -> BoxFuture<'a, HostResult<crate::task_insights::RollingReply>>;
+    /// Asks that node which public advisories affect the packages of `query`, at most [`orbit_proto::advisories::PAGE_BYTES`] of
+    /// them. It matches them in its own copy of the feeds: nothing of the query leaves the fleet or is kept. Refuses with
+    /// `dependencies.advisories_unavailable` when the node gives no answer.
+    fn metrics_advisories<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_proto::advisories::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::advisories::Reply>>;
+    /// Has that node check its advisory feeds in the background if that is due, and answers how they are. Refuses as
+    /// [`Self::metrics_advisories`] does.
+    fn metrics_advisories_refresh<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<Vec<orbit_proto::advisories::Feed>>>;
     /// IDs of awake, active web Instances with effective `FrankenPHP` metrics enabled, sorted ascending.
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>>;
     /// A Route by domain.
@@ -1469,4 +1725,61 @@ pub trait Host: Transactions {
     ///
     /// Returns a refusal if the Hub database is unavailable.
     fn task_ended(&self, task: i64, end: TaskEnd) -> BoxFuture<'_, HostResult<()>>;
+    /// Counts a top-level task that ended and its final tokens in the Hub's durable event counters. Joins the caller's
+    /// transaction: call it last in the one that ends the task first, and never for a repeated end.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn count_ended_task<'a>(&'a self, ended: &'a EndedTask) -> BoxFuture<'a, HostResult<()>>;
+    /// Counts the merge of a top-level task of `project` in the same counters, with the milliseconds from its start to the
+    /// merge when both are known in that order. Joins the caller's transaction: call it in the one that records the merge
+    /// first, and never for a repeated one.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn count_task_merge(
+        &self,
+        project: i64,
+        cycle_ms: Option<u64>,
+    ) -> BoxFuture<'_, HostResult<()>>;
+    /// Counts a merge of Project `project` that went live `delay` after it, in its first production release. Joins the
+    /// caller's transaction: call it last in the one that records the release of the merge, and once for each merge.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn count_delivered_merge(
+        &self,
+        project: i64,
+        delay: std::time::Duration,
+    ) -> BoxFuture<'_, HostResult<()>>;
+    /// Counts a review of a task of `project` that gave `verdict`. Joins the caller's transaction: call it in the one that
+    /// records the review, which a repeated receipt cannot commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn count_task_review(
+        &self,
+        project: i64,
+        verdict: ReviewVerdict,
+    ) -> BoxFuture<'_, HostResult<()>>;
+    /// Records the token counters of `models` at zero, so that a scrape can see them before a task that used them ends.
+    /// Joins the caller's transaction. One that has counters keeps them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn expect_task_models<'a>(&'a self, models: &'a [ModelLabel]) -> BoxFuture<'a, HostResult<()>>;
+    /// Reads the Hub's durable event counters. It writes nothing and reads no history.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn event_counters(&self) -> BoxFuture<'_, HostResult<EventCounters>>;
+    /// Reads what the Hub counted on its link to the message bus since it started, and asks the bus for its state now, for up
+    /// to `inspect_timeout`. It writes nothing, and a bus that does not answer is no error: see [`BusMetrics::broker`].
+    fn bus_metrics(&self, inspect_timeout: Duration) -> BoxFuture<'_, BusMetrics>;
 }

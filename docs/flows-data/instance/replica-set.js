@@ -18,6 +18,7 @@
       "  G->>D: Resolve the development default and destination",
       "  alt Invalid request",
       "    G--xC: 403 forbidden, 404 not_found or 422 validation.failed",
+      "    %%> - Replicate a Linux default or its native ARM build only to a node of the same CPU architecture. Cross-architecture seeds must be built from source.",
       "    %%> Requires Hub authority. An Idempotency-Key replay returns the same Operation, a different body returns 409 operation.idempotency_conflict.",
       "  else Disable a configured destination",
       "    G->>D: Fence the destination immediately and record the Operation",

@@ -7,6 +7,7 @@
 pub(crate) mod accounts;
 pub mod bulk;
 pub mod bus;
+mod cadvisor;
 pub mod calls;
 mod cancellation;
 mod converge;
@@ -32,6 +33,7 @@ mod route;
 pub mod scaleset;
 pub mod schedules;
 pub mod storage;
+pub mod terminal;
 pub mod tools;
 pub mod vpn;
 mod websocket;
@@ -42,15 +44,40 @@ use serde_json::Value;
 
 use crate::orders::finalize;
 pub(crate) use accounts::gid as group_id;
+use orbit_agent::Uplink;
 
-/// The agent's NATS connection and the runtime that drives it from blocking actions.
+/// The way to the Hub and the runtime that drives it from blocking actions.
 #[derive(Clone)]
-pub struct Nats {
-    pub client: async_nats::Client,
+pub struct Link {
+    /// What an order uses until it ends: the connection that brought it. Everything else goes the agent's own way.
+    pub uplink: Uplink,
+    /// The agent's own way, for what outlives an order.
+    pub agent: Uplink,
     pub runtime: tokio::runtime::Handle,
 }
 
+impl Link {
+    /// The agent's own way, which `uplink` is. Call it within the runtime.
+    pub fn new(uplink: Uplink) -> Self {
+        Self {
+            agent: uplink.clone(),
+            uplink,
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+
+    /// The connection to the broker, for what only that carries.
+    pub fn nats(&self) -> Result<async_nats::Client, String> {
+        self.uplink.nats().ok_or_else(no_nats)
+    }
+}
+
+fn no_nats() -> String {
+    "NATS is not available on this agent".into()
+}
+
 /// What an action may need to know about the agent.
+#[derive(Clone)]
 pub struct Context {
     pub started_at: DateTime<Utc>,
     /// Who the node is on the wire: its identity, or its name while the agent has none ([`crate::identity`]).
@@ -61,13 +88,14 @@ pub struct Context {
     pub agent_unit: String,
     /// The file holding this node's NATS nkey seed (`ORBIT_NATS_CREDENTIALS`).
     pub nats_credentials: std::path::PathBuf,
-    /// The NATS broker the agent connected to: the prior endpoint of a staged hub switch.
-    pub nats_url: String,
+    /// The NATS broker in effect, which a staged hub switch starts from, and the agent's connection there.
+    pub broker: hub_switch::Broker,
     /// The results journal folder (`ORBIT_AGENT_JOURNAL`, or `<state>/journal`).
     pub journal_dir: std::path::PathBuf,
     /// Names, ports and folders the role steps use.
     pub roles: roles::Settings,
-    pub nats: Option<Nats>,
+    /// None only in tests.
+    pub link: Option<Link>,
     /// The NATS subject prefix (`ORBIT_SUBJECT_PREFIX`), which also names this node's object buckets.
     pub subject_prefix: String,
     /// Host forwarding is enabled and app-dev is installed.
@@ -89,6 +117,8 @@ pub struct Context {
     pub hibernation: crate::wake::idle::Settings,
     /// Shared recent active-use tracker (visit wakes, explicit wakes, and observed Caddy HTTP growth).
     pub recent_use: std::sync::Arc<crate::wake::idle::RecentUse>,
+    /// What visitors ask of this node's Routes, from the looks at Caddy's counters that idle sleep makes too.
+    pub route_requests: std::sync::Arc<crate::route_requests::RouteRequests>,
     /// Containers whose Conn Server restart was deferred due to active turns, swept
     /// lazily once idle.
     pub deferred_conn_servers: std::sync::Arc<orbit_agent::conn_guest::DeferredConnServerSet>,
@@ -96,8 +126,46 @@ pub struct Context {
     pub lan_peers_trigger: std::sync::Arc<tokio::sync::Notify>,
     /// The Hub's public key this node pinned. The observer reports it.
     pub hub_key: orbit_agent::lane::HubKey,
+    /// The Hub's HTTP origin this node keeps. The observer reports it.
+    pub hub_origin: orbit_agent::bus::HubOrigin,
     /// This node's end of the bulk lane.
     pub lane: Option<std::sync::Arc<orbit_agent::lane::Lane>>,
+    /// The Remote Control Terminal. The bus connection's events reach it before anything else.
+    pub terminal: std::sync::Arc<terminal::Terminal>,
+    /// The task facts of the Hub, while this node runs Metrics.
+    pub task_insights: std::sync::Arc<orbit_agent::task_insights::Store>,
+    /// The public advisories, while this node runs Metrics.
+    pub advisories: std::sync::Arc<orbit_agent::advisories::Store>,
+}
+
+/// Where [`Context::advisories`] is in the agent's `state` folder, and where its feeds come from.
+pub(crate) fn advisories(state: &str) -> std::sync::Arc<orbit_agent::advisories::Store> {
+    let origin = std::env::var("ORBIT_ADVISORY_FEEDS_URL")
+        .unwrap_or_else(|_| orbit_agent::advisories::ORIGIN.to_owned());
+    std::sync::Arc::new(orbit_agent::advisories::Store::at(
+        std::path::Path::new(state).join("advisories"),
+        &origin,
+    ))
+}
+
+/// Where [`Context::task_insights`] is in the agent's `state` folder.
+pub(crate) fn task_insights(state: &str) -> std::sync::Arc<orbit_agent::task_insights::Store> {
+    let path = std::path::Path::new(state).join("task-insights.jsonl");
+    std::sync::Arc::new(orbit_agent::task_insights::Store::at(path))
+}
+
+impl Context {
+    /// The context of the orders that `uplink` brings. Everything but the connection is the agent's.
+    pub fn over(&self, uplink: Uplink) -> Self {
+        Self {
+            link: self.link.clone().map(|link| Link { uplink, ..link }),
+            ..self.clone()
+        }
+    }
+
+    pub fn link(&self) -> Result<&Link, String> {
+        self.link.as_ref().ok_or_else(no_nats)
+    }
 }
 
 /// Runs one action by its kind, taking ownership of `req` so secret-bearing JSON params (such as
@@ -126,11 +194,13 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
     let _instance = phases.time("lock", || {
         instance_lock::instance_of(&req.kind, &req.params).map(instance_lock::hold)
     });
+    let _process = processes::Change::of(&req.kind, &req.params);
     let mut result = match req.kind.as_str() {
         action::INSTANCE_CHECK => instance::check::run(ctx, &req.params),
         action::INSTANCE_EXEC => instance::exec::run(ctx, &req.params),
         action::INSTANCE_TASK_EXPORT => instance::publish::export(ctx, &req.params),
         action::INSTANCE_TASK_VERIFY => instance::publish::verify(ctx, &req.params),
+        action::INSTANCE_TASK_SYNC => instance::publish::sync_head(ctx, &req.params),
         action::INSTANCE_TASK_MERGE_BASE => instance::publish::fetch_merge_base(ctx, &req.params),
         action::BULK_OFFER => bulk::offer(ctx, &req.params),
         action::BULK_FETCH => bulk::fetch(ctx, &req.params),
@@ -155,6 +225,8 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::CLUSTER_ROUTER_PROBE => route::probe_cluster(ctx, &req.params),
         action::METRICS_EXPORTER_CONVERGE => metrics::converge(ctx, &req.params),
         action::METRICS_EXPORTER_REMOVE => metrics::remove(ctx, &req.params),
+        action::METRICS_CADVISOR_CONVERGE => cadvisor::converge(ctx, &req.params),
+        action::METRICS_CADVISOR_REMOVE => cadvisor::remove(ctx),
         action::METRICS_CADDY_CONFIGURE => metrics::configure_caddy(ctx, &req.params),
         action::ROUTE_CADDY_CONVERGE => {
             route::converge(ctx, &req.params).map_err(ActionError::from)
@@ -165,6 +237,9 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::ROUTE_CACHE_PURGE => route::cache_purge(ctx, &req.params),
         action::DATABASE_SERVER_CREATE => {
             database::server_create(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::DATABASE_SERVER_RESTART => {
+            database::server_restart(ctx, &req.params).map_err(ActionError::from)
         }
         action::DATABASE_CREATE => {
             orbit_agent_database::create(&database::settings(ctx), &req.params)
@@ -271,6 +346,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             instance::sync_environment(ctx, &req.params).map_err(ActionError::from)
         }
         action::FIREWALL_APPLY => firewall::apply(ctx, &req.params),
+        action::FIREWALL_UFW_RETIRE => firewall::retire(ctx, &req.params),
         kind
         @ ("firewall.allow" | "firewall.deny" | "firewall.remove" | "firewall.cluster_lan") => {
             Err(firewall::retired(kind))
@@ -322,10 +398,10 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             orbit_proto::macos_app_install::error_code::HOST_REFUSED,
             "macos.app_install runs on macOS nodes only",
         )),
-        action::REMOTE_CONTROL_DROP_PEER => Err(ActionError::coded(
-            "remote_control.host_refused",
-            "remote_control.drop_peer runs on macOS hosts only",
-        )),
+        action::REMOTE_CONTROL_DROP_PEER => {
+            orbit_agent::remote_control_terminal::linux::drop_peer(&ctx.terminal, &req.params)
+        }
+        action::REMOTE_CONTROL_TERMINAL_CONVERGE => terminal::converge(ctx, &req.params),
         action::DEVICES_CONVERGE => Err(ActionError::coded(
             "devices.host_refused",
             "devices.converge runs on macOS hosts only",
@@ -443,7 +519,7 @@ pub(crate) mod tests {
             session_key: crate::observer::state::SessionKey::new().unwrap(),
             agent_unit: "next-agent.service".into(),
             nats_credentials: std::path::PathBuf::from(&state).join("nats.nkey"),
-            nats_url: "nats://127.0.0.1:4222".into(),
+            broker: hub_switch::Broker::new("nats://127.0.0.1:4222"),
             journal_dir: std::path::PathBuf::from(&state).join("journal"),
             roles: roles::Settings {
                 firewall_ports: None,
@@ -478,7 +554,7 @@ pub(crate) mod tests {
                     path: "/opt/orbit-agent/0123456789ab/bin/orbit-agent".into(),
                 },
             },
-            nats: None,
+            link: None,
             model_forwarding: tokio::sync::watch::Sender::new(false),
             model_access: std::sync::Arc::default(),
             websocket_enabled: tokio::sync::watch::Sender::new(false),
@@ -489,12 +565,17 @@ pub(crate) mod tests {
             running: bus::Running::default(),
             hibernation: crate::wake::idle::Settings::default(),
             recent_use: std::sync::Arc::new(crate::wake::idle::RecentUse::default()),
+            route_requests: std::sync::Arc::default(),
             deferred_conn_servers: std::sync::Arc::new(
                 orbit_agent::conn_guest::DeferredConnServerSet::default(),
             ),
             lan_peers_trigger: std::sync::Arc::new(tokio::sync::Notify::new()),
             hub_key: Default::default(),
+            hub_origin: Default::default(),
             lane: None,
+            terminal: terminal::tests::Machine::new().terminal(),
+            task_insights: task_insights(&state),
+            advisories: advisories(&state),
         }
     }
 

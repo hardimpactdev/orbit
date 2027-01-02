@@ -5,6 +5,9 @@
 //! - `DELETE /nodes/{node}/firewall-rules/{firewall_rule}` starts `firewall.remove` for the rule with that id.
 //! - `GET /firewall-rules` lists the rules with their stored drift, by node; `managed` and `live` need `node`.
 //!
+//! An allow for a node where an active `ufw` decides starts nothing: the Hub keeps it, waiting, until somebody creates it again on a
+//! node that takes it.
+//!
 //! The Hub normalises the input, owns the protected ports, the one-change-per-node lock, `not_found` and the label
 //! (stored only here); the agent applies the node's whole snapshot (`crate::operations::firewall`). Ported from Orbit's
 //! `StoreFirewallRuleRequest`, `StoreFirewallRuleAction`, `RemoveFirewallRuleAction` and `ListFirewallRulesRequest`,
@@ -28,7 +31,7 @@ use crate::{
     access::{Caller, Scope},
     db::{
         self,
-        firewall::{self as fdb, NewRule, status},
+        firewall::{self as fdb, NewRule, Rule, status},
     },
     firewall::{self, LABEL_MAX},
     operations::{
@@ -239,7 +242,7 @@ async fn create(
                         ),
                     ));
                 }
-                reuse = Some(other.id);
+                reuse = Some(other);
             } else if other.protocol == "any" || rule.protocol == "any" {
                 return Err(ApiError::conflict(
                     "firewall_rule.overlap",
@@ -251,9 +254,13 @@ async fn create(
             }
         }
         takes_changes(&state, &n)?;
+        // A rule that the node holds, or that nobody asked it about yet, is its own to answer for.
+        let waits = rule.action == "allow"
+            && jobs::ufw_decides(&state, &node)
+            && reuse.as_ref().is_none_or(|rule| rule.held == Some(false));
         let now = Utc::now();
         let id = match reuse {
-            Some(id) => {
+            Some(Rule { id, .. }) => {
                 fdb::reprovision(id, rule.label.as_deref(), now).await?;
                 id
             }
@@ -274,12 +281,15 @@ async fn create(
         };
         let input = json!({"rule_id": id, "action": rule.action, "port": rule.port, "protocol": rule.protocol,
                            "source": rule.source, "label": rule.label});
-        operations::record(&node, kind, input).await.map_err(ApiError::from)
+        let recorded = if waits {
+            jobs::wait(&node, id, input).await
+        } else {
+            operations::record(&node, kind, input).await
+        };
+        recorded.map_err(ApiError::from)
     })
     .await?;
-    let change = op.clone();
-    operations::run(&state, op.clone(), move |s| jobs::job(s, change));
-    Ok(accepted(op))
+    Ok(carried_out(&state, op))
 }
 
 async fn destroy(
@@ -299,16 +309,26 @@ async fn destroy(
     let op = super::transaction(async || {
         let r = fdb::get(&node, id).await?.ok_or_else(missing)?;
         not_busy(&node).await?;
-        takes_changes(&state, &n)?;
-        fdb::set_status(r.id, status::REMOVING, None, Utc::now()).await?;
         let input = json!({"rule_id": r.id, "action": r.action, "port": r.port, "protocol": r.protocol,
                            "source": r.source, "label": r.label});
+        if r.waiting {
+            return Ok(jobs::forget(&node, r.id, input).await?);
+        }
+        takes_changes(&state, &n)?;
+        fdb::set_status(r.id, status::REMOVING, None, Utc::now()).await?;
         Ok(operations::record(&node, jobs::REMOVE, input).await?)
     })
     .await?;
-    let change = op.clone();
-    operations::run(&state, op.clone(), move |s| jobs::job(s, change));
-    Ok(accepted(op))
+    Ok(carried_out(&state, op))
+}
+
+/// Starts the job of the recorded `op`, unless it is over already, and answers with it.
+fn carried_out(state: &AppState, op: db::Operation) -> Response {
+    if op.status.is_open() {
+        let change = op.clone();
+        operations::run(state, op.clone(), move |s| jobs::job(s, change));
+    }
+    accepted(op)
 }
 
 #[derive(Deserialize)]
@@ -402,7 +422,8 @@ async fn read_live(state: &AppState, n: &db::Node) -> ApiResult<Value> {
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?;
     Ok(match read {
         Read::Listed(listed) => {
-            let rules = fdb::list(Some(&n.name)).await?;
+            let mut rules = fdb::list(Some(&n.name)).await?;
+            rules.retain(|rule| !rule.waiting);
             json!({"status": if listed.present { "present" } else { "absent" }, "possibly_outdated": false,
                    "error_code": null, "unmatched": firewall::unmatched(&rules, &listed)})
         }

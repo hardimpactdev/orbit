@@ -12,3 +12,7 @@ build-musl-release = [
     "rustc", "--locked", "--release", "--target", "x86_64-unknown-linux-musl",
     "-p", "conn-server", "--bin", "conn-server", "--", "-C", "link-arg=-Wl,-z,pack-relative-relocs",
 ]
+build-musl-aarch64-release = [
+    "rustc", "--locked", "--release", "--target", "aarch64-unknown-linux-musl",
+    "-p", "conn-server", "--bin", "conn-server", "--", "-C", "link-arg=-Wl,-z,pack-relative-relocs",
+]

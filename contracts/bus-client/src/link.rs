@@ -336,14 +336,14 @@ pub async fn dial(
 }
 
 /// The first of `attempts` that connects, or why the last one did not.
-pub(crate) async fn first(
-    attempts: impl Iterator<Item = impl Future<Output = Result<Link, Error>>>,
-) -> Result<Link, Error> {
+pub(crate) async fn first<T>(
+    attempts: impl Iterator<Item = impl Future<Output = Result<T, Error>>>,
+) -> Result<T, Error> {
     let mut attempts: FuturesUnordered<_> = attempts.collect();
     let mut failed = Error::lost("there is no address to connect to");
     while let Some(attempt) = attempts.next().await {
         match attempt {
-            Ok(link) => return Ok(link),
+            Ok(connected) => return Ok(connected),
             Err(error) => failed = error,
         }
     }

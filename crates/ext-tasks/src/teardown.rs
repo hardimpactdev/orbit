@@ -612,7 +612,10 @@ fn waking() -> Refusal {
 
 /// Core can remove a stopped Mac VM, but only Tasks may wake it to run Project teardown steps.
 async fn parked_completion(task: &Row, facts: &InstanceFacts) -> HostResult<bool> {
-    if task.merged_at.is_none() || facts.status != "active" || facts.busy || facts.power != "asleep"
+    if !crate::merged::ready_to_complete(task).await?
+        || facts.status != "active"
+        || facts.busy
+        || facts.power != "asleep"
     {
         return Ok(false);
     }
@@ -754,8 +757,7 @@ async fn work_is_safe(
     let (expected, branch) = (expected(binding), binding.name.as_str());
     // Recorded only once the task branch was pushed and its pull request opened or updated.
     let saved = match crate::publish::pull_request(task).await? {
-        // An update someone pushed on GitHub is not in the checkout, which still holds the delivery it updates.
-        Some(pull) => Some(workflow::carry::delivered_head(task, pull.commit).await?),
+        Some(pull) => Some(workflow::carry::checkout_head(task, pull.commit).await?),
         None => None,
     };
     let refuse = async |problems: Vec<String>| {

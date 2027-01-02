@@ -78,7 +78,8 @@ impl ConnId {
 }
 
 /// A way between the Hub and a node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Transport {
     Nats,
     /// The message bus.
@@ -839,6 +840,7 @@ impl Presence {
             seal_key: heartbeat.seal_key,
             ai_router_direct_ready: heartbeat.ai_router_direct_ready,
             hub_public_key: heartbeat.hub_public_key,
+            hub_url: None,
         };
         self.test_put_agent(&node, agent, at);
     }
@@ -932,6 +934,7 @@ pub fn test_agent_state(seal_key: String) -> AgentState {
         seal_key,
         ai_router_direct_ready: false,
         hub_public_key: None,
+        hub_url: None,
     }
 }
 
@@ -1349,7 +1352,7 @@ async fn went_offline(node: &str, at: DateTime<Utc>) {
         tracing::warn!(%node, %err, "persist offline_since");
     }
     node_updated(node).await;
-    if task_node(node).await == Some(TaskNode::Linux) {
+    if instance_node(node).await == Some(InstanceNode::Linux) {
         crate::extensions::spawn_linux_task_capacity_signal().await;
     }
 }
@@ -1484,10 +1487,11 @@ async fn on_came_online(state: &AppState, node: &str) {
     if let Some(wake) = state.hooks.wake_fleet_rollout {
         wake().await;
     }
-    task_node_came_online(node).await;
+    instance_node_came_online(node).await;
     retry_replicas(state, node);
     sync_cluster_lan(state, node);
     reconcile_mac(state, node);
+    state.reconcile_terminals(Some(node));
 }
 
 /// Applies the settings a Mac missed while it was away.
@@ -1588,6 +1592,7 @@ async fn record_state(
     let changed = state.node_states.record(observed, at);
     if queue_events {
         crate::firewall::snapshot::reported(state, node);
+        state.reconcile_terminals(Some(&node.name));
         if let Some(instances) = unsettled.filter(|instances| !instances.is_empty())
             && let Some(settle) = state.hooks.settle_split_grants
         {
@@ -1639,6 +1644,13 @@ fn reconcile_vpn_peers(state: &AppState) {
 #[cfg(any(test, feature = "test-fixtures"))]
 pub async fn test_connect(state: &AppState, node: &str, conn: ConnId, at: DateTime<Utc>) -> bool {
     main_connected(state, node, conn, at).await
+}
+
+/// Ends `node`'s main connection `conn` over NATS in tests. When it was the last one the node is within its disconnect grace,
+/// which never ends here.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn test_disconnect(state: &AppState, node: &str, conn: &ConnId) {
+    state.presence.disconnect(node, conn);
 }
 
 /// Marks `node` offline immediately in tests (simulating a disconnected agent after grace expiry)
@@ -1807,6 +1819,7 @@ async fn take_node_state(
     if node_record.platform == "macos" && node_record.agent && !observed.tools.is_empty() {
         let node_name = observed.node.clone();
         let tools = observed.tools.clone();
+        let packages = observed.packages.clone();
         let tool_names = observed.tool_names.clone();
         let tool_updates = observed.tool_updates.clone();
         let tool_updates_checked_at = observed.tool_updates_checked_at;
@@ -1814,6 +1827,7 @@ async fn take_node_state(
             match db::tools::refresh_macos_observed(
                 &node_name,
                 &tools,
+                &packages,
                 &tool_names,
                 &tool_updates,
                 tool_updates_checked_at,
@@ -1879,7 +1893,7 @@ async fn apply_agent_state(
     if restarted && queue_events {
         let node = node_record.name.clone();
         laravel::task::spawn(async move {
-            if task_node(&node).await.is_some() {
+            if instance_node(&node).await.is_some() {
                 crate::extensions::spawn_node_agent_returned(node).await;
             }
         });
@@ -2050,42 +2064,46 @@ async fn ingress_came_online(state: &AppState, node: &str) {
     }
 }
 
-/// A task node's agent is back: a Linux one frees task capacity, and either kind tells extensions,
-/// so a macOS task start that failed while its runner node was offline retries.
-async fn task_node_came_online(node: &str) {
-    match task_node(node).await {
-        Some(TaskNode::Linux) => {
+/// The agent of a node with Instances is back: a Linux task node frees task capacity, and every kind tells extensions, so what
+/// failed on it while it was offline retries, such as a macOS task start or the read of a production release.
+async fn instance_node_came_online(node: &str) {
+    match instance_node(node).await {
+        Some(InstanceNode::Linux) => {
             crate::extensions::spawn_linux_task_capacity_signal().await;
             crate::extensions::spawn_node_agent_returned(node.to_owned()).await;
         }
-        Some(TaskNode::Mac) => {
+        Some(InstanceNode::Mac | InstanceNode::Production) => {
             crate::extensions::spawn_node_agent_returned(node.to_owned()).await;
         }
         None => {}
     }
 }
 
-/// Where task instances run.
+/// Where Instances run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TaskNode {
-    /// A Linux node with an agent and an active `app-dev` role.
+enum InstanceNode {
+    /// A Linux node with an agent and an active `app-dev` role, which runs task Instances.
     Linux,
+    /// A Linux node with an agent and an active `app-prod` role alone. No task Instance runs there.
+    Production,
     /// A macOS node, a task runner's host.
     Mac,
 }
 
-/// Whether `node` runs task instances, and which kind of node it is.
-async fn task_node(node: &str) -> Option<TaskNode> {
+/// Whether `node` runs Instances, and which kind of node it is.
+async fn instance_node(node: &str) -> Option<InstanceNode> {
     match db::get_node(node).await {
-        Ok(Some(n)) if n.platform == "macos" => Some(TaskNode::Mac),
-        Ok(Some(n))
-            if n.agent
-                && n.platform == "linux"
-                && n.roles
-                    .iter()
-                    .any(|r| r.role == "app-dev" && r.status == "active") =>
-        {
-            Some(TaskNode::Linux)
+        Ok(Some(n)) if n.platform == "macos" => Some(InstanceNode::Mac),
+        Ok(Some(n)) if n.agent && n.platform == "linux" => {
+            let serves = |role: &str| {
+                let mut roles = n.roles.iter();
+                roles.any(|r| r.role == role && r.status == "active")
+            };
+            if serves("app-dev") {
+                Some(InstanceNode::Linux)
+            } else {
+                serves("app-prod").then_some(InstanceNode::Production)
+            }
         }
         Ok(_) => None,
         Err(err) => {
@@ -2577,6 +2595,7 @@ mod tests {
             tool_names: BTreeMap::new(),
             tool_updates: BTreeMap::new(),
             tool_updates_checked_at: None,
+            packages: Default::default(),
             tools: BTreeMap::new(),
             settings: "s".into(),
             reserved: BTreeMap::new(),
@@ -2594,7 +2613,10 @@ mod tests {
             vm_observations: Default::default(),
             devices: None,
             device_settings: None,
+            remote_control_terminal: None,
+            remote_control_terminal_digest: None,
             vm_templates: Vec::new(),
+            database_sizes: None,
             running_vm_templates: Vec::new(),
             vm_template_clis: None,
             lan_addresses: Vec::new(),
@@ -3125,6 +3147,70 @@ mod tests {
         // Another live connection keeps what was said over it.
         test_bus(&state, "a", Some(6)).await;
         assert!(ready());
+    }
+
+    /// The agent's own way to the Hub, over a real bus. After its connection was lost, the first report of the same run is above all
+    /// that the Hub took before, so the Hub takes what it says. An answer alone proves nothing: a report that is no newer gets the
+    /// same one, and changes nothing.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_node_that_reconnects_to_the_bus_is_taken_at_its_word_again() {
+        use crate::live_bus::{LiveBus, eventually, identity};
+        use orbit_ai_forwarder::Uplink;
+
+        let state = (*laravel::container::resolve::<AppState>().await.unwrap()).clone();
+        let mut bus = LiveBus::serving(&state).await;
+        let now = Utc::now();
+        db::insert_node("new", "new", &[], now).await.unwrap();
+        db::access::set_address("new", Some("10.44.0.33"))
+            .await
+            .unwrap();
+        let agent = bus.join(&state, "new").await;
+        answer_nodes(&state);
+        let id = identity("new").await;
+        let uplink = Uplink::over_bus(agent.clone(), &id);
+        let sequence = orbit_proto::state::Sequence::default();
+        let seal_key = seal::SealKey::generate().public();
+        let report = |version: &str| {
+            let mut agent = test_agent_state(seal_key.clone());
+            agent.version = version.into();
+            agent.ai_router_direct_ready = true;
+            minimal_state(&id, None, 0, Some(agent))
+        };
+        let version = || state.presence.last_agent("new").map(|agent| agent.version);
+        let ready = || state.presence.ai_router_direct_ready("new");
+        let mut high = report("1");
+        for _ in 0..5 {
+            sequence.stamp(&mut high);
+            uplink.report_state(&high).await.unwrap();
+        }
+        assert_eq!((high.seq, version()), (5, Some("1".into())));
+        eventually(async || ready()).await;
+
+        bus.stop().await;
+        eventually(async || state.presence.transport("new").is_none()).await;
+        assert!(uplink.report_state(&high).await.is_err());
+        assert!(!ready());
+        bus.start().await;
+        let on_bus = Some(Transport::Bus);
+        eventually(async || state.presence.transport("new") == on_bus).await;
+        agent.connected().await;
+
+        // One that starts to count anew is answered, and says nothing to the Hub.
+        let mut anew = report("2");
+        (anew.boot_id, anew.seq) = (high.boot_id, 1);
+        let answered = async || {
+            eventually(async || uplink.report_state(&anew).await.is_ok()).await;
+        };
+        answered().await;
+        assert_eq!(version(), Some("1".into()), "a receipt is no proof");
+        assert!(!ready());
+        // The agent's own next one.
+        let mut next = report("2");
+        sequence.stamp(&mut next);
+        assert_eq!((next.boot_id, next.seq), (high.boot_id, 6));
+        uplink.report_state(&next).await.unwrap();
+        assert_eq!(version(), Some("2".into()));
+        eventually(async || ready()).await;
     }
 
     /// A report over the bus counts as one over NATS. The bucket keeps the last put from before the node moved, which the Hub
@@ -3849,6 +3935,9 @@ mod tests {
             revoking: false,
             ssh_ports: None,
             boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
+            access: None,
+            switch: None,
+            retirement: None,
             wireguard_listen_port: None,
             applied: None,
         });

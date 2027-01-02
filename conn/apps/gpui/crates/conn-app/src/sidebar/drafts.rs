@@ -1,9 +1,8 @@
 //! Unsent new-thread drafts in the thread sidebar (`SidebarDraftBlock.tsx`). Which drafts get a
 //! row, their order and their label come from `conn_state::sidebar`; this file draws them.
 //!
-//! A row shows the draft's project (pen, favicon, name) above the first line of its prompt.
-//! Click reopens the draft, `x` discards it, right-click opens its menu. A hairline closes the
-//! block.
+//! A row shows the draft's project (favicon, name, pen) above the first line of its prompt.
+//! Click reopens the draft, `x` discards it, right-click opens its menu.
 
 use std::collections::HashSet;
 
@@ -22,18 +21,18 @@ use gpui_kit::{
 use crate::a11y::ConnA11yExt as _;
 use crate::app::ConnMacApp;
 use crate::icons;
-use crate::panels::chrome::ConnTooltipExt as _;
+use crate::panels::chrome::{self, ConnTooltipExt as _};
+use crate::sidebar::thread_list::{
+    LIST_INSET_PX, ROW_END_GAP_PX, ROW_END_PAD_PX, ROW_MARK_GAP_PX, ROW_PAD_PX, ROW_TITLE_PX,
+    row_end_button, row_end_controls,
+};
 use crate::sidebar::tree::{RowFocus, SidebarTree, focus_ring};
 use crate::sidebar::{render_project_favicon, render_project_monogram};
 use crate::theme::{hsla, hsla_alpha};
 
 /// `h-[4.875rem]` row height.
 const DRAFT_ROW_HEIGHT_PX: f32 = 78.0;
-/// `--sidebar-row-content-inset` / `--sidebar-content-inset`.
-const ROW_INSET_X_PX: f32 = 10.0;
 const ROW_INSET_Y_PX: f32 = 8.0;
-/// `rounded-md`.
-const ROW_RADIUS_PX: f32 = 6.0;
 const FAVICON_PX: f32 = 16.0;
 /// `text-xs` project name, `text-sm` preview.
 const PROJECT_FONT_PX: f32 = 12.0;
@@ -66,33 +65,20 @@ pub(crate) struct DraftRowView<'a> {
     pub(crate) project: Option<&'a ProjectShell>,
 }
 
-/// The draft block: one row per draft, then the divider.
+/// One row per draft.
 #[must_use]
-pub(crate) fn render_draft_block(
+pub(crate) fn render_draft_rows(
     rows: &[DraftRowView<'_>],
     tree: &mut SidebarTree,
     tokens: &Tokens,
     cx: &mut Context<'_, ConnMacApp>,
 ) -> Vec<gpui_kit::AnyElement> {
-    if rows.is_empty() {
-        return Vec::new();
-    }
-    let mut elements: Vec<gpui_kit::AnyElement> = rows
-        .iter()
+    rows.iter()
         .map(|view| {
             let focus = tree.row(TreeRow::leaf(draft_tree_key(&view.row.draft_id)), cx);
             render_draft_row(view, &focus, tokens, cx).into_any_element()
         })
-        .collect();
-    elements.push(
-        div()
-            .w_full()
-            .px(px(ROW_INSET_X_PX))
-            .py(px(6.0))
-            .child(div().h(px(1.0)).bg(hsla_alpha(tokens.sidebar_border, 0.60)))
-            .into_any_element(),
-    );
-    elements
+        .collect()
 }
 
 fn render_draft_row(
@@ -105,7 +91,7 @@ fn render_draft_row(
     let muted = hsla(tokens.sidebar_muted_foreground);
     let fg = hsla(tokens.foreground);
     let hover_bg = hsla_alpha(tokens.warning, 0.08);
-    let button_hover = hsla(tokens.sidebar_row_hover);
+    let button_hover = chrome::hover_fill(tokens);
     let project_name = view.project.map_or("", |p| p.title.as_str());
     let favicon = view.project.map_or_else(
         || render_project_monogram("New", FAVICON_PX, tokens),
@@ -115,23 +101,15 @@ fn render_draft_row(
 
     let discard_id = row.draft_id.clone();
     let discard_key_id = row.draft_id.clone();
-    let discard = div()
-        .id(SharedString::from(format!(
-            "sidebar-draft-discard-{}",
-            row.draft_id
-        )))
+    let discard = row_end_button(SharedString::from(format!(
+        "sidebar-draft-discard-{}",
+        row.draft_id
+    )))
         .test_support()
         .a11y_button(
             format!("sidebar.draft.discard.{}", row.draft_id),
             "Discard draft",
         )
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(20.0))
-        .flex_shrink_0()
-        .rounded(px(5.0))
-        .cursor_pointer()
         // Not `invisible()`: a hidden element cannot take keyboard focus, and the button shows
         // on row hover or keyboard focus (`has-[:focus-visible]`).
         .opacity(0.0)
@@ -160,6 +138,9 @@ fn render_draft_row(
     // Where the row was last painted, for a menu opened from the keyboard.
     let measured = std::rc::Rc::clone(&focus.bounds);
     let ring = focus_ring(tokens);
+    // The row's line takes room in GPUI; what is in the row keeps its place.
+    let outlined = tokens.appearance == Appearance::Light && !row.active;
+    let line = if outlined { 1.0 } else { 0.0 };
     let mut card = div()
         .id(SharedString::from(format!(
             "sidebar-draft-row-{}",
@@ -184,9 +165,11 @@ fn render_draft_row(
         .flex_col()
         .w_full()
         .h(px(DRAFT_ROW_HEIGHT_PX))
-        .px(px(ROW_INSET_X_PX))
-        .py(px(ROW_INSET_Y_PX))
-        .rounded(px(ROW_RADIUS_PX))
+        .pl(px(ROW_PAD_PX - line))
+        .pr(px(ROW_END_PAD_PX - line))
+        .pt(px(ROW_INSET_Y_PX - 1.0))
+        .pb(px(ROW_INSET_Y_PX - line))
+        .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
         .border_t_1()
         .cursor_pointer()
         .on_click(cx.listener(move |app, _, window, cx| {
@@ -200,14 +183,14 @@ fn render_draft_row(
             }),
         );
     card = if row.active {
-        card.bg(hsla(tokens.sidebar_row_active))
+        card.bg(chrome::selected_fill(tokens))
             .border_color(hsla_alpha(tokens.shell_divider_raised, 0.50))
     } else {
         card.bg(hsla_alpha(tokens.warning, 0.04))
             .border_color(gpui_kit::transparent_black())
             .hover(move |s| s.bg(hover_bg))
     };
-    if tokens.appearance == Appearance::Light && !row.active {
+    if outlined {
         card = card
             .border_1()
             .border_color(hsla_alpha(tokens.sidebar_border, 0.70));
@@ -217,16 +200,12 @@ fn render_draft_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(ROW_END_GAP_PX))
         .w_full()
         .h(px(20.0))
+        .flex_none()
         .min_w_0()
-        .child(icons::concept(
-            "superhero/edit.svg",
-            12.0,
-            hsla(tokens.warning_foreground),
-        ))
-        .child(favicon)
+        .child(favicon.mr(px(ROW_MARK_GAP_PX - ROW_END_GAP_PX)))
         .child(
             div()
                 .flex_1()
@@ -237,19 +216,29 @@ fn render_draft_row(
                 .text_color(muted)
                 .child(project_name.to_owned()),
         )
-        .child(discard);
+        .child(icons::concept(
+            "superhero/edit.svg",
+            12.0,
+            hsla(tokens.warning_foreground),
+        ))
+        .child(row_end_controls([discard.into_any_element()]));
     let preview = div()
         .mt(px(2.0))
+        // Under the project's name. The row has room for two lines.
+        .pl(px(ROW_TITLE_PX - ROW_PAD_PX))
+        .flex_none()
         .w_full()
         .min_w_0()
-        .truncate()
+        .overflow_hidden()
+        .text_ellipsis()
+        .line_clamp(2)
         .text_size(px(PREVIEW_FONT_PX))
         .line_height(px(PREVIEW_LINE_PX))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .text_color(fg.opacity(0.9))
         .child(row.preview.clone());
 
-    div().w_full().py(px(2.0)).child(
+    div().w_full().flex_none().child(
         card.child(top)
             .child(preview)
             .child(
@@ -293,11 +282,11 @@ pub(crate) fn render_draft_undo_notice(
         .items_center()
         .gap(px(8.0))
         .flex_shrink_0()
-        .mx(px(8.0))
-        .mb(px(8.0))
-        .px(px(ROW_INSET_X_PX))
+        .mx(px(LIST_INSET_PX))
+        .mb(px(LIST_INSET_PX))
+        .px(px(ROW_PAD_PX))
         .h(px(36.0))
-        .rounded(px(ROW_RADIUS_PX))
+        .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
         .border_1()
         .border_color(hsla_alpha(tokens.sidebar_border, 0.70))
         .text_size(px(PROJECT_FONT_PX))

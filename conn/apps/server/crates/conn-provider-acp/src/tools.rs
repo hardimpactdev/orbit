@@ -1225,7 +1225,7 @@ pub(crate) fn conn_mcp_call(tool: &ToolState) -> Option<(String, Value)> {
         if let (true, Some(server), Some(name)) = (is_mcp, field("server"), field("tool")) {
             (format!("{server}.{name}"), arguments("arguments"))
         } else if let (Some(server), Some(name)) = (field("ServerName"), field("ToolName")) {
-            // Antigravity's `call_mcp_tool`, for tools its context budget left out.
+            // Antigravity's `call_mcp_tool`, which loads a server's tools on demand.
             (format!("{server}.{name}"), arguments("Arguments"))
         } else {
             // Antigravity titles a call "Running <tool>" or, from agy 1.5.8, "Run mcp_<server>_<tool>".
@@ -1272,9 +1272,9 @@ mod conn_mcp_call_tests {
         }
     }
 
-    /// The `tool_call` frames agy 1.5.26 sent for `conn.send_to_user` (recorded live): loaded
-    /// eagerly (`eagerMcpServers`) the tool is `mcp_conn_send_to_user`; loaded lazily it goes
-    /// through `call_mcp_tool`. Both resolve to Conn's tool.
+    /// The `tool_call` frames agy 1.5.26 sent for `conn.send_to_user` (recorded live): a
+    /// tool in the prompt is `mcp_conn_send_to_user`; one loaded on demand goes through
+    /// `call_mcp_tool`. Both resolve to Conn's tool.
     #[test]
     fn agy_1_5_26_eager_and_lazy_conn_calls_resolve() {
         let eager = tool(

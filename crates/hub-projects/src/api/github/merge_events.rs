@@ -29,6 +29,7 @@ struct Delivery {
     action: Option<String>,
     #[serde(rename = "ref")]
     reference: Option<String>,
+    before: Option<String>,
     after: Option<String>,
     #[serde(default)]
     deleted: bool,
@@ -68,6 +69,10 @@ struct Changes {
 #[derive(Deserialize)]
 struct RepositoryName {
     full_name: String,
+    default_branch: Option<String>,
+    /// A number in a `push` delivery, and a date in any other.
+    #[serde(default)]
+    pushed_at: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -197,12 +202,21 @@ struct Head {
 }
 
 #[derive(Deserialize)]
+struct MergeGroupCommit {
+    #[serde(default)]
+    timestamp: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
 struct MergeGroup {
     head_ref: String,
     base_ref: String,
     /// The synthetic merge group commit.
     #[serde(default)]
     head_sha: Option<Commit>,
+    /// Metadata of the synthetic merge group commit, carrying GitHub's creation timestamp.
+    #[serde(default)]
+    head_commit: Option<MergeGroupCommit>,
 }
 
 impl MergeGroup {
@@ -299,6 +313,28 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
                 green,
             })
         }
+        ("check_suite", Some("requested" | "rerequested")) => {
+            let check = delivery.check_suite?;
+            Some(MergeEvent::ChecksRunning {
+                head: check.head_sha,
+                pulls: check
+                    .pull_requests
+                    .into_iter()
+                    .map(|pr| pr.number)
+                    .collect(),
+            })
+        }
+        ("check_run", Some("created" | "rerequested")) => {
+            let check = delivery.check_run?;
+            Some(MergeEvent::ChecksRunning {
+                head: check.head_sha,
+                pulls: check
+                    .pull_requests
+                    .into_iter()
+                    .map(|pr| pr.number)
+                    .collect(),
+            })
+        }
         ("status", _)
             if matches!(
                 delivery.state.as_deref(),
@@ -322,13 +358,26 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
                     .collect(),
             })
         }
+        ("status", _) if delivery.state.as_deref() == Some("pending") => {
+            Some(MergeEvent::ChecksRunning {
+                head: delivery.sha?,
+                pulls: Vec::new(),
+            })
+        }
         ("push", _) if !delivery.deleted => Some(MergeEvent::Push {
             branch: delivery
                 .reference?
                 .strip_prefix("refs/heads/")
                 .filter(|branch| !branch.is_empty())?
                 .to_owned(),
+            default_branch: delivery.repository.default_branch,
+            // All zeros for a new branch, which left no commit behind.
+            before: delivery
+                .before
+                .filter(|commit| commit.bytes().any(|digit| digit != b'0'))
+                .and_then(|commit| Commit::parse(&commit)),
             head: Commit::parse(&delivery.after?)?,
+            pushed_at: delivery.repository.pushed_at.as_i64(),
         }),
         ("pull_request", Some("edited")) if delivery.changes.is_some_and(|c| c.base.is_some()) => {
             let pull = delivery.pull_request?;
@@ -349,6 +398,12 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
                 reopened: action == "reopened",
             })
         }
+        ("pull_request", Some("enqueued")) => {
+            let pull = delivery.pull_request?;
+            Some(MergeEvent::Enqueued {
+                number: pull.number,
+            })
+        }
         ("pull_request", Some("dequeued")) => {
             let pull = delivery.pull_request?;
             Some(MergeEvent::Dequeued {
@@ -362,6 +417,7 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
             Some(MergeEvent::MergeGroupDestroyed {
                 number: group.pull_number()?,
                 group: group.head_sha,
+                group_at: group.head_commit.and_then(|commit| commit.timestamp),
                 reason: delivery.reason,
             })
         }
@@ -374,9 +430,14 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
                 merge_commit_sha: pull.merge_commit_sha,
             })
         }
-        ("merge_group", Some("checks_requested")) => Some(MergeEvent::MergeGroup {
-            number: delivery.merge_group?.pull_number()?,
-        }),
+        ("merge_group", Some("checks_requested")) => {
+            let group = delivery.merge_group?;
+            Some(MergeEvent::MergeGroup {
+                number: group.pull_number()?,
+                group: group.head_sha,
+                group_at: group.head_commit.and_then(|commit| commit.timestamp),
+            })
+        }
         ("pull_request_review", Some("submitted")) => {
             let review = delivery.review?;
             let source = FeedbackSource::Review(review.id);
@@ -490,7 +551,7 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
                     base.clone(),
                     Some(head.clone()),
                     merge_commit_sha.clone(),
-                    merged_at.unwrap_or_else(Utc::now),
+                    *merged_at,
                 )
                 .await
             {
@@ -601,9 +662,28 @@ mod tests {
     fn pushes_and_red_checks_are_read_for_conflicts_but_never_as_green() {
         let push = parse("push", json!({"ref": "refs/heads/main", "after": SHA}));
         assert!(
-            matches!(&push, Some(MergeEvent::Push { branch, head }) if branch == "main" && head.as_str() == SHA),
+            matches!(&push, Some(MergeEvent::Push { branch, default_branch: None, before: None, head, pushed_at: None }) if branch == "main" && head.as_str() == SHA),
             "{push:?}"
         );
+        // The commit it left, and GitHub's time of it. A new branch left none.
+        let before = "c".repeat(40);
+        for (left, known) in [(before.clone(), Some(before)), ("0".repeat(40), None)] {
+            let body = json!({"ref": "refs/heads/main", "before": left, "after": SHA,
+                "repository": {"full_name": "acme/shop", "default_branch": "trunk", "pushed_at": 1_800_000_000}});
+            let push = signal("push", serde_json::from_value(body).unwrap());
+            let Some(MergeEvent::Push {
+                before,
+                default_branch,
+                pushed_at,
+                ..
+            }) = push
+            else {
+                panic!("{push:?}")
+            };
+            assert_eq!(before.map(|before| before.as_str().to_owned()), known);
+            assert_eq!(pushed_at, Some(1_800_000_000));
+            assert_eq!(default_branch.as_deref(), Some("trunk"));
+        }
         for ignored in [
             json!({"ref": "refs/heads/main", "after": SHA, "deleted": true}),
             json!({"ref": "refs/tags/v1", "after": SHA}),
@@ -656,7 +736,42 @@ mod tests {
             status("success"),
             Some(MergeEvent::Checks { green: true, .. })
         ));
-        assert!(status("pending").is_none());
+        assert!(matches!(
+            status("pending"),
+            Some(MergeEvent::ChecksRunning { head, pulls }) if head.as_str() == SHA && pulls.is_empty()
+        ));
+        for action in ["requested", "rerequested"] {
+            let suite = parse(
+                "check_suite",
+                json!({
+                    "action": action,
+                    "check_suite": {"head_sha": SHA, "pull_requests": [{"number": 7}]}
+                }),
+            );
+            assert!(
+                matches!(suite, Some(MergeEvent::ChecksRunning { head, pulls })
+                    if head.as_str() == SHA && pulls == vec![7]),
+                "check_suite {action}"
+            );
+        }
+        for action in ["created", "rerequested"] {
+            let run = parse(
+                "check_run",
+                json!({"action": action, "check_run": {"head_sha": SHA}}),
+            );
+            assert!(
+                matches!(run, Some(MergeEvent::ChecksRunning { head, pulls })
+                    if head.as_str() == SHA && pulls.is_empty()),
+                "check_run {action}"
+            );
+        }
+        assert!(
+            parse(
+                "check_run",
+                json!({"action": "in_progress", "check_run": {"head_sha": SHA}})
+            )
+            .is_none()
+        );
 
         let pull = json!({"number": 7, "head": {"sha": SHA}});
         let retargeted = parse(
@@ -697,13 +812,25 @@ mod tests {
             "merge_group",
             json!({"action": "destroyed", "reason": "invalidated", "merge_group": {
                 "head_ref": "refs/heads/gh-readonly-queue/main/pr-7-0123", "base_ref": "refs/heads/main",
-                "head_sha": SHA
+                "head_sha": SHA, "head_commit": {"timestamp": "2026-12-31T18:00:00Z"}
             }}),
         );
         assert!(
-            matches!(&destroyed, Some(MergeEvent::MergeGroupDestroyed { number: 7, group: Some(group), reason: Some(reason) })
+            matches!(&destroyed, Some(MergeEvent::MergeGroupDestroyed { number: 7, group: Some(group), group_at: Some(_), reason: Some(reason) })
                 if group.as_str() == SHA && reason == "invalidated"),
             "{destroyed:?}"
+        );
+        let requested = parse(
+            "merge_group",
+            json!({"action": "checks_requested", "merge_group": {
+                "head_ref": "refs/heads/gh-readonly-queue/main/pr-7-0123", "base_ref": "refs/heads/main",
+                "head_sha": SHA, "head_commit": {"timestamp": "2026-12-31T18:01:00Z"}
+            }}),
+        );
+        assert!(
+            matches!(&requested, Some(MergeEvent::MergeGroup { number: 7, group: Some(group), group_at: Some(_) })
+                if group.as_str() == SHA),
+            "{requested:?}"
         );
 
         let reopened = parse(
@@ -771,7 +898,10 @@ mod tests {
         let pull = json!({"number": 7, "head": {"sha": SHA}});
         let enqueued =
             json!({"action": "enqueued", "pull_request": pull, "sender": {"type": "User"}});
-        assert!(parse("pull_request", enqueued).is_none());
+        assert!(matches!(
+            parse("pull_request", enqueued),
+            Some(MergeEvent::Enqueued { number: 7 })
+        ));
         let draft = json!({"action": "converted_to_draft", "pull_request": pull, "sender": {"type": "User"}});
         assert!(parse("pull_request", draft).is_none());
         let ready = parse(

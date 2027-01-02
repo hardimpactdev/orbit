@@ -26,7 +26,7 @@
       "  %%> Checks:",
       "  %%> - Hub access: a node grant alone (`403 node_access.required`) and a call vouched for a guest (`403 instance_caller.refused`) are refused",
       "  %%> - request bounds (`422 validation.failed`)",
-      "  %%> - a restricted Linux task copy, never production, a default or a macOS VM (`409 instance.restricted_required`)",
+      "  %%> - a restricted Linux copy, whether a task, a schedule run or a caller owns it, never production, a default or a macOS VM (`409 instance.restricted_required`)",
       "  %%> - active and awake (`409 instance.exec_unavailable`), not held by another Operation (`409 operation.target_busy`), node online (`409 node.offline`)",
       "  alt admitted",
       "    G->>D: Record instance.exec Operation<br/>command digest and length only",

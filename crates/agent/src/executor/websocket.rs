@@ -64,12 +64,10 @@ pub fn listener(ctx: &Context, params: &Value) -> Result<Value, String> {
         changed
     });
     if wait_for_registry {
-        let runtime = ctx
-            .nats
-            .as_ref()
-            .ok_or("websocket registry requires NATS")?;
+        let link = ctx.link.as_ref();
+        let link = link.ok_or("websocket registry requires the Hub")?;
         let mut ready = ctx.websocket_ready.clone();
-        runtime.runtime.block_on(async {
+        link.runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(60), ready.wait_for(|ready| *ready))
                 .await
                 .map_err(|_| "websocket registry did not reach Reverb")?

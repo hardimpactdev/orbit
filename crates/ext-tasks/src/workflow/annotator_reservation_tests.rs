@@ -87,7 +87,7 @@ async fn annotator_reservation_a_merge_releases_before_teardown(_app: Applicatio
             Some("main".into()),
             Some(commit(HEAD)),
             None,
-            Utc::now(),
+            Some(Utc::now()),
         )
         .await
         .unwrap();
@@ -97,7 +97,7 @@ async fn annotator_reservation_a_merge_releases_before_teardown(_app: Applicatio
     assert!(task.ended_at.is_none());
     assert_eq!(owner(group.project_id).await, None);
 
-    // The end then fails to remove the Instance: the task stays open, and the Project stays free.
+    // The end commits completion immediately, keeps the Instance for cleanup retry, and the Project stays free.
     for _ in 0..600 {
         if destroys(&fake) > 0
             && crate::retries::get(group.id, crate::retries::RetryKind::Cleanup)
@@ -121,7 +121,15 @@ async fn annotator_reservation_a_merge_releases_before_teardown(_app: Applicatio
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(destroys(&fake), 1);
-    assert!(tasks::find(group.id).await.unwrap().ended_at.is_none());
+    let ended = tasks::find(group.id).await.unwrap();
+    assert_eq!(tasks::status_of(&ended).unwrap(), TaskStatus::Completed);
+    assert!(ended.ended_at.is_some());
+    assert!(
+        tasks_store::task_instance(group.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(owner(group.project_id).await, None);
 }
 
@@ -144,6 +152,7 @@ async fn annotator_reservation_a_late_merge_of_an_earlier_task_keeps_its_success
             issue: None,
             runner: None,
             mode: None,
+            owner: None,
             ready_at: None,
         },
         Utc::now(),
@@ -158,7 +167,7 @@ async fn annotator_reservation_a_late_merge_of_an_earlier_task_keeps_its_success
             Some("main".into()),
             Some(commit(HEAD)),
             None,
-            Utc::now(),
+            Some(Utc::now()),
         )
         .await
         .unwrap();

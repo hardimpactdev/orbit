@@ -1,12 +1,13 @@
 //! Operation routes and public Operation views.
 //!
 //! Ported from Orbit's `operation_show.rs` (`public_input`, `summary`, `poll_after_seconds` backoff).
-//! Left out: old PHP Orbit columns not present on the `operations` table (`target_type`, `target_id`,
-//! `sequence`, `current_step`, `failed_step`, `attempts`, `triggered_by`, `cancel_requested`,
-//! `caller_node_id`, `caller_node_name`, `overdue_since`, `hold_wait_reason`, `assistance`, `steps`);
+//! Left out: old PHP Orbit columns not present on the `operations` table (`sequence`, `current_step`,
+//! `failed_step`, `attempts`, `triggered_by`, `cancel_requested`, `caller_node_id`, `caller_node_name`,
+//! `overdue_since`, `hold_wait_reason`, `assistance`, `steps`);
 //! Orbit exposes live phases under `progress`.
 
 use axum::{
+    Extension,
     extract::{Path, Query, rejection::QueryRejection},
     response::Response,
 };
@@ -17,14 +18,16 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use orbit_hub_shared_operations::{
-    NOT_FOUND, OperationRecord, OperationStatus, ProgressPhase, operation_show,
+    NOT_FOUND, OperationRecord, OperationStatus, ProgressPhase, TaskTarget, operation_show,
 };
 
 use super::{
-    ApiError, ApiResult, accepted, data, decode_cursor, defined_answer, encode_cursor, page,
-    page_limit,
+    ApiError, ApiResult, accepted, data, decode_cursor, defined_answer, encode_cursor,
+    finished_place, finished_window, page, page_limit,
 };
-use crate::db::{self, Operation, OperationFilter, OperationSummary, Status};
+use crate::access::Caller;
+use crate::db::operation_list::{self, Filter, Order, TARGET_KINDS};
+use crate::db::{self, Operation, OperationSummary, Status};
 
 /// Minimum seconds a caller waits before reading a running Operation again.
 pub const POLL_AFTER_SECS: u64 = 2;
@@ -196,14 +199,19 @@ fn view_at(op: Operation, now: DateTime<Utc>) -> Value {
 /// None today: every stored Operation fits the shared record. The `Result` keeps the caller's signature.
 pub fn accepted_record(op: Operation) -> ApiResult<OperationRecord> {
     let input = public_input(&op);
-    Ok(operation_record(op, input, None, Utc::now()))
+    Ok(operation_record(op, input, None, None, Utc::now()))
 }
 
 /// The Operation as `operation:show` shows it (`gw:operation_show.rs:299-405`): the shared [`OperationRecord`] with
-/// compact scalar-only [`public_input`], [`poll_after_seconds`], and the stored `progress` phases.
-fn summary_at(op: Operation, progress: Vec<ProgressPhase>, now: DateTime<Utc>) -> OperationRecord {
+/// compact scalar-only [`public_input`], [`poll_after_seconds`], the stored `progress` phases, and the task it is about.
+fn summary_at(
+    op: Operation,
+    progress: Vec<ProgressPhase>,
+    target: Option<TaskTarget>,
+    now: DateTime<Utc>,
+) -> OperationRecord {
     let input = compact_input(public_input(&op));
-    operation_record(op, input, Some(progress), now)
+    operation_record(op, input, Some(progress), target, now)
 }
 
 /// The shared wire record of `op` with its public `input` view. `input` and the stored `result` keep whatever JSON
@@ -212,6 +220,7 @@ fn operation_record(
     mut op: Operation,
     input: Value,
     progress: Option<Vec<ProgressPhase>>,
+    target: Option<TaskTarget>,
     now: DateTime<Utc>,
 ) -> OperationRecord {
     if let Some(result) = &mut op.result {
@@ -236,6 +245,7 @@ fn operation_record(
         created_at: timestamp(op.created_at),
         finished_at: op.finished_at.map(timestamp),
         progress,
+        target,
     }
 }
 
@@ -257,54 +267,149 @@ struct ListQuery {
     node: Option<String>,
     kind: Option<String>,
     status: Option<String>,
+    target_type: Option<String>,
+    target_id: Option<String>,
+    error_code: Option<String>,
+    finished_from: Option<String>,
+    finished_before: Option<String>,
+    sort: Option<String>,
     limit: Option<usize>,
     cursor: Option<String>,
 }
 
-async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
-    let Query(q) = query?;
-    list_page(q).await
-}
-
-async fn list_page(q: ListQuery) -> ApiResult {
-    let limit = page_limit(q.limit)?;
-    let status = match q.status.as_deref() {
-        None => None,
-        Some(s) => Some(Status::parse(s).ok_or_else(|| {
-            ApiError::validation(
+impl ListQuery {
+    /// The filters that the caller gave, without the node.
+    fn filter(&self) -> ApiResult<Filter<'_>> {
+        let window = finished_window(
+            self.finished_from.as_deref(),
+            self.finished_before.as_deref(),
+        )?;
+        let status = self.status.as_deref().map(|status| {
+            Status::parse(status).ok_or_else(|| {
+                ApiError::validation(
+                    "status",
+                    "status must be queued, running, succeeded, failed or cancelled",
+                )
+            })
+        });
+        let status = status.transpose()?;
+        if window.is_some() && status.is_some_and(Status::is_open) {
+            return Err(ApiError::validation(
                 "status",
-                "status must be queued, running, succeeded, failed or cancelled",
-            )
-        })?),
-    };
-    let before = match q.cursor.as_deref() {
-        None => None,
-        Some(c) => Some(
-            decode_cursor(c)?
-                .parse::<i64>()
-                .map_err(|_| ApiError::validation("cursor", "invalid cursor"))?,
-        ),
-    };
-    let filter = OperationFilter {
-        node: q.node.as_deref(),
-        kind: q.kind.as_deref(),
-        status,
-        before,
-    };
-    let mut rows = db::list_operations(&filter, limit + 1).await?;
-    let next = if rows.len() > limit {
-        rows.truncate(limit);
-        rows.last()
-            .map(|(rowid, _)| encode_cursor(&rowid.to_string()))
-    } else {
-        None
-    };
-    let items: Vec<Value> = rows.into_iter().map(|(_, op)| row(op)).collect();
-    Ok(page(items, next))
+                "status must be succeeded, failed or cancelled with finished_from",
+            ));
+        }
+        let target = match (self.target_type.as_deref(), self.target_id.as_deref()) {
+            (None, None) => None,
+            (Some(kind), Some(id)) => Some((kind, id)),
+            (None, _) => {
+                return Err(ApiError::validation(
+                    "target_type",
+                    "target_type is required with target_id",
+                ));
+            }
+            (_, None) => {
+                return Err(ApiError::validation(
+                    "target_id",
+                    "target_id is required with target_type",
+                ));
+            }
+        };
+        if target.is_some_and(|(kind, _)| !TARGET_KINDS.contains(&kind)) {
+            return Err(ApiError::validation(
+                "target_type",
+                format!("target_type must be one of {}", TARGET_KINDS.join(", ")),
+            ));
+        }
+        Ok(Filter {
+            nodes: None,
+            kind: self.kind.as_deref(),
+            status,
+            target,
+            error_code: self.error_code.as_deref(),
+            window,
+        })
+    }
+
+    /// The order that the caller asked for, from its cursor on. A cursor belongs to one order.
+    async fn order(&self, filter: &Filter<'_>) -> ApiResult<Order> {
+        let cursor = self.cursor.as_deref();
+        let nodes = filter.nodes.as_deref();
+        let order = match (self.sort.as_deref(), &filter.window, cursor) {
+            (Some("-duration"), _, None) => Some(Order::longest(nodes).await?),
+            (Some("-duration"), _, Some(cursor)) => {
+                Order::longest_after(&decode_cursor(cursor)?, nodes).await?
+            }
+            (Some(_), ..) => return Err(ApiError::validation("sort", "sort must be -duration")),
+            (None, Some(window), cursor) => Some(Order::Finished(
+                cursor
+                    .map(|cursor| finished_place(cursor, window))
+                    .transpose()?,
+            )),
+            (None, None, None) => Some(Order::Newest(None)),
+            (None, None, Some(cursor)) => {
+                Order::newest_after(&decode_cursor(cursor)?, nodes).await?
+            }
+        };
+        order.ok_or_else(|| ApiError::validation("cursor", "invalid cursor"))
+    }
 }
 
-async fn show(Path(id): Path<String>) -> ApiResult<Response> {
-    let record = record(&id).await?;
+/// The Operations on the nodes that the caller reaches, and how many of them match.
+async fn list(
+    state: Inject<crate::AppState>,
+    Extension(caller): Extension<Caller>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> ApiResult {
+    let Query(q) = query?;
+    let limit = page_limit(q.limit)?;
+    let mut filter = q.filter()?;
+    let reached = crate::access::reached_nodes(&state, &caller).await?;
+    filter.nodes = operation_list::nodes(reached.as_deref(), q.node.as_deref()).await?;
+    let order = q.order(&filter).await?;
+    let mut rows = operation_list::list(&filter, &order, limit + 1).await?;
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let next = rows.last().filter(|_| more);
+    let next = next.map(|last| encode_cursor(&order.position(last)));
+    name_tasks(&state, &caller, &mut rows).await?;
+    let (total, capped) = operation_list::total(&filter).await?;
+    let items: Vec<Value> = rows.into_iter().map(|one| row(one.operation)).collect();
+    let mut answer = page(items, next);
+    answer.0["meta"]["total"] = json!(total);
+    answer.0["meta"]["total_capped"] = json!(capped);
+    Ok(answer)
+}
+
+/// Gives each task that `rows` are about the identifier and title that `caller` may see.
+async fn name_tasks(
+    state: &crate::AppState,
+    caller: &Caller,
+    rows: &mut [operation_list::Listed],
+) -> ApiResult<()> {
+    let (mut targets, mut records) = (Vec::new(), Vec::new());
+    for operation in rows.iter_mut().map(|row| &mut row.operation) {
+        if operation.target.kind == "task"
+            && let Some(id) = operation.target.id.as_i64()
+        {
+            records.push((id, operation.created_at));
+            targets.push(&mut operation.target);
+        }
+    }
+    let tasks = crate::extensions::task_targets(state, caller, &records).await?;
+    for (target, task) in targets.into_iter().zip(tasks) {
+        target.name = task.name;
+        target.title = task.title;
+    }
+    Ok(())
+}
+
+async fn show(
+    state: Inject<crate::AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let record = record(&state, &caller, &id).await?;
     Ok(defined_answer(
         &operation_show::OPERATION,
         200,
@@ -336,11 +441,19 @@ async fn cancel(state: Inject<crate::AppState>, Path(id): Path<String>) -> ApiRe
     ))
 }
 
-/// The Operation as `operation:show` shows it, with its compact input, backoff, and progress.
-async fn record(id: &str) -> ApiResult<OperationRecord> {
+/// The Operation as `operation:show` shows it, with its compact input, backoff, progress, and the task it is about.
+async fn record(state: &crate::AppState, caller: &Caller, id: &str) -> ApiResult<OperationRecord> {
     let op = find(id).await?;
     let progress = crate::operations::progress::list(op.id).await?;
-    Ok(summary_at(op, progress, Utc::now()))
+    let task = operation_list::task(op.id).await?;
+    let task = task.map(|task| (task, op.created_at));
+    let target = crate::extensions::task_targets(state, caller, task.as_slice()).await?;
+    Ok(summary_at(
+        op,
+        progress,
+        target.into_iter().next(),
+        Utc::now(),
+    ))
 }
 
 async fn find(id: &str) -> ApiResult<Operation> {

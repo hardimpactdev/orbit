@@ -135,10 +135,10 @@ impl Worker<'_> {
         self.vacant(self.inventory()?)
     }
 
-    /// `vms`, when none of them runs or belongs to a task and no port is reserved.
+    /// No Mac guest runs, no task or converge clone remains and no port is reserved.
     fn vacant(&self, vms: Vec<VmEntry>) -> Check<Vec<VmEntry>> {
         if vms.iter().any(|vm| {
-            !vm.is_stopped()
+            (!vm.is_linux() && !vm.is_stopped())
                 || orbit_clone_instance(&vm.name).is_some()
                 || is_converge_clone(&vm.name)
         }) {
@@ -269,7 +269,7 @@ impl Worker<'_> {
             return Err(REFUSED);
         }
         let journal =
-            Journal::open(&crate::macos::nats::journal_dir(self.state)).map_err(|_| REFUSED)?;
+            Journal::open(&crate::macos::context::journal_dir(self.state)).map_err(|_| REFUSED)?;
         let fence = format!("{op}.provider-template.fenced.0");
         let pending = self.state.join(PENDING);
         let saved: Option<Run> = match fs::read(&pending) {

@@ -25,7 +25,7 @@ Each start is one run in [`project:schedule:runs`](/api/project-schedule/runs), 
 
 ### Tasks on a calendar
 
-A Project schedule with `target_kind: "task"` creates one automated [task](/concepts/tasks) for each run, on the same calendars. It has no `environments`. Its `spec` holds the `calendar`, and the `title`, `brief`, `objectives`, and optional `runner` and `excluded_changes` of the task. Orbit checks them when you save the Project schedule and again at each run, with the rules of a [`task:create`](/api/task/create) in `todo`. The Project must use the GitHub App, and Tasks must be on when it runs.
+A Project schedule with `target_kind: "task"` creates one autopilot [task](/concepts/tasks) for each run, on the same calendars. It has no `environments`. Its `spec` holds the `calendar`, and the `title`, `brief`, `objectives`, and optional `runner` and `excluded_changes` of the task. Orbit checks them when you save the Project schedule and again at each run, with the rules of a [`task:create`](/api/task/create) in `todo`. The Project must use the GitHub App, and Tasks must be on when it runs.
 
 The task is an ordinary one: it has no subtasks, uses the Hub's default task models, and starts, waits and publishes as every other task. Its `source_link` names the run that created it.
 
@@ -43,7 +43,7 @@ A run goes through these steps, shown as its `lifecycle_phase` in [`project:sche
 4. **`cleaning_up`**: the pull request has the commit, the publication failed for good, [`schedule-run:complete`](/api/schedule-run/complete) said how the run ended, or it passed its deadline. The Hub stops the commands and destroys the Instance.
 5. **`terminal`**: the node confirmed that the Instance is gone.
 
-Instead of 3 and 4, a run can be **`handed_off`**: its change fails the Project's checks, and [`schedule-run:repair`](/api/schedule-run/repair) gave it to one automated task that repairs it in the same Instance. The task then owns the Instance, and its end destroys it. The run stays `running` until then, also past its deadline, and ends `succeeded` when the task was completed, else `failed`. The task opens its own pull request.
+Instead of 3 and 4, a run can be **`handed_off`**: its change fails the Project's checks, and [`schedule-run:repair`](/api/schedule-run/repair) gave it to one autopilot task that repairs it in the same Instance. The task then owns the Instance, and its end destroys it. The run stays `running` until then, also past its deadline, and ends `succeeded` when the task was completed, else `failed`. The task opens its own pull request.
 
 A run has one owner at a time, so a deadline never destroys the Instance of a run that is being published or repaired.
 

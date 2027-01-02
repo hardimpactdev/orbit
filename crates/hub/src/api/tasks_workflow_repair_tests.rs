@@ -158,8 +158,8 @@ async fn a_repair_needs_a_claimed_run_with_a_new_commit() {
                 (
                     "DELETE FROM instance_restricted_guests
                      WHERE instance_id = (SELECT instance_id FROM project_schedule_runs WHERE id = ?1)",
-                    "INSERT INTO instance_restricted_guests (instance_id)
-                     SELECT instance_id FROM project_schedule_runs WHERE id = ?1",
+                    "INSERT INTO instance_restricted_guests (instance_id, owner)
+                     SELECT instance_id, 'schedule_run' FROM project_schedule_runs WHERE id = ?1",
                     "workflow.instance_unavailable",
                 ),
                 // The commit the run names is not the one the Instance started from.
@@ -230,7 +230,7 @@ async fn a_repair_task_goes_on_in_the_prepared_instance_until_it_ends() {
 
             let shown = show(&s, &json!(task)).await;
             assert_eq!(shown["status"], "running", "{shown}");
-            assert_eq!(shown["mode"], "automated");
+            assert_eq!(shown["mode"], "autopilot");
             assert_eq!(shown["attention"]["reason"], "turn_failed", "{shown}");
             let brief = shown["brief"].as_str().unwrap();
             assert!(brief.chars().count() <= 8000 && !brief.contains(SECRET), "{brief}");

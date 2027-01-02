@@ -49,9 +49,17 @@ pub const NATS_SERVER_VERSION: &str = "2.15.2";
 pub const NATS_SERVER_LINUX_AMD64_SHA256: &str =
     "67cb8e10bc6f0c4b47f75a728529a20953dbae2a4f9a4a52ae8517d65ae303ff";
 
-/// SHA-256 of the `nats-server` executable inside that archive, which a running broker's process is compared with.
+/// SHA-256 of the `nats-server` executable inside the Linux x86_64 archive, which a running broker's process is compared with.
 pub const NATS_SERVER_LINUX_AMD64_EXECUTABLE_SHA256: &str =
     "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66";
+
+/// SHA-256 of the release's `nats-server-v{version}-linux-arm64.tar.gz`, as its `SHA256SUMS` lists it.
+pub const NATS_SERVER_LINUX_ARM64_SHA256: &str =
+    "bc2c788dcbf2849af749564e06a0d48c19bced851f2d68a2e21c54d078949b28";
+
+/// SHA-256 of the `nats-server` executable inside the Linux arm64 archive.
+pub const NATS_SERVER_LINUX_ARM64_EXECUTABLE_SHA256: &str =
+    "9f03b5f7b53b1d3dd3474dce5744b4b55149ceafd8bbeded0ae4c27695c4aeb4";
 
 /// Secret text, such as a private key PEM. `Debug` prints `[REDACTED]`, and the memory is cleared on drop. It
 /// serializes as the plain string, so it belongs only inside a sealed order.
@@ -136,13 +144,39 @@ pub struct ServerBinary {
 impl ServerBinary {
     /// The pinned release ([`NATS_SERVER_VERSION`]) for Linux x86_64.
     pub fn pinned() -> Self {
+        Self::pinned_for(crate::role_settings::LinuxArchitecture::X86_64)
+    }
+
+    /// The pinned release ([`NATS_SERVER_VERSION`]) for the given Linux architecture.
+    pub fn pinned_for(arch: crate::role_settings::LinuxArchitecture) -> Self {
         let version = NATS_SERVER_VERSION;
+        let (target, sha256) = match arch {
+            crate::role_settings::LinuxArchitecture::X86_64 => {
+                ("linux-amd64", NATS_SERVER_LINUX_AMD64_SHA256)
+            }
+            crate::role_settings::LinuxArchitecture::Aarch64 => {
+                ("linux-arm64", NATS_SERVER_LINUX_ARM64_SHA256)
+            }
+        };
         Self {
             version: version.to_owned(),
             url: format!(
-                "https://github.com/nats-io/nats-server/releases/download/v{version}/nats-server-v{version}-linux-amd64.tar.gz"
+                "https://github.com/nats-io/nats-server/releases/download/v{version}/nats-server-v{version}-{target}.tar.gz"
             ),
-            sha256: NATS_SERVER_LINUX_AMD64_SHA256.to_owned(),
+            sha256: sha256.to_owned(),
+        }
+    }
+
+    /// The pinned executable SHA-256 for the given Linux architecture.
+    #[must_use]
+    pub const fn executable_sha256(arch: crate::role_settings::LinuxArchitecture) -> &'static str {
+        match arch {
+            crate::role_settings::LinuxArchitecture::X86_64 => {
+                NATS_SERVER_LINUX_AMD64_EXECUTABLE_SHA256
+            }
+            crate::role_settings::LinuxArchitecture::Aarch64 => {
+                NATS_SERVER_LINUX_ARM64_EXECUTABLE_SHA256
+            }
         }
     }
 }
@@ -391,6 +425,19 @@ mod tests {
                 "{NATS_SERVER_LINUX_AMD64_SHA256}  $archive.tar.gz"
             )),
             "CI verifies another nats-server SHA-256"
+        );
+        let arm64 = ServerBinary::pinned_for(crate::role_settings::LinuxArchitecture::Aarch64);
+        assert_eq!(arm64.version, NATS_SERVER_VERSION);
+        assert!(
+            arm64
+                .url
+                .ends_with("/v2.15.2/nats-server-v2.15.2-linux-arm64.tar.gz")
+        );
+        assert_eq!(arm64.sha256, NATS_SERVER_LINUX_ARM64_SHA256);
+        assert_ne!(arm64.sha256, pinned.sha256);
+        assert_ne!(
+            ServerBinary::executable_sha256(crate::role_settings::LinuxArchitecture::Aarch64),
+            ServerBinary::executable_sha256(crate::role_settings::LinuxArchitecture::X86_64)
         );
     }
 }

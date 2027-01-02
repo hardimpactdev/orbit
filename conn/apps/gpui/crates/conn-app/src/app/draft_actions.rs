@@ -621,11 +621,12 @@ impl ConnMacApp {
 
     /// Writes `drafts.json` synchronously on the calling thread when dirty (used right before
     /// relaunching for an update).
-    pub(super) fn flush_drafts_sync(&mut self, cx: &mut Context<'_, Self>) {
-        self.settle_drafts_inner(true, cx);
+    pub(super) fn flush_drafts_sync(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        self.settle_drafts_inner(true, cx)
     }
 
-    fn settle_drafts_inner(&mut self, sync_write: bool, cx: &mut Context<'_, Self>) {
+    /// Whether the drafts are on disk, for a `sync_write`.
+    fn settle_drafts_inner(&mut self, sync_write: bool, cx: &mut Context<'_, Self>) -> bool {
         let contents: HashMap<String, DraftContent> =
             self.chat.read(cx).saved_drafts(cx).into_iter().collect();
         let mut with_content = HashSet::new();
@@ -642,7 +643,7 @@ impl ConnMacApp {
             .as_ref()
             .filter(|_| crate::handover::saves_allowed())
         else {
-            return;
+            return true;
         };
         let Some(json) = self
             .drafts
@@ -653,10 +654,11 @@ impl ConnMacApp {
             )
             .to_json()
         else {
-            return;
+            return false;
         };
-        if self.saved_drafts_json.as_deref() == Some(json.as_str()) {
-            return;
+        // A background write can have failed after it was noted here, so a flush writes anyway.
+        if !sync_write && self.saved_drafts_json.as_deref() == Some(json.as_str()) {
+            return true;
         }
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::{Mutex, OnceLock};
@@ -673,11 +675,17 @@ impl ConnMacApp {
             // Tests write in order on their own thread, each to its own file; another test's
             // newer generation says nothing about this one.
             if !cfg!(test) && WRITE_GEN.load(Ordering::Acquire) != generation {
-                return;
+                return true;
             }
             match conn_ui::prefs::write_private_file(path, &json) {
-                Ok(()) => self.saved_drafts_json = Some(json),
-                Err(err) => eprintln!("drafts: could not save {}: {err}", path.display()),
+                Ok(()) => {
+                    self.saved_drafts_json = Some(json);
+                    true
+                }
+                Err(err) => {
+                    eprintln!("drafts: could not save {}: {err}", path.display());
+                    false
+                }
             }
         } else {
             #[cfg(not(test))]
@@ -699,6 +707,7 @@ impl ConnMacApp {
                     })
                     .detach();
             }
+            true
         }
     }
 

@@ -171,6 +171,7 @@ pub(crate) fn round_trip(
         }
         "ModelSelection" => go::<conn_contract::ModelSelection>(value),
         "OrbitProjectRef" => go::<conn_contract::OrbitProjectRef>(value),
+        "ThreadOrbitTask" => go::<conn_contract::ThreadOrbitTask>(value),
         "OrchestrationGetWorkflowScriptError" => {
             go::<conn_contract::OrchestrationGetWorkflowScriptError>(value)
         }
@@ -1230,6 +1231,24 @@ pub(crate) fn round_trip(
         }
         "rpc::orchestration::search_threads::Success" => {
             go::<conn_contract::rpc::orchestration::search_threads::Success>(value)
+        }
+        "rpc::orchestration::start_voice_call::Error" => {
+            go::<conn_contract::rpc::orchestration::start_voice_call::Error>(value)
+        }
+        "rpc::orchestration::start_voice_call::Item" => {
+            go::<conn_contract::rpc::orchestration::start_voice_call::Item>(value)
+        }
+        "rpc::orchestration::start_voice_call::Payload" => {
+            go::<conn_contract::rpc::orchestration::start_voice_call::Payload>(value)
+        }
+        "rpc::orchestration::stop_voice_call::Error" => {
+            go::<conn_contract::rpc::orchestration::stop_voice_call::Error>(value)
+        }
+        "rpc::orchestration::stop_voice_call::Payload" => {
+            go::<conn_contract::rpc::orchestration::stop_voice_call::Payload>(value)
+        }
+        "rpc::orchestration::stop_voice_call::Success" => {
+            go::<conn_contract::rpc::orchestration::stop_voice_call::Success>(value)
         }
         "rpc::orchestration::stop_workflow::Error" => {
             go::<conn_contract::rpc::orchestration::stop_workflow::Error>(value)

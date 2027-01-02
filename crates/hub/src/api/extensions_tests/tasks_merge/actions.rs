@@ -199,13 +199,17 @@ pub(super) fn head_job(github: &GitHub, name: &str) -> Option<u64> {
 
 /// The job the fixture's merge-group run reports on [`GROUP`].
 pub(super) fn group_job(github: &GitHub, name: &str) -> Option<u64> {
+    group_job_for(github, GROUP, name)
+}
+
+pub(super) fn group_job_for(github: &GitHub, sha: &str, name: &str) -> Option<u64> {
     let attempt = u64::from(attempt(github) - 1) * PER_ATTEMPT;
     if let Some(job) = job_id(github, name) {
         return Some(job + attempt);
     }
     let index = github
         .commits
-        .get(GROUP)?
+        .get(sha)?
         .iter()
         .position(|(run, _, conclusion)| *run == name && *conclusion == Some("failure"))?;
     let own_app = github
@@ -227,27 +231,65 @@ fn workflow_run(github: &GitHub, name: &str) -> u64 {
     github.workflow_runs.get(name).copied().unwrap_or(7)
 }
 
-fn serving_group(github: &GitHub, id: u64) -> bool {
-    github.tip != Some(GROUP)
+fn extra_group_commits(github: &GitHub) -> Vec<&'static str> {
+    let mut commits: Vec<_> = github
+        .commits
+        .keys()
+        .copied()
+        .filter(|&sha| sha != BASE && sha != GROUP && github.tip != Some(sha))
+        .collect();
+    commits.sort_unstable();
+    commits
+}
+
+pub(super) fn group_workflow_run(github: &GitHub, sha: &str, name: &str) -> u64 {
+    let base = workflow_run(github, name);
+    if sha == GROUP {
+        return base;
+    }
+    if let Some(index) = extra_group_commits(github)
+        .iter()
+        .position(|&candidate| candidate == sha)
+    {
+        return 50 + u64::try_from(index).unwrap() * 10 + (base % 10);
+    }
+    base
+}
+
+fn serving_group_sha(github: &GitHub, id: u64) -> Option<&'static str> {
+    for sha in extra_group_commits(github) {
+        if github.commits.get(sha).is_some_and(|runs| {
+            runs.iter()
+                .any(|(name, ..)| group_workflow_run(github, sha, name) == id)
+        }) {
+            return Some(sha);
+        }
+    }
+    if github.tip != Some(GROUP)
         && !github.actions.iter().any(|run| run.2 == Some("failure"))
         && github.commits.get(GROUP).is_some_and(|runs| {
             runs.iter()
                 .any(|(name, ..)| workflow_run(github, name) == id)
         })
+    {
+        return Some(GROUP);
+    }
+    None
 }
 
-fn group_run_json(github: &GitHub, id: u64) -> Value {
-    let runs = github.commits.get(GROUP).map(Vec::as_slice).unwrap_or(&[]);
+fn group_run_json(github: &GitHub, sha: &str, id: u64) -> Value {
+    let runs = github.commits.get(sha).map(Vec::as_slice).unwrap_or(&[]);
     let working = runs
         .iter()
-        .any(|run| workflow_run(github, run.0) == id && run.1 != "completed");
+        .any(|run| group_workflow_run(github, sha, run.0) == id && run.1 != "completed");
     let failed = runs.iter().any(|run| {
-        workflow_run(github, run.0) == id && !matches!(run.2, Some("success" | "skipped"))
+        group_workflow_run(github, sha, run.0) == id
+            && !matches!(run.2, Some("success" | "skipped"))
     });
     let ended = if failed { "failure" } else { "success" };
     json!({
         "id": id, "run_attempt": attempt(github), "repository": {"id": 1}, "workflow_id": 2, "path": WORKFLOW,
-        "head_sha": GROUP, "head_branch": "gh-readonly-queue/main/pr-61-0123", "event": "merge_group",
+        "head_sha": sha, "head_branch": "gh-readonly-queue/main/pr-61-0123", "event": "merge_group",
         "status": if working { "in_progress" } else { "completed" },
         "conclusion": (!working).then_some(ended), "pull_requests": [],
         "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:01:00Z",
@@ -381,11 +423,14 @@ async fn runs(State(github): State<MockGitHub>) -> Json<Value> {
 
 async fn run(State(github): State<MockGitHub>, Path(id): Path<u64>) -> Json<Value> {
     let github = github.lock().unwrap();
-    Json(match peer(&github, id) {
-        Some(peer) => peer_json(id, &peer),
-        None if serving_group(&github, id) => group_run_json(&github, id),
-        None if github.actions.is_empty() => settled_run(&github, id),
-        None => run_json(&github, id),
+    Json(if let Some(peer) = peer(&github, id) {
+        peer_json(id, &peer)
+    } else if let Some(sha) = serving_group_sha(&github, id) {
+        group_run_json(&github, sha, id)
+    } else if github.actions.is_empty() {
+        settled_run(&github, id)
+    } else {
+        run_json(&github, id)
     })
 }
 
@@ -417,23 +462,23 @@ async fn jobs(State(github): State<MockGitHub>, Path((id, read)): Path<(u64, u32
         );
         job["completed_at"] = json!(Utc::now() - TimeDelta::hours(peer.hours_ago));
         vec![job]
-    } else if serving_group(&github, id) {
+    } else if let Some(sha) = serving_group_sha(&github, id) {
         if read != attempt(&github) {
             return StatusCode::NOT_FOUND.into_response();
         }
         github
             .commits
-            .get(GROUP)
+            .get(sha)
             .into_iter()
             .flatten()
-            .filter(|(name, ..)| workflow_run(&github, name) == id)
+            .filter(|(name, ..)| group_workflow_run(&github, sha, name) == id)
             .filter_map(|(name, status, conclusion)| {
                 let mut job = job_json(
                     id,
                     read,
-                    group_job(&github, name)?,
+                    group_job_for(&github, sha, name)?,
                     name,
-                    GROUP,
+                    sha,
                     status,
                     *conclusion,
                 );
@@ -475,7 +520,7 @@ async fn jobs(State(github): State<MockGitHub>, Path((id, read)): Path<(u64, u32
 
 async fn artifacts(State(github): State<MockGitHub>, Path(id): Path<u64>) -> Json<Value> {
     let github = github.lock().unwrap();
-    if serving_group(&github, id) {
+    if serving_group_sha(&github, id).is_some() {
         return Json(json!({"total_count": 0, "artifacts": []}));
     }
     let (published, sha) = match peer(&github, id) {
@@ -549,6 +594,15 @@ async fn log(
                 .get(GROUP)?
                 .iter()
                 .find(|(name, ..)| group_job(&github, name) == Some(job))
+        })
+        .or_else(|| {
+            extra_group_commits(&github).into_iter().find_map(|sha| {
+                github
+                    .commits
+                    .get(sha)?
+                    .iter()
+                    .find(|(name, ..)| group_job_for(&github, sha, name) == Some(job))
+            })
         });
     if let Some(raw) = named.and_then(|(name, ..)| github.ci.raw_logs.get(name)) {
         return raw.clone().into_response();

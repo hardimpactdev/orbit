@@ -46,7 +46,7 @@ async fn created(run: &str) -> i64 {
 async fn a_scheduled_task_is_an_ordinary_todo_task_that_names_its_run(_app: Application) {
     projects().await;
     let checked = check(1, &fields(&json!({}))).await.unwrap();
-    assert_eq!(checked.mode, "automated");
+    assert_eq!(checked.mode, "autopilot");
     assert_eq!(checked.objectives[0]["id"], "first");
     // What is stored is admitted again as it is.
     let Value::Object(stored) = json!(checked) else {
@@ -60,7 +60,7 @@ async fn a_scheduled_task_is_an_ordinary_todo_task_that_names_its_run(_app: Appl
     for (task, run) in [(one, "run-1"), (two, "run-2")] {
         let shown = tasks::show(task).await.unwrap();
         assert_eq!(shown["status"], "todo", "{shown}");
-        assert_eq!(shown["mode"], "automated");
+        assert_eq!(shown["mode"], "autopilot");
         assert_eq!(shown["title"], "Weekly refresh");
         assert_eq!(shown["subtasks"], json!([]));
         // Its start ran by itself, as far as a Project without a default Instance lets it.
@@ -131,7 +131,7 @@ async fn a_scheduled_task_that_could_not_enter_todo_is_refused_without_its_secre
             json!({"objectives": [{"id": "a", "position": 1, "title": SECRET}]}),
             "validation_failed",
         ),
-        (json!({"mode": "interactive"}), "validation_failed"),
+        (json!({"mode": "manual"}), "validation_failed"),
         (json!({"excluded_changes": SECRET}), "validation_failed"),
         (json!({"runner": {"node": "mini"}}), "validation.failed"),
         (
@@ -262,7 +262,7 @@ async fn a_prepared_task_is_bound_to_its_instance_with_its_first_turn(_app: Appl
     let row = store::get(task).await.unwrap().unwrap();
     assert_eq!(
         (row.status.as_str(), row.mode),
-        ("running", TaskMode::Automated)
+        ("running", TaskMode::Autopilot)
     );
     let binding = store::task_instance(task).await.unwrap().unwrap();
     assert_eq!(binding.name, wake_tests::NAME);

@@ -9,18 +9,22 @@ pub(crate) mod conn_thread_filings;
 pub(crate) mod converge;
 pub use orbit_hub_databases::api::databases;
 pub(crate) mod extensions;
+pub use orbit_hub_nodes::api::firewall_access;
 pub use orbit_hub_nodes::api::firewall_audit;
 pub use orbit_hub_nodes::api::firewall_rules;
+pub use orbit_hub_nodes::api::ufw_retire;
 mod hub;
 mod hub_releases;
 mod release_pipelines;
 mod release_storage;
 pub use orbit_hub_projects::api::ci_inventory;
+pub use orbit_hub_projects::api::ci_jobs;
 pub use orbit_hub_projects::api::github;
 pub use orbit_hub_projects::api::github_oauth;
 pub use orbit_hub_projects::api::github_token;
 pub use orbit_hub_projects::api::scaleset;
 pub(crate) mod idempotency;
+pub(crate) mod insights;
 pub use orbit_hub_instances::api::instances;
 pub use orbit_hub_nodes::api::node_access;
 pub use orbit_hub_nodes::api::node_settings;
@@ -153,11 +157,13 @@ pub fn routes(route: &mut Router) {
             realtime::routes(route);
             hub::routes(route);
             hub_releases::routes(route);
+            insights::routes(route);
             release_pipelines::routes(route);
             release_storage::routes(route);
             github::routes(route);
             github_oauth::routes(route);
             ci_inventory::routes(route);
+            ci_jobs::routes(route);
             github_token::routes(route);
             pull_requests::routes(route);
             scaleset::routes(route);
@@ -167,6 +173,8 @@ pub fn routes(route: &mut Router) {
             node_access::routes(route);
             node_settings::routes(route);
             node_relocate::routes(route);
+            firewall_access::routes(route);
+            ufw_retire::routes(route);
             firewall_audit::routes(route);
             firewall_rules::routes(route);
             conn::routes(route);
@@ -577,5 +585,7 @@ mod origin_tests {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod metrics_node_tests;
 #[cfg(test)]
 mod resource_tests;

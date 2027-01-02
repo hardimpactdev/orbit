@@ -21,6 +21,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, Deferred, Element, ElementId, GlobalElementId, InspectorElementId,
     IntoElement, LayoutId, Pixels, Window, WindowId,
@@ -120,6 +121,39 @@ pub fn take_frame(window: WindowId) -> Vec<Bounds<Pixels>> {
 /// `gpui_kit::deferred` for an overlay: drawn above the rest, and counted.
 pub fn deferred(child: impl IntoElement) -> Deferred {
     gpui_kit::deferred(cover(child))
+}
+
+/// Closes one open menu.
+type Dismiss = Rc<dyn Fn(&mut Window, &mut App)>;
+
+thread_local! {
+    /// The open menus the press handled now is outside of.
+    static PRESSED_OUTSIDE: RefCell<Vec<Dismiss>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The press handled now is outside an open menu, which `dismiss` closes. A sheet the press lands
+/// on asks for it ([`sheet_guard`]); after the press it is forgotten.
+pub(crate) fn pressed_outside(dismiss: Dismiss, cx: &mut App) {
+    PRESSED_OUTSIDE.with(|menus| menus.borrow_mut().push(dismiss));
+    cx.defer(|_| PRESSED_OUTSIDE.with(|menus| menus.borrow_mut().clear()));
+}
+
+/// The last child of a sheet, or of a card such as a page's prompt, that stays open under the
+/// window's menus. A left press on it beside an open menu closes the menu and goes no further: it
+/// does not act on the press. Every other press, and the pointer, pass through to it.
+pub fn sheet_guard() -> impl IntoElement {
+    gpui_kit::div().absolute().inset_0().on_mouse_down(
+        gpui_kit::MouseButton::Left,
+        |_, window, cx| {
+            let menus = PRESSED_OUTSIDE.with(RefCell::take);
+            if !menus.is_empty() {
+                cx.stop_propagation();
+            }
+            for dismiss in menus {
+                dismiss(window, cx);
+            }
+        },
+    )
 }
 
 /// Counts `child` as an overlay while it is drawn.

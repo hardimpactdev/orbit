@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::{
     SLUG, correction, database_error, feedback,
-    model::{AttentionReason, HoldReason, TaskMode, TaskStatus},
+    model::{AttentionReason, HoldReason, TaskStatus},
     problem::{self, Decision},
     publish,
     store::{self, Row},
@@ -35,8 +35,8 @@ pub(crate) const KIND: &str = "tasks.resolve_conflicts";
 const ALREADY_TRIED: &str = "tasks.merge_round_unavailable";
 
 /// What started a round.
-#[derive(Debug, Clone, Copy)]
-enum Source {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
     Event,
     Request,
 }
@@ -176,7 +176,7 @@ pub(crate) async fn record_prior_reviewer(
 /// Retain the publication that ended a round, including a checked successor
 /// that needs new pins before it can finish review.
 pub(crate) async fn complete(task: i64, round: &MergeRound, published: &Commit) -> HostResult<()> {
-    store::sql(
+    let updated = store::sql(
         "UPDATE task_conflict_rounds SET published = ?4, completed_at = ?5
          WHERE task_id = ?1 AND head = ?2 AND base = ?3 AND completed_at IS NULL",
     )?
@@ -185,9 +185,12 @@ pub(crate) async fn complete(task: i64, round: &MergeRound, published: &Commit) 
     .bind(round.base.as_str())
     .bind(published.as_str())
     .bind(store::ts(Utc::now()))
-    .statement()
+    .update()
     .await
     .map_err(database_error)?;
+    if updated > 0 {
+        crate::owner::resume_after_commit().await?;
+    }
     Ok(())
 }
 
@@ -413,6 +416,7 @@ async fn instance(host: &dyn Host, task: &Row) -> Result<String, Declined> {
 
 /// The implementer that delivered the published commit, in its existing Conn conversation.
 async fn implementer(task: i64, commit: &Commit) -> Result<i64, Declined> {
+    let commit = workflow::carry::delivered_head(task, commit.clone()).await?;
     store::sql(
         "SELECT h.agent_id FROM task_handoffs h
          JOIN task_agents a ON a.id = h.agent_id AND a.task_id = h.task_id
@@ -456,7 +460,7 @@ async fn admissible(
     if !matches!(status, TaskStatus::Reviewing | TaskStatus::WaitingForReview)
         || task.ended_at.is_some()
         || task.merged_at.is_some()
-        || workflow::interactive_editing(task).await?
+        || workflow::interactive_editing(task.id).await?
     {
         return Err(unavailable().into());
     }
@@ -472,7 +476,7 @@ async fn admissible(
         return Err(unavailable().into());
     }
     let head = publication.commit;
-    let managed = task.mode == TaskMode::Automated && view.draft.as_ref() == Some(&head);
+    let managed = view.draft.as_ref() == Some(&head);
     // Only the managed draft can proceed before approval. A Ready PR still
     // needs its verified receipt, including when a human changed draft state.
     let approved = status == TaskStatus::WaitingForReview
@@ -639,7 +643,8 @@ async fn start(
                 if inserted.rows_affected() == 0 {
                     return Ok(true);
                 }
-                workflow::begin_merge_round(task, implementer, admitted, request_id, &text).await?;
+                workflow::begin_merge_round(task, implementer, admitted, request_id, &text, source)
+                    .await?;
                 Ok(false)
             })
             .await?;
@@ -959,6 +964,11 @@ async fn check(
             && !correction::own_copy(&*host, &task).await?
         {
             problem::settle(id, Decision::Conflict, Some(HoldReason::ConflictInstance)).await?;
+        }
+        // A round holds admission across revisions. Without a fresh conflict on the live
+        // head, only the pinned commit can inherit the round's refusal.
+        if mergeable != Some(false) {
+            crate::merge::record_conflict(id, &record.round.head).await?;
         }
         return Ok(Ok(ConflictCheck::Repairing));
     }

@@ -20,6 +20,7 @@ sequenceDiagram
   participant S as Task Instance<br/>orbit-agent relay · Conn Server
   participant GH as GitHub<br/>task pull request
   C->>G: task:start<br/>POST /api/v1/tasks/{task}/start
+    %%> - A web Project with an ARM build prefers ready ARM Linux task slots, then available x86_64 slots. A build at a different commit never serves tasks. A nested fleet runs on x86_64 Linux only.
   %%> Request:
   %%> - `POST /api/v1/tasks/{task}/start` with an optional body `{ "guidance": "..." }`; any other field is `422 validation_failed`
   %%> - `guidance` is a string, trimmed and nonblank, of at most 2,000 characters; anything else is `422 validation_failed`. It steers one more repair round
@@ -29,9 +30,9 @@ sequenceDiagram
   Note over G: Authenticate and check the task<br/>switch · top-level · startable · task lock
   %%> Checks:
   %%> - WireGuard peer identity and Hub access (`403`), the `tasks` switch (`409 extension.disabled`), a valid body (`422 validation_failed`)
-  %%> - the task exists (`404 not_found`), is a top-level task (`409 tasks.subtask_lifecycle`), is `todo`, is `running`/`reviewing` with its Instance, or is `waiting_for_review` flagged `needs_attention` `publish_failed` or `wake_failed` (`409 tasks.not_ready`, also for a conflict round's `publish_failed`, which only `task:resolve-conflicts` retries); a `running` or `reviewing` task in a correction round from `task:request-changes` resumes that round with the same feedback and prior candidate, never with a release
+  %%> - the task exists (`404 not_found`), is a top-level task (`409 tasks.subtask_lifecycle`), is `todo`, is `running`/`reviewing` with its Instance, or is `waiting_for_review` flagged `needs_attention` `publish_failed`, `wake_failed` or `node_offline` with its Instance (`409 tasks.not_ready`, also for a conflict round's `publish_failed`, which only `task:resolve-conflicts` retries); a `running` or `reviewing` task in a correction round from `task:request-changes` resumes that round with the same feedback and prior candidate, never with a release
   %%> - a published task flagged `check_failed` about hosted CI (see `task/publish-and-merge`) starts one repair round with that failure as its brief, once per head. A conflict round whose checked commit waits as a draft goes on with it, with its two commits and the open findings
-  %%> - A task at its automated repair limit keeps the findings. After the last review of a delivery loop a start without `guidance` is refused with `409 tasks.not_ready`. The start body rejects operator evidence (422 validation_failed).
+  %%> - A task at its repair limit keeps the findings. After the last review of a delivery loop a start without `guidance` is refused with `409 tasks.not_ready`. The start body rejects operator evidence (422 validation_failed).
   %%> - a `running` task flagged `check_failed` whose last failure was the unchanged candidate refusal resumes with one new implementer turn carrying the refusal and the last findings, not a second check of the same commit
   %%> - after an objective command failed once its handoff's correction was spent, the start gives the same implementer one new turn with the failed objective and its output. It allows no other correction and leaves the count of Project repairs as it was. Without a new commit no start, wake or late event runs the check again
   %%> - no other start, cancel, complete, publication, merge step or correction request holds the task (`409 extension.busy`)
@@ -40,7 +41,9 @@ sequenceDiagram
   %%> - a refused `guidance` starts no Operation or wake, and leaves the retries and the workflow as they were
   %%> - A todo task must pass the same shape, brief and proof checks (including objective verification notes or commands) as task:update (422). Every queued start and retry checks the saved task. Brief verdicts do not affect admission or recovery of running tasks.
   %%> - a macOS runner requires a `vm_template` and the Project's `default_branch` for the checkout. The optional `runner.node` hint must name a Mac when set (`422 validation.failed`). If no Mac qualifies, an offline hint outside the pool returns `503 node.unavailable`. A pooled start can wait for a matching Mac to come online
-  %%> - an interactive task (`mode: interactive`) with a macOS runner (its own or its Project's) always starts on it and never falls back to a Linux Instance; without one, it starts on Linux only when its Project is web-serving (any type but `laravel-package` and `node-package`), else `422 tasks.macos_runner_required`
+  %%> - a task of either mode starts on its macOS runner, its own or its Project's, and never falls back to a Linux Instance. Without one it starts on Linux, for any Project type
+  %%> - a manual task paused at a gate goes on with `task:step` (`409 tasks.manual_gate`)
+  %%> - at most one task of an `owner` holds a task slot. While another one is being provisioned, is awake, waits to wake, or has an open published pull request that still needs attention (an unparked `post_publish_attention` gate, non-owner `needs_attention`, an active or held merge conflict, or an unmerged `waiting_for_review` pull request on a Project with `auto_merge: on`), this start stays in `todo` with `start_waiting.code` `tasks.owner_busy`, with no Instance, slot or queue place. A completed task (including an `auto_merge: off` task completed when its ready pull request published) holds no slot. Waiting starts go on, oldest ready first, once the holding task clears or ends (see `task/slot-release`)
   alt refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422 · 503
   else admitted
@@ -48,7 +51,18 @@ sequenceDiagram
     %%> Result:
     %%> - The Operation input identifies the task by task_id.
     %%> - a Hub restart while it runs ends it `failed` with `operation.interrupted`, and its error names the task and says Orbit reconciles it on its own, to read with `task:show`, instead of asking the caller to run it again
-    alt waiting_for_review flagged wake_failed
+    alt node_offline with an accepted turn
+      alt task instance asleep or busy and node known offline
+        G--xC: Operation failed · tasks.node_offline<br/>keep the run without requesting a wake
+      else task instance asleep or busy
+        G-)I: Request a wake · probe the same run when ready
+        G--xC: Operation failed · tasks.instance_waking
+      else ready
+        G->>S: Probe the existing run without sending another prompt
+        %%> - including a conflict round in `waiting_for_review`. This start rejects guidance. A gate, pending check or publication takes precedence
+        %%> - an answer resumes normal reconciliation of progress, receipts and failures. If the node or Conn Server is still unreachable, keep the turn and flag and fail the Operation with `503 tasks.node_offline`
+      end
+    else waiting_for_review flagged wake_failed
       alt task instance awake and no Operation holds it
         G->>D: Clear the flag<br/>attention cleared
         G->>G: Resume the step the wake held back<br/>pending check · publication · queued turn
@@ -87,13 +101,16 @@ sequenceDiagram
     else first start in todo
       G->>D: Check the current task and blockers<br/>record start intent separately from the Instance reservation
       %%> What it does:
-      %%> - Record a stable name with the start request. After the blocker check, claim provisioning separately. A reserved todo refuses edits and deletion even before binding (409 tasks.provisioning), except for blocked_by alone while waiting on blockers.
+      %%> - Record a stable name with the start request. After the blocker check, claim provisioning separately. A reserved todo refuses edits and deletion even before binding (409 tasks.provisioning), except for owner-only changes and blocked_by alone while waiting on blockers.
       %%> - records that a start was requested before it asks for the copy, so a signal that comes between the refusal and the recorded wait still finds the task
       %%> - every attempt (`task:start`, a resumed or queued start, an automatic retry) claims the reservation with a new unique `active_owner` token and the next `attempt_generation`; each write it makes (waits, queue and slot changes, the clone, releasing a refused reservation, the bind and first turn, flags, retries) checks both first in the same transaction, so an attempt a newer one or a restart took over ends `409 tasks.attempt_superseded` and changes nothing; a cancel or complete ends the running attempt's ownership before its teardown, and a reservation deleted and made again never matches an older attempt, whose token is not its owner
       %%> - before it admits a slot or asks core for a fresh copy, an unbound start probes its reserved name with the identity checks a task instance read uses (same Project, node and name, restricted, not production): a matching active Linux copy on its own branch and preview domain, which a restart or a superseded attempt left, is bound under the attempt's fence with no clone; a creating or failed copy, and any macOS VM, goes through the clone, which replays or redoes its existing `instance.create` with core's runner and template checks; a mismatched copy refuses `409 tasks.reserved_instance_mismatch`, a copy being destroyed or in another state `503 tasks.reserved_instance_unavailable`, and a failed lookup fails the attempt, never counting as an absent copy; none of them clones
       %%> - A requested start keeps its original time and FIFO position while waiting for capacity. A concurrent start holding the task answers 409 extension.busy.
       %%> - blockers, before admission and under the task lock on every start path (`task:start`, entering `todo`, a resumed, queued or retried start, Hub start): a `todo` task whose `blocked_by` names a task that is not `completed` does not ask for a slot or a copy; its start stays requested with `waiting_code: tasks.blocked` and no host, slot or `queued_at`, the Operation succeeds with `result.waiting`, and nothing records `start_failed`. A blocker that ended `cancelled` or `failed`, or has been deleted, also flags `needs_attention` `blocker_ended`. The requested-start resume, the Hub's unqueued `todo` queue and both FIFO queues never select a blocked start. A completed same-Project blocker without a recorded merge commit ends the request with `409 tasks.blocker_unverified` even if the task already holds a reservation. A resumed start also flags `start_failed`. The blocker's end (`task/complete`, `task/publish-and-merge`) starts the task once its final status committed
       %%> - Before binding, recheck the saved todo. Before each dispatch, including on a reused copy, check the active per-Instance credential on configured Linux app-dev nodes.
+      %%> - A manual task needs an owner before it can enter running, including when recovering an active Linux copy. Reuse an explicit owner. Autopilot never creates a thread.
+      %%> - Without an owner, wait through blockers, FIFO capacity and seed refresh first. At admission use the Hub task-orchestrator (see task/owner-delivery). A missing setting parks the request with tasks.orchestrator_unconfigured. An unreachable server parks it with tasks.orchestrator_unavailable. Both return any Mac slot and leave the FIFO.
+      %%> - A configuration change or explicit owner resumes either wait. Reconnecting the configured host, Hub startup and the minute tick retry unavailable starts. Permanent refusals release the slot and end the request. A resumed start flags start_failed.
       alt blockers outstanding
         G-->>C: Operation succeeded · tasks.blocked · no slot
       else macOS runner after admission
@@ -102,6 +119,7 @@ sequenceDiagram
         %%> - use the task's runner or the Project's runner. A pooled Mac must be online with `task_instances: true` and report the exact `vm_template` name in `vm_templates`
         %%> - `runner.node` is an optional hint. The named online Mac can also qualify without opting in or with an empty template list. A nonempty list must include the exact name. Other matching Macs remain eligible
         %%> - A hint is the Mac it was set to. It follows that Mac through a rename. Another Mac that takes the name is not hinted until someone sets the runner again
+        %%> - independent Linux VMs are excluded from both sets of macOS templates and never consume Mac task slots
         %%> - a VM that is running, starting, stopping, paused or suspended is no template. The Mac reports it in `running_vm_templates`, takes no new start with it and gets no refresh of it until it is stopped. A hinted Mac that reports any such VM does not count as having an empty template list. When no Mac has a stopped copy and one has a running copy, the wait's message says to stop it
         %%> - the Mac must also report the template verified for the provider CLIs the Hub approves now, so no first turn runs on a CLI a rollout withdrew. After a change of the approved set, or a failed refresh, the start waits here while the Hub refreshes the template (see `node/converge`). The wait's message says so. A hinted Mac without `task_instances` gets no refresh and needs no evidence. Neither does any Mac before the first rollout reached the fleet. A pooled Mac whose Agent reports no evidence waits for its Agent's update
         %%> - older starts have first claim on Macs they can use. Among the remaining Macs below `max_concurrent_vms` (default `2`), fill the highest `task_priority` first (default `0`). Break ties by more held slots, then higher VM limit, then ascending node name
@@ -119,6 +137,7 @@ sequenceDiagram
           G->>D: Claim the selected Mac's slot<br/>host · task Instance · slot_taken_at · queued_at
           %%> What it does:
           %%> - records `queued_at` as the admission time, so a start that is requeued later by `instance.vm_limit_reached` still sorts ahead of every start that queued after it
+          G->>G: Ensure the manual owner before creating the VM<br/>see task/owner-delivery
           G->>I: Create the copy<br/>instance.create · typed vm_template · reserved name
           %%> What it does:
           %%> - the selected Mac clones the named VMPal template for the reserved `task-{id}-{uuid}` name. The request carries a typed `vm_template` (`{ name, provider_clis }`), where `provider_clis` is the digest of the approved set the template must hold. The Project's default seed is not involved
@@ -175,7 +194,7 @@ sequenceDiagram
               %%> - before it asks Conn Server, `orbit-agent` makes the receipt skill and helper under the agent user's `~/.orbit` match the ones the Hub sent with the turn, on this and every later turn, so a task Instance made before a receipt change follows the Hub's current rules. It writes only what differs in bytes, mode or owner, replaces each file atomically and leaves Conn Server running. A path outside `.orbit/`, a link in a file's place or a failed write answers `tasks.receipt_files_failed`, no prompt is sent, and the turn takes the generic path below
               %%> - the same steps start the first turn on a Linux runner below
               %%> - on a Linux runner, `orbit-agent` holds a turn that starts a thread or changes its model while the node lacks the approved CLI of the turn's provider, such as after a failed download. It answers `conn.provider_cli_missing` before anything reaches the Conn Server, and the turn takes the generic path below: it stays pending and Orbit sends it again automatically, while the Hub retries the install (see `node/converge`). A provider with the user's own executable, a disabled provider and a provider whose CLI is installed are not held
-              %%> - before that, the Hub itself holds such a turn while the Linux node does not report the provider CLI set the Hub approves for it now, whichever provider it names: a node that missed a rollout still finds its withdrawn set complete. It gives the same `conn.provider_cli_missing` without asking the node, and the same path sends the turn again (see `node/provider-rollout`)
+              %%> - before that, the Hub itself holds such a turn while the Linux node does not report the approved release of the turn's provider CLI (or the full approved set for a custom provider instance whose driver only Conn Server knows): a node that missed a rollout still finds its withdrawn set complete. Unchanged CLIs do not block the turn, and a rollout canary upgrading from the proven fleet set may still start turns on that proven release while its converge runs. Otherwise it gives the same `conn.provider_cli_missing` without asking the node, and the same path sends the turn again (see `node/provider-rollout`)
               %%> - Use the same task, Project, Hub and built-in order for both roles. See task/model-set for dispatch and replay.
               %%> - The Hub freezes the launch selection when it builds the request and records it for the agent’s launch and first turn.
               %%> - the Hub and `orbit-agent` pass the provider instance, the model and a neutral effort and no driver option; the Conn Server maps the effort to the option its driver uses, by the driver of the instance and not by its ID, sends no effort option when none was chosen, and refuses a model or effort it does not advertise
@@ -198,6 +217,7 @@ sequenceDiagram
                 %%> Errors:
                 %%> - the existing generic path: a refusal without `task_refusal` (the generic `invalid_request` code alone is not enough), an unknown `task_refusal` code, a missing, malformed, blank, multi-line, control-character or 513-byte message, any other Conn Server error, a Conn Server or `orbit-agent` that predates `task_refusal`, or an acknowledgement that never arrived
                 %%> - such a refusal is never truncated, never matched on its English text and never replaced by the original error; attention, live events and logs carry no prompt, credential, raw Conn Server answer or provider diagnostic
+                %%> - for triage, `orbit-agent` names the refused tool in `conn.prompt_refused`, and adds the MCP error's own `code` when the error has no `task_refusal` and the code is one plain ASCII word of at most 64 characters that no redaction rule touches; it leaves out `invalid_request`, which names no cause, and never reads `message`. The Hub checks the tool and code again and logs only them as `refusal` beside the error code; the attention message stays generic
                 G->>D: Mark the agent failed and flag turn_failed<br/>generic message · Instance and pending turn kept
                 %%> What it does:
                 %%> - `task:start` resends the same turn with the same `request_id`; when the Conn Server had already accepted a prompt whose acknowledgement was lost, it answers with the recorded run and never delivers the prompt twice
@@ -214,11 +234,13 @@ sequenceDiagram
           end
         end
       else Linux runner after admission
-        G->>I: Clone the Project's default<br/>restricted copy · dynamic Linux placement · reserved name · interactive web: private preview domain
+        G->>I: For unowned manual tasks, check placement after FIFO admission<br/>read only · capacity and seed
+        G->>G: Ensure the manual owner before cloning or binding a recovered copy
+        G->>I: Clone the Project's default<br/>restricted copy · dynamic Linux placement · reserved name · manual web: private preview domain
         %%> What it does:
-        %%> - an interactive Linux task's copy is placed exactly like any other Linux task copy: it counts against `task_slots`, needs the `task_instances` opt-in, and waits in the same FIFO queue; the start names no node
-        %%> - an interactive web task also sends the private preview `domain` `{reserved name}.{private suffix}` (such as `task-42-<uuid>.orbit`): the stable reserved name under the Hub's configured private suffix, so it is the same on every retry and no other task can derive it; core reserves it as the copy's own `pending` private `app` Route on the node it placed the copy on, in the same transaction as the Instance, and publishes it in the create's `route` phase; a domain another Route holds is refused `409 route.domain_conflict` and no other name is tried
-        %%> - a start first requested with no Instance under its reserved name runs atomic dynamic Linux placement inside core's write transaction across `{ default.node } U { enabled same-cluster replicas }`, counting the node's awake `creating`, `active`, and `destroying` task Instances (restricted copies the tasks extension clones; never feature Instances, defaults, staged or previous defaults, production Instances, or sleeping task Instances), pending wakes and incoming transfers against each opted-in node's `task_slots`, `2` for one whose Project has a `nested_fleet` and `1` for each other one, and picking the lowest-utilization ready node (see `instance/create`); when other Linux task starts are already waiting in the FIFO queue, a fresh requested start enqueues behind them and wakes the drain worker immediately so it never jumps ahead of older waiters while still admitting without cross-project head-of-line blocking
+        %%> - a Linux task's copy is placed exactly like any other Linux task copy: it counts against `task_slots`, needs the `task_instances` opt-in, and waits in the same FIFO queue; the start names no node
+        %%> - a manual web task also sends the private preview `domain` `{reserved name}.{private suffix}` (such as `task-42-<uuid>.orbit`): the stable reserved name under the Hub's configured private suffix, so it is the same on every retry and no other task can derive it; core reserves it as the copy's own `pending` private `app` Route on the node it placed the copy on, in the same transaction as the Instance, and publishes it in the create's `route` phase; a domain another Route holds is refused `409 route.domain_conflict` and no other name is tried
+        %%> - a start first requested with no Instance under its reserved name runs atomic dynamic Linux placement inside core's write transaction across the primary, matching native builds and their enabled same-architecture replicas, counting the node's awake `creating`, `active`, and `destroying` task Instances (restricted copies the tasks extension clones; never feature Instances, defaults, staged or previous defaults, production Instances, or sleeping task Instances), pending wakes and incoming transfers against each opted-in node's `task_slots`, `2` for one whose Project has a `nested_fleet` and `1` for each other one, and picking the lowest-utilization ready node (see `instance/create`); when other Linux task starts are already waiting in the FIFO queue, a fresh requested start enqueues behind them and wakes the drain worker immediately so it never jumps ahead of older waiters while still admitting without cross-project head-of-line blocking
         %%> - a start that a restart interrupted after core created the copy (on the default node or a replica node) but before the task recorded `instance_id` sends the same request again; core finds the restricted copy under the reserved name and places it from its record, never moving it across nodes even after `instance:promote`, settings changes, or filled slots (a `failed` pinned copy still enforces its pinned node's readiness and needs its slots free under `task_slots`, waiting `429 instance.task_capacity_reached` while keeping its pin; see `instance/create`). Only the failover below leaves a node, after core removed the copy there
         %%> - that retry keeps the copy's Instance ID, Project, branch, source, node, `root`, `agent_home_files` and succeeded `instance.create`: core replays that Operation, sends no second create order, and the task binds it once and starts one implementer
         %%> - a waiting start with no created copy resumes as before, and a task already bound to its Instance keeps it; the Tasks Start request is unchanged
@@ -251,7 +273,7 @@ sequenceDiagram
           end
         else every opted-in Linux node is full, offline or waiting on a ready replica
           I--xG: 429 instance.task_capacity_reached
-          G->>D: Queue the start in Linux FIFO order<br/>waiting code · message · since · queued_at
+          G->>D: Queue the start in its Linux priority group<br/>waiting code · message · since · queued_at
           %%> What it does:
           %%> - stores `waiting_code: instance.task_capacity_reached` with `host = NULL` and preserves the original `queued_at` (`COALESCE(queued_at, now)`) across requeues, retries and restarts; `task:show` and `task:list` expose `start_waiting` with 1-based FIFO `position`, and a `task.updated` live event goes out
           %%> - A capacity wait alone leaves the task editable. A copy already created keeps its reservation. `task:cancel` removes the waiting entry.
@@ -259,13 +281,16 @@ sequenceDiagram
           opt Linux task capacity or readiness changed
             I-)G: Linux task capacity changed<br/>post-commit · event-driven Notify · zero timers
             %%> What it does:
-            %%> - fired strictly post-commit when a task Instance is destroyed (`idb::delete`), sleeps (`awake` to `asleep` via explicit, auto, or agent-reported sleep), transitions from a counted state (`creating`, `active`, or `destroying`) to an uncounted state such as `failed` (failed or interrupted create or destroy), or when any Instance transfers to another node (`instance:transfer`); a feature Instance's create, wake (also a failed one), sleep, or destroy never fires it and never changes task capacity; when the wake of a sleeping task Instance fails and gives its slot back; when an app-dev relocation ends; when a replica verification publishes; when a Linux `app-dev` node comes online; when `task_instances` or `task_slots` changes; when a Project's `nested_fleet` is cleared, since its task Instances take fewer slots then; when a Linux `app-dev` node goes offline, its approved provider CLIs fail or recover, or a replica is disabled or fails its refresh, because a start that left a failed node may lose its last other one; when default admission reopens; or on Hub startup (`reconcile_runtime`)
-            G->>D: Drain waiting Linux starts in FIFO order<br/>queued_at ASC · task_id ASC · no head-of-line blocking
+            %%> - fired strictly post-commit when a task Instance is destroyed (`idb::delete`), sleeps (`awake` to `asleep` via explicit, auto, or agent-reported sleep), transitions from a counted state (`creating`, `active`, or `destroying`) to an uncounted state such as `failed` (failed or interrupted create or destroy), or when any Instance transfers to another node (`instance:transfer`); a feature Instance's create, wake (also a failed one), sleep, or destroy never fires it and never changes task capacity; when the wake of a sleeping task Instance fails and gives its slot back; when a sleeping task Instance is awake again; when a deferred wake that reserved its node is admitted or no longer needed; when an app-dev relocation ends; when a replica verification publishes; when a Linux `app-dev` node comes online; when `task_instances` or `task_slots` changes; when a Project's `nested_fleet` is cleared, since its task Instances take fewer slots then; when a Linux `app-dev` node goes offline, its approved provider CLIs fail or recover, or a replica is disabled or fails its refresh, because a start that left a failed node may lose its last other one; when default admission reopens; or on Hub startup (`reconcile_runtime`)
+            G->>D: Admit the deferred task wakes of each node<br/>request order · before any start · see task/park-and-wake
+            G->>D: Drain nested fleets first, then other Linux starts<br/>FIFO in each group · no head-of-line blocking
             %%> What it does:
-            %%> - one `tokio::sync::Notify` worker drains queued Linux starts sequentially across admission so FIFO order holds without waiting on container builds; every Linux start admission, also of a pinned copy, counts a slot a wake holds as taken from the moment the wake claims it, and a wake that fails wakes this queue; a task whose Project still hits `instance.task_capacity_reached` or `instance.default_seed_in_flight` keeps its `queued_at` and lets later tasks for other Projects admit in the same pass, so a start that needs `2` slots keeps its place while a later one that needs `1` takes the single free slot
+            %%> - a start whose task is being cancelled, or whose failed copy is being removed, is passed over: that can take as long as its node does, and starts for other nodes go on. The end of the cancel or removal signals the queue, so a start that is still queued is looked at again. A start behind any other step of its task is waited for and keeps its place
+            %%> - a node with a deferred wake that its `task_slots` can hold takes no new copy, in this check and again in the transaction that places the copy. The start takes another eligible node, or waits with `instance.task_capacity_reached` when every one is reserved or full
+            %%> - one `tokio::sync::Notify` worker drains queued Linux starts sequentially across admission so FIFO order holds within each group without waiting on container builds; every Linux start admission, also of a pinned copy, counts a slot a wake holds as taken from the moment the wake claims it, and a wake that fails wakes this queue; a task whose Project still hits `instance.task_capacity_reached` or `instance.default_seed_in_flight` keeps its `queued_at` and lets later tasks for other Projects admit in the same pass, so a start that needs `2` slots keeps its place while a later one that needs `1` takes the single free slot
             opt start still targeting Linux
               G->>I: Check this start's placement under the task lock<br/>read only · no slot claimed
-              %%> - core decides for every queued start in turn, from the nodes its Project may use, or from the node of its failed copy. No fleet-wide check comes first, so none passes over an older start. Before a start goes, the older ones this pass found waiting are asked again, so a slot that got free meanwhile goes to the oldest that can use it. A start also keeps its place while the default's seed is in flight, and while its node, also the node of its failed copy, is offline, is emptied by an app-dev relocation or lacks its approved provider CLIs
+              %%> - core decides for every queued start in turn, from the nodes its Project may use, or from the node of its failed copy. A nested fleet gets first use of a shared Linux slot. A start without enough slots never blocks another group. Before a start goes, the older ones this pass found waiting are asked again, so a slot that got free meanwhile goes to the oldest that can use it. A start also keeps its place while the default's seed is in flight, and while its node, also the node of its failed copy, is offline, is emptied by an app-dev relocation or lacks its approved provider CLIs
             end
             alt same capacity wait and start still valid
               Note over G: Keep the FIFO entry without a new Operation<br/>continue to the next task
@@ -296,7 +321,7 @@ sequenceDiagram
                   G--xC: Operation failed<br/>tasks.instance_operation_failed
                   %%> - an offline node or a failed destroy leaves the copy's state unknown, so the start never makes a second one beside it
                 else copy and its record gone
-                  G->>D: Queue the start in Linux FIFO order<br/>failed node excluded · reservation given back · one transaction
+                  G->>D: Queue the start in its Linux priority group<br/>failed node excluded · reservation given back · one transaction
                   G-->>C: Operation succeeded<br/>result.waiting · instance.task_capacity_reached
                   %%> - the start joins the queue behind the starts that already wait, and the worker above admits it like any other. Core passes over the failed node in the same clone transaction that checks slots and readiness.
                   %%> - core spends the start's one other copy in the transaction that admits it, only while the attempt still owns the start. A wait for a slot or a seed, or a restart before the admission, spends nothing. An admitted copy counts even when it is gone later: a copy whose base lacks a blocker's merge is removed as below, and the start then ends instead of waiting to clone again
@@ -317,7 +342,7 @@ sequenceDiagram
             %%> What it does:
             %%> - before the bind, the copy's starting commit must contain the merge commit of each `completed` blocker in the same Project (`Host::commit_is_ancestor` on GitHub); a new copy with a nested fleet starts at the Project's default branch, not at the seed, so it holds a merged blocker without waiting for the default's next deploy; a copy that started before the merge, such as one from an older seed, is removed and the start waits with `tasks.base_behind_blockers` for the next copy-admission signal, and a merge GitHub cannot check removes the copy, runs no turn, refuses `409 tasks.blocker_unverified` and flags `start_failed`. The transaction that binds the copy checks again that every blocker is still complete
             %%> - the same single transaction and the same recovery at Hub start as on a macOS runner above
-            %%> - an interactive web task shows `interactive.preview` (`url` `https://{reserved name}.{private suffix}`, `node` the copy runs on) only once the create succeeded and its Route is `active`; the copy is restricted, so the task gets no GitHub credentials
+            %%> - a manual web task shows `interactive.preview` (`url` `https://{reserved name}.{private suffix}`, `node` the copy runs on) only once the create succeeded and its Route is `active`; the copy is restricted, so the task gets no GitHub credentials
             G->>S: Start the implementer agent<br/>launch the thread · queue the first prompt
             %%> What it does:
             %%> - the same effective selection, the same freeze and the same typed effort as on a macOS runner above
@@ -326,16 +351,16 @@ sequenceDiagram
               %%> What it does:
               %%> - the same checks and relay as on a macOS runner above
               %%> - as on a macOS runner, `tasks.provision` still succeeds with the task's `instance_id`, and the refusal is read from the task's `turn_failed` attention
-              %%> - an interactive task shows `interactive.phase: dispatch_failed`; an interactive web task keeps its copy and `interactive.preview` once its Route is live, and `task:start` resends the first turn
+              %%> - a manual task shows `interactive.phase: dispatch_failed`; a manual web task keeps its copy and `interactive.preview` once its Route is live, and `task:start` resends the first turn
               G->>D: Mark the agent failed and flag turn_failed<br/>message: short code · space · refusal text · Instance and pending turn kept
-              G-->>C: Operation succeeded<br/>result.instance_id · interactive web: result.preview_url · task needs attention
+              G-->>C: Operation succeeded<br/>result.instance_id · manual web: result.preview_url · task needs attention
             else any other failure, or a refusal that fails a check
               S--xG: Refused, unreadable or unanswered
               G->>D: Mark the agent failed and flag turn_failed<br/>generic message · Instance and pending turn kept
-              G-->>C: Operation succeeded<br/>result.instance_id · interactive web: result.preview_url · task needs attention
+              G-->>C: Operation succeeded<br/>result.instance_id · manual web: result.preview_url · task needs attention
             else Conn Server accepts the first prompt
               S-->>G: Accepted<br/>thread_id · run_id
-              G-->>C: Operation succeeded<br/>result.instance_id · interactive web: result.preview_url
+              G-->>C: Operation succeeded<br/>result.instance_id · manual web: result.preview_url
             end
           end
         else other refusal
@@ -344,7 +369,7 @@ sequenceDiagram
           G--xC: Operation failed<br/>refusal code and message
           %%> Errors:
           %%> - core clone refusals such as `instance.no_eligible_task_node` (zero opted-in Linux candidate nodes), `instance.default_missing`, `instance.default_elsewhere` or `instance.host_unavailable` fail `tasks.provision` at once and are not queued or retried
-          %%> - `409 route.domain_conflict` (another Route holds an interactive web task's preview domain) fails the start: no copy and no Route were made, and no other domain is tried
+          %%> - `409 route.domain_conflict` (another Route holds a manual web task's preview domain) fails the start: no copy and no Route were made, and no other domain is tried
           %%> - an Instance under the reserved name that is not this task's restricted copy, or whose recorded placement differs, is refused `409 instance.placement_conflict` (`instance.removal_conflict` while it is destroyed); the start never falls back to the new default
         end
       end

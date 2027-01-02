@@ -1873,6 +1873,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
+ "rustls-platform-verifier",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -2161,6 +2163,29 @@ checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
  "block-padding",
  "hybrid-array",
+]
+
+[[package]]
+name = "instant-acme"
+version = "0.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6960de33c1f8e1e4915a6fdf070c5c31d3befda6524a8f518b6e9a478e2f76e"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httpdate",
+ "hyper-rustls",
+ "rcgen",
+ "ring",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -3401,6 +3426,9 @@ dependencies = [
  "orbit-broker-handoff",
  "orbit-broker-inspect",
  "orbit-bulk",
+ "orbit-bus",
+ "orbit-bus-client",
+ "orbit-bus-proto",
  "orbit-caddy",
  "orbit-command",
  "orbit-core-yaml",
@@ -3437,6 +3465,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webpki-roots",
  "x509-parser",
  "zeroize",
  "zip",
@@ -3446,8 +3475,8 @@ dependencies = [
 name = "orbit-agent-database"
 version = "0.1.0"
 dependencies = [
- "async-nats",
  "base64 0.23.1",
+ "bytes",
  "chrono",
  "flate2",
  "futures",
@@ -3532,11 +3561,14 @@ dependencies = [
  "hyper-util",
  "libc",
  "nkeys",
+ "orbit-bus",
+ "orbit-bus-client",
  "orbit-http",
  "orbit-http1-server",
  "orbit-hub-operations",
  "orbit-hub-shared-operations",
  "orbit-proto",
+ "rcgen",
  "reqwest",
  "serde",
  "serde_json",
@@ -3684,6 +3716,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -3770,6 +3803,7 @@ name = "orbit-ext-analytics"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chrono",
  "futures",
  "laravel-rust",
  "orbit-extension",
@@ -3777,6 +3811,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tokio",
  "uuid",
 ]
 
@@ -3836,8 +3871,10 @@ dependencies = [
  "chrono",
  "futures",
  "laravel-rust",
+ "orbit-agent",
  "orbit-extension",
  "orbit-http",
+ "regex",
  "reqwest",
  "rustls",
  "serde",
@@ -3878,22 +3915,22 @@ dependencies = [
  "futures",
  "laravel-rust",
  "laravel-rust-core",
+ "orbit-agent",
  "orbit-core-yaml",
  "orbit-ext-ai-router",
  "orbit-extension",
  "orbit-github-api",
  "orbit-github-repository",
- "orbit-http",
  "orbit-hub-operations",
  "orbit-proto",
  "orbit-redact",
- "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
 ]
@@ -4100,6 +4137,7 @@ dependencies = [
  "orbit-bus",
  "orbit-bus-client",
  "orbit-bus-proto",
+ "orbit-caddy",
  "orbit-core-yaml",
  "orbit-ext-ai-router",
  "orbit-ext-analytics",
@@ -4133,6 +4171,7 @@ dependencies = [
  "orbit-redact",
  "pem",
  "rcgen",
+ "regex",
  "reqwest",
  "rusqlite",
  "rustls-pki-types",
@@ -4149,6 +4188,7 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "tracing-log",
  "tracing-subscriber",
  "uuid",
  "x509-parser",
@@ -4171,6 +4211,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.4",
  "hmac 0.12.1",
+ "instant-acme",
  "ipnet",
  "laravel-rust",
  "laravel-rust-database",
@@ -4221,6 +4262,7 @@ dependencies = [
 name = "orbit-hub-databases"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "axum",
  "chrono",
  "futures",
@@ -4373,6 +4415,7 @@ dependencies = [
  "orbit-hub-core",
  "orbit-hub-test-support",
  "orbit-proto",
+ "pem",
  "serde",
  "serde_json",
  "sha2 0.10.9",

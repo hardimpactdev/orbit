@@ -17,10 +17,11 @@ use super::color::{hsla, hsla_alpha};
 use super::spinner::TurningArc;
 use super::user_bubble::UserBubble;
 use super::{
-    ASSISTANT_META_HEIGHT_PX, BODY_FONT_PX, BODY_LINE_HEIGHT_PX, CHAT_CONTENT_MAX_WIDTH_PX,
-    COMPOSER_CARD_INSET_PX, ChatEvent, ChatView, TIMELINE_INSET_PX, UI_FONT_PX, UI_LINE_HEIGHT_PX,
-    USER_ACTIONS_HEIGHT_PX, artifact_template, background_command, background_work, composer_state,
-    icons, markdown, selection, timeline_layout, timeline_spacing, toc,
+    ASSISTANT_META_HEIGHT_PX, BODY_FONT_PX, BODY_LINE_HEIGHT_PX, COLUMN_INSET_PX,
+    COMPOSER_CARD_INSET_PX, COMPOSER_TEXT_PX, ChatEvent, ChatView, THREAD_COLUMN_PX,
+    TIMELINE_INSET_PX, UI_FONT_PX, UI_LINE_HEIGHT_PX, USER_ACTIONS_HEIGHT_PX, artifact_template,
+    background_command, background_work, composer, composer_state, icons, markdown, selection,
+    timeline_layout, timeline_spacing, toc,
 };
 use crate::a11y::ConnA11yExt as _;
 
@@ -279,7 +280,8 @@ impl ChatView {
         // Banners float over the timeline; a press on one is its own.
         super::selection::owns_presses(div())
             .w_full()
-            .max_w(px(CHAT_CONTENT_MAX_WIDTH_PX))
+            .flex_none()
+            .max_w(px(THREAD_COLUMN_PX))
             .mx_auto()
             .mb(px(8.0))
             .px(px(12.0))
@@ -368,7 +370,8 @@ impl ChatView {
         super::selection::owns_presses(div().id("chat-notice-banner"))
             .a11y(gpui_kit::Role::Status, "chat.notice", message.to_owned())
             .w_full()
-            .max_w(px(CHAT_CONTENT_MAX_WIDTH_PX))
+            .flex_none()
+            .max_w(px(THREAD_COLUMN_PX))
             .mx_auto()
             .mb(px(8.0))
             .px(px(12.0))
@@ -405,8 +408,8 @@ impl ChatView {
             VirtualItem::LoadEarlier { loading } => self.render_load_earlier_row(*loading, cx),
             VirtualItem::User {
                 row_idx,
-                grouped_with_previous,
                 grouped_with_next,
+                ..
             } => {
                 if let TimelineEntry::User {
                     id,
@@ -432,7 +435,6 @@ impl ChatView {
                                 review_comments,
                                 is_steer: *is_steer,
                                 created_at: created_at.as_deref(),
-                                grouped_with_previous: *grouped_with_previous,
                                 grouped_with_next: *grouped_with_next,
                             },
                             window,
@@ -584,22 +586,15 @@ impl ChatView {
             VirtualItem::WorktreeSetup { .. } => self.render_worktree_setup_row(cx),
         };
 
-        // Conn `.chat-content-lane`: centered `max-w-(--chat-content-max-width)` (736px) with
-        // 48px horizontal padding (16px when narrow) and 16px top timeline inset carried on the
-        // first row.
-        let mut outer = div()
-            .id(("chat-vitem", idx))
-            .w_full()
-            .min_w_0()
-            .px(px(self.width.lane_padding_px()))
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(CHAT_CONTENT_MAX_WIDTH_PX))
-                    .mx_auto()
-                    .min_w_0()
-                    .child(body),
-            );
+        // The row is as wide as it was measured (`text_column_px`), centred like the composer, so
+        // their texts share both edges. The first row carries the 16px above the timeline.
+        let mut outer = div().id(("chat-vitem", idx)).w_full().min_w_0().child(
+            div()
+                .w(px(self.sent_lane_px))
+                .mx_auto()
+                .min_w_0()
+                .child(body),
+        );
         if idx == 0 {
             outer = outer.pt(px(timeline_spacing::START_GAP_PX));
         }
@@ -614,7 +609,8 @@ impl ChatView {
         outer = outer.pb(px(space_below.max(0.0)));
         #[cfg(test)]
         let outer = gpui_kit::TestSupportExt::test_support(outer);
-        outer.into_any_element()
+        timeline_layout::ShownRow::new(outer.into_any_element(), Rc::clone(&self.timeline_shown))
+            .into_any_element()
     }
 
     /// What `item` shows the block below it (see `timeline_spacing`). `None` for a row that
@@ -717,6 +713,12 @@ impl ChatView {
     ) {
         let Ok(outcome) = view.update(cx, |this, cx| {
             this.timeline_bounds.set(Some(list_bounds));
+            let mut shown = list_bounds;
+            if let Some(lane) = lane_bounds {
+                let end = (lane.top() + px(COMPOSER_CARD_INSET_PX)).min(list_bounds.bottom());
+                shown.size.height = (end - list_bounds.top()).max(px(0.0));
+            }
+            this.timeline_shown.set(shown);
             if let (Some(slots), Some(lane)) = (&this.agent_turning, lane_bounds) {
                 slots.cover(lane);
             }
@@ -740,9 +742,7 @@ impl ChatView {
             this.composer_height_px = composer_h;
             this.end_spacer_height_px = next_end_h;
 
-            let next_lane_px = (f32::from(list_bounds.size.width)
-                - 2.0 * this.width.lane_padding_px())
-            .clamp(0.0, CHAT_CONTENT_MAX_WIDTH_PX);
+            let next_lane_px = super::text_column_px(f32::from(list_bounds.size.width));
             let lane_width_changed = (this.sent_lane_px - next_lane_px).abs() > 0.5;
             this.sent_lane_px = next_lane_px;
 
@@ -942,6 +942,11 @@ impl ChatView {
     }
 }
 
+/// The part of the thread above the composer and what is attached to it, at least `room_px` high.
+fn above_composer(room_px: f32) -> gpui_kit::Div {
+    div().flex_1().min_h(px(room_px.max(0.0))).w_full()
+}
+
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.log_first_paint();
@@ -974,24 +979,24 @@ impl Render for ChatView {
 
         self.clear_stale_queue_drag(cx);
         self.refresh_request_stack(cx);
-        let draft_key = if let Some(draft) = &self.draft {
-            Some(composer_state::new_thread_draft_key(&draft.draft_id))
-        } else {
-            self.thread_id
-                .as_deref()
-                .map(composer_state::thread_draft_key)
-        };
+        let thread_key = self.shown_draft_key();
         // A question's answer lives apart from the thread's draft, as in Conn.
         let draft_key = self
             .pending_question_id
             .as_deref()
             .filter(|_| self.draft.is_none())
             .map(composer_state::question_answer_draft_key)
-            .or(draft_key);
+            .or_else(|| thread_key.clone());
         let pending_request = self.composer_pending_request();
+        // What the thread has beyond its least height goes to the prompt. With less, only the room
+        // over the dock gives way.
+        let spare = self.height_px - self.least_height_px(cx);
+        let prompt_lines = composer::lines_with(spare);
+        let latest_room = self.latest_room_px() + spare.min(0.0);
         self.composer.update(cx, |c, cx| {
             c.set_pending_request(pending_request, cx);
-            c.sync_draft_key(draft_key.as_deref(), window, cx)
+            c.set_max_lines(prompt_lines, cx);
+            c.sync_draft_key(thread_key.as_deref(), draft_key.as_deref(), window, cx)
         });
 
         if self
@@ -1026,7 +1031,7 @@ impl Render for ChatView {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .px(px(self.width.lane_padding_px()))
+                .px(px(COLUMN_INSET_PX + COMPOSER_TEXT_PX))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -1045,7 +1050,7 @@ impl Render for ChatView {
                         .child("Loading thread…"),
                 )
                 .into_any_element();
-            (el, div().flex_1().min_h_0().w_full().into_any_element())
+            (el, above_composer(latest_room).into_any_element())
         } else if empty {
             let el = div()
                 .id("chat-timeline-scroll")
@@ -1057,7 +1062,7 @@ impl Render for ChatView {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .px(px(self.width.lane_padding_px()))
+                .px(px(COLUMN_INSET_PX + COMPOSER_TEXT_PX))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -1071,7 +1076,7 @@ impl Render for ChatView {
                         .child("Send a message to start the conversation."),
                 )
                 .into_any_element();
-            (el, div().flex_1().min_h_0().w_full().into_any_element())
+            (el, above_composer(latest_room).into_any_element())
         } else {
             let list_state = self.viewport.list().clone();
             let scrollbar_handle = self.viewport.scrollbar_handle();
@@ -1131,29 +1136,34 @@ impl Render for ChatView {
                 )
                 .child(virtual_list);
 
-            if let Some(toc_overlay) = toc::render_toc_overlay(
+            let toc_overlay = toc::render_toc_overlay(
                 self.toc_entries(),
                 self.whole_outline.is_none() && (self.has_more_history || self.has_newer_history),
                 active_toc,
                 hovered_slot,
                 toc::TocPlace {
-                    compact: self.width.is_narrow(),
+                    compact: !self.width.is_wide(),
                     under_side_cards: self.under_side_cards,
                 },
                 &self.tokens,
                 cx,
-            ) {
-                container = container.child(toc_overlay);
-            }
+            );
 
             // In-flow above the composer lane: scrollbar and "Latest" jump pill sit cleanly above
             // the composer on Frame 1 with zero measured-height lag.
-            let mut above = div().relative().flex_1().min_h_0().w_full().child(
+            let mut above = above_composer(latest_room).relative().child(
                 div()
                     .absolute()
                     .inset_0()
                     .child(div().size_full().vertical_scrollbar(&scrollbar_handle)),
             );
+            // Beside the composer the minimap has the timeline's whole height. A compact one would
+            // lie over the composer's edge, so it has the height above it.
+            if self.width.is_wide() {
+                container = container.children(toc_overlay);
+            } else {
+                above = above.children(toc_overlay);
+            }
             if show_latest_pill {
                 above = above.child(toc::render_scroll_to_bottom_pill(
                     self.under_side_cards,
@@ -1173,11 +1183,15 @@ impl Render for ChatView {
         // full-bleed timeline. `TimelineStack::prepaint` reads its laid-out bounds before
         // prepainting the list so `EndSpacer` matches on Frame 1.
         let composer_lane: Option<AnyElement> = (!self.read_only).then(|| {
+            // In a short thread it gives way to the room the latest message keeps: the body of a
+            // request first, then the rows of an open queue.
             let mut lane = div()
                 .relative()
-                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .min_h_0()
                 .w_full()
-                .px(px(self.width.lane_padding_px()))
+                .px(px(COLUMN_INSET_PX))
                 .pt(px(COMPOSER_CARD_INSET_PX));
             lane = lane.children(self.render_unstarted_banners(cx));
             if let Some(error) = self.error_banner.as_deref() {
@@ -1186,10 +1200,18 @@ impl Render for ChatView {
                 lane = lane.child(self.render_notice_banner(notice));
             }
             lane.child(
-                div()
+                // A press between the composer and what is attached to it is on the card, not on
+                // the messages that stop above it.
+                super::selection::owns_presses(div())
+                    // Nor does it take the keyboard from what has it. A control of theirs that is
+                    // pressed takes it first.
+                    .on_any_mouse_down(|_, window, _| window.prevent_default())
                     .relative()
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
                     .w_full()
-                    .max_w(px(CHAT_CONTENT_MAX_WIDTH_PX))
+                    .max_w(px(THREAD_COLUMN_PX))
                     .mx_auto()
                     .when_some(request_stack, |inner, stack| inner.child(stack))
                     // The queued messages sit in a tray whose bottom edge tucks behind the composer.
@@ -1225,7 +1247,7 @@ impl Render for ChatView {
                     .right_0()
                     .flex()
                     .justify_center()
-                    .px(px(self.width.lane_padding_px()))
+                    .px(px(COLUMN_INSET_PX + COMPOSER_TEXT_PX))
                     .pt(px(12.0))
                     .child(conn_ui::overlay::cover(banner))
                     .into_any_element(),

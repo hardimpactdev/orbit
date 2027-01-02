@@ -171,6 +171,27 @@ async fn a_page_of_0_1_and_100_rows_runs_the_same_queries(app: Application) {
         insert([project, other][i % 2], "backlog", false).await;
         insert([project, other][i % 2], "completed", false).await;
     }
+    // One parked task waits for its node's slots.
+    let (deferred, copy) = (
+        json!({
+            "code": "instance.task_capacity_reached",
+            "message": "Linux task node beast has 2 of its 2 task slots taken and the wake needs 1.",
+            "since": "2026-12-30T08:00:00Z",
+        }),
+        "active-0",
+    );
+    db::sql(
+        "UPDATE task_instances SET wake_requested_at = ?2, wake_waiting_code = ?3, wake_waiting_message = ?4,
+             wake_waiting_since = ?2 WHERE name = ?1",
+    )
+    .unwrap()
+    .bind(copy)
+    .bind(deferred["since"].as_str().unwrap())
+    .bind(deferred["code"].as_str().unwrap())
+    .bind(deferred["message"].as_str().unwrap())
+    .statement()
+    .await
+    .unwrap();
     let log = Arc::new(Mutex::new(None::<Vec<String>>));
     let sink = Arc::clone(&log);
     laravel::db::listen(move |query| {
@@ -183,12 +204,12 @@ async fn a_page_of_0_1_and_100_rows_runs_the_same_queries(app: Application) {
     read(&s, &log, "limit=1").await;
     for (filter, field, expected) in [
         (
-            "lane=in_progress&mode=automated",
+            "lane=in_progress&mode=autopilot",
             "/hub/conn_server",
             json!("usable"),
         ),
         (
-            "lane=in_progress&mode=interactive",
+            "lane=in_progress&mode=manual",
             "/hub/instance_state",
             json!("waking"),
         ),
@@ -201,6 +222,24 @@ async fn a_page_of_0_1_and_100_rows_runs_the_same_queries(app: Application) {
             assert_eq!((one.len(), rows.len()), (1, ROWS));
             for row in &rows {
                 assert_eq!(row.pointer(field), Some(&expected), "{filter}{view}");
+            }
+            // Every row has the field, set for the one wake that waits only.
+            let waits: Vec<_> = rows
+                .iter()
+                .map(|row| (row.get("wake_waiting").unwrap(), row))
+                .filter(|(waiting, _)| !waiting.is_null())
+                .collect();
+            if filter.ends_with("mode=autopilot") {
+                let [(waiting, row)] = waits[..] else {
+                    panic!("{filter}{view}: {} rows wait for a wake", waits.len());
+                };
+                assert_eq!(*waiting, deferred);
+                assert_eq!(row["start_waiting"], Value::Null);
+                assert_eq!(row["hub"]["instance_state"], "waking");
+                let shown = super::show(&s, &row["id"]).await;
+                assert_eq!(shown["wake_waiting"], deferred, "{shown}");
+            } else {
+                assert!(waits.is_empty(), "{filter}{view}");
             }
             assert!(few.iter().any(|sql| sql.contains("pull_requests")));
             assert_eq!(few, many, "{filter}{view}");
@@ -234,13 +273,76 @@ async fn a_page_of_0_1_and_100_rows_runs_the_same_queries(app: Application) {
             assert_eq!(rows.len(), 0);
             assert_eq!(none, few, "{query}");
         }
-        // Not even a lane that holds none of them asks less.
+        // Only the page selection differs for Done. Loading its rows costs the same queries.
         let (_, done) = read(&s, &log, &format!("{view}lane=done&limit=1")).await;
-        assert_eq!(few, done, "{view}");
+        let without_page = |mut statements: Vec<String>, order: &str| {
+            let at = statements
+                .iter()
+                .position(|sql| {
+                    sql.starts_with("SELECT id, project_id, parent_id, position, title,")
+                        && sql.contains(order)
+                })
+                .unwrap();
+            statements.remove(at);
+            statements
+        };
+        assert_eq!(
+            without_page(few, "ORDER BY id DESC LIMIT"),
+            without_page(done, "ORDER BY done_key DESC, id DESC LIMIT"),
+            "{view}"
+        );
     }
-    let (rows, _) = read(&s, &log, "lane=in_progress&mode=interactive&limit=1").await;
+    let (rows, _) = read(&s, &log, "lane=in_progress&mode=manual&limit=1").await;
     assert_eq!(
         rows[0]["interactive"]["preview"]["url"],
         format!("https://edit-{}.{suffix}", ROWS - 1)
     );
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn done_cursor_continues_an_http_summary_in_the_full_mcp_list(app: Application) {
+    let (s, project) = ready(&app).await;
+    let other = create_project(&s, "other").await;
+    let latest = insert(project, "completed", false).await;
+    let older = insert(other, "cancelled", false).await;
+    db::sql(
+        "UPDATE tasks SET ended_at = CASE WHEN id = ?1 THEN '2026-12-30 08:36:00+00:00'
+             ELSE '2026-12-30 08:07:00+00:00' END WHERE id IN (?1, ?2)",
+    )
+    .unwrap()
+    .bind(latest)
+    .bind(older)
+    .statement()
+    .await
+    .unwrap();
+
+    let (status, page) = call(
+        &s,
+        Method::GET,
+        &format!("{T}?lane=done&view=summary&limit=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["data"][0]["id"], latest);
+    let cursor = page["meta"]["next_cursor"].as_str().unwrap();
+    let (next, error) = super::tool(
+        &s,
+        "task-list",
+        json!({"lane":"done","limit":1,"cursor":cursor}),
+    )
+    .await;
+    assert!(!error, "{next}");
+    assert_eq!(next["data"][0]["id"], older);
+    assert_eq!(next["meta"]["next_cursor"], Value::Null);
+    assert_eq!(next["meta"]["lane_counts"]["done"], 2);
+    let (status, body) = call(
+        &s,
+        Method::GET,
+        &format!("{T}?lane=open&cursor={cursor}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(super::code(&body), "validation_failed");
 }

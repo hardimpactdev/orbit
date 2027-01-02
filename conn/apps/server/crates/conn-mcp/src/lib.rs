@@ -31,6 +31,7 @@ mod links;
 mod peers;
 pub mod ports;
 mod remote_tasks;
+mod selection;
 mod sessions;
 pub mod snapshot;
 mod time;
@@ -40,13 +41,16 @@ mod view;
 mod worktrees;
 
 pub use credentials::ThreadCredentialRequest;
-pub use filings::{FilingError, OrbitProject, ThreadFiling, ThreadFilings};
+pub use filings::{
+    FilingError, OrbitProject, OwnedTask, TaskOwner, TaskOwnerError, ThreadFiling, ThreadFilings,
+};
 pub use peers::{LinkInfo, PeerCall, PeerFailure, PeerLimits, PeerSender, Peers};
 pub use ports::{
-    AnnotationViewer, AnnotationsPort, ClaimCheck, PanelPortError, PanelsPort,
-    ScheduledTaskRunOutcome, ScheduledTaskUpsertError, ScheduledTasksPort, SecretPermit,
-    SecretsPort, TestLoginsPort,
+    AnnotationViewer, AnnotationsPort, ClaimCheck, MacPanels, OpenPanels, PanelGroupReply,
+    PanelPortError, PanelsPort, ScheduledTaskRunOutcome, ScheduledTaskUpsertError,
+    ScheduledTasksPort, SecretPermit, SecretsPort, SilentMac, TestLoginsPort,
 };
+pub use selection::{SelectionResolutionError, resolve_model_selection};
 pub use tools::devices::DeviceCommandError;
 pub use transport::Reply;
 pub use worktrees::WorktreeConfig;
@@ -119,8 +123,9 @@ pub struct McpConfig {
     /// `sourceControl.cloneRepository` (`SourceControlRepositoryService`), for
     /// `conn_project_clone`; without it the tool answers that the operation could not run.
     pub clone_repository: Option<MethodHost>,
-    /// The Orbit Hub's thread filings (`crate::filings`); without it `file_project` and
-    /// `unfile_project` answer that filings are unavailable, and reads omit `orbitProject`.
+    /// The Orbit Hub's thread filings and task owners (`crate::filings`); without it
+    /// `file_project`, `unfile_project` and `bind_orbit_task` answer that Orbit is unavailable,
+    /// and reads omit `orbitProject`.
     pub thread_filings: Option<Arc<dyn ThreadFilings>>,
 }
 
@@ -355,8 +360,9 @@ pub struct McpService {
     credentials: Mutex<credentials::Credentials>,
     sessions: Mutex<sessions::Sessions>,
     exposure: Mutex<exposure::Exposure>,
-    /// Threads whose own agent asked to settle them when the active run completes.
-    settling: Mutex<std::collections::HashSet<String>>,
+    /// Threads that settle when a run completes: their own agent asked, or an Orbit task chain
+    /// finished.
+    settling: Mutex<std::collections::HashSet<(String, Option<conn_engine::OrbitCompletion>)>>,
     endpoint: String,
     upload_owners: Mutex<tools::attachments::UploadOwners>,
     handoffs: Mutex<std::collections::HashSet<String>>,
@@ -614,6 +620,26 @@ impl McpService {
             url: self.endpoint.clone(),
             authorization: format!("Bearer {token}"),
         }
+    }
+
+    /// The server may already have acknowledged these deliveries. Restore the same
+    /// watcher used for live delivery, including its target and steer rechecks.
+    pub async fn restore_orbit_settlements(self: &Arc<Self>) -> Result<(), String> {
+        for (completion, run_id) in self.config.engine.pending_orbit_settlements().await? {
+            self.settle_completion_after_run(completion, run_id);
+        }
+        Ok(())
+    }
+
+    /// Settles the thread of a finished Orbit task chain once `run_id` completes, unless a person
+    /// writes after it, it fails, or the thread may not settle by itself any more.
+    pub fn settle_completion_after_run(
+        self: &Arc<Self>,
+        completion: conn_engine::OrbitCompletion,
+        run_id: String,
+    ) {
+        let thread_id = completion.thread_id.clone();
+        tools::settle_after_run(self, thread_id, run_id, Some(completion));
     }
 
     pub fn resolve_thread_token(&self, token: &str) -> Option<ThreadCaller> {

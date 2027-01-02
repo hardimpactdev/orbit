@@ -3,21 +3,24 @@
 //! maximize and close/toggle controls. Bottom-dock is deferred (`docs/scope.md` #16), so its
 //! button is not drawn.
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use conn_state::thread_tabs::TabId;
-use conn_state::{PanelSurface, RightPanelTab};
+use conn_state::{PanelSurface, RightPanelTab, WindowGroupId};
 use conn_theme::{Appearance, Tokens};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString, Styled,
-    Window, div, px,
+    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
+    InteractiveElement, IntoElement, LayoutId, MouseButton, ParentElement, Pixels, Point,
+    ScrollHandle, SharedString, Styled, TextRun, Window, canvas, div, px,
 };
 
 use super::addons::{DEFAULT_ADDON_ICON, PanelAddon};
 use super::color::to_hsla;
+use super::tab_menu::MenuPlace;
 use crate::a11y::ConnA11yExt as _;
 use crate::panels::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
 use crate::shell::{muted_on_outer_shell, window_drag_area};
@@ -29,9 +32,16 @@ pub(crate) const HEADER_HEIGHT_PX: f32 = 44.0;
 const HEADER_PAD_START_PX: f32 = 8.0;
 /// Right inset for the far-right layout controls (`--workspace-controls-right`, 11px).
 const HEADER_PAD_END_PX: f32 = 11.0;
+/// Between the header's parts.
+const HEADER_GAP_PX: f32 = 4.0;
+/// The route switcher's width: at most this, and at least its icon with its insets.
+const ROUTE_MAX_WIDTH_PX: f32 = 150.0;
+const ROUTE_MIN_WIDTH_PX: f32 = 26.0;
 /// Open-panel tab height (`h-7`, 28px) and max width (`max-w-40`, 160px).
 const TAB_HEIGHT_PX: f32 = 28.0;
 const TAB_MAX_WIDTH_PX: f32 = 160.0;
+/// Inset at both ends of a tab (`px-2`).
+const TAB_PAD_PX: f32 = 8.0;
 /// Tab pill corner radius (`rounded-lg`, 8px).
 const TAB_RADIUS_PX: f32 = 8.0;
 /// Right-panel control button corner radius (`--control-radius: 6px`).
@@ -58,12 +68,17 @@ const MENU_ROW_RADIUS_PX: f32 = 8.0;
 const MENU_ROW_HEIGHT_PX: f32 = 28.0;
 const MENU_MIN_WIDTH_PX: f32 = 160.0;
 const MENU_SIDE_OFFSET_PX: f32 = 6.0;
+/// How far the add menu stays from the window's edges.
+const MENU_WINDOW_MARGIN_PX: f32 = 8.0;
 /// Launcher rows (`RightPanelEmptyState`): `h-8` rows in a `max-w-xs` (320px) column.
 const LAUNCHER_ROW_HEIGHT_PX: f32 = 32.0;
 const LAUNCHER_MAX_WIDTH_PX: f32 = 320.0;
 /// Menu row icons draw at 80% opacity (`[&>svg]:opacity-80`); disabled rows at 64%.
 const MENU_ICON_OPACITY: f32 = 0.8;
 const MENU_DISABLED_OPACITY: f32 = 0.64;
+/// A button that opens a menu row's panel in a window, and its icon.
+const MENU_WINDOW_BUTTON_WIDTH_PX: f32 = 32.0;
+const MENU_WINDOW_ICON_PX: f32 = 14.0;
 /// `MenuShortcut`: `text-xs font-medium`.
 const MENU_SHORTCUT_FONT_PX: f32 = 12.0;
 
@@ -79,7 +94,6 @@ pub(crate) fn panel_tab_label<'a>(tab: &'a RightPanelTab, addons: &'a [PanelAddo
         RightPanelTab::Terminal => "Terminal",
         RightPanelTab::Browser => "Browser",
         RightPanelTab::Database => "Database",
-        RightPanelTab::PullRequests => "Pull requests",
         RightPanelTab::Device => "Device",
         RightPanelTab::File => "File",
         RightPanelTab::Addon(id) => addons
@@ -142,7 +156,7 @@ fn surface_icon(asset: &'static str, color: Hsla) -> gpui_kit::AnyElement {
 
 /// Icon asset for a right-panel tab: superheroicons 16/solid through Conn's manifest
 /// (`Globe` browser (globe with grid), `Database`, `TerminalSquare`,
-/// `Files`, `FileDiff`, pull request, `Smartphone`); an add-on uses its manifest icon.
+/// `Files`, `FileDiff`, `Smartphone`); an add-on uses its manifest icon.
 #[must_use]
 pub(crate) fn panel_tab_icon_path(tab: &RightPanelTab, addons: &[PanelAddon]) -> &'static str {
     match tab {
@@ -151,7 +165,6 @@ pub(crate) fn panel_tab_icon_path(tab: &RightPanelTab, addons: &[PanelAddon]) ->
         RightPanelTab::Terminal => "superhero/terminal-window.svg",
         RightPanelTab::Browser => "superhero/globe.svg",
         RightPanelTab::Database => "superhero/database.svg",
-        RightPanelTab::PullRequests => "superhero/pull-request.svg",
         RightPanelTab::Device => "superhero/phone.svg",
         RightPanelTab::File => "superhero/file.svg",
         RightPanelTab::Addon(id) => addons
@@ -253,11 +266,6 @@ pub(crate) fn panel_menu_items(
         if addon.is_hidden() || (!has_project && addon.manifest.needs_project) {
             continue;
         }
-        // `RightPanelTab::PullRequests` (`P`) already owns its canonical menu slot and mounts
-        // `pull-request-addon`.
-        if addon.manifest.id == super::addons::PULL_REQUEST_ADDON_ID {
-            continue;
-        }
         let tab = RightPanelTab::Addon(addon.manifest.id.clone());
         let available = available_tabs.contains(&tab);
         let shortcut = tab.menu_shortcut();
@@ -287,12 +295,232 @@ pub(crate) struct PanelRouteSwitcher<'a> {
     pub(crate) on_reload: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
+/// Where the tab bar is scrolled to. It is the one place that scrolls the bar to the open tab.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TabBarScroll {
+    handle: ScrollHandle,
+    /// The bar as it was when it last settled on the open tab.
+    settled: Rc<RefCell<Option<TabBar>>>,
+}
+
+/// What the open tab's place in the bar depends on.
+#[derive(Clone, Debug, PartialEq)]
+struct TabBar {
+    open: Option<TabId>,
+    tabs: Vec<(TabId, SharedString)>,
+    width: Pixels,
+    /// The header's width. Its controls can take up a change of it, so that the bar keeps its own.
+    header: Option<f32>,
+}
+
+impl TabBarScroll {
+    /// Brings the open tab whole into view when it, the tabs or the bar's width changed since the
+    /// last time. Otherwise the bar stays where it was scrolled by hand. Call it before the bar is
+    /// placed in the same frame: `bounds` are the bar's, and `tab` the open tab's as laid out,
+    /// without the scrolling.
+    fn settle(&self, bar: TabBar, bounds: Bounds<Pixels>, tab: Option<Bounds<Pixels>>) {
+        let mut settled = self.settled.borrow_mut();
+        if settled.as_ref() == Some(&bar) {
+            return;
+        }
+        let place = bar
+            .tabs
+            .iter()
+            .position(|(id, _)| Some(id) == bar.open.as_ref());
+        // Pages retitle their tabs by themselves, which leaves a bar scrolled away alone.
+        let retitled = settled
+            .as_ref()
+            .is_some_and(|before| before.differs_only_in_titles(&bar));
+        let away = retitled && !place.is_some_and(|place| self.shows_whole(place));
+        if let Some(tab) = tab.filter(|_| !away) {
+            let mut offset = self.handle.offset();
+            let (start, end) = (bounds.left() - tab.left(), bounds.right() - tab.right());
+            // A tab wider than the bar shows its start.
+            offset.x = offset.x.min(end).max(start);
+            self.handle.set_offset(offset);
+        }
+        *settled = Some(bar);
+    }
+
+    /// Whether the tab at `place` was whole in view in the last frame.
+    fn shows_whole(&self, place: usize) -> bool {
+        let (bar, scrolled) = (self.handle.bounds(), self.handle.offset().x);
+        // Offsets are rounded to hundredths of a pixel.
+        let slack = px(0.02);
+        self.handle.bounds_for_item(place).is_some_and(|tab| {
+            tab.left() + scrolled >= bar.left() - slack
+                && tab.right() + scrolled <= bar.right() + slack
+        })
+    }
+}
+
+/// The open tab. It tells where it is laid out, for [`TabBarScroll::settle`].
+struct OpenTab {
+    tab: AnyElement,
+    layout: Rc<Cell<Option<LayoutId>>>,
+}
+
+impl IntoElement for OpenTab {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for OpenTab {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let layout = self.tab.request_layout(window, cx);
+        self.layout.set(Some(layout));
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.tab.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut (),
+        (): &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.tab.paint(window, cx);
+    }
+}
+
+impl TabBar {
+    /// The bar's own width follows the open tab's title in a narrow header.
+    fn differs_only_in_titles(&self, other: &Self) -> bool {
+        self.open == other.open
+            && self.header == other.header
+            && self.tabs != other.tabs
+            && self.tabs.len() == other.tabs.len()
+            && self.tabs.iter().zip(&other.tabs).all(|(a, b)| a.0 == b.0)
+    }
+}
+
+/// How the header's controls stand, so that the open tab always fits whole beside them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HeaderFit {
+    pad_start: f32,
+    pad_end: f32,
+    gap: f32,
+    button: f32,
+    route: RouteFit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RouteFit {
+    /// The route in words, at most this wide.
+    Label(f32),
+    /// Only its icon, as wide as the other controls.
+    Icon,
+}
+
+impl HeaderFit {
+    /// As designed, with room for everything.
+    const ROOMY: Self = Self {
+        pad_start: HEADER_PAD_START_PX,
+        pad_end: HEADER_PAD_END_PX,
+        gap: HEADER_GAP_PX,
+        button: LAYOUT_BUTTON_SIZE_PX,
+        route: RouteFit::Label(ROUTE_MAX_WIDTH_PX),
+    };
+    /// Everything as close as it gets: 24px controls without gaps, 4px from the header's ends.
+    const TIGHT: Self = Self {
+        pad_start: 4.0,
+        pad_end: 4.0,
+        gap: 0.0,
+        button: ADD_BUTTON_SIZE_PX,
+        route: RouteFit::Icon,
+    };
+
+    /// The fit for a header `width` wide whose open tab is `tab` wide. The route gives way first,
+    /// then the gaps and the buttons.
+    fn for_width(width: f32, tab: f32, route: bool, leading_edge: bool) -> Self {
+        let roomy = Self::ROOMY;
+        let leading = if leading_edge {
+            crate::shell::MACOS_TRAFFIC_LIGHTS_INSET_PX - roomy.pad_start
+                + 2.0 * (roomy.button + roomy.gap)
+        } else {
+            0.0
+        };
+        let taken = leading
+            + roomy.pad_start
+            + tab
+            + roomy.gap
+            + ADD_BUTTON_SIZE_PX
+            + roomy.gap
+            + 2.0 * roomy.button
+            + roomy.gap
+            + roomy.pad_end;
+        let left = width - taken;
+        if !route {
+            return if left >= 0.0 { roomy } else { Self::TIGHT };
+        }
+        let left = left - roomy.gap;
+        if left < ROUTE_MIN_WIDTH_PX {
+            return Self::TIGHT;
+        }
+        Self {
+            route: RouteFit::Label(left.min(ROUTE_MAX_WIDTH_PX)),
+            ..roomy
+        }
+    }
+}
+
+/// How wide the tab titled `title` is.
+fn tab_width(title: &str, window: &Window) -> f32 {
+    let run = TextRun {
+        font: gpui_kit::font(crate::shell::UI_FONT),
+        ..TextRun::default()
+    };
+    let title =
+        conn_ui::text::shape_single_line(window, title.to_owned(), px(TAB_FONT_SIZE_PX), run, None);
+    let title = f32::from(title.width).ceil();
+    (2.0 * TAB_PAD_PX + TAB_CLOSE_SLOT_PX + TAB_GAP_PX + title).min(TAB_MAX_WIDTH_PX)
+}
+
 /// State passed to [`render_panel_header`].
 pub(crate) struct PanelHeaderProps<'a> {
     pub(crate) open_tabs: &'a [(TabId, PanelSurface)],
     /// Each open browser tab's title (`surfaceTitle`).
     pub(crate) browser_titles: &'a [(conn_state::BrowserTabId, String)],
     pub(crate) active_tab: Option<&'a TabId>,
+    pub(crate) tab_bar: &'a TabBarScroll,
+    /// The header's width, with the window that measures the open tab for it. Without one the
+    /// header has all the room it wants.
+    pub(crate) room: Option<(f32, &'a Window)>,
     pub(crate) maximized: bool,
     /// The panel is maximized while the sidebar is collapsed, so the header owns the window's
     /// top-left corner: it clears the macOS traffic lights (`90px`) and shows the `PanelLeft`
@@ -300,6 +528,8 @@ pub(crate) struct PanelHeaderProps<'a> {
     pub(crate) owns_window_leading_edge: bool,
     pub(crate) panel_open: bool,
     pub(crate) add_menu_open: bool,
+    /// Told where the add menu and its "+" are, for a root that closes it for a press beside them.
+    pub(crate) add_menu_place: &'a MenuPlace,
     /// Surfaces the add menu offers as enabled; the rest show dimmed, as in Conn.
     pub(crate) available_tabs: &'a [RightPanelTab],
     /// Discovered web-panel add-ons offered in the add menu and used for add-on tab labels/icons.
@@ -323,6 +553,8 @@ pub(crate) struct PanelHeaderCallbacks {
     /// A tab was dropped on another one, whose place it takes.
     pub(crate) on_move_tab: Rc<dyn Fn(TabId, TabId, &mut Window, &mut App)>,
     pub(crate) on_toggle_add_menu: Rc<dyn Fn(&mut Window, &mut App)>,
+    /// Closes the add menu, open or not.
+    pub(crate) on_dismiss_add_menu: Rc<dyn Fn(&mut Window, &mut App)>,
     pub(crate) on_add_tab: Rc<dyn Fn(RightPanelTab, &mut Window, &mut App)>,
     pub(crate) on_toggle_maximize: Rc<dyn Fn(&mut Window, &mut App)>,
     pub(crate) on_toggle_panel: Rc<dyn Fn(&mut Window, &mut App)>,
@@ -356,57 +588,157 @@ impl Render for TabDrag {
     }
 }
 
-/// Renders Conn's 44px right-panel glass header: open tabs, `+` add-panel launcher with
-/// `dropdown-glass` menu, and far-right maximize and close/toggle buttons.
-pub(crate) fn render_panel_header(
-    props: PanelHeaderProps<'_>,
-    callbacks: PanelHeaderCallbacks,
-) -> impl IntoElement {
-    let fg = to_hsla(props.tokens.foreground);
-    let muted = to_hsla(muted_on_outer_shell(
-        props.tokens,
-        props.tokens.muted_foreground,
-    ));
-    let highlight = to_hsla(props.tokens.shell_highlight);
+/// What the header offers to open in windows of their own.
+pub(crate) struct HeaderWindows {
+    /// A right click on a tab, at this place in the window.
+    pub(crate) on_tab_menu: Rc<dyn Fn(TabId, Point<Pixels>, &mut Window, &mut App)>,
+    pub(crate) add_menu: AddMenuWindows,
+}
 
+/// The buttons at the end of the add menu's rows.
+#[derive(Clone)]
+pub(crate) struct AddMenuWindows {
+    /// The window used last, and the name of the panel that shows there.
+    pub(crate) last: Option<(WindowGroupId, SharedString)>,
+    pub(crate) on_open: Rc<dyn Fn(RightPanelTab, WindowTarget, &mut Window, &mut App)>,
+}
+
+/// Which window a panel opens in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WindowTarget {
+    New,
+    Group(WindowGroupId),
+}
+
+/// The words of a control that opens a panel in the window where `name` shows.
+#[must_use]
+pub(crate) fn open_in_window_label(name: &str) -> String {
+    format!("Open in {name} window")
+}
+
+/// The words of a control that opens a panel in a window of its own.
+pub(crate) const OPEN_IN_NEW_WINDOW: &str = "Open in new window";
+pub(crate) const NEW_WINDOW_ICON: &str = "superhero/picture-in-picture.svg";
+pub(crate) const WINDOW_ICON: &str = "superhero/layout.svg";
+
+/// How a strip of tabs looks: over a thread, or in a window of its own.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StripLook {
+    pub(crate) radius: f32,
+    pub(crate) add_button: f32,
+    /// From the "+" to its menu.
+    pub(crate) menu_gap: f32,
+    /// The open tab's and a hovered one's text.
+    pub(crate) fg: Hsla,
+    pub(crate) muted: Hsla,
+    /// The open tab's and a hovered one's shape.
+    pub(crate) fill: Hsla,
+    pub(crate) add_hover: Hsla,
+    pub(crate) close_hover: Hsla,
+}
+
+/// One tab as a strip draws it.
+#[derive(Clone, Debug)]
+pub(crate) struct StripTab {
+    pub(crate) id: TabId,
+    pub(crate) label: SharedString,
+    pub(crate) ax_slug: String,
+    pub(crate) icon: &'static str,
+}
+
+/// A row of tabs that scrolls sideways, with the open one in view.
+pub(crate) struct TabStrip<'a> {
+    pub(crate) tabs: Vec<StripTab>,
+    pub(crate) active: Option<&'a TabId>,
+    pub(crate) scroll: &'a TabBarScroll,
+    /// The width of the header the strip is in, when it gives way to the strip.
+    pub(crate) header: Option<f32>,
+    pub(crate) label: &'static str,
+    /// A single tab is the window's title: it stands where a tab does, without a shape, a cross or
+    /// a menu, and moves the window.
+    pub(crate) sole_is_title: bool,
+    pub(crate) look: StripLook,
+}
+
+pub(crate) struct TabStripCallbacks {
+    pub(crate) on_select: Rc<dyn Fn(TabId, &mut Window, &mut App)>,
+    pub(crate) on_close: Option<Rc<dyn Fn(TabId, &mut Window, &mut App)>>,
+    /// A tab was dropped on another one, whose place it takes.
+    pub(crate) on_move: Rc<dyn Fn(TabId, TabId, &mut Window, &mut App)>,
+    pub(crate) on_menu: Option<Rc<dyn Fn(TabId, Point<Pixels>, &mut Window, &mut App)>>,
+}
+
+/// Renders a [`TabStrip`]: over a thread, and in a window of its own.
+pub(crate) fn render_tab_strip(
+    strip: TabStrip<'_>,
+    callbacks: TabStripCallbacks,
+) -> impl IntoElement {
+    let StripLook {
+        radius,
+        fg,
+        muted,
+        fill,
+        close_hover,
+        ..
+    } = strip.look;
     let mut tab_strip = h_flex()
         .id("right-panel-tab-strip")
-        .a11y(gpui_kit::Role::TabList, "panel.tabs", "Right panel tabs")
+        .a11y(gpui_kit::Role::TabList, "panel.tabs", strip.label)
+        .test_support()
         .min_w_0()
         .flex_shrink(1.0)
         .h_full()
         .items_center()
         .gap(px(4.0))
-        .overflow_x_scroll();
+        .overflow_x_scroll()
+        .track_scroll(&strip.scroll.handle);
+    let mut titles = Vec::with_capacity(strip.tabs.len());
+    let open_layout = Rc::new(Cell::new(None));
 
-    for (idx, (id, tab)) in props.open_tabs.iter().enumerate() {
-        let active = Some(id) == props.active_tab;
+    let sole = strip.sole_is_title && strip.tabs.len() == 1;
+    for (idx, tab) in strip.tabs.into_iter().enumerate() {
+        let StripTab {
+            id,
+            label,
+            ax_slug,
+            icon: icon_path,
+        } = tab;
+        let active = Some(&id) == strip.active;
         let text_color = if active { fg } else { muted };
-        let base_label = match tab {
-            PanelSurface::Browser(id) => props
-                .browser_titles
-                .iter()
-                .find(|(tab_id, _)| tab_id == id)
-                .map_or_else(
-                    || surface_label(tab, props.addons),
-                    |(_, title)| title.clone(),
-                ),
-            _ => surface_label(tab, props.addons),
-        };
-        // The AX id stays `terminal`; only the title names the machine.
-        let ax_slug = surface_ax_slug(id, tab, &base_label);
-        let label = match tab {
-            PanelSurface::Kind(RightPanelTab::Terminal) => {
-                super::terminal_target::header_title(&base_label, props.terminal_machine)
-            }
-            _ => base_label,
-        };
-        let icon_path = surface_icon_path(tab, props.addons, props.tokens.appearance);
+        titles.push((id.clone(), label.clone()));
+        if sole {
+            tab_strip = tab_strip.child(
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "right-panel-tab-{idx}-{ax_slug}"
+                    )))
+                    .test_support()
+                    .a11y_tab(format!("panel.tab.{ax_slug}"), label.clone(), true)
+                    .h(px(TAB_HEIGHT_PX))
+                    .max_w(px(TAB_MAX_WIDTH_PX))
+                    .flex_shrink_0()
+                    .px(px(TAB_PAD_PX))
+                    .gap(px(TAB_GAP_PX))
+                    .items_center()
+                    .text_size(px(TAB_FONT_SIZE_PX))
+                    .line_height(px(TAB_LINE_HEIGHT_PX))
+                    .text_color(fg)
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .size(px(TAB_CLOSE_SLOT_PX))
+                            .items_center()
+                            .justify_center()
+                            .child(surface_icon(icon_path, fg)),
+                    )
+                    .child(div().min_w_0().truncate().child(label)),
+            );
+            continue;
+        }
         let group = SharedString::from(format!("right-panel-tab-group-{idx}"));
-        let on_select = callbacks.on_select_tab.clone();
-        let on_close_middle = callbacks.on_close_tab.clone();
-        let on_close = callbacks.on_close_tab.clone();
-        let close_hover = to_hsla(props.tokens.muted);
+        let on_select = callbacks.on_select.clone();
+        let on_close_middle = callbacks.on_close.clone();
+        let on_close = callbacks.on_close.clone();
 
         // `PanelTabCloseButton`: the surface icon, swapped for an `X` while the tab is hovered.
         let close_slot = div()
@@ -466,19 +798,16 @@ pub(crate) fn render_panel_header(
             .h(px(TAB_HEIGHT_PX))
             .max_w(px(TAB_MAX_WIDTH_PX))
             .flex_shrink_0()
-            .pl(px(8.0))
-            .pr(px(8.0))
+            .px(px(TAB_PAD_PX))
             .gap(px(TAB_GAP_PX))
             .items_center()
-            .rounded(px(TAB_RADIUS_PX))
+            .rounded(px(radius))
             .cursor_pointer()
             .text_size(px(TAB_FONT_SIZE_PX))
             .line_height(px(TAB_LINE_HEIGHT_PX))
             .text_color(text_color)
-            .when(active, |el| el.bg(highlight))
-            .when(!active, |el| {
-                el.hover(move |s| s.bg(highlight).text_color(fg))
-            })
+            .when(active, |el| el.bg(fill))
+            .when(!active, |el| el.hover(move |s| s.bg(fill).text_color(fg)))
             .on_mouse_down(MouseButton::Left, {
                 let id = id.clone();
                 move |_, window, cx| {
@@ -494,18 +823,25 @@ pub(crate) fn render_panel_header(
                     }
                 }
             })
+            .when_some(callbacks.on_menu.clone(), |el, on_menu| {
+                let id = id.clone();
+                el.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    on_menu(id.clone(), event.position, window, cx);
+                })
+            })
             .on_drag(
                 TabDrag {
                     id: id.clone(),
-                    label: label.clone().into(),
+                    label: label.clone(),
                     text: fg,
-                    fill: highlight,
+                    fill,
                 },
                 |drag, _, _, cx| cx.new(|_| drag.clone()),
             )
-            .drag_over::<TabDrag>(move |style, _, _, _| style.bg(highlight))
+            .drag_over::<TabDrag>(move |style, _, _, _| style.bg(fill))
             .on_drop({
-                let (id, on_move) = (id.clone(), callbacks.on_move_tab.clone());
+                let (id, on_move) = (id.clone(), callbacks.on_move.clone());
                 move |drag: &TabDrag, window, cx| {
                     on_move(drag.id.clone(), id.clone(), window, cx);
                 }
@@ -513,53 +849,212 @@ pub(crate) fn render_panel_header(
             .child(close_slot)
             .child(div().min_w_0().truncate().child(label));
 
-        tab_strip = tab_strip.child(tab_el);
+        tab_strip = tab_strip.child(if active {
+            let (tab, layout) = (tab_el.into_any_element(), open_layout.clone());
+            OpenTab { tab, layout }.into_any_element()
+        } else {
+            tab_el.into_any_element()
+        });
     }
 
-    // Trailing `+` trigger and anchored `dropdown-glass` add-panel menu.
-    let on_toggle_add = callbacks.on_toggle_add_menu.clone();
-    let add_icon_color = if props.add_menu_open { fg } else { muted };
-    let mut add_anchor = div().relative().flex_shrink_0().child(
-        div()
-            .id("right-panel-add-btn")
-            .test_support()
-            .a11y_button("panel.add-tab", "Add panel tab")
-            .aria_expanded(props.add_menu_open)
-            .size(px(ADD_BUTTON_SIZE_PX))
-            .rounded(px(TAB_RADIUS_PX))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .when(props.add_menu_open, |el| el.bg(highlight))
-            .hover(move |s| s.bg(highlight))
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                cx.stop_propagation();
-                on_toggle_add(window, cx);
-            })
-            .child(superhero_icon(
-                "superhero/add.svg",
-                HEADER_ICON_PX,
-                add_icon_color,
-            )),
+    // Placed before the strip and as wide, so the strip scrolls in the frame that changed it.
+    let settle = {
+        let (tab_bar, open) = (strip.scroll.clone(), strip.active.cloned());
+        let header = strip.header;
+        canvas(
+            move |bounds, window, _| {
+                let bar = TabBar {
+                    open,
+                    tabs: titles,
+                    width: bounds.size.width,
+                    header,
+                };
+                let tab = open_layout.get().map(|id| window.layout_bounds(id));
+                tab_bar.settle(bar, bounds, tab);
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    };
+    h_flex()
+        .relative()
+        .min_w_0()
+        .flex_shrink(1.0)
+        .h_full()
+        .child(settle)
+        .child(tab_strip)
+}
+
+/// The "+" after a strip's tabs, with its `menu` while that is open.
+pub(crate) fn render_add_button(
+    look: StripLook,
+    label: &'static str,
+    tooltip: Option<&Tokens>,
+    on_toggle: Rc<dyn Fn(&mut Window, &mut App)>,
+    menu: Option<AnyElement>,
+) -> impl IntoElement {
+    let open = menu.is_some();
+    let StripLook {
+        fill, add_hover, ..
+    } = look;
+    let button = div()
+        .id("right-panel-add-btn")
+        .test_support()
+        .a11y_button("panel.add-tab", label)
+        .aria_expanded(open)
+        .size(px(look.add_button))
+        .rounded(px(look.radius))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .when(open, |el| el.bg(fill))
+        .hover(move |s| s.bg(add_hover))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_toggle(window, cx);
+        })
+        .child(superhero_icon(
+            "superhero/add.svg",
+            HEADER_ICON_PX,
+            if open { look.fg } else { look.muted },
+        ));
+    let button = match tooltip {
+        Some(tokens) => button.conn_tooltip(label, tokens),
+        None => button,
+    };
+    div()
+        .relative()
+        .flex_shrink_0()
+        .child(button)
+        .children(menu)
+}
+
+/// Renders Conn's 44px right-panel glass header: open tabs, `+` add-panel launcher with
+/// `dropdown-glass` menu, and far-right maximize and close/toggle buttons.
+pub(crate) fn render_panel_header(
+    props: PanelHeaderProps<'_>,
+    callbacks: PanelHeaderCallbacks,
+) -> impl IntoElement {
+    render_panel_header_with(props, callbacks, None)
+}
+
+/// [`render_panel_header`], with what its tabs and its add menu open in windows of their own.
+pub(crate) fn render_panel_header_with(
+    props: PanelHeaderProps<'_>,
+    callbacks: PanelHeaderCallbacks,
+    windows: Option<HeaderWindows>,
+) -> impl IntoElement {
+    let fg = to_hsla(props.tokens.foreground);
+    let muted = to_hsla(muted_on_outer_shell(
+        props.tokens,
+        props.tokens.muted_foreground,
+    ));
+    let highlight = to_hsla(props.tokens.shell_highlight);
+
+    let look = StripLook {
+        radius: TAB_RADIUS_PX,
+        add_button: ADD_BUTTON_SIZE_PX,
+        menu_gap: MENU_SIDE_OFFSET_PX,
+        fg,
+        muted,
+        fill: highlight,
+        add_hover: highlight,
+        close_hover: to_hsla(props.tokens.muted),
+    };
+    let tabs: Vec<StripTab> = props
+        .open_tabs
+        .iter()
+        .map(|(id, tab)| {
+            let base_label = match tab {
+                PanelSurface::Browser(id) => props
+                    .browser_titles
+                    .iter()
+                    .find(|(tab_id, _)| tab_id == id)
+                    .map_or_else(
+                        || surface_label(tab, props.addons),
+                        |(_, title)| title.clone(),
+                    ),
+                _ => surface_label(tab, props.addons),
+            };
+            // The AX id stays `terminal`; only the title names the machine.
+            let ax_slug = surface_ax_slug(id, tab, &base_label);
+            let label = match tab {
+                PanelSurface::Kind(RightPanelTab::Terminal) => {
+                    super::terminal_target::header_title(&base_label, props.terminal_machine)
+                }
+                _ => base_label,
+            };
+            StripTab {
+                id: id.clone(),
+                label: label.into(),
+                ax_slug,
+                icon: surface_icon_path(tab, props.addons, props.tokens.appearance),
+            }
+        })
+        .collect();
+    let open_title = tabs
+        .iter()
+        .find(|tab| Some(&tab.id) == props.active_tab)
+        .map(|tab| tab.label.clone());
+    let fit = match (props.room, open_title) {
+        (Some((width, window)), Some(title)) => HeaderFit::for_width(
+            width,
+            tab_width(&title, window),
+            props.route_switcher.is_some(),
+            props.owns_window_leading_edge,
+        ),
+        _ => HeaderFit::ROOMY,
+    };
+
+    let tab_strip = render_tab_strip(
+        TabStrip {
+            tabs,
+            active: props.active_tab,
+            scroll: props.tab_bar,
+            header: props.room.map(|(width, _)| width),
+            label: "Right panel tabs",
+            sole_is_title: false,
+            look,
+        },
+        TabStripCallbacks {
+            on_select: callbacks.on_select_tab,
+            on_close: callbacks.on_close_tab,
+            on_move: callbacks.on_move_tab,
+            on_menu: windows.as_ref().map(|windows| windows.on_tab_menu.clone()),
+        },
     );
 
-    if props.add_menu_open {
-        add_anchor = add_anchor.child(render_add_panel_menu(
-            props.tokens,
-            props.available_tabs,
-            props.addons,
-            props.has_project,
-            callbacks.on_add_tab,
-        ));
-    }
+    // Trailing `+` trigger and anchored `dropdown-glass` add-panel menu.
+    let add_menu = props.add_menu_open.then(|| {
+        render_add_menu(AddMenu {
+            tokens: props.tokens,
+            items: panel_menu_items(props.available_tabs, props.addons, props.has_project),
+            addons: props.addons,
+            window_height: props.room.map(|(_, window)| window.viewport_size().height),
+            place: Some(props.add_menu_place.clone()),
+            top: look.add_button + look.menu_gap,
+            on_add_tab: callbacks.on_add_tab,
+            on_dismiss: callbacks.on_dismiss_add_menu,
+            windows: windows.map(|windows| windows.add_menu),
+        })
+        .into_any_element()
+    });
+    let add_anchor = props.add_menu_place.trigger(render_add_button(
+        look,
+        "Add panel tab",
+        None,
+        callbacks.on_toggle_add_menu,
+        add_menu,
+    ));
 
     let mut left_strip = h_flex()
         .flex_1()
         .min_w_0()
         .h_full()
         .items_center()
-        .gap(px(4.0));
+        .gap(px(fit.gap));
     if props.owns_window_leading_edge {
         // `AppSidebarLayout.tsx`: the `28x28` `PanelLeft` reopen button at `x = 90px`,
         // followed by `Settings` (`28x28`, `4px` gap -> `x = 122px`).
@@ -631,10 +1126,11 @@ pub(crate) fn render_panel_header(
         .flex_shrink_0()
         .h_full()
         .items_center()
-        .gap(px(4.0));
+        .gap(px(fit.gap));
 
     if let Some(switcher) = props.route_switcher {
-        right_controls = right_controls.child(render_route_switcher(switcher, props.tokens));
+        right_controls =
+            right_controls.child(render_route_switcher(switcher, fit.route, props.tokens));
     }
 
     let right_controls = right_controls
@@ -647,6 +1143,7 @@ pub(crate) fn render_panel_header(
                 "Maximize right panel"
             },
             max_icon,
+            fit.button,
             props.maximized,
             fg,
             muted,
@@ -658,6 +1155,7 @@ pub(crate) fn render_panel_header(
             "panel.toggle",
             "Toggle right panel",
             "superhero/sidebar-right.svg",
+            fit.button,
             props.panel_open,
             fg,
             muted,
@@ -678,11 +1176,11 @@ pub(crate) fn render_panel_header(
         .pl(px(if props.owns_window_leading_edge {
             crate::shell::MACOS_TRAFFIC_LIGHTS_INSET_PX
         } else {
-            HEADER_PAD_START_PX
+            fit.pad_start
         }))
-        .pr(px(HEADER_PAD_END_PX))
+        .pr(px(fit.pad_end))
         .items_center()
-        .gap(px(4.0));
+        .gap(px(fit.gap));
     window_drag_area(bar)
         .child(left_strip)
         .child(right_controls)
@@ -719,7 +1217,11 @@ fn route_pill_label(switcher: &PanelRouteSwitcher<'_>) -> String {
     compact_route_host(switcher.active_url)
 }
 
-fn render_route_switcher(switcher: PanelRouteSwitcher<'_>, tokens: &Tokens) -> impl IntoElement {
+fn render_route_switcher(
+    switcher: PanelRouteSwitcher<'_>,
+    fit: RouteFit,
+    tokens: &Tokens,
+) -> impl IntoElement {
     let fg = to_hsla(tokens.foreground);
     let muted = to_hsla(tokens.muted_foreground);
     let highlight = to_hsla(tokens.shell_highlight);
@@ -752,9 +1254,10 @@ fn render_route_switcher(switcher: PanelRouteSwitcher<'_>, tokens: &Tokens) -> i
         )
         .aria_expanded(switcher.menu_open)
         .h(px(ADD_BUTTON_SIZE_PX))
-        .max_w(px(150.0))
-        .px(px(7.0))
-        .gap(px(5.0))
+        .map(|el| match fit {
+            RouteFit::Label(width) => el.max_w(px(width)).px(px(7.0)).gap(px(5.0)),
+            RouteFit::Icon => el.w(px(ADD_BUTTON_SIZE_PX)).justify_center(),
+        })
         .items_center()
         .rounded(px(TAB_RADIUS_PX))
         .cursor_pointer()
@@ -785,7 +1288,9 @@ fn render_route_switcher(switcher: PanelRouteSwitcher<'_>, tokens: &Tokens) -> i
         } else {
             superhero_icon("superhero/globe.svg", 12.0, trigger_muted).into_any_element()
         })
-        .child(div().min_w_0().truncate().child(pill_label));
+        .when(matches!(fit, RouteFit::Label(_)), |el| {
+            el.child(div().min_w_0().truncate().child(pill_label))
+        });
 
     let mut anchor = div().relative().flex_shrink_0().child(trigger);
     if !switcher.menu_open {
@@ -822,6 +1327,10 @@ fn render_route_switcher(switcher: PanelRouteSwitcher<'_>, tokens: &Tokens) -> i
         .border_color(glass_border)
         .shadow(vec![shadow])
         .floating_surface()
+        .dismissed_by_press_on_sheet({
+            let on_dismiss = switcher.on_toggle_menu.clone();
+            move |window, cx| on_dismiss(window, cx)
+        })
         .child(
             div()
                 .px(px(8.0))
@@ -975,7 +1484,7 @@ fn render_route_switcher(switcher: PanelRouteSwitcher<'_>, tokens: &Tokens) -> i
                         .snap_to_window_with_margin(px(8.0))
                         .child(list),
                 )
-                .with_priority(1),
+                .with_priority(conn_ui::chrome::PANEL_MENU_LAYER_PRIORITY),
             ),
     );
     anchor
@@ -1060,6 +1569,7 @@ fn header_icon_toggle(
     ax_id: &'static str,
     ax_label: &'static str,
     icon_path: &'static str,
+    side: f32,
     pressed: bool,
     fg: Hsla,
     muted: Hsla,
@@ -1069,9 +1579,10 @@ fn header_icon_toggle(
     let icon_color = if pressed { fg } else { muted };
     div()
         .id(id)
+        .test_support()
         .a11y_button(ax_id, ax_label)
         .aria_selected(pressed)
-        .size(px(LAYOUT_BUTTON_SIZE_PX))
+        .size(px(side))
         .rounded(px(TAB_RADIUS_PX))
         .flex()
         .flex_shrink_0()
@@ -1089,13 +1600,97 @@ fn header_icon_toggle(
 
 pub(crate) use conn_ui::chrome::dropdown_glass_shadow;
 
+/// The menu of the "+".
+pub(crate) struct AddMenu<'a> {
+    pub(crate) tokens: &'a Tokens,
+    pub(crate) items: Vec<PanelMenuItem>,
+    /// The panels registered now, which decide what opens in a window.
+    pub(crate) addons: &'a [PanelAddon],
+    /// The window's height: a menu that does not fit in it scrolls.
+    pub(crate) window_height: Option<Pixels>,
+    /// Told where the menu is, for a root that closes it for a press beside it.
+    pub(crate) place: Option<MenuPlace>,
+    /// How far under the top of the "+" the menu starts.
+    pub(crate) top: f32,
+    pub(crate) on_add_tab: Rc<dyn Fn(RightPanelTab, &mut Window, &mut App)>,
+    pub(crate) on_dismiss: Rc<dyn Fn(&mut Window, &mut App)>,
+    /// The rows also open their panel in a window, from buttons at their end.
+    pub(crate) windows: Option<AddMenuWindows>,
+}
+
+#[cfg(test)]
 pub(crate) fn render_add_panel_menu(
     tokens: &Tokens,
     available_tabs: &[RightPanelTab],
     addons: &[PanelAddon],
     has_project: bool,
     on_add_tab: Rc<dyn Fn(RightPanelTab, &mut Window, &mut App)>,
+    on_dismiss: Rc<dyn Fn(&mut Window, &mut App)>,
 ) -> impl IntoElement {
+    render_add_menu(AddMenu {
+        tokens,
+        items: panel_menu_items(available_tabs, addons, has_project),
+        addons,
+        window_height: None,
+        place: None,
+        top: ADD_BUTTON_SIZE_PX + MENU_SIDE_OFFSET_PX,
+        on_add_tab,
+        on_dismiss,
+        windows: None,
+    })
+}
+
+/// A button at the end of an add menu's row: it opens the row's panel in a window.
+fn add_menu_window_button(
+    row: (&str, &str),
+    (id, words, icon): (&'static str, String, &'static str),
+    color: Hsla,
+    tokens: &Tokens,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let (slug, label) = row;
+    let fg = to_hsla(tokens.foreground);
+    let hover = conn_ui::chrome::hover_fill(tokens);
+    let group = SharedString::from(format!("right-panel-add-{slug}-{id}"));
+    h_flex()
+        .id(group.clone())
+        .test_support()
+        .group(group.clone())
+        .a11y_button(
+            format!("panel.add-menu.{slug}.{id}"),
+            format!("{label}: {words}"),
+        )
+        .w(px(MENU_WINDOW_BUTTON_WIDTH_PX))
+        .h(px(MENU_ROW_HEIGHT_PX))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(MENU_ROW_RADIUS_PX))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_press(window, cx);
+        })
+        .conn_tooltip(words, tokens)
+        .child(
+            superhero_icon(icon, MENU_WINDOW_ICON_PX, color)
+                .group_hover(group, move |s| s.text_color(fg)),
+        )
+}
+
+pub(crate) fn render_add_menu(menu: AddMenu<'_>) -> impl IntoElement + use<> {
+    let AddMenu {
+        tokens,
+        items,
+        addons,
+        window_height,
+        place,
+        top,
+        on_add_tab,
+        on_dismiss,
+        windows,
+    } = menu;
     // GPUI cannot blur what lies behind a popup, so use `dropdown-glass`'s own fallback for
     // that case (`@supports not (backdrop-filter)`: `var(--popover)`), not the 94% overlay.
     let overlay_bg = to_hsla(tokens.popover);
@@ -1119,11 +1714,20 @@ pub(crate) fn render_add_panel_menu(
         .border_1()
         .border_color(glass_border)
         .shadow(vec![shadow])
-        .floating_surface();
+        .floating_surface()
+        .dismissed_by_press_on_sheet(move |window, cx| on_dismiss(window, cx))
+        .when_some(window_height, |list, height| {
+            list.max_h(height - px(2.0 * MENU_WINDOW_MARGIN_PX))
+                .overflow_y_scroll()
+        });
 
-    for item in panel_menu_items(available_tabs, addons, has_project) {
+    for item in items {
         let slug = item.slug();
         let group = SharedString::from(item.add_menu_element_id());
+        let windows = windows
+            .as_ref()
+            .filter(|_| item.available && super::window::offered_in_window(&item.tab, addons))
+            .map(|windows| (windows.clone(), item.tab.clone(), item.label.clone()));
         let on_click = add_menu_row_on_click(&item, on_add_tab.clone());
         let PanelMenuItem {
             tab: _,
@@ -1143,6 +1747,7 @@ pub(crate) fn render_add_panel_menu(
             )
             .w_full()
             .min_h(px(MENU_ROW_HEIGHT_PX))
+            .flex_shrink_0()
             .px(px(8.0))
             .py(px(4.0))
             .gap(px(8.0))
@@ -1177,21 +1782,56 @@ pub(crate) fn render_add_panel_menu(
         } else {
             row.opacity(MENU_DISABLED_OPACITY)
         };
-        list = list.child(row);
+        let Some((windows, tab, label)) = windows else {
+            list = list.child(row);
+            continue;
+        };
+        // Beside the row, not in it: each is a control of its own.
+        let row = row.w_auto().min_w_0().flex_1();
+        let last = windows.last.map(|(group, name)| {
+            let (tab, on_open) = (tab.clone(), windows.on_open.clone());
+            let words = open_in_window_label(&name);
+            add_menu_window_button(
+                (&slug, &label),
+                ("last-window", words, WINDOW_ICON),
+                muted,
+                tokens,
+                move |window, cx| {
+                    on_open(tab.clone(), WindowTarget::Group(group.clone()), window, cx);
+                },
+            )
+        });
+        let on_open = windows.on_open;
+        let new = add_menu_window_button(
+            (&slug, &label),
+            ("new-window", OPEN_IN_NEW_WINDOW.to_owned(), NEW_WINDOW_ICON),
+            muted,
+            tokens,
+            move |window, cx| on_open(tab.clone(), WindowTarget::New, window, cx),
+        );
+        list = list.child(
+            h_flex()
+                .id(SharedString::from(format!("right-panel-add-row-{slug}")))
+                .a11y_group(format!("panel.add-menu.{slug}.row"), label.clone())
+                .w_full()
+                .flex_shrink_0()
+                .child(row)
+                .children(last)
+                .child(new),
+        );
     }
 
-    div()
-        .absolute()
-        .top(px(ADD_BUTTON_SIZE_PX + MENU_SIDE_OFFSET_PX))
-        .left_0()
-        .child(
-            conn_ui::overlay::deferred(
-                gpui_kit::anchored()
-                    .snap_to_window_with_margin(px(8.0))
-                    .child(list),
-            )
-            .with_priority(1),
+    div().absolute().top(px(top)).left_0().child(
+        conn_ui::overlay::deferred(
+            gpui_kit::anchored()
+                .snap_to_window_with_margin(px(MENU_WINDOW_MARGIN_PX))
+                .child(match place {
+                    Some(place) => place.menu(list).into_any_element(),
+                    None => list.into_any_element(),
+                }),
         )
+        .with_priority(conn_ui::chrome::PANEL_MENU_LAYER_PRIORITY),
+    )
 }
 
 /// The empty right panel: Conn's `RightPanelEmptyState` (`Open a surface`), the `+` menu's rows
@@ -1314,6 +1954,44 @@ mod tests {
         }
     }
 
+    /// Whatever the header's width, its parts and the open tab add up to it at most.
+    #[test]
+    fn the_header_leaves_the_open_tab_its_width() {
+        // The narrowest panel: the smallest window with the thread list open.
+        for width in 264..=900 {
+            for tab in [60.0, 108.0, TAB_MAX_WIDTH_PX] {
+                for route in [false, true] {
+                    let width = width as f32;
+                    let fit = HeaderFit::for_width(width, tab, route, false);
+                    let switcher = match (route, fit.route) {
+                        (false, _) => 0.0,
+                        (true, RouteFit::Icon) => ADD_BUTTON_SIZE_PX + fit.gap,
+                        (true, RouteFit::Label(most)) => most + fit.gap,
+                    };
+                    let needed = fit.pad_start
+                        + tab
+                        + ADD_BUTTON_SIZE_PX
+                        + switcher
+                        + 2.0 * fit.button
+                        + 3.0 * fit.gap
+                        + fit.pad_end;
+                    assert!(
+                        needed <= width,
+                        "{width}, {tab}, {route}: {needed}, {fit:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            HeaderFit::for_width(480.0, TAB_MAX_WIDTH_PX, true, false),
+            HeaderFit::ROOMY
+        );
+        assert_eq!(
+            HeaderFit::for_width(360.0, TAB_MAX_WIDTH_PX, false, false),
+            HeaderFit::ROOMY
+        );
+    }
+
     #[test]
     fn add_menu_matches_conn_order_and_shortcuts() {
         let rows: Vec<(&str, &str)> = RightPanelTab::MENU_ORDER
@@ -1328,7 +2006,6 @@ mod tests {
                 ("Terminal", "T"),
                 ("Files", "F"),
                 ("Diff", "D"),
-                ("Pull requests", "P"),
                 ("Device", "M"),
             ]
         );
@@ -1336,10 +2013,7 @@ mod tests {
             RightPanelTab::from_menu_shortcut("q"),
             Some(RightPanelTab::Database)
         );
-        assert_eq!(
-            RightPanelTab::from_menu_shortcut("p"),
-            Some(RightPanelTab::PullRequests)
-        );
+        assert_eq!(RightPanelTab::from_menu_shortcut("p"), None);
         // The catalog add-ons keep their letters; they are not built-ins.
         for (id, key) in [
             ("api-addon", "R"),
@@ -1361,8 +2035,9 @@ mod tests {
         }
         let empty = panel_menu_items(&RightPanelTab::MENU_ORDER, &[], true);
         assert!(empty.iter().all(|row| row.tab.addon_id().is_none()));
-        // Built-ins still resolve, Pull requests on `P` among them.
-        assert_eq!(resolve("p", &[]), Some(RightPanelTab::PullRequests));
+        // Built-ins still resolve. Pull requests have no row or letter of their own.
+        assert_eq!(resolve("m", &[]), Some(RightPanelTab::Device));
+        assert_eq!(resolve("p", &[]), None);
 
         let installed = vec![
             sample_addon("api-addon", "API", Some("webhook"), false),
@@ -1433,11 +2108,6 @@ mod tests {
             .map(|item| item.label.as_str())
             .collect();
         assert_eq!(available, ["Browser", "Diff"]);
-        let pull_requests = items
-            .iter()
-            .find(|item| item.tab == RightPanelTab::PullRequests)
-            .expect("pull requests item");
-        assert_eq!(pull_requests.slug(), "pull-requests");
         assert_eq!(
             items[0].icon,
             panel_tab_icon_path(&RightPanelTab::Browser, &[])
@@ -1817,49 +2487,6 @@ mod tests {
             .map(|row| (row.label.as_str(), row.shortcut))
             .collect();
         assert_eq!(addon_rows, [("Radar", ""), ("Linked items", "L")]);
-    }
-
-    #[test]
-    fn bundled_pull_request_addon_deduplicates_menu_slots() {
-        let manifest: super::super::addons::PanelAddonManifest = serde_json::from_str(
-            include_str!("../../../../panels/pull-request/conn-panel.json"),
-        )
-        .expect("shipped pull-request conn-panel.json should parse");
-        assert_eq!(manifest.id, "pull-request-addon");
-        assert_eq!(manifest.name, "Pull requests");
-        assert_eq!(manifest.icon.as_deref(), Some("pull-request"));
-        assert!(!manifest.needs_project);
-
-        let shipped_pr = PanelAddon {
-            manifest,
-            root_dir: None,
-            entry_rel_path: Some("dist/index.html".to_owned()),
-            synced: false,
-            bundled: true,
-            placeholder: None,
-        };
-        let addons = vec![shipped_pr];
-        let mut available: Vec<RightPanelTab> = RightPanelTab::MENU_ORDER.into_iter().collect();
-        available.push(RightPanelTab::Addon("pull-request-addon".to_owned()));
-
-        for has_project in [true, false] {
-            let items = panel_menu_items(&available, &addons, has_project);
-            assert!(
-                !items
-                    .iter()
-                    .any(|item| item.tab == RightPanelTab::Addon("pull-request-addon".to_owned())),
-                "bundled pull-request-addon must not appear as a duplicate add-on row"
-            );
-            let pr_rows: Vec<_> = items
-                .iter()
-                .filter(|item| item.tab == RightPanelTab::PullRequests)
-                .collect();
-            assert_eq!(pr_rows.len(), 1, "has_project={has_project}");
-            assert_eq!(
-                pr_rows[0].shortcut,
-                RightPanelTab::PullRequests.menu_shortcut()
-            );
-        }
     }
 
     #[test]

@@ -68,6 +68,13 @@ pub struct CodexConfig {
     /// How long a completed goal turn's run waits for Codex to continue the goal before it
     /// pauses the goal and settles (upstream's `CODEX_GOAL_CONTINUATION_GRACE`, 5 s). Tests shorten it.
     pub goal_continuation_grace: std::time::Duration,
+    /// How long a voice call may take to its SDP answer. Tests shorten it.
+    pub call_setup_timeout: std::time::Duration,
+    /// How long ending a voice call waits for Codex to confirm it. Tests shorten it.
+    pub call_stop_timeout: std::time::Duration,
+    /// How much longer text, or the session's close, waits for the last words of a call that
+    /// Codex is slow to end. Tests shorten it.
+    pub call_tail_timeout: std::time::Duration,
     /// Whether the status probe runs (`checkCodexProviderStatus`). Checks turn it off, so no
     /// check runs this machine's `codex`; the entry then stays upstream's pending one.
     pub status_probe: bool,
@@ -91,6 +98,9 @@ impl Default for CodexConfig {
             abandoned_start_timeout: crate::client::REQUEST_TIMEOUT,
             child_check_interval: CHILD_CHECK_INTERVAL,
             goal_continuation_grace: GOAL_CONTINUATION_GRACE,
+            call_setup_timeout: crate::session::realtime::SETUP_TIMEOUT,
+            call_stop_timeout: crate::session::realtime::STOP_TIMEOUT,
+            call_tail_timeout: crate::session::realtime::TAIL_TIMEOUT,
             status_probe: true,
             status_cwd: None,
             model_manifest: conn_provider::LiveManifest::default(),
@@ -754,6 +764,32 @@ pub fn turn_start_params(
         params["serviceTier"] = json!(tier);
     }
     params
+}
+
+/// `thread/settings/update` with what [`turn_start_params`] sets for a turn, for the turns that Codex
+/// starts itself.
+pub fn thread_settings(
+    native_thread_id: &str,
+    policy: &RuntimePolicy,
+    selection: &ModelSelection,
+    catalog: &Value,
+) -> Value {
+    let mut settings = turn_start_params(
+        native_thread_id,
+        Value::Null,
+        policy,
+        selection,
+        catalog,
+        None,
+        None,
+        &[],
+    );
+    if let Some(fields) = settings.as_object_mut() {
+        // Only a turn has input, and its summary is read from Codex's own configuration.
+        fields
+            .retain(|key, value| !matches!(key.as_str(), "input" | "summary") && !value.is_null());
+    }
+    settings
 }
 
 /// The program for a model whose entry in `listing` offers one: the selection's, else the

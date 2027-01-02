@@ -16,7 +16,7 @@ use crate::executor::roles;
 // Untrusted paths must never create unbounded series. Overflow still counts towards site totals.
 const PAGE_LIMIT: usize = 128;
 const SERIES_LIMIT: usize = 384;
-const DIRECTORY: &str = "/var/lib/prometheus/node-exporter";
+pub(crate) const DIRECTORY: &str = orbit_proto::metrics::TEXTFILE_DIRECTORY;
 static METRICS: Mutex<Metrics> = Mutex::new(Metrics::new());
 
 #[derive(Default, Clone)]

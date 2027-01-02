@@ -29,11 +29,39 @@ export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 canary="$(mktemp -d /tmp/conn-canary.XXXXXX)"
 canary_log="$canary/output.log"
 canary_watch=""
+sccache_socket=""
+sccache_wrapper=""
+sccache_stop_env=()
 cleanup() {
-  [ -n "$canary_watch" ] && kill "$canary_watch" 2>/dev/null
+  if [ -n "$canary_watch" ]; then
+    kill "$canary_watch" 2>/dev/null || true
+  fi
+  if [ -n "$sccache_socket" ]; then
+    "${sccache_stop_env[@]}" "SCCACHE_SERVER_UDS=$sccache_socket" "$sccache_wrapper" --stop-server </dev/null >/dev/null 2>&1 || true
+  fi
   rm -rf "$scratch" "$canary"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Isolate sccache on a per-run private UDS started in the clean caller environment before the
+# canary rewrites HOME, TMPDIR, PATH, SHELL, and secret markers. Even if the private daemon
+# exits or restarts mid-run, it can never poison the machine's shared compiler-cache server
+# with an ephemeral canary TMPDIR, while still sharing any configured remote or disk cache.
+case "${RUSTC_WRAPPER:-}" in
+  sccache | */sccache)
+    sccache_stop_env=(env -u TMPDIR "HOME=$HOME" "PATH=$PATH")
+    if [ -n "${TMPDIR:-}" ]; then
+      sccache_stop_env+=("TMPDIR=$TMPDIR")
+    fi
+    sccache_wrapper="$RUSTC_WRAPPER"
+    sccache_socket="$canary/sccache.sock"
+    export SCCACHE_SERVER_UDS="$sccache_socket"
+    SCCACHE_IDLE_TIMEOUT=3600 "$sccache_wrapper" --start-server </dev/null >/dev/null 2>&1 || true
+    ;;
+esac
 node tools/canary.mjs setup "$canary" || exit 1
 # shellcheck source=/dev/null
 . "$canary/env.sh"

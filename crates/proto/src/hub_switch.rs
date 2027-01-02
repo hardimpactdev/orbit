@@ -1,9 +1,11 @@
 //! The staged switch of a node's hub endpoints: the NATS broker it reaches and the WireGuard hub it reaches it over.
 //!
-//! Moving either cuts the node off from the live NATS order channel, so a switch is authorized up front. The Hub
-//! dispatches one [`HubSwitchPrepare`] bound to an Operation, a stable step and an explicit deadline; the Orbit Agent
-//! persists it with the endpoints it had before ([`HubSwitchState`]) before it touches anything, then switches,
-//! and either receives the confirmation or rolls back to the prior endpoints on its own, with no broker at all.
+//! Moving either can cut the node off from the connection that brings the Hub's orders, NATS or the message bus, so a
+//! switch is authorized up front. The Hub dispatches one [`HubSwitchPrepare`] bound to an Operation, a stable step and an
+//! explicit deadline; the Orbit Agent persists it with the endpoints it had before ([`HubSwitchState`]) before it touches
+//! anything, then switches,
+//! and either receives the confirmation or rolls back to the prior endpoints on its own, with no connection at all. Only
+//! an order for the same Operation and step confirms, over whichever connection it comes; a connection alone does not.
 //!
 //! Permission never outlives its deadline: an expired deadline or a wall clock that went backwards (an uncertain
 //! clock) ends it, also across restarts, because the deadline and the latest observed time are persisted.
@@ -44,7 +46,8 @@ pub const MAX_SWITCH_WINDOW_SECONDS: i64 = 3600;
 pub const MAX_STEP_ID_LEN: usize = 128;
 
 /// The endpoints a staged switch moves. Every other node setting (DNS, node name, roles) stays outside it and so is
-/// never changed by a switch or its rollback.
+/// never changed by a switch or its rollback. That goes for the message bus, whose address comes with the node's
+/// certificate ([`crate::node_key::Certified`]), and for the Hub's HTTP origin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HubEndpoints {
@@ -852,6 +855,53 @@ mod tests {
                 address: "10.6.0.5".parse().unwrap(),
             }],
         }
+    }
+
+    /// Hubs and Orbit Agents of other versions read and write exactly this, and a saved switch outlives an update.
+    #[test]
+    fn hub_switch_wire_is_fixed_and_names_no_bus_or_hub_address() {
+        let step = serde_json::json!({
+            "operation_id": "00000000-0000-0000-0000-000000000007",
+            "step_id": "switch-nats",
+        });
+        let mut broker = step.clone();
+        broker["destination"] = serde_json::json!({"nats_url": "nats://10.9.0.2:4222"});
+        broker["deadline"] = "2027-01-15T08:10:00Z".into();
+        let mut vpn = broker.clone();
+        vpn["destination"]["vpn_hub_endpoint"] = "203.0.113.5:51820".into();
+        vpn["destination"]["vpn_hub_public_key"] = KEY.into();
+        for (wire, moves_wireguard) in [(&broker, false), (&vpn, true)] {
+            let read: HubSwitchPrepare = serde_json::from_value(wire.clone()).unwrap();
+            read.validate(at(0)).unwrap();
+            assert_eq!(read.deadline, at(600));
+            assert_eq!(read.moves_wireguard(), moves_wireguard);
+            assert_eq!(serde_json::to_value(&read).unwrap(), *wire);
+            assert_eq!(serde_json::to_value(read.step()).unwrap(), step);
+        }
+        for address in ["bus_endpoints", "bus_url", "hub_url", "http_url"] {
+            let mut other = broker.clone();
+            other["destination"][address] = "10.9.0.2:4470".into();
+            assert!(
+                serde_json::from_value::<HubSwitchPrepare>(other).is_err(),
+                "{address}"
+            );
+        }
+        let saved = HubSwitchState::new(
+            serde_json::from_value(broker.clone()).unwrap(),
+            HubEndpoints::nats("nats://10.9.0.1:4222"),
+            at(0),
+        );
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap(),
+            serde_json::json!({
+                "version": 1,
+                "prepare": broker,
+                "prior": {"nats_url": "nats://10.9.0.1:4222"},
+                "phase": "prepared",
+                "prepared_at": "2027-01-15T08:00:00Z",
+                "observed_at": "2027-01-15T08:00:00Z",
+            })
+        );
     }
 
     #[test]

@@ -18,7 +18,7 @@
 //!   time on the capture day) become `<now>`; timestamps from Codex stay
 //! - the random uuid at the end of runtime request and plan ids becomes `<uuid>`
 
-use conn_contract::from_json;
+use conn_contract::{from_json, to_json};
 use conn_provider::{RuntimeRequestResponse, TurnInput};
 use conn_provider_support::ids::FixedEnv;
 use serde_json::{Value, json};
@@ -2564,4 +2564,862 @@ fn a_running_turn_shows_what_it_used_so_far() {
         rows.last().unwrap()["turnTokenUsage"],
         expected("complete", [130, 100, 35, 6])
     );
+}
+
+/// A call without a turn, as Codex 0.180.0 reports it, then the thread's next text turn. Each
+/// segment of the canonical timeline is one message and one turn item, whatever repeats it.
+#[test]
+fn realtime_direct_tail_once() {
+    let mut mapper = Mapper::new(FixedEnv::default());
+    let thread = json!({"id": "provider-thread:th", "appThreadId": "t1"});
+    mapper.remember_root_thread("th", thread, false);
+    let notify = |method: &str, params: Value| {
+        let mut params = params;
+        params["threadId"] = json!("th");
+        json!({"method": format!("thread/realtime/{method}"), "params": params})
+    };
+    let segment = |session: &str, id: &str, role: &str, text: &str| {
+        notify(
+            "item/completed",
+            json!({"item": {"id": id, "realtimeSessionId": session, "observedAtMs": 1_000,
+                "type": "transcriptSegment", "role": role, "text": text}}),
+        )
+    };
+    let bearer = "Use Bearer synthetic-bearer and sk-synthetic0123456789";
+    let outs = feed(
+        &mut mapper,
+        &[
+            segment("rt1", "i1", "user", bearer),
+            segment("rt1", "i2", "assistant", "Yes. "),
+            segment("rt1", "i2", "assistant", "Yes. "),
+            segment("rt1", "i3", "assistant", "Yes. "),
+            segment("rt2", "i3", "assistant", "Yes. "),
+            segment("rt2", "i4", "assistant", " "),
+            segment("rt2", "i5", "narrator", "HIDDEN"),
+            notify(
+                "item/completed",
+                json!({"item": {"id": "i6", "realtimeSessionId": "rt2",
+                    "type": "sessionInputSaved", "reason": "sessionEnd", "sourceEventIds": ["e"],
+                    "inputItemId": "n1", "input": "<realtime_delegation>HIDDEN"}}),
+            ),
+            json!({"method": "item/completed", "params": {"threadId": "th", "turnId": "saved",
+                "item": {"type": "userMessage", "id": "n1", "content": [
+                    {"type": "text", "text": "<realtime_delegation>HIDDEN"}]}}}),
+        ],
+    );
+    let events = json_events(&outs);
+    assert!(
+        events.iter().all(|event| event["type"] == "speech"),
+        "{events:?}"
+    );
+    assert!(!json!(events).to_string().contains("HIDDEN"));
+    assert!(!json!(events).to_string().contains("synthetic"));
+
+    // Stored by id, as the engine does.
+    let mut stored = std::collections::BTreeMap::new();
+    for event in &events {
+        let item = &event["turnItem"];
+        assert_eq!(event["message"]["id"], item["messageId"]);
+        assert_eq!(event["message"]["text"], item["text"]);
+        assert_eq!(event["message"]["threadId"], "t1");
+        assert_eq!(item["providerThreadId"], "provider-thread:th");
+        assert_eq!(item["completedAt"], "1970-01-01T00:00:01.000Z");
+        let row = (
+            item["type"].clone(),
+            item["text"].clone(),
+            item["runId"].clone(),
+        );
+        stored.insert(item["id"].as_str().unwrap().to_owned(), row);
+    }
+    let rows: Vec<_> = stored.into_values().collect();
+    let yes = (json!("assistant_message"), json!("Yes."), Value::Null);
+    let asked = json!("Use Bearer [REDACTED] and [REDACTED]");
+    assert_eq!(
+        rows,
+        [
+            (json!("user_message"), asked, Value::Null),
+            yes.clone(),
+            yes.clone(),
+            yes
+        ]
+    );
+
+    // The thread's next turn is an ordinary one.
+    let ts: Value = turn_fixture("simple");
+    mapper.begin_turn("th", &turn_input(&ts["startTurn"][0]));
+    let outs = feed(
+        &mut mapper,
+        &[
+            json!({"method": "turn/started", "params": {"threadId": "th", "turn": {"id": "tu"}}}),
+            json!({"method": "turn/completed", "params": {"threadId": "th",
+                "turn": {"id": "tu", "status": "completed"}}}),
+        ],
+    );
+    assert!(
+        event_types(&outs)
+            .iter()
+            .any(|kind| kind == "turn.terminal")
+    );
+}
+
+/// A voice call on the root thread `th`, with the frames Codex 0.180.0 sends for a spoken request.
+struct VoiceReplay {
+    mapper: Mapper<FixedEnv>,
+    input: TurnInput,
+    /// Every event so far, as JSON.
+    events: Vec<Value>,
+    outs: Vec<Out>,
+}
+
+/// What a provider error, stderr or a call could leak. Synthetic.
+const LEAKS: [&str; 5] = [
+    "synthetic-diagnostic",
+    "a=ice-pwd",
+    "a=candidate",
+    "v=0",
+    "private.invalid",
+];
+const DIAGNOSTIC: &str = "synthetic-diagnostic https://private.invalid/v1/live v=0\r\na=ice-pwd:x\r\na=candidate:1 1 UDP";
+
+impl VoiceReplay {
+    fn new() -> Self {
+        let mut mapper = Mapper::new(FixedEnv::default());
+        let ts: Value = turn_fixture("simple");
+        let input = turn_input(&ts["startTurn"][0]);
+        let mut thread = to_json(&input.provider_thread);
+        thread["appThreadId"] = json!("t1");
+        mapper.remember_root_thread("th", thread, false);
+        mapper.begin_call("th");
+        Self {
+            mapper,
+            input,
+            events: Vec::new(),
+            outs: Vec::new(),
+        }
+    }
+
+    fn keep(&mut self, outs: Vec<Out>) {
+        self.events.extend(json_events(&outs));
+        self.outs.extend(outs);
+    }
+
+    fn feed(&mut self, frames: &[Value]) {
+        let outs = feed(&mut self.mapper, frames);
+        self.keep(outs);
+    }
+
+    /// The input of the run that the engine makes for `turn`.
+    fn run(&self, turn: &str, run: &str) -> TurnInput {
+        let mut input = self.input.clone();
+        input.run_id = run.into();
+        input.attempt_id = format!("{run}:attempt:1").as_str().into();
+        input.message.message_id = conn_provider::realtime::turn_message_id(turn)
+            .as_str()
+            .into();
+        input.message.created_by = conn_contract::OrchestrationV2Actor::Agent;
+        input.message.creation_source = conn_contract::OrchestrationV2CreationSource::Provider;
+        input
+    }
+
+    fn take(&mut self, turn: &str, run: &str) {
+        let input = self.run(turn, run);
+        assert_eq!(input.message.voice_turn(), Some(turn));
+        let outs = self.mapper.take_voice_turn(turn, &input);
+        self.keep(outs.expect("the turn waits for its run"));
+    }
+
+    /// Conn starts a text and Codex answers that it runs as `turn`.
+    fn text(&mut self, turn: &str, input: &TurnInput) {
+        self.mapper.begin_turn("th", input);
+        let answer = json!({"turn": {"id": turn, "startedAt": null}});
+        let outs = self.mapper.turn_start_result("th", &answer);
+        self.keep(outs);
+    }
+
+    /// The turns the engine was asked to run.
+    fn asked(&self) -> Vec<&str> {
+        self.events
+            .iter()
+            .filter(|event| event["type"] == "continuation.requested")
+            .map(|event| event["voiceTurn"].as_str().expect("a voice turn"))
+            .collect()
+    }
+
+    fn of(&self, kind: &str) -> Vec<&Value> {
+        self.events.iter().filter(|e| e["type"] == kind).collect()
+    }
+
+    /// The completed rows of one item type, by id as the store keeps them.
+    fn stored(&self, kind: &str) -> Vec<Value> {
+        let mut rows: Vec<(String, Value)> = Vec::new();
+        for event in &self.events {
+            let item = &event["turnItem"];
+            if item["type"] != kind || item["status"] == "running" {
+                continue;
+            }
+            let id = item["id"].as_str().expect("an id").to_owned();
+            match rows.iter_mut().find(|(known, _)| *known == id) {
+                Some((_, row)) => *row = item.clone(),
+                None => rows.push((id, item.clone())),
+            }
+        }
+        rows.into_iter().map(|(_, item)| item).collect()
+    }
+
+    fn statuses(&self) -> Vec<(String, String)> {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        self.of("turn.terminal")
+            .iter()
+            .map(|t| (text(&t["providerTurnId"]), text(&t["status"])))
+            .collect()
+    }
+
+    fn hides_everything(&self) {
+        let shown = format!("{} {:?}", json!(self.events), self.outs);
+        for leak in LEAKS {
+            assert!(!shown.contains(leak), "{leak} is shown");
+        }
+        assert!(!shown.contains("realtime_delegation"), "wrapped copy");
+    }
+}
+
+fn realtime(method: &str, item: Value) -> Value {
+    json!({"method": format!("thread/realtime/{method}"), "params": {"threadId": "th", "item": item}})
+}
+
+fn spoken(id: &str, role: &str, text: &str) -> Value {
+    realtime(
+        "item/completed",
+        json!({"id": id, "realtimeSessionId": "rt1", "observedAtMs": 1_000,
+            "type": "transcriptSegment", "role": role, "text": text}),
+    )
+}
+
+/// Codex took a request into `turn`: what the segments `sources` said.
+fn accepted(turn: &str, mode: &str, sources: &[&str]) -> Value {
+    realtime(
+        "item/completed",
+        json!({"id": format!("in-{turn}-{mode}"), "realtimeSessionId": "rt1",
+            "type": "turnInputAccepted", "handoffId": "d1", "turnId": turn, "mode": mode,
+            "sourceEventIds": sources, "inputItemId": format!("msg_input_{turn}"),
+            "input": "<realtime_delegation>show the project</realtime_delegation>"}),
+    )
+}
+
+fn handed_over() -> Value {
+    realtime(
+        "itemAdded",
+        json!({"type": "handoff_request", "handoff_id": "d1", "item_id": "d1",
+            "input_transcript": "show the project", "active_transcript": []}),
+    )
+}
+
+fn started(turn: &str) -> Value {
+    json!({"method": "turn/started", "params": {"threadId": "th",
+        "turn": {"id": turn, "status": "inProgress", "startedAt": 1}}})
+}
+
+fn ended(turn: &str, status: &str, error: Value) -> Value {
+    json!({"method": "turn/completed", "params": {"threadId": "th",
+        "turn": {"id": turn, "status": status, "completedAt": 3, "error": error}}})
+}
+
+/// The wrapped request, Orbit's `project-show` and the answer.
+fn worked(turn: &str) -> Vec<Value> {
+    let item = |method: &str, item: Value| json!({"method": method, "params": {"threadId": "th", "turnId": turn, "item": item}});
+    let tool = |status: &str, result: Value| {
+        json!({"type": "mcpToolCall", "id": format!("{turn}-tool"), "server": "orbit",
+            "tool": "project-show", "status": status, "arguments": {"project": "synthetic"},
+            "result": result, "error": null})
+    };
+    vec![
+        item(
+            "item/completed",
+            json!({"type": "userMessage", "id": format!("{turn}-in"), "clientId": null, "content": [
+                {"type": "text", "text": "<realtime_delegation>show the project</realtime_delegation>"}]}),
+        ),
+        item("item/started", tool("inProgress", Value::Null)),
+        item(
+            "item/completed",
+            tool(
+                "completed",
+                json!({"content": [{"type": "text", "text": "Project synthetic"}]}),
+            ),
+        ),
+        item(
+            "item/completed",
+            json!({"type": "agentMessage", "id": format!("{turn}-answer"),
+                "text": "It is synthetic.", "phase": "final_answer"}),
+        ),
+    ]
+}
+
+/// A spoken request starts one turn that nobody asked for. It gets one run, and with it one tool
+/// result and one answer. What was said is history once, however many copies Codex makes. Text goes
+/// on as usual after the call.
+#[test]
+fn realtime_handoff_once() {
+    // `turnInputAccepted` may come before the turn, while it waits, after its run took it, or never.
+    for accept in ["before", "parked", "taken", "never"] {
+        let mut call = VoiceReplay::new();
+        let accept_at = |call: &mut VoiceReplay, at: &str| {
+            if accept == at {
+                call.feed(&[accepted("v1", "start", &["s1", "s2"])]);
+            }
+        };
+        call.feed(&[spoken("s1", "user", "Show the project.")]);
+        accept_at(&mut call, "before");
+        call.feed(&[handed_over(), started("v1")]);
+        assert!(call.mapper.thread_busy("th"), "no text starts beside it");
+        let mut work = worked("v1").into_iter();
+        // The first frames come before the run does.
+        call.feed(&[work.next().unwrap(), work.next().unwrap()]);
+        accept_at(&mut call, "parked");
+        // This segment completes only now. It is stored at once, without the run.
+        call.feed(&[spoken("s2", "assistant", "On it."), started("v1")]);
+        assert_eq!(call.asked(), ["v1"]);
+        assert_eq!(call.of("speech").len(), 2);
+        assert_eq!(call.of("turn_item.updated").len(), 0, "the rest waits");
+        call.take("v1", "voice-run");
+        accept_at(&mut call, "taken");
+        call.feed(&work.collect::<Vec<_>>());
+        call.feed(&[
+            // The hang-up completes the last words, and saves what no turn has seen.
+            spoken("s2", "assistant", "On it."),
+            spoken("s3", "user", "Thanks."),
+            realtime(
+                "item/completed",
+                json!({"id": "saved", "realtimeSessionId": "rt1", "type": "sessionInputSaved",
+                    "reason": "sessionEnd", "sourceEventIds": ["s3"], "inputItemId": "n",
+                    "input": "<realtime_delegation>Thanks.</realtime_delegation>"}),
+            ),
+            ended("v1", "completed", Value::Null),
+        ]);
+
+        // Late and repeated frames bring nothing back.
+        let done = call.events.len();
+        call.feed(&[started("v1"), accepted("v1", "start", &["s1", "s2"])]);
+        call.feed(&worked("v1"));
+        call.feed(&[ended("v1", "completed", Value::Null)]);
+        assert_eq!(call.events.len(), done, "{accept}");
+        assert!(!call.mapper.thread_busy("th"), "{accept}");
+
+        assert_eq!(call.asked(), ["v1"], "{accept}");
+        let tools = call.stored("dynamic_tool");
+        assert_eq!(tools.len(), 1, "{accept}");
+        assert_eq!(tools[0]["runId"], "voice-run");
+        assert_eq!(tools[0]["toolName"], "orbit.project-show");
+        assert!(tools[0]["output"].to_string().contains("Project synthetic"));
+        let said: Vec<Value> = call
+            .stored("user_message")
+            .iter()
+            .chain(&call.stored("assistant_message"))
+            .map(|item| json!([item["text"], item["runId"]]))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                json!(["Show the project.", null]),
+                json!(["Thanks.", null]),
+                json!(["On it.", null]),
+                json!(["It is synthetic.", "voice-run"]),
+            ],
+            "{accept}"
+        );
+        assert_eq!(call.statuses().len(), 1);
+        assert_eq!(call.statuses()[0].1, "completed");
+        call.hides_everything();
+        assert!(
+            !call.outs.iter().any(|out| !matches!(out, Out::Event(_))),
+            "Codex is told nothing: {:?}",
+            call.outs
+        );
+
+        // Typed text takes the next turn.
+        let mut text = call.input.clone();
+        text.run_id = "text-run".into();
+        call.text("t1", &text);
+        call.feed(&[started("t1"), ended("t1", "completed", Value::Null)]);
+        assert_eq!(call.asked(), ["v1"]);
+        assert_eq!(call.statuses().len(), 2);
+        let last = call.of("provider_turn.updated").pop().unwrap()["providerTurn"].clone();
+        assert_eq!(last["runAttemptId"], json!(text.attempt_id));
+    }
+}
+
+/// Two requests, a goal, a subagent's turns and typed text around a voice turn: each turn ends once,
+/// in the run it belongs to.
+#[test]
+fn realtime_handoff_once_among_other_turns() {
+    // The second request starts and ends before the first one's run comes.
+    let mut call = VoiceReplay::new();
+    call.feed(&[handed_over(), started("v1")]);
+    call.feed(&worked("v1"));
+    call.feed(&[
+        ended("v1", "completed", Value::Null),
+        handed_over(),
+        started("v2"),
+        // A third joins the running turn.
+        accepted("v2", "steer", &["s9"]),
+        ended("v2", "interrupted", Value::Null),
+    ]);
+    assert_eq!(call.asked(), ["v1"], "one at a time");
+    call.take("v1", "run-1");
+    assert_eq!(call.asked(), ["v1", "v2"]);
+    let at = |kind: &str| call.events.iter().rposition(|e| e["type"] == kind).unwrap();
+    assert!(
+        at("continuation.requested") < at("turn.terminal"),
+        "the next run is asked for before this one ends"
+    );
+    assert!(call.mapper.thread_busy("th"));
+    call.take("v2", "run-2");
+    let ends: Vec<_> = call.statuses().into_iter().map(|(_, s)| s).collect();
+    assert_eq!(ends, ["completed", "interrupted"]);
+    assert_eq!(call.stored("dynamic_tool").len(), 1);
+    assert!(!call.mapper.thread_busy("th"));
+
+    // A subagent that the turn spawned works while the turn waits for its run.
+    let mut call = VoiceReplay::new();
+    let child = |method: &str, turn: Value| json!({"method": method, "params": {"threadId": "ch", "turn": turn}});
+    call.feed(&[
+        started("v1"),
+        json!({"method": "item/started", "params": {"threadId": "th", "turnId": "v1", "item":
+            {"type": "subAgentActivity", "id": "a1", "kind": "started", "agentThreadId": "ch",
+                "agentPath": "/root/helper"}}}),
+        child(
+            "turn/started",
+            json!({"id": "c1", "status": "inProgress", "startedAt": 1}),
+        ),
+        child(
+            "turn/completed",
+            json!({"id": "c1", "status": "completed", "completedAt": 2}),
+        ),
+        ended("v1", "completed", Value::Null),
+    ]);
+    assert_eq!(call.asked(), ["v1"]);
+    call.take("v1", "run-1");
+    assert_eq!(call.statuses().len(), 1);
+    let tasks = call.of("subagent.updated");
+    assert_eq!(tasks.last().unwrap()["subagent"]["status"], "completed");
+    assert_eq!(tasks.last().unwrap()["subagent"]["runId"], "run-1");
+    assert!(call.mapper.open_turns().is_empty());
+
+    // Text whose start is under way keeps its turn. A turn Codex says is the call's stays the call's.
+    let mut call = VoiceReplay::new();
+    let mut text = call.input.clone();
+    text.run_id = "text-run".into();
+    call.mapper.begin_turn("th", &text);
+    call.feed(&[accepted("v1", "start", &["s1"]), started("v1")]);
+    assert!(call.asked().is_empty(), "the start may turn out to be it");
+    assert_eq!(call.of("provider_turn.updated").len(), 0);
+    // Codex put the text into that very turn, so the text's run is its one run.
+    let outs = call
+        .mapper
+        .turn_start_result("th", &json!({"turn": {"id": "v1", "startedAt": null}}));
+    call.keep(outs);
+    call.feed(&[ended("v1", "completed", Value::Null)]);
+    assert_eq!(call.statuses().len(), 1);
+    assert!(call.asked().is_empty());
+    assert!(!call.mapper.thread_busy("th"));
+
+    // The request's turn came and went before the text got its own. Codex may name it or not.
+    for named in [true, false] {
+        let mut call = VoiceReplay::new();
+        call.mapper.begin_turn("th", &text);
+        if named {
+            call.feed(&[accepted("v1", "start", &["s1"])]);
+        }
+        call.feed(&[started("v1")]);
+        call.feed(&worked("v1"));
+        call.feed(&[ended("v1", "completed", Value::Null), started("t1")]);
+        assert!(call.events.is_empty(), "{:?}", call.events);
+        let outs = call
+            .mapper
+            .turn_start_result("th", &json!({"turn": {"id": "t1", "startedAt": null}}));
+        call.keep(outs);
+        assert_eq!(call.asked(), ["v1"], "now it is another turn's");
+        // The text's run does not wait for the request's, which queues behind it.
+        call.feed(&[ended("t1", "completed", Value::Null)]);
+        assert_eq!(call.statuses().len(), 1);
+        assert!(call.stored("dynamic_tool").is_empty());
+        call.take("v1", "voice-run");
+        assert_eq!(call.statuses().len(), 2);
+        assert_eq!(call.stored("dynamic_tool")[0]["runId"], "voice-run");
+        assert!(!call.mapper.thread_busy("th"));
+    }
+
+    // The start comes to nothing: the request's turn still gets its run.
+    let mut call = VoiceReplay::new();
+    call.mapper.begin_turn("th", &text);
+    call.feed(&[started("v1")]);
+    call.mapper.abandon_turn("th");
+    let mut outs = Vec::new();
+    call.mapper.ask_for_run(&mut outs);
+    call.keep(outs);
+    assert_eq!(call.asked(), ["v1"]);
+
+    // After the call, only typed text and what Conn starts runs.
+    let mut call = VoiceReplay::new();
+    call.feed(&[handed_over()]);
+    call.mapper.end_call("th");
+    call.feed(&[handed_over()]);
+    call.mapper.begin_turn("th", &text);
+    call.feed(&[started("t1"), ended("t1", "completed", Value::Null)]);
+    assert!(call.asked().is_empty(), "typed text is no spoken request");
+    assert_eq!(call.statuses().len(), 1);
+
+    // Codex continues the goal that a voice turn set, in that turn's run.
+    let mut call = VoiceReplay::new();
+    let goal = |status: &str| {
+        json!({"method": "thread/goal/updated", "params": {"threadId": "th", "turnId": null, "goal":
+            {"threadId": "th", "objective": "o", "status": status, "tokenBudget": null,
+                "tokensUsed": 0, "timeUsedSeconds": 0, "createdAt": 1, "updatedAt": 1}}})
+    };
+    call.feed(&[started("v1")]);
+    call.take("v1", "run-1");
+    call.feed(&[
+        goal("active"),
+        ended("v1", "completed", Value::Null),
+        started("g2"),
+        goal("complete"),
+        ended("g2", "completed", Value::Null),
+    ]);
+    assert_eq!(call.asked(), ["v1"]);
+    assert_eq!(call.statuses().len(), 1);
+    // Without a call, a turn nobody asked for is none of Conn's.
+    let mut quiet = Mapper::new(FixedEnv::default());
+    quiet.remember_root_thread("th", json!({"id": "pt", "appThreadId": "t1"}), false);
+    assert!(json_events(&feed(&mut quiet, &[started("x")])).is_empty());
+}
+
+/// A voice turn that fails says what kind of failure it was, and nothing of what Codex, its stderr
+/// or the call said, whether its run had come or not.
+#[test]
+fn realtime_handoff_once_keeps_diagnostics_out() {
+    let error = |info: Value| json!({"message": DIAGNOSTIC, "additionalDetails": DIAGNOSTIC, "codexErrorInfo": info});
+    let notice = |retry: bool, info: Value| json!({"method": "error", "params": {"threadId": "th", "turnId": "v1", "willRetry": retry, "error": error(info)}});
+    let broken = json!({"method": "mcpServer/startupStatus/updated", "params": {"threadId": "th",
+        "name": "orbit", "status": "failed", "error": DIAGNOSTIC}});
+    for parked in [true, false] {
+        for (info, class, code) in [
+            (json!("badRequest"), "provider_error", json!("badRequest")),
+            (
+                json!("usageLimitExceeded"),
+                "usage_limit",
+                json!("usageLimitExceeded"),
+            ),
+            (
+                json!({"responseStreamDisconnected": {"httpStatusCode": 502}}),
+                "provider_error",
+                json!("responseStreamDisconnected"),
+            ),
+            (json!(DIAGNOSTIC), "provider_error", Value::Null),
+        ] {
+            let mut call = VoiceReplay::new();
+            call.feed(&[started("v1")]);
+            if !parked {
+                call.take("v1", "run-1");
+            }
+            call.feed(&[
+                broken.clone(),
+                notice(true, info.clone()),
+                notice(false, info.clone()),
+                ended("v1", "failed", error(info.clone())),
+            ]);
+            if parked {
+                call.take("v1", "run-1");
+            }
+            let end = call.of("turn.terminal").pop().unwrap().clone();
+            assert_eq!(end["status"], "failed");
+            assert_eq!(end["failure"]["class"], class);
+            assert_eq!(end["failure"]["code"], code);
+            assert!(end["failure"]["reason"].is_string());
+            assert!(!call.stored("error").is_empty(), "the retry shows");
+            call.hides_everything();
+        }
+
+        // The process ends with the turn open.
+        let mut call = VoiceReplay::new();
+        call.feed(&[started("v1")]);
+        if !parked {
+            call.take("v1", "run-1");
+        }
+        call.feed(&worked("v1")[..2]);
+        let outs = call.mapper.on_exit(false, DIAGNOSTIC);
+        call.keep(outs);
+        if parked {
+            assert!(call.statuses().is_empty(), "its run hears of the end");
+            call.take("v1", "run-1");
+        }
+        let end = call.of("turn.terminal").pop().unwrap().clone();
+        assert_eq!(end["status"], "failed");
+        assert_eq!(end["failure"]["code"], "codex_process_exited");
+        assert_eq!(end["failure"]["reason"], "process_exited");
+        assert_eq!(call.of("turn.terminal").len(), 1);
+        assert_eq!(call.stored("dynamic_tool")[0]["status"], "failed");
+        assert!(!call.mapper.thread_busy("th"));
+        call.hides_everything();
+    }
+
+    // A failure of typed text still says what Codex said.
+    let mut call = VoiceReplay::new();
+    let text = call.input.clone();
+    call.text("t1", &text);
+    call.feed(&[
+        started("t1"),
+        ended(
+            "t1",
+            "failed",
+            json!({"message": "Too big.", "codexErrorInfo": "badRequest"}),
+        ),
+    ]);
+    let end = call.of("turn.terminal").pop().unwrap().clone();
+    assert_eq!(end["failure"]["message"], "Too big.");
+}
+
+/// A turn whose run never comes is stopped, and so is one that writes without end meanwhile. The
+/// thread is free once Codex ends it.
+#[test]
+fn realtime_handoff_once_stops_a_turn_without_a_run() {
+    let mut call = VoiceReplay::new();
+    call.feed(&[started("v1")]);
+    call.feed(&worked("v1"));
+    let outs = call.mapper.refuse_voice_turn("other");
+    assert!(outs.is_empty());
+    let outs = call.mapper.refuse_voice_turn("v1");
+    let stop = Out::InterruptAbandoned {
+        thread: "th".into(),
+        turn: "v1".into(),
+    };
+    assert_eq!(outs, std::slice::from_ref(&stop));
+    assert!(call.mapper.abandoned_start_open(), "text waits for its end");
+    call.feed(&[ended("v1", "interrupted", Value::Null)]);
+    assert!(!call.mapper.abandoned_start_open());
+    assert!(!call.mapper.thread_busy("th"));
+    assert!(call.stored("dynamic_tool").is_empty());
+
+    let mut call = VoiceReplay::new();
+    call.feed(&[started("v1")]);
+    let delta = json!({"method": "item/agentMessage/delta", "params": {"threadId": "th", "turnId": "v1", "itemId": "m", "delta": "x"}});
+    let other = json!({"method": "item/completed", "params": {"threadId": "th", "turnId": "v1", "item": {"type": "other", "id": "o"}}});
+    call.feed(&vec![delta; 5_000]);
+    call.feed(&vec![other; 10_000]);
+    let held = |call: &VoiceReplay| {
+        let sizes = call.mapper.state_sizes();
+        sizes.iter().find(|(name, _)| *name == "voice").unwrap().1
+    };
+    assert!(held(&call) < 10, "{}", held(&call));
+    assert_eq!(call.outs.iter().filter(|out| **out == stop).count(), 1);
+    call.feed(&[ended("v1", "interrupted", Value::Null)]);
+    call.take("v1", "run-1");
+    assert_eq!(call.statuses()[0].1, "failed");
+    assert!(!call.mapper.thread_busy("th"));
+}
+
+/// A tool call or a subagent that fails in a spoken request says that it failed. What it said when it
+/// did stays out of its items. What succeeds is shown as it is.
+#[test]
+fn realtime_handoff_once_keeps_tool_and_child_errors_out() {
+    let item = |item: Value| json!({"method": "item/completed", "params": {"threadId": "th", "turnId": "v1", "item": item}});
+    let mcp = |id: &str, status: &str, result: Value, error: Value| {
+        item(
+            json!({"type": "mcpToolCall", "id": id, "server": "orbit", "tool": "project-show",
+            "status": status, "arguments": {}, "result": result, "error": error}),
+        )
+    };
+    let text = |text: &str| json!([{"type": "text", "text": text}]);
+    let collab = |id: &str, tool: &str, children: Value, states: Value| {
+        item(
+            json!({"type": "collabAgentToolCall", "id": id, "tool": tool, "status": "completed",
+            "senderThreadId": "th", "receiverThreadIds": children, "prompt": "look",
+            "agentsStates": states}),
+        )
+    };
+    let child = |method: &str, id: &str, status: &str| {
+        json!({"method": method, "params": {"threadId": id,
+        "turn": {"id": format!("{id}-t"), "status": status, "startedAt": 1, "completedAt": 2}}})
+    };
+    for parked in [true, false] {
+        let mut call = VoiceReplay::new();
+        call.feed(&[started("v1")]);
+        if !parked {
+            call.take("v1", "run-1");
+        }
+        call.feed(&[
+            mcp(
+                "ok",
+                "completed",
+                json!({"content": text("Project synthetic"), "structuredContent": null}),
+                Value::Null,
+            ),
+            mcp("a", "failed", Value::Null, json!({"message": DIAGNOSTIC})),
+            mcp(
+                "b",
+                "failed",
+                json!({"content": text(DIAGNOSTIC)}),
+                json!({"message": DIAGNOSTIC}),
+            ),
+            mcp(
+                "c",
+                "failed",
+                json!({"content": text(DIAGNOSTIC), "isError": true}),
+                Value::Null,
+            ),
+            item(
+                json!({"type": "dynamicToolCall", "id": "d", "tool": "show", "status": "failed",
+                "arguments": {}, "success": false,
+                "contentItems": [{"type": "inputText", "text": DIAGNOSTIC}]}),
+            ),
+            collab("s1", "spawnAgent", json!(["good"]), json!({})),
+            collab("s2", "spawnAgent", json!(["bad"]), json!({})),
+            collab("s3", "spawnAgent", json!(["gone"]), json!({})),
+            child("turn/started", "good", "inProgress"),
+            child("turn/started", "bad", "inProgress"),
+            collab(
+                "w1",
+                "wait",
+                json!([]),
+                json!({
+                    "good": {"status": "completed", "message": "Found it."},
+                    "bad": {"status": "errored", "message": DIAGNOSTIC},
+                    "gone": {"status": "notFound", "message": DIAGNOSTIC},
+                }),
+            ),
+            ended("v1", "completed", Value::Null),
+            child("turn/completed", "good", "completed"),
+            child("turn/completed", "bad", "failed"),
+        ]);
+        if parked {
+            call.take("v1", "run-1");
+        }
+        let tools: Vec<_> = call
+            .stored("dynamic_tool")
+            .iter()
+            .map(|tool| (tool["status"].clone(), tool["output"].clone()))
+            .collect();
+        assert_eq!(tools.len(), 5);
+        assert_eq!(tools[0].0, "completed");
+        assert_eq!(tools[0].1["content"], text("Project synthetic"));
+        for (status, output) in &tools[1..] {
+            assert_eq!(status, "failed");
+            assert_eq!(*output, json!({"error": "The tool call failed."}));
+        }
+        let mut children: Vec<_> = call
+            .stored("subagent")
+            .iter()
+            .map(|child| json!([child["status"], child["result"]]))
+            .collect();
+        children.sort_by_key(Value::to_string);
+        let failed = json!(["failed", "The subagent failed."]);
+        assert_eq!(
+            children,
+            [json!(["completed", "Found it."]), failed.clone(), failed],
+            "{parked}"
+        );
+        call.hides_everything();
+    }
+    // Typed text still shows why a tool failed.
+    let mut call = VoiceReplay::new();
+    let typed = call.input.clone();
+    call.text("v1", &typed);
+    call.feed(&[
+        started("v1"),
+        mcp(
+            "a",
+            "failed",
+            Value::Null,
+            json!({"message": "No such project."}),
+        ),
+    ]);
+    let tool = &call.stored("dynamic_tool")[0];
+    assert_eq!(tool["output"], json!({"error": "No such project."}));
+}
+
+/// Whose error it is does not matter, only where it is told: a voice turn that waits for a subagent
+/// of an earlier typed turn, a typed turn that a spoken request joined, and what goes on for either
+/// after an overloaded model keep it out as well.
+#[test]
+fn realtime_handoff_once_keeps_errors_out_of_joined_work() {
+    let item = |turn: &str, item: Value| json!({"method": "item/completed", "params": {"threadId": "th", "turnId": turn, "item": item}});
+    let collab = |turn: &str, tool: &str, children: Value, states: Value| {
+        item(
+            turn,
+            json!({"type": "collabAgentToolCall", "id": format!("{turn}-{tool}"), "tool": tool,
+                "status": "completed", "senderThreadId": "th", "receiverThreadIds": children,
+                "prompt": "look", "agentsStates": states}),
+        )
+    };
+    let broken = |turn: &str, id: &str| {
+        item(
+            turn,
+            json!({"type": "mcpToolCall", "id": id, "server": "orbit", "tool": "project-show",
+                "status": "failed", "arguments": {}, "result": null, "error": {"message": DIAGNOSTIC}}),
+        )
+    };
+    for parked in [true, false] {
+        let mut call = VoiceReplay::new();
+        let typed = call.input.clone();
+        call.text("t1", &typed);
+        call.feed(&[
+            started("t1"),
+            collab("t1", "spawnAgent", json!(["early"]), json!({})),
+            ended("t1", "completed", Value::Null),
+            started("v1"),
+        ]);
+        if !parked {
+            call.take("v1", "run-1");
+        }
+        let states = json!({"early": {"status": "errored", "message": DIAGNOSTIC}});
+        call.feed(&[
+            collab("v1", "wait", json!([]), states),
+            ended("v1", "completed", Value::Null),
+        ]);
+        if parked {
+            call.take("v1", "run-1");
+        }
+        let child = call.stored("subagent").pop().unwrap();
+        assert_eq!(child["status"], "failed");
+        assert_eq!(child["result"], "The subagent failed.", "{parked}");
+        call.hides_everything();
+    }
+
+    // The request joins typed text: Codex shows it as the turn's own input.
+    let mut call = VoiceReplay::new();
+    let typed = call.input.clone();
+    call.text("t1", &typed);
+    call.feed(&[
+        started("t1"),
+        worked("t1").remove(0),
+        broken("t1", "a"),
+        ended(
+            "t1",
+            "failed",
+            json!({"message": DIAGNOSTIC, "codexErrorInfo": "serverOverloaded"}),
+        ),
+    ]);
+    assert_eq!(call.statuses()[0].1, "failed");
+    call.hides_everything();
+
+    // Conn goes on with such a turn on a new one.
+    let mut call = VoiceReplay::new();
+    call.text("t1", &typed);
+    call.feed(&[started("t1"), worked("t1").remove(0)]);
+    let failed = json!({"threadId": "th", "turn": {"id": "t1", "status": "failed", "completedAt": 3,
+        "error": {"message": DIAGNOSTIC, "codexErrorInfo": "serverOverloaded"}}});
+    let next = json!({"turn": {"id": "t2", "startedAt": null}});
+    let outs = call
+        .mapper
+        .hand_over_capacity("t1", &failed, "th", &typed, &next);
+    call.keep(outs);
+    call.feed(&[
+        broken("t2", "b"),
+        ended(
+            "t2",
+            "failed",
+            json!({"message": DIAGNOSTIC, "codexErrorInfo": "badRequest"}),
+        ),
+    ]);
+    let end = call.of("turn.terminal").pop().unwrap().clone();
+    assert_eq!(end["failure"]["code"], "badRequest");
+    call.hides_everything();
 }

@@ -350,19 +350,23 @@ async fn a_merge_into_another_branch_does_not_stop_task_cancel(_app: Application
 
 #[laravel::test(app = app)]
 async fn a_task_pull_request_closed_unmerged_cancels_its_task_once(_app: Application) {
+    use orbit_extension::Extension as _;
+
     let (task, fake) = waiting("awake").await;
     // A standalone pull request matches no task.
     assert_eq!(crate::merged::closed_unmerged(1, 99).await.unwrap(), 0);
 
     // Reopened before the live read: nothing changes.
     *queue().await.state.lock().unwrap() = Some(Ok(PullRequestState::Open));
-    crate::merged::after_close(fake.host(), task).await.unwrap();
+    assert_eq!(crate::merged::closed_unmerged(1, 7).await.unwrap(), 1);
+    crate::Tasks.background_settled().await;
     assert_eq!(operations_of(&fake, lifecycle::CANCEL), 0);
     assert_eq!(status(task).await, TaskStatus::WaitingForReview);
 
     *queue().await.state.lock().unwrap() = Some(Ok(PullRequestState::ClosedUnmerged));
-    crate::merged::after_close(fake.host(), task).await.unwrap();
-    woken(&fake).await;
+    assert_eq!(crate::merged::closed_unmerged(1, 7).await.unwrap(), 1);
+    crate::Tasks.background_settled().await;
+    settle(&fake).await;
     assert_eq!(operations_of(&fake, lifecycle::CANCEL), 1);
     assert_eq!(status(task).await, TaskStatus::Cancelled);
     // The unsaved-work check ran before the close and again before the removal.

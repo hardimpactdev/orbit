@@ -138,6 +138,38 @@ pub struct OperationRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(with = "Vec<ProgressPhase>"))]
     pub progress: Option<Vec<ProgressPhase>>,
+    /// Shown by `operation:show` when the Operation is about a task, and absent for every other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "TaskTarget"))]
+    pub target: Option<TaskTarget>,
+}
+
+/// A task that an Operation or an Activity record is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TaskTarget {
+    /// The kind of target.
+    #[serde(rename = "type")]
+    pub kind: TaskTargetKind,
+    /// The number that `task:show` takes.
+    pub id: i64,
+    /// The task's identifier, its Project's code and its own number, such as `ABC-12`. Null when the task was deleted or
+    /// has no number of its own, when the caller may not read it, or while the `tasks` extension is off.
+    #[serde(deserialize_with = "nullable")]
+    pub name: Option<String>,
+    /// The task's title. Absent when `name` is null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub title: Option<String>,
+}
+
+/// The `type` of a [`TaskTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(inline))]
+#[serde(rename_all = "lowercase")]
+pub enum TaskTargetKind {
+    /// `task`
+    Task,
 }
 
 /// Operation lifecycle status.

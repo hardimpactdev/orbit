@@ -302,6 +302,11 @@ impl Bus {
         if self.consumers.lock().expect("consumers").contains(node) {
             return Ok(());
         }
+        self.provide_node(node).await
+    }
+
+    /// [`Self::ensure_node`], whatever this Hub did before: the broker may have lost it since.
+    pub async fn provide_node(&self, node: &str) -> Result<(), String> {
         let orders = self
             .js
             .get_stream(stream::orders(&self.prefix))
@@ -1056,7 +1061,12 @@ pub mod fake {
         checkouts: Mutex<HashMap<u64, (String, String)>>,
         /// The firewall of each node that keeps one ([`Agent::keep_firewall`]).
         firewalls: Mutex<HashMap<String, crate::firewall::fake::Node>>,
+        /// What a node answers before the common answer ([`Agent::answers_for`]).
+        own: Mutex<HashMap<String, Box<OwnAnswer>>>,
     }
+
+    /// The answer of one node to a kind with its params, or none for what it leaves to the common one.
+    type OwnAnswer = dyn Fn(&str, &Value) -> Option<Result<Value, orbit_proto::ActionError>> + Send;
 
     /// An empty reply to a call of `kind`.
     fn empty_reply(kind: &str) -> Value {
@@ -1064,8 +1074,10 @@ pub mod fake {
         match kind {
             kind::PROCESS_LOGS => serde_json::json!({"unit": "unit", "output": ""}),
             kind::TOOL_SCAN => serde_json::json!({"managers": []}),
+            // A node report announces what this build can do (`orbit_proto::CAPABILITIES`), and such an agent always says which
+            // access it confirmed. One that keeps no snapshot has the legacy table of its first start.
             kind::FIREWALL_LIST => serde_json::json!({
-                "table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": []
+                "table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": [], "access": "legacy"
             }),
             kind::DATABASE_QUERY => {
                 serde_json::json!({"columns": [], "row_count": 0, "rows": [], "truncated": false})
@@ -1144,6 +1156,7 @@ pub mod fake {
                 call_no_responders: AtomicUsize::new(0),
                 checkouts: Mutex::default(),
                 firewalls: Mutex::default(),
+                own: Mutex::default(),
             })
         }
 
@@ -1377,6 +1390,20 @@ pub mod fake {
             self.pending.lock().expect("fake agent lock poisoned").len()
         }
 
+        /// Lets `node` answer by `answer` what that knows. The rest keeps the common answer.
+        pub fn answers_for(
+            &self,
+            node: &str,
+            answer: impl Fn(&str, &Value) -> Option<Result<Value, orbit_proto::ActionError>>
+            + Send
+            + 'static,
+        ) {
+            self.own
+                .lock()
+                .expect("fake agent lock poisoned")
+                .insert(node.to_owned(), Box::new(answer));
+        }
+
         /// Has `node` keep its firewall from snapshots and answer for it as such an agent does, starting from `firewall`.
         pub fn keep_firewall(&self, node: &str, firewall: crate::firewall::fake::Node) {
             self.firewalls
@@ -1419,7 +1446,11 @@ pub mod fake {
                 .lock()
                 .expect("fake agent lock poisoned")
                 .get_mut(node)
-                .and_then(|firewall| firewall.answer(kind, params));
+                .and_then(|firewall| firewall.answer(kind, params))
+                .or_else(|| {
+                    let own = self.own.lock().expect("fake agent lock poisoned");
+                    own.get(node).and_then(|answer| answer(kind, params))
+                });
             match kept {
                 Some(Ok(output)) => ActionResult::success(uuid::Uuid::nil(), output),
                 Some(Err(error)) => ActionResult::failure(uuid::Uuid::nil(), error),

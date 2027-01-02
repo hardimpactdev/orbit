@@ -5,7 +5,7 @@
 //! gave up on the pull request ([`settle`]) and the merge queue's last refusal. It only reads: no retry, admission or
 //! parking depends on it. The texts are fixed per reason and never hold a stored message, check name, path or code.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use orbit_extension::HostResult;
 use orbit_proto::instance_check::Commit;
 use serde::Serialize;
@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// How long a merge refusal stands, with nothing else changing on the task, before the task is stuck.
-pub(crate) const STALE_REFUSAL: TimeDelta = TimeDelta::minutes(60);
+pub(crate) use orbit_proto::task_insights::STALE_REFUSAL;
 
 /// What is wrong with a task and since when.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -66,11 +66,13 @@ pub(crate) fn of(task: &Row, data: &Summary, now: DateTime<Utc>) -> Option<Probl
                     .is_some_and(|head| head != pull.commit.as_str())
             });
         let moves_on = if ended {
-            // Only what ending the task itself raised outlives its end.
+            // Only what ending the task itself raised outlives its end; an active cleanup retry still moves on.
             !matches!(
                 reason,
                 AttentionReason::UnsavedWork | AttentionReason::CleanupFailed
-            )
+            ) || retries::retried_by(reason)
+                .iter()
+                .any(|kind| data.retries.contains(kind))
         } else {
             stale_merge_refusal
                 || retries::retried_by(reason)
@@ -96,28 +98,18 @@ pub(crate) fn of(task: &Row, data: &Summary, now: DateTime<Utc>) -> Option<Probl
     // A hold or a refusal of an earlier published commit says nothing about this one; [`observe_head`] ends those of an
     // earlier head someone else pushed over.
     let published = data.card.pull.as_ref()?.commit.as_str();
-    let current = |head: &Option<String>| head.as_deref() == Some(published);
-    let refusal = task
-        .admission_refusal
-        .as_deref()
-        .filter(|_| current(&task.merge.refused_head));
+    let refusal = current_refusal(task, published);
     // Whether nothing changed or worked on the task for long enough since `at`.
     let stale = |at: DateTime<Utc>| {
         let worked = data.work.last_progress_at.unwrap_or(at);
         now - task.updated_at.max(at).max(worked) >= STALE_REFUSAL
     };
-    if let Some(hold) = &task.merge.hold
-        && current(&hold.head)
-    {
-        let reason = hold.reason.parse::<HoldReason>().ok();
-        // A spent repair of the base branch holds the task only while it still waits for that branch.
-        if reason != Some(HoldReason::BaseRepairSpent) || refusal == Some(MAIN_RED) {
-            return match hold_text(reason) {
-                Refused::AtOnce(text) => Some(text.since(hold.since)),
-                Refused::Stale(text) if stale(hold.since) => Some(text.since(hold.since)),
-                Refused::Never | Refused::Stale(_) => None,
-            };
-        }
+    if let Some((hold, refusal)) = current_hold(task, published) {
+        return match refusal {
+            Refused::AtOnce(text) => Some(text.since(hold.since)),
+            Refused::Stale(text) if stale(hold.since) => Some(text.since(hold.since)),
+            Refused::Never | Refused::Stale(_) => None,
+        };
     }
     // Before review, and while a saved step of the task is about to run, an old refusal is not what holds it.
     if !matches!(status, TaskStatus::Reviewing | TaskStatus::WaitingForReview) || data.work.next {
@@ -200,7 +192,7 @@ fn attention_text(reason: AttentionReason, work: &FailedPublication) -> Option<T
         ),
         AttentionReason::CleanupFailed => text(
             "Cleanup failed",
-            "The pull request merged, but Orbit could not remove the task's machine. Complete the task again to retry.",
+            "The task completed, but Orbit could not remove the task's machine. Complete the task again to retry.",
         ),
         AttentionReason::PullRequestMerged => text(
             "Merged before the work ended",
@@ -222,11 +214,56 @@ fn attention_text(reason: AttentionReason, work: &FailedPublication) -> Option<T
             "GitHub refused the merge",
             "GitHub refused to merge or enqueue the pull request. Read the task's attention message, fix the repository or app permission, then push a new commit, reopen the pull request or merge it by hand.",
         ),
+        AttentionReason::OwnerThreadMissing => text(
+            "Owner thread is gone",
+            "The conversation that steers this task no longer exists. Give the task another owner, or remove its owner.",
+        ),
+        AttentionReason::OwnerThreadArchived => text(
+            "Owner thread is archived",
+            "The conversation that steers this task is archived and cannot be woken. Unarchive it, or give the task another owner.",
+        ),
+        AttentionReason::OwnerEnvironmentMissing => text(
+            "Owner's Conn is gone",
+            "The machine whose conversation steers this task was removed. Give the task another owner, or remove its owner.",
+        ),
         AttentionReason::Unknown => text(
             "Needs a person",
             "Orbit has stopped working on this task and cannot continue by itself. Open the task to see what happened.",
         ),
     })
+}
+
+fn current_refusal<'a>(task: &'a Row, published: &str) -> Option<&'a str> {
+    task.admission_refusal
+        .as_deref()
+        .filter(|_| task.merge.refused_head.as_deref() == Some(published))
+}
+
+fn current_hold<'a>(task: &'a Row, published: &str) -> Option<(&'a store::Hold, Refused)> {
+    let hold = task.merge.hold.as_ref()?;
+    let reason = hold.reason.parse::<HoldReason>().ok();
+    // A spent base repair matters only while this head still waits for the base.
+    if hold.head.as_deref() != Some(published)
+        || (reason == Some(HoldReason::BaseRepairSpent)
+            && current_refusal(task, published) != Some(MAIN_RED))
+    {
+        return None;
+    }
+    Some((hold, hold_text(reason)))
+}
+
+/// The current hold that needs the owner's help now. Orbit retries a policy read itself.
+pub(crate) fn immediate_hold<'a>(
+    task: &'a Row,
+    published: &str,
+) -> Option<(&'a store::Hold, &'static str)> {
+    let (hold, Refused::AtOnce(text)) = current_hold(task, published)? else {
+        return None;
+    };
+    (task.merged_at.is_none()
+        && task.ended_at.is_none()
+        && hold.reason != HoldReason::PolicyUnread.as_str())
+    .then_some((hold, text.explanation))
 }
 
 /// The words of a hold Orbit recorded on the pull request, and when it is a problem; `None` is a reason this version does
@@ -439,6 +476,7 @@ pub(crate) async fn observe_head(task: i64, head: &Commit) -> HostResult<()> {
     tasks::transaction(async {
         if store::observe_head(task, head.as_str()).await? {
             workflow::changed(task).await?;
+            crate::owner::resume_after_commit().await?;
         }
         Ok(())
     })
@@ -458,6 +496,9 @@ pub(crate) async fn settle(
         };
         if changed {
             workflow::changed(task).await?;
+            if hold.is_none() {
+                crate::owner::resume_after_commit().await?;
+            }
         }
         Ok(())
     })

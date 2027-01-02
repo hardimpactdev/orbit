@@ -44,7 +44,7 @@ use super::super::repository::{Commit, repository_installation};
 use super::super::{
     Credentials, GitHubError, PAGE_SIZE, Repository, Result, ok_json, request, send,
 };
-use super::{BRANCH, Settings, token};
+use super::{BRANCH, Permission, Settings, evict_if_rejected, send_cached, token};
 
 /// Sole repository approved for pinned Chromium runtime signing and release publication.
 pub const CHROMIUM_APPROVED_REPOSITORY: &str = "hardimpactdev/orbit";
@@ -599,7 +599,7 @@ impl Settings {
             return Err(GitHubError::Invalid("chromium pin policy"));
         }
 
-        let read_token = Zeroizing::new(token(self, api, &["contents", "checks"]).await?);
+        let read_token = Zeroizing::new(token(self, api, Permission::ReleaseRead).await?);
         let (branch_head, mut main_commits, mut next_parent) =
             fetch_main_first_parents(api, &self.repository, &read_token, BRANCH).await?;
 
@@ -673,7 +673,7 @@ impl Settings {
         // received GitHub Actions' `push` event. Walk `k, k - 1, ..., 0` to the FIRST first-parent
         // commit that has a canonical `ci.yml` main push run, verify the exact pin at that commit,
         // and verify its run + marker. Never skip past that first commit if its run is ineligible.
-        let actions_token = Zeroizing::new(token(self, api, &["actions"]).await?);
+        let actions_token = Zeroizing::new(token(self, api, Permission::Actions).await?);
         let mut transition_pin = Some(transition_pin);
         for idx in (0..=transition_index).rev() {
             let candidate_sha = &main_commits[idx];
@@ -778,7 +778,7 @@ impl Settings {
 
         let expected_bot_login = stored_app_bot_login().await?;
         let read_token = Zeroizing::new(
-            token(self, api, &["contents"])
+            token(self, api, Permission::Contents)
                 .await
                 .map_err(map_github_read_err)?,
         );
@@ -1471,7 +1471,7 @@ async fn repository_contents_write_token(
     let installation = repository_installation(api, &credentials, repository)
         .await
         .map_err(map_github_read_err)?;
-    let jwt = credentials.jwt().map_err(map_github_read_err)?;
+    let jwt = credentials.jwt().await.map_err(map_github_read_err)?;
 
     let response = send(
         request(
@@ -1726,6 +1726,12 @@ async fn inspect_release_with_token(
     .await
     .map_err(map_github_read_err)?;
 
+    evict_if_rejected(
+        repository,
+        response.status(),
+        response.rate_limit().is_some(),
+    )
+    .await;
     if response.status() == 404 {
         return Ok(ExistingChromiumRelease::MissingRelease);
     }
@@ -1950,7 +1956,8 @@ async fn fetch_main_first_parents(
     auth_token: &Zeroizing<String>,
     sha: &str,
 ) -> Result<(String, Vec<String>, Option<String>)> {
-    let response = send(
+    let response = send_cached(
+        repository,
         request(
             Method::GET,
             api,
@@ -2158,7 +2165,8 @@ async fn fetch_pin_file_at_ref(
     auth_token: &Zeroizing<String>,
     git_ref: &str,
 ) -> Result<PinFileLookup> {
-    let response = send(
+    let response = send_cached(
+        repository,
         request(
             Method::GET,
             api,
@@ -2220,7 +2228,8 @@ async fn list_commit_main_push_runs(
     actions_token: &Zeroizing<String>,
     commit: &str,
 ) -> Result<Vec<WorkflowRun>> {
-    let response = send(
+    let response = send_cached(
+        repository,
         request(
             Method::GET,
             api,
@@ -2250,7 +2259,8 @@ async fn verify_commit_chromium_marker_from_runs(
     };
 
     // Fetch canonical run record to verify latest run_attempt and metadata.
-    let run_resp = send(
+    let run_resp = send_cached(
+        repository,
         request(
             Method::GET,
             api,
@@ -2514,7 +2524,8 @@ async fn fetch_attempt_jobs(
 ) -> Result<Vec<WorkflowJob>> {
     let mut all = Vec::new();
     for page in 1..=5 {
-        let response = send(
+        let response = send_cached(
+            repository,
             request(
                 Method::GET,
                 api,
@@ -3134,6 +3145,8 @@ mod tests {
 
         // 9. Only exact same CEF version and arch (`macosarm64`) are admitted: different version
         //    returns `None` before any Actions API call; non-arm64 platform is refused as invalid.
+        // Start cold so an unexpected Actions read cannot hide behind an earlier token.
+        crate::github::read_cache::resolve().await.unwrap().clear();
         let tokens_before = server.requested_tokens.lock().unwrap().len();
         let mut wrong_version_policy = policy.clone();
         wrong_version_policy.cef_version = "157.0.1+g1234567+chromium-157.0.0.1".into();

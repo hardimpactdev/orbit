@@ -91,6 +91,28 @@ async fn client() -> ActionsClient {
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn repository_clients_reuse_access_but_still_verify_the_repository_name() {
+    store_app(TEST_KEY).await;
+    let repo = Repository::parse("a/shop").unwrap();
+    let http = client::fake()
+        .with("*/repos/a/shop/installation", json!({"id": INSTALLATION}))
+        .with(MINT, mint_reply())
+        .with(
+            "*/repositories/1486801149",
+            client::sequence()
+                .push(json!({"id": REPOSITORY, "full_name": "a/shop"}))
+                .push(json!({"id": REPOSITORY, "full_name": "a/other"})),
+        )
+        .prevent_stray_requests();
+    repository_client(API, &repo, REPOSITORY).await.unwrap();
+    assert_eq!(
+        repository_client(API, &repo, REPOSITORY).await.unwrap_err(),
+        ReadError::Unavailable
+    );
+    http.assert_sent_count(4);
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn the_token_request_carries_only_actions_read_for_the_one_repository() {
     store_app(TEST_KEY).await;
     let http = client::fake()
@@ -523,8 +545,8 @@ async fn a_refused_or_limited_token_request_is_classified() {
             client::sequence()
                 .push(404)
                 .push(422)
-                .push(client::response().status(403).header("retry-after", "5"))
-                .push(500),
+                .push(500)
+                .push(client::response().status(403).header("retry-after", "5")),
         )
         .prevent_stray_requests();
     for expected in [
@@ -536,6 +558,20 @@ async fn a_refused_or_limited_token_request_is_classified() {
             expected
         );
     }
+    // The same grant is refused locally until the installation changes.
+    assert_eq!(
+        ActionsClient::connect(API, SOURCE).await.unwrap_err(),
+        ReadError::NotAuthorized(Denial::NotGranted)
+    );
+    http.assert_sent_count(2);
+    super::super::read_cache::resolve()
+        .await
+        .unwrap()
+        .forget_source(INSTALLATION, REPOSITORY);
+    assert_eq!(
+        ActionsClient::connect(API, SOURCE).await.unwrap_err(),
+        ReadError::Unavailable
+    );
     assert!(matches!(
         ActionsClient::connect(API, SOURCE).await,
         Err(ReadError::RateLimited(RateLimit {
@@ -543,10 +579,6 @@ async fn a_refused_or_limited_token_request_is_classified() {
             ..
         }))
     ));
-    assert_eq!(
-        ActionsClient::connect(API, SOURCE).await.unwrap_err(),
-        ReadError::Unavailable
-    );
     drop(http);
 }
 

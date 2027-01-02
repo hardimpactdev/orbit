@@ -18,7 +18,10 @@ use conn_contract::{
     ScheduledTaskListResult, ScheduledTaskRunStatus, ScheduledTaskSchedule,
     ScheduledTaskThreadMode, SecretRequestAnswerInput, SecretRequestAnswerInputAnswer,
     TestLoginList, TestLoginSecrets, TestLoginSummary, TestLoginSummaryCreatedBy, from_json,
-    source::{DesktopPanelRequest, DesktopPanelResponse, FilesAction},
+    source::{
+        DesktopPanelRequest, DesktopPanelResponse, FilesAction, PanelGroupAction, PanelGroupAnswer,
+        PanelRequestFrame, PanelResponseFrame,
+    },
     to_json,
 };
 use conn_engine::{BoxFuture, Engine};
@@ -26,9 +29,9 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::ports::{
-    AnnotationViewer, AnnotationsPort, ClaimCheck, PanelPortError, PanelsPort,
-    ScheduledTaskRunOutcome, ScheduledTaskUpsertError, ScheduledTasksPort, SecretPermit,
-    SecretsPort, TestLoginsPort,
+    AnnotationViewer, AnnotationsPort, ClaimCheck, MacPanels, OpenPanels, PanelGroupReply,
+    PanelPortError, PanelsPort, ScheduledTaskRunOutcome, ScheduledTaskUpsertError,
+    ScheduledTasksPort, SecretPermit, SecretsPort, SilentMac, TestLoginsPort,
 };
 
 // ---- FakePanelsPort -----------------------------------------------------------------------
@@ -44,13 +47,22 @@ struct PanelSubscriber {
     files_thread: Option<String>,
     files_only: bool,
     hosts_agent_tabs: bool,
-    tx: mpsc::Sender<DesktopPanelRequest>,
+    /// The Mac's name, when it answers group actions.
+    groups_as: Option<String>,
+    tx: mpsc::Sender<PanelRequestFrame>,
 }
+
+type AskedMacs = (
+    Vec<(u64, String)>,
+    mpsc::Sender<(String, PanelResponseFrame)>,
+);
 
 #[derive(Default)]
 struct PanelState {
     subscribers: Vec<PanelSubscriber>,
     pending: HashMap<String, PendingPanel>,
+    /// By request: the Macs that have not answered, and where their answers go.
+    asked: HashMap<String, AskedMacs>,
 }
 
 #[derive(Clone, Default)]
@@ -70,7 +82,7 @@ impl Drop for PendingGuard {
 }
 
 impl FakePanelsPort {
-    pub(super) fn subscribe(&self) -> Result<mpsc::Receiver<DesktopPanelRequest>, ()> {
+    pub(super) fn subscribe(&self) -> Result<mpsc::Receiver<PanelRequestFrame>, ()> {
         self.subscribe_with(0, None, false, false)
     }
 
@@ -79,11 +91,11 @@ impl FakePanelsPort {
         connection: u64,
         files_thread: Option<String>,
         files_only: bool,
-    ) -> Result<mpsc::Receiver<DesktopPanelRequest>, ()> {
+    ) -> Result<mpsc::Receiver<PanelRequestFrame>, ()> {
         self.subscribe_with(connection, files_thread, files_only, false)
     }
 
-    pub(super) fn subscribe_tab_host(&self) -> Result<mpsc::Receiver<DesktopPanelRequest>, ()> {
+    pub(super) fn subscribe_tab_host(&self) -> Result<mpsc::Receiver<PanelRequestFrame>, ()> {
         self.subscribe_with(0, None, false, true)
     }
 
@@ -93,7 +105,7 @@ impl FakePanelsPort {
         files_thread: Option<String>,
         files_only: bool,
         hosts_agent_tabs: bool,
-    ) -> Result<mpsc::Receiver<DesktopPanelRequest>, ()> {
+    ) -> Result<mpsc::Receiver<PanelRequestFrame>, ()> {
         let mut state = self.inner.lock().unwrap();
         state.subscribers.retain(|s| !s.tx.is_closed());
         let (tx, rx) = mpsc::channel(16);
@@ -102,9 +114,93 @@ impl FakePanelsPort {
             files_thread,
             files_only,
             hosts_agent_tabs,
+            groups_as: None,
             tx,
         });
         Ok(rx)
+    }
+
+    /// A Mac that answers group actions.
+    pub(super) fn subscribe_mac(
+        &self,
+        connection: u64,
+        name: &str,
+    ) -> mpsc::Receiver<PanelRequestFrame> {
+        let rx = self.subscribe_for(connection, None, false).unwrap();
+        let mut state = self.inner.lock().unwrap();
+        state.subscribers.last_mut().unwrap().groups_as = Some(name.to_owned());
+        rx
+    }
+
+    /// Sends `action` to every Mac that answers group actions, or to the one named `only`.
+    fn ask(
+        &self,
+        mut request: AgentPanelRequest,
+        action: PanelGroupAction,
+        only: Option<&str>,
+        one: bool,
+    ) -> Result<mpsc::Receiver<(String, PanelResponseFrame)>, PanelPortError> {
+        let mut state = self.inner.lock().unwrap();
+        let macs: Vec<_> = state
+            .subscribers
+            .iter()
+            .filter(|s| !s.tx.is_closed())
+            .filter_map(|s| Some((s.connection, s.groups_as.clone()?, s.tx.clone())))
+            .collect();
+        if macs.is_empty() {
+            return Err(PanelPortError {
+                reason: "no_desktop",
+                message: "Open or update Conn for Mac.".into(),
+            });
+        }
+        let names: Vec<_> = macs.iter().map(|(_, name, _)| name.clone()).collect();
+        let chosen: Vec<_> = macs
+            .into_iter()
+            .filter(|(_, name, _)| only.is_none_or(|only| only == name))
+            .collect();
+        if one && chosen.len() != 1 {
+            return Err(PanelPortError {
+                reason: "rejected",
+                message: format!("Pass mac: {}.", names.join(", ")),
+            });
+        }
+        request.request_id = conn_support::uuid_v4();
+        let id = request.request_id.clone();
+        let frame = PanelRequestFrame {
+            request: DesktopPanelRequest {
+                panel: request,
+                files_action: None,
+            },
+            group_action: Some(action),
+        };
+        let mut waiting = Vec::new();
+        for (connection, name, tx) in chosen {
+            if tx.try_send(frame.clone()).is_ok() {
+                waiting.push((connection, name));
+            }
+        }
+        if waiting.is_empty() {
+            return Err(PanelPortError {
+                reason: "rejected",
+                message: "Conn could not receive the panel request.".into(),
+            });
+        }
+        let (tx, rx) = mpsc::channel(16);
+        state.asked.insert(id, (waiting, tx));
+        Ok(rx)
+    }
+
+    fn group_reply(
+        mac: String,
+        frame: PanelResponseFrame,
+    ) -> Result<PanelGroupReply, PanelPortError> {
+        match frame.group_answer {
+            Some(answer) if frame.response.panel.ok => Ok(PanelGroupReply { mac, answer }),
+            _ => Err(PanelPortError {
+                reason: "rejected",
+                message: frame.response.panel.error.unwrap_or_default(),
+            }),
+        }
     }
 
     pub(super) fn respond(&self, response: AgentPanelResponse) {
@@ -113,12 +209,25 @@ impl FakePanelsPort {
             DesktopPanelResponse {
                 panel: response,
                 selection: None,
-            },
+            }
+            .into(),
         );
     }
 
-    pub(super) fn respond_from(&self, connection: u64, response: DesktopPanelResponse) {
+    pub(super) fn respond_from(&self, connection: u64, frame: PanelResponseFrame) {
         let mut state = self.inner.lock().unwrap();
+        let id = frame.response.panel.request_id.clone();
+        if let Some((waiting, answers)) = state.asked.get_mut(&id) {
+            if let Some(at) = waiting.iter().position(|(asked, _)| *asked == connection) {
+                let (_, mac) = waiting.remove(at);
+                answers.try_send((mac, frame)).unwrap();
+                if waiting.is_empty() {
+                    state.asked.remove(&id);
+                }
+            }
+            return;
+        }
+        let response = frame.response;
         let Some(entry) = state.pending.get_mut(&response.panel.request_id) else {
             return;
         };
@@ -176,10 +285,10 @@ impl FakePanelsPort {
             let connection = files_action
                 .as_ref()
                 .and_then(|_| targets.first().map(|s| s.connection));
-            let envelope = DesktopPanelRequest {
+            let envelope = PanelRequestFrame::from(DesktopPanelRequest {
                 panel: request.clone(),
                 files_action,
-            };
+            });
             let mut remaining = 0;
             for subscriber in targets {
                 if subscriber.tx.try_send(envelope.clone()).is_ok() {
@@ -242,6 +351,64 @@ impl FakePanelsPort {
 }
 
 impl PanelsPort for FakePanelsPort {
+    fn open_window(
+        &self,
+        request: AgentPanelRequest,
+        action: PanelGroupAction,
+        mac: Option<String>,
+        _timeout: Duration,
+    ) -> BoxFuture<'_, Result<PanelGroupReply, PanelPortError>> {
+        Box::pin(async move {
+            let mut answers = self.ask(request, action, mac.as_deref(), true)?;
+            let (mac, frame) = answers.recv().await.unwrap();
+            Self::group_reply(mac, frame)
+        })
+    }
+
+    fn ask_owner(
+        &self,
+        request: AgentPanelRequest,
+        action: PanelGroupAction,
+        _timeout: Duration,
+    ) -> BoxFuture<'_, Result<PanelGroupReply, PanelPortError>> {
+        Box::pin(async move {
+            let mut answers = self.ask(request, action, None, false)?;
+            while let Some((mac, frame)) = answers.recv().await {
+                if frame.group_answer != Some(PanelGroupAnswer::UnknownId) {
+                    return Self::group_reply(mac, frame);
+                }
+            }
+            Err(PanelPortError {
+                reason: "rejected",
+                message: "No connected Mac has it open.".into(),
+            })
+        })
+    }
+
+    /// Waits for every Mac. The real broker's tests cover one that stays silent.
+    fn open_panels(
+        &self,
+        request: AgentPanelRequest,
+        _timeout: Duration,
+    ) -> BoxFuture<'_, Result<OpenPanels, PanelPortError>> {
+        Box::pin(async move {
+            let mut answers = self.ask(request, PanelGroupAction::List, None, false)?;
+            let mut open = OpenPanels::default();
+            while let Some((mac, frame)) = answers.recv().await {
+                match frame.group_answer {
+                    Some(PanelGroupAnswer::Listed { tabs, groups }) => {
+                        open.macs.push(MacPanels { mac, tabs, groups });
+                    }
+                    _ => open.unanswered.push(SilentMac {
+                        mac,
+                        reason: frame.response.panel.error.unwrap_or_default(),
+                    }),
+                }
+            }
+            Ok(open)
+        })
+    }
+
     fn has_desktop(&self) -> bool {
         self.inner
             .lock()

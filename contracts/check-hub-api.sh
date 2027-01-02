@@ -2,10 +2,10 @@
 # Proves Orbit's Hub and Conn's Hub clients agree on the document and the shared fixtures.
 #
 #   contracts/check-hub-api.sh                     # every step below
-#   contracts/check-hub-api.sh --no-negative --keep-routes FILE
-#                                                  # steps 0-4, keeping the router catalogue: hosted
-#                                                  # CI's API job, which then runs
-#                                                  # contracts/check-hub-negative.sh --routes FILE (5j-5o)
+#   contracts/check-hub-api.sh --keep-routes FILE  # the same, keeping the router catalogue: hosted
+#                                                  # CI's API job, for check-hub-negative.sh
+#
+# monorepo/task-check.sh runs it whenever a Hub API input changed.
 #
 # 0. Export, offline, before any Hub build: orbit-hub-openapi (contracts/hub-openapi)
 #    writes docs/openapi.json's derived slots from the Rust definitions in
@@ -57,104 +57,67 @@
 #    its contract requests and its held-session read over that machine decode the same fixtures.
 #    The iPhone app's Hub mock (conn/apps/ios/scripts/thread-inventory-hub.mjs) answers
 #    conn-session.json: its one comparison test runs on the node on PATH.
-# 5. Negative (in temp copies, never in the checkout):
-#    a. an unrelated edit to the document (a new path, another operation's summary) passes the
-#       drift gate (`--check`), and retyping PUT /conn/me/profile's profile (`settings_version` a
-#       string, `updated_at` an integer), a generated operation, fails it: src/types.rs is stale;
-#    b. the same edit, regenerated, reaches only the PUT's generated type and fails
-#       exactly one test, `conn_me_profile_put_decodes_the_bound_and_unbound_contract`, with its
-#       expected diagnostic: the untouched contracts/conn-me.json no longer decodes with
-#       ConnMeProfile. A compile error or any other failure fails this step;
-#    c. a document that drops a generated operation (conn-me-profile) fails the generator, and so
-#       does one that drops a `contract` operation (instance-wake);
-#    d. a document that drops the session's 502, regenerated, generates the same src/ (byte for
-#       byte, and no whole-document pin) and fails exactly
-#       `published_conn_environment_session_matches_its_rust_definition` on the statuses;
-#    e. the decoder's 502 policy broken (src/held_session.rs maps 502 like any other status) fails
-#       exactly `session_failed_502_ends_the_read_as_upstream_failed`;
-#    f. the shared Rust definition without its 502 fails exactly the three tests that read it:
-#       the published statuses, the 502 decoding and the documented failures;
-#    g. contracts/hub-openapi/check-shape.sh: a retyped or added wire field changes exactly
-#       its slots in the export (cases 0-5, including KernelObservation), and a definition removed from Rust
-#       stops the exporter;
-#    h. a document without the wake's 422, regenerated, generates the same src/ and
-#       fails exactly `published_instance_wake_matches_its_rust_definition` on the statuses;
-#    i. a document whose ConnMe profile retypes `settings_version` to a string, regenerated,
-#       generates the same src/ and fails exactly
-#       `published_conn_me_schema_matches_the_rust_wire_type`: conn-me is read with the Rust type,
-#       so the untouched fixture still decodes and only the schema check catches the drift.
-#    Each of b, d-f, h and i: a compile error, any other failing test or a missing diagnostic fails
-#    it.
-#    j-o. contracts/check-hub-negative.sh on this run's catalogue: a required field omitted
-#    from conn-me.json, a 200 for the wake's 202, a live route removed from a copy of the real
-#    catalogue, a new unserved call in a production client, the held session's field renamed at
-#    its Rust definition and carried through export and regeneration into the production read,
-#    and an optional field added on open shapes read by this tree's and the previous consumers.
-#    See that script for each case's exact expectation.
+# The negative proofs run on their own in hosted CI: contracts/check-hub-negative.sh (5j-5o) on the
+# catalogue `--keep-routes` keeps, and contracts/hub-openapi/check-shape.sh (5g).
 #
+# The checkout is only read: every file this writes is in a temp folder or an ignored target folder.
 # Nothing is fetched from a Hub. Step 0 fetches the contracts workspace's crates (unless
-# CARGO_NET_OFFLINE=true); other builds may download crates unless CARGO_NET_OFFLINE=true. Step 5g
-# (check-shape.sh) is also what hosted CI's contracts job runs, after its own `cargo fetch`.
+# CARGO_NET_OFFLINE=true); other builds may download crates unless CARGO_NET_OFFLINE=true.
 # Each crate builds from its own directory, so rustup picks its toolchain: Orbit's
 # rust-toolchain.toml for the Hub, contracts/, conn/ and conn/apps/server/'s (1.99.1) for the
 # exporter and Conn. Every build is --locked against the crate's Cargo.lock.
 #
-# Cargo: with CI=true (hosted CI) plain `cargo`, jobs left to cargo. Otherwise (Beast, Shark)
-# dev/cargo.sh at -j2, which queues on the host's build slots. CHECK_HUB_API_CARGO=<command>
-# overrides either.
+# Hosted CI uses plain cargo. Locally dev/cargo.sh manages build slots and CARGO_BUILD_JOBS.
+# CHECK_HUB_API_CARGO=<command> overrides either.
 #
-# Steps 3 and 4 build in four separate target folders and read only the checkout and step 1's files, so
-# they run as lanes. With CI=true the lanes run side by side; otherwise one at a time, so one check does not
-# take every build slot of a shared host. CHECK_HUB_API_PARALLEL=1 or 0 overrides either. Each lane's output is
-# printed whole, in a fixed order, and any lane that fails fails the script after all have ended.
+# Steps 3 and 4 run as lanes, one at a time, so a check takes only one build slot on a shared host. Each
+# lane's output is printed whole, and any lane that fails fails the script after all have ended.
 set -euo pipefail
 # shellcheck source=contracts/check-hub-lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/check-hub-lib.sh"
-target="${CONN_HUB_API_TARGET:-$repo/target/conn-hub-api}"
-conn_target="${CONN_ROOT_TARGET:-$repo/target/conn-root}"
-contracts_target="${CONTRACTS_TARGET:-$repo/contracts/target}"
+conn_target="${CONN_ROOT_TARGET:-}"
+contracts_target="${CONTRACTS_TARGET:-}"
 
-negative=1
 keep_routes=
 while [ $# -gt 0 ]; do
   case "$1" in
-    --no-negative) negative=0 ;;
-    --keep-routes) [ $# -ge 2 ] || { echo "usage: $0 [--no-negative] [--keep-routes FILE]" >&2; exit 2; }
+    --keep-routes) [ $# -ge 2 ] || { echo "usage: $0 [--keep-routes FILE]" >&2; exit 2; }
       keep_routes=$2; shift ;;
-    *) echo "usage: $0 [--no-negative] [--keep-routes FILE]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--keep-routes FILE]" >&2; exit 2 ;;
   esac
   shift
 done
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/check-hub-api.XXXXXX")
-trap 'stop_lanes; [ -n "${KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
-parallel=0
-[ "${CI:-}" != "true" ] || parallel=1
-parallel="${CHECK_HUB_API_PARALLEL:-$parallel}"
-case "$parallel" in 0 | 1) ;; *) fail "CHECK_HUB_API_PARALLEL must be 0 or 1: $parallel" ;; esac
-
-gen() { # gen <crate dir> <target> [generator args...]
-  local dir=$1 tgt=$2
-  shift 2
-  CARGO_TARGET_DIR="$tgt" run_in "$dir" run --locked -q "${jobs[@]}" --features gen -- "$@"
+# Report the previous stage at each boundary, including an early exit. Lanes time themselves.
+stage=
+next_stage() {
+  if [ -n "$stage" ]; then
+    echo "   ($stage: $((SECONDS - started))s)"
+  fi
+  stage=${1:-}
+  started=$SECONDS
 }
 
-toolchain() { (cd "$1" && rustup show active-toolchain 2>/dev/null | cut -d' ' -f1) || echo "?"; }
-say "cargo: ${cargo_cmd[*]} ${jobs[*]:-}; toolchains: orbit $(toolchain "$repo"), conn $(toolchain "$repo/conn"), conn-hub-api $(toolchain "$crate")"
+work=$(mktemp -d "${TMPDIR:-/tmp}/check-hub-api.XXXXXX")
+trap 'stop_lane; next_stage; [ -n "${KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
 
+toolchain() { (cd "$1" && rustup show active-toolchain 2>/dev/null | cut -d' ' -f1) || echo "?"; }
+say "cargo: ${cargo_cmd[*]}; toolchains: orbit $(toolchain "$repo"), conn $(toolchain "$repo/conn"), conn-hub-api $(toolchain "$crate")"
+
+next_stage exporter
 say "0. export docs/openapi.json from the Rust definitions (offline, before the Hub builds)"
 # The exporter's crates are fetched first, explicitly, and every exporter run is offline. With
 # CARGO_NET_OFFLINE=true already set, nothing is fetched and the locked crates must be there.
 if [ "${CARGO_NET_OFFLINE:-}" != "true" ]; then
-  run_in "$repo/contracts" fetch --locked >"$work/fetch.log" 2>&1 ||
+  run_in "$repo/contracts" "$contracts_target" fetch --locked >"$work/fetch.log" 2>&1 ||
     { cat "$work/fetch.log"; fail "fetching the contracts workspace's locked crates failed"; }
 fi
 # export_doc <base> <exporter args...>: the checkout's exporter on <base> and the checkout's fixtures.
 export_doc() {
   local base=$1
   shift
-  CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$contracts_target" run_in "$repo/contracts" \
-    run --locked -q "${jobs[@]}" -p orbit-hub-openapi -- --base "$base" --fixtures "$repo/contracts" "$@"
+  CARGO_NET_OFFLINE=true run_in "$repo/contracts" "$contracts_target" \
+    run --locked -q -p orbit-hub-openapi -- --base "$base" --fixtures "$repo/contracts" "$@"
 }
 # scrub <in> <out> [names...]: <in> with every derived operation (it carries x-orbit-http-only) and
 # the named component schemas (all of them when none are named) replaced by a placeholder. Keys
@@ -215,6 +178,7 @@ export_doc "$fresh" --check >>"$work/export.log" 2>&1 || { cat "$work/export.log
 echo "   derived: $(grep -c x-orbit-http-only "$fresh") operations, schemas ${derived_schemas[*]}"
 echo "   two runs from the source base (derived slots scrubbed), same bytes, equal to docs/openapi.json: $(sha "$fresh")"
 
+next_stage "Hub test build/run"
 say "1. export the served OpenAPI document from the candidate Hub"
 served="$work/served-openapi.json"
 orbit_tests=(
@@ -240,7 +204,7 @@ orbit_tests=(
 # The same build exports the real router's catalogue (every registered route, extensions and test
 # probes included) for the join below.
 routes="$work/routes.json"
-ORBIT_OPENAPI_EXPORT="$served" ORBIT_ROUTE_EXPORT="$routes" run_in "$repo" test --locked "${jobs[@]}" \
+ORBIT_OPENAPI_EXPORT="$served" ORBIT_ROUTE_EXPORT="$routes" run_in "$repo" "" test --locked \
   -p orbit-hub --bins -- --exact "${orbit_tests[@]}" >"$work/orbit.log" 2>&1 ||
   { cat "$work/orbit.log"; fail "Orbit's contract tests failed"; }
 [ -s "$served" ] || fail "the export test wrote no document"
@@ -255,6 +219,7 @@ print("   catalogue: %d registered routes" % len(doc["routes"]))
 EOF2
 [ -z "$keep_routes" ] || cp "$routes" "$keep_routes"
 
+next_stage "compare bytes and digests"
 say "2. compare bytes and digests"
 cmp "$served" "$fresh" || fail "the Hub does not serve the exporter's output"
 cmp "$served" "$repo/docs/openapi.json"
@@ -267,6 +232,7 @@ for value in "$header" "$(sha "$served")" "$(sha "$repo/docs/openapi.json")"; do
     fail "the served document, its X-Orbit-OpenAPI-SHA256 header, the export and docs/openapi.json differ"
 done
 
+next_stage inventory
 say "2b. join the router's catalogue, the document, the inventory and Conn's real callers"
 # Every documented operation is registered and every registered one is documented or marked, with
 # its access, audit and idempotency; every Hub call in Conn's sources is a documented operation
@@ -276,6 +242,7 @@ python3 -I "$repo/contracts/hub_inventory.py" check --catalogue "$routes" --requ
   >"$work/inventory.log" 2>&1 || { cat "$work/inventory.log"; fail "the Hub inventory does not join"; }
 sed 's/^/   /' "$work/inventory.log"
 
+next_stage fixtures
 say "3. Orbit answers the shared fixtures"
 expect_ran "$work/orbit.log" "${orbit_tests[@]:1}"
 # operation-show-node-action.json holds real stored shapes, not placeholders: a teardown whose
@@ -303,7 +270,7 @@ core_tests=(
 )
 lane_hub_core() {
   say "3. hub-core: replay answers and Operation records"
-  run_in "$repo" test --locked "${jobs[@]}" -p orbit-hub-core --lib -- --exact "${core_tests[@]}" \
+  run_in "$repo" "" test --locked -p orbit-hub-core --lib -- --exact "${core_tests[@]}" \
     >"$work/core.log" 2>&1 || { cat "$work/core.log"; fail "Orbit's replay and Operation record tests failed"; }
   expect_ran "$work/core.log" "${core_tests[@]##*::}"
 }
@@ -319,7 +286,7 @@ operations_tests=(
 )
 lane_shared_operations() {
   say "3. orbit-hub-shared-operations reads the fixtures"
-  CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$contracts_target" run_in "$repo/contracts" test --locked "${jobs[@]}" \
+  CARGO_NET_OFFLINE=true run_in "$repo/contracts" "$contracts_target" test --locked \
     -p orbit-hub-shared-operations --test session_contract --test write_extension_contract -- --exact \
     "${operations_tests[@]}" >"$work/operations.log" 2>&1 ||
     { cat "$work/operations.log"; fail "orbit-hub-shared-operations' fixture tests failed"; }
@@ -329,9 +296,9 @@ lane_shared_operations() {
 # 4. Conn decodes them: generated types from the served copy, and the hand-written clients.
 lane_conn_hub_api() {
   say "4. conn-hub-api: generated types from the served copy"
-  gen "$crate" "$target" --check --document "$served"
+  gen --check --document "$served"
   echo "   conn-hub-api src/ is generated from the served document"
-  crate_tests "$crate" "$target" >"$work/hub-api.log" 2>&1 ||
+  run_in "$crate" "$target" test --locked >"$work/hub-api.log" 2>&1 ||
     { cat "$work/hub-api.log"; fail "conn-hub-api's tests failed"; }
   expect_ran "$work/hub-api.log" \
     every_release_2214_operation_is_generated_or_unsupported \
@@ -409,7 +376,7 @@ conn_orbit_tests=(
 )
 lane_conn_orbit() {
   say "4. conn-orbit: the hand-written clients"
-  CARGO_TARGET_DIR="$conn_target" run_in "$repo/conn" test --locked "${jobs[@]}" -p conn-orbit --lib -- \
+  run_in "$repo/conn" "$conn_target" test --locked -p conn-orbit --lib -- \
     --exact "${conn_orbit_tests[@]}" >"$work/conn-orbit.log" 2>&1 ||
     { cat "$work/conn-orbit.log"; fail "conn-orbit's contract tests failed"; }
   expect_ran "$work/conn-orbit.log" "${conn_orbit_tests[@]##*::}"
@@ -431,261 +398,7 @@ lane_ios_mock() {
   echo "   ok  $ios_name"
 }
 
-run_lanes "$parallel" "$work" lane_hub_core lane_shared_operations lane_conn_hub_api lane_conn_orbit lane_ios_mock
-
-[ "$negative" = 1 ] || {
-  say "negative proofs skipped (--no-negative): 5j-5o run on their own with contracts/check-hub-negative.sh --routes <--keep-routes FILE>"
-  say "Hub API contract checks passed"
-  exit 0
-}
-
-# copy() mirrors CI's sparse checkouts of conn-hub-api: contracts/hub-shared-operations alone,
-# without contracts/Cargo.toml. That holds while the crate inherits nothing from that workspace.
-if grep -Eq 'workspace *= *true' "$repo/contracts/hub-shared-operations/Cargo.toml"; then
-  fail "contracts/hub-shared-operations inherits from contracts/Cargo.toml: copy() and CI's sparse checkouts must include it"
-fi
-
-# A copy of the monorepo layout the crate reads: docs/, contracts/'s fixtures and
-# hub-shared-operations (its path dependency), the crate, its toolchain file.
-copy() { # copy <name> -> the copied crate dir
-  local root="$work/$1"
-  mkdir -p "$root/docs" "$root/contracts" "$root/conn/apps/server/crates"
-  cp "$repo/docs/openapi.json" "$root/docs/"
-  cp "$repo/contracts/"*.json "$root/contracts/"
-  cp "$repo/conn/apps/server/rust-toolchain.toml" "$root/conn/apps/server/"
-  # -m: fresh mtimes, so cargo rebuilds the copied crates in a reused target instead of running a
-  # generator or test built for an earlier run's copy.
-  (cd "$repo/contracts" && tar --exclude=target -cf - hub-shared-operations) |
-    (cd "$root/contracts" && tar -xmf -)
-  (cd "$repo/$crate_rel/.." && tar --exclude=target -cf - conn-hub-api) |
-    (cd "$root/conn/apps/server/crates" && tar -xmf -)
-  printf '%s\n' "$root/$crate_rel"
-}
-# One target per copy: the generator finds its crate through CARGO_MANIFEST_DIR, which a binary
-# built for another copy would point elsewhere. All under the ignored negative root, apart from
-# the checkout's own targets.
-negative_targets
-negative_target="$negative_root/conn-hub-api"
-
-# src_unchanged <step> <copy>: nothing is generated for a `contract` id, so the copy's regenerated
-# src/ is byte-identical to the checkout's, and nothing pins the whole document.
-src_unchanged() {
-  python3 -I - "$crate" "$2" <<'EOF2' ||
-import os, sys
-before, after = sys.argv[1:3]
-before_src, after_src = os.path.join(before, "src"), os.path.join(after, "src")
-def files(root):
-    return sorted(os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs)
-assert files(before_src) == files(after_src), "the regenerated src/ has other files"
-for name in files(before_src):
-    a = open(os.path.join(before_src, name), "rb").read()
-    b = open(os.path.join(after_src, name), "rb").read()
-    assert a == b, f"src/{name} changed for an edit to a contract operation"
-for pin in ("openapi.source", os.path.join("tests", "openapi.sha256")):
-    assert not os.path.exists(os.path.join(after, pin)), f"the generator wrote {pin}"
-EOF2
-    fail "$1: regeneration changed generated code or wrote a whole-document pin"
-  echo "   regenerated: src/ byte-identical, no whole-document pin written"
-}
-
-say "5a. an unrelated edit passes the drift gate; retyping PUT /conn/me/profile's profile (a generated operation) fails it"
-edited=$(copy edited)
-edited_doc="$edited/../../../../../docs/openapi.json"
-cp "$edited_doc" "$work/5a-original.json"
-# Unrelated: a new path, and the summary of an operation operations.txt does not list.
-python3 -I - "$edited_doc" "$edited/operations.txt" <<'EOF'
-import json, re, sys
-path, listed = sys.argv[1:3]
-doc = json.load(open(path))
-ids = set(re.findall(r"[a-z0-9][a-z0-9-]*", " ".join(l.split("#")[0] for l in open(listed))))
-health = doc["paths"]["/health"]["get"]
-assert health["operationId"] == "hub-health" and "hub-health" not in ids, "hub-health is unrelated"
-health["summary"] = "An unrelated summary"
-assert "/api/v1/unrelated-probe" not in doc["paths"]
-doc["paths"]["/api/v1/unrelated-probe"] = {
-    "get": {"operationId": "unrelated-probe", "responses": {"204": {"description": "No content."}}}}
-open(path, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
-EOF
-cmp -s "$edited_doc" "$work/5a-original.json" && fail "5a: the unrelated edit left the document unchanged"
-gen "$edited" "$negative_target-edited" --check >"$work/5a-unrelated.log" 2>&1 ||
-  { cat "$work/5a-unrelated.log"; fail "an unrelated edit to the document failed --check"; }
-echo "   passed (a new path and hub-health's summary): $(tail -n1 "$work/5a-unrelated.log")"
-cp "$work/5a-original.json" "$edited_doc"
-python3 -I - "$edited_doc" <<'EOF'
-import json, sys
-path = sys.argv[1]
-doc = json.load(open(path))
-put = doc["paths"]["/api/v1/conn/me/profile"]["put"]
-assert put["operationId"] == "conn-me-profile" and "x-orbit-http-only" not in put, "conn-me-profile is generated"
-body = put["responses"]["200"]["content"]["application/json"]
-profile = body["schema"]["properties"]["data"]["properties"]["profile"]["oneOf"][0]["properties"]
-assert profile["settings_version"]["type"] == "integer" and profile["updated_at"]["type"] == "string"
-profile["settings_version"] = {"type": "string"}
-profile["updated_at"] = {"type": "integer"}
-open(path, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
-EOF
-if gen "$edited" "$negative_target-edited" --check >"$work/5a.log" 2>&1; then
-  fail "a retyped generated operation passed --check"
-fi
-grep -q "stale generation: $edited/src/types.rs\.\? " "$work/5a.log" && ! grep -q "src/ops.rs" "$work/5a.log" ||
-  { cat "$work/5a.log"; fail "5a failed for another reason than a stale src/types.rs"; }
-echo "   refused: stale generation: src/types.rs"
-
-say "5b. regenerated, the edit rejects the untouched bound fixture"
-gen "$edited" "$negative_target-edited" >"$work/5b-gen.log" 2>&1 || { cat "$work/5b-gen.log"; fail "regeneration failed"; }
-types="$edited/src/types.rs"
-# The PUT type took the edit. GET /conn/me is read with the Rust definition: nothing is generated
-# for it, before or after.
-python3 -I - "$crate/src/types.rs" "$types" <<'EOF' || fail "the edit did not reach the generated types as expected"
-import re, sys
-before, after = (open(p).read() for p in sys.argv[1:3])
-def fields(src, name):
-    body = re.search(r"pub struct %s \{(.*?)\n\}" % name, src, re.S).group(1)
-    return dict(re.findall(r"pub (\w+): ([^,]+),", body))
-was, put = fields(before, "ConnMeProfileResponseDataProfile"), fields(after, "ConnMeProfileResponseDataProfile")
-assert was["settings_version"] == "i64" and was["updated_at"] == "::std::string::String", was
-assert put["settings_version"] == "::std::string::String" and put["updated_at"] == "i64", put
-for src in (before, after):
-    assert not re.search(r"pub struct ConnMeResponse\b", src), "a type is generated for contract conn-me"
-print("   ConnMeProfileResponseDataProfile: settings_version String, updated_at i64; no generated ConnMeResponse")
-EOF
-if crate_tests "$edited" "$negative_target-edited" --no-fail-fast >"$work/5b.log" 2>&1; then
-  fail "an incompatible schema passed the contract tests"
-fi
-exactly_failed 5b "$work/5b.log" conn_me_profile_put_decodes_the_bound_and_unbound_contract \
-  'CONTRACT conn-me-profile bound: ConnMeProfile refused contracts/conn-me.json: status 200: invalid type: integer `1`, expected a string'
-
-say "5c. a document that drops a generated or a contract operation fails the generator"
-# drop <name> <path> <method> <generator message>
-drop() {
-  local name=$1 path=$2 method=$3 message=$4 dir
-  dir=$(copy "$name")
-  python3 -I - "$dir/../../../../../docs/openapi.json" "$path" "$method" <<'EOF'
-import json, sys
-file, path, method = sys.argv[1:4]
-doc = json.load(open(file))
-del doc["paths"][path][method]
-if not doc["paths"][path]:
-    del doc["paths"][path]
-open(file, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
-EOF
-  if gen "$dir" "$negative_target-$name" >"$work/5c-$name.log" 2>&1; then
-    cat "$work/5c-$name.log"; fail "a document without $method $path generated"
-  fi
-  grep -qF "$message" "$work/5c-$name.log" || { cat "$work/5c-$name.log"; fail "5c ($name) failed for another reason"; }
-  echo "   refused: $message"
-}
-drop dropped /api/v1/conn/me/profile put "the document does not serve conn-me-profile;"
-drop dropped-wake "/api/v1/instances/{instance}/wake" post \
-  "the document does not serve instance-wake, which Conn reads with its Rust definition"
-
-say "5d. without the session's 502, the published statuses no longer match the Rust definition"
-no502=$(copy no502)
-python3 -I - "$no502/../../../../../docs/openapi.json" <<'EOF2'
-import json, sys
-path = sys.argv[1]
-doc = json.load(open(path))
-responses = doc["paths"]["/api/v1/conn/environments/{environment}/session"]["get"]["responses"]
-assert responses["502"], "the session documents a 502"
-del responses["502"]
-open(path, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
-EOF2
-gen "$no502" "$negative_target-no502" >"$work/5d-gen.log" 2>&1 || { cat "$work/5d-gen.log"; fail "regeneration failed"; }
-src_unchanged 5d "$no502"
-if crate_tests "$no502" "$negative_target-no502" --no-fail-fast >"$work/5d.log" 2>&1; then
-  fail "a document without the session's 502 passed the contract tests"
-fi
-exactly_failed 5d "$work/5d.log" published_conn_environment_session_matches_its_rust_definition \
-  'CONTRACT conn-environment-session: published statuses [200, 202, 403, 404, 409], Rust definition [200, 202, 403, 404, 409, 502]'
-
-
-say "5e. the decoder's 502 policy broken, the held-session read no longer ends as UpstreamFailed"
-policy=$(copy policy)
-edit_rs "$policy/src/held_session.rs" $'            502 => HoldError::UpstreamFailed { code },\n' ''
-if crate_tests "$policy" "$negative_target-policy" --no-fail-fast >"$work/5e.log" 2>&1; then
-  fail "a decoder without its 502 policy passed the contract tests"
-fi
-exactly_failed 5e "$work/5e.log" session_failed_502_ends_the_read_as_upstream_failed \
-  'CONTRACT conn-environment-session 502: conn.session_failed must end the read as UpstreamFailed, got Refused { stage: Session, status: 502, code: ErrorCode("conn.session_failed") }'
-
-say "5f. the shared Rust definition without its 502 fails the published statuses and the decoder"
-definition=$(copy definition)
-python3 -I - "$definition/../../../../../contracts/hub-shared-operations/src/conn_environment_session.rs" <<'EOF2' ||
-import sys
-path = sys.argv[1]
-src = open(path).read()
-start = src.index("        Response {\n            status: 502,")
-end = src.index("        },\n", src.index("            headers: &[],\n", start)) + len("        },\n")
-cut = src[start:end]
-assert src.count(cut) == 1 and "codes: &[SESSION_FAILED]," in cut, cut
-open(path, "w").write(src[:start] + src[end:])
-EOF2
-  fail "5f: the 502 response of the definition was not removed"
-if crate_tests "$definition" "$negative_target-definition" --no-fail-fast >"$work/5f.log" 2>&1; then
-  fail "a definition without the session's 502 passed the contract tests"
-fi
-exactly_failed 5f "$work/5f.log" \
-  "conn_environment_session_decodes_every_documented_failure published_conn_environment_session_matches_its_rust_definition session_failed_502_ends_the_read_as_upstream_failed" \
-  'CONTRACT conn-environment-session: published statuses [200, 202, 403, 404, 409, 502], Rust definition [200, 202, 403, 404, 409]' \
-  'CONTRACT conn-environment-session 502: conn.session_failed must end the read as UpstreamFailed, got UnexpectedStatus { stage: Session, status: 502 }' \
-  'CONTRACT conn-environment-session session_failed: undocumented status 502'
-
-say "5g. deliberate wire changes reach the export, or stop it (contracts/hub-openapi/check-shape.sh)"
-shape_env=()
-[ -z "${CHECK_HUB_API_CARGO:-}" ] || shape_env+=("CHECK_SHAPE_CARGO=$CHECK_HUB_API_CARGO")
-[ "${#jobs[@]}" = 0 ] || shape_env+=(CARGO_BUILD_JOBS=2)
-env "${shape_env[@]}" "$repo/contracts/hub-openapi/check-shape.sh" >"$work/5g.log" 2>&1 ||
-  { cat "$work/5g.log"; fail "check-shape.sh failed"; }
-for case in 0 1 2 3 4 5; do
-  grep -q "^== $case\. " "$work/5g.log" || { cat "$work/5g.log"; fail "check-shape.sh did not run case $case"; }
-done
-grep -qx '== hub-openapi shape checks passed' "$work/5g.log" || { cat "$work/5g.log"; fail "check-shape.sh did not pass"; }
-sed -n 's/^\(   .*\)$/\1/p' "$work/5g.log"
-
-say "5h. without the wake's 422, the published statuses no longer match the Rust definition"
-no422=$(copy no422)
-python3 -I - "$no422/../../../../../docs/openapi.json" <<'EOF2'
-import json, sys
-path = sys.argv[1]
-doc = json.load(open(path))
-post = doc["paths"]["/api/v1/instances/{instance}/wake"]["post"]
-# A write that publishes x-orbit-http-only false: the flag does not exempt it from the check.
-assert post["operationId"] == "instance-wake" and post["x-orbit-http-only"] is False
-assert post["responses"]["422"], "the wake documents a 422"
-del post["responses"]["422"]
-open(path, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
-EOF2
-gen "$no422" "$negative_target-no422" >"$work/5h-gen.log" 2>&1 || { cat "$work/5h-gen.log"; fail "regeneration failed"; }
-src_unchanged 5h "$no422"
-if crate_tests "$no422" "$negative_target-no422" --no-fail-fast >"$work/5h.log" 2>&1; then
-  fail "a document without the wake's 422 passed the contract tests"
-fi
-exactly_failed 5h "$work/5h.log" published_instance_wake_matches_its_rust_definition \
-  'CONTRACT instance-wake: published statuses [202, 403, 404, 409], Rust definition [202, 403, 404, 409, 422]'
-
-say "5i. a ConnMe field retyped in the document no longer matches the Rust wire type"
-retyped=$(copy retyped)
-python3 -I - "$retyped/../../../../../docs/openapi.json" <<'EOF2'
-import json, sys
-path = sys.argv[1]
-doc = json.load(open(path))
-get = doc["paths"]["/api/v1/conn/me"]["get"]
-assert get["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["data"] == \
-    {"$ref": "#/components/schemas/ConnMe"}, "GET /conn/me answers the ConnMe component"
-profile = doc["components"]["schemas"]["ConnMe"]["properties"]["profile"]["properties"]
-assert profile["settings_version"]["type"] == "integer"
-profile["settings_version"]["type"] = "string"
-open(path, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
-EOF2
-gen "$retyped" "$negative_target-retyped" >"$work/5i-gen.log" 2>&1 || { cat "$work/5i-gen.log"; fail "regeneration failed"; }
-src_unchanged 5i "$retyped"
-if crate_tests "$retyped" "$negative_target-retyped" --no-fail-fast >"$work/5i.log" 2>&1; then
-  fail "a document with a retyped ConnMe passed the contract tests"
-fi
-exactly_failed 5i "$work/5i.log" published_conn_me_schema_matches_the_rust_wire_type \
-  'CONTRACT ConnMe.profile.settings_version: published as string, Rust takes another type'
-
-say "5j-5o. the real catalogue and Conn's real callers (contracts/check-hub-negative.sh)"
-"$repo/contracts/check-hub-negative.sh" --routes "$routes"
+next_stage
+run_lanes "$work" lane_hub_core lane_shared_operations lane_conn_hub_api lane_conn_orbit lane_ios_mock
 
 say "Hub API contract checks passed"

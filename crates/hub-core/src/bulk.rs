@@ -810,13 +810,27 @@ async fn open(state: &AppState) -> anyhow::Result<impl Future<Output = String> +
     })
 }
 
-/// Adds the Hub's public key to the orders that configure a node, which pins it.
+/// Adds what a node keeps of its Hub to the orders that configure `node`: the Hub's public key, which it pins, and the
+/// Hub's HTTP origin, when one is configured and the node's agent takes it ([`orbit_proto::HUB_URL_CAPABILITY`]).
 ///
 /// # Errors
 /// The key cannot be read.
-pub async fn configure_order(kind: &str, params: &mut Value) -> Result<(), JobError> {
+pub async fn configure_order(
+    state: &AppState,
+    node: &str,
+    kind: &str,
+    params: &mut Value,
+) -> Result<(), JobError> {
     if matches!(kind, action::NODE_CONVERGE | action::ROLE_ADD) && params.is_object() {
         params[HUB_KEY_PARAM] = json!(db::hub_key::public_key().await.map_err(db_err)?);
+        if let Some(url) = state.hub_url.as_deref()
+            && state
+                .node_states
+                .known_roles(node)
+                .supports(orbit_proto::HUB_URL_CAPABILITY)
+        {
+            params[orbit_proto::hub_url::PARAM] = json!(url);
+        }
     }
     Ok(())
 }

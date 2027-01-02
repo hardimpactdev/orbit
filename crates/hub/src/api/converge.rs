@@ -22,6 +22,7 @@ use super::{
 };
 use crate::{
     AppState, db,
+    locks::{Key, ResourceKind},
     operations::{
         self,
         converge::{DeferredAgentPin, Target},
@@ -64,7 +65,10 @@ fn validate_scope(node: &db::Node, scope: Option<&[String]>, single: bool) -> Ap
     if single
         && node.platform == "macos"
         && node.agent
-        && scope.map_or(node.settings.configures_mac_host(), <[String]>::is_empty)
+        && scope.map_or(
+            node.settings.configures_mac_host() || node.settings.remote_control_terminal.is_some(),
+            <[String]>::is_empty,
+        )
     {
         return Ok(());
     }
@@ -141,7 +145,7 @@ pub(crate) struct Admitted {
     pub operation: db::Operation,
     targets: Vec<Target>,
     full: bool,
-    deferred_agent_pin: Option<DeferredAgentPin>,
+    deferred_agent_pin: Option<Box<DeferredAgentPin>>,
 }
 
 impl Admitted {
@@ -152,7 +156,7 @@ impl Admitted {
                 s,
                 self.targets,
                 self.full,
-                self.deferred_agent_pin,
+                self.deferred_agent_pin.map(|pin| *pin),
                 origin,
             )
         });
@@ -194,11 +198,22 @@ pub(crate) async fn admit_fleet(
         if admitted.operation.status == db::Status::Running {
             let now = chrono::Utc::now();
             for tool in repin {
+                let Some(node) = db::get_node(&tool.node).await? else {
+                    continue;
+                };
+                let Some(platform) = orbit_hub_core::release_assets::Platform::for_node(&node)
+                    .filter(|p| p.is_linux())
+                else {
+                    continue;
+                };
+                let Some(release) = pin.release_for(platform) else {
+                    continue;
+                };
                 db::tools::set_intent(
                     tool.id,
                     Some(&pin.sha),
                     tool.apt_repository_id,
-                    Some(&pin.release),
+                    Some(release),
                     &tool.status,
                     now,
                 )
@@ -213,7 +228,7 @@ pub(crate) async fn admit_fleet(
                 .update()
                 .await?;
             admitted.operation.input["deferred_agent_pin"] = json!(pin);
-            admitted.deferred_agent_pin = Some(pin);
+            admitted.deferred_agent_pin = Some(Box::new(pin));
         }
     }
     Ok(admitted)
@@ -278,7 +293,7 @@ async fn admit_operation(
         operation,
         targets,
         full,
-        deferred_agent_pin,
+        deferred_agent_pin: deferred_agent_pin.map(Box::new),
     })
 }
 
@@ -286,7 +301,7 @@ async fn admit_operation(
 const MAC_BUSY_RETRY: std::time::Duration =
     std::time::Duration::from_millis(if cfg!(test) { 50 } else { 5_000 });
 
-/// Starts one converge of the managed Mac `name` when it has yet to pin the Hub's key, or its host settings or its device
+/// Starts one converge of the managed Mac `name` when it has yet to keep the Hub's key or origin, or its host settings or its device
 /// Tools are not in place ([`crate::converge::mac_pending`]). While another Operation holds the Mac it waits and looks
 /// again, so a switch that moves during a converge gets the next one. It ends once a converge started, nothing is pending,
 /// or the Mac is away: its return starts this again. A failed converge is not repeated here.
@@ -329,10 +344,14 @@ async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
     let known = state.node_states.known_roles(name);
     let agent = state.presence.online_agent(name);
     let hub_key = db::hub_key::public_key().await?;
-    // The key and the settings never wait for a Tool. The Tools wait for another caller's open write, whose outcome
+    let hub = crate::converge::HubFacts {
+        key: &hub_key,
+        url: state.hub_url.as_deref(),
+    };
+    // What it keeps of the Hub and the settings never wait for a Tool. The Tools wait for another caller's open write, whose outcome
     // decides what is missing.
     let devices = state.nats_keys.devices_order(&node);
-    if !crate::converge::hub_key_pending(&hub_key, agent.as_ref(), &known)
+    if !hub.pending(agent.as_ref(), &known)
         && !crate::converge::mac_screen_pending(&node, report.as_ref())
         && !crate::converge::mac_devices_pending(devices.as_ref(), report.as_ref(), &known)
     {
@@ -348,7 +367,7 @@ async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
         }
         if !crate::converge::mac_pending(
             &node,
-            &hub_key,
+            hub,
             devices.as_ref(),
             &records,
             report.as_ref(),
@@ -358,7 +377,7 @@ async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
             return Ok(());
         }
     }
-    // A Mac nobody configured takes host work only: the Hub's key, and the provider CLIs it runs.
+    // A Mac nobody configured takes host work only: the Hub's key and origin, and the provider CLIs it runs.
     let scope = (!node.settings.configures_mac_host()).then_some(&[][..]);
     super::transaction(async || admit_node(state, name, scope, false).await)
         .await?
@@ -366,7 +385,7 @@ async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Has Macs pin the Hub's key, and applies the settings they missed while the Hub was down and a new release's device Tool
+/// Has Macs keep the Hub's key and origin, and applies the settings they missed while the Hub was down and a new release's device Tool
 /// pins. Call it once the
 /// interrupted Operations resumed, so none runs twice.
 pub(crate) async fn reconcile_macs(state: &AppState) -> db::Result<()> {
@@ -376,6 +395,39 @@ pub(crate) async fn reconcile_macs(state: &AppState) -> db::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Has `node`, or every node, hold its current Remote Control Terminal order
+/// ([`operations::converge::converge_terminal`]). A node that is away or cannot run Terminal is left alone: its return and
+/// each of its reports start this again.
+pub(crate) fn reconcile_terminals(state: AppState, node: Option<String>) {
+    const CAPABILITY: &str = orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY;
+    let able = state.node_states.nodes_supporting(CAPABILITY);
+    for name in able {
+        if node.as_ref().is_some_and(|node| *node != name) || !state.presence.is_online(&name) {
+            continue;
+        }
+        // At most one check waits for the send under way. It reads the records in its turn, so it stands for this one too.
+        let Ok(waiting) = state
+            .locks
+            .try_claim([Key::new(ResourceKind::TerminalCheck, &name)])
+        else {
+            continue;
+        };
+        let state = state.clone();
+        laravel::task::spawn(async move {
+            let sent = async {
+                let turn = operations::converge::terminal_turn(&state, &name).await?;
+                drop(waiting);
+                let order = uuid::Uuid::new_v4().to_string();
+                operations::converge::converge_terminal(&state, &name, false, order, turn).await
+            };
+            if let Err(error) = sent.await {
+                // The code alone: the text is the agent's own.
+                tracing::warn!(node = %name, code = error.code(), "Remote Control Terminal order failed");
+            }
+        });
+    }
 }
 
 fn start(state: &AppState, admitted: Admitted) -> Response {
@@ -399,12 +451,15 @@ async fn admit_provider_template(
     let record = db::get_node(node)
         .await?
         .ok_or_else(|| ApiError::not_found("Node not found."))?;
-    let approved = db::provider_approval::load().await?.clis.ok_or_else(|| {
-        ApiError::conflict(
-            "node.busy",
-            "The Hub is still reading which provider CLIs the fleet runs. Ask again shortly.",
-        )
-    })?;
+    let approved = db::provider_approval::load()
+        .await?
+        .mac_clis()
+        .ok_or_else(|| {
+            ApiError::conflict(
+                "node.busy",
+                "The Hub is still reading which provider CLIs the fleet runs. Ask again shortly.",
+            )
+        })?;
     if let Some(open) = db::sql(
         "SELECT id FROM operations
          WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND kind = 'node.converge' AND status IN ('queued', 'running')
@@ -567,6 +622,7 @@ mod tests {
 
     use crate::api::tests::{TestState, call, finished, state};
     use crate::db;
+    use crate::locks::{Key, ResourceKind};
 
     /// A node with `roles` at the given statuses.
     /// A second node's row of `role`, even a `failed` one, is refused by the database itself.
@@ -641,7 +697,10 @@ mod tests {
                 vm_observations: Default::default(),
                 devices: None,
                 device_settings: None,
+                remote_control_terminal: None,
+                remote_control_terminal_digest: None,
                 vm_templates: Vec::new(),
+                database_sizes: None,
                 running_vm_templates: Vec::new(),
                 vm_template_clis: None,
                 lan_addresses: Vec::new(),
@@ -660,6 +719,7 @@ mod tests {
                 tool_names: BTreeMap::new(),
                 tool_updates: BTreeMap::new(),
                 tool_updates_checked_at: None,
+                packages: Default::default(),
                 settings: "s".into(),
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
                 pki: crate::pki::reported(name).await,
@@ -680,6 +740,9 @@ mod tests {
                     revoking: false,
                     ssh_ports: None,
                     boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
+                    access: None,
+                    switch: None,
+                    retirement: None,
                     wireguard_listen_port: None,
                     applied: None,
                 }),
@@ -2019,7 +2082,7 @@ mod tests {
         assert!(orders[3].params.get("host_identity").is_none());
         assert_eq!(
             orders[3].params["provider_clis"],
-            json!(orbit_proto::provider_cli::ApprovedSet::core())
+            json!(orbit_proto::provider_cli::ApprovedSet::core().without_linux_arm64())
         );
     }
 
@@ -2658,6 +2721,150 @@ mod tests {
         let orders = settled_orders(&state, "mini", 1).await;
         assert!(orders[0].params["hub_public_key"].is_string());
         assert!(orders[0].params.get("settings").is_none(), "{orders:?}");
+    }
+
+    const HUB_URL: &str = "https://hub.example.com:8443";
+
+    fn with_hub_url() -> Application {
+        crate::app::testing_with(|state| {
+            let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"roles": {}})));
+            state.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+            state.hub_url = Some(HUB_URL.into());
+        })
+    }
+
+    /// `node` is online with the capabilities of this release's agents, and `more`. It holds the Hub's key, and `url` as the
+    /// Hub's origin.
+    async fn keeps_of_the_hub(state: &TestState, node: &str, more: &[&str], url: Option<&str>) {
+        let agent = state.bus.agent().unwrap();
+        let mut facts = crate::presence::test_agent_state(agent.seal_key(node));
+        facts.hub_public_key = Some(db::hub_key::public_key().await.unwrap());
+        facts.hub_url = url.map(str::to_owned);
+        state.presence.test_put_agent(node, facts, Utc::now());
+        let capabilities = orbit_proto::CAPABILITIES.iter().chain(more);
+        state.node_states.record_known_roles(
+            node,
+            orbit_proto::state::KnownRoles {
+                capabilities: capabilities.map(|&c| c.to_owned()).collect(),
+                ..Default::default()
+            },
+        );
+    }
+
+    /// An installed Linux node learns the origin at its next converge, over the connection it has, once its agent takes it.
+    /// This release's agents take none and get no order for it. One that reports it gets no other order.
+    #[laravel::test(app = with_hub_url)]
+    async fn an_installed_node_gets_the_hub_url_once_its_agent_takes_it(app: Application) {
+        const ABLE: &[&str] = &[orbit_proto::HUB_URL_CAPABILITY];
+        let state = state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        node("prod1", &[]).await;
+        db::record_seal_key("prod1", &agent.seal_key("prod1"))
+            .await
+            .unwrap();
+        report(&state, "prod1", &[]).await;
+        // Its firewall reports no snapshot, which is work of its own for an agent that takes one.
+        let settled = orbit_proto::state::KnownRoles::default();
+        let converge = async || {
+            let (status, body) = post(&state, "/api/v1/nodes/prod1/converge", None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+            agent.runs()
+        };
+        let able = |capabilities: &[&str]| {
+            let known = orbit_proto::state::KnownRoles {
+                capabilities: capabilities.iter().map(|&c| c.to_owned()).collect(),
+                ..settled.clone()
+            };
+            state.node_states.record_known_roles("prod1", known);
+        };
+
+        keeps_of_the_hub(&state, "prod1", &[], None).await;
+        able(&[orbit_proto::HUB_KEY_PIN_CAPABILITY]);
+        assert!(converge().await.is_empty(), "its agent takes no origin");
+
+        able(ABLE);
+        let runs = converge().await;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].kind, orbit_proto::action::NODE_CONVERGE);
+        assert_eq!(runs[0].params["roles"], json!([]));
+        assert_eq!(runs[0].params["hub_url"], HUB_URL);
+        assert_eq!(converge().await.len(), 2, "it has yet to report it");
+
+        keeps_of_the_hub(&state, "prod1", ABLE, Some(HUB_URL)).await;
+        able(ABLE);
+        assert_eq!(converge().await.len(), 2, "the node keeps the origin");
+
+        // Another origin than the configured one, from before the Hub moved, is replaced.
+        keeps_of_the_hub(&state, "prod1", ABLE, Some("https://former.example.com")).await;
+        able(ABLE);
+        assert_eq!(converge().await[2].params["hub_url"], HUB_URL);
+    }
+
+    /// Every order that configures an agent of this release goes without the origin, also a full one.
+    #[laravel::test(app = with_hub_url)]
+    async fn a_node_that_takes_no_hub_url_is_configured_without_it(app: Application) {
+        let state = state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        node("prod1", &[("database", "active")]).await;
+        db::record_seal_key("prod1", &agent.seal_key("prod1"))
+            .await
+            .unwrap();
+        report(&state, "prod1", &[("database", true)]).await;
+        keeps_of_the_hub(&state, "prod1", &[], None).await;
+        let body = json!({"full": true});
+        let (status, body) = post(&state, "/api/v1/nodes/prod1/converge", Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        let runs = agent.runs();
+        let order = runs
+            .iter()
+            .find(|run| run.kind == orbit_proto::action::NODE_CONVERGE)
+            .unwrap();
+        assert!(order.params["hub_public_key"].is_string());
+        assert!(order.params.get("hub_url").is_none());
+    }
+
+    /// `reconcile_mac` brings a Mac the origin in one order. A Mac whose agent takes none is asked for nothing, and one that
+    /// reports the origin starts no other converge.
+    #[laravel::test(app = with_hub_url)]
+    async fn a_mac_gets_the_hub_url_in_one_order_once_its_agent_takes_it(app: Application) {
+        const ABLE: &[&str] = &[orbit_proto::HUB_URL_CAPABILITY];
+        let state = state(&app).await;
+        for (name, ip) in [("mini", "10.44.0.9"), ("studio", "10.44.0.10")] {
+            managed_mac(&state, name, ip).await;
+        }
+        keeps_of_the_hub(&state, "mini", ABLE, None).await;
+        keeps_of_the_hub(&state, "studio", &[], None).await;
+
+        super::reconcile_macs(&state).await.unwrap();
+        let orders = settled_orders(&state, "mini", 1).await;
+        assert_eq!(orders[0].kind, orbit_proto::action::NODE_CONVERGE);
+        assert_eq!(orders[0].params["hub_url"], HUB_URL);
+        assert_eq!(orders[0].params["roles"], json!([]));
+        assert!(orders[0].params.get("settings").is_none(), "{orders:?}");
+        super::converge_pending_mac(&state, "studio").await.unwrap();
+        settled_orders(&state, "studio", 0).await;
+
+        keeps_of_the_hub(&state, "mini", ABLE, Some(HUB_URL)).await;
+        super::reconcile_macs(&state).await.unwrap();
+        super::converge_pending_mac(&state, "mini").await.unwrap();
+        settled_orders(&state, "mini", 1).await;
+        settled_orders(&state, "studio", 0).await;
+    }
+
+    /// Without a configured origin nobody is asked to keep one, and nothing else is told in its place.
+    #[laravel::test(app = with_converge_agent)]
+    async fn a_hub_without_an_origin_sends_none(app: Application) {
+        const ABLE: &[&str] = &[orbit_proto::HUB_URL_CAPABILITY];
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        keeps_of_the_hub(&state, "mini", ABLE, None).await;
+        super::converge_pending_mac(&state, "mini").await.unwrap();
+        settled_orders(&state, "mini", 0).await;
     }
 
     #[laravel::test(app = with_converge_agent)]
@@ -3347,6 +3554,456 @@ mod tests {
                 .as_str()
                 .is_some_and(|e| e.contains("node is offline")),
             "{done}"
+        );
+    }
+
+    /// A Hub whose nodes apply each Terminal order and report it back. `bare` lacks Rex, `broken` cannot run it, `dead`
+    /// refuses the order, and `stuck` cannot end a peer's connections.
+    fn with_terminal_agent() -> Application {
+        crate::app::testing_with(|state| {
+            let agent = crate::bus::fake::Agent::new_with_node(|node, kind, params| {
+                use orbit_proto::{ActionError, action};
+                match kind {
+                    action::REMOTE_CONTROL_TERMINAL_CONVERGE if node != "dead" => {
+                        let order: TerminalOrder = serde_json::from_value(params.clone()).unwrap();
+                        assert_eq!(order.validate(), Ok(()));
+                        let status = match node {
+                            _ if !order.enabled => "off",
+                            "bare" => "not_installed",
+                            "broken" => "failed",
+                            _ => "ready",
+                        };
+                        let mut state = terminal_report(node, status, Some(&order.digest()));
+                        // The Mac's screen is set up as it wants it, as every report of it says.
+                        state["role_settings"] = json!(screen_on().digest());
+                        Ok(json!({"state": state}))
+                    }
+                    action::REMOTE_CONTROL_DROP_PEER if node != "stuck" => {
+                        Ok(json!({"dropped": 0}))
+                    }
+                    action::REMOTE_CONTROL_TERMINAL_CONVERGE | action::REMOTE_CONTROL_DROP_PEER => {
+                        Err(ActionError::coded("terminal.failed", "the node refused it"))
+                    }
+                    _ => Ok(json!({"roles": {}})),
+                }
+            });
+            state.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    fn screen_on() -> orbit_proto::RoleSettings {
+        orbit_proto::RoleSettings {
+            remote_control: Some(true),
+            ..Default::default()
+        }
+    }
+
+    type TerminalOrder = orbit_proto::remote_control::RemoteControlTerminalOrder;
+
+    fn terminal_report(node: &str, status: &str, digest: Option<&str>) -> Value {
+        json!({
+            "node": node, "observed_at": Utc::now(), "roles": {}, "tools": {}, "settings": "",
+            "reboot_required": false, "remote_control_terminal": status,
+            "remote_control_terminal_digest": digest,
+        })
+    }
+
+    /// `name`'s last report reaches the Hub, and what it starts ends.
+    async fn terminal_reports(state: &TestState, name: &str, status: &str, digest: Option<&str>) {
+        let report = serde_json::from_value(terminal_report(name, status, digest)).unwrap();
+        crate::presence::test_report(state, report, Utc::now())
+            .await
+            .unwrap();
+        terminal_settled(state).await;
+    }
+
+    /// Waits until no Terminal check is under way or waits: from its trigger to its receipt each holds one of the two.
+    async fn terminal_settled(state: &TestState) {
+        let busy = |name: &str| {
+            [ResourceKind::TerminalCheck, ResourceKind::TerminalSend]
+                .into_iter()
+                .any(|kind| state.locks.held(&Key::new(kind, name)))
+        };
+        let nodes = db::list_nodes(None, 100).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while nodes.iter().any(|node| busy(&node.name)) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the Terminal checks end");
+    }
+
+    /// An enrolled, online node whose agent can run Terminal, with `nick` as its login user.
+    async fn terminal_node(state: &TestState, name: &str, ip: &str, platform: &str) {
+        let agent = state.bus.agent().unwrap();
+        node(name, &[]).await;
+        db::node_settings::set_platform(name, platform)
+            .await
+            .unwrap();
+        db::access::set_address(name, Some(ip)).await.unwrap();
+        db::node_settings::set_login_user(name, Some("nick"))
+            .await
+            .unwrap();
+        db::set_nats_key(name, &format!("U{}", name.to_uppercase()))
+            .await
+            .unwrap();
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+        crate::presence::test_heartbeat(name, Utc::now())
+            .await
+            .unwrap();
+        terminal_capable(state, name);
+    }
+
+    fn terminal_capable(state: &TestState, name: &str) {
+        let capability = orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY;
+        let known = orbit_proto::state::KnownRoles {
+            capabilities: vec![capability.into()],
+            ..Default::default()
+        };
+        state.node_states.record_known_roles(name, known);
+    }
+
+    async fn operator(name: &str, ip: &str) {
+        db::access::insert_operator_node(name, ip, "ios", Utc::now())
+            .await
+            .unwrap();
+    }
+
+    /// The Terminal orders of the nodes from the `seen`th run on, by node, once every check ended.
+    async fn terminal_orders(state: &TestState, seen: &mut usize) -> Vec<(String, Value)> {
+        terminal_settled(state).await;
+        let runs = state.bus.agent().unwrap().runs();
+        let mut orders: Vec<_> = runs[*seen..]
+            .iter()
+            .filter(|run| run.kind == orbit_proto::action::REMOTE_CONTROL_TERMINAL_CONVERGE)
+            .map(|run| (run.node.clone(), run.params.clone()))
+            .collect();
+        *seen = runs.len();
+        orders.sort_by(|a, b| a.0.cmp(&b.0));
+        orders
+    }
+
+    /// The order that serves `node` at `10.44.0.<ip>` as `user` to `10.44.0.<peer>` each.
+    fn terminal_on(node: &str, user: &str, ip: u8, peers: &[u8]) -> (String, Value) {
+        let address = |last: &u8| format!("10.44.0.{last}");
+        let peers: Vec<_> = peers.iter().map(address).collect();
+        let order = json!({
+            "enabled": true, "login_user": user, "listen_ip": address(&ip), "allowed_peers": peers,
+        });
+        (node.to_owned(), order)
+    }
+
+    fn terminal_off(node: &str) -> (String, Value) {
+        let order = json!({"enabled": false, "allowed_peers": []});
+        (node.to_owned(), order)
+    }
+
+    /// One request of a caller with Hub authority, which has to succeed.
+    async fn ask(state: &TestState, method: Method, path: &str, body: Option<Value>) {
+        let uri = format!("/api/v1/nodes/{path}");
+        let (status, reply) = call(state, method, &uri, body).await;
+        assert!(status.is_success(), "{path}: {status} {reply}");
+    }
+
+    async fn switch_terminal(state: &TestState, node: &str, on: bool) {
+        let settings = json!({"settings": {"remote_control_terminal": on}});
+        ask(state, Method::PATCH, node, Some(settings)).await;
+    }
+
+    #[laravel::test(app = with_terminal_agent)]
+    async fn terminal_each_trigger_sends_one_order_with_exactly_the_direct_grants(
+        app: Application,
+    ) {
+        use crate::api::tests::SERVING_NODE;
+        let state = state(&app).await;
+        crate::api::tests::record_serving().await;
+        terminal_node(&state, "beast", "10.44.0.20", "linux").await;
+        terminal_node(&state, "shark", "10.44.0.21", "linux").await;
+        operator("phone", "10.44.0.30").await;
+        operator("admin", "10.44.0.41").await;
+        db::access::add_grant("admin", SERVING_NODE, Utc::now())
+            .await
+            .unwrap();
+        let mut seen = 0;
+
+        // A node that holds no order yet gets the one that serves nobody, from its report.
+        terminal_reports(&state, "beast", "off", None).await;
+        assert_eq!(
+            terminal_orders(&state, &mut seen).await,
+            [terminal_off("beast")]
+        );
+        // Its account and its grants are no part of it.
+        ask(
+            &state,
+            Method::PATCH,
+            "beast",
+            Some(json!({"login_user": "eve"})),
+        )
+        .await;
+        ask(&state, Method::PUT, "beast/access/phone", None).await;
+        assert_eq!(terminal_orders(&state, &mut seen).await, []);
+
+        // The switch. Hub authority is no grant.
+        switch_terminal(&state, "beast", true).await;
+        let expected = [terminal_on("beast", "eve", 20, &[30])];
+        assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+        switch_terminal(&state, "shark", true).await;
+        let expected = [terminal_on("shark", "nick", 21, &[])];
+        assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+
+        // The login user.
+        ask(
+            &state,
+            Method::PATCH,
+            "beast",
+            Some(json!({"login_user": "nick"})),
+        )
+        .await;
+        let expected = [terminal_on("beast", "nick", 20, &[30])];
+        assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+
+        // A grant, one that exists already, and one to itself.
+        ask(&state, Method::PUT, "shark/access/phone", None).await;
+        ask(&state, Method::PUT, "shark/access/phone", None).await;
+        let expected = [terminal_on("shark", "nick", 21, &[30])];
+        assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+        ask(&state, Method::PUT, "beast/access/beast", None).await;
+        let expected = [terminal_on("beast", "nick", 20, &[20, 30])];
+        assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+
+        // A consumer's new address reaches every node that allowed it.
+        let readdress = Some(json!({"wireguard_ip": "10.44.0.5"}));
+        ask(&state, Method::PATCH, "phone", readdress).await;
+        let expected = [
+            terminal_on("beast", "nick", 20, &[5, 20]),
+            terminal_on("shark", "nick", 21, &[5]),
+        ];
+        assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+
+        // A removed grant.
+        ask(&state, Method::DELETE, "beast/access/beast", None).await;
+        let expected = [terminal_on("beast", "nick", 20, &[5])];
+        assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+
+        // A node that lost its order asks for it with a report without a digest. The digest it then reports is the order's.
+        let applied = |order: &(String, Value)| {
+            serde_json::from_value::<TerminalOrder>(order.1.clone())
+                .unwrap()
+                .digest()
+        };
+        terminal_reports(&state, "beast", "starting", None).await;
+        assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+        let held = state.node_states.latest("beast").unwrap();
+        let digest = applied(&expected[0]);
+        assert_eq!(held.remote_control_terminal_digest.as_ref(), Some(&digest));
+        terminal_reports(&state, "beast", "ready", Some(&digest)).await;
+        assert_eq!(terminal_orders(&state, &mut seen).await, []);
+
+        // Startup checks every node: here a grant made while the Hub was down.
+        db::access::add_grant("admin", "shark", Utc::now())
+            .await
+            .unwrap();
+        state.reconcile_terminals(None);
+        let expected = [terminal_on("shark", "nick", 21, &[5, 41])];
+        assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+
+        // A removed node goes from every allowlist.
+        let offline = Some(json!({"offline": true, "force": true}));
+        ask(&state, Method::DELETE, "phone", offline).await;
+        let expected = [
+            terminal_on("beast", "nick", 20, &[]),
+            terminal_on("shark", "nick", 21, &[41]),
+        ];
+        assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+
+        switch_terminal(&state, "shark", false).await;
+        assert_eq!(
+            terminal_orders(&state, &mut seen).await,
+            [terminal_off("shark")]
+        );
+    }
+
+    #[laravel::test(app = with_terminal_agent)]
+    async fn terminal_orders_wait_for_an_online_agent_that_can_apply_them(app: Application) {
+        let state = state(&app).await;
+        terminal_node(&state, "beast", "10.44.0.20", "linux").await;
+        let mut seen = 0;
+        let unable = orbit_proto::state::KnownRoles::default();
+        state.node_states.record_known_roles("beast", unable);
+        switch_terminal(&state, "beast", true).await;
+        terminal_reports(&state, "beast", "off", None).await;
+        assert_eq!(terminal_orders(&state, &mut seen).await, []);
+
+        terminal_capable(&state, "beast");
+        crate::presence::test_go_offline(&state, "beast", Utc::now()).await;
+        ask(&state, Method::PUT, "beast/access/beast", None).await;
+        terminal_reports(&state, "beast", "off", None).await;
+        assert_eq!(terminal_orders(&state, &mut seen).await, []);
+
+        // Its return alone is enough: the last report may have come before the connection was seen.
+        let conn = crate::presence::ConnId {
+            server_id: "nats".into(),
+            cid: 7,
+        };
+        assert!(crate::presence::test_connect(&state, "beast", conn, Utc::now()).await);
+        let expected = [terminal_on("beast", "nick", 20, &[20])];
+        assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+    }
+
+    /// Changes that come while an order is under way make one more order, with all of them.
+    #[laravel::test(app = with_terminal_agent)]
+    async fn terminal_changes_during_a_send_share_the_next_order(app: Application) {
+        let state = state(&app).await;
+        terminal_node(&state, "beast", "10.44.0.20", "linux").await;
+        switch_terminal(&state, "beast", true).await;
+        let mut seen = 0;
+        terminal_orders(&state, &mut seen).await;
+        let key = Key::new(ResourceKind::TerminalSend, "beast");
+        let under_way = state.locks.claim([key], None).await.unwrap();
+        for (name, ip) in [
+            ("a", "10.44.0.31"),
+            ("b", "10.44.0.32"),
+            ("c", "10.44.0.33"),
+        ] {
+            operator(name, ip).await;
+            ask(&state, Method::PUT, &format!("beast/access/{name}"), None).await;
+        }
+        ask(&state, Method::DELETE, "beast/access/b", None).await;
+        drop(under_way);
+        let expected = [terminal_on("beast", "nick", 20, &[31, 33])];
+        assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+    }
+
+    #[laravel::test(app = with_terminal_agent)]
+    async fn terminal_that_does_not_run_is_sent_again_by_a_converge_and_never_by_a_report(
+        app: Application,
+    ) {
+        let state = state(&app).await;
+        let mut seen = 0;
+        for (name, ip, last, platform, status) in [
+            ("bare", "10.44.0.20", 20, "linux", "not_installed"),
+            ("broken", "10.44.0.21", 21, "linux", "failed"),
+            ("mini", "10.44.0.22", 22, "macos", "ready"),
+        ] {
+            terminal_node(&state, name, ip, platform).await;
+            switch_terminal(&state, name, true).await;
+            let expected = [terminal_on(name, "nick", last, &[])];
+            assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+            let digest = state
+                .node_states
+                .latest(name)
+                .unwrap()
+                .remote_control_terminal_digest
+                .unwrap();
+            for _ in 0..3 {
+                terminal_reports(&state, name, status, Some(&digest)).await;
+            }
+            state.reconcile_terminals(None);
+            assert_eq!(terminal_orders(&state, &mut seen).await, [], "{name}");
+
+            let converge = async || {
+                let uri = format!("/api/v1/nodes/{name}/converge");
+                let (code, body) = post(&state, &uri, None).await;
+                assert_eq!(code, StatusCode::ACCEPTED, "{body}");
+                let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+                done["result"]["nodes"][name].clone()
+            };
+            let outcome = converge().await;
+            assert_eq!(outcome["remote_control_terminal"], status, "{outcome}");
+            assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+
+            // Off, there is nothing to try again.
+            switch_terminal(&state, name, false).await;
+            assert_eq!(
+                terminal_orders(&state, &mut seen).await,
+                [terminal_off(name)]
+            );
+            let outcome = converge().await;
+            assert_eq!(outcome.get("remote_control_terminal"), None, "{outcome}");
+            assert_eq!(terminal_orders(&state, &mut seen).await, []);
+        }
+    }
+
+    /// A node that refuses its order is asked again by its next report, not at once.
+    #[laravel::test(app = with_terminal_agent)]
+    async fn terminal_refused_order_waits_for_the_next_report(app: Application) {
+        let state = state(&app).await;
+        terminal_node(&state, "dead", "10.44.0.20", "linux").await;
+        let mut seen = 0;
+        switch_terminal(&state, "dead", true).await;
+        let expected = [terminal_on("dead", "nick", 20, &[])];
+        assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+        terminal_reports(&state, "dead", "off", None).await;
+        assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+    }
+
+    /// The grant is gone although the peer's connections could not be ended, so the allowlist follows it.
+    #[laravel::test(app = with_terminal_agent)]
+    async fn terminal_a_failed_revocation_still_takes_the_peer_off_the_allowlist(app: Application) {
+        let state = state(&app).await;
+        terminal_node(&state, "stuck", "10.44.0.20", "linux").await;
+        operator("phone", "10.44.0.30").await;
+        operator("tablet", "10.44.0.31").await;
+        for consumer in ["phone", "tablet"] {
+            db::access::add_grant(consumer, "stuck", Utc::now())
+                .await
+                .unwrap();
+        }
+        let mut seen = 0;
+        switch_terminal(&state, "stuck", true).await;
+        let expected = [terminal_on("stuck", "nick", 20, &[30, 31])];
+        assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+
+        let offline = json!({"offline": true, "force": true});
+        for (uri, body, left) in [
+            ("/api/v1/nodes/stuck/access/phone", None, &[31][..]),
+            ("/api/v1/nodes/tablet", Some(offline), &[]),
+        ] {
+            let (status, reply) = call(&state, Method::DELETE, uri, body).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+            assert_eq!(reply["error"]["code"], "node_access.revoke_failed");
+            let expected = [terminal_on("stuck", "nick", 20, left)];
+            assert_eq!(terminal_orders(&state, &mut seen).await, expected);
+        }
+    }
+
+    /// A Mac's screen is not set up again for its Terminal, so a viewer stays connected.
+    #[laravel::test(app = with_terminal_agent)]
+    async fn terminal_switch_sends_a_mac_no_screen_order(app: Application) {
+        let state = state(&app).await;
+        terminal_node(&state, "mini", "10.44.0.9", "macos").await;
+        let screen = screen_on();
+        db::node_settings::set_settings("mini", &screen)
+            .await
+            .unwrap();
+        report(&state, "mini", &[]).await;
+        let mut observed = state.node_states.latest("mini").unwrap();
+        observed.role_settings = Some(screen.digest());
+        state.node_states.record(observed, Utc::now());
+        for on in [true, false] {
+            switch_terminal(&state, "mini", on).await;
+            terminal_settled(&state).await;
+            let mac = db::get_node("mini").await.unwrap().unwrap();
+            assert_eq!(mac.settings.digest(), screen.digest());
+            // As when the Mac returns.
+            super::converge_pending_mac(&state, "mini").await.unwrap();
+        }
+        let kinds: Vec<_> = state
+            .bus
+            .agent()
+            .unwrap()
+            .runs()
+            .into_iter()
+            .map(|run| run.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [orbit_proto::action::REMOTE_CONTROL_TERMINAL_CONVERGE; 2]
         );
     }
 }

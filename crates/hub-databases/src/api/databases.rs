@@ -21,7 +21,7 @@ mod transfer_tests;
 use std::time::Duration;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
     http::StatusCode,
     response::Response,
@@ -40,6 +40,7 @@ use super::{
 use crate::locks::{Key, ResourceKind};
 use crate::{
     AppState,
+    access::{self, Caller},
     db::{
         self,
         databases::{
@@ -48,6 +49,7 @@ use crate::{
         },
         instances as idb, projects as pdb,
     },
+    measured,
     operations::{self, JobResult},
     secret,
 };
@@ -101,6 +103,11 @@ pub fn routes(route: &mut super::Api<'_>) {
         "database:server:destroy",
         "/database-servers/{server}",
         server_destroy,
+    );
+    route.post(
+        "database:server:restart",
+        "/database-servers/{server}/restart",
+        server_restart,
     );
     route.post(
         "database:server:transfer",
@@ -430,9 +437,11 @@ async fn server_view(s: Server) -> crate::db::Result<Value> {
 }
 
 async fn find_server(slug: &str) -> ApiResult<Server> {
-    ddb::get_server(slug)
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("database server {slug} not found")))
+    ddb::get_server(slug).await?.ok_or_else(|| no_server(slug))
+}
+
+fn no_server(slug: &str) -> ApiError {
+    ApiError::not_found(format!("database server {slug} not found"))
 }
 
 /// The node exists, holds an active database role and is online.
@@ -920,6 +929,67 @@ async fn server_destroy(state: Inject<AppState>, Path(slug): Path<String>) -> Ap
     Ok(accepted(op))
 }
 
+/// A person restarts a server: its container is made anew on its data, with the command that servers have now. Orbit restarts none by
+/// itself, so this is how one from before gets what only a start can bring, such as the library that counts slow queries.
+async fn server_restart(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult<Response> {
+    let server = find_server(&slug).await?;
+    database_node(&state, &server.node).await?;
+    let (server, op, claim) = super::transaction(async || {
+        let claim = claim_server(&state, server.id)?;
+        ensure_no_running_server_op(server.id).await?;
+        refuse_during_relocation(&server.node).await?;
+        // An Operation that ended since may have closed or moved it.
+        let server = ddb::get_server_by_id(server.id)
+            .await?
+            .filter(|now| now.status == "active" && now.node == server.node)
+            .ok_or_else(|| {
+                ApiError::conflict(
+                    "database.server_inactive",
+                    format!("database server {slug} is not active"),
+                )
+            })?;
+        let input = json!({"server_id": server.id, "slug": server.slug, "node": server.node, "driver": server.driver});
+        let op = operations::record(&server.node, kind::SERVER_RESTART, input).await?;
+        Ok((server, op, claim))
+    })
+    .await?;
+    operations::run_held(&state, op.clone(), claim, move |s| async move {
+        server_restart_job(&s, &server).await
+    });
+    Ok(accepted(op))
+}
+
+/// The server stays active whatever happens: when the new container does not answer, the node has the one from before run again. Only an
+/// answer that says so is a restart. An agent that does not know the action has left the server as it was.
+async fn server_restart_job(state: &AppState, server: &Server) -> JobResult {
+    let (server, address, password) = server_admin(server.id).await?;
+    let params = server_create_params(&server, &address, password.as_str()).await?;
+    let outdated = || {
+        operations::JobError::coded(
+            "database.agent_upgrade_required",
+            format!(
+                "Orbit Agent on {} is too old to restart a database server, so {} was not restarted. Update the node's orbit-agent Tool first.",
+                server.node, server.slug
+            ),
+        )
+    };
+    let out = operations::send_action(state, &server.node, action::DATABASE_SERVER_RESTART, params)
+        .await
+        .map_err(|error| match error.code() {
+            "action.unknown" => outdated(),
+            _ => error,
+        })?;
+    if out["restarted"] != true {
+        return Err(outdated());
+    }
+    let bound = out["addresses"][0].as_str().unwrap_or(&address);
+    let (bridge, lan) = (out["bridge_address"].as_str(), out["lan_address"].as_str());
+    ddb::set_server_bindings(server.id, bound, bridge, lan, Utc::now())
+        .await
+        .map_err(db_err)?;
+    Ok(out)
+}
+
 async fn server_destroy_job(state: &AppState, server: &Server, previous: &str) -> JobResult {
     let params = json!({"driver": server.driver, "slug": server.slug});
     let result =
@@ -956,11 +1026,16 @@ async fn server_show(Path(slug): Path<String>) -> ApiResult {
 
 async fn view(d: Database) -> crate::db::Result<Value> {
     let server = ddb::get_server_by_id(d.server_id).await?;
+    view_on(d, server.as_ref()).await
+}
+
+/// `d` on its `server`.
+async fn view_on(d: Database, server: Option<&Server>) -> crate::db::Result<Value> {
     let users = ddb::list_users(d.id).await?;
     let mut v = json!(d);
-    v["server"] = json!(server.as_ref().map(|s| &s.slug));
-    v["node"] = json!(server.as_ref().map(|s| &s.node));
-    v["port"] = json!(server.as_ref().map(|s| s.port));
+    v["server"] = json!(server.map(|s| &s.slug));
+    v["node"] = json!(server.map(|s| &s.node));
+    v["port"] = json!(server.map(|s| s.port));
     v["has_password"] = json!(!d.password.is_empty());
     v["users"] = json!(users);
     v["users_count"] = json!(users.len());
@@ -1692,15 +1767,26 @@ struct DatabaseListQuery {
     cursor: Option<String>,
 }
 
-async fn list(query: Result<Query<DatabaseListQuery>, QueryRejection>) -> ApiResult {
+/// The databases that the caller reaches: those on its own node and on the nodes that it has a grant to, or all of them with Hub access.
+/// A server that it does not reach is none to it.
+async fn list(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    query: Result<Query<DatabaseListQuery>, QueryRejection>,
+) -> ApiResult {
     let Query(q) = query?;
     let limit = page_limit(q.limit)?;
     let after = q.cursor.as_deref().map(decode_cursor).transpose()?;
+    let nodes = access::reached_nodes(&state, &caller).await?;
     let server_id = match &q.server {
-        Some(slug) => Some(find_server(slug).await?.id),
+        Some(slug) => {
+            let found = ddb::reached_server(slug, nodes.as_deref()).await?;
+            Some(found.ok_or_else(|| no_server(slug))?)
+        }
         None => None,
     };
-    let mut items = ddb::list_databases(server_id, after.as_deref(), limit + 1).await?;
+    let (nodes, after) = (nodes.as_deref(), after.as_deref());
+    let mut items = ddb::list_reached_databases(server_id, nodes, after, limit + 1).await?;
     let next = if items.len() > limit {
         items.truncate(limit);
         items.last().map(|d| encode_cursor(&d.slug))
@@ -1709,7 +1795,15 @@ async fn list(query: Result<Query<DatabaseListQuery>, QueryRejection>) -> ApiRes
     };
     let mut views = Vec::with_capacity(items.len());
     for d in items {
-        views.push(view(d).await?);
+        let server = ddb::get_server_by_id(d.server_id).await?;
+        let size = measured::size(&state, server.as_ref(), &d);
+        let mut row = view_on(d, server.as_ref()).await?;
+        if let Some(row) = row.as_object_mut() {
+            // No answer with measurements names a login. `database:show` and `database:user:list` do.
+            row.retain(|field, _| !["username", "users"].contains(&field.as_str()));
+            row.insert("size".into(), json!(size));
+        }
+        views.push(row);
     }
     let items = views;
     Ok(page(items, next))
@@ -2213,6 +2307,7 @@ mod tests {
             kind::DESTROY,
             kind::USER_CREATE,
             kind::SERVER_DESTROY,
+            kind::SERVER_RESTART,
             kind::SERVER_TRANSFER,
             kind::WRITE,
             kind::IMPORT,
@@ -2833,7 +2928,9 @@ mod tests {
             ("server", json!("pg")),
             ("node", json!("db")),
             ("database", json!("shop_main")),
-            ("username", json!("shop_owner")),
+            // The list names no login.
+            ("username", Value::Null),
+            ("users", Value::Null),
             ("status", json!("active")),
             ("has_password", json!(true)),
             ("users_count", json!(0)),

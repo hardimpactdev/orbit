@@ -87,13 +87,6 @@ async fn read_token(
             },
             Err(err) => return Err(map_token_error(err)),
         };
-        tracing::warn!(
-            owner = %repository.owner,
-            repo = %repository.name,
-            refused = ?permission,
-            next = ?narrower,
-            "GitHub refused a pull request read grant; the App's installation may lack a permission"
-        );
         permission = narrower;
     }
 }
@@ -531,6 +524,8 @@ pub struct ListSyncPage {
     pub queue_refused: bool,
     /// Why GitHub left pull requests out of `items`, when it did. One that is not on the page may still be open.
     pub gap: Option<String>,
+    /// Whether anything in the answer is no pull request that can be read, for whatever reason.
+    pub left_out: bool,
 }
 
 /// Parameters for fetching one page of viewer-free PR summaries.
@@ -611,6 +606,7 @@ pub async fn fetch_repository_list_page(
             )
         })
         .collect();
+    let left_out = items.len() < nodes(prs).len();
     let next_cursor = cursor(prs).as_str().map(str::to_owned);
     Ok(ListSyncPage {
         installation_id,
@@ -620,6 +616,7 @@ pub async fn fetch_repository_list_page(
         next_cursor,
         queue_refused: withheld.refused,
         gap,
+        left_out,
     })
 }
 

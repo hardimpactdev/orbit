@@ -19,6 +19,10 @@ An inactive Cluster or a Cluster without a Router returns `200 OK` with the upda
 
 An active Cluster with a Router returns `202 Accepted` with a `cluster.node_remove` [Operation](/concepts/operations). If the departing Node serves private Routes, Orbit reopens direct access, restores direct private DNS answers, and waits for cached answers to expire before removing those Routes from the Router. The fleet's Mailpit answers on both paths until then. If its Node cannot drop the Cluster's rule afterwards, the Operation fails with the Node already removed, and the Node's next Route change or `node:converge` finishes it.
 
+Before anything changes, Orbit checks that the sites the Router serves still reach the departing Node by its own address. Private DNS also has to lead clients to the departing Node for each private name it serves, so a Node that is only on the LAN needs a WireGuard address first. If a name would lead nowhere, or back to the Router, or if a strict Node would drop the connection, the Operation fails with `firewall.path_not_open` and the Node stays a member. If the Hub stops or the Router fails after the Node is removed, the Router [keeps its proxies](/concepts/clusters#a-router-that-missed-its-configuration) until private DNS answers with the Node's own address. If the `dns` node does not confirm the new answers, the Operation fails and the Node stays a member. It accepts direct visitors and the Router until Orbit has restored the Router's answers, and then only the Router.
+
+A Node that holds `ingress` or serves a public Route ends with its private `.prod` sites limited to the [WireGuard network](/concepts/clusters#private-production-sites). If it does not take that last rule, the Operation fails with the Node already removed, and Orbit asks it again.
+
 A matching `Idempotency-Key` replays the original response or Operation.
 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
@@ -34,5 +38,6 @@ A matching `Idempotency-Key` replays the original response or Operation.
 | `409` | `cluster.router_busy`, `operation.target_busy`, `node.busy` | A Cluster, Route, or Node change is in progress. |
 | `409` | `cluster.router_transition_conflict` | A Router transition is unfinished. |
 | `409` | `cluster.membership_missing`, `cluster.router_detach_forbidden` | The Node is outside the Cluster or is its Router. |
+| `409` | `cluster.public_certificate` | The Router presents the public certificate of a private Route on the Node. Set its issuer to `orbit` with [`route:certificate:set`](/api/route/certificate-set) first. |
 | `409` | `cluster.idempotency_conflict` | The key was used with a different target or input. |
 | `422` | `validation.failed` | The body must contain `force: true`. |

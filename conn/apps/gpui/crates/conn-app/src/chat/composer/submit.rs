@@ -8,7 +8,7 @@ use gpui_kit::{App, Context, Window};
 
 use super::super::composer_state::{
     ComposerDraft, ComposerSendAction, HeldDraft, TypingGuardInput, composer_send_action,
-    prompt_length_message, step_prompt_history,
+    prompt_length_message, question_answer_draft_key, queued_edit_key, step_prompt_history,
 };
 use super::actions::resolve_dispatch_mode;
 use super::{
@@ -67,28 +67,41 @@ impl Composer {
         true
     }
 
-    /// Loads a server-backed queued message into the composer for editing.
+    /// Loads a server-backed queued message into the composer for editing. `thread_key` is the
+    /// draft key of the thread it is queued in.
     ///
-    /// Preserves any existing unsent thread draft so cancelling restores it.
+    /// The draft it stands in for is parked with its files, and shows again after Save or Cancel.
     pub(crate) fn begin_edit_queued(
         &mut self,
+        thread_key: String,
         run_id: String,
         text: String,
         attachments: Vec<ChatAttachment>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let saved_draft = match self.editing_queued.take() {
-            Some(prev) => prev.saved_draft,
-            None => self.textarea.read(cx).value().to_string(),
+        let shown = ComposerDraft {
+            text: self.textarea.read(cx).value().to_string(),
+            attachments: std::mem::take(&mut self.attachments),
         };
+        let (next_key, shown) = match self.editing_queued.take() {
+            // Edit on another message drops this one's revision, as Cancel does.
+            Some(previous) => (previous.next_key, ComposerDraft::default()),
+            None => {
+                let key = self.drafts.active_key().map(str::to_owned);
+                (key.unwrap_or_else(|| thread_key.clone()), shown)
+            }
+        };
+        let _ = self.drafts.switch(Some(&queued_edit_key(&run_id)), shown);
+        // A Send that waits for a transcript was not this message's Save.
+        self.submit_after_dictation = false;
         self.editing_queued = Some(EditingQueuedRun {
             run_id,
-            saved_draft,
+            thread_key,
+            next_key,
             queued_text: text.clone(),
             existing_attachments: attachments,
         });
-        self.attachments.clear();
         self.close_overlays(cx);
         self.textarea.update(cx, |input, cx| {
             input.set_value(text, window, cx);
@@ -98,28 +111,35 @@ impl Composer {
         self.sync_inline_tokens(window, cx);
     }
 
-    /// Exits queued-message edit mode, restoring the saved thread draft.
+    /// Exits queued-message edit mode, restoring the draft it stood in for.
     pub(crate) fn cancel_edit_queued(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let Some(editing) = self.editing_queued.take() else {
             return;
         };
-        self.attachments.clear();
-        self.textarea.update(cx, |input, cx| {
-            input.set_value(editing.saved_draft, window, cx);
-            input.focus(window, cx);
-        });
-        self.on_draft_changed(cx);
-        self.sync_inline_tokens(window, cx);
+        self.show_draft_after_edit(&editing, window, cx);
         cx.emit(ComposerEvent::CancelEditQueuedMessage);
         cx.notify();
+    }
+
+    /// Gives the editor back after Save or Cancel took `editing`, whose text and files go.
+    fn show_draft_after_edit(
+        &mut self,
+        editing: &EditingQueuedRun,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.submit_after_dictation = false;
+        self.attachments.clear();
+        let _ = self.drafts.switch(None, ComposerDraft::default());
+        self.show_draft(Some(&editing.next_key), window, cx);
+        self.focus_input(window, cx);
     }
 
     /// Clears queued edit mode without window focus (e.g. when the queued run left the queue or
     /// the user switched threads). Returns `true` when edit mode was active and cleared.
     ///
-    /// What the key holds after the edit ([`Self::draft_after_unsaved_edit`]) goes back under
-    /// it, and the composer lets go of that key, so its next sync shows it again (the same
-    /// thread) or keeps it parked (another thread or a new draft).
+    /// What the edit leaves is parked under its thread's key ([`Self::park_unsaved_edit`]), so the
+    /// next sync shows it (the same thread) or keeps it parked (another thread or a new draft).
     pub(crate) fn clear_edit_queued_if_missing(
         &mut self,
         active_queued_run_ids: &[&str],
@@ -129,36 +149,53 @@ impl Composer {
             .editing_queued
             .as_ref()
             .is_some_and(|e| !active_queued_run_ids.contains(&e.run_id.as_str()));
-        if should_clear && let Some(editing) = self.editing_queued.take() {
-            let draft = self.draft_after_unsaved_edit(editing, cx);
-            let _ = self.drafts.switch(None, draft);
-            cx.notify();
-        }
-        should_clear
+        should_clear && self.park_unsaved_edit(cx)
     }
 
-    /// The draft a queued edit leaves when it ends without Save or Cancel: the note it stood in
-    /// for, after an unsaved revision (its text changed or attachments were added) so neither is
-    /// lost. Nothing is sent; an unchanged edit leaves the note alone.
+    /// Ends a queued edit without Save or Cancel: its thread's draft becomes
+    /// [`Self::draft_after_unsaved_edit`], and the editor belongs to no draft until the next one
+    /// shows. Returns whether there was an edit.
+    pub(super) fn park_unsaved_edit(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        let Some(editing) = self.editing_queued.take() else {
+            return false;
+        };
+        let draft = self.draft_after_unsaved_edit(&editing, cx);
+        self.submit_after_dictation = false;
+        self.attachments.clear();
+        let _ = self.drafts.switch(None, ComposerDraft::default());
+        self.drafts.park(&editing.thread_key, draft);
+        cx.notify();
+        true
+    }
+
+    /// Whether `editing` changed the queued message's text or added files to it.
+    pub(super) fn is_revised(&self, editing: &EditingQueuedRun, cx: &App) -> bool {
+        let text = self.textarea.read(cx).value();
+        (text != editing.queued_text && !text.trim().is_empty()) || !self.attachments.is_empty()
+    }
+
+    /// The draft the thread of `editing` keeps if the edit ends now without Save or Cancel, by a
+    /// switch or a restart: the thread's own, after an unsaved revision so neither is lost.
+    /// Nothing is sent; an unchanged edit leaves the thread's draft alone.
     pub(super) fn draft_after_unsaved_edit(
-        &mut self,
-        editing: EditingQueuedRun,
+        &self,
+        editing: &EditingQueuedRun,
         cx: &App,
     ) -> ComposerDraft<PendingAttachment> {
+        let note = self
+            .drafts
+            .parked_draft(&editing.thread_key)
+            .cloned()
+            .unwrap_or_default();
+        if !self.is_revised(editing, cx) {
+            return note;
+        }
         let revision = self.textarea.read(cx).value().to_string();
-        let attachments = std::mem::take(&mut self.attachments);
-        let revised = (revision != editing.queued_text && !revision.trim().is_empty())
-            || !attachments.is_empty();
-        if revised {
-            ComposerDraft {
-                text: super::drafts::before_draft(revision, &editing.saved_draft),
-                attachments,
-            }
-        } else {
-            ComposerDraft {
-                text: editing.saved_draft,
-                attachments: Vec::new(),
-            }
+        let mut attachments = self.attachments.clone();
+        attachments.extend(note.attachments);
+        ComposerDraft {
+            text: super::drafts::before_draft(revision, &note.text),
+            attachments,
         }
     }
 
@@ -262,14 +299,9 @@ impl Composer {
                 return;
             };
             editing.existing_attachments.extend(ready_attachments);
-            let combined = editing.existing_attachments;
-            let attachments = Some(combined);
-            self.textarea.update(cx, |input, cx| {
-                input.set_value(editing.saved_draft, window, cx);
-                input.focus(window, cx);
-            });
+            let attachments = Some(std::mem::take(&mut editing.existing_attachments));
             self.forget_uploads();
-            self.attachments.clear();
+            self.show_draft_after_edit(&editing, window, cx);
             self.active_trigger = None;
             self.dismissed_trigger_text = None;
             self.model_picker_open = false;
@@ -352,33 +384,96 @@ impl Composer {
             .collect()
     }
 
-    /// What the pending question's panel needs from the composer (`pendingPanelActions`).
-    pub(crate) fn question_panel_status(&self, cx: &App) -> QuestionComposerStatus {
-        let uploading = self
-            .attachments
+    /// Whether the editor holds a queued message that is being edited.
+    pub(crate) fn is_editing_queued(&self) -> bool {
+        self.editing_queued.is_some()
+    }
+
+    /// The answer typed for the question of entry `entry_id`, and its files. During a queued edit
+    /// the answer is parked, and what the editor holds is not the question's.
+    fn answer_draft(&self, entry_id: &str, cx: &App) -> (String, &[PendingAttachment]) {
+        if self.is_editing_queued() {
+            return self
+                .drafts
+                .parked_draft(&question_answer_draft_key(entry_id))
+                .map_or_else(Default::default, |draft| {
+                    (draft.text.clone(), draft.attachments.as_slice())
+                });
+        }
+        let text = self.textarea.read(cx).value().to_string();
+        (text, &self.attachments)
+    }
+
+    /// True while the user has typed an answer to the question of timeline entry `entry_id`, so
+    /// the request stack keeps it on top.
+    pub(crate) fn is_answering_question(&self, entry_id: &str, cx: &App) -> bool {
+        let holds_answer = self.is_editing_queued()
+            || self.drafts.active_key() == Some(question_answer_draft_key(entry_id).as_str());
+        holds_answer && !self.answer_draft(entry_id, cx).0.trim().is_empty()
+    }
+
+    /// Sends the answer typed for the question of entry `entry_id`: Send on its panel. A queued
+    /// message being edited stays in the editor, neither sent nor saved.
+    pub(crate) fn submit_answer(
+        &mut self,
+        entry_id: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.is_editing_queued() {
+            self.submit(window, cx);
+            return;
+        }
+        let (text, _) = self.answer_draft(entry_id, cx);
+        if self.submitting
+            || self.answering_approval
+            || prompt_length_message(&text).is_some()
+            || composer_send_action(&self.pending_request, text.trim().is_empty())
+                != ComposerSendAction::AnswerQuestion
+        {
+            return;
+        }
+        let text = self.take_answer_text(entry_id, window, cx);
+        cx.emit(ComposerEvent::AnswerQuestion { text });
+        cx.notify();
+    }
+
+    /// What the panel of the question of entry `entry_id` needs from the composer
+    /// (`pendingPanelActions`). The files and the dictation of a queued edit are not the answer's.
+    pub(crate) fn question_panel_status(&self, entry_id: &str, cx: &App) -> QuestionComposerStatus {
+        let answering = !self.is_editing_queued();
+        let (typed, files) = self.answer_draft(entry_id, cx);
+        let uploading = files
             .iter()
             .any(|a| matches!(a.status, AttachmentUploadStatus::Uploading(_)));
         QuestionComposerStatus {
-            typed: self.textarea.read(cx).value().to_string(),
-            voice_active: matches!(self.dictation, DictationState::Recording { .. }),
+            typed,
+            voice_active: answering && matches!(self.dictation, DictationState::Recording { .. }),
             uploading,
             blocked: self.environment_unavailable
                 || self.connection.is_none()
                 || self.send_disabled_reason.is_some()
                 || uploading
-                || matches!(self.dictation, DictationState::Transcribing { .. }),
+                || answering && matches!(self.dictation, DictationState::Transcribing { .. }),
         }
     }
 
-    /// Takes the text typed for the question's answer and empties the editor, as Conn does when
-    /// an option replaces the typed answer (`promptRef.current = ""`).
+    /// Takes the text typed for the answer to the question of entry `entry_id`, as Conn does when
+    /// an option replaces the typed answer (`promptRef.current = ""`). A queued message being
+    /// edited stays in the editor.
     pub(crate) fn take_answer_text(
         &mut self,
+        entry_id: &str,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> String {
-        let text = self.textarea.read(cx).value().to_string();
-        if !text.is_empty() {
+        let (text, _) = self.answer_draft(entry_id, cx);
+        if self.is_editing_queued() {
+            self.edit_parked_text(
+                &question_answer_draft_key(entry_id),
+                |_| Some(String::new()),
+            );
+        } else if !text.is_empty() {
             self.textarea
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.on_draft_changed(cx);
@@ -396,8 +491,18 @@ impl Composer {
         self.drafts.edit_parked_text(key, edit)
     }
 
-    /// The live draft, to compare with the one an approval send held.
+    /// The thread's draft, to compare with the one an approval send held: the live one, or the one
+    /// parked under a queued edit that began since.
     pub(crate) fn held_draft(&self, cx: &App) -> HeldDraft {
+        if let Some(editing) = &self.editing_queued {
+            let draft = self.drafts.parked_draft(&editing.thread_key);
+            return HeldDraft {
+                text: draft.map_or_else(String::new, |d| d.text.clone()),
+                attachment_ids: draft
+                    .map(|d| d.attachments.iter().map(|a| a.local_id).collect())
+                    .unwrap_or_default(),
+            };
+        }
         HeldDraft {
             text: self.textarea.read(cx).value().to_string(),
             attachment_ids: self.attachments.iter().map(|a| a.local_id).collect(),
@@ -415,9 +520,13 @@ impl Composer {
         self.answering_approval = false;
         let cleared = clear.is_some_and(|held| *held == self.held_draft(cx));
         if cleared {
-            self.textarea
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            self.attachments.clear();
+            if let Some(editing) = &self.editing_queued {
+                let _ = self.drafts.discard(&editing.thread_key);
+            } else {
+                self.textarea
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.attachments.clear();
+            }
         }
         cx.notify();
         cleared

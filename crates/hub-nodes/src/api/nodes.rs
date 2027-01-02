@@ -18,7 +18,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 
-use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, page, page_limit};
+use super::{
+    ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor,
+    node_settings::{TERMINAL_PLATFORMS, TERMINAL_SWITCH, object, opt_string},
+    page, page_limit,
+};
 use crate::{
     AppState, access,
     bootstrap::{self, Target},
@@ -77,6 +81,28 @@ pub(super) struct ViewContext<'a> {
     pub default_resolver: Option<std::net::Ipv4Addr>,
     /// [`crate::vpn::hub_destination`], the private destination every node's `hub.orbit` should resolve to.
     pub hub_destination: Option<std::net::Ipv4Addr>,
+    /// [`rex_url`] for the caller.
+    pub rex_url: Option<String>,
+}
+
+/// Where `caller` connects to the Remote Control Terminal of `node` now. It needs a direct grant to the node, also for the
+/// node itself: that is what the node's allowlist holds, and Hub authority is not in it.
+pub(super) async fn rex_url(
+    state: &AppState,
+    caller: &access::Caller,
+    node: &db::Node,
+) -> db::Result<Option<String>> {
+    if !node.settings.serves_terminal() || !db::access::holds_grant(caller.node_id, node.id).await?
+    {
+        return Ok(None);
+    }
+    let wanted = converge::terminal_order(node).await?;
+    let reported = state.node_states.reported(&node.name);
+    Ok(converge::rex_url(
+        &wanted,
+        state.presence.of(node),
+        reported.as_ref(),
+    ))
 }
 
 /// A node as the API shows it, with its health word. `detail` adds the drift record: each item
@@ -92,7 +118,12 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
     let dns_resolution = converge::dns_resolution_health(&n, liveness, reported.as_ref());
     let private_route =
         converge::private_route_health(&n, liveness, reported.as_ref(), ctx.hub_destination);
-    let mut desired = converge::desired(&n, ctx.tools, ctx.fleet_root_ca, ctx.approval.of(&n.name));
+    let mut desired = converge::desired(
+        &n,
+        ctx.tools,
+        ctx.fleet_root_ca,
+        ctx.approval.of(&n).as_ref(),
+    );
     desired.runtimes = ctx.runtimes;
     let items = converge::items(&desired, newest.as_ref().map(|(s, _)| s), agent.as_ref());
     let mut out = json!({
@@ -102,6 +133,9 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
         "roles": n.roles,
         "online": liveness.is_online(),
         "possibly_outdated": liveness.is_offline(),
+        // The way that reaches the node now: none while it is offline, and none within its disconnect grace, when `online`
+        // is still true.
+        "transport": state.presence.transport(&n.name),
         "health": converge::health(liveness, &items),
         "reboot_required": newest.as_ref().map(|(report, _)| report.reboot_required),
         "kernel": newest.as_ref().and_then(|(report, _)| converge::kernel_observation(&n, report)),
@@ -132,6 +166,7 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
             .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
             .or(ctx.default_resolver),
         "dns_server_override": n.dns_server_override,
+        "login_user": n.login_user,
         "tags": n.tags,
         "settings": n.settings.without_retired(),
         "task_slots_used": ctx.task_slots_used,
@@ -142,6 +177,12 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
             "is_primary_agent": c.is_primary_agent,
         })),
     });
+    if let Some(problem) = newest
+        .as_ref()
+        .and_then(|(report, _)| report.conn_server_observation.as_ref()?.problem)
+    {
+        out["conn_server_problem"] = json!(problem);
+    }
     // The provider CLIs the machine last reported, compared with the approved set. An offline machine's report is old.
     if let (Some(set), Some((report, at))) = (
         desired.provider_clis.as_ref(),
@@ -158,6 +199,15 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
             "reported_at": at,
             "possibly_outdated": liveness.is_offline(),
         });
+    }
+    if TERMINAL_PLATFORMS.contains(&n.platform.as_str()) {
+        out["settings"]["remote_control_terminal"] = json!(n.settings.serves_terminal());
+        if let Some(status) = reported.as_ref().and_then(|r| r.remote_control_terminal) {
+            out["remote_control_terminal"] = json!(status);
+        }
+        if let Some(url) = ctx.rex_url {
+            out["rex_url"] = json!(url);
+        }
     }
     if n.platform == "macos" {
         out["settings"]["remote_control"] = json!(n.settings.remote_control.unwrap_or(false));
@@ -181,13 +231,14 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
     out
 }
 
-/// The answer that carries a node's new NATS credentials: the nkey seed, shown this once. The
+/// The answer that carries a node's new credentials: its nkey seed, shown this once. `node_seed` is its name whatever the
+/// node connects over, and `nats_seed` the same seed under the name earlier agents and apps read. The
 /// Hub keeps only the public key; the operator installs the seed on the node as the file
 /// `ORBIT_NATS_CREDENTIALS` names (root, mode 0600).
 fn with_credentials(status: StatusCode, data: Value, seed: &str) -> Response {
     (
         status,
-        Json(json!({"data": data, "credentials": {"nats_seed": seed}})),
+        Json(json!({"data": data, "credentials": {"nats_seed": seed, "node_seed": seed}})),
     )
         .into_response()
 }
@@ -393,7 +444,7 @@ struct AddBody {
     instance_proxy: Option<String>,
     /// Per-node role settings (`caddy_http_port`, `caddy_https_port`, `instance_project`,
     /// `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `release_pool_size`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::node_settings::request_settings")]
     settings: orbit_proto::RoleSettings,
     #[serde(default)]
     roles: Vec<String>,
@@ -478,6 +529,12 @@ async fn add(
                 format!("Set {field} on a registered macOS node."),
             ));
         }
+    }
+    if !body.agent && body.settings.linux_architecture.is_some() {
+        return Err(ApiError::validation(
+            "settings.linux_architecture",
+            "Only managed Linux enrollment selects a CPU architecture.",
+        ));
     }
     if !body.agent {
         return add_without_agent(&state, body, wireguard_ip, lan_ip).await;
@@ -656,6 +713,7 @@ async fn add(
             if let Some(lan_ip) = lan_ip {
                 db::node_settings::set_lan_ip(&name, Some(lan_ip)).await?;
             }
+            db::node_settings::set_login_user(&name, Some(&target.login_user)).await?;
         }
         Ok((op, revoke_old))
     })
@@ -677,6 +735,7 @@ async fn add(
                 if let Some(lan_ip) = lan_ip {
                     db::node_settings::set_lan_ip(&name, Some(lan_ip)).await?;
                 }
+                db::node_settings::set_login_user(&name, Some(&target.login_user)).await?;
                 Ok(())
             })
             .await
@@ -686,6 +745,7 @@ async fn add(
             abort_unstarted_operation(&state, op.id).await;
             return Err(error);
         }
+        state.reconcile_terminals(None);
         operations::run(&state, op.clone(), move |s| async move {
             operations::node_add(s, target, now, deadline).await
         });
@@ -714,10 +774,12 @@ async fn add(
                 if let Some(lan_ip) = lan_ip {
                     db::node_settings::set_lan_ip(&name, Some(lan_ip)).await?;
                 }
+                db::node_settings::set_login_user(&name, Some(&target.login_user)).await?;
                 Ok(())
             })
             .await
             .map_err(|e| operations::JobError::coded(e.code, e.message))?;
+            s.reconcile_terminals(None);
             operations::node_add(s, target, now, deadline).await
         });
     } else {
@@ -888,6 +950,7 @@ async fn add_without_agent(
                 task_slots_used: 0,
                 default_resolver,
                 hub_destination,
+                rex_url: None,
             },
         )),
     )
@@ -950,7 +1013,7 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
     let runtimes = converge::runtimes_digest(&updated).await?;
     let conn = db::conn::node_env_summary(&updated.name).await?;
     let fleet_root_ca = db::pki::root_certificate().await?;
-    let task_slots_used = db::instances::awake_linux_task_slots(&updated.name).await?;
+    let task_slots_used = db::instances::awake_task_slots(&updated.name).await?;
     Ok(with_credentials(
         StatusCode::OK,
         view(
@@ -966,6 +1029,8 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
                 task_slots_used,
                 default_resolver: crate::vpn::default_resolver().await?,
                 hub_destination: crate::vpn::hub_destination(&state).await?,
+                // The node reports nothing until its agent holds the new key.
+                rex_url: None,
             },
         ),
         &nats_seed,
@@ -982,22 +1047,34 @@ fn require_peer_caller(caller: Option<Extension<access::Caller>>) -> ApiResult<a
     })
 }
 
+/// `data`, what the calling node is told of itself, with the Hub's HTTP origin when it is configured
+/// ([`AppState::hub_url`]). Never a guess: a node told none keeps what it has.
+fn with_hub_url(state: &AppState, mut data: Value) -> Value {
+    if let Some(url) = state.hub_url.as_deref() {
+        data["hub_url"] = json!(url);
+    }
+    data
+}
+
 /// Identifies the calling WireGuard peer node and returns its connection parameters.
 async fn whoami(state: Inject<AppState>, caller: Option<Extension<access::Caller>>) -> ApiResult {
     let caller = require_peer_caller(caller)?;
     let n = find_node(&caller.node).await?;
     let ip = n.wireguard_ip.clone().unwrap_or_else(|| n.host.clone());
-    Ok(data(json!({
-        "id": n.id.to_string(),
-        "node": n.name,
-        "ip": ip,
-        "platform": n.platform,
-        "agent": n.agent,
-        "online": state.presence.is_online(&n.name),
-        "nats_url": state.broker.agent_url(),
-        "subject_prefix": state.subject_prefix.as_ref(),
-        "hub_public_key": db::hub_key::public_key().await?,
-    })))
+    Ok(data(with_hub_url(
+        &state,
+        json!({
+            "id": n.id.to_string(),
+            "node": n.name,
+            "ip": ip,
+            "platform": n.platform,
+            "agent": n.agent,
+            "online": state.presence.is_online(&n.name),
+            "nats_url": state.broker.agent_url(),
+            "subject_prefix": state.subject_prefix.as_ref(),
+            "hub_public_key": db::hub_key::public_key().await?,
+        }),
+    )))
 }
 
 /// Linux and macOS peers may self-enroll. iPhone and iPad peers stay operator devices.
@@ -1045,14 +1122,21 @@ async fn check_self_enrollment(
 /// Self-enrolls the calling Linux or macOS WireGuard peer as a managed Orbit node, issuing a fresh
 /// per-node NATS nkey seed (returned once) and enabling Orbit Agent on the existing record in place.
 /// The optional body `{"reenroll": true}` asks for a new key on an enrolled node
-/// ([`check_self_enrollment`]). iPhone and iPad peers (`ios` or `ipados`) stay operator devices.
+/// ([`check_self_enrollment`]). A Mac may send its own account as `primary_user`, which becomes the node's login user
+/// only while the node has none. iPhone and iPad peers (`ios` or `ipados`) stay operator devices.
 async fn self_enroll(
     state: Inject<AppState>,
     caller: Option<Extension<access::Caller>>,
     body: Bytes,
 ) -> ApiResult<Response> {
     let caller = require_peer_caller(caller)?;
-    let reenroll = bool_flags(&body, &["reenroll"])?[0];
+    let body = object(&body, &["reenroll", "primary_user"])?;
+    let reenroll = match body.get("reenroll") {
+        None => false,
+        Some(Value::Bool(reenroll)) => *reenroll,
+        Some(_) => return Err(ApiError::validation("reenroll", "must be true or false")),
+    };
+    let primary_user = opt_string(&body, "primary_user")?.flatten();
     let node_name = caller.node.clone();
     let _claim = claim_node_operation(&state, std::slice::from_ref(&node_name)).await?;
     let (updated, nats_seed, rotated) = super::transaction(async || {
@@ -1064,6 +1148,13 @@ async fn self_enroll(
             Some(_) => db::node_wire::of(&node_name).await?,
             None => None,
         };
+        // A Mac that names no usable account still enrolls: `node:update` names one later.
+        if current.platform == "macos"
+            && let Some(user) = primary_user.as_deref()
+            && orbit_proto::is_login_user(user)
+        {
+            db::node_settings::init_login_user(&node_name, user).await?;
+        }
         let (nats_key, nats_seed) = nats_auth::issue_node_key();
         db::enable_node_agent(&node_name, &nats_key).await?;
         let updated = find_node(&node_name).await?;
@@ -1095,16 +1186,19 @@ async fn self_enroll(
         .unwrap_or_else(|| updated.host.clone());
     Ok(with_credentials(
         StatusCode::OK,
-        json!({
-            "id": updated.id.to_string(),
-            "node": updated.name,
-            "ip": ip,
-            "platform": updated.platform,
-            "agent": updated.agent,
-            "nats_url": state.broker.agent_url(),
-            "subject_prefix": state.subject_prefix.as_ref(),
-            "hub_public_key": db::hub_key::public_key().await?,
-        }),
+        with_hub_url(
+            &state,
+            json!({
+                "id": updated.id.to_string(),
+                "node": updated.name,
+                "ip": ip,
+                "platform": updated.platform,
+                "agent": updated.agent,
+                "nats_url": state.broker.agent_url(),
+                "subject_prefix": state.subject_prefix.as_ref(),
+                "hub_public_key": db::hub_key::public_key().await?,
+            }),
+        ),
         &nats_seed,
     ))
 }
@@ -1179,7 +1273,7 @@ async fn list(
             .map(|env| (env.node.clone(), env))
             .collect();
     let fleet_root_ca = db::pki::root_certificate().await?;
-    let task_slots_used = db::instances::awake_linux_task_slots_by_node().await?;
+    let task_slots_used = db::instances::awake_task_slots_by_node().await?;
     let default_resolver = crate::vpn::default_resolver().await?;
     let hub_destination = crate::vpn::hub_destination(&state).await?;
     let approval = db::provider_approval::load().await?;
@@ -1197,6 +1291,7 @@ async fn list(
             None
         };
         let used = task_slots_used.get(&n.name).copied().unwrap_or(0);
+        let rex_url = rex_url(&state, &caller, &n).await?;
         views.push(view(
             &state,
             n,
@@ -1210,6 +1305,7 @@ async fn list(
                 task_slots_used: used,
                 default_resolver,
                 hub_destination,
+                rex_url,
             },
         ));
     }
@@ -1234,7 +1330,8 @@ async fn show(
         None
     };
     let fleet_root_ca = db::pki::root_certificate().await?;
-    let task_slots_used = db::instances::awake_linux_task_slots(&n.name).await?;
+    let task_slots_used = db::instances::awake_task_slots(&n.name).await?;
+    let rex_url = rex_url(&state, &caller, &n).await?;
     let mut node = view(
         &state,
         n,
@@ -1248,6 +1345,7 @@ async fn show(
             task_slots_used,
             default_resolver: crate::vpn::default_resolver().await?,
             hub_destination: crate::vpn::hub_destination(&state).await?,
+            rex_url,
         },
     );
     node["access"] = json!({"can_access": can_access, "accessible_by": accessible_by});
@@ -1349,6 +1447,8 @@ async fn prepare_removal(
         Ok(())
     })
     .await?;
+    // The grants are gone, also when the revocation below fails: every node that admitted this one gets its new order.
+    state.reconcile_terminals(None);
     if let Err(error) =
         access::revoke_identity(state, name, access::Revocation::Removal { offline }).await
     {
@@ -1412,6 +1512,20 @@ async fn remove(
     Ok(accepted(op))
 }
 
+/// Without its agent nothing could turn the node's Terminal off or end a peer's access to it.
+fn refuse_serving_terminal(node: &db::Node) -> ApiResult<()> {
+    if node.settings.serves_terminal() {
+        return Err(ApiError::conflict(
+            "node.terminal_enabled",
+            format!(
+                "Node {} serves Remote Control Terminal: turn remote_control_terminal off first.",
+                node.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Removes Orbit Agent from the Hub's serving host while it is reachable and returns its record
 /// to agentless, keeping its WireGuard address, public key, roles, and access grants intact.
 async fn remove_agent(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Response> {
@@ -1428,6 +1542,7 @@ async fn remove_agent(state: Inject<AppState>, Path(node): Path<String>) -> ApiR
             "This Node runs no agent to remove.",
         ));
     }
+    refuse_serving_terminal(&n)?;
     super::require_online_at_request(&state, &n, || {
         ApiError::conflict("node.unreachable", "The Node does not answer.")
     })?;
@@ -1442,6 +1557,7 @@ async fn remove_agent(state: Inject<AppState>, Path(node): Path<String>) -> ApiR
                 "This Node runs no agent to remove.",
             ));
         }
+        refuse_serving_terminal(&current)?;
         super::require_online_at_request(&state, &current, || {
             ApiError::conflict("node.unreachable", "The Node does not answer.")
         })?;
@@ -1477,6 +1593,17 @@ async fn role_add(
     let n = find_node(&node).await?;
     let role = body.role;
     check_role_mutable(&role)?;
+    // The switch has conditions of its own, which node:update checks.
+    if body
+        .settings
+        .as_ref()
+        .is_some_and(|settings| settings.get(TERMINAL_SWITCH).is_some())
+    {
+        return Err(ApiError::validation(
+            TERMINAL_SWITCH,
+            "Set remote_control_terminal with node:update.",
+        ));
+    }
     check_managed_node_eligible(&n, "Role work requires its exact managed Node worker.")?;
     check_role_add_singleton(&node, &role).await?;
     check_role_add_conflict(&role, &n.roles)?;
@@ -1905,6 +2032,19 @@ mod tests {
     use crate::bus::{Bus, fake::Agent};
 
     #[test]
+    fn enrollment_accepts_the_linux_architecture_and_rejects_misspelled_settings() {
+        let mut body =
+            json!({"name":"web", "settings":{"linux_architecture":"aarch64","task_slots":2}});
+        let request: super::AddBody = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(
+            request.settings.linux_arch(),
+            orbit_proto::role_settings::LinuxArchitecture::Aarch64
+        );
+        body["settings"]["linux_arch"] = json!("aarch64");
+        assert!(serde_json::from_value::<super::AddBody>(body).is_err());
+    }
+
+    #[test]
     fn vpn_and_dns_are_enrolled_together() {
         for (requested, enrolled) in [
             (&["vpn"][..], &["vpn", "dns"][..]),
@@ -2217,6 +2357,49 @@ mod tests {
             let stored = crate::db::get_node(name).await.unwrap().unwrap();
             assert!(stored.agent, "{name}");
             assert!(stored.nats_key.is_some(), "{name}");
+            assert_eq!(stored.login_user, None, "{name}");
+        }
+
+        // A Mac names its login user once. Root, an unusable name and a Linux peer's leave it unset.
+        let login_user = async |ip: Ipv4Addr, body: serde_json::Value| {
+            let who: serde_json::Value = app.get("/api/v1/nodes/whoami").with_ip(ip).await.json();
+            let enrolled = app
+                .post("/api/v1/nodes/whoami/enroll")
+                .with_ip(ip)
+                .json(body)
+                .await;
+            enrolled.assert_ok();
+            let name = who["data"]["node"].as_str().unwrap();
+            let stored = crate::db::get_node(name).await.unwrap().unwrap();
+            stored.login_user
+        };
+        for body in [
+            json!({"primary_user": "root"}),
+            json!({"primary_user": "Nick Smith"}),
+            json!({"primary_user": "nick;id"}),
+            json!({"primary_user": ""}),
+            json!({"primary_user": null}),
+            json!({"reenroll": false}),
+        ] {
+            assert_eq!(login_user(mac_ip, body.clone()).await, None, "{body}");
+        }
+        let nick = json!({"primary_user": "nick"});
+        assert_eq!(login_user(linux_ip, nick.clone()).await, None);
+        for body in [
+            nick,
+            json!({}),
+            json!({"primary_user": "other"}),
+            json!({"primary_user": "root"}),
+        ] {
+            let stored = login_user(mac_ip, body.clone()).await;
+            assert_eq!(stored.as_deref(), Some("nick"), "{body}");
+        }
+        for body in [json!({"primary_user": 5}), json!({"login_user": "other"})] {
+            app.post("/api/v1/nodes/whoami/enroll")
+                .with_ip(mac_ip)
+                .json(body)
+                .await
+                .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
         }
     }
 
@@ -2564,6 +2747,193 @@ mod tests {
         assert_eq!(enrolled["data"]["nats_url"], "nats://10.8.0.1:4323");
     }
 
+    const HUB_URL: &str = "https://hub.example.com:8443";
+
+    fn hub_url_app() -> Application {
+        crate::app::testing_with(|state| state.hub_url = Some(HUB_URL.into()))
+    }
+
+    /// The members of `value`, sorted.
+    fn members(value: &serde_json::Value) -> Vec<&str> {
+        let mut names: Vec<_> = value.as_object().unwrap().keys().collect();
+        names.sort_unstable();
+        names.into_iter().map(String::as_str).collect()
+    }
+
+    /// A peer asks who it is and enrolls. `hub_url` is what both answers name; every other member stays as it was.
+    async fn whoami_and_enroll_answer(app: &Application, hub_url: Option<&str>) {
+        use orbit_hub_test_support::HubRequests as _;
+        use std::net::Ipv4Addr;
+
+        let ip = Ipv4Addr::new(10, 44, 0, 42);
+        let now = chrono::Utc::now();
+        crate::db::access::insert_operator_node("nicks-mac", &ip.to_string(), "macos", now)
+            .await
+            .unwrap();
+        let who: serde_json::Value = app.get("/api/v1/nodes/whoami").with_ip(ip).await.json();
+        let enrolled = app.post("/api/v1/nodes/whoami/enroll").with_ip(ip).await;
+        enrolled.assert_ok();
+        let enrolled: serde_json::Value = enrolled.json();
+
+        let mut known = vec![
+            "agent",
+            "hub_public_key",
+            "id",
+            "ip",
+            "nats_url",
+            "node",
+            "platform",
+            "subject_prefix",
+        ];
+        known.extend(hub_url.map(|_| "hub_url"));
+        known.sort_unstable();
+        assert_eq!(members(&enrolled["data"]), known);
+        known.push("online");
+        known.sort_unstable();
+        assert_eq!(members(&who["data"]), known);
+        for answer in [&who, &enrolled] {
+            assert_eq!(
+                answer["data"].get("hub_url"),
+                hub_url.map(|url| json!(url)).as_ref()
+            );
+            assert_eq!(answer["data"]["nats_url"], "nats://127.0.0.1:4222");
+        }
+
+        assert_eq!(members(&enrolled), ["credentials", "data"]);
+        assert_eq!(
+            members(&enrolled["credentials"]),
+            ["nats_seed", "node_seed"]
+        );
+        let seed = enrolled["credentials"]["nats_seed"].as_str().unwrap();
+        assert_eq!(enrolled["credentials"]["node_seed"], seed);
+        assert!(seed.starts_with("SU"));
+
+        // No other answer holds a seed, also none that comes after it was issued.
+        assert_eq!(members(&who), ["data"]);
+        for path in [
+            "/api/v1/nodes/whoami",
+            "/api/v1/nodes",
+            "/api/v1/nodes/nicks-mac",
+        ] {
+            let request = app.get(path);
+            let answer = if path.ends_with("whoami") {
+                request.with_ip(ip).await
+            } else {
+                request.await
+            };
+            answer.assert_ok();
+            let answer: serde_json::Value = answer.json();
+            let answer = answer.to_string();
+            assert!(!answer.contains(seed), "{path} holds the seed");
+            assert!(!answer.contains("_seed"), "{path} names a seed");
+        }
+    }
+
+    #[laravel::test(app = hub_url_app)]
+    async fn whoami_and_self_enroll_name_the_configured_hub_url_and_the_seed_twice(
+        app: Application,
+    ) {
+        whoami_and_enroll_answer(&app, Some(HUB_URL)).await;
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn whoami_and_self_enroll_name_no_hub_url_when_none_is_configured(app: Application) {
+        whoami_and_enroll_answer(&app, None).await;
+    }
+
+    #[laravel::test(app = hub_url_app)]
+    async fn new_credentials_add_the_node_seed_alone(app: Application) {
+        use orbit_hub_test_support::HubRequests as _;
+
+        let now = chrono::Utc::now();
+        crate::db::insert_node("a", "10.0.0.2", &[], now)
+            .await
+            .unwrap();
+        let (first, _) = crate::nats_auth::issue_node_key();
+        crate::db::set_nats_key("a", &first).await.unwrap();
+        crate::presence::test_heartbeat("a", now).await.unwrap();
+
+        let shown: serde_json::Value = app.get("/api/v1/nodes").await.json();
+        let issued = app.post("/api/v1/nodes/a/credentials").await;
+        issued.assert_ok();
+        let issued: serde_json::Value = issued.json();
+        assert_eq!(members(&issued["credentials"]), ["nats_seed", "node_seed"]);
+        let seed = issued["credentials"]["nats_seed"].as_str().unwrap();
+        assert_eq!(issued["credentials"]["node_seed"], seed);
+        assert!(seed.starts_with("SU"));
+        assert_ne!(issued["data"]["nats_key"], first);
+        // `data` stays the Node: what a list shows of it, without its drift, and neither the origin nor a seed.
+        let listed = shown["data"].as_array().unwrap();
+        let listed = listed.iter().find(|node| node["name"] == "a").unwrap();
+        let mut known = members(listed);
+        known.retain(|&name| name != "drift");
+        assert_eq!(members(&issued["data"]), known);
+        assert!(!known.contains(&"hub_url"));
+        assert!(!issued["data"].to_string().contains(seed));
+    }
+
+    /// `transport` is the way that reaches the node now, whatever `online` says of it.
+    #[laravel::test(app = crate::app::testing)]
+    async fn node_views_name_the_live_transport_or_none(app: Application) {
+        use orbit_hub_test_support::HubRequests as _;
+
+        let state = laravel::container::resolve::<crate::AppState>()
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        let conn = |id| crate::presence::ConnId::new("test", id);
+        let names = ["bus", "both", "nats", "grace", "offline", "unseen"];
+        for (at, name) in names.into_iter().enumerate() {
+            crate::db::insert_node(name, "10.0.0.1", &[], now)
+                .await
+                .unwrap();
+            // The bus is only for a node that holds a key.
+            crate::db::set_nats_key(name, &format!("key-{name}"))
+                .await
+                .unwrap();
+            if !matches!(name, "bus" | "unseen") {
+                crate::presence::test_connect(&state, name, conn(at as u64), now).await;
+            }
+        }
+        crate::db::access::insert_operator_node("agentless", "10.44.0.42", "macos", now)
+            .await
+            .unwrap();
+        crate::presence::test_bus(&state, "bus", Some(1)).await;
+        crate::presence::test_bus(&state, "both", Some(2)).await;
+        crate::presence::test_disconnect(&state, "grace", &conn(3));
+        crate::presence::test_go_offline(&state, "offline", now).await;
+
+        let expect = async |expected: &[(&str, bool, Option<&str>)]| {
+            let listed: serde_json::Value = app.get("/api/v1/nodes").await.json();
+            let listed = listed["data"].as_array().unwrap();
+            for (name, online, transport) in expected {
+                let shown = app.get(format!("/api/v1/nodes/{name}")).await;
+                let shown: serde_json::Value = shown.json();
+                let listed = listed.iter().find(|node| node["name"] == *name).unwrap();
+                for view in [&shown["data"], listed] {
+                    assert_eq!(view["online"], *online, "{name}");
+                    // Null, never absent.
+                    assert_eq!(view.get("transport"), Some(&json!(transport)), "{name}");
+                }
+            }
+        };
+        expect(&[
+            ("bus", true, Some("bus")),
+            ("both", true, Some("bus")),
+            ("nats", true, Some("nats")),
+            ("grace", true, None),
+            ("offline", false, None),
+            ("unseen", false, None),
+            ("agentless", false, None),
+        ])
+        .await;
+
+        // It follows the connections: off the bus the node is on NATS again.
+        crate::presence::test_bus(&state, "both", None).await;
+        crate::presence::test_bus(&state, "bus", None).await;
+        expect(&[("both", true, Some("nats")), ("bus", false, None)]).await;
+    }
+
     #[laravel::test(app = crate::app::testing)]
     async fn self_enroll_issues_no_new_key_to_an_enrolled_node_without_approval(app: Application) {
         use orbit_hub_test_support::{HubRequests as _, SERVING_NODE};
@@ -2590,6 +2960,9 @@ mod tests {
         enroll().await.assert_ok();
         let second = key().await;
         assert_ne!(first, second);
+        let named = json!({"primary_user": "nick"});
+        enroll().json(named).await.assert_ok();
+        let second = key().await;
 
         // The agent connected with its key. The node is enrolled.
         crate::db::record_version("nicks-mac", "1.0.0")
@@ -2622,8 +2995,12 @@ mod tests {
         crate::db::access::add_grant("nicks-mac", SERVING_NODE, chrono::Utc::now())
             .await
             .unwrap();
-        let enrolled = enroll().json(json!({"reenroll": true})).await;
+        let enrolled = enroll()
+            .json(json!({"reenroll": true, "primary_user": "other"}))
+            .await;
         enrolled.assert_ok();
+        let node = crate::db::get_node("nicks-mac").await.unwrap().unwrap();
+        assert_eq!(node.login_user.as_deref(), Some("nick"));
         let enrolled: serde_json::Value = enrolled.json();
         assert!(
             enrolled["credentials"]["nats_seed"]

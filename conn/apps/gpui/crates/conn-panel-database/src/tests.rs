@@ -14,7 +14,8 @@ use gpui_kit::{
 };
 
 use super::picker::{PickerRows, menu_placement, step_row};
-use super::store::{DatabaseStore, name_placeholder};
+use super::shared::SharedStore;
+use super::store::{DatabaseStore, PanelPlace, name_placeholder};
 use super::{DISCONNECTED, DatabasePanel};
 use conn_ui::empty_state::split_lines;
 
@@ -87,6 +88,23 @@ fn project_folder(env: bool) -> tempfile::TempDir {
     dir
 }
 
+/// Where the panel of [`PROJECT`] keeps its state.
+fn project() -> PanelPlace {
+    PanelPlace::Project(PROJECT.to_owned())
+}
+
+/// Changes the saved state as `panel` itself does.
+fn seed(
+    panel: &DatabasePanel,
+    cx: &mut gpui_kit::Context<'_, DatabasePanel>,
+    edit: impl FnOnce(&mut DatabaseStore),
+) {
+    let by = Some(cx.entity_id());
+    panel
+        .shared
+        .update(cx, |shared, cx| shared.change(by, edit, cx));
+}
+
 /// Opens a Database panel in a headless window and fills it from `scenario`.
 fn open_panel(
     cx: &mut TestAppContext,
@@ -119,6 +137,8 @@ fn open_panel_at(
     let tokens = tokens_for(theme);
     let (window, panel) = cx.update(|cx| {
         gpui_kit::init(cx);
+        // Each scenario is an app of its own: nothing an earlier panel saved is there.
+        SharedStore::start_at(None, cx);
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -134,20 +154,17 @@ fn open_panel_at(
     });
     cx.update(|cx| {
         panel.update(cx, |panel, cx| {
-            for index in 0..scenario.saved {
-                panel
-                    .store
-                    .save_connection(PROJECT, saved_connection(index + 1, false));
-            }
-            // Saving one picks it; start from nothing picked, as a fresh project.
             if scenario.saved > 0 {
-                panel
-                    .store
-                    .by_project_key
-                    .entry(PROJECT.to_owned())
-                    .and_modify(|s| {
-                        s.connection = None;
-                    });
+                seed(panel, cx, |store| {
+                    for index in 0..scenario.saved {
+                        store.save_connection(&project(), saved_connection(index + 1, false));
+                    }
+                    // Saving one picks it; start from nothing picked, as a fresh project.
+                    store
+                        .by_project_key
+                        .entry(PROJECT.to_owned())
+                        .and_modify(|s| s.connection = None);
+                });
             }
             panel.set_project(Some(PROJECT.to_owned()), Some(root), cx);
             if scenario.vault > 0 {
@@ -193,7 +210,7 @@ fn click(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
 }
 
 fn selected_id(cx: &mut TestAppContext, panel: &Entity<DatabasePanel>) -> Option<String> {
-    cx.update(|cx| panel.read(cx).selected_connection().map(|c| c.id))
+    cx.update(|cx| panel.read(cx).selected_connection(cx).map(|c| c.id))
 }
 
 #[test]
@@ -441,13 +458,15 @@ fn disconnect_clears_the_selection_and_stays_cleared(cx: &mut TestAppContext) {
     cx.update(|cx| panel.update(cx, |panel, cx| panel.refresh(cx)));
     frames(cx, window);
     assert_eq!(selected_id(cx, &panel), None);
-    let json = cx.update(|cx| panel.read(cx).store.to_persisted_json().expect("json"));
-    assert!(
-        cx.update(|cx| panel.read(cx).store.remembered_connection(PROJECT) == Some(DISCONNECTED))
-    );
+    let json = cx.update(|cx| {
+        let store = panel.read(cx).shared.read(cx).store();
+        assert_eq!(store.remembered_connection(&project()), Some(DISCONNECTED));
+        store.to_persisted_json().expect("json")
+    });
     cx.update(|cx| {
         panel.update(cx, |panel, cx| {
-            panel.store = DatabaseStore::from_persisted_json(&json).expect("a saved store");
+            let saved = DatabaseStore::from_persisted_json(&json).expect("a saved store");
+            seed(panel, cx, |store| *store = saved);
             panel.set_project(None, None, cx);
             panel.set_project(
                 Some(PROJECT.to_owned()),
@@ -545,7 +564,7 @@ fn the_tables_line_up_with_their_search_and_follow_it(cx: &mut TestAppContext) {
     let fixture = lab_fixture();
     cx.update(|cx| {
         panel.update(cx, |panel, cx| {
-            show_lab_workspace(panel, &fixture, "", Ok((Vec::new(), Vec::new())));
+            show_lab_workspace(panel, cx, &fixture, "", Ok((Vec::new(), Vec::new())));
             cx.notify();
         });
     });
@@ -644,7 +663,7 @@ fn a_query_with_no_rows_still_counts_them_and_an_error_is_a_plain_notice(cx: &mu
         cx.update(|cx| {
             panel.update(cx, |panel, cx| {
                 let reply = Ok((vec!["?column?".to_owned()], Vec::new()));
-                show_lab_workspace(panel, &fixture, "select 1 where 1 = 0", reply);
+                show_lab_workspace(panel, cx, &fixture, "select 1 where 1 = 0", reply);
                 cx.notify();
             });
         });
@@ -697,7 +716,7 @@ fn a_query_with_no_rows_still_counts_them_and_an_error_is_a_plain_notice(cx: &mu
         cx.update(|cx| {
             panel.update(cx, |panel, cx| {
                 let reply = Err("no such table: nope");
-                show_lab_workspace(panel, &fixture, "select * from nope", reply);
+                show_lab_workspace(panel, cx, &fixture, "select * from nope", reply);
                 cx.notify();
             });
         });
@@ -741,7 +760,7 @@ fn typing_beside_a_full_grid_lays_out_none_of_its_rows(cx: &mut TestAppContext) 
     let before = built(cx);
     cx.simulate_input(window, " + 2");
     assert_eq!(
-        cx.update(|cx| panel.read(cx).sql_for_test()).as_deref(),
+        cx.update(|cx| panel.read(cx).sql_for_test(cx)).as_deref(),
         Some("select 1 + 2")
     );
     assert_eq!(built(cx), before, "a key redraws the panel, not its rows");
@@ -790,7 +809,7 @@ fn the_query_box_grows_with_its_text_and_keeps_the_caret_in_view(cx: &mut TestAp
         })
     };
     let sql = |cx: &mut TestAppContext| {
-        cx.update(|cx| panel.read(cx).sql_for_test())
+        cx.update(|cx| panel.read(cx).sql_for_test(cx))
             .expect("a connection")
     };
     assert_eq!(box_height(cx), px(66.0), "3 rows");
@@ -908,7 +927,7 @@ fn a_blank_or_busy_editor_runs_nothing(cx: &mut TestAppContext) {
     press(cx, window, "ctrl-enter");
     assert_eq!(runs(cx), (3, 1));
     assert_eq!(
-        cx.update(|cx| panel.read(cx).sql_for_test()).as_deref(),
+        cx.update(|cx| panel.read(cx).sql_for_test(cx)).as_deref(),
         Some("selec\n1"),
         "the shortcuts type nothing"
     );
@@ -1060,7 +1079,7 @@ fn type_text(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) {
 /// The ids of the connections the open menu lists, top to bottom.
 fn menu_rows(cx: &mut TestAppContext, panel: &Entity<DatabasePanel>) -> Vec<String> {
     cx.update(|cx| {
-        let rows = panel.read(cx).menu_rows();
+        let rows = panel.read(cx).menu_rows(cx);
         (0..rows.len())
             .filter_map(|row| rows.get(row).map(|c| c.id.clone()))
             .collect()
@@ -1419,11 +1438,11 @@ fn render_design_screenshots() {
                    edit: &dyn Fn(&mut DatabasePanel, &mut gpui_kit::Context<'_, DatabasePanel>)| {
             ctx.update(|cx| {
                 panel.update(cx, |panel, cx| {
-                    panel.store = DatabaseStore::default();
+                    seed(panel, cx, |store| *store = DatabaseStore::default());
                     panel.vault_connections.clear();
                     panel.vault_status = None;
                     panel.editing = None;
-                    panel.project_key = None;
+                    panel.place = None;
                     panel.set_project(
                         Some(PROJECT.to_owned()),
                         Some(root.to_string_lossy().into_owned()),
@@ -1438,9 +1457,9 @@ fn render_design_screenshots() {
         shoot(&mut ctx, "a-empty-no-env");
         // (b) .env, a saved connection and Vault databases, disconnected: the plain list.
         set(&mut ctx, env_folder.path(), &|panel, cx| {
-            panel
-                .store
-                .save_connection(PROJECT, saved_connection(1, true));
+            seed(panel, cx, |store| {
+                store.save_connection(&project(), saved_connection(1, true));
+            });
             let token = panel.begin_vault_load_for_test();
             panel.finish_vault_load_for_test(token, (1..=2).map(vault_connection).collect(), cx);
             panel.disconnect(cx);
@@ -1516,10 +1535,10 @@ fn render_connection_menu_screenshots() {
         let folder = project_folder(true);
         ctx.update(|cx| {
             panel.update(cx, |panel, cx| {
-                panel.store = DatabaseStore::default();
-                panel
-                    .store
-                    .save_connection(PROJECT, saved_connection(1, true));
+                seed(panel, cx, |store| *store = DatabaseStore::default());
+                seed(panel, cx, |store| {
+                    store.save_connection(&project(), saved_connection(1, true));
+                });
                 panel.set_project(
                     Some(PROJECT.to_owned()),
                     Some(folder.path().to_string_lossy().into_owned()),
@@ -1619,11 +1638,12 @@ fn lab_vault_connection() -> PanelConnection {
 /// query `reply` for `sql` (rows, or an error).
 fn show_lab_workspace(
     panel: &mut DatabasePanel,
+    cx: &mut gpui_kit::Context<'_, DatabasePanel>,
     fixture: &LabFixture,
     sql: &str,
     reply: Result<(Vec<String>, Vec<conn_database::DatabaseRow>), &str>,
 ) {
-    let connection = panel.selected_connection().expect("an open connection");
+    let connection = panel.selected_connection(cx).expect("an open connection");
     let key = conn_database::api::connection_key(&connection);
     let nonce = panel.refresh_nonce;
     panel.tables_load = Some(super::KeyedLoad {
@@ -1642,10 +1662,9 @@ fn show_lab_workspace(
         data: Some(fixture.columns.clone()),
         error: None,
     });
-    let project = panel.project_key.clone().expect("a project");
-    panel
-        .store
-        .set_sql(&project, &connection.id, sql.to_owned());
+    seed(panel, cx, |store| {
+        store.set_sql(&project(), &connection.id, sql.to_owned());
+    });
     panel.synced_sql = None;
     panel.tab = "rows";
     panel.query = Some(match reply {
@@ -1761,12 +1780,12 @@ fn render_lab_parity_screenshots() {
                    edit: &dyn Fn(&mut DatabasePanel, &mut gpui_kit::Context<'_, DatabasePanel>)| {
             ctx.update(|cx| {
                 panel.update(cx, |panel, cx| {
-                    panel.store = DatabaseStore::default();
+                    seed(panel, cx, |store| *store = DatabaseStore::default());
                     panel.vault_connections.clear();
                     panel.vault_status = None;
                     panel.editing = None;
                     panel.menu_open = false;
-                    panel.project_key = None;
+                    panel.place = None;
                     panel.workspace_root = None;
                     if let Some(root) = root {
                         panel.set_project(
@@ -1787,8 +1806,8 @@ fn render_lab_parity_screenshots() {
         let away = point_at(4.0, LAB_HEIGHT_PX - 4.0);
 
         // The lab's first view: `.env` open on `tasks`, its rows.
-        set(&mut ctx, Some(env_folder.path()), true, &|panel, _| {
-            show_lab_workspace(panel, &fixture, LAB_SQL, rows());
+        set(&mut ctx, Some(env_folder.path()), true, &|panel, cx| {
+            show_lab_workspace(panel, cx, &fixture, LAB_SQL, rows());
         });
         hover(&mut ctx, away);
         shoot(&mut ctx, "connected");
@@ -1830,8 +1849,8 @@ fn render_lab_parity_screenshots() {
 
         // SQL as it is typed: every key colours what stands there, finished or not, and the box
         // grows with it. The image shows the colours the editor's theme has for them.
-        set(&mut ctx, Some(env_folder.path()), true, &|panel, _| {
-            show_lab_workspace(panel, &fixture, "", rows());
+        set(&mut ctx, Some(env_folder.path()), true, &|panel, cx| {
+            show_lab_workspace(panel, cx, &fixture, "", rows());
             let query = panel.query.as_mut().expect("a query");
             query.result = Some(std::rc::Rc::new(wide_result(6, 500, true)));
         });
@@ -1918,7 +1937,7 @@ fn render_lab_parity_screenshots() {
         // Vault's database open: its mark in the trigger, and the menu's check beside it.
         set(&mut ctx, Some(env_folder.path()), true, &|panel, cx| {
             panel.select_connection("vault:orbit", cx);
-            show_lab_workspace(panel, &fixture, LAB_SQL, Ok((Vec::new(), Vec::new())));
+            show_lab_workspace(panel, cx, &fixture, LAB_SQL, Ok((Vec::new(), Vec::new())));
             panel.query = None;
         });
         shoot(&mut ctx, "vault-connected");
@@ -1933,6 +1952,7 @@ fn render_lab_parity_screenshots() {
             panel.select_connection("vault:orbit", cx);
             show_lab_workspace(
                 panel,
+                cx,
                 &fixture,
                 "select * from nope",
                 Err("no such table: nope"),
@@ -1943,6 +1963,7 @@ fn render_lab_parity_screenshots() {
             panel.select_connection("vault:orbit", cx);
             show_lab_workspace(
                 panel,
+                cx,
                 &fixture,
                 "select 1 where 1 = 0",
                 Ok((vec!["?column?".to_owned()], Vec::new())),
@@ -2001,7 +2022,7 @@ fn point_at(x: f32, y: f32) -> Point<Pixels> {
 }
 
 fn busy(cx: &mut TestAppContext, panel: &Entity<DatabasePanel>) -> bool {
-    cx.read(|cx| panel.read(cx).has_active_or_unsaved_query())
+    cx.read(|cx| panel.read(cx).has_active_or_unsaved_query(cx))
 }
 
 #[gpui_kit::test]
@@ -2077,7 +2098,7 @@ fn a_late_vault_reply_leaves_another_threads_draft_alone(cx: &mut TestAppContext
     frames(cx, window);
     cx.update(|cx| {
         let panel = panel.read(cx);
-        assert_eq!(panel.sql_for_test().as_deref(), Some("select 'b'"));
+        assert_eq!(panel.sql_for_test(cx).as_deref(), Some("select 'b'"));
         assert_eq!(panel.sql_input.read(cx).value().as_ref(), "select 'b'");
         assert!(panel.query.is_none(), "the first thread's rows stay away");
         assert_eq!((panel.run_id, panel.runs.len()), (1, 0));
@@ -2107,12 +2128,12 @@ fn a_late_vault_reply_leaves_another_threads_draft_alone(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn a_failed_save_of_the_sql_counts_as_unsaved(cx: &mut TestAppContext) {
     let (_window, panel, _folder) = open_panel(cx, Scenario::default(), "dark-ocean");
-    cx.update(|cx| panel.update(cx, |panel, _| panel.note_persisted_for_test(false)));
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.note_persisted_for_test(false, cx)));
     assert!(
         busy(cx, &panel),
         "SQL the store could not write lives only here"
     );
-    cx.update(|cx| panel.update(cx, |panel, _| panel.note_persisted_for_test(true)));
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.note_persisted_for_test(true, cx)));
     assert!(!busy(cx, &panel));
 }
 
@@ -2128,7 +2149,7 @@ fn a_running_query_counts_as_busy(cx: &mut TestAppContext) {
     let (_window, panel, _folder) = open_panel(cx, scenario, "dark-ocean");
     let (first, second) = cx.update(|cx| {
         panel.update(cx, |panel, cx| {
-            let connection = panel.selected_connection().expect("a connection");
+            let connection = panel.selected_connection(cx).expect("a connection");
             let first = panel.begin_run(&connection, "select 1".to_owned(), cx);
             (
                 first,
@@ -2149,7 +2170,12 @@ fn a_running_query_counts_as_busy(cx: &mut TestAppContext) {
         busy(cx, &panel),
         "a superseded run still holds its connection"
     );
-    cx.update(|cx| assert!(panel.read(cx).active_run().is_none(), "but blocks no other"));
+    cx.update(|cx| {
+        assert!(
+            panel.read(cx).active_run(cx).is_none(),
+            "but blocks no other"
+        )
+    });
     finish(cx, first);
     finish(cx, first);
     assert!(!busy(cx, &panel));
@@ -2198,10 +2224,10 @@ fn a_query_stays_busy_through_a_visit_to_another_project(cx: &mut TestAppContext
 
     // The other project has the same `.env` database: it is not busy with this one's query.
     go(cx, "project-2");
-    cx.update(|cx| assert!(panel.read(cx).active_run().is_none()));
+    cx.update(|cx| assert!(panel.read(cx).active_run(cx).is_none()));
     go(cx, PROJECT);
     assert_eq!(
-        cx.update(|cx| panel.read(cx).sql_for_test()).as_deref(),
+        cx.update(|cx| panel.read(cx).sql_for_test(cx)).as_deref(),
         Some("select pg_sleep(60)")
     );
     assert!(labelled(cx, window, "Running…"));
@@ -2233,7 +2259,7 @@ fn a_table_clicked_twice_is_browsed_once(cx: &mut TestAppContext) {
     let fixture = lab_fixture();
     cx.update(|cx| {
         panel.update(cx, |panel, cx| {
-            show_lab_workspace(panel, &fixture, "", Ok((Vec::new(), Vec::new())));
+            show_lab_workspace(panel, cx, &fixture, "", Ok((Vec::new(), Vec::new())));
             cx.notify();
         });
     });
@@ -2296,4 +2322,480 @@ fn sql_typed_with_nowhere_to_file_it_is_unsaved(cx: &mut TestAppContext) {
     .expect("window");
     cx.run_until_parked();
     assert!(busy(cx, &panel), "no project or connection holds this SQL");
+}
+
+/// Opens a panel made by `build` in a window of its own, on the app's shared store.
+fn open_another(
+    cx: &mut TestAppContext,
+    build: impl FnOnce(
+        &mut gpui_kit::Window,
+        &mut gpui_kit::Context<'_, DatabasePanel>,
+    ) -> DatabasePanel
+    + 'static,
+) -> (AnyWindowHandle, Entity<DatabasePanel>) {
+    let (window, panel) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Point::default(),
+                    size(px(PANEL_WIDTH_PX), px(PANEL_HEIGHT_PX)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| cx.new(|cx| build(window, cx)),
+        )
+        .expect("a window")
+    });
+    frames(cx, window);
+    (window, panel)
+}
+
+/// A thread's panel on `project` (a key as threads have it), without a folder.
+fn open_thread(
+    cx: &mut TestAppContext,
+    project: Option<&str>,
+) -> (AnyWindowHandle, Entity<DatabasePanel>) {
+    let project = project.map(str::to_owned);
+    open_another(cx, move |window, cx| {
+        let mut panel = DatabasePanel::new(tokens_for("dark-ocean"), window, cx);
+        panel.set_project(project, None, cx);
+        panel
+    })
+}
+
+fn open_general(
+    cx: &mut TestAppContext,
+    panel_id: &'static str,
+) -> (AnyWindowHandle, Entity<DatabasePanel>) {
+    open_another(cx, move |window, cx| {
+        DatabasePanel::general(panel_id, tokens_for("dark-ocean"), window, cx)
+    })
+}
+
+/// Fills in and saves the form of a new connection called `name`. Returns its id.
+fn add_connection(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    panel: &Entity<DatabasePanel>,
+    name: &str,
+) -> String {
+    let id = cx
+        .update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.begin_add_connection(true, window, cx);
+                let form = panel.editing.as_mut().expect("a form");
+                form.draft.name = name.to_owned();
+                form.draft.connection.driver = DatabaseDriver::Sqlite;
+                form.draft.connection.database = format!("/nonexistent/{name}.sqlite");
+                let id = form.draft.id.clone();
+                panel.save_editing(window, cx);
+                id
+            })
+        })
+        .expect("a window");
+    frames(cx, window);
+    id
+}
+
+/// Types `sql` over what the editor holds.
+fn type_sql(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    panel: &Entity<DatabasePanel>,
+    sql: &str,
+) {
+    cx.update_window(window, |_, window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.sql_input.update(cx, |state, cx| {
+                state.set_value(sql.to_owned(), window, cx);
+                cx.emit(gpui_kit::component::input::InputEvent::Change);
+            });
+        });
+    })
+    .expect("a window");
+    cx.run_until_parked();
+    frames(cx, window);
+}
+
+fn names(cx: &mut TestAppContext, panel: &Entity<DatabasePanel>) -> Vec<String> {
+    cx.read(|cx| {
+        let connections = panel.read(cx).connections(cx);
+        connections.into_iter().map(|c| c.name).collect()
+    })
+}
+
+fn editor(cx: &mut TestAppContext, panel: &Entity<DatabasePanel>) -> String {
+    cx.read(|cx| panel.read(cx).sql_input.read(cx).value().to_string())
+}
+
+fn choose(cx: &mut TestAppContext, panel: &Entity<DatabasePanel>, id: &str) {
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.select_connection(id, cx)));
+    cx.run_until_parked();
+}
+
+fn on_disk(path: &Path) -> DatabaseStore {
+    let json = std::fs::read_to_string(path).expect("a saved file");
+    DatabaseStore::from_persisted_json(&json).expect("a readable file")
+}
+
+#[gpui_kit::test]
+fn two_database_panels_never_undo_each_others_saves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("database.json");
+    cx.update(|cx| SharedStore::start_at(Some(path.clone()), cx));
+    let (window_a, a) = open_thread(cx, Some(PROJECT));
+    let (window_b, b) = open_thread(cx, Some(PROJECT));
+
+    add_connection(cx, window_a, &a, "first");
+    let second = add_connection(cx, window_b, &b, "second");
+    type_sql(cx, window_b, &b, "select 2");
+    for panel in [&a, &b] {
+        assert_eq!(names(cx, panel), ["first", "second"]);
+    }
+    let saved = on_disk(&path);
+    let saved_names: Vec<&str> = saved
+        .saved_connections(&project())
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(saved_names, ["first", "second"]);
+    assert_eq!(saved.sql(&project(), &second), "select 2");
+
+    // The SQL is the project's: the other panel's editor follows, so typing there adds to it.
+    frames(cx, window_a);
+    assert_eq!(editor(cx, &a), "select 2");
+    type_sql(cx, window_a, &a, "select 2, 3");
+    frames(cx, window_b);
+    assert_eq!(editor(cx, &b), "select 2, 3");
+    // A panel on another project keeps its own, in the same file.
+    let (window_c, c) = open_thread(cx, Some("project-2"));
+    assert!(names(cx, &c).is_empty());
+    add_connection(cx, window_c, &c, "third");
+    assert_eq!(names(cx, &a), ["first", "second"]);
+
+    // The next start of the app reads all of it.
+    cx.update(|cx| SharedStore::start_at(Some(path.clone()), cx));
+    let (_, again) = open_thread(cx, Some(PROJECT));
+    assert_eq!(names(cx, &again), ["first", "second"]);
+    assert_eq!(editor(cx, &again), "select 2, 3");
+
+    // Removing a connection in one panel removes it in the other.
+    cx.update(|cx| b.update(cx, |b, cx| b.delete_selected_connection(cx)));
+    cx.run_until_parked();
+    for panel in [&a, &b] {
+        assert_eq!(names(cx, panel), ["first"]);
+    }
+    assert_eq!(selected_id(cx, &a), None);
+}
+
+#[gpui_kit::test]
+fn a_stale_connection_form_overwrites_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("database.json");
+    cx.update(|cx| SharedStore::start_at(Some(path.clone()), cx));
+    let (window_a, a) = open_thread(cx, Some(PROJECT));
+    let (window_b, b) = open_thread(cx, Some(PROJECT));
+    for (removed, reason) in [
+        (true, "This connection was removed in another panel"),
+        (false, "This connection was changed in another panel"),
+    ] {
+        let id = add_connection(cx, window_a, &a, "shop");
+        let edit = |cx: &mut TestAppContext,
+                    window: AnyWindowHandle,
+                    panel: &Entity<DatabasePanel>,
+                    host: &str| {
+            cx.update_window(window, |_, window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.begin_edit_selected(window, cx);
+                    let form = panel.editing.as_mut().expect("a form");
+                    form.draft.connection.host = host.to_owned();
+                });
+            })
+            .expect("a window");
+            frames(cx, window);
+        };
+        edit(cx, window_a, &a, "typed-in-a");
+        if removed {
+            cx.update(|cx| b.update(cx, |b, cx| b.delete_selected_connection(cx)));
+        } else {
+            edit(cx, window_b, &b, "saved-in-b");
+            click(cx, window_b, "db-form-save");
+        }
+        cx.run_until_parked();
+        let result_of_b = on_disk(&path);
+
+        // Save, and Enter in a field, write nothing.
+        frames(cx, window_a);
+        click(cx, window_a, "db-form-save");
+        cx.update_window(window_a, |_, window, cx| {
+            a.update(cx, |a, cx| a.save_editing(window, cx));
+        })
+        .expect("a window");
+        frames(cx, window_a);
+        assert_eq!(on_disk(&path), result_of_b, "removed: {removed}");
+        cx.read(|cx| {
+            let form = a.read(cx).editing.as_ref().expect("the form stays");
+            assert_eq!(form.draft.connection.host, "typed-in-a");
+            assert_eq!(form.draft.name, "shop");
+            let message = form.conflict.expect("a reason").message();
+            assert!(message.starts_with(reason), "{message}");
+        });
+        assert!(shown(cx, window_a, "db-form-conflict"), "and says why");
+        assert!(!shown(cx, window_a, "db-form-save"));
+
+        // What was typed can become a connection of its own, beside what B left.
+        click(cx, window_a, "db-form-save-new");
+        assert!(cx.read(|cx| a.read(cx).editing.is_none()));
+        let saved = on_disk(&path);
+        let hosts: Vec<(bool, &str)> = saved
+            .saved_connections(&project())
+            .iter()
+            .filter(|c| c.name == "shop")
+            .map(|c| (c.id == id, c.connection.host.as_str()))
+            .collect();
+        if removed {
+            assert_eq!(hosts, [(false, "typed-in-a")], "the removed one stays away");
+            cx.update(|cx| a.update(cx, |a, cx| a.delete_selected_connection(cx)));
+        } else {
+            assert_eq!(hosts, [(true, "saved-in-b"), (false, "typed-in-a")]);
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_failed_write_keeps_the_earlier_file_and_counts_as_unsaved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("database.json");
+    cx.update(|cx| SharedStore::start_at(Some(path.clone()), cx));
+    let (window_a, a) = open_thread(cx, Some(PROJECT));
+    let (_, b) = open_thread(cx, Some(PROJECT));
+    let id = add_connection(cx, window_a, &a, "first");
+    type_sql(cx, window_a, &a, "select 1");
+    assert!(!busy(cx, &a));
+    let earlier = on_disk(&path);
+
+    // Nothing can be written where the writer puts its new file.
+    let blocked = dir.path().join("database.json.tmp");
+    std::fs::create_dir(&blocked).expect("a folder in the way");
+    type_sql(cx, window_a, &a, "select 2");
+    assert!(busy(cx, &a), "the SQL lives only in this process");
+    assert!(busy(cx, &b), "whichever panel is asked");
+    assert_eq!(on_disk(&path), earlier);
+
+    std::fs::remove_dir(&blocked).expect("out of the way");
+    type_sql(cx, window_a, &a, "select 3");
+    assert!(!busy(cx, &a));
+    assert!(!busy(cx, &b));
+    assert_eq!(on_disk(&path).sql(&project(), &id), "select 3");
+}
+
+/// The new copy of an update read the file when it started. It takes what the old copy wrote since,
+/// and never writes its older state over that.
+#[gpui_kit::test]
+fn a_panel_follows_what_another_conn_wrote_last(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("database.json");
+    cx.update(|cx| SharedStore::start_at(Some(path.clone()), cx));
+    let (window, panel) = open_thread(cx, Some(PROJECT));
+    let id = add_connection(cx, window, &panel, "first");
+    type_sql(cx, window, &panel, "select 1");
+
+    let mut later = on_disk(&path);
+    later.set_sql(&project(), &id, "select 'later'".to_owned());
+    std::fs::write(&path, later.to_persisted_json().expect("json")).expect("the other Conn");
+    cx.update(DatabasePanel::reload_saved);
+    frames(cx, window);
+    assert_eq!(editor(cx, &panel), "select 'later'");
+    type_sql(cx, window, &panel, "select 'later', 2");
+    assert_eq!(on_disk(&path).sql(&project(), &id), "select 'later', 2");
+}
+
+/// `database.json` as Conn wrote it before General had a place in it.
+const EARLIER_FILE: &str = r#"{
+  "byProjectKey": {
+    "project-1": {
+      "connection": "aaaa1111",
+      "connections": [
+        {
+          "id": "aaaa1111", "name": "Staging", "source": "manual", "driver": "pgsql",
+          "host": "db.example.test", "port": 5432, "database": "app", "username": "reader",
+          "password": "synthetic-password"
+        }
+      ],
+      "sqlByConnection": { "aaaa1111": "select 1", "env": "select 'env'" }
+    },
+    "mini/project-1": { "connection": "", "connections": [], "sqlByConnection": {} }
+  }
+}"#;
+
+#[gpui_kit::test]
+fn an_earlier_database_file_loads_and_is_kept_as_it_was(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("database.json");
+    std::fs::write(&path, EARLIER_FILE).expect("an earlier file");
+    cx.update(|cx| SharedStore::start_at(Some(path.clone()), cx));
+    let (window, panel) = open_thread(cx, Some(PROJECT));
+    assert_eq!(names(cx, &panel), ["Staging"]);
+    assert_eq!(selected_id(cx, &panel).as_deref(), Some("aaaa1111"));
+    assert_eq!(editor(cx, &panel), "select 1");
+    let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).expect("json");
+    assert_eq!(
+        json(&std::fs::read_to_string(&path).expect("file")),
+        json(EARLIER_FILE)
+    );
+
+    // A save changes its own part and nothing else.
+    type_sql(cx, window, &panel, "select 2");
+    let mut wanted = json(EARLIER_FILE);
+    wanted["byProjectKey"]["project-1"]["sqlByConnection"]["aaaa1111"] = "select 2".into();
+    assert_eq!(json(&std::fs::read_to_string(&path).expect("file")), wanted);
+}
+
+#[gpui_kit::test]
+fn general_database_panels_keep_their_own_sql(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("database.json");
+    cx.update(|cx| SharedStore::start_at(Some(path.clone()), cx));
+    let (window_a, a) = open_general(cx, "window-a");
+    let (window_b, b) = open_general(cx, "window-b");
+    let id = add_connection(cx, window_a, &a, "shared");
+    assert_eq!(names(cx, &b), ["shared"]);
+    assert_eq!(selected_id(cx, &b), None, "A's choice is A's");
+    choose(cx, &b, &id);
+    frames(cx, window_b);
+    type_sql(cx, window_a, &a, "select 'a'");
+    type_sql(cx, window_b, &b, "select 'b'");
+    frames(cx, window_a);
+    assert_eq!(editor(cx, &a), "select 'a'");
+    assert_eq!(editor(cx, &b), "select 'b'");
+
+    // A thread sees none of it, whatever its project is called.
+    for name in ["general", "General", "window-a", "default", ""] {
+        let (_, thread) = open_thread(cx, Some(name));
+        assert!(names(cx, &thread).is_empty(), "{name:?}");
+        assert_eq!(selected_id(cx, &thread), None, "{name:?}");
+    }
+
+    // After a restart each id gets its choice and SQL back; a new id starts with neither.
+    cx.update(|cx| SharedStore::start_at(Some(path.clone()), cx));
+    let (_, a) = open_general(cx, "window-a");
+    let (_, b) = open_general(cx, "window-b");
+    let (_, new) = open_general(cx, "window-c");
+    for (panel, sql) in [(&a, "select 'a'"), (&b, "select 'b'")] {
+        assert_eq!(selected_id(cx, panel).as_deref(), Some(id.as_str()));
+        assert_eq!(editor(cx, panel), sql);
+    }
+    assert_eq!(selected_id(cx, &new), None);
+    assert_eq!(names(cx, &new), ["shared"]);
+
+    // Closing A for good leaves B and the connection.
+    cx.update(|cx| DatabasePanel::forget_general_panels(|id| id == "window-a", cx));
+    cx.run_until_parked();
+    let saved = on_disk(&path);
+    let kept: Vec<&str> = saved.general.panels.keys().map(String::as_str).collect();
+    assert_eq!(kept, ["window-b"]);
+    assert_eq!(
+        saved.sql(&PanelPlace::General("window-b".into()), &id),
+        "select 'b'"
+    );
+    assert_eq!(names(cx, &b), ["shared"]);
+    assert_eq!(selected_id(cx, &b).as_deref(), Some(id.as_str()));
+
+    // Removing the connection removes it everywhere.
+    cx.update(|cx| b.update(cx, |b, cx| b.delete_selected_connection(cx)));
+    cx.run_until_parked();
+    assert!(names(cx, &new).is_empty());
+    assert_eq!(
+        on_disk(&path).sql(&PanelPlace::General("window-b".into()), &id),
+        ""
+    );
+}
+
+#[gpui_kit::test]
+fn a_general_panel_offers_no_env_and_speaks_of_no_project(cx: &mut TestAppContext) {
+    let (window, panel) = open_general(cx, "window-a");
+    // A project handed to it changes nothing: General is told once.
+    let folder = project_folder(true);
+    let root = folder.path().to_string_lossy().into_owned();
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.set_project(Some(PROJECT.to_owned()), Some(root), cx);
+        });
+    });
+    let texts = |cx: &mut TestAppContext| -> Vec<String> {
+        frames(cx, window);
+        cx.update_window(window, |_, window, _| {
+            window
+                .elements()
+                .iter()
+                .filter_map(|element| element.label().map(str::to_owned))
+                .collect()
+        })
+        .expect("a window")
+    };
+    let silent = |texts: &[String]| {
+        for text in texts {
+            let lower = text.to_lowercase();
+            for word in ["project", "thread", ".env"] {
+                assert!(!lower.contains(word), "{text:?} speaks of {word:?}");
+            }
+        }
+    };
+    let empty = texts(cx);
+    assert!(
+        empty.iter().any(|text| text == "No database connected"),
+        "{empty:?}"
+    );
+    silent(&empty);
+    assert!(!cx.read(|cx| panel.read(cx).offers_env_connection_for_test(cx)));
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            let mut answer = panel.run_agent_query("select 1".to_owned(), None, cx);
+            let refusal = answer
+                .try_recv()
+                .expect("an answer")
+                .expect_err("nothing chosen");
+            silent(&[refusal]);
+            // Vault's databases are listed as in a project.
+            let token = panel.begin_vault_load_for_test();
+            panel.finish_vault_load_for_test(token, vec![vault_connection(1)], cx);
+        });
+    });
+    add_connection(cx, window, &panel, "saved");
+    let workspace = texts(cx);
+    silent(&workspace);
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.disconnect(cx)));
+    let list = texts(cx);
+    assert!(list.iter().any(|text| text == "saved"), "{list:?}");
+    assert!(
+        list.iter().any(|text| text == "Vault database 1"),
+        "{list:?}"
+    );
+    silent(&list);
+}
+
+#[gpui_kit::test]
+fn a_thread_without_a_project_saves_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("database.json");
+    cx.update(|cx| SharedStore::start_at(Some(path.clone()), cx));
+    let (window_general, general) = open_general(cx, "window-a");
+    add_connection(cx, window_general, &general, "general's");
+    let before = on_disk(&path);
+
+    let (window, panel) = open_thread(cx, None);
+    assert!(shown(cx, window, "db-no-project"));
+    assert!(labelled(cx, window, "No project"));
+    assert!(
+        names(cx, &panel).is_empty(),
+        "it never falls back to General"
+    );
+    add_connection(cx, window, &panel, "lost");
+    type_sql(cx, window, &panel, "select 1");
+    choose(cx, &panel, "lost");
+    frames(cx, window);
+    assert!(shown(cx, window, "db-no-project"));
+    assert_eq!(on_disk(&path), before);
 }

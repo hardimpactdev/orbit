@@ -52,6 +52,7 @@ The first frames carry the newest lines; `first_done: true` marks their end. `dr
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance matches this identifier. |
+| `409` | `instance.logs_unsupported` | macOS VMs do not support container log snapshots or streams. |
 | `409` | `instance.lifecycle_conflict` | The Instance has no container yet, such as a production Instance before its first release. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `lines` is outside 1 to 1000, or `follow` is not `true` or `false` (per-field messages in `error.details`). |
 | `429` | `log.limit` | With `follow=true`: the Hub follows 16 live logs over the message bus already, or 6 of this node, or the node serves as many as it may. Close one and try again. |

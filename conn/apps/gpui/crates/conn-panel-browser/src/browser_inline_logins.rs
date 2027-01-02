@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::chrome::FloatingSurfaceExt as _;
 
 // ── The extension's numbers (`picker.html`, `inline.js` `position()`) ──────────────────────────
 
@@ -898,6 +899,7 @@ pub(super) fn render_picker<T: 'static>(
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down_out(cx.listener(move |this, _, window, cx| dismiss(this, window, cx)))
+        .dismissed_by_press_on_sheet(|_, _| {})
         .w(px(size.0))
         .max_h(px(size.1))
         .overflow_y_scroll()
@@ -1144,10 +1146,26 @@ impl InlineLogins {
 /// `hang.example` never answers, and `broken.example` answers with an error.
 #[cfg(any(test, feature = "test-support"))]
 pub(super) async fn stub_lookup(url: String, allow_unlock: bool) -> VaultLoginsResponse {
-    if url.contains("hang.example") {
+    if stub_hangs(&url) {
         return std::future::pending().await;
     }
     stub_logins(&url, allow_unlock)
+}
+
+/// Whether the canned Vault never answers for `url`.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn stub_hangs(url: &str) -> bool {
+    url.contains("hang.example")
+}
+
+/// `task` once it has its canned answer. The panel's own task then finds it there. Asked too early, it
+/// would be woken from the runtime's thread, which the test scheduler refuses.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn answered<T>(task: tokio::task::JoinHandle<T>) -> tokio::task::JoinHandle<T> {
+    while !task.is_finished() {
+        std::thread::yield_now();
+    }
+    task
 }
 
 /// Canned Vault answers for tests, by host.

@@ -17,12 +17,11 @@ use orbit_proto::lan_route::{
     WireGuardLanPeers, decide_lan_peer,
 };
 use orbit_proto::state::{
-    NodeState, WireGuardInterfaceState, WireGuardObservation, WireGuardPeerObservation,
+    NodeState, Sequence, WireGuardInterfaceState, WireGuardObservation, WireGuardPeerObservation,
     WireGuardPeerPath,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 /// Persistent keepalive interval (seconds) set on Cluster LAN peers, matching Linux.
 pub const LAN_PERSISTENT_KEEPALIVE: u16 = 25;
@@ -604,6 +603,9 @@ pub fn parse_rtm_get_reply(buf: &[u8], expected_pid: i32, expected_seq: i32) -> 
     })
 }
 
+/// How long after a report that the Hub did not take the next one goes out: at the next heartbeat, as on Linux.
+const UNCONFIRMED_RETRY: Duration = Duration::from_secs(orbit_proto::HEARTBEAT_INTERVAL_SECS);
+
 /// Decoupled, serialized `NodeState` publisher for macOS nodes.
 ///
 /// Runs slow full observations (`full_observe`: package-manager and VMPal scans) concurrently with
@@ -611,8 +613,12 @@ pub fn parse_rtm_get_reply(buf: &[u8], expected_pid: i32, expected_seq: i32) -> 
 /// `wireguard` straight away from the cached state without blocking behind slow scans. Whenever a
 /// full observation completes, `refresh_network` runs again right before publishing so stale
 /// addresses captured before a roam can never overwrite newer network state.
+///
+/// `publish` answers whether the Hub took the report. One it did not take goes out again after [`UNCONFIRMED_RETRY`], with the
+/// network as it is then and a number of its own, unless a newer report went out before. The message bus says that a Hub is
+/// there before that Hub answers anything, so the first report to it can be lost.
 pub struct StatePublisher<FO, RN, FB, P> {
-    pub boot_id: Uuid,
+    pub sequence: Sequence,
     pub full_observe: FO,
     pub refresh_network: RN,
     pub fast_baseline: FB,
@@ -627,7 +633,7 @@ where
     RNFut: Future<Output = NodeState>,
     FB: FnMut() -> NodeState,
     P: FnMut(NodeState) -> PFut,
-    PFut: Future<Output = ()>,
+    PFut: Future<Output = bool>,
 {
     pub async fn run(
         self,
@@ -636,7 +642,7 @@ where
         shutdown: CancellationToken,
     ) {
         let StatePublisher {
-            boot_id,
+            sequence,
             mut full_observe,
             mut refresh_network,
             mut fast_baseline,
@@ -670,13 +676,20 @@ where
         };
 
         let publisher = async {
-            let mut seq: u64 = 0;
             let mut cached: Option<NodeState> = None;
+            let mut retry_at: Option<tokio::time::Instant> = None;
             loop {
                 enum Event {
                     Full(Box<NodeState>),
+                    /// The last state again, with the network as it is now.
                     Network,
                 }
+                let retry_due = async {
+                    match retry_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                };
                 let event = tokio::select! {
                     biased;
                     () = shutdown.cancelled() => break,
@@ -691,6 +704,7 @@ where
                         };
                         Event::Full(Box::new(report))
                     }
+                    () = retry_due => Event::Network,
                 };
                 let mut report = match event {
                     Event::Full(full) => {
@@ -710,10 +724,9 @@ where
                         refreshed
                     }
                 };
-                seq += 1;
-                report.boot_id = Some(boot_id);
-                report.seq = seq;
-                publish(report).await;
+                sequence.stamp(&mut report);
+                let taken = publish(report).await;
+                retry_at = (!taken).then(|| tokio::time::Instant::now() + UNCONFIRMED_RETRY);
             }
         };
 
@@ -2661,6 +2674,7 @@ mod tests {
             tool_names: BTreeMap::new(),
             tool_updates: BTreeMap::new(),
             tool_updates_checked_at: None,
+            packages: Default::default(),
             settings: String::new(),
             reserved: BTreeMap::new(),
             apt_repositories: BTreeMap::new(),
@@ -2681,7 +2695,10 @@ mod tests {
             vm_observations: BTreeMap::new(),
             devices: None,
             device_settings: None,
+            remote_control_terminal: None,
+            remote_control_terminal_digest: None,
             vm_templates: Vec::new(),
+            database_sizes: None,
             running_vm_templates: Vec::new(),
             vm_template_clis: None,
             lan_addresses,
@@ -2727,7 +2744,7 @@ mod tests {
             let shutdown = shutdown.clone();
             async move {
                 StatePublisher {
-                    boot_id: Uuid::new_v4(),
+                    sequence: Sequence::default(),
                     full_observe: move || {
                         let n = scan_count.fetch_add(1, Ordering::SeqCst);
                         let lan_snapshot = current_lan_scan.lock().unwrap().clone();
@@ -2763,6 +2780,7 @@ mod tests {
                         async move {
                             sink.lock().unwrap().push(report);
                             notify.notify_one();
+                            true
                         }
                     },
                 }
@@ -2821,6 +2839,61 @@ mod tests {
 
         shutdown.cancel();
         pub_handle.await.unwrap();
+    }
+
+    /// A Hub is there before it answers, so it can miss the only report that its arrival brings. It gets that state again soon,
+    /// above the lost one, and not again once it has it.
+    #[tokio::test(start_paused = true)]
+    async fn state_publisher_sends_a_report_again_until_the_hub_takes_it() {
+        let (home, away) = (
+            Ipv4Addr::new(192, 168, 1, 180),
+            Ipv4Addr::new(172, 20, 10, 3),
+        );
+        let lan = Arc::new(std::sync::Mutex::new(home));
+        let current = Arc::clone(&lan);
+        let scans = Arc::new(AtomicUsize::new(0));
+        let scanned = Arc::clone(&scans);
+        let (sent, mut reports) = mpsc::unbounded_channel();
+        let (full, wanted) = mpsc::channel(1);
+        let shutdown = CancellationToken::new();
+        let publisher = StatePublisher {
+            sequence: Sequence::default(),
+            full_observe: move || {
+                scanned.fetch_add(1, Ordering::SeqCst);
+                let mut state = blank_state("nick", vec![home]);
+                state.settings = "scanned".into();
+                std::future::ready(Some(state))
+            },
+            refresh_network: move |mut report: NodeState| {
+                report.lan_addresses = vec![*current.lock().unwrap()];
+                std::future::ready(report)
+            },
+            fast_baseline: || blank_state("nick", Vec::new()),
+            publish: move |report: NodeState| {
+                let taken = report.seq > 2;
+                sent.send((tokio::time::Instant::now(), report)).unwrap();
+                std::future::ready(taken)
+            },
+        };
+        let running = tokio::spawn(publisher.run(wanted, Arc::default(), shutdown.clone()));
+
+        full.send(()).await.unwrap();
+        let (mut before, first) = reports.recv().await.unwrap();
+        assert_eq!((first.seq, first.lan_addresses), (1, vec![home]));
+        *lan.lock().unwrap() = away;
+        for seq in [2, 3] {
+            let (at, again) = reports.recv().await.unwrap();
+            assert_eq!(at - before, UNCONFIRMED_RETRY);
+            assert_eq!((again.seq, again.lan_addresses), (seq, vec![away]));
+            assert_eq!(again.settings, "scanned", "the whole state");
+            before = at;
+        }
+        let more = tokio::time::timeout(Duration::from_secs(3600), reports.recv()).await;
+        assert!(more.is_err(), "the Hub has it");
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+
+        shutdown.cancel();
+        running.await.unwrap();
     }
 
     #[cfg(target_os = "macos")]

@@ -5,7 +5,7 @@ use chrono::Utc;
 use orbit_hub_core::development_mail;
 use serde_json::Value;
 
-use super::{CADDY_ROLES, claim_send, converge_locked, normalize_domain};
+use super::{CADDY_ROLES, claim_send, clear_departed, normalize_domain, paths, send_sites};
 use crate::{
     AppState,
     db::{
@@ -80,8 +80,16 @@ impl Desired {
     /// Router and private DNS follow it.
     pub async fn publish(self, state: &AppState, step: &str) -> Result<(), JobError> {
         // The Cluster before the node's send, as every Route change takes them.
-        let cluster = RouteChanges::lock_managed(state, &self.node).await?;
-        let send = claim_send(state, &self.node).await?;
+        let node = self.node.as_str();
+        let held = paths::unlocked(state, move || async move {
+            let cluster = RouteChanges::lock_managed(state, node).await?;
+            let send = claim_send(state, node).await?;
+            clear_departed(state, node).await?;
+            // The inbox itself is on the node. Its visitors come through the Router.
+            let admission = Box::pin(paths::open_routes(state, node, &[], true)).await?;
+            Ok((cluster, send, admission))
+        });
+        let (cluster, send, _admission) = Box::pin(held).await?;
         let conflict = || {
             JobError::coded(
                 "route.domain_conflict",
@@ -124,18 +132,13 @@ impl Desired {
             routes::set_status(candidate.id, "pending", Utc::now())
                 .await
                 .map_err(db_err)?;
+            candidate.status = "pending".into();
         }
         let changed = !self.matches(&candidate);
         candidate.domain = self.domain;
         candidate.upstream = Some(self.upstream);
-        converge_locked(
-            state,
-            &self.node,
-            &[candidate.id],
-            Some(&candidate),
-            Some(step),
-        )
-        .await?;
+        let candidates = std::slice::from_ref(&candidate);
+        send_sites(state, &self.node, candidates, Some(step)).await?;
         if changed {
             routes::activate_mailpit(&candidate, Utc::now())
                 .await
@@ -191,8 +194,15 @@ async fn remove(
     caddy_remains: bool,
     step: &str,
 ) -> Result<(), JobError> {
-    let mut cluster = RouteChanges::lock_managed(state, node).await?;
-    let send = claim_send(state, node).await?;
+    let held = paths::unlocked(state, move || async move {
+        let cluster = RouteChanges::lock_managed(state, node).await?;
+        let send = claim_send(state, node).await?;
+        if caddy_remains {
+            clear_departed(state, node).await?;
+        }
+        Ok((cluster, send))
+    });
+    let (mut cluster, send) = Box::pin(held).await?;
     let Some(route) = route_on(node, own).await? else {
         return Ok(());
     };
@@ -200,7 +210,7 @@ async fn remove(
         .await
         .map_err(db_err)?;
     if caddy_remains {
-        converge_locked(state, node, &[], None, Some(step)).await?;
+        send_sites(state, node, &[], Some(step)).await?;
     } else {
         cluster = cluster.without_member_caddies();
     }

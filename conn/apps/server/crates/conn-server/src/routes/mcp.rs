@@ -39,6 +39,10 @@ pub fn router() -> Router<AppState> {
 /// The service for these deps, or `None` without an engine and environment. `listen_address`
 /// is where the server listens: the URL in every agent credential.
 pub fn service(deps: &Deps, listen_address: SocketAddr) -> Option<Arc<McpService>> {
+    config(deps, listen_address).map(McpService::new)
+}
+
+pub(super) fn config(deps: &Deps, listen_address: SocketAddr) -> Option<McpConfig> {
     let engine = deps.engine.clone()?;
     let environment = deps.environment.clone()?;
     let descriptor = environment.descriptor();
@@ -46,7 +50,7 @@ pub fn service(deps: &Deps, listen_address: SocketAddr) -> Option<Arc<McpService
     let defaults = environment.clone();
     let directory = environment.clone();
     let refresh_deps = deps.clone();
-    Some(McpService::new(McpConfig {
+    Some(McpConfig {
         listen_address,
         refresh_provider: Some(Arc::new(move |id| {
             let deps = refresh_deps.clone();
@@ -91,7 +95,7 @@ pub fn service(deps: &Deps, listen_address: SocketAddr) -> Option<Arc<McpService
         pull_requests: crate::methods::pull_requests::mcp_host(deps),
         clone_repository: Some(crate::methods::source_control::clone_host(deps)),
         thread_filings: deps.thread_filings.clone(),
-    }))
+    })
 }
 
 /// The settings file as it stands (sparse: only what differs from the defaults).

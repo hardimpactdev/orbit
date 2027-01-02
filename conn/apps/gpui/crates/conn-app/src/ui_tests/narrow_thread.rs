@@ -1,6 +1,7 @@
-//! A thread beside a wide right panel. At 360px or less it has 16px sides instead of 48px, the
-//! header leaves out the project name and the composer the effort word, and everything it shows
-//! stays inside it down to the 280px the seam allows.
+//! A thread beside a wide right panel. The composer and the messages are one column at every
+//! width, 4px from the thread's card until it is 736px wide. At 360px or less the header leaves
+//! out the project name and the composer the effort word, and everything the thread shows stays
+//! inside it down to the 280px the seam allows.
 
 use conn_state::{ItemStatus, ThreadState, TimelineEntry};
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
@@ -131,41 +132,101 @@ fn inside(outer: Bounds<Pixels>, inner: Bounds<Pixels>) -> bool {
         && inner.bottom() <= outer.bottom() + slack
 }
 
-#[gpui_kit::test]
-fn a_thread_of_360_or_less_has_16px_sides_and_leaves_out_the_project_and_effort_word(
-    cx: &mut TestAppContext,
+/// The composer and the messages are one column in the thread `chat`: the composer 736px wide or
+/// 4px from both sides, and `text` (elements as wide as the messages' text) and the composer's
+/// own 16px inside each of its sides. `prompt` is a message of the user's, which ends there too.
+pub(crate) fn assert_one_column(
+    window: &gpui_kit::Window,
+    chat: Bounds<Pixels>,
+    text: &[&str],
+    prompt: &str,
 ) {
+    let px = |value: Pixels| f32::from(value);
+    let near = |a: f32, b: f32, what: &str| {
+        assert!((a - b).abs() <= 0.51, "{what} in {chat:?}: {a}, not {b}");
+    };
+    let find = |id: &str| window.find(id.to_owned()).bounds();
+    let card = find("chat-composer-card");
+    let side = ((px(chat.size.width) - 736.0) / 2.0).max(4.0);
+    near(px(card.left() - chat.left()), side, "left of the composer");
+    near(
+        px(chat.right() - card.right()),
+        side,
+        "right of the composer",
+    );
+    near(
+        px(chat.bottom() - card.bottom()),
+        4.0 + 4.0,
+        "under the composer, to the window",
+    );
+    let (left, right) = (px(card.left()) + 16.0, px(card.right()) - 16.0);
+    for id in text {
+        near(px(find(id).left()), left, id);
+        near(px(find(id).right()), right, id);
+    }
+    near(px(find(prompt).right()), right, prompt);
+    // The attach icon stands 6px in its button.
+    near(
+        px(find("chat-composer-attach").left()) + 6.0,
+        left,
+        "the attach icon",
+    );
+    let send = window
+        .try_find("chat-composer-send")
+        .or_else(|| window.try_find("chat-composer-send-disabled"))
+        .expect("the send button is drawn")
+        .bounds();
+    assert_eq!((px(send.size.width), px(send.size.height)), (28.0, 28.0));
+    near(px(card.right() - send.right()), 6.0, "right of Send");
+    near(px(card.bottom() - send.bottom()), 6.0, "under Send");
+}
+
+#[gpui_kit::test]
+fn the_composer_and_messages_are_one_column_at_every_width(cx: &mut TestAppContext) {
     let (window, app) = mount_thread(cx);
-    for (chat_px, width, padding) in [
-        (361.0, ChatWidth::Regular, 48.0),
-        (360.0, ChatWidth::Narrow, 16.0),
-        (280.0, ChatWidth::Narrow, 16.0),
+    // Room for a panel beside the widest thread.
+    let window_px = 1560.0;
+    cx.simulate_window_resize(
+        window,
+        gpui_kit::size(gpui_kit::px(window_px), gpui_kit::px(TEST_WINDOW_HEIGHT)),
+    );
+    for (chat_px, width) in [
+        (280.0, ChatWidth::Narrow),
+        (360.0, ChatWidth::Narrow),
+        (361.0, ChatWidth::Regular),
+        (744.0, ChatWidth::Regular),
+        (831.0, ChatWidth::Regular),
+        (832.0, ChatWidth::Wide),
+        (900.0, ChatWidth::Wide),
     ] {
-        set_chat_width(cx, window, &app, chat_px);
+        let panel = window_px - BESIDE_CHAT_PX - chat_px;
+        cx.update(|cx| app.update(cx, |app, cx| app.set_right_panel_width_for_test(panel, cx)));
+        settle(cx, window);
         let column = must(cx, window, "conn-chat-column");
         assert_eq!(f32::from(column.size.width), chat_px, "the thread as drawn");
         let (laid_out, lane_px) =
             cx.read(|cx| app.read(cx).chat_for_test().read(cx).width_for_test());
         assert_eq!(laid_out, width, "at {chat_px}");
 
-        // The composer and the measured message lane share the padding.
+        // The rows are drawn at the width they are measured at, which is the composer's text's.
+        cx.update_window(window, |_, window, _| {
+            assert_one_column(window, column, &["assistant-body-a-1"], "chat-user-u-1");
+        })
+        .expect("mounted window");
         let card = must(cx, window, "chat-composer-card");
+        assert_eq!(lane_px, f32::from(card.size.width) - 32.0, "at {chat_px}");
+        // With two lines of text: 93px, the text 16px in and 10px down (its box pads 4px).
+        assert_eq!(f32::from(card.size.height), 93.0, "at {chat_px}");
+        let composer = cx.read(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+        let (_, input) = cx.read(|cx| composer.read(cx).textarea_bounds_for_test(cx));
         assert_eq!(
-            f32::from(card.left() - column.left()),
-            EDGE_PX + padding,
+            (
+                f32::from(input.left() - card.left()),
+                f32::from(input.top() - card.top())
+            ),
+            (16.0, 11.0),
             "at {chat_px}"
         );
-        assert_eq!(
-            f32::from(column.right() - card.right()),
-            EDGE_PX + padding,
-            "at {chat_px}"
-        );
-        assert_eq!(
-            lane_px,
-            chat_px - 2.0 * (EDGE_PX + padding),
-            "rows measured at {chat_px}"
-        );
-        assert_eq!(f32::from(card.size.width), lane_px, "at {chat_px}");
 
         let narrow = width == ChatWidth::Narrow;
         assert_eq!(
@@ -178,9 +239,15 @@ fn a_thread_of_360_or_less_has_16px_sides_and_leaves_out_the_project_and_effort_
             narrow,
             "the effort word at {chat_px}"
         );
-        // The prompt minimap stays, in the 16px gutter of a narrow thread.
+        // The prompt minimap stays. Only a wide thread has room for the whole one.
         let rail = must(cx, window, "chat-toc-rail");
-        let rail_left = if narrow { 6.0 } else { 12.0 };
+        let rail_left = if width == ChatWidth::Wide { 12.0 } else { 6.0 };
+        let beside = if width == ChatWidth::Wide {
+            card.left()
+        } else {
+            must(cx, window, "assistant-body-a-1").left()
+        };
+        assert!(rail.right() <= beside, "{rail:?} at {chat_px}");
         assert_eq!(
             f32::from(rail.left() - column.left()),
             EDGE_PX + rail_left,
@@ -191,6 +258,187 @@ fn a_thread_of_360_or_less_has_16px_sides_and_leaves_out_the_project_and_effort_
             "a turn to jump to"
         );
     }
+}
+
+/// The long thread with `more` paragraphs after it, so it fills the timeline.
+fn filled_thread(more: usize) -> ThreadState {
+    let mut thread = long_thread();
+    for n in 0..more {
+        thread.entries.push(TimelineEntry::Assistant {
+            id: format!("a-more-{n}"),
+            markdown: format!("Paragraph {n}. {}", "Some words that wrap. ".repeat(12)),
+            streaming: false,
+            created_at: Some("2026-11-22T15:03:00.000Z".to_owned()),
+            run_id: Some("run-2".to_owned()),
+            status: ItemStatus::Completed,
+        });
+    }
+    thread
+}
+
+/// Scrolled up, a draft that grows covers the messages under it and moves none. Back at the
+/// latest one, it stands whole above the composer, whatever its height.
+#[gpui_kit::test]
+fn a_growing_draft_moves_no_message_and_never_hides_the_last(cx: &mut TestAppContext) {
+    let (window, app) = mount_thread(cx);
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
+    let composer = cx.read(|cx| chat.read(cx).composer_for_test());
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_thread_for_test("thread-mini".to_owned(), filled_thread(30), cx);
+        });
+    });
+    let entry = |cx: &mut TestAppContext, id: &str| {
+        cx.read(|cx| chat.read(cx).entry_bounds_for_test(id))
+            .unwrap_or_else(|| panic!("`{id}` is laid out"))
+    };
+    let write = |cx: &mut TestAppContext, text: &str| {
+        cx.update_window(window, |_, window, cx| {
+            composer.update(cx, |composer, cx| {
+                composer.set_text_for_test(text, window, cx)
+            });
+        })
+        .expect("mounted window");
+        settle(cx, window);
+    };
+    let last_is_whole = |cx: &mut TestAppContext, at: &str| {
+        let card = must(cx, window, "chat-composer-card");
+        let text = must(cx, window, "assistant-body-a-more-29");
+        assert!(text.bottom() < card.top(), "{at}: {text:?} above {card:?}");
+        assert!(
+            f32::from(card.top() - text.bottom()) <= 80.0,
+            "{at}: {text:?} right above {card:?}"
+        );
+    };
+    for chat_px in [280.0, 361.0, 800.0] {
+        set_chat_width(cx, window, &app, chat_px);
+        write(cx, "");
+        cx.update(|cx| chat.update(cx, |chat, cx| chat.scroll_to_latest(cx)));
+        settle(cx, window);
+        last_is_whole(cx, &format!("{chat_px}, empty"));
+
+        cx.update(|cx| {
+            chat.update(cx, |chat, cx| {
+                chat.scroll_timeline_by_for_test(-900.0, cx);
+            });
+        });
+        settle(cx, window);
+        let top = cx.read(|cx| chat.read(cx).scroll_top_for_test());
+        let short = must(cx, window, "chat-composer-card");
+        write(cx, "one\ntwo\nthree\nfour\nfive\nsix");
+        let tall = must(cx, window, "chat-composer-card");
+        assert_eq!(tall.bottom(), short.bottom(), "at {chat_px}");
+        assert_eq!(
+            f32::from(short.top() - tall.top()),
+            4.0 * 22.0,
+            "four more lines at {chat_px}"
+        );
+        let now = cx.read(|cx| chat.read(cx).scroll_top_for_test());
+        assert_eq!(
+            (now.item_ix, now.offset_in_item),
+            (top.item_ix, top.offset_in_item),
+            "the reading place at {chat_px}"
+        );
+
+        // A narrower thread wraps the row being read again, and it stays the one on top.
+        set_chat_width(cx, window, &app, chat_px + 20.0);
+        let resized = cx.read(|cx| chat.read(cx).scroll_top_for_test());
+        assert_eq!(resized.item_ix, top.item_ix, "after a resize at {chat_px}");
+        let (_, lane_px) = cx.read(|cx| chat.read(cx).width_for_test());
+        let id = format!("a-more-{}", 20);
+        if let Some(text) = bounds(cx, window, &format!("assistant-body-{id}")) {
+            assert_eq!(f32::from(text.size.width), lane_px, "at {chat_px}");
+            assert!(entry(cx, &id).size.height >= text.size.height);
+        }
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("chat-scroll-to-bottom", cx)
+        })
+        .expect("mounted window");
+        settle(cx, window);
+        last_is_whole(cx, &format!("{chat_px}, six lines"));
+    }
+}
+
+/// Another thread at the same width is measured as it is drawn: neither it nor the one it
+/// replaces measures all its rows a second time.
+#[gpui_kit::test]
+fn switching_threads_at_one_width_measures_no_timeline_again(cx: &mut TestAppContext) {
+    let (window, app) = mount_thread(cx);
+    set_chat_width(cx, window, &app, 500.0);
+    let show = |cx: &mut TestAppContext, id: &str| {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut thread = filled_thread(30);
+                thread.thread_id = id.to_owned();
+                app.set_thread_for_test(id.to_owned(), thread, cx);
+                // A thread opens with its own panels: keep the one beside it.
+                if !app.layout().right_panel_open {
+                    app.toggle_right_panel(cx);
+                }
+            });
+        });
+        settle(cx, window);
+        let column = must(cx, window, "conn-chat-column");
+        assert_eq!(f32::from(column.size.width), 500.0, "{id}");
+    };
+    show(cx, "thread-mini");
+    let before = crate::render_stats::snapshot();
+    for id in ["thread-other", "thread-mini", "thread-other"] {
+        show(cx, id);
+        let card = must(cx, window, "chat-composer-card");
+        let last = must(cx, window, "assistant-body-a-more-29");
+        assert!(last.bottom() < card.top(), "{id}: {last:?} above {card:?}");
+    }
+    let counted = crate::render_stats::snapshot() - before;
+    assert_eq!(counted.timeline_remeasure, 0);
+    // The count is live: another width does measure them again.
+    set_chat_width(cx, window, &app, 480.0);
+    assert!((crate::render_stats::snapshot() - before).timeline_remeasure > 0);
+}
+
+/// A minimap beside the messages ends above the composer, however many turns it shows and however
+/// tall the draft is, so it never takes a press meant for the composer's edge.
+#[gpui_kit::test]
+fn a_compact_minimap_with_many_turns_stays_above_a_tall_composer(cx: &mut TestAppContext) {
+    let (window, app) = mount_thread(cx);
+    let mut thread = long_thread();
+    for n in 3..40 {
+        let mut prompt = thread.entries[2].clone();
+        if let TimelineEntry::User { id, run_id, .. } = &mut prompt {
+            *id = format!("u-{n}");
+            *run_id = Some(format!("run-{n}"));
+        }
+        thread.entries.push(prompt);
+    }
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_thread_for_test("thread-mini".to_owned(), thread, cx);
+        });
+    });
+    let composer = cx.read(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+    cx.update_window(window, |_, window, cx| {
+        composer.update(cx, |composer, cx| {
+            composer.set_text_for_test(&"line\n".repeat(12), window, cx);
+        });
+    })
+    .expect("mounted window");
+    cx.simulate_window_resize(
+        window,
+        gpui_kit::size(
+            gpui_kit::px(TEST_WINDOW_WIDTH),
+            gpui_kit::px(crate::MIN_WINDOW_HEIGHT_PX),
+        ),
+    );
+    set_chat_width(cx, window, &app, 361.0);
+    let card = must(cx, window, "chat-composer-card");
+    let timeline = must(cx, window, "chat-timeline-scroll");
+    let (first, last) = (
+        must(cx, window, "chat-toc-prev"),
+        must(cx, window, "chat-toc-next"),
+    );
+    assert!(first.top() >= timeline.top(), "{first:?} in {timeline:?}");
+    assert!(last.bottom() <= card.top(), "{last:?} above {card:?}");
 }
 
 #[gpui_kit::test]
@@ -351,7 +599,7 @@ fn a_narrow_minimap_takes_presses_in_the_gutter_and_leaves_the_messages_theirs(
     let (window, app) = mount_thread(cx);
     set_chat_width(cx, window, &app, 280.0);
     let column = must(cx, window, "conn-chat-column");
-    let gutter_end = column.left() + gpui_kit::px(EDGE_PX + 16.0);
+    let gutter_end = column.left() + gpui_kit::px(4.0 + 16.0);
     let tick = must(cx, window, "chat-toc-tick-1");
     for id in [
         "chat-toc-tick-1",
@@ -461,7 +709,7 @@ fn drawn_over(window: &gpui_kit::Window, over: Bounds<Pixels>, under: Bounds<Pix
 #[gpui_kit::test]
 fn a_narrow_window_puts_the_threads_minimap_under_the_open_sidebar(cx: &mut TestAppContext) {
     let (window, app) = mount_thread(cx);
-    // Rows down the whole sidebar, so one lies over every tick.
+    // Rows down the whole sidebar, so one lies over the ticks.
     let mut shell = linked_mini_shell("/tmp/conn-narrow-thread", LONG_TITLE);
     let row = shell.threads[0].clone();
     for n in 0..30 {
@@ -507,7 +755,9 @@ fn a_narrow_window_puts_the_threads_minimap_under_the_open_sidebar(cx: &mut Test
     })
     .expect("mounted window");
     let anchored = anchored_turn(cx, &app);
-    click_at(cx, window, tick.center());
+    // Above its middle, which is in the space between two rows.
+    let on_tick = gpui_kit::point(tick.center().x, tick.top() + gpui_kit::px(2.0));
+    click_at(cx, window, on_tick);
     assert_eq!(
         anchored_turn(cx, &app),
         anchored,

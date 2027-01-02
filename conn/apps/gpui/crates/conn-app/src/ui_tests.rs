@@ -30,6 +30,7 @@ use crate::app::{ConnMacApp, register_keybindings};
 use crate::live::RT;
 use crate::theme::apply_kit_theme;
 
+mod agent_panel_windows;
 pub(crate) mod annotation_queue;
 mod annotations_popover;
 mod bridge_switch;
@@ -60,11 +61,14 @@ mod image_viewer;
 mod linked_environments;
 #[cfg(feature = "memory-bench")]
 mod memory_bench;
-mod narrow_thread;
+mod mission_control_pr;
+pub(crate) mod narrow_thread;
 mod open_thread;
 mod orchestrator_thread;
 mod panel_route;
 mod panel_state;
+mod panel_tab_bar;
+mod panel_windows;
 mod panels;
 mod panels_load_errors;
 mod panels_takeover;
@@ -74,10 +78,13 @@ mod queue_tray;
 mod railless_shell;
 #[cfg(target_os = "macos")]
 mod render_redraws;
+mod request_dock;
 mod request_order;
 mod seams;
 #[cfg(target_os = "macos")]
 mod selection_perf;
+#[cfg(all(target_os = "macos", feature = "panel-web-toolbar"))]
+mod sheet_menus;
 mod shell_cards;
 mod sidebar;
 mod sidebar_keys;
@@ -86,6 +93,7 @@ mod terminal_environment;
 mod theme_boot;
 mod thread_tabs;
 mod timeline;
+mod web_panel_background;
 
 const TEST_WINDOW_WIDTH: f32 = 1440.0;
 const TEST_WINDOW_HEIGHT: f32 = 900.0;
@@ -351,7 +359,7 @@ pub(crate) fn kitchen_sink_shell() -> ShellState {
     ShellState::from_parts(vec![project], threads, Vec::new(), Some(100))
 }
 
-fn kitchen_sink_thread() -> ThreadState {
+pub(crate) fn kitchen_sink_thread() -> ThreadState {
     let mut thread = ThreadState::new("thread-selected");
     thread.synchronized = true;
     thread.entries = vec![

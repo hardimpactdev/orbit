@@ -231,9 +231,11 @@ class RealTree(unittest.TestCase):
                                if c["id"] == "conn-environment-register")
         self.assertEqual(registrations, [(AGENT_REGISTER, "POST", "conn-environment-register")])
         # 3H-5a: Conn Server files threads and reads their filings on the Hub, all three served.
+        # It also sets the thread that owns a task.
         filings = sorted((c["method"], c["id"]) for c in self.calls
                          if c["client"] == "conn-server thread_filings")
         self.assertEqual(filings, [("DELETE", "conn-thread-filing-delete"), ("GET", "conn-thread-filing-list"),
+                                   ("PATCH", "task-update"),
                                    ("PUT", "conn-thread-filing-put")])
         # 8D-1a Pt2c-i: Conn Server's Hub annotation consumer, each route found twice (its literal and its self.call).
         annotations = sorted({(c["method"], c["id"]) for c in self.calls

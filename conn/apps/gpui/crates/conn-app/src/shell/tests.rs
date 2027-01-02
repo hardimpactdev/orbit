@@ -1,3 +1,5 @@
+use conn_theme::Rgba;
+
 use super::*;
 
 /// The card content of a right panel, as its layout measures it.

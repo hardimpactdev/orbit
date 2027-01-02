@@ -21,12 +21,31 @@ curl -s -H 'Content-Type: application/json' \
 - **A deny never cuts the node off.** A deny whose port or range touches a port Orbit protects answers `422 firewall_rule.protected_port`, whatever its source and protocol. Those ports are derived from Hub configuration, node settings, and the node's reported local WireGuard listen port: SSH (22 and the node's configured `ssh_port`), WireGuard (`ORBIT_WIREGUARD_PORT`, default `51820`, plus any local `ListenPort` from the node's `wg-quick` config), the configured `hub` and serving-host ports (the node's Caddy HTTP and HTTPS ports, `ORBIT_NATS_URL`, `ORBIT_LISTEN`, `ORBIT_AGENT_NATS_URL`, and `ORBIT_REALTIME_URL` when set), the configured NATS transport ports on `nats` (`ORBIT_NATS_URL`, `ORBIT_AGENT_NATS_URL`, and `ORBIT_REALTIME_URL` when set, never `ORBIT_LISTEN` or HTTP/HTTPS), the WireGuard hub on `vpn`, private DNS (53) on `dns`, the bulk lane between two nodes (`4460/tcp`) on every node and the Hub's artifact store (`4461/tcp`, or the port in `ORBIT_BULK_LISTEN`) on `hub` and the serving host, the node's configured Caddy HTTP and HTTPS ports on `ingress`, `app-dev`, `app-prod`, `websocket`, or `mail-dev` (plus `80` and `443` on `ingress`), Mailpit's SMTP (`1025`) and UI (`8026`) ports on `mail-dev`, Reverb (`8443`) on `websocket`, and each active database server's port on `database`. [`firewall-rule:list`](/api/firewall-rule/list) shows them with `managed=true`.
 - **WireGuard access.** In `Enforce` mode, only the `vpn` node admits WireGuard UDP from every source. This applies to both the fleet port and the node's local `ListenPort` when they differ. On other Cluster members, Orbit admits new WireGuard traffic only from the LAN addresses of peers in the same Cluster. Both ports remain protected against denies on every node.
 - **Redundant allows.** When the node's own policy already opens the port to any source (SSH, WireGuard on `vpn`, or another public role port) and no deny rule covers it, the node adds no rule and answers `protected: true`. The Hub then deletes the record it made, and the Operation succeeds with `result.rule_id: null`, `result.outcome: rule_exists` and `result.protected: true`.
-- **Shared-host coexistence mode.** On a shared host where an external active `ufw` owns inbound policy, the node's table runs in coexistence mode (`policy accept`) and refuses operator `allow` rules with `firewall_rule.allow_unavailable`; manage inbound allows in the external firewall there.
+- **Shared hosts.** Where an active `ufw` owns inbound policy, the node reports `coexist` and an allow [waits](#keep-an-allow-for-a-shared-host). Until `ufw` is retired, manage inbound access in `ufw` itself. A deny applies there as on any other node.
 - **One complete snapshot.** The rule travels in the node's whole, numbered firewall snapshot (see [Node firewall](/architecture/node-firewall)). A rule the node refuses stays out of later snapshots and never blocks another rule. When the node's answer is lost, the revision it reports decides whether the rule is `active`; until it reports, the Operation keeps running. [`operation:cancel`](/api/operation/cancel) ends the wait.
-- **One change per node.** While another `firewall.*` Operation runs on the node, the request answers `409 operation.target_busy`.
+- **One change per node.** While another `firewall.*` Operation of the node runs, or a [switch of its access](/api/node/firewall-access-set) is queued, the request answers `409 operation.target_busy`.
 - **Narrower sources first.** The node checks one address before a CIDR before `any`, allow or deny alike, and otherwise keeps creation order. An allow from one address above a deny from `any` on the same port lets that address through.
-- **Results.** On success the rule becomes `active`, the Hub reads the node's table back, and `result` holds `rule_id`, `outcome` (`applied` or `rule_exists`), `table`, `rules` (how many the node holds), `revision` (the firewall revision the node is on) and `drift`. On failure the rule becomes `failed` with `error_code`, and the Operation fails with the same code; create it again after fixing the cause.
+- **Results.** On success the rule becomes `active`, the Hub reads the node's table back, and `result` holds `rule_id`, `outcome` (`applied` or `rule_exists`; an allow that waits has only `rule_id` and `waiting`), `table`, `rules` (how many the node holds), `revision` (the firewall revision the node is on) and `drift`. On failure the rule becomes `failed` with `error_code`, and the Operation fails with the same code; create it again after fixing the cause.
 - **Labels stay in the Hub.** The node's table names a rule `orbit:rule-<id>`; the label is never sent to the node.
+
+## Keep an allow for a shared host
+
+On a node that reports `coexist`, `ufw` decides who gets in and Orbit's table can't open a port. The Hub keeps the allow for the time when `ufw` is retired, so that you can enter the access a shared host needs before that moment. This example is for a media server that runs on the host outside Orbit, with a player on the LAN:
+
+```bash
+curl -s -H 'Content-Type: application/json' \
+  -d '{"action":"allow","port":"8096","protocol":"tcp","source":"192.0.2.10","label":"media player on the LAN"}' \
+  $HUB/api/v1/nodes/shared-host/firewall-rules
+```
+
+The Operation in the reply has already succeeded, with `result.outcome: waiting`. The rule is `provisioning` with `waiting: true` in [`firewall-rule:list`](/api/firewall-rule/list).
+
+- **It opens nothing.** The node gets no order. Its table, the rules in `ufw` and an [UpCloud firewall](/concepts/upcloud#how-host-rules-sync) stay as they are, and the player still needs its rule in `ufw`.
+- **It holds nothing up.** Other rule changes, converges and Hub restarts pass it by. [`firewall-rule:destroy`](/api/firewall-rule/destroy) deletes it even while the node is away.
+- **It applies when `ufw` is retired.** [`node:ufw:retire`](/api/node/ufw-retire) brings every waiting allow to the node and makes it `active`. If the retirement is undone, the allow waits on. When `ufw` is switched off any other way, create the same rule again to apply it.
+- **It is only for access from outside Orbit.** A waiting allow creates no attachment, role or grant. When an Instance or another node that Orbit manages can't reach something, [attach the database or service](/api/instance/node-service-attach), or fix the Route, role or grant. Don't keep a rule for a temporary operation either.
+- **The node has to report its mode first.** Until it has, the allow goes to the node, which refuses it with `firewall_rule.allow_unavailable`. Create it again after the node reported, and it waits.
+- **A rule the node already holds doesn't wait.** Repeating it checks it with the node as usual.
 
 ## Flow
 
@@ -60,7 +79,7 @@ A failed Operation's `error` starts with its code:
 | --- | --- |
 | `node.offline` | The node's agent has not sent a heartbeat in the last 15 seconds. |
 | `firewall_rule.conflict`, `firewall_rule.overlap`, `firewall_rule.id_taken`, `firewall_rule.limit` | The node's own rules refused it; `limit` means the node holds 512 rules. |
-| `firewall_rule.allow_unavailable` | An external active firewall controls inbound access on this shared host, so operator `allow` rules are refused. |
+| `firewall_rule.allow_unavailable` | An active `ufw` controls inbound access on this shared host, and the Hub did not know that yet. Create the rule again once the node reported, and it [waits](#keep-an-allow-for-a-shared-host). |
 | `firewall_rule.protected_port` | The node refused a `deny` overlapping a WireGuard listen port that the node protects. |
 | `firewall_rule.unconfirmed` | With the changed table the node did not reach the Hub over a new connection within 20 seconds. The former table is loaded again (see [Node firewall](/architecture/node-firewall#keep-a-changed-table-only-when-the-hub-confirms-it)). |
 | `firewall_rule.busy` | Another firewall change on the node did not end within 60 seconds. |

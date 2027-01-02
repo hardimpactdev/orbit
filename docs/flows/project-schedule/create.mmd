@@ -13,7 +13,7 @@ sequenceDiagram
   %%> - `POST /api/v1/projects/{project}/schedules`
   %%> - body: `name`, and for a `command` `environments` (`production`, `development`) and `spec` (`command`, `calendar`, `timeout_seconds`)
   %%> - with `target_kind: operation`: `spec` is `operation` and `calendar`, without `environments`
-  %%> - with `target_kind: task`: `spec` is `calendar`, `title` (at most 160 characters), `brief` (at most 8,000), `objectives`, and optionally `runner`, `excluded_changes` and `mode` (only `automated`), without `environments`
+  %%> - with `target_kind: task`: `spec` is `calendar`, `title` (at most 160 characters), `brief` (at most 8,000), `objectives`, and optionally `runner`, `excluded_changes` and `mode` (only `autopilot`), without `environments`
   %%> - with `target_kind: workflow`: `spec` is `calendar`, `workflow` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`), and optionally `inputs` (an object, at most 16,384 bytes, no secrets), `publish_branch` and `timeout_seconds` (`60` to `86400`, default `1800`), without `environments`
   %%> - optional: `target_kind` (default `command`), `enabled` (default `true`), `concurrency` (`forbid` or `allow`, default `forbid`)
   %%> - MCP: `tools/call project-schedule-create`

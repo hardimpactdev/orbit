@@ -1,17 +1,20 @@
-//! The agent's answers to the Hub's calls over Core NATS, served beside the order consumer.
+//! The agent's answers to the Hub's calls, whatever brings them: Core NATS ([`orbit_proto::rpc::serve`]) or the message bus
+//! ([`orbit_agent::hub_calls`]), served beside the orders.
 //! Cancellation can fence a queued order in the journal. Calls use no Instance lock or order slot.
 
 use std::sync::Arc;
 
+use orbit_agent::hub_calls::Logs;
 use orbit_proto::rpc::{
     AnnotationDeliver, AnnotationDeliverReply, BrokerInspect, BrokerInspection,
     CaddyMetricsDiscovery, CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema,
     DatabaseTables, DependencyScan, DockerAvailable, DockerProcessState, FirewallAudit,
-    FirewallList, Handler, NodeDoctor, ProcessLogs, ProcessLogsReply, QueryRows, ScheduleLogs,
-    ScheduleLogsReply, SchemaTables, TableNames, TaskHistory, TaskHistoryReply, TaskMetrics,
-    TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply, TaskWork, ToolScan, ToolScanReply,
-    WebsocketHealth,
+    FirewallList, FirewallUfwPreflight, Handler, NodeDoctor, OrderOutcomeReply, ProcessLogs,
+    ProcessLogsReply, QueryRows, ScheduleLogs, ScheduleLogsReply, SchemaTables, TableNames,
+    TaskHistory, TaskHistoryReply, TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn,
+    TaskTurnReply, TaskWork, ToolScan, ToolScanReply, WebsocketHealth,
 };
+use tokio_util::bytes::Bytes;
 
 use super::{Context, bus::Running, database, firewall, journal::Journal, processes, schedules};
 
@@ -43,6 +46,20 @@ impl Handler for Calls {
         call: AnnotationDeliver,
     ) -> Result<AnnotationDeliverReply, String> {
         self.3.annotation_deliver(call, self.host_prompt()).await
+    }
+
+    async fn task_owner_thread(
+        &self,
+        call: orbit_proto::rpc::TaskOwnerThread,
+    ) -> Result<orbit_proto::rpc::TaskOwnerThreadReply, String> {
+        Ok(self.3.task_owner_thread(call, self.host_prompt()).await)
+    }
+
+    async fn task_deliver(
+        &self,
+        call: orbit_proto::rpc::TaskDeliver,
+    ) -> Result<orbit_proto::rpc::TaskDeliverReply, String> {
+        Ok(self.3.task_deliver(call, self.host_prompt()).await)
     }
 
     async fn model_catalog_deliver(
@@ -94,6 +111,99 @@ impl Handler for Calls {
         super::metrics::caddy_targets(&self.0).await
     }
 
+    async fn metrics_dashboard(
+        &self,
+        query: orbit_proto::dashboard::Query,
+    ) -> Result<orbit_proto::dashboard::Reply, String> {
+        let port = orbit_proto::metrics::PROMETHEUS_PORT;
+        let url = format!("http://127.0.0.1:{port}");
+        Ok(orbit_agent::dashboard::answer(&url, &query, orbit_proto::dashboard::BUDGET).await)
+    }
+
+    async fn metrics_routes(
+        &self,
+        query: orbit_proto::dashboard::routes::Query,
+    ) -> Result<orbit_proto::dashboard::routes::Reply, String> {
+        let port = orbit_proto::metrics::PROMETHEUS_PORT;
+        let url = format!("http://127.0.0.1:{port}");
+        let budget = orbit_proto::dashboard::BUDGET;
+        Ok(orbit_agent::dashboard::routes::answer(&url, &query, budget).await)
+    }
+
+    async fn metrics_runs(
+        &self,
+        query: orbit_proto::dashboard::runs::Query,
+    ) -> Result<orbit_proto::dashboard::runs::Reply, String> {
+        let port = orbit_proto::metrics::PROMETHEUS_PORT;
+        let url = format!("http://127.0.0.1:{port}");
+        let budget = orbit_proto::dashboard::BUDGET;
+        Ok(orbit_agent::dashboard::runs::answer(&url, &query, budget).await)
+    }
+
+    async fn metrics_databases(
+        &self,
+        query: orbit_proto::dashboard::databases::Query,
+    ) -> Result<orbit_proto::dashboard::databases::Reply, String> {
+        let port = orbit_proto::metrics::PROMETHEUS_PORT;
+        let url = format!("http://127.0.0.1:{port}");
+        let budget = orbit_proto::dashboard::BUDGET;
+        Ok(orbit_agent::dashboard::databases::answer(&url, &query, budget).await)
+    }
+
+    async fn metrics_processes(
+        &self,
+        query: orbit_proto::dashboard::processes::Query,
+    ) -> Result<orbit_proto::dashboard::processes::Reply, String> {
+        let port = orbit_proto::metrics::PROMETHEUS_PORT;
+        let url = format!("http://127.0.0.1:{port}");
+        let budget = orbit_proto::dashboard::BUDGET;
+        Ok(orbit_agent::dashboard::processes::answer(&url, &query, budget).await)
+    }
+
+    fn metrics_task_facts(
+        &self,
+        call: orbit_proto::task_insights::FactsCall,
+    ) -> Result<orbit_proto::task_insights::Cursor, String> {
+        self.0.task_insights.sync(call)
+    }
+
+    fn metrics_task_report(
+        &self,
+        query: orbit_proto::task_insights::Query,
+    ) -> Result<orbit_proto::task_insights::Reply, String> {
+        self.0.task_insights.answer(&query)
+    }
+
+    fn metrics_task_rolling(
+        &self,
+        query: orbit_proto::task_insights::RollingQuery,
+    ) -> Result<orbit_proto::task_insights::RollingReply, String> {
+        self.0.task_insights.rolling(&query)
+    }
+
+    fn metrics_advisories(
+        &self,
+        query: orbit_proto::advisories::Query,
+    ) -> Result<orbit_proto::advisories::Reply, String> {
+        self.0.advisories.answer(&query, chrono::Utc::now())
+    }
+
+    async fn metrics_advisories_refresh(
+        &self,
+        _: orbit_proto::advisories::Refresh,
+    ) -> Result<Vec<orbit_proto::advisories::Feed>, String> {
+        let now = chrono::Utc::now();
+        if self.0.advisories.due(now) {
+            let advisories = Arc::clone(&self.0.advisories);
+            tokio::spawn(async move { advisories.refresh(now).await });
+        }
+        Ok(self.0.advisories.feeds(now))
+    }
+
+    fn order_outcome(&self, id: &str) -> Result<OrderOutcomeReply, String> {
+        self.1.outcome(&self.2, id)
+    }
+
     fn cancel_order(&self, call: CancelOrder) -> Result<CancelOrderReply, String> {
         self.1.cancel(&self.2, call)
     }
@@ -111,6 +221,13 @@ impl Handler for Calls {
         _: FirewallAudit,
     ) -> Result<orbit_proto::firewall::audit::Audit, String> {
         Ok(firewall::audit(&self.0))
+    }
+
+    fn firewall_ufw_preflight(
+        &self,
+        _: FirewallUfwPreflight,
+    ) -> Result<orbit_proto::firewall::ufw::Preflight, String> {
+        redacted(firewall::preflight(&self.0))
     }
 
     fn process_logs(&self, call: ProcessLogs) -> Result<ProcessLogsReply, String> {
@@ -156,16 +273,31 @@ impl Handler for Calls {
     }
 }
 
+impl Logs for Calls {
+    type Log = super::logs::Stream;
+
+    async fn open(&self, request: Bytes) -> Result<Self::Log, String> {
+        let ctx = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || super::logs::open(&ctx, &request))
+            .await
+            .unwrap_or_else(|_| Err("the log could not be opened".into()))
+    }
+}
+
 /// The `node_doctor` report: the node state the observer publishes, with each running Instance's Conn Server outcome,
-/// so a Hub that records it as the node's newest report never loses a deferred or failed Conn Server.
-fn doctor_report(
+/// so a Hub that records it as the node's newest report never loses a deferred or failed Conn Server, and with the
+/// Terminal's state. `remote_control_terminal.converge` answers it too.
+pub(super) fn doctor_report(
     ctx: &Context,
     running_since: impl FnMut(&str, &str) -> Result<Option<String>, String>,
 ) -> orbit_proto::state::NodeState {
-    crate::observer::state::with_instance_conn_servers_using(
-        crate::observer::state::observe(&ctx.roles, &ctx.node, &ctx.session_key),
-        &ctx.deferred_conn_servers,
-        running_since,
+    crate::observer::state::with_terminal(
+        crate::observer::state::with_instance_conn_servers_using(
+            crate::observer::state::observe(&ctx.roles, &ctx.node, &ctx.session_key),
+            &ctx.deferred_conn_servers,
+            running_since,
+        ),
+        &ctx.terminal,
     )
 }
 
@@ -240,6 +372,71 @@ mod tests {
         let scan = calls.tool_scan(ToolScan {}).unwrap();
         let managers: Vec<_> = scan.managers.iter().map(|m| m.manager.as_str()).collect();
         assert_eq!(managers, ["apt", "composer", "vp", "brew"]);
+    }
+
+    /// The agent's own handler as both transports ask it: the same words for the same call. A log that names no source is
+    /// refused as `log.streams_apply` refuses it, and nobody hears what the request held.
+    #[tokio::test]
+    async fn the_real_handler_answers_a_request_from_the_bus_and_opens_no_bad_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(crate::executor::tests::ctx());
+        let relay = orbit_agent::conn_relay::Relay::new(
+            crate::observer::conn::Guests(ctx.roles.clone()),
+            crate::executor::roles::instances::WORKSPACE,
+        )
+        .unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let calls = Arc::new(Calls(
+            Arc::clone(&ctx),
+            Running::default(),
+            journal,
+            Arc::new(relay),
+        ));
+        let cancel = CancelOrder {
+            id: "op.0".into(),
+            kind: "node.converge".into(),
+        };
+        let request = orbit_proto::rpc::Request::new(&cancel).unwrap();
+        let request = request.encode().unwrap();
+        let answer = orbit_proto::rpc::answer_request(Arc::clone(&calls), &request);
+        let answer: orbit_proto::rpc::Answer<CancelOrderReply> =
+            serde_json::from_slice(&answer.await).unwrap();
+        assert_eq!(answer.into_result(), Ok(CancelOrderReply::Fenced));
+        for (id, running) in [("op.0", false), ("op.1", true)] {
+            let _claim = running.then(|| calls.1.claim(id));
+            let outcome = calls.order_outcome(id).unwrap();
+            assert_eq!(outcome == OrderOutcomeReply::Running, running);
+            if let OrderOutcomeReply::Ended(result) = outcome {
+                let code = result.error_code.as_deref();
+                assert_eq!(code, Some(orbit_proto::rpc::CANCELLED));
+            }
+        }
+
+        for (request, reason) in [
+            (serde_json::json!("synthetic-hunter2"), "invalid stream: "),
+            (
+                serde_json::json!({"lines": 0, "source": {"type": "docker", "process_id": 1, "name": "x"}}),
+                "lines is 1 to 1,000",
+            ),
+            (
+                serde_json::json!({"lines": 5, "source": {"type": "process", "process_id": 1, "name": "x", "instance_id": null, "production": true}}),
+                "a production Process names its instance_id",
+            ),
+        ] {
+            let list = serde_json::json!({"streams": [
+                {"id": "a".repeat(32), "lines": request["lines"], "source": request["source"]},
+            ]});
+            let refused = calls.open(request.to_string().into()).await.err().unwrap();
+            assert!(refused.contains(reason), "{refused}");
+            if request.is_object() {
+                let mut ctx = crate::executor::tests::ctx();
+                ctx.roles = calls.0.roles.clone();
+                let (_, listed) = crate::executor::logs::refusals(&ctx, &list);
+                assert_eq!(listed, [refused]);
+            }
+        }
+        let refused = calls.open(Bytes::from_static(b"synthetic-hunter2"));
+        assert_eq!(refused.await.err().unwrap(), "the request is no stream");
     }
 
     #[test]

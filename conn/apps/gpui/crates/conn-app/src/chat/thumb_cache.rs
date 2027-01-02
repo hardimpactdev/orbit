@@ -483,7 +483,7 @@ impl<K: Eq + Hash + Clone, J> LoadQueue<K, J> {
 mod tests {
     use super::*;
 
-    const CHAT_BUBBLE_MAX_PX: f32 = 736.0 * 0.8;
+    const CHAT_BUBBLE_MAX_PX: f32 = 704.0 * 0.8;
 
     fn one_column_tile_at_2x() -> TargetPx {
         let (width, height) = grid_tile_px(CHAT_BUBBLE_MAX_PX, 3.0, 1, 4.0 / 3.0);

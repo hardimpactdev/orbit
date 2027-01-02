@@ -6,9 +6,11 @@ conn-ios-checks.yml apple, apple-signing-inputs.yml build-conn-server/build-conn
 conn-server-release.yml macos/verify-signed on orbit-nick) and the live proofs on orbit-proof, and the moved Conn workflows read
 their files from conn/."""
 
+import contextlib
 from functools import cache
 from graphlib import TopologicalSorter
 import gzip
+import io
 from itertools import product
 import json
 from pathlib import Path
@@ -23,6 +25,7 @@ import tarfile
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -39,7 +42,7 @@ WORKFLOWS = ROOT / ".github/workflows"
 
 # GitHub-hosted runner labels; Apple jobs use exactly xcode-27 (the GA macOS 27 arm64 image).
 # Custom self-hosted labels such as orbit-mini-vm and orbit-nick are never added here.
-HOSTED_RUNNER_RE = re.compile(r"((ubuntu|macos)-\d+(\.\d+)?|xcode-27)$")
+HOSTED_RUNNER_RE = re.compile(r"(ubuntu-\d+(\.\d+)?(-arm)?|macos-\d+(\.\d+)?|xcode-27)$")
 RUST_HOSTED_RUNS_ON = "${{ github.event.repository.private && 'ubuntu-24.04-8core' || 'ubuntu-24.04' }}"
 # Shared reviewed trust predicate for the reviewed self-hosted macOS CI opt-in jobs.
 SELF_HOSTED_TRUST_CONDITION = (
@@ -362,8 +365,8 @@ class WorkflowTests(unittest.TestCase):
         """The real `release-binaries` build step, with a `cargo` stub that writes each requested binary as a script
         answering `--version` with the commit CI embedded (ORBIT_*_BUILD_COMMIT) or else the package version."""
         step = next(s for s in self.jobs["release-binaries"]["steps"] if s.get("id") == "build")
-        self.assertEqual(step["env"]["RELEASES"], "${{ needs.plan.outputs.releases }}")
-        self.assertEqual(step["env"]["RELEASE_PACKAGES"], "${{ needs.plan.outputs.release_packages }}")
+        self.assertEqual(step["env"]["RELEASES"], "${{ needs.admission.outputs.releases }}")
+        self.assertEqual(step["env"]["RELEASE_PACKAGES"], "${{ needs.admission.outputs.release_packages }}")
         sha = "c" * 40
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
@@ -402,13 +405,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(step["env"]["ORBIT_BUS_BUILD_COMMIT"], "${{ github.sha }}")
         self.assertEqual(step["env"]["ORBIT_HUB_BUILD_COMMIT"], "${{ github.sha }}")
         self.assertIn('"./assets/$binary" --version | grep -Fx "$binary $GITHUB_SHA"', step["run"])
-        self.assertEqual(self.jobs["plan"]["outputs"]["dns_changed"], "${{ steps.release_plan.outputs.dns_changed }}")
+        self.assertEqual(self.jobs["admission"]["outputs"]["dns_changed"], "${{ steps.release_plan.outputs.dns_changed }}")
         for name in ("release-binaries", "publish"):
-            self.assertIn("needs.plan.outputs.dns_changed == 'true'", self.jobs[name]["if"], name)
+            self.assertIn("needs.admission.outputs.dns_changed == 'true'", self.jobs[name]["if"], name)
         # The macOS agent build follows the agent alone: orbit-dns has no Darwin build.
         self.assertNotIn("dns_changed", self.jobs["release-agent-darwin"]["if"])
         verify = next(s for s in self.jobs["required"]["steps"] if s.get("name") == "Verify every stage")
-        self.assertEqual(verify["env"]["DNS_CHANGED"], "${{ needs.plan.outputs.dns_changed }}")
+        self.assertEqual(verify["env"]["DNS_CHANGED"], "${{ needs.admission.outputs.dns_changed }}")
 
         run, tmp, sha = self.run_linux_release_build(["orbit-dns"])
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -442,14 +445,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
 
     def test_release_binaries_builds_and_smoke_checks_orbit_bus(self):
-        self.assertEqual(self.jobs["plan"]["outputs"]["bus_changed"], "${{ steps.release_plan.outputs.bus_changed }}")
+        self.assertEqual(self.jobs["admission"]["outputs"]["bus_changed"], "${{ steps.release_plan.outputs.bus_changed }}")
         for name in ("release-binaries", "publish"):
-            self.assertIn("needs.plan.outputs.bus_changed == 'true'", self.jobs[name]["if"], name)
+            self.assertIn("needs.admission.outputs.bus_changed == 'true'", self.jobs[name]["if"], name)
         self.assertNotIn("bus_changed", self.jobs["release-agent-darwin"]["if"])
         verify = next(s for s in self.jobs["required"]["steps"] if s.get("name") == "Verify every stage")
-        self.assertEqual(verify["env"]["BUS_CHANGED"], "${{ needs.plan.outputs.bus_changed }}")
+        self.assertEqual(verify["env"]["BUS_CHANGED"], "${{ needs.admission.outputs.bus_changed }}")
         ready = next(s for s in self.jobs["linux-deploy-ready"]["steps"] if "PUBLISH_WANTED" in s.get("env", {}))
-        self.assertIn("needs.plan.outputs.bus_changed == 'true'", ready["env"]["PUBLISH_WANTED"])
+        self.assertIn("needs.admission.outputs.bus_changed == 'true'", ready["env"]["PUBLISH_WANTED"])
         run, tmp, sha = self.run_linux_release_build(["orbit-bus"])
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual((tmp / "cargo.log").read_text(), "build --locked --release -p orbit-bus --bin orbit-bus\n")
@@ -558,7 +561,8 @@ class WorkflowTests(unittest.TestCase):
                "apple_sign_agent": True}
         needs = simulate_ci(out)
         self.assertEqual({job: needs[job]["result"] for job in (*gate.RELEASE_JOBS, *gate.APPLE_SIGNING_JOBS)},
-                         {"release-binaries": "success", "release-agent-darwin": "skipped", "publish": "success",
+                         {"release-binaries": "success", "release-agent-linux-aarch64": "skipped",
+                          "release-agent-darwin": "skipped", "publish": "success",
                           "apple-signing-inputs": "skipped"})
         self.assertEqual(required(needs, out), [])
         # orbit-bus alone goes the same way.
@@ -624,7 +628,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_linux_deploy_ready_waits_for_checks_and_publication_but_never_for_apple_signing(self):
         job = self.jobs["linux-deploy-ready"]
-        self.assertEqual(set(job["needs"]), {"plan", "verdict", "publish"})
+        self.assertEqual(set(job["needs"]), {"plan", "verdict", "admission", "publish"})
         upstream, queue = set(), list(job["needs"])
         while queue:
             name = queue.pop()
@@ -637,7 +641,16 @@ class WorkflowTests(unittest.TestCase):
         # The Hub waits for exactly this name.
         source = (ROOT / "crates/hub-projects/src/github/release.rs").read_text()
         self.assertIn('pub const LINUX_CHECK: &str = "Linux deploy ready";', source)
-        record, step, checkout, assets = job["steps"]
+        record, step, covered, checkout, assets = job["steps"]
+        # A superseded push still records its plan and answers for its checks. Only the wait for a pair falls away.
+        for superseded_by in ("", "b" * 40):
+            context = {"needs.admission.outputs.superseded_by": superseded_by}
+            self.assertEqual([bool(eval_github_expression(s["if"], context)) for s in (covered, checkout, assets)],
+                             [bool(superseded_by), not superseded_by, not superseded_by])
+        self.assertNotIn("if", step)
+        status, _, summary, log = run_step(covered["run"], {"SUPERSEDED_BY": "b" * 40, "GITHUB_SHA": "a" * 40})
+        self.assertEqual(status, 0, log)
+        self.assertIn("b" * 40, summary)
         # Nothing before it can fail, so a red push records its plan as well.
         self.assertEqual(record["if"], "needs.plan.result == 'success'")
         self.assertEqual(record["env"], {"BASE": "${{ github.event.before }}",
@@ -653,29 +666,61 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(eval_github_expression(other["if"], {"github.event_name": event, "github.ref": ref}),
                              (event, ref) == ("push", "refs/heads/main"))
         self.assertEqual(checkout["with"], {"fetch-depth": 200, "persist-credentials": False})
-        self.assertEqual(assets["run"], "python3 tools/main_deploy_ready.py")
+        # What covers older pushes answers for every binary. A deployment (below) needs only the fleet's own.
+        self.assertEqual(assets["run"], "python3 tools/main_deploy_ready.py --covered")
+        for published, expected in (("success", '["orbit-hub"]'), ("skipped", "[]"), ("failure", "[]")):
+            context = {"needs.publish.result": published, "needs.admission.outputs.releases": '["orbit-hub"]'}
+            self.assertEqual(str(eval_github_expression(assets["env"]["PUBLISHED"], context)), expected)
+        # What it published counts there only as the bytes its own publish job built.
+        self.assertEqual(self.jobs["publish"]["outputs"], {"built": "${{ steps.upload.outputs.built }}"})
+        self.assertIn("github.py publish assets", next(s for s in self.jobs["publish"]["steps"] if s.get("id") == "upload")["run"])
+        for built, expected in (('{"a":"b"}', '{"a":"b"}'), ("", "{}")):
+            self.assertEqual(str(eval_github_expression(assets["env"]["BUILT"], {"needs.publish.outputs.built": built})), expected)
         results = ("success", "failure", "cancelled", "skipped")
-        for plan, verdict, publish, wanted in product(results, results, results, ("true", "false")):
-            with self.subTest(plan=plan, verdict=verdict, publish=publish, wanted=wanted):
+        cases = [(*case, "success", "true") for case in product(results, results, results, ("true", "false"))]
+        cases += [("success", "success", "skipped", "false", admission, switch)
+                  for admission, switch in product(results, ("true", "false"))]
+        for plan, verdict, publish, wanted, admission, switch in cases:
+            with self.subTest(plan=plan, verdict=verdict, publish=publish, wanted=wanted, admission=admission, switch=switch):
                 env = {"PLAN_RESULT": plan, "VERDICT_RESULT": verdict, "PUBLISH_RESULT": publish,
+                       "ADMISSION_RESULT": admission, "ADMISSION_WANTED": switch,
                        "PUBLISH_WANTED": wanted, "PATH": os.environ["PATH"]}
                 run = subprocess.run([linux_bash(), "-c", step["run"]], env=env, capture_output=True, text=True)
-                ready = plan == verdict == "success" and publish == ("success" if wanted == "true" else "skipped")
+                ready = (plan == verdict == "success" and publish == ("success" if wanted == "true" else "skipped")
+                         and admission == ("success" if switch == "true" else "skipped"))
                 self.assertEqual(run.returncode == 0, ready, run.stderr)
         for changed, switch in product((True, False), (True, False)):
             context = {"needs.plan.outputs.publish": str(switch).lower(),
-                       "needs.plan.outputs.hub_changed": str(changed).lower(),
-                       "needs.plan.outputs.agent_changed": "false", "needs.plan.outputs.dns_changed": "false",
-                       "needs.plan.outputs.bus_changed": "false"}
+                       "needs.admission.outputs.hub_changed": str(changed).lower(),
+                       "needs.admission.outputs.agent_changed": "false", "needs.admission.outputs.dns_changed": "false",
+                       "needs.admission.outputs.bus_changed": "false"}
             self.assertEqual(bool(eval_github_expression(step["env"]["PUBLISH_WANTED"], context)), changed and switch)
+            self.assertEqual(bool(eval_github_expression(step["env"]["ADMISSION_WANTED"], context)), switch)
 
     def test_main_deploy_ready_results(self):
         job = self.jobs["main-deploy-ready"]
-        self.assertEqual(set(job["needs"]), {"required", "verdict", "publish"})
+        self.assertEqual(set(job["needs"]), {"required", "verdict", "admission", "publish"})
+        # A superseded commit has no pair a deployment of it could use: it takes the name no deployment waits for.
+        context = {"github.event_name": "push", "github.ref": "refs/heads/main",
+                   "needs.admission.outputs.superseded_by": "b" * 40}
+        self.assertFalse(eval_github_expression(job["if"], context))
+        self.assertEqual(str(eval_github_expression(job["name"], context)), "Deployment gate inactive")
+        # The Linux check keeps its name, because the Hub reads the push's release plan from it.
+        linux = self.jobs["linux-deploy-ready"]
+        self.assertTrue(eval_github_expression(linux["if"], context))
+        self.assertEqual(str(eval_github_expression(linux["name"], context)), "Linux deploy ready")
         step, checkout, assets = job["steps"]
         self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
         self.assertEqual(checkout["with"], {"fetch-depth": 200, "persist-credentials": False})
         self.assertEqual(assets["run"], "python3 tools/main_deploy_ready.py")
+        for published, expected in (("success", '["orbit-hub"]'), ("skipped", "[]"), ("failure", "[]")):
+            context = {"needs.publish.result": published, "needs.admission.outputs.releases": '["orbit-hub"]'}
+            self.assertEqual(str(eval_github_expression(assets["env"]["PUBLISHED"], context)), expected)
+        # What it published counts there only as the bytes its own publish job built.
+        self.assertEqual(self.jobs["publish"]["outputs"], {"built": "${{ steps.upload.outputs.built }}"})
+        self.assertIn("github.py publish assets", next(s for s in self.jobs["publish"]["steps"] if s.get("id") == "upload")["run"])
+        for built, expected in (('{"a":"b"}', '{"a":"b"}'), ("", "{}")):
+            self.assertEqual(str(eval_github_expression(assets["env"]["BUILT"], {"needs.publish.outputs.built": built})), expected)
         for results in product(("success", "failure", "cancelled", "skipped"), repeat=3):
             with self.subTest(results=results):
                 required, verdict, publish = results
@@ -689,7 +734,8 @@ class WorkflowTests(unittest.TestCase):
     def test_main_deploy_ready_is_downstream_only(self):
         gates = {"main-deploy-ready", "linux-deploy-ready"}
         for gate_job in gates:
-            self.assertEqual(self.jobs[gate_job]["permissions"], {"contents": "read", "actions": "read"})
+            self.assertEqual(self.jobs[gate_job]["permissions"],
+                             {"contents": "read", "actions": "read", "checks": "read"})
         graph = TopologicalSorter()
         for name, job in self.jobs.items():
             needs = job.get("needs", [])
@@ -700,7 +746,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_every_check_job_runs_exactly_when_selected(self):
         self.assertEqual(set(self.jobs) - {"plan", "required", "main-deploy-ready", "linux-deploy-ready",
-                                           gate.VERDICT_JOB},
+                                           gate.VERDICT_JOB, gate.ADMISSION_JOB},
                          set(surfaces.CHECK_JOBS) | set(gate.RELEASE_JOBS) | set(gate.APPLE_SIGNING_JOBS))
         for job in surfaces.CHECK_JOBS:
             with self.subTest(job):
@@ -757,6 +803,7 @@ class WorkflowTests(unittest.TestCase):
         pinned = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
         expected_with = {
             "plan": {"fetch-depth": 2, "persist-credentials": False},
+            "admission": {"fetch-depth": 2, "persist-credentials": False},
             "verdict": {"persist-credentials": False},
             "required": {"persist-credentials": False},
         }
@@ -2151,6 +2198,63 @@ class WorkflowTests(unittest.TestCase):
                                       capture_output=True, text=True, check=True)
                 self.assertEqual(proc.stdout.strip(), expected_count)
 
+    def test_macos_agent_repeats_the_bus_tests_and_stops_at_any_run_that_is_not_whole(self):
+        steps = [s for s in self.jobs["macos-agent"]["steps"] if s.get("name") == "macOS bus tests, run after run"]
+        self.assertEqual(len(steps), 1)
+        step = steps[0]
+        self.assertNotIn("if", step)
+        self.assertNotIn("continue-on-error", step)
+        state = "state_goes_over_the_bus_on_each_connection_above_all_before"
+        orphans = "the_startup_pass_asks_the_hub_for_the_instances_over_the_bus"
+        for name in (state, orphans):
+            self.assertIn(f"fn {name}()", (ROOT / "crates/agent/src/macos/bus_tests.rs").read_text())
+        # Cargo as the step sees it: `listed` tests, one of them ignored, and what run `bad` prints and exits with.
+        fake = """#!/usr/bin/env bash
+echo "$*" >> "$CALLS"
+case " $* " in
+  *" --list --ignored "*) echo "macos::bus_tests::live: test"; exit 0 ;;
+  *" --list "*) for name in $LISTED live; do echo "macos::bus_tests::$name: test"; done; exit 0 ;;
+esac
+run="$(grep -vc -- --list "$CALLS")"
+status=0
+for name in $LISTED; do
+  if [[ "$run" == "$BAD_RUN" && "$name" == "$BAD_TEST" ]]; then
+    [[ "$BAD" == silent ]] || { echo "test macos::bus_tests::$name ... FAILED"; status=101; }
+  else
+    echo "test macos::bus_tests::$name ... ok"
+  fi
+done
+echo "test macos::bus_tests::live ... ignored, requires a server"
+exit "$status"
+"""
+        whole = f"another {state} {orphans}"
+        for label, listed, bad_run, bad, runs, passes in (
+            ("every run is whole", whole, 0, "", 20, True),
+            ("the last run fails", whole, 20, "failed", 20, False),
+            ("an earlier run fails", whole, 3, "failed", 3, False),
+            ("a run leaves a test out", whole, 7, "silent", 7, False),
+            ("an affected test is gone", f"another {state}", 0, "", 0, False),
+            ("nothing matches", "", 0, "", 0, False),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                cargo, calls = Path(tmp) / "cargo", Path(tmp) / "calls"
+                cargo.write_text(fake)
+                cargo.chmod(0o755)
+                calls.write_text("")
+                env = {"PATH": f"{tmp}:/usr/bin:/bin", "RUNNER_TEMP": tmp, "CALLS": str(calls), "LISTED": listed,
+                       "BAD_RUN": str(bad_run), "BAD_TEST": orphans, "BAD": bad}
+                proc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode == 0, passes, proc.stdout + proc.stderr)
+                self.assertEqual("::error::" in proc.stdout, not passes, proc.stdout)
+                ran = [call for call in calls.read_text().splitlines() if "--list" not in call]
+                self.assertEqual(len(ran), runs)
+                for call in ran:
+                    self.assertTrue(call.startswith(
+                        "test --locked --package orbit-agent --bin orbit-agent macos::bus_tests:: -- "), call)
+                    # Every test at once, whatever the runner's number of cores.
+                    self.assertIn("--test-threads=3", call.split())
+                self.assertEqual(sorted(path.name for path in Path(tmp).iterdir()), ["calls", "cargo"])
+
     def test_macos_agent_self_hosted_short_private_work_root(self):
         steps = {s.get("name"): s for s in self.jobs["macos-agent"]["steps"] if s.get("name")}
         iso, cleanup = steps["Isolate self-hosted work and temp directories"], steps["Clean up self-hosted work and temp directories"]
@@ -2225,7 +2329,7 @@ class WorkflowTests(unittest.TestCase):
                     # Isolation and warm target share the exact self-hosted predicate and stay adjacent.
                     self.assertEqual(iso["if"], "runner.environment != 'github-hosted'")
                     self.assertEqual(warm["if"], "runner.environment != 'github-hosted'")
-                    self.assertEqual(warm["env"]["CLEAN_BUILD"], "${{ needs.plan.outputs.clean }}")
+                    self.assertEqual(warm["env"]["CLEAN_BUILD"], "${{ needs.admission.outputs.clean }}")
                     self.assertEqual(cleanup["if"], "always() && runner.environment != 'github-hosted' && env.ORBIT_RUNNER_WORK_DIR != ''")
                     self.assertEqual(job_steps.index(warm), job_steps.index(iso) + 1)
 
@@ -3281,11 +3385,13 @@ class WorkflowTests(unittest.TestCase):
                         self.assertIn("needs.plan.outputs.clean != 'true'", step["if"])
                         self.assertIn("runner.environment == 'self-hosted'", step["if"])
                 if step.get("uses", "").startswith("Swatinem/rust-cache@"):
+                    # What an admitted push builds can also be cold for a push it covers.
+                    owner = "admission" if job_name in gate.RELEASE_JOBS else "plan"
                     with self.subTest(job=job_name):
                         if job_name in {"release-binaries", "release-agent-darwin", "macos-agent"}:
                             self.assertEqual(
                                 step.get("if"),
-                                "needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'",
+                                f"needs.{owner}.outputs.clean != 'true' && runner.environment == 'github-hosted'",
                             )
                             for clean, runner_env, expect in (
                                 ("false", "github-hosted", True),
@@ -3297,14 +3403,14 @@ class WorkflowTests(unittest.TestCase):
                             ):
                                 self.assertEqual(
                                     bool(eval_github_expression(step["if"], {
-                                        "needs.plan.outputs.clean": clean,
+                                        f"needs.{owner}.outputs.clean": clean,
                                         "runner.environment": runner_env,
                                     })),
                                     expect,
                                     (clean, runner_env),
                                 )
                         else:
-                            self.assertEqual(step.get("if"), "needs.plan.outputs.clean != 'true'")
+                            self.assertEqual(step.get("if"), f"needs.{owner}.outputs.clean != 'true'")
             if "uses" in job and "cold" in ((load(job["uses"].rsplit("/", 1)[1])["on"]["workflow_call"] or {}).get("inputs") or {}):
                 with self.subTest(job=job_name):
                     self.assertEqual(job["with"]["cold"], "${{ needs.plan.outputs.clean == 'true' }}")
@@ -3381,9 +3487,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("contracts", document["on"]["workflow_call"]["inputs"])
         api = {step.get("name"): step for step in jobs["api"]["steps"]}
         checker = api["Hub API contract, served document to generated client"]
-        # The hosted half: plain cargo (CI=true), no negative proofs, from the repository root.
+        # Plain cargo (CI=true), from the repository root.
         self.assertEqual((checker.get("working-directory"), checker["env"]), (".", {"CI": "true"}))
-        self.assertIn("contracts/check-hub-api.sh --no-negative", checker["run"])
+        self.assertIn("contracts/check-hub-api.sh --keep-routes", checker["run"])
         self.assertIn("pipefail", checker["run"])
         # contracts/ too: step 0 builds the exporter there with that workspace's pin.
         self.assertIn("for dir in . contracts conn conn/apps/server; do", api["Install the pinned toolchains"]["run"])
@@ -3439,11 +3545,18 @@ class WorkflowTests(unittest.TestCase):
                           "python3 -I contracts/check_naming_audit.py"])
 
     def test_only_the_plan_jobs_planners_use_the_images_cargo(self):
-        """Each planner run can fall back to the pinned toolchains (test_ci_resilience.py); no other job may skip them."""
+        """Each planner run can fall back to the pinned toolchains (test_ci_resilience.py); no other job may skip them.
+        Admission plans what an admitted push builds, so it is a plan job as well."""
         planners = re.compile(r"python3 tools/(?:ci-plan/(?:plan|apple_signing_plan)\.py|main_deploy_ready\.py)")
         plan = "\n".join(step.get("run", "") for step in self.ci["jobs"]["plan"]["steps"])
         found = [line for line in plan.splitlines() if planners.search(line)]
-        self.assertEqual(len(found), 5)
+        self.assertEqual(len(found), 4)
+        admission = "\n".join(step.get("run", "") for step in self.ci["jobs"]["admission"]["steps"])
+        # The wait itself reads no Cargo graph, and a second attempt with another toolchain would only wait again.
+        wait = "python3 tools/main_deploy_ready.py --admit | tee"
+        self.assertEqual(admission.count(wait), 1)
+        found += [line for line in admission.splitlines() if planners.search(line) and wait not in line]
+        self.assertEqual(len(found), 6)
         for line in found:
             self.assertRegex(line.strip(), r'^("\$planner"|tools/ci-plan/image-cargo\.sh) python3 ')
         self.assertIn("planner=tools/ci-plan/image-cargo.sh\n", plan)
@@ -3451,7 +3564,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("RUSTUP_TOOLCHAIN", (WORKFLOWS / "ci.yml").read_text())
         for path in WORKFLOWS.glob("*.yml"):
             for name, job in (load(path.name).get("jobs") or {}).items():
-                if (path.name, name) != ("ci.yml", "plan"):
+                if (path.name, name) not in (("ci.yml", "plan"), ("ci.yml", "admission")):
                     self.assertNotIn("image-cargo.sh", str(job), (path.name, name))
 
     def test_the_typescript_contract_runs_in_the_panels_lane(self):
@@ -3468,7 +3581,7 @@ class WorkflowTests(unittest.TestCase):
         order = [s.get("name") for s in panels["steps"]]
         bun = next(s for s in panels["steps"] if str(s.get("uses", "")).startswith("oven-sh/setup-bun@"))
         node = next(s for s in panels["steps"] if str(s.get("uses", "")).startswith("actions/setup-node@"))
-        self.assertEqual(bun["with"]["bun-version-file"], "conn/apps/gpui/panels/pull-request/package.json")
+        self.assertEqual(bun["with"]["bun-version-file"], "conn/apps/gpui/panels/linked-items/package.json")
         self.assertEqual(str(node["with"]["node-version"]), "24")
         self.assertLess(max(panels["steps"].index(node), panels["steps"].index(bun)),
                         order.index("TypeScript bridge contract"))
@@ -3540,7 +3653,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(caller["name"], asp.CALLER_JOB_NAME)
         self.assertEqual(caller["uses"], "./.github/workflows/apple-signing-inputs.yml")
         self.assertNotIn("secrets", caller)
-        self.assertEqual(set(caller["needs"]), {"plan", "verdict", "release-agent-darwin"})
+        self.assertEqual(set(caller["needs"]), {"plan", "verdict", "admission", "release-agent-darwin"})
         self.assertIn("apple-signing-inputs", self.jobs["required"]["needs"])
         self.assertNotIn("apple-signing-inputs", self.jobs["verdict"]["needs"])
         declared = wf["on"]["workflow_call"]["inputs"]
@@ -3899,6 +4012,10 @@ class WorkflowTests(unittest.TestCase):
             s for s in self.jobs["release-binaries"]["steps"]
             if str(s.get("uses", "")).startswith("actions/upload-artifact@")
         )
+        arm64_upload = next(
+            s for s in self.jobs["release-agent-linux-aarch64"]["steps"]
+            if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        )
         darwin_upload = next(
             s for s in self.jobs["release-agent-darwin"]["steps"]
             if str(s.get("uses", "")).startswith("actions/upload-artifact@")
@@ -3909,6 +4026,8 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(bin_upload["with"]["name"], "release-linux-attempt-${{ github.run_attempt }}")
         self.assertNotIn("overwrite", bin_upload["with"])
+        self.assertEqual(arm64_upload["with"]["name"], "release-orbit-agent-linux-aarch64-attempt-${{ github.run_attempt }}")
+        self.assertNotIn("overwrite", arm64_upload["with"])
         self.assertEqual(darwin_upload["with"]["name"], "release-orbit-agent-darwin-arm64-attempt-${{ github.run_attempt }}")
         self.assertNotIn("overwrite", darwin_upload["with"])
         self.assertEqual(pub_download["with"]["pattern"], "release-*-attempt-${{ github.run_attempt }}")
@@ -3943,16 +4062,17 @@ class WorkflowTests(unittest.TestCase):
             base_env = {"PATH": "/usr/bin:/bin", "GITHUB_STEP_SUMMARY": str(summary)}
             # Full rerun attempt 2 passes (hub-only and agent).
             for env_extra in (
-                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "DARWIN_ATTEMPT": "", "AGENT_CHANGED": "false"},
-                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "DARWIN_ATTEMPT": "2", "AGENT_CHANGED": "true"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "LINUX_ARM64_ATTEMPT": "", "DARWIN_ATTEMPT": "", "AGENT_CHANGED": "false"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "LINUX_ARM64_ATTEMPT": "2", "DARWIN_ATTEMPT": "2", "AGENT_CHANGED": "true"},
             ):
                 p = subprocess.run(["bash", "-c", pub_guard], env=base_env | env_extra, capture_output=True, text=True)
                 self.assertEqual(p.returncode, 0, (env_extra, p.stdout, p.stderr))
             # Partial rerun fails closed with actionable message.
             for env_extra in (
-                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "1", "DARWIN_ATTEMPT": "", "AGENT_CHANGED": "false"},
-                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "DARWIN_ATTEMPT": "1", "AGENT_CHANGED": "true"},
-                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "", "DARWIN_ATTEMPT": "2", "AGENT_CHANGED": "true"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "1", "LINUX_ARM64_ATTEMPT": "", "DARWIN_ATTEMPT": "", "AGENT_CHANGED": "false"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "LINUX_ARM64_ATTEMPT": "1", "DARWIN_ATTEMPT": "2", "AGENT_CHANGED": "true"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "LINUX_ARM64_ATTEMPT": "2", "DARWIN_ATTEMPT": "1", "AGENT_CHANGED": "true"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "", "LINUX_ARM64_ATTEMPT": "2", "DARWIN_ATTEMPT": "2", "AGENT_CHANGED": "true"},
             ):
                 summary.write_text("")
                 p = subprocess.run(["bash", "-c", pub_guard], env=base_env | env_extra, capture_output=True, text=True)
@@ -4011,8 +4131,10 @@ class WorkflowTests(unittest.TestCase):
             assets_dir = Path(tmp) / "assets"
             # Attempt 2 download pattern `release-*-attempt-2` yields only attempt-2 folders.
             linux_dir = assets_dir / "release-orbit-agent-attempt-2"
+            arm64_dir = assets_dir / "release-orbit-agent-linux-aarch64-attempt-2"
             darwin_dir = assets_dir / "release-orbit-agent-darwin-arm64-attempt-2"
             linux_dir.mkdir(parents=True)
+            arm64_dir.mkdir(parents=True)
             darwin_dir.mkdir(parents=True)
 
             def make_ustar_gz(payload):
@@ -4024,8 +4146,10 @@ class WorkflowTests(unittest.TestCase):
                 return buf.getvalue()
 
             linux_name = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
+            arm64_name = f"orbit-agent-{sha}-linux-aarch64.tar.gz"
             darwin_name = f"orbit-agent-{sha}-darwin-arm64.zip"
             linux_bytes_a2 = make_ustar_gz(b"linux-attempt-2")
+            arm64_bytes_a2 = make_ustar_gz(b"linux-arm64-attempt-2")
             darwin_buf = io.BytesIO()
             with zipfile.ZipFile(darwin_buf, "w") as zf:
                 zf.writestr("Orbit Agent.app/Contents/MacOS/orbit-agent", b"darwin-attempt-2")
@@ -4034,12 +4158,16 @@ class WorkflowTests(unittest.TestCase):
             (linux_dir / f"{linux_name}.sha256").write_text(
                 f"{hashlib.sha256(linux_bytes_a2).hexdigest()}  {linux_name}\n"
             )
+            (arm64_dir / arm64_name).write_bytes(arm64_bytes_a2)
+            (arm64_dir / f"{arm64_name}.sha256").write_text(
+                f"{hashlib.sha256(arm64_bytes_a2).hexdigest()}  {arm64_name}\n"
+            )
             (darwin_dir / darwin_name).write_bytes(darwin_bytes_a2)
             (darwin_dir / f"{darwin_name}.sha256").write_text(
                 f"{hashlib.sha256(darwin_bytes_a2).hexdigest()}  {darwin_name}\n"
             )
 
-            # First publish validates both Linux and Darwin attempt artifacts, but uploads only Linux publicly.
+            # First publish validates all three attempt artifacts, and uploads both Linux architectures publicly.
             first_uploaded = []
             with (
                 mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
@@ -4048,16 +4176,23 @@ class WorkflowTests(unittest.TestCase):
                 mock.patch.object(github, "upload", side_effect=lambda *a, **k: first_uploaded.append(a[1].name)),
             ):
                 github.publish(assets_dir, sha, ["orbit-agent"])
-            self.assertEqual(first_uploaded, [linux_name, f"{linux_name}.sha256"])
+            self.assertCountEqual(
+                first_uploaded,
+                [linux_name, f"{linux_name}.sha256", arm64_name, f"{arm64_name}.sha256"],
+            )
 
             # Simulate Attempt 1 already having published immutable Linux assets (and also with legacy Darwin).
             linux_a1_sha = hashlib.sha256(b"linux-attempt-1").hexdigest()
+            arm64_a1_sha = hashlib.sha256(b"linux-arm64-attempt-1").hexdigest()
             darwin_a1_sha = hashlib.sha256(b"darwin-attempt-1").hexdigest()
             linux_a1_csum = f"{linux_a1_sha}  {linux_name}\n".encode()
+            arm64_a1_csum = f"{arm64_a1_sha}  {arm64_name}\n".encode()
             darwin_a1_csum = f"{darwin_a1_sha}  {darwin_name}\n".encode()
             linux_existing = [
                 {"id": 1, "name": linux_name, "state": "uploaded", "digest": f"sha256:{linux_a1_sha}", "created_at": "2026-12-15T00:00:00Z"},
                 {"id": 2, "name": f"{linux_name}.sha256", "state": "uploaded", "digest": f"sha256:{hashlib.sha256(linux_a1_csum).hexdigest()}", "created_at": "2026-12-15T00:00:00Z"},
+                {"id": 5, "name": arm64_name, "state": "uploaded", "digest": f"sha256:{arm64_a1_sha}", "created_at": "2026-12-15T00:00:00Z"},
+                {"id": 6, "name": f"{arm64_name}.sha256", "state": "uploaded", "digest": f"sha256:{hashlib.sha256(arm64_a1_csum).hexdigest()}", "created_at": "2026-12-15T00:00:00Z"},
             ]
             legacy_existing = linux_existing + [
                 {"id": 3, "name": darwin_name, "state": "uploaded", "digest": f"sha256:{darwin_a1_sha}", "created_at": "2026-12-15T00:00:00Z"},
@@ -4067,6 +4202,9 @@ class WorkflowTests(unittest.TestCase):
                 uploaded = []
                 (linux_dir / f"{linux_name}.sha256").write_text(
                     f"{hashlib.sha256(linux_bytes_a2).hexdigest()}  {linux_name}\n"
+                )
+                (arm64_dir / f"{arm64_name}.sha256").write_text(
+                    f"{hashlib.sha256(arm64_bytes_a2).hexdigest()}  {arm64_name}\n"
                 )
                 with (
                     mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
@@ -4813,6 +4951,28 @@ class WorkflowTests(unittest.TestCase):
                     zf.writestr("Conn.app/Info.plist", plistlib.dumps(plist_obj))
                     zf.writestr("Conn.app/Conn", macho)
                     zf.writestr("Conn.app/PkgInfo", b"APPL????")
+                    # The app embeds WebRTC and no other framework.
+                    webrtc = "Conn.app/Frameworks/WebRTC.framework/"
+                    if mutate == "webrtc_file":
+                        zf.writestr(webrtc.rstrip("/"), make_ios_macho(filetype=6))
+                    elif mutate != "webrtc_missing":
+                        for folder in ("Conn.app/Frameworks/", webrtc):
+                            zf.writestr(folder, b"")
+                        zf.writestr(webrtc + "Info.plist", b"plist")
+                        zf.writestr(webrtc + "WebRTC", (
+                            make_ios_macho(filetype=6, platform=7) if mutate == "webrtc_sim"
+                            else make_ios_macho(filetype=6, magic=0xCAFEBABE) if mutate == "webrtc_fat"
+                            else make_ios_macho() if mutate == "webrtc_executable"
+                            else make_ios_macho(filetype=6)
+                        ))
+                    if mutate == "webrtc_stray_macho":
+                        zf.writestr(webrtc + "helper", make_ios_macho(filetype=6))
+                    if mutate == "webrtc_nested_framework":
+                        zf.writestr(webrtc + "Frameworks/Bad.framework/Bad", b"bad")
+                    if mutate == "webrtc_codesig":
+                        zf.writestr(webrtc + "_CodeSignature/CodeResources", b"sig")
+                    if mutate == "frameworks_dylib":
+                        zf.writestr("Conn.app/Frameworks/libbad.dylib", b"bad")
                     if mutate == "codesig":
                         zf.writestr("Conn.app/_CodeSignature/CodeResources", b"sig")
                     if mutate == "mobileprovision":
@@ -4858,6 +5018,15 @@ class WorkflowTests(unittest.TestCase):
             "nested_framework",
             "nested_appex",
             "stray_macho",
+            "webrtc_missing",
+            "webrtc_file",
+            "webrtc_sim",
+            "webrtc_fat",
+            "webrtc_executable",
+            "webrtc_stray_macho",
+            "webrtc_nested_framework",
+            "webrtc_codesig",
+            "frameworks_dylib",
         ):
             with self.subTest(ios_negative=bad):
                 proc, _ = run_ios(bad)
@@ -5384,7 +5553,7 @@ class ConnServerWorkflowTests(unittest.TestCase):
                 if "uses" in job:
                     self.assertEqual(job["uses"], "./.github/workflows/conn-server-linux-build.yml")
                     continue
-                self.assertEqual(job["runs-on"], "ubuntu-24.04", (name, job_name))
+                self.assertEqual(job["runs-on"], "ubuntu-24.04-arm" if job_name.endswith("-aarch64") else "ubuntu-24.04", (name, job_name))
                 self.assertIsNone(runner_policy_problem(name, job_name, job["runs-on"]))
                 for step in job["steps"]:
                     if "uses" in step:
@@ -5431,7 +5600,10 @@ class ConnServerWorkflowTests(unittest.TestCase):
     def test_conn_server_build_runs_once_on_main_and_uploads_verified_pair(self):
         from test_publishing import evaluate
         build = self.build()
-        self.assertEqual(set(build["jobs"]), {"archive"})
+        self.assertEqual(set(build["jobs"]), {"archive","archive-aarch64"})
+        arm = self.steps(build["jobs"]["archive-aarch64"])["Upload verified pair for publication"]
+        self.assertEqual(arm["with"]["name"], "conn-server-linux-aarch64-attempt-${{ github.run_attempt }}")
+        self.assertEqual(arm["if"], self.steps(build["jobs"]["archive"])["Upload verified pair for publication"]["if"])
         archive_job = build["jobs"]["archive"]
         upload = self.steps(archive_job)["Upload verified pair for publication"]
         self.assertEqual(upload["with"]["name"], "conn-server-linux-x86_64-attempt-${{ github.run_attempt }}")
@@ -5523,16 +5695,17 @@ class ConnServerWorkflowTests(unittest.TestCase):
         self.assertEqual(jobs["checks"]["needs"], "plan")
         self.assertEqual(jobs["publish"]["needs"], ["plan", "checks", "build"])
         self.assertEqual(jobs["verify"]["needs"], ["plan", "build", "publish"])
-        self.assertEqual(jobs["prune"]["needs"], ["plan", "publish", "verify"])
+        self.assertEqual(jobs["verify-aarch64"]["needs"], ["plan", "build", "publish"])
+        self.assertEqual(jobs["prune"]["needs"], ["plan", "publish", "verify", "verify-aarch64"])
 
         def runs(job, **values):
             context = {"needs.plan.outputs.selected": "true", "needs.plan.outputs.publish": "true",
                        "needs.checks.result": "success", "needs.build.result": "success", "needs.publish.result": "success",
-                       "needs.verify.result": "success"}
+                       "needs.verify.result": "success", "needs.verify-aarch64.result": "success"}
             context.update({k.replace("__", "."): v for k, v in values.items()})
             return evaluate(jobs[job]["if"], context)
 
-        for job in ("checks", "build", "publish", "verify", "prune"):
+        for job in ("checks", "build", "publish", "verify", "verify-aarch64", "prune"):
             self.assertTrue(runs(job), job)
             # An unrelated Orbit change gives no Conn Server result; a disabled switch publishes nothing.
             self.assertFalse(runs(job, **{"needs__plan__outputs__selected": "false"}), job)
@@ -5544,6 +5717,7 @@ class ConnServerWorkflowTests(unittest.TestCase):
             self.assertFalse(runs("publish", **{"needs__checks__result": state}))
             self.assertFalse(runs("verify", **{"needs__publish__result": state}))
             self.assertFalse(runs("prune", **{"needs__verify__result": state}))
+            self.assertFalse(runs("prune", **{"needs__verify-aarch64__result": state}))
         self.assertEqual(jobs["verify"]["name"], "Verify Linux Conn Server archive")
         for name, job in jobs.items():
             self.assertNotIn("continue-on-error", job, name)
@@ -5584,6 +5758,7 @@ class ConnServerWorkflowTests(unittest.TestCase):
                              (("2", "", "2"), False)):
             plan_attempt, build_attempt, current = attempts
             status, out, summary, _ = run_step(publish, {"PLAN_ATTEMPT": plan_attempt, "CHECKS_ATTEMPT": plan_attempt,
+                                                         "VERSION": "1", "VERSION_AARCH64": "1", "BUILD_AARCH64_ATTEMPT": build_attempt,
                                                          "BUILD_ATTEMPT": build_attempt, "GITHUB_RUN_ATTEMPT": current})
             self.assertEqual(status == 0, ok, attempts)
             if not ok:
@@ -5592,9 +5767,11 @@ class ConnServerWorkflowTests(unittest.TestCase):
                                            "GITHUB_RUN_ATTEMPT": current})
             self.assertEqual(status == 0, ok, attempts)
         # Protected checks from an earlier attempt never stand in for this one.
-        status, *_ = run_step(publish, {"PLAN_ATTEMPT": "2", "CHECKS_ATTEMPT": "1", "BUILD_ATTEMPT": "2",
-                                        "GITHUB_RUN_ATTEMPT": "2"})
-        self.assertNotEqual(status, 0)
+        env = {"PLAN_ATTEMPT": "2", "CHECKS_ATTEMPT": "2", "BUILD_ATTEMPT": "2", "GITHUB_RUN_ATTEMPT": "2",
+               "BUILD_AARCH64_ATTEMPT": "2", "VERSION": "1", "VERSION_AARCH64": "1"}
+        for key in ("CHECKS_ATTEMPT", "BUILD_AARCH64_ATTEMPT", "VERSION_AARCH64"):
+            status, *_ = run_step(publish, env | {key:"0"})
+            self.assertNotEqual(status, 0)
         # Only this attempt's artifact is downloaded and published.
         download = next(s for s in jobs["publish"]["steps"] if s.get("uses", "").startswith("actions/download-artifact@"))
         self.assertEqual(download["with"]["name"], "conn-server-linux-x86_64-attempt-${{ github.run_attempt }}")
@@ -5684,6 +5861,7 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
         self.ci = load("ci.yml")
         self.jobs = self.ci["jobs"]
         self.plan_steps = {step.get("id"): step for step in self.jobs["plan"]["steps"] if step.get("id")}
+        self.admission_steps = {step.get("id"): step for step in self.jobs["admission"]["steps"] if step.get("id")}
 
     def test_per_push_test_planning_keeps_the_push_base(self):
         plan_step = self.plan_steps["plan"]
@@ -5694,32 +5872,150 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
             self.assertEqual(outputs[key], f"${{{{ steps.plan.outputs.{key} }}}}", key)
 
     def test_release_outputs_and_apple_signing_plan_use_push_before(self):
-        outputs = self.jobs["plan"]["outputs"]
-        for key in ("releases", "release_packages", "hub_changed", "agent_changed", "dns_changed", "bus_changed"):
+        planned, outputs = self.jobs["plan"]["outputs"], self.jobs["admission"]["outputs"]
+        for key in ("releases", "release_packages", "hub_changed", "agent_changed", "dns_changed", "bus_changed", "clean"):
+            self.assertEqual(planned[key], f"${{{{ steps.plan.outputs.{key} }}}}", key)
             self.assertEqual(outputs[key], f"${{{{ steps.release_plan.outputs.{key} }}}}", key)
-            self.assertEqual(self.plan_steps["release_plan"]["env"]["PLAN_" + key.upper()],
-                             f"${{{{ steps.plan.outputs.{key} }}}}", key)
-        apple = self.plan_steps["apple_signing_plan"]
-        self.assertEqual(apple["env"]["PUSH_BEFORE"], "${{ github.event.before }}")
-        self.assertIn('apple_signing_plan.py "$PUSH_BEFORE"', apple["run"])
-        order = [step.get("id") for step in self.jobs["plan"]["steps"]]
-        self.assertLess(order.index("plan"), order.index("release_plan"))
-        self.assertLess(order.index("release_plan"), order.index("apple_signing_plan"))
+            self.assertEqual(self.admission_steps["release_plan"]["env"]["PLAN_" + key.upper()],
+                             f"${{{{ needs.plan.outputs.{key} }}}}", key)
+        for apple in (self.plan_steps["apple_signing_plan"], self.admission_steps["agent_signing_plan"]):
+            self.assertEqual(apple["env"]["PUSH_BEFORE"], "${{ github.event.before }}")
+            self.assertIn('apple_signing_plan.py "$PUSH_BEFORE"', apple["run"])
+        # The macOS agent alone follows the admission: it is signed from the build of its own run.
+        self.assertNotIn("apple_sign_agent", planned)
+        self.assertEqual(outputs["apple_sign_agent"], "${{ steps.agent_signing_plan.outputs.apple_sign_agent }}")
+        self.assertEqual(self.admission_steps["agent_signing_plan"]["env"]["SUPPLEMENT_AGENT_BASE"],
+                         "${{ steps.release_plan.outputs.supplement_agent_base }}")
+        # What to build is decided after the wait, from what builds-main holds by then, and only once admitted.
+        order = [step.get("id") for step in self.jobs["admission"]["steps"]]
+        self.assertLess(order.index("admit"), order.index("release_plan"))
+        self.assertLess(order.index("release_plan"), order.index("agent_signing_plan"))
+        for name in ("release_plan", "agent_signing_plan"):
+            self.assertEqual(self.admission_steps[name]["if"], "steps.admit.outputs.decision == 'admitted'")
+
+    def test_admission_waits_without_cancelling_anything(self):
+        job = self.jobs["admission"]
+        # Write for the lock asset alone. Only main's own code runs here, and no planner sees the token.
+        self.assertEqual(job["permissions"], {"contents": "write", "actions": "read", "checks": "read"})
+        self.assertNotIn("concurrency", job)
+        # Each push keeps its own group, so no newer push replaces a waiting one behind the admission's back.
+        self.assertIn("github.run_id", self.ci["concurrency"]["group"])
+        self.assertEqual(self.ci["concurrency"]["cancel-in-progress"], "${{ github.event_name == 'pull_request' }}")
+        sys.path.insert(0, str(ROOT / "tools"))
+        self.addCleanup(sys.path.remove, str(ROOT / "tools"))
+        import main_deploy_ready
+        self.assertEqual(job["name"], main_deploy_ready.ADMISSION_JOB)
+        self.assertLess(main_deploy_ready.ADMISSION_WAIT_SECONDS + 10 * 60, job["timeout-minutes"] * 60)
+        self.assertLess(job["timeout-minutes"], 360)  # GitHub ends a hosted job then.
+        built = max(self.jobs[name]["timeout-minutes"] for name in gate.RELEASE_JOBS if name != "publish")
+        self.assertGreater(main_deploy_ready.ADMISSION_WAIT_SECONDS,
+                           (built + self.jobs["publish"]["timeout-minutes"]) * 60)
+        for event, ref, publish in product(("push", "pull_request", "merge_group"), ("refs/heads/main", "refs/heads/topic"),
+                                           ("true", "false")):
+            context = {"github.event_name": event, "github.ref": ref, "needs.plan.result": "success",
+                       "needs.plan.outputs.publish": publish}
+            self.assertEqual(bool(eval_github_expression(job["if"], context)),
+                             (event, ref, publish) == ("push", "refs/heads/main", "true"))
+
+    def test_a_batch_that_verifies_clean_records_every_one_of_its_merges(self):
+        """Merge queue batches of two and more, from the plan job's own shallow checkout. Whether the push verifies
+        clean, or is superseded later, changes nothing: each merge has its own entry, oldest first."""
+        import other_runtimes
+        steps = self.jobs["plan"]["steps"]
+        ids = [step.get("id") or step.get("name") for step in steps]
+        history = steps[ids.index("Fetch the history of the push")]
+        self.assertLess(ids.index("plan"), ids.index("Fetch the history of the push"))
+        self.assertLess(ids.index("Fetch the history of the push"), ids.index("push_commits"))
+        self.assertEqual(history["if"], self.plan_steps["push_commits"]["if"])
+        record = self.jobs["linux-deploy-ready"]["steps"][0]
+        self.assertNotIn("admission", str(record))
+        for size in (1, 2, 8):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as folder:
+                origin, clone = Path(folder) / "origin", Path(folder) / "clone"
+
+                def git(*args, cwd=origin):
+                    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test",
+                                           "-c", "protocol.file.allow=always", *args], cwd=cwd, check=True,
+                                          capture_output=True, text=True).stdout.strip()
+                origin.mkdir()
+                git("init", "-q", "-b", "main")
+                merges = []
+                for number in range(size + 3):
+                    # As a merge queue lands a pull request: a merge whose first parent is main.
+                    git("checkout", "-q", "-B", "topic")
+                    (origin / f"orbit-{number}").write_text("x")
+                    git("add", "-A")
+                    git("commit", "-q", "-m", "change")
+                    if merges:
+                        git("checkout", "-q", "main")
+                        git("merge", "-q", "--no-ff", "-m", "merge", "topic")
+                    else:
+                        git("checkout", "-q", "-B", "main")
+                    merges.append(git("rev-parse", "HEAD"))
+                base, batch, head = merges[-size - 1], merges[-size:], merges[-1]
+                # The checkout, and what "Plan affected surfaces" fetches when the base is not in it.
+                git("clone", "-q", "--depth=2", f"file://{origin}", str(clone), cwd=folder)
+                if size > 1:
+                    git("fetch", "-q", "--no-tags", "--depth=1", "origin", base, cwd=clone)
+
+                def entries():
+                    planned = lambda checkout, paths, parent: sorted(paths)
+                    with (mock.patch.object(other_runtimes.plan, "releases_only", side_effect=planned),
+                          mock.patch.object(other_runtimes, "other_runtimes", return_value=[]),
+                          contextlib.redirect_stderr(io.StringIO())):
+                        return other_runtimes.push_commits(clone, base, [])
+                if size > 1:
+                    self.assertEqual([entry["sha"] for entry in entries()], [head], "the checkout alone is enough")
+                status, _, _, log = run_step(history["run"], {
+                    "PUSH_BEFORE": base, "GITHUB_SHA": head, "GH_TOKEN": "synthetic", "GITHUB_SERVER_URL": "https://github.com",
+                    "GIT_ALLOW_PROTOCOL": "file"}, cwd=clone)
+                self.assertEqual(status, 0, log)
+                found = entries()
+                self.assertEqual(found, [{"sha": sha, "releases": [f"orbit-{len(merges) - size + index}"], "other_runtimes": []}
+                                         for index, sha in enumerate(batch)])
+                # What the Hub reads: the base it knows, and exactly the commits since, up to the one that carries it.
+                status, _, _, log = run_step(record["run"], {"BASE": base, "COMMITS": json.dumps(found), "GITHUB_SHA": head})
+                self.assertEqual(status, 0, log)
+                plan = json.loads(log.split("::notice title=Linux release plan::", 1)[1])
+                self.assertEqual((plan["base"], [commit["sha"] for commit in plan["commits"]]), (base, batch))
+        # A push without a base has no history to fetch, as before.
+        self.assertEqual(run_step(history["run"], {"PUSH_BEFORE": "0" * 40, "GITHUB_SHA": "a" * 40, "GH_TOKEN": "x"})[0], 0)
+
+    def test_a_tree_proof_never_reaches_what_is_built(self):
+        """It says that checks passed on the same tree. No job that decides, makes or publishes a build reads it."""
+        for name in ("admission", *gate.RELEASE_JOBS):
+            self.assertNotIn("proved", json.dumps(self.jobs[name]), name)
+        ready = (ROOT / "tools/main_deploy_ready.py").read_text()
+        for word in ("proved(", "proof_name", "PROVED", "ci-tree"):
+            self.assertNotIn(word, ready)
+
+    def test_the_agent_signing_plan_passes_on_only_the_agent(self):
+        script = self.admission_steps["agent_signing_plan"]["run"]
+        env = {"PUSH_BEFORE": "b" * 40, "SUPPLEMENT_AGENT_BASE": "a" * 40, "GITHUB_REPOSITORY": "hardimpactdev/orbit"}
+        stub = ('python3() { [ "$*" = "tools/ci-plan/apple_signing_plan.py $PUSH_BEFORE --supplement-agent-base '
+                '$SUPPLEMENT_AGENT_BASE" ] && printf "apple_sign_conn=true\\napple_sign_agent=true\\n"; }\nexport -f python3\n')
+        for change, expected in (({}, "apple_sign_agent=true\n"), ({"PUSH_BEFORE": "0" * 40}, ""),
+                                 ({"GITHUB_REPOSITORY": "fork/orbit"}, "")):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as folder:
+                status, outputs, _, log = run_step(stub + script, env | change | {"RUNNER_TEMP": folder}, cwd=ROOT)
+                self.assertEqual((status, outputs), (0, expected), log)
 
     def test_release_plan_copies_the_push_plan_outside_canonical_main_push(self):
-        script = self.plan_steps["release_plan"]["run"]
+        script = self.admission_steps["release_plan"]["run"]
         env = {"PUSH_BEFORE": "b" * 40,
                "PLAN_RELEASES": '["orbit-agent"]', "PLAN_RELEASE_PACKAGES": '{"orbit-agent":"orbit-agent"}',
                "PLAN_HUB_CHANGED": "false",
-               "PLAN_AGENT_CHANGED": "true", "PLAN_DNS_CHANGED": "false", "PLAN_BUS_CHANGED": "false"}
+               "PLAN_AGENT_CHANGED": "true", "PLAN_DNS_CHANGED": "false", "PLAN_BUS_CHANGED": "false",
+               "PLAN_CLEAN": "true"}
         status, outputs, _, log = run_step(script, env)
         self.assertEqual(status, 0, log)
         self.assertEqual(outputs, 'releases=["orbit-agent"]\nrelease_packages={"orbit-agent":"orbit-agent"}\n'
                                   'hub_changed=false\n'
-                                  'agent_changed=true\ndns_changed=false\nbus_changed=false\nsupplement_agent_base=\n')
+                                  'agent_changed=true\ndns_changed=false\nbus_changed=false\nsupplement_agent_base=\n'
+                                  'clean=true\n')
 
     def test_canonical_main_push_supplements_from_builds_main(self):
-        script = self.plan_steps["release_plan"]["run"]
+        script = self.admission_steps["release_plan"]["run"]
         env = {
             "PUSH_BEFORE": "b" * 40,
             "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
@@ -5727,12 +6023,12 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
             "GITHUB_SERVER_URL": "https://github.com", "GH_TOKEN": "tok",
             "PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}",
             "PLAN_HUB_CHANGED": "false", "PLAN_AGENT_CHANGED": "false", "PLAN_DNS_CHANGED": "false",
-            "PLAN_BUS_CHANGED": "false",
+            "PLAN_BUS_CHANGED": "false", "PLAN_CLEAN": "false",
         }
         expected = (
             'releases=["orbit-agent"]\nrelease_packages={"orbit-agent":"orbit-agent"}\n'
             'hub_changed=false\nagent_changed=true\ndns_changed=false\nbus_changed=false\n'
-            f'supplement_agent_base={"a" * 40}\n'
+            f'supplement_agent_base={"a" * 40}\nclean=false\n'
         )
         stubs = (
             'git() { return 0; }\n'
@@ -5746,8 +6042,9 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
         self.assertEqual(outputs, expected)
 
     def test_producer_gates_read_the_release_outputs(self):
-        self.assertIn("needs.plan.outputs.agent_changed == 'true'", self.jobs["release-agent-darwin"]["if"])
-        self.assertIn("needs.plan.outputs.dns_changed == 'true'", self.jobs["release-binaries"]["if"])
+        self.assertIn("needs.admission.outputs.agent_changed == 'true'", self.jobs["release-agent-linux-aarch64"]["if"])
+        self.assertIn("needs.admission.outputs.agent_changed == 'true'", self.jobs["release-agent-darwin"]["if"])
+        self.assertIn("needs.admission.outputs.dns_changed == 'true'", self.jobs["release-binaries"]["if"])
         signing = self.jobs["apple-signing-inputs"]["with"]
         self.assertEqual(signing["agent_build_sha256"], "${{ needs.release-agent-darwin.outputs.sha256 || '' }}")
         self.assertEqual(self.jobs["release-agent-darwin"]["outputs"]["sha256"], "${{ steps.build.outputs.sha256 }}")
@@ -5758,7 +6055,8 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
         guard = next(step for step in self.jobs["publish"]["steps"]
                      if step.get("name") == "Require same run attempt for release artifacts")
         self.assertIn("Partial workflow rerun refused in Publish main builds", guard["run"])
-        status, *_ = run_step(guard["run"], {"BINARIES_ATTEMPT": "1", "DARWIN_ATTEMPT": "1", "AGENT_CHANGED": "true",
+        status, *_ = run_step(guard["run"], {"BINARIES_ATTEMPT": "1", "LINUX_ARM64_ATTEMPT": "1",
+                                            "DARWIN_ATTEMPT": "1", "AGENT_CHANGED": "true",
                                             "GITHUB_RUN_ATTEMPT": "2"})
         self.assertEqual(status, 1)
 

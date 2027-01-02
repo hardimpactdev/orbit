@@ -418,6 +418,7 @@ async fn failed_project_or_objective_check_never_exports_or_starts_review(_app: 
             head,
             task_checks::Run {
                 kind: task_checks::Kind::Command,
+                project: true,
                 refusal: None,
             },
             Ok(checked),
@@ -435,6 +436,186 @@ async fn failed_project_or_objective_check_never_exports_or_starts_review(_app: 
                 .contains("Fix the failure")
         );
     }
+}
+
+async fn conflict_round(task: i64) -> Workflow {
+    let round = MergeRound {
+        head: commit(HEAD),
+        base: commit(BASE),
+        base_branch: "main".into(),
+    };
+    tasks::transaction(begin_merge_round(
+        task,
+        store::agent_for(task, Role::Implementer).await.unwrap(),
+        round.clone(),
+        Uuid::now_v7(),
+        &crate::conflict::instruction(&round),
+        crate::conflict::Source::Request,
+    ))
+    .await
+    .unwrap();
+    store::workflow(task).await.unwrap().unwrap()
+}
+
+#[laravel::test(app = app)]
+async fn manual_green_rerun_respects_a_redraft_and_keeps_a_ready_pull_ready(_app: Application) {
+    let task = gate_tests::manual().await;
+    let group = tasks::find(task).await.unwrap();
+    let fake = fake("awake").await;
+    approve(&group, HEAD, "review").await;
+    published(&group).await;
+    let head = commit(HEAD);
+    let red = GitHubFeedback {
+        source: FeedbackSource::Checks(head.clone()),
+        ..feedback()
+    };
+    assert_eq!(
+        record_feedback(task, red).await.unwrap(),
+        FeedbackAdmission::Recorded
+    );
+    let recovery = red_ci_recovery(task).await.unwrap().unwrap();
+    assert!(recovery.recoverable && !recovery.allows_draft);
+    assert!(
+        !tasks::transaction(recover_green_rerun(task, &head, PullDraftState::Draft))
+            .await
+            .unwrap()
+    );
+    assert!(gate::paused(task).await.unwrap());
+    assert!(
+        tasks::transaction(recover_green_rerun(task, &head, PullDraftState::Ready))
+            .await
+            .unwrap()
+    );
+    let saved = store::workflow(task).await.unwrap().unwrap();
+    assert!(matches!(saved.step, Step::Approved(commit) if commit == head));
+    assert!(saved.gate.is_none());
+    assert!(
+        saved
+            .review
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.head == head && draft.ready)
+    );
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
+
+    let next = conflict_round(task).await;
+    assert!(next.review.draft.is_none() && next.review.restore == Some(head.clone()));
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+    assert!(turn_accepted(
+        &store::workflow(task).await.unwrap().unwrap()
+    ));
+    assert_eq!(*merge_queue().await.restores.lock().unwrap(), [head]);
+}
+
+#[laravel::test(app = app)]
+async fn interactive_repairs_discard_stale_managed_draft_markers(_app: Application) {
+    let task = gate_tests::manual().await;
+    let group = tasks::find(task).await.unwrap();
+    let fake = fake("awake").await;
+    published(&group).await;
+    let mut stale = store::workflow(task).await.unwrap().unwrap();
+    stale.interactive = Some(InteractiveWorkflow {
+        turns: 1,
+        finished_commit: Some(commit(HEAD)),
+        ..InteractiveWorkflow::default()
+    });
+    stale.review.draft = Some(Draft {
+        head: commit(HEAD),
+        needs_evidence: false,
+        ci: Some(CiOutcome::Green),
+        reviewed: true,
+        rejection: None,
+        ready: true,
+        update_body: false,
+    });
+    store::save(task, &stale).await.unwrap();
+    let repair = feedback::Repair {
+        source: feedback().source.key(),
+        brief: feedback().body,
+    };
+    queue_fixup(&group, commit(HEAD), repair, &mut stale)
+        .await
+        .unwrap();
+    assert!(stale.review.draft.is_none() && stale.review.restore.is_none());
+
+    let next = conflict_round(task).await;
+    assert!(next.review.draft.is_none() && next.review.restore.is_none());
+    let mut pending = next;
+    pending.review.restore = Some(commit(HEAD));
+    store::save(task, &pending).await.unwrap();
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+    let sent = store::workflow(task).await.unwrap().unwrap();
+    assert!(turn_accepted(&sent) && sent.review.restore.is_none());
+    assert!(merge_queue().await.restores.lock().unwrap().is_empty());
+}
+
+#[laravel::test(app = app)]
+async fn interactive_persisted_unready_draft_is_discarded_before_reconciliation(_app: Application) {
+    let task = gate_tests::manual().await;
+    let group = tasks::find(task).await.unwrap();
+    let head = commit(HEAD);
+    approve(&group, HEAD, "review").await;
+    published(&group).await;
+    let mut wf = store::workflow(task).await.unwrap().unwrap();
+    wf.interactive = Some(InteractiveWorkflow {
+        turns: 1,
+        finished_commit: Some(head.clone()),
+        ..InteractiveWorkflow::default()
+    });
+    store::save(task, &wf).await.unwrap();
+
+    let stale_draft = serde_json::to_string(&Draft {
+        head: head.clone(),
+        needs_evidence: false,
+        ci: Some(CiOutcome::Green),
+        reviewed: true,
+        rejection: None,
+        ready: false,
+        update_body: false,
+    })
+    .unwrap();
+    tasks_store::sql(
+        "UPDATE task_workflows
+         SET state = json_set(state, '$.review.draft', json(?2), '$.review.restore', ?3)
+         WHERE task_id = ?1",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(stale_draft)
+    .bind(HEAD)
+    .statement()
+    .await
+    .unwrap();
+
+    assert!(draft(task).await.unwrap().is_none());
+    assert!(ready(task, &head).await.is_err());
+    assert!(!tasks::transaction(join(task, &head, None)).await.unwrap());
+    assert!(!approved_draft_awaits_ci(task).await.unwrap());
+    let loaded = store::workflows(&[task]).await.unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert!(loaded[0].1.review.draft.is_none() && loaded[0].1.review.restore.is_none());
+
+    let red = GitHubFeedback {
+        source: FeedbackSource::Checks(head.clone()),
+        ..feedback()
+    };
+    assert_eq!(
+        record_feedback(task, red).await.unwrap(),
+        FeedbackAdmission::Recorded
+    );
+    let recovery = red_ci_recovery(task).await.unwrap().unwrap();
+    assert!(recovery.recoverable && !recovery.allows_draft);
+    assert!(
+        !tasks::transaction(recover_green_rerun(task, &head, PullDraftState::Draft))
+            .await
+            .unwrap()
+    );
+    assert!(
+        tasks::transaction(recover_green_rerun(task, &head, PullDraftState::Ready))
+            .await
+            .unwrap()
+    );
+    assert!(draft(task).await.unwrap().is_none());
 }
 
 #[laravel::test(app = hooked)]
@@ -557,6 +738,7 @@ async fn conflict_draft_reviewer_and_repair_retry_their_own_pending_turn(_app: A
                 ci: None,
                 reviewed: false,
                 rejection: None,
+                update_body: false,
             });
         } else {
             next.review.rejected = Some(commit(HEAD));

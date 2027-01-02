@@ -36,6 +36,7 @@ pub mod terminal;
 mod test_logins;
 mod text_generation;
 pub mod vcs;
+mod voice_calls;
 
 /// Services handlers may use. `None` until the owning track wires it in `main.rs`.
 #[derive(Clone, Default)]
@@ -77,7 +78,8 @@ pub struct Deps {
     /// Links to other environments through Orbit (`crate::peers`), for `/mcp`.
     pub peers: Option<Arc<crate::peers::PeerLinks>>,
     /// The Orbit Hub's thread filings (`crate::thread_filings`), for `/mcp`'s
-    /// `file_project`, `unfile_project` and the `orbitProject` of thread lists and reads.
+    /// `file_project`, `unfile_project` and the `orbitProject` of thread lists and reads, and
+    /// for the owner of an Orbit task (`bind_orbit_task`).
     pub thread_filings: Option<Arc<dyn conn_mcp::ThreadFilings>>,
     /// The port scanner (`crate::local_servers`), shared with the engine host's idle reaper.
     /// Without one, `local_servers` builds its own.
@@ -107,6 +109,7 @@ impl std::fmt::Debug for Deps {
 pub fn register_all(table: &mut MethodTable, deps: &Deps) {
     server::register(table, deps);
     orchestration::register(table, deps);
+    voice_calls::register(table, deps);
     projects::register(table, deps);
     preview::register(table, deps);
     local_servers::register(table, deps);

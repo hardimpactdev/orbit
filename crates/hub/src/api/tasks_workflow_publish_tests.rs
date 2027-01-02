@@ -291,8 +291,11 @@ async fn edit_pull(
         let mut open = pulls.open.lock().unwrap();
         let pull = open.iter_mut().find(|pull| pull["number"] == number);
         let pull = pull.unwrap();
-        pull["title"] = body["title"].clone();
-        pull["body"] = body["body"].clone();
+        for field in ["title", "body"] {
+            if let Some(value) = body.get(field) {
+                pull[field] = value.clone();
+            }
+        }
         pull.clone()
     };
     pulls.writes.lock().unwrap().push(("edit", body));
@@ -531,8 +534,8 @@ async fn a_publication_needs_a_claimed_run_with_a_new_commit() {
                 (
                     "DELETE FROM instance_restricted_guests
                      WHERE instance_id = (SELECT instance_id FROM project_schedule_runs WHERE id = ?1)",
-                    "INSERT INTO instance_restricted_guests (instance_id)
-                     SELECT instance_id FROM project_schedule_runs WHERE id = ?1",
+                    "INSERT INTO instance_restricted_guests (instance_id, owner)
+                     SELECT instance_id, 'schedule_run' FROM project_schedule_runs WHERE id = ?1",
                     "workflow.instance_unavailable",
                 ),
                 (
@@ -728,7 +731,7 @@ async fn a_crash_in_the_middle_never_opens_a_second_pull_request() {
             assert_published(&ended(&id).await, &head, 7).await;
             assert_eq!(fixture.pulls.written(), ["open", "edit"]);
             let edited = fixture.pulls.writes.lock().unwrap()[1].1.clone();
-            assert_eq!(edited, json!({"title": "New", "body": "New text"}));
+            assert_eq!(edited, json!({"body": "New text"}));
 
             // After the pull request was opened, during the last try there is.
             let (id, _, head) = fixture.worked(&s, "opened").await;

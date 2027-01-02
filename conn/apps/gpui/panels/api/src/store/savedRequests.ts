@@ -1,7 +1,10 @@
 // Saved requests live in the desktop app's file, keyed by project id like the native panel, and
 // reach this page only through the host's bridge for the project it shows. Drafts are bound to an
 // owner AND a project, so one project's drafts are never shown, saved or sent under another.
-// Without a bridge or a project they stay in memory; auth settings are never saved.
+// The host names the scope the page may read and save (`GET /api/requests`): the project it shows,
+// or General for a panel that belongs to no thread. Without a bridge or a scope drafts stay in
+// memory: a missing project alone never means General. Auth settings are never saved, nor are the
+// rows of a form that are off: the file has only its body.
 import { parseQueryParamsFromUrl } from "@/lib/utils";
 import { createDraft, defaultAuth, type OwnerBucket, useApiPanelStore } from "@/store/apiStore";
 import type { ApiRequestDraft, BodyMode, ConnPanelBridgeConfig, KeyValueRow } from "@/types";
@@ -11,6 +14,8 @@ const RETRY_DELAYS_MS = [100, 400, 1600, 5000];
 // Browsers drop `keepalive` bodies above 64 KiB.
 const KEEPALIVE_LIMIT = 60_000;
 const UNSAVED_PREFIX = "conn-api-unsaved:";
+// `GENERAL_REQUESTS_SCOPE` of crates/conn-api-client/src/store.rs. No trimmed project id equals it.
+const GENERAL_SCOPE = " general";
 
 interface SavedRow {
   readonly id: string;
@@ -36,6 +41,7 @@ export interface SavedProject {
 
 interface Binding {
   readonly ownerKey: string;
+  readonly projectId: string | null;
   readonly scope: string;
   readonly bridge: ConnPanelBridgeConfig;
 }
@@ -88,6 +94,7 @@ export function fromSavedRequest(saved: SavedRequest): ApiRequestDraft {
     headers: saved.headers.map((row) => ({ ...row })),
     bodyMode: isBodyMode(saved.bodyMode) ? saved.bodyMode : "raw",
     body: saved.body,
+    form: [],
     auth: defaultAuth(),
   };
 }
@@ -207,7 +214,7 @@ function applyAck(
     if (!theirs) continue;
     const next =
       pageJson(fromSavedRequest(theirs)) === pageJson(tab) ? tab : fromSavedRequest(theirs);
-    const kept = next === tab ? tab : { ...next, auth: tab.auth };
+    const kept = next === tab ? tab : { ...next, form: tab.form, auth: tab.auth };
     tabs.push(kept);
     shown[kept.id] = pageJson(kept);
   }
@@ -286,6 +293,9 @@ let parked = new Map<string, OwnerBucket>();
 let bindings = new Map<string, Binding>();
 let baselines = new Map<string, Baseline>();
 let loading = new Set<string>();
+// Owners without a project that the host answered for: General panels, and those with no scope.
+let general = new Set<string>();
+let scopeless = new Set<string>();
 let lastSent = new Map<string, string>();
 let chains = new Map<string, Promise<void>>();
 let pending = new Map<string, ReturnType<typeof setTimeout>>();
@@ -325,10 +335,16 @@ function storeBucket(ownerKey: string, projectId: string | null, bucket: OwnerBu
   else parked.set(bindingKey(ownerKey, projectId), bucket);
 }
 
+// Whether an owner+project's drafts belong in the host's file: a project's, or General's once the
+// host named it.
+function isSaved(key: string, projectId: string | null): boolean {
+  return projectId !== null || general.has(key);
+}
+
 // Keeps (or clears) the session copy of an owner+project's drafts while they differ from the file.
 function backup(ownerKey: string, projectId: string | null): void {
-  if (projectId === null) return;
   const key = bindingKey(ownerKey, projectId);
+  if (!isSaved(key, projectId)) return;
   const bucket = bucketOf(ownerKey, projectId);
   const baseline = baselines.get(key) ?? EMPTY_BASELINE;
   if (!bucket || !isDirty(bucket, baseline)) {
@@ -351,8 +367,8 @@ function saveBinding(key: string, keepalive = false): void {
   pending.delete(key);
   const binding = bindings.get(key);
   if (!binding) return;
-  const { scope, bridge, ownerKey } = binding;
-  const bucket = bucketOf(ownerKey, scope);
+  const { scope, bridge, ownerKey, projectId } = binding;
+  const bucket = bucketOf(ownerKey, projectId);
   const baseline = baselines.get(key) ?? EMPTY_BASELINE;
   if (!bucket || !isDirty(bucket, baseline)) return;
   const project = toFileProject(bucket, baseline);
@@ -373,13 +389,13 @@ function saveBinding(key: string, keepalive = false): void {
       });
       if (!res.ok) throw new Error(`save refused (${res.status})`);
       const { project: merged } = (await res.json()) as { project?: SavedProject };
-      const current = bucketOf(ownerKey, scope);
+      const current = bucketOf(ownerKey, projectId);
       if (!merged || !current || bindings.get(key) !== binding) return;
       const previousBaseline = baselines.get(key) ?? EMPTY_BASELINE;
       const acked = applyAck(current, sentShown, sentSelected, previousBaseline, merged);
       baselines.set(key, acked.baseline);
-      if (acked.bucket !== current) storeBucket(ownerKey, scope, acked.bucket);
-      backup(ownerKey, scope);
+      if (acked.bucket !== current) storeBucket(ownerKey, projectId, acked.bucket);
+      backup(ownerKey, projectId);
     } catch (error) {
       // Kept in memory and in this session's storage; retried on the next edit or load.
       if (lastSent.get(key) === body) lastSent.delete(key);
@@ -429,12 +445,16 @@ async function loadActive(): Promise<void> {
   const ownerKey = state.activeOwnerKey;
   const projectId = state.context.projectId?.trim() || null;
   const bridge = state.bridge;
-  if (!bridge || !projectId) return;
+  // Before the host's first context the page shows nobody's requests, so it has no scope to ask for.
+  if (!bridge || !state.context.delivered) return;
   const key = bindingKey(ownerKey, projectId);
+  scopeless.delete(key);
   // Drafts a reload, refused save or failed read left behind come back with their own baseline.
   if (!baselines.has(key)) {
     const unsaved = readUnsaved(key);
     if (unsaved) {
+      // Without a project only a General panel leaves a session copy.
+      if (projectId === null) general.add(key);
       baselines.set(key, unsaved.baseline);
       setBucket(ownerKey, restoreUnsaved(unsaved));
     }
@@ -455,12 +475,15 @@ async function loadActive(): Promise<void> {
   } finally {
     loading.delete(key);
   }
-  // A late answer for a context that moved on, or for another project than this page shows.
-  if (!payload || !isCurrent() || payload.scope !== projectId) {
+  // A late answer for a context that moved on, or for another scope than this page shows.
+  const scope = projectId ?? GENERAL_SCOPE;
+  if (!payload || !isCurrent() || payload.scope !== scope) {
+    if (payload?.scope === null && projectId === null && isCurrent()) scopeless.add(key);
     backup(ownerKey, projectId);
     return;
   }
-  bindings.set(key, { ownerKey, scope: projectId, bridge });
+  if (projectId === null) general.add(key);
+  bindings.set(key, { ownerKey, projectId, scope, bridge });
   const local = useApiPanelStore.getState().byOwner[ownerKey];
   const baseline = baselines.get(key) ?? EMPTY_BASELINE;
   if (local && isDirty(local, baseline)) {
@@ -479,6 +502,8 @@ async function loadActive(): Promise<void> {
       // Edits against this owner's own baseline: the store merges them; the reply brings the rest.
       baselines.set(key, baseline);
     }
+    // Typed before the host named General, so no session copy exists yet if this save is refused.
+    if (projectId === null) backup(ownerKey, projectId);
     saveBinding(key);
     return;
   }
@@ -507,7 +532,7 @@ function switchContext(ownerKey: string, projectId: string | null): void {
   setBucket(ownerKey, restore ?? seedBucket());
 }
 
-// Loads the shown project's saved requests and saves edits back, debounced.
+// Loads the shown scope's saved requests and saves edits back, debounced.
 export function startSavedRequestsSync(): void {
   if (unsubscribe) return;
   const initial = useApiPanelStore.getState();
@@ -518,6 +543,7 @@ export function startSavedRequestsSync(): void {
     const contextChanged =
       state.activeOwnerKey !== prev.activeOwnerKey ||
       projectId !== (prev.context.projectId?.trim() || null) ||
+      state.context.delivered !== prev.context.delivered ||
       state.bridge !== prev.bridge;
     if (contextChanged) {
       switchContext(state.activeOwnerKey, projectId);
@@ -530,7 +556,7 @@ export function startSavedRequestsSync(): void {
     const key = bindingKey(owner, projectId);
     backup(owner, projectId);
     if (bindings.has(key)) scheduleSave(key);
-    else if (state.bridge && projectId && !loading.has(key)) track(loadActive());
+    else if (state.bridge && !scopeless.has(key) && !loading.has(key)) track(loadActive());
   });
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("pagehide", () => flushSavedRequests(true));
@@ -556,8 +582,8 @@ export async function flushSavedRequestsOnClose(): Promise<boolean> {
   for (const key of bindings.keys()) saveBinding(key);
   await savedRequestsIdle();
   for (const [ownerKey, projectId] of ownerProject) {
-    if (!projectId) continue;
     const key = bindingKey(ownerKey, projectId);
+    if (!isSaved(key, projectId)) continue;
     const bucket = bucketOf(ownerKey, projectId);
     if (bucket && isDirty(bucket, baselines.get(key) ?? EMPTY_BASELINE)) return false;
   }
@@ -577,6 +603,8 @@ export function stopSavedRequestsSync(): void {
   bindings = new Map();
   baselines = new Map();
   loading = new Set();
+  general = new Set();
+  scopeless = new Set();
   lastSent = new Map();
   chains = new Map();
   pending = new Map();

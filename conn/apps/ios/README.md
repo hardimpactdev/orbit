@@ -43,6 +43,16 @@ the connected Conn Server: the list follows `nextCursor` to the last page and re
 request notices, and a review is sent for the head commit whose diff was read. There is no push registration
 and no manual pairing: the app connects only through Orbit.
 
+### Live updates
+
+The root `CoreStore` owns the app's one Hub client and its one follower of Hub's change notices
+(`OrbitRealtime.swift`). Rust hears them over `orbit-bus`, asks for a full read on each new connection and polls only
+without one. The app starts the follower with the workspace, stops it in the background, and starts it anew on the return and on
+each usable network path. Tasks and Pull requests subscribe while they are visible and read over HTTP when told; neither
+starts or stops it. A hidden screen reads when it appears. When Hub refuses the device, both show that and nothing asks
+again until the user pulls to refresh, the app comes back or the network changes. The
+[profile sync chart](../../docs/flows/profile-sync.mmd) has the whole contract.
+
 ### Links
 
 `conn://thread/<environment>/<thread>` and the older `orbit://thread/...` open a thread (`ThreadLink.swift`). A bare link opens as an ordinary thread link. A task agent's
@@ -63,6 +73,41 @@ attachments. A saved copy exists only when the export succeeded before the Insta
 conversation may have none. Archived, missing, empty and failed copies each show their own notice
 under the row. A saved copy opens only for the conversation the row shows: when the agent has moved
 to another one, the row asks for a refresh. Back returns to the Agents tab.
+
+### Thread header
+
+Back and, right beside it, the title pill, each in its own glass (`ThreadHeader.swift`). The pill shows the
+Orbit Project's icon, the title, and project · branch. It opens the thread details. What it says comes from
+the thread's own machine, and what is missing stays out. `ProjectIdentityReader` reads the Hub's Project names
+and icons for each machine when it connects and when the app comes back.
+
+### Voice calls
+
+A Codex thread has a phone in its header: the server's provider list decides, not the instance's name. It is off
+while a turn, an active goal or an outgoing message is under way. The [server's contract](../server/docs/voice-calls.md)
+is the whole protocol.
+
+- `CoreStore.startVoiceCall` calls on the connection the thread's machine has now. `VoiceCallController` owns the
+  call from the tap to the released microphone. Every end goes through its `finish`: hang-up, leaving the thread,
+  the background, an interruption, another connection, the server or the peer.
+- `VoiceCallPeer.swift` is the media: one audio track each way and the `oai-events` channel, no video. It says
+  connected only once audio can flow both ways and the channel is open. No SDP goes into a log or an error.
+- `MicrophoneAccess` keeps a call and a dictation from having the microphone at the same time.
+- During a call the composer keeps its text and asks to hang up before it sends. After the hang-up the microphone is
+  free at once, but the server may need some seconds for the last words and refuses messages until it reports `ended`.
+  Until then the header says "Ending call…" and the text stays (`VoiceCallController.isEnding`).
+- A message the server refuses for a call, such as after a lost connection, waits in the device outbox and goes again
+  with the same command (`conn-cache` `Delivery::Held`). It never turns into "Not sent".
+
+WebRTC is the Swift package `stasel/WebRTC`, pinned in `project.yml`. It is a dynamic framework, so the app embeds
+`Frameworks/WebRTC.framework`: the signing host must list it in the app's `allowed_embedded_frameworks`
+(`ios-delivery.toml`) before it takes such a build.
+
+`VoiceCallTests` runs real WebRTC against a synthetic peer in the test process, over loopback alone, and needs no audio
+hardware or network. The UI
+proofs run against `scripts/queued-messages-fixture.mjs`: `testThreadTitlePill`, `testVoicePhoneOwnership` and
+`VoiceCallUITests`, where the test itself is Codex's peer. None of them proves what a person hears: that takes an
+iPhone. A Debug simulator build uses synthetic audio with `CONN_TEST_VOICE_AUDIO=synthetic`.
 
 ### Reconnecting a saved session
 

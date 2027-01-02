@@ -210,6 +210,18 @@ pub async fn dns_applied() -> Result<Option<String>> {
         .flatten())
 }
 
+/// Forgets what the hub or, with `zone`, the `dns` holder applied last, before another order goes out. Until its answer is in nobody
+/// knows which of the two it holds: a lost answer is no refusal.
+pub async fn forget_applied(zone: bool) -> Result<()> {
+    let statement = if zone {
+        "UPDATE vpn SET dns_applied = NULL WHERE id = 1"
+    } else {
+        "UPDATE vpn SET applied_input = NULL WHERE id = 1"
+    };
+    sql(statement)?.statement().await?;
+    Ok(())
+}
+
 /// Records what the `dns` holder answered to `dns.converge`: the applied key and the zone digest it saved.
 pub async fn set_dns_applied(key: &str, digest: &str) -> Result<()> {
     sql("UPDATE vpn SET dns_applied = ?1, zone_digest = ?2 WHERE id = 1")?
@@ -318,6 +330,17 @@ pub async fn insert_peer(p: &Peer, now: DateTime<Utc>) -> Result<()> {
         .bind(ts(now))
         .statement()
         .await?;
+    Ok(())
+}
+
+/// Deletes imported private DNS overrides belonging to a node that is being removed.
+pub async fn delete_node_overrides(node: &str) -> Result<()> {
+    sql(
+        "DELETE FROM private_dns_records WHERE requester = (SELECT id FROM nodes WHERE name = ?1)",
+    )?
+    .bind(node)
+    .statement()
+    .await?;
     Ok(())
 }
 

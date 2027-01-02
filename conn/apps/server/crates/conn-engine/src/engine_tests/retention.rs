@@ -657,6 +657,130 @@ async fn retention_legacy_compaction_keeps_sync_and_deletion_resumes() {
     }
 }
 
+/// The link's receipt expires; its own record outlives that, a compaction and a restart.
+#[tokio::test(flavor = "current_thread")]
+async fn retention_orbit_task_pull_request_stays_unlinked_after_its_receipt_expired() {
+    use conn_source_control_core::registry::thread_keys::ThreadPullRequestKey;
+    let db = TempDb::new("retention-orbit-pr");
+    let clock = Arc::new(crate::ManualClock::at(T0));
+    let engine = open_at(&db, &clock);
+    for thread in ["a", "b"] {
+        dispatch(&engine, create(thread, &format!("create-{thread}"))).await;
+    }
+    let link = async |engine: &SqliteEngine, thread: &str, number: u64| {
+        let key = ThreadPullRequestKey {
+            host: "github.com".into(),
+            repository: "o/r".into(),
+            number,
+        };
+        let url = format!("https://github.com/o/r/pull/{number}");
+        let sync = crate::OrbitTaskSync {
+            task_id: 1,
+            sequence: 1,
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            change: crate::OrbitTaskChange::Ended,
+            completes: None,
+        };
+        let linked = engine.link_orbit_pull_request(thread, &key, &url, &sync);
+        assert!(linked.await.unwrap());
+        let projection = engine.get_thread_projection(thread.into()).await.unwrap();
+        projection["thread"]["pullRequests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|link| link["number"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(link(&engine, "a", 7).await, [7]);
+    dispatch(
+        &engine,
+        json!({"type": "thread.pull-request.unlink", "commandId": "unlink", "threadId": "a",
+            "host": "github.com", "repository": "o/r", "number": 7}),
+    )
+    .await;
+    assert!(has_receipt(&engine, "unlink").await);
+    effects_settled(&engine).await;
+    close(engine).await;
+    crate::compact_v2_storage(&db.0, 14, (T0 + 20 * DAY) as i64).unwrap();
+
+    let engine = open_at(&db, &clock);
+    assert!(!has_receipt(&engine, "unlink").await);
+    assert!(link(&engine, "a", 7).await.is_empty());
+    // Another pull request, and the same one on another thread, still link.
+    assert_eq!(link(&engine, "a", 8).await, [8]);
+    assert_eq!(link(&engine, "b", 7).await, [7]);
+}
+
+/// The wake's receipt expires; the record of its event outlives that, a compaction and a restart,
+/// so a retry starts no second run and the completion keeps its first. It goes with the thread.
+#[tokio::test(flavor = "current_thread")]
+async fn retention_orbit_task_wake_stays_delivered_after_its_receipt_expired() {
+    use crate::{OrbitSettleTarget, OrbitWakeOutcome};
+    let db = TempDb::new("retention-orbit-wake");
+    let clock = Arc::new(crate::ManualClock::at(T0));
+    let engine = open_at(&db, &clock);
+    dispatch(&engine, create("t1", "c1")).await;
+    let sync = crate::OrbitTaskSync {
+        task_id: 1,
+        sequence: 1,
+        updated_at: "2026-01-01T00:00:00Z".into(),
+        change: crate::OrbitTaskChange::Ended,
+        completes: Some(crate::OrbitChainEnd {
+            event_key: "m".into(),
+            wake: true,
+        }),
+    };
+    let completion = crate::OrbitCompletion {
+        thread_id: "t1".into(),
+        task_id: 1,
+        event_key: "m".into(),
+    };
+    let id: &str = crate::orbit_wake_id("t1", 1, "m").leak();
+    let post = async |engine: &SqliteEngine| {
+        let synced = engine.sync_orbit_task("t1", sync.clone()).await.unwrap();
+        assert!(!synced.unwrap().superseded);
+        let mut wake = message("t1", id, "hello");
+        wake["dispatchMode"] = json!({"type": "queue_after_active"});
+        let wake = from_json(wake).unwrap();
+        engine
+            .post_orbit_wake(wake, &sync, "m", None)
+            .await
+            .unwrap()
+    };
+    let first = Some(OrbitSettleTarget::AfterRun("run:t1:1".into()));
+    assert_eq!(post(&engine).await, OrbitWakeOutcome::Posted);
+    run_to_end(&engine, "t1", "run:t1:1").await;
+    effects_settled(&engine).await;
+    assert!(has_receipt(&engine, id).await);
+    close(engine).await;
+    crate::compact_v2_storage(&db.0, 14, (T0 + 20 * DAY) as i64).unwrap();
+
+    let engine = open_at(&db, &clock);
+    assert!(!has_receipt(&engine, id).await);
+    assert_eq!(post(&engine).await, OrbitWakeOutcome::AlreadyDelivered);
+    let runs = projection(&engine, "t1").await["runs"].clone();
+    assert_eq!(runs.as_array().unwrap().len(), 1);
+    assert_eq!(
+        engine.orbit_settle_target(&completion).await.unwrap(),
+        first
+    );
+
+    let recorded = async |engine: &SqliteEngine| {
+        let read = |store: &mut crate::store::Store| {
+            let tx = store.tx().unwrap();
+            let sql = "SELECT count(*) FROM orbit_task_wake_deliveries";
+            let count = tx.sql().query_row(sql, [], |row| row.get::<_, i64>(0));
+            tx.rollback();
+            count.unwrap()
+        };
+        engine.inner().db(read).await
+    };
+    assert_eq!(recorded(&engine).await, 1);
+    let delete = json!({"type": "thread.delete", "commandId": "gone", "threadId": "t1"});
+    dispatch(&engine, delete).await;
+    assert_eq!(recorded(&engine).await, 0);
+}
+
 /// Offline compaction keeps receipts by the sweep's rule, not by how many have a higher
 /// sequence: beyond 100,000 newer ones, a held queue's old receipt still answers its retry
 /// with no second run, and a fresh no-op on a quiet thread and a fresh refusal that answers 0

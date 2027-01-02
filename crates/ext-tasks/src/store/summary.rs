@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::{
     Project, Result, Row, TaskInstance, card, id_list, opt_time, parse_time, project_row, sql,
-    start_row, subtasks_of,
+    start_row, subtasks_of, unresolved_blocker, waiting,
 };
 use crate::{
     brief::draft, brief_review, correction, dependencies, retries, retries::RetryKind, runner,
@@ -53,6 +53,8 @@ pub(crate) struct Summary {
     pub retries: Vec<RetryKind>,
     /// The failed run behind a `turn_failed` flag; `None` when no Conn run is known to have raised it.
     pub failure: Option<turn_failures::Shown>,
+    /// `manual_gate_context` of a task paused at a gate.
+    pub gate: Option<Value>,
     /// `interactive` of a full task; null in a summary.
     pub interactive: Value,
     /// Empty in a summary.
@@ -122,12 +124,13 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
     for (id, failure) in turn_failures::shown(&ids).await? {
         page.tasks.entry(id).or_default().failure = Some(failure);
     }
+    // Only an open task waits for a repair of its base branch, so the history of an ended one is left alone.
     let rows = sql(
         "SELECT t.id, max(m.finished_at IS NULL), strftime('%Y-%m-%dT%H:%M:%SZ', max(m.finished_at))
-         FROM tasks t JOIN task_main_repairs m ON m.project_id = t.project_id
+         FROM tasks t CROSS JOIN task_main_repairs m ON m.project_id = t.project_id
               AND m.base_branch = json_extract(t.base_checks, '$.branch')
               AND m.check_name IN (SELECT value FROM json_each(t.base_checks, '$.checks'))
-         WHERE t.id IN (SELECT value FROM json_each(?1)) GROUP BY t.id",
+         WHERE t.id IN (SELECT value FROM json_each(?1)) AND t.ended_at IS NULL GROUP BY t.id",
     )?
     .bind(&ids)
     .select()
@@ -205,7 +208,10 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
     let rows = sql(
         "WITH positions AS (
              SELECT s.task_id, 1 + COUNT(*) FILTER (WHERE s.host IS NULL AND t.status = 'todo')
-               OVER (PARTITION BY s.waiting_code ORDER BY s.queued_at, s.task_id
+               OVER (PARTITION BY s.waiting_code ORDER BY
+                     CASE WHEN s.waiting_code = ?3 THEN NOT EXISTS (
+                         SELECT 1 FROM project_nested_fleets f WHERE f.project_id = t.project_id
+                     ) ELSE 0 END, s.queued_at, s.task_id
                      ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS position
              FROM task_starts s JOIN tasks t ON t.id = s.task_id
              WHERE s.slot_taken_at IS NULL AND s.queued_at IS NOT NULL AND s.start_requested_at IS NOT NULL
@@ -213,7 +219,8 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
          )
          SELECT s.name, s.instance_id, s.waiting_code, s.waiting_message, s.waiting_since,
                 s.start_requested_at IS NOT NULL, COALESCE((SELECT name FROM node_names WHERE id = s.host), s.host), s.slot_taken_at IS NOT NULL, s.start_requested_at,
-                s.reserved, s.task_id, p.position, i.wake_requested_at IS NOT NULL, i.wake_operation_id
+                s.reserved, s.task_id, p.position, i.wake_requested_at IS NOT NULL, i.wake_operation_id,
+                i.wake_waiting_code, i.wake_waiting_message, i.wake_waiting_since
          FROM task_starts s LEFT JOIN positions p ON p.task_id = s.task_id
          LEFT JOIN task_instances i ON i.task_id = s.task_id
          WHERE s.task_id IN (SELECT value FROM json_each(?1)) ORDER BY s.reserved",
@@ -230,14 +237,20 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
         summary.wake = crate::wake::WakeRecord {
             requested: row.try_get(12)?,
             operation: row.try_get(13)?,
+            waiting: waiting(&row, 14)?,
         };
     }
 
-    let rows = sql("SELECT d.task_id, d.blocker_id FROM task_dependencies d
-         LEFT JOIN tasks t ON t.id = d.blocker_id AND d.blocker_deleted_at IS NULL
-         WHERE d.task_id IN (SELECT value FROM json_each(?1)) AND t.status IS NOT 'completed'
-         ORDER BY d.task_id, d.position, d.blocker_id")?
-    .bind(ids)
+    let rows = sql(concat!(
+        "SELECT d.task_id, d.blocker_id FROM task_dependencies d
+         JOIN tasks task ON task.id = d.task_id
+         LEFT JOIN tasks x ON x.id = d.blocker_id AND d.blocker_deleted_at IS NULL
+         WHERE d.task_id IN (SELECT value FROM json_each(?1)) AND ",
+        unresolved_blocker!("task"),
+        "
+         ORDER BY d.task_id, d.position, d.blocker_id"
+    ))?
+    .bind(&ids)
     .select()
     .await?;
     for row in rows {

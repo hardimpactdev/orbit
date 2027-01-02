@@ -278,3 +278,158 @@ fn shas_and_check_names_are_checked() {
     assert!(!checks::valid_check_name(""));
     assert!(!checks::valid_check_name(&"x".repeat(256)));
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_transient_mint_failure_keeps_other_grants_and_allows_retry() {
+    use laravel::http::client;
+    use orbit_hub_test_support::github::store_app;
+    use read_cache::{Permission, ReadCache};
+
+    store_app(TEST_KEY).await;
+    let cache = ReadCache::default();
+    let repo = Repository::parse("a/shop").unwrap();
+    let http = client::fake()
+        .with("*/installation", json!({"id": 5}))
+        .with(
+            "*/access_tokens",
+            client::sequence()
+                .push(mint(json!({"contents": "read"}), 3500))
+                .push(503)
+                .push(mint(json!({"checks": "read"}), 3500)),
+        )
+        .prevent_stray_requests();
+    let read = |permission| cache.token(DEFAULT_API, &repo, permission);
+    read(Permission::Contents).await.unwrap();
+    assert_eq!(
+        read(Permission::Checks).await.unwrap_err(),
+        GitHubError::Unavailable
+    );
+    read(Permission::Contents).await.unwrap();
+    read(Permission::Checks).await.unwrap();
+    http.assert_sent_count(4);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn the_read_cache_tells_a_reused_token_from_a_minted_one() {
+    use laravel::http::client;
+    use orbit_hub_test_support::github::store_app;
+    use read_cache::{Permission, ReadCache, TokenOrigin};
+
+    store_app(TEST_KEY).await;
+    let cache = ReadCache::default();
+    let repo = Repository::parse("a/shop").unwrap();
+    let http = client::fake()
+        .with("*/installation", json!({"id": 5}))
+        .with("*/access_tokens", mint(json!({"contents": "read"}), 3500))
+        .prevent_stray_requests();
+    for forgotten in [false, true] {
+        if forgotten {
+            cache.forget(&repo);
+        }
+        for expected in [TokenOrigin::Minted, TokenOrigin::Cached] {
+            let (_, origin) = cache
+                .token_with_origin(DEFAULT_API, &repo, Permission::Contents)
+                .await
+                .unwrap();
+            assert_eq!(origin, expected);
+        }
+    }
+    http.assert_sent_count(4);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn newly_signed_app_jwts_observe_the_same_mint_backoff() {
+    use laravel::http::client;
+    let http = client::fake()
+        .with(
+            "*/access_tokens",
+            client::response().status(403).header("retry-after", "60"),
+        )
+        .prevent_stray_requests();
+    let credentials = Credentials::new(42, TEST_KEY.to_owned());
+    let now = Utc::now().timestamp();
+    for timestamp in [now, now + 1] {
+        let jwt = credentials.jwt_at(timestamp).await.unwrap();
+        let mint = request(
+            client::reqwest::Method::POST,
+            DEFAULT_API,
+            "/app/installations/5/access_tokens",
+        )
+        .token(jwt);
+        assert!(matches!(
+            send_for_token(mint).await,
+            Err(TokenError::RateLimited(_))
+        ));
+    }
+    http.assert_sent_count(1);
+    let snapshot = orbit_github_api::GitHubApi::resolve_current()
+        .await
+        .snapshot();
+    assert_eq!(snapshot.quotas[0].scope, "app:42");
+    assert_eq!(snapshot.callers[0].caller, "github.token_mint");
+    assert_eq!(snapshot.callers[0].shed, 1);
+
+    // An unbound JWT with the same issuer cannot share or read App 42's backoff bucket.
+    let unbound = app_jwt(42, TEST_KEY, now + 2).unwrap();
+    let mint = request(
+        client::reqwest::Method::POST,
+        DEFAULT_API,
+        "/app/installations/5/access_tokens",
+    )
+    .token(unbound);
+    assert!(matches!(
+        send_for_token(mint).await,
+        Err(TokenError::RateLimited(_))
+    ));
+    http.assert_sent_count(2);
+}
+
+/// An account can have more repositories than any number of pages that someone thought of.
+#[laravel::test(app = crate::app::testing)]
+async fn a_repository_is_public_wherever_the_listing_has_it() {
+    use laravel::http::client;
+    let credentials = Credentials::new(42, TEST_KEY.to_owned());
+    let row = |name: &str, private: bool| json!({"full_name": name, "private": private});
+    let listed = async |wanted: &str, last: Value| {
+        let mut pages = client::sequence();
+        for page in 1..=10 {
+            let rows: Vec<_> = (0..100)
+                .map(|index| row(&format!("acme/r-{page}-{index}"), false))
+                .collect();
+            pages = pages.push(json!({"total_count": 1001, "repositories": rows}));
+        }
+        let http = client::fake()
+            .with(
+                "*/app/installations?*",
+                json!([{
+                    "id": 5, "app_id": 42, "account": {"login": "acme", "type": "Organization"},
+                    "repository_selection": "all", "suspended_at": null,
+                }]),
+            )
+            .with("*/access_tokens", mint(json!({"metadata": "read"}), 3500))
+            .with(
+                "*/installation/repositories?*",
+                pages.push(json!({"total_count": 1001, "repositories": [last]})),
+            )
+            .prevent_stray_requests();
+        let wanted = Repository::parse(wanted).unwrap();
+        let public = is_public(DEFAULT_API, &credentials, &wanted).await.unwrap();
+        let sent: Vec<_> = http
+            .sent()
+            .iter()
+            .map(|request| request.url().to_string())
+            .collect();
+        assert_eq!(sent.len(), 13);
+        (public, sent)
+    };
+    let (public, sent) = listed("acme/shop", row("acme/shop", false)).await;
+    assert!(public);
+    let (private, same) = listed("acme/shop", row("acme/shop", true)).await;
+    assert!(!private);
+    assert_eq!(sent, same);
+    // All of the pages are read also for one of the first, so their number tells nothing.
+    let (first, same) = listed("acme/r-1-0", row("acme/shop", true)).await;
+    assert!(first);
+    assert_eq!(sent, same);
+    assert!(!listed("acme/absent", row("acme/shop", false)).await.0);
+}

@@ -728,7 +728,9 @@ async fn a_nodes_state_follows_its_instances_credentials(app: Application) {
         db::instances::set_vm_template(id, "mac-base")
             .await
             .unwrap();
-        db::instances::restrict_guest(id).await.unwrap();
+        db::instances::restrict_guest(id, db::instances::RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         id
     };
     let state = async || (hub.fixture.state)(&*hub.host, "mac").await.unwrap();
@@ -1825,6 +1827,17 @@ fn admits(ports: &[(u16, &[&str])]) -> Vec<(u16, Vec<String>)> {
     ports
 }
 
+/// Why the node `router` opens the port of the extension, as `node:firewall-access:show` tells it.
+async fn reasons(app: &Application) -> Vec<serde_json::Value> {
+    let s = state(app).await;
+    let uri = "/api/v1/nodes/router/firewall-access";
+    let (status, shown) = call(&s, Method::GET, uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    let exposures = shown["data"]["exposures"].as_array().unwrap().iter();
+    let ours = exposures.filter(|e| e["name"].as_str().unwrap().starts_with("ai-router-"));
+    ours.map(|e| e["reasons"].clone()).collect()
+}
+
 /// One run of the periodic key check while a router is away.
 async fn fails_to_delete() {
     let registry = crate::extensions::registry();
@@ -1871,6 +1884,8 @@ fn a_disabled_router_admits_the_hub_alone_until_its_last_ended_key_is_deleted() 
             let secrets = [&*gone, &*stays];
             let on = admits(&[(port(&url), &[SERVING_NODE, "gone", "stays", "mac"])]);
             assert_eq!(admitted(&app, &secrets).await, on);
+            let because = |name: &str| json!([{"kind": "record", "name": name}]);
+            assert_eq!(reasons(&app).await, [because("extension ai-router")]);
             // Without a client key no node gets the router, so none sends anything there.
             sql("UPDATE ai_router_setups SET client_key = NULL").await;
             let hub_only = admits(&[(port(&url), &[SERVING_NODE])]);
@@ -1886,6 +1901,8 @@ fn a_disabled_router_admits_the_hub_alone_until_its_last_ended_key_is_deleted() 
             for _ in 0..2 {
                 fails_to_delete().await;
                 assert_eq!(admitted(&app, &secrets).await, hub_only);
+                let cleanup = because("cleanup of extension ai-router");
+                assert_eq!(reasons(&app).await, [cleanup]);
             }
             assert!(router.holds(&gone));
             router.returns().await;
@@ -2445,7 +2462,9 @@ async fn live_nats_an_agent_of_the_previous_release_keeps_its_models_without_any
             orbit_hub_test_support::instance_on("first", name, "laravel-app", "active").await
         };
         let (task, fresh) = (instance("task").await, instance("fresh").await);
-        db::instances::restrict_guest(task).await.unwrap();
+        db::instances::restrict_guest(task, db::instances::RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         db::sql("INSERT INTO ai_router_guarded_instances (instance_id) VALUES (?1)")
             .unwrap()
             .bind(task)
@@ -2664,12 +2683,12 @@ async fn live_nats_the_switch_reaches_the_bus_while_nats_is_away() {
         db::access::set_address("first", Some("10.44.0.41"))
             .await
             .unwrap();
+        // A node on the bus finished its move, so NATS has it as its identity too.
+        db::node_wire::test_moved("first").await;
+        let id = identity("first").await;
         let agent = bus.join(&s, "first").await;
         let mut notices = agent
-            .subscribe(&format!(
-                "node.{}.notice.model-access",
-                identity("first").await
-            ))
+            .subscribe(&format!("node.{id}.notice.model-access"))
             .await
             .unwrap();
         let mut heard = async || {
@@ -2689,14 +2708,15 @@ async fn live_nats_the_switch_reaches_the_bus_while_nats_is_away() {
         // What the Hub told until now is out of the way first.
         s.nats.flush().await.unwrap();
         let mut switched = client.subscribe(activation_changed(prefix)).await.unwrap();
-        let mut answers = client.subscribe("_INBOX.first.>").await.unwrap();
+        let inbox = orbit_proto::subject::inbox(&id);
+        let mut answers = client.subscribe(format!("{inbox}.>")).await.unwrap();
         client.flush().await.unwrap();
         let mut forwards = async || {
             tokio::time::timeout(LIMIT, switched.next())
                 .await
                 .unwrap()
                 .unwrap();
-            let (ask, reply) = (activation_subject(prefix, "first"), "_INBOX.first.active");
+            let (ask, reply) = (activation_subject(prefix, &id), format!("{inbox}.active"));
             client
                 .publish_with_reply(ask, reply, "".into())
                 .await

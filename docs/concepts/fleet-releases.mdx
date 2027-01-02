@@ -5,13 +5,13 @@ description: "How the Hub verifies, deploys, and converges published Orbit relea
 
 Enable [automatic releases](/api/hub/auto-release-enable) to update an adopted Hub, converge online managed Linux Nodes, and roll out signed Agent updates to online managed macOS Nodes from green builds on `main`.
 
-The Hub uses the configured release repository and Required check. It looks for binaries with checksums on the `builds-main` release. Set `ORBIT_HUB_RELEASE_URL` (or its older name `ORBIT_GATEWAY_RELEASE_URL`) to the HTTPS origin the Nodes use to download private Agent assets. The Hub verifies an Agent tarball before changing any pins and supplies short-lived download grants to Nodes.
+The Hub uses the configured release repository and Required check. It looks for binaries with checksums on the `builds-main` release. Set `ORBIT_HUB_RELEASE_URL` to the HTTPS origin the Nodes use to download private Agent assets. The Hub verifies an Agent tarball before changing any pins and supplies short-lived download grants to Nodes.
 
 Once the Hub holds an active promoted release, that manifest is the sole source of product builds. The Hub, the Linux and macOS Agents, `orbit-dns`, and the Linux and macOS Conn Servers move only to the build the active promotion approves for them, and only when it advances what they run. A newer green build on `main` that no promotion approves is never selected, and an active promotion that cannot be read fails closed with `release_promotion.invalid` or `release_promotion.missing` without falling back to `latest-green`. Before the Hub's first promotion, consumers select the newest green build on `main`. The Hub refuses any downloaded or published build whose SHA-256 digest does not match an active promotion.
 
 A release rollout replaces binaries and never restores Hub data. The Hub also backs up the Hub database every hour to the same private S3 storage; see [Hub backups](/concepts/hub-backups) and [Restore a Hub](/guides/restore-a-hub).
 
-For each binary, the Hub follows the first parent of each commit on `main`, newest first, for up to 10 pages of 100 commits. It checks up to 20 published builds with matching checksums. Commits without that binary and previously failed Hub releases consume no check requests. The Required check must pass on the exact commit, and a replacement must descend from the current Hub or last rolled-out Agent commit.
+For each binary, the Hub follows the first parent of each commit on `main`, newest first, for up to 10 pages of 100 commits. It checks up to 20 published builds with matching checksums. Commits without that binary and previously failed Hub releases consume no check requests. When several commits land on `main` while a build runs, CI builds only the newest one that passed its checks. That build includes the changes of the commits it skipped, so they release together. The Required check must pass on the exact commit, and a replacement must descend from the current Hub or last rolled-out Agent commit.
 
 | Published build | Rollout |
 | --- | --- |

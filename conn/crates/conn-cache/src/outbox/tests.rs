@@ -26,6 +26,8 @@ enum Mode {
     LoseReply,
     /// Refuses the command.
     Refuse,
+    /// Refuses it for a voice call on the thread, and keeps no receipt.
+    InCall,
 }
 
 #[derive(Default)]
@@ -88,6 +90,14 @@ impl Transport for FakeServer {
                 .calls
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+            if mode == Mode::InCall {
+                return Err(ClientError::Rpc(json!([{"_tag": "Fail", "error": {
+                    "_tag": "OrchestrationV2DispatchCommandError",
+                    "message": "This thread is in a voice call.",
+                    "cause": {"_tag": "OrchestrationThreadInVoiceCallError",
+                        "threadId": json["threadId"], "retryable": true},
+                }}])));
+            }
             let command_id = json["commandId"].as_str().unwrap_or_default().to_owned();
             let mut receipts = self
                 .receipts
@@ -334,6 +344,50 @@ async fn process_death_mid_send_resends_the_same_ids_after_restart() {
     assert_eq!(server.calls(), 2);
     assert_eq!(server.committed().len(), 1);
     assert_eq!(ok(outbox.list().await)[0].state, OutboxState::Accepted);
+}
+
+/// A voice call holds the thread: nothing of the message is on the server, so it waits, can still
+/// change or go away, and lands once after the call.
+#[tokio::test]
+async fn a_message_held_by_a_voice_call_waits_and_can_still_change() {
+    let outbox = open(std::path::Path::new(crate::db::IN_MEMORY), scope("a", "e")).await;
+    let server = FakeServer::default();
+    server.set(Mode::InCall);
+    let first = ok(outbox.enqueue(message("t", "first")).await);
+    let turn = TurnState::default();
+    let now = now_ms();
+    for attempt in 1..=6 {
+        let held = ok(deliver(&outbox, &first.message_id, &turn, &server, TIMEOUT).await)
+            .unwrap_or_else(|| panic!("attempt {attempt}"));
+        assert_eq!(held.state, OutboxState::Retrying);
+        assert!(held.editable(), "the server has nothing of it");
+        assert!(held.retry_at > now && held.retry_at <= now_ms() + HELD_RETRY_MAX_MS);
+        assert_eq!(held.command_id, first.command_id);
+    }
+    let edited = ok(outbox.edit(&first.message_id, "changed", None).await);
+    assert_ne!(edited.command_id, first.command_id, "another message");
+    ok(deliver(&outbox, &edited.message_id, &turn, &server, TIMEOUT).await);
+    server.set(Mode::Answer);
+    let sent = ok(deliver(&outbox, &edited.message_id, &turn, &server, TIMEOUT).await);
+    assert_eq!(sent.map(|entry| entry.state), Some(OutboxState::Accepted));
+    assert_eq!(server.texts(), ["changed"]);
+
+    server.set(Mode::InCall);
+    let gone = ok(outbox.enqueue(message("u", "never mind")).await);
+    ok(deliver(&outbox, &gone.message_id, &turn, &server, TIMEOUT).await);
+    ok(outbox.cancel(&gone.message_id).await);
+    server.set(Mode::Answer);
+    assert!(ok(deliver(&outbox, &gone.message_id, &turn, &server, TIMEOUT).await).is_none());
+    assert_eq!(server.texts(), ["changed"]);
+
+    // Any other refusal stays final.
+    server.set(Mode::Refuse);
+    let refused = ok(outbox.enqueue(message("v", "archived")).await);
+    let refused = ok(deliver(&outbox, &refused.message_id, &turn, &server, TIMEOUT).await);
+    assert_eq!(
+        refused.map(|entry| entry.state),
+        Some(OutboxState::Rejected)
+    );
 }
 
 #[tokio::test]

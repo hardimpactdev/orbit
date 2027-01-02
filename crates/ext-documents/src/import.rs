@@ -24,7 +24,7 @@ use source::{Destination, Entry, Snapshot, Version};
 #[command(name = "orbit-hub import-documents", disable_version_flag = true)]
 /// Verify and import Project Documents from an Orbit SQLite snapshot and its Documents inventory report.
 #[command(
-    long_about = "Verify the Orbit SQLite snapshot against the private report produced by project-documents:cleanup:reconcile, then import into the existing ORBIT_DB (default orbit.db). Configure Documents storage for the same S3 destination first and supply its APP_KEY. Projects are matched by slug and version authors by node name."
+    long_about = "Verify the Orbit SQLite snapshot against the private report produced by project-documents:cleanup:reconcile, then import into the existing ORBIT_DB (default hub.db). Configure Documents storage for the same S3 destination first and supply its APP_KEY. Projects are matched by slug and version authors by node name."
 )]
 struct Args {
     /// Path to a consistent SQLite snapshot of the old Orbit Hub.

@@ -19,7 +19,7 @@ use super::{
 };
 
 /// The fill painted for the element at `bounds`, and its line, which GPUI may paint in pieces.
-fn painted_card(window: &gpui_kit::Window, bounds: Bounds<Pixels>) -> (Quad, Vec<Quad>) {
+pub(super) fn painted_card(window: &gpui_kit::Window, bounds: Bounds<Pixels>) -> (Quad, Vec<Quad>) {
     let scale = window.scale_factor();
     let close = |a: Pixels, b: Pixels| f32::from(a - b).abs() <= 0.5;
     let boxes: Vec<Quad> = window
@@ -94,6 +94,93 @@ fn hover_card_radius_matches_thread_details_card(cx: &mut TestAppContext) {
     }
 }
 
+/// How much each card darkens what is under it, down from its edge: the hover card's shadow is the
+/// details card's. Measured against a frame without the card, so what lies there does not count.
+#[cfg(target_os = "macos")]
+#[test]
+fn hover_card_has_the_thread_details_cards_shadow() {
+    let mut ctx = super::headless_shot_context();
+    for theme_id in ["dark-ocean", "conn-light"] {
+        let theme = conn_theme::theme_by_id(theme_id).expect("a built-in theme");
+        let tokens = conn_theme::Tokens::derive(&theme);
+        let (window, app) = crate::panels::shots::open(
+            &mut ctx,
+            &tokens.clone(),
+            (1100.0, 900.0),
+            move |window, cx| ConnMacApp::new(theme_id.into(), tokens, None, window, cx),
+        );
+        ctx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_shell(kitchen_sink_shell(), cx);
+                app.set_thread_for_test("thread-selected".to_owned(), kitchen_sink_thread(), cx);
+            });
+        });
+        ctx.run_until_parked();
+        ctx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        let plain = ctx.capture_screenshot(window).expect("a screenshot");
+        let mut alphas = Vec::new();
+        for id in ["thread-details-card", "sidebar-thread-hover-card"] {
+            let details = id == "thread-details-card";
+            ctx.update_window(window, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    if details {
+                        app.toggle_thread_details(window, cx);
+                    } else {
+                        app.open_thread_hover_for_test("thread-pinned", cx);
+                    }
+                });
+            })
+            .expect("the window is open");
+            ctx.run_until_parked();
+            let (bounds, scale) = ctx
+                .update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.render_frame(cx);
+                    (window.find(id).bounds(), window.scale_factor())
+                })
+                .expect("the window is open");
+            let image = ctx.capture_screenshot(window).expect("a screenshot");
+            ctx.update_window(window, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    if details {
+                        app.toggle_thread_details(window, cx);
+                    } else {
+                        app.dismiss_thread_hover(cx);
+                    }
+                });
+            })
+            .expect("the window is open");
+            let x = (f32::from(bounds.center().x) * scale) as u32;
+            let at = |down: f32| {
+                let y = ((f32::from(bounds.bottom()) + down) * scale) as u32;
+                let sum = |image: &image::RgbaImage| {
+                    // A few pixels beside each other even out the dither.
+                    (x - 4..x + 4)
+                        .flat_map(|x| image.get_pixel(x, y).0[..3].to_vec())
+                        .map(f32::from)
+                        .sum::<f32>()
+                };
+                1.0 - sum(&image) / sum(&plain)
+            };
+            alphas.push([2.0, 8.0, 16.0, 24.0, 32.0].map(at));
+        }
+        for (details, hover) in alphas[0].iter().zip(&alphas[1]) {
+            assert!(
+                (details - hover).abs() < 0.03,
+                "{theme_id}: {alphas:?} differ"
+            );
+        }
+        assert!(
+            alphas[0][0] > 0.08,
+            "{theme_id}: a shadow at all: {alphas:?}"
+        );
+    }
+}
+
 /// Rests the pointer on the row labelled `title` until its card shows.
 fn rest_on_row(cx: &mut TestAppContext, window: AnyWindowHandle, title: &str) {
     let at = row_center(cx, window, title);
@@ -162,25 +249,41 @@ fn thread_hover_card_of_the_last_row_stays_in_bounds_and_out_of_the_way(cx: &mut
         .expect("mounted window");
         render_frames(cx, window);
     };
-    scroll(cx, -5_000.0);
-    rest_on_row(cx, window, &title);
-    let (row, card, composer) = cx
-        .update_window(window, |_, window, _| {
-            (
-                window.find_by_label(&title).bounds(),
-                window.find_by_label(&card_label).bounds(),
-                window.find("chat-composer-card").bounds(),
-            )
-        })
-        .expect("mounted window");
-    assert_eq!(card.left(), row.right() + px(4.0), "4px beside its row");
-    assert_eq!(card.size.width, px(320.0), "as wide as it may be");
-    assert_eq!(
-        card.bottom(),
-        px(SHORT_PX - 5.0),
-        "it moves up only to stay 5px inside the window"
-    );
-    assert!(card.top() < row.top(), "{card:?} beside {row:?}");
+    let away = point(px(TEST_WINDOW_WIDTH - 200.0), px(200.0));
+    let leave = |cx: &mut TestAppContext| {
+        let _ = cx.update_window(window, |_, window, cx| window.pointer_move(away, None, cx));
+        render_frames(cx, window);
+    };
+    // The card's place does not depend on the row's: half a pixel up or down, it is the same.
+    let mut row_tops = Vec::new();
+    let mut place = |cx: &mut TestAppContext, up: f32| {
+        leave(cx);
+        scroll(cx, -5_000.0);
+        scroll(cx, up);
+        rest_on_row(cx, window, &title);
+        let (row, card, composer) = cx
+            .update_window(window, |_, window, _| {
+                (
+                    window.find_by_label(&title).bounds(),
+                    window.find_by_label(&card_label).bounds(),
+                    window.find("chat-composer-card").bounds(),
+                )
+            })
+            .expect("mounted window");
+        assert_eq!(card.left(), row.right() + px(4.0), "4px beside its row");
+        assert_eq!(card.size.width, px(320.0), "as wide as it may be");
+        assert_eq!(
+            card.bottom(),
+            px(SHORT_PX - 5.0),
+            "it moves up only to stay 5px inside the window"
+        );
+        assert!(card.top() < row.top(), "{card:?} beside {row:?}");
+        row_tops.push(row.top());
+        (card, composer)
+    };
+    place(cx, 0.5);
+    let (card, composer) = place(cx, 0.0);
+    assert_eq!(row_tops[0] - row_tops[1], px(0.5), "the list moved the row");
 
     // A scroll takes it down at once.
     scroll(cx, 40.0);
@@ -188,11 +291,6 @@ fn thread_hover_card_of_the_last_row_stays_in_bounds_and_out_of_the_way(cx: &mut
 
     // The row's menu too.
     scroll(cx, -5_000.0);
-    let away = point(px(TEST_WINDOW_WIDTH - 200.0), px(200.0));
-    let leave = |cx: &mut TestAppContext| {
-        let _ = cx.update_window(window, |_, window, cx| window.pointer_move(away, None, cx));
-        render_frames(cx, window);
-    };
     leave(cx);
     rest_on_row(cx, window, &title);
     assert!(labelled(cx, window, &card_label), "it opens again");

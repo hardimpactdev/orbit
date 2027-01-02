@@ -8,14 +8,14 @@ sequenceDiagram
   participant GW as Hub<br/>orbit-hub
   C->>GW: node:self-enroll<br/>POST /api/v1/nodes/whoami/enroll
   %%> Request:
-  %%> - `POST /api/v1/nodes/whoami/enroll` from the node's WireGuard address, with an optional JSON body `{"reenroll": true}`
+  %%> - `POST /api/v1/nodes/whoami/enroll` from the node's WireGuard address, with an optional JSON body of `reenroll` and `primary_user`
   %%> - HTTP only (the answer carries a one-time NATS nkey seed); not an MCP tool
   %%> What it does:
   %%> - issues the calling Linux or macOS peer a NATS identity and marks it as running Orbit Agent (`orbit-agent`) in place, without deleting the node, without SSH, and without touching WireGuard, roles, access grants, Conn environments, held sessions, or metrics exporters
   Note over GW: Identify the peer and claim the node<br/>WireGuard source · node lock
   %%> Requirements:
   %%> - requires a registered WireGuard peer (`403` `peer.identity_unknown`, `peer.origin_forbidden`); a grant is not required (`Scope::Peer`)
-  %%> - optional body is a JSON object of `reenroll` only (`true` or `false`); unknown fields or a non-boolean `reenroll` return `422` (`validation.failed`); an empty or omitted body is `reenroll: false`
+  %%> - optional body is a JSON object of `reenroll` (`true` or `false`) and `primary_user` (a string or `null`), both optional; unknown fields or a value of another type return `422` (`validation.failed`); an empty or omitted body is `reenroll: false`
   %%> - claims the per-node Operation lock (`409` `operation.target_busy` while another node Operation holds the name)
   alt refused
     %% path: refused
@@ -32,7 +32,8 @@ sequenceDiagram
     %%> - a node whose `nats_key` is empty, or whose agent has never checked in (`seal_key` and `version` both empty), enrolls freely: a lost seed during setup is issued again
     %%> - a node whose agent has already connected needs `reenroll: true` from a caller with Hub authority; the previous nkey then stops working
     %%> - stores only the public half (`nats_key`), clears `seal_key` so the next presence put binds the running agent's seal, sets `agent = 1`, and inserts the core `orbit-agent` Tool if missing
-    %%> - keeps the node's name, `host`, `wireguard_ip`, WireGuard public key, `lan_ip`, roles, `node_access` grants, `conn_node_environments` (including `is_primary_agent`), held sessions, and `metrics_exporters`
+    %%> - on a macOS node whose `login_user` is `null`, stores `primary_user` as its `login_user` when it is a valid name other than `root`. An omitted, invalid or `root` value leaves it `null` for `node:update` to set, and the node still enrolls. A stored `login_user` is never replaced, also with `reenroll: true`. A Linux node ignores `primary_user`
+    %%> - keeps the node's name, `host`, `wireguard_ip`, WireGuard public key, `lan_ip`, a stored `login_user`, roles, `node_access` grants, `conn_node_environments` (including `is_primary_agent`), held sessions, and `metrics_exporters`
     %%> - starts no Operation, does not SSH, does not run `node.setup`, and does not change WireGuard or VPN peers
     opt previous nkey was rotated
       %% path: rotated
@@ -40,9 +41,12 @@ sequenceDiagram
       %%> What it does:
       %%> - forgets in-memory presence and node state, disconnects NATS clients admitted with the old key, and purges the node's state key so only the agent holding the new seed reconnects
     end
-    GW-->>C: 200 OK<br/>node identity · credentials.nats_seed
+    GW-->>C: 200 OK<br/>node identity · hub_url · credentials
     %%> What you get:
     %%> - `data.id` (the node's identity, which the agent is on NATS), `data.node`, `data.ip`, `data.platform`, `data.agent` (`true`), `data.nats_url` (the effective broker agent URL), `data.subject_prefix`, `data.hub_public_key` (the Hub's ed25519 public key the agent pins), and `credentials.nats_seed` (shown this once; starts with `SU`)
+    %%> - `data.hub_url`, the HTTP origin the Hub is configured with (`ORBIT_HUB_URL`), as `GET /api/v1/nodes/whoami` answers it too. A Hub without one leaves it out: it is never taken from the request, the broker address or a default port
+    %%> - `credentials.node_seed`, the same seed as `nats_seed` under a name that does not depend on what the node connects over. No other answer than this one and that of `node:credentials` holds a seed
     %%> Next:
-    %%> - install the seed as the file `ORBIT_NATS_CREDENTIALS` names (root, mode `0600`), write `agent.env` with `data.id` as `ORBIT_NODE_ID`, and start `orbit-agent`; the first presence put marks the node online so `conn.host_session_issue` can mint held sessions
+    %%> - install the seed as the file `ORBIT_NATS_CREDENTIALS` names (root, mode `0600`), write `agent.env` with `data.id` as `ORBIT_NODE_ID` and `data.hub_url`, when there is one, as `ORBIT_HUB_URL`, and start `orbit-agent`; the first presence put marks the node online so `conn.host_session_issue` can mint held sessions
+    %%> - on a Mac, `Orbit.app` hands the answer to `orbit-agent` over its local socket. The agent takes an answer with `data.nats_url` and `credentials.nats_seed`, and one without either when it has `data.hub_url`, `data.hub_public_key` and `credentials.node_seed`. It refuses two seeds that differ and a `data.hub_url` that is no HTTP origin, and then writes nothing. It keeps the one seed in `nats.nkey` (mode `0600`) and the rest in `config.json`. A Mac enrolled without NATS fields is not online until its agent can reach the message bus
   end

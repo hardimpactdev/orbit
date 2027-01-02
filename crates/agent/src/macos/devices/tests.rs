@@ -1,7 +1,7 @@
 //! A fixture Mac behind the real supervisor, user job, definitions and loopback probes.
-mod relay;
+pub(in crate::macos) mod relay;
 
-use super::super::nats;
+use super::super::{context, orders};
 use super::*;
 use orbit_proto::{
     ActionResult, action,
@@ -28,8 +28,7 @@ struct Server {
 }
 
 impl Server {
-    fn start(port: u16) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    fn start(listener: TcpListener) -> Self {
         let port = listener.local_addr().unwrap().port();
         let status = Arc::new(AtomicU16::new(200));
         let stop = Arc::new(AtomicBool::new(false));
@@ -87,6 +86,8 @@ struct State {
     /// Successful `bootstrap` calls by label.
     starts: Vec<String>,
     services: BTreeMap<String, (u32, Server)>,
+    /// Holds the port chosen for the engine's next start, so nothing else can take it before the engine has it.
+    engine_listener: Option<TcpListener>,
     next_pid: u32,
 }
 
@@ -115,6 +116,7 @@ impl Mac {
                 installs: Vec::new(),
                 starts: Vec::new(),
                 services: BTreeMap::new(),
+                engine_listener: None,
                 next_pid: 100,
             }),
         };
@@ -224,15 +226,18 @@ impl Mac {
                 let label = Path::new(path).file_stem().unwrap().to_str().unwrap();
                 let definition = self.definition(label);
                 assert_eq!(definition["Label"].as_string(), Some(label));
-                let port = if label == job::ENGINE {
-                    argument(&definition, "--port").parse().unwrap()
+                let listener = if label == job::ENGINE {
+                    let listener = state.engine_listener.take().unwrap();
+                    let port = listener.local_addr().unwrap().port();
+                    assert_eq!(argument(&definition, "--port"), port.to_string());
+                    listener
                 } else {
-                    0
+                    free_listener().unwrap()
                 };
                 assert!(!state.services.contains_key(label), "duplicate {label}");
                 let pid = state.next_pid;
                 state.next_pid += 1;
-                let server = Server::start(port);
+                let server = Server::start(listener);
                 if label == job::DRIVER {
                     let file = self.devices_dir().join("daemon.json");
                     let body = json!({"pid": pid, "httpPort": server.port, "token": format!("{SECRET}-{pid}")});
@@ -320,14 +325,33 @@ impl Host for Arc<Mac> {
         self.state().policy.clone()
     }
 
+    fn engine_port(&self) -> io::Result<u16> {
+        let listener = free_listener()?;
+        let port = listener.local_addr()?.port();
+        self.state().engine_listener = Some(listener);
+        Ok(port)
+    }
+
     fn execute(&self, uid: u32, job: &Job) -> io::Result<()> {
         assert_eq!(uid, self.uid);
         // The job crosses a process boundary as JSON, so nothing secret may be in it.
         let wire = serde_json::to_string(job).unwrap();
         assert!(!wire.contains(SECRET));
-        serde_json::from_str::<Job>(&wire)
-            .unwrap()
-            .apply(&self.home(), uid, |args| self.launchctl(args))
+        // Another process that wants the engine's port after it was chosen and before the engine starts.
+        let rival = match job {
+            Job::Start { engine_port, .. } => {
+                Some(TcpListener::bind((Ipv4Addr::LOCALHOST, *engine_port)))
+            }
+            Job::Stop => None,
+        };
+        let applied =
+            serde_json::from_str::<Job>(&wire)
+                .unwrap()
+                .apply(&self.home(), uid, |args| self.launchctl(args));
+        if let Some(rival) = rival {
+            assert_eq!(rival.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        }
+        applied
     }
 
     fn services(&self, _: u32) -> io::Result<[Option<Service>; 2]> {
@@ -597,6 +621,34 @@ fn devices_lifecycle_updates_restart_and_failures_retry() {
     assert_eq!(statuses(&supervisor), Some((Status::Ready, Status::Ready)));
 }
 
+/// [`Mac::execute`] sets a rival on the engine's port at every start.
+#[test]
+fn devices_lifecycle_no_rival_takes_the_engine_port_before_a_start_or_restart() {
+    let mac = Mac::new();
+    let supervisor = mac.ready();
+    let first = endpoints(&supervisor).unwrap().engine;
+
+    // The running engine still holds its port when the next one is chosen.
+    mac.answer(job::ENGINE, 503);
+    mac.pass(&supervisor, 5);
+    mac.pass(&supervisor, 60);
+    let second = endpoints(&supervisor).unwrap().engine;
+    assert_ne!(second, first);
+
+    // A failed start leaves nothing that keeps the next one from its port.
+    mac.answer(job::ENGINE, 503);
+    mac.pass(&supervisor, 5);
+    mac.state().fail_bootstrap = true;
+    mac.pass(&supervisor, 60);
+    assert!(mac.state().services.is_empty());
+    mac.state().fail_bootstrap = false;
+    mac.pass(&supervisor, 30);
+    let third = endpoints(&supervisor).unwrap().engine;
+    let engine = mac.definition(job::ENGINE);
+    assert_eq!(argument(&engine, "--port"), third.port().to_string());
+    assert_eq!(mac.state().starts.len(), 6);
+}
+
 #[test]
 fn devices_lifecycle_opt_out_leaves_screen_and_shared_tools() {
     let mac = Mac::new();
@@ -661,16 +713,21 @@ fn devices_lifecycle_off_order_does_not_wait_for_an_install() {
     assert_eq!(supervisor.platforms(), None);
 }
 
+/// The supervisor of a fixture Mac called `mini`, and the order that turns its devices on, for the tests of what brings one.
+pub(in crate::macos) fn fixture() -> (Arc<Supervisor>, DevicesOrder) {
+    (Mac::new().supervisor(), order(true))
+}
+
 /// An Agent's context around `supervisor`, for the Hub's orders.
-fn agent(supervisor: &Arc<Supervisor>) -> nats::MacContext {
-    let mut ctx = nats::tests::ctx();
+fn agent(supervisor: &Arc<Supervisor>) -> context::MacContext {
+    let mut ctx = context::tests::ctx();
     ctx.node = "mini".into();
     ctx.devices = Arc::clone(supervisor);
     ctx
 }
 
 /// The `tool.converge` a Hub sends for a Mac's devices, with its own version of the driver.
-fn tool_order(ctx: &nats::MacContext, driver_version: &str) -> Vec<Value> {
+fn tool_order(ctx: &context::MacContext, driver_version: &str) -> Vec<Value> {
     let [node, engine, driver] = &DEVICE_TOOLS;
     let versions = [None, engine.version, Some(driver_version)];
     let tools: Vec<_> = [node, engine, driver]
@@ -682,7 +739,7 @@ fn tool_order(ctx: &nats::MacContext, driver_version: &str) -> Vec<Value> {
         })
         .collect();
     let params = json!({"repositories": [], "tools": tools});
-    let result = nats::dispatch_order(ctx, action::TOOL_CONVERGE, &params);
+    let result = orders::dispatch_order(ctx, action::TOOL_CONVERGE, &params);
     assert!(result.ok, "{:?}", result.error);
     // The journal keeps this receipt and the Hub gets it.
     assert!(!serde_json::to_string(&result).unwrap().contains(SECRET));
@@ -697,7 +754,7 @@ fn devices_lifecycle_hub_orders_wait_for_the_console_user() {
     let pin = DEVICE_TOOLS[2].version.unwrap();
     for other in [LOGIN_WINDOW, mac.uid + 1] {
         mac.state().console = other;
-        let enabled = nats::dispatch_order(&ctx, action::DEVICES_CONVERGE, &json!(order(true)));
+        let enabled = orders::dispatch_order(&ctx, action::DEVICES_CONVERGE, &json!(order(true)));
         assert!(enabled.ok);
         let results = tool_order(&ctx, pin);
         for (id, result) in results.iter().enumerate() {
@@ -713,9 +770,9 @@ fn devices_lifecycle_hub_orders_wait_for_the_console_user() {
     // A caller's own Tool order does not wait. This one fails at its version, before any package manager runs.
     let tool =
         json!({"id": 1, "manager": "npm", "package": "agent-device", "desired_version": "^1"});
-    let refused = nats::dispatch_order(&ctx, action::TOOL_INSTALL, &tool);
+    let refused = orders::dispatch_order(&ctx, action::TOOL_INSTALL, &tool);
     assert_eq!(refused.error_code.as_deref(), Some("validation.failed"));
-    let refused = nats::dispatch_order(&ctx, action::TOOL_CONVERGE, &json!({"tools": [tool]}));
+    let refused = orders::dispatch_order(&ctx, action::TOOL_CONVERGE, &json!({"tools": [tool]}));
     assert_eq!(
         refused.output["tools"][0]["error_code"],
         "validation.failed"
@@ -791,7 +848,7 @@ fn devices_lifecycle_maintenance_updates_a_device_node_after_the_login() {
     let mac = Mac::new();
     let supervisor = mac.ready();
     let ctx = agent(&supervisor);
-    let update = |params: Value| nats::dispatch_order(&ctx, action::TOOL_UPDATE, &params);
+    let update = |params: Value| orders::dispatch_order(&ctx, action::TOOL_UPDATE, &params);
     let device_node = json!({"id": 7, "manager": "brew", "package": "node", "devices": true});
     let ready = Some((Status::Ready, Status::Ready));
     let writes = || mac.counts().0;
@@ -872,7 +929,7 @@ fn devices_lifecycle_postponed_update_needs_the_hubs_current_policy() {
         supervisor.sync.set_managed(node_policy(false));
         mac.state().console = LOGIN_WINDOW;
         let order = json!({"id": 7, "manager": "brew", "package": "node", "devices": true});
-        let waiting = nats::dispatch_order(&agent(&supervisor), action::TOOL_UPDATE, &order);
+        let waiting = orders::dispatch_order(&agent(&supervisor), action::TOOL_UPDATE, &order);
         assert_eq!(waiting.output["status"], "waiting");
         supervisor.supervise();
 
@@ -923,10 +980,12 @@ fn devices_lifecycle_postponed_update_needs_the_hubs_current_policy() {
 
 #[test]
 fn devices_lifecycle_node_removal_waits_until_both_services_stopped() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
     let mac = Mac::new();
     let supervisor = mac.ready();
     let ctx = agent(&supervisor);
-    let remove = || nats::dispatch_order(&ctx, action::NODE_REMOVE, &json!({}));
+    let remove = || orders::dispatch_order(&ctx, action::NODE_REMOVE, &json!({}));
     let running = || mac.state().services.keys().cloned().collect::<Vec<_>>();
 
     // The engine's failure neither spares the driver nor lets this Agent leave.
@@ -1005,13 +1064,13 @@ fn live_devices_run_the_pinned_tools_under_launchd() {
 
 /// The three ways this Mac reports its state, over one supervisor.
 struct Reports {
-    ctx: nats::MacContext,
+    ctx: context::MacContext,
     cached: Mutex<NodeState>,
 }
 
 impl Reports {
     fn new(supervisor: &Arc<Supervisor>) -> Self {
-        let mut ctx = nats::tests::ctx();
+        let mut ctx = context::tests::ctx();
         ctx.node = "mini".into();
         ctx.devices = Arc::clone(supervisor);
         // Skips the package manager scans. The full report keeps its real builder.
@@ -1136,10 +1195,10 @@ fn devices_reports_withhold_a_stale_or_exposed_driver_credential() {
 fn devices_lifecycle_order_reaches_the_supervisor_only_for_this_mac() {
     let mac = Mac::new();
     let supervisor = mac.supervisor();
-    let mut ctx = nats::tests::ctx();
+    let mut ctx = context::tests::ctx();
     ctx.devices = Arc::clone(&supervisor);
-    let dispatch = |ctx: &nats::MacContext| -> ActionResult {
-        nats::dispatch_order(ctx, action::DEVICES_CONVERGE, &json!(order(true)))
+    let dispatch = |ctx: &context::MacContext| -> ActionResult {
+        orders::dispatch_order(ctx, action::DEVICES_CONVERGE, &json!(order(true)))
     };
     let refused = dispatch(&ctx);
     assert_eq!(refused.error_code.as_deref(), Some("validation.failed"));
@@ -1155,4 +1214,37 @@ fn devices_lifecycle_order_reaches_the_supervisor_only_for_this_mac() {
     assert!(offers(&ctx.fast_baseline_node_state()));
     ctx.awaiting_fixed_path = true;
     assert!(!offers(&ctx.fast_baseline_node_state()));
+}
+
+/// The policy that a postponed update waits for is the Hub's own of this moment, over the message bus too. The kept one never stands
+/// in for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_policy_is_the_hubs_answer_over_the_bus_or_none() {
+    use crate::test_bus::Line;
+
+    let mut line = Line::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sync = Arc::new(MacSync::new(dir.path().display().to_string()));
+    sync.set_managed(node_policy(true));
+    let connected = Arc::new(AtomicBool::new(false));
+    let host = Arc::new(LiveHost::new(
+        None,
+        Arc::clone(&sync),
+        Arc::default(),
+        Arc::clone(&connected),
+        Arc::new(std::sync::RwLock::new(Some(line.uplink()))),
+    ));
+    let policy = async || {
+        let host = Arc::clone(&host);
+        tokio::task::spawn_blocking(move || host.policy())
+            .await
+            .unwrap()
+    };
+    let answer = |_: &[u8]| Ok(serde_json::to_vec(&node_policy(false)).unwrap());
+    line.answer(orbit_proto::ask::MANAGED, answer).await;
+    assert_eq!(policy().await, None, "the Mac is not connected");
+    connected.store(true, Ordering::Relaxed);
+    assert_eq!(policy().await, Some(node_policy(false)));
+    line.silence();
+    assert_eq!(policy().await, None, "the Hub does not answer");
 }

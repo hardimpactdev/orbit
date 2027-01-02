@@ -53,7 +53,7 @@ export const root = "/opt/orbit-hub";
 const hubDir = (w: World) => (w.release ? root + "/current/bin" : runtime);
 const services = (w: World) =>
   [
-    ["gateway", "orbit-hub", hubDir(w)],
+    ...([["orbit-hub", hubDir(w)], ["orbit-bus", runtime]] as const).map(([service, dir]) => ["gateway", service, dir] as const),
     ...appNodes(w).map((node) => [node, "orbit-agent", agent] as const),
   ] as const;
 export function verifyProcess(expected: string, before: string, after: string, hashes: string[]) {
@@ -154,6 +154,7 @@ async function stageCandidates(w: World, guests: readonly Guest[]) {
       await push(guest, bin + "/orbit-hub", managed ? managed.initial : runtime + "/orbit-hub");
       await push(guest, bin + "/orbit-agent", "/opt/orbit-agent/candidate/bin/orbit-agent");
       await push(guest, nats, runtime + "/nats-server");
+      await push(guest, bin + "/orbit-bus", runtime + "/orbit-bus");
       if (!managed) return;
       await push(guest, bin + "/orbit-hub-b", managed.upload + "/orbit-hub");
       const name = w.id + "-gateway";
@@ -182,6 +183,45 @@ ORBIT_TRUSTED_PROXIES=127.0.0.1`;
 export const bw = "/var/lib/proof-vault/bw";
 const vault = () => `ORBIT_BW_PATH=${bw}
 ORBIT_BW_SHA256=${hash("proofs/fixtures/vault.py")}`;
+
+// The message bus beside NATS, as a real Hub host runs it. Each start makes the server a new config with a key of its own,
+// which only root reads and which is only ever in memory: no golden template keeps one. A start before the Hub migrated the
+// database is refused, and systemd tries again.
+const busConfig = "/run/orbit-bus/bus.json";
+export const bus = {
+  config: (hub: string) => `#!/bin/sh
+set -eu
+umask 077
+set -a
+. /etc/orbit/hub.env
+set +a
+${hub}/orbit-hub bus-config >${busConfig}.new 2>/dev/null || { code=$?; rm -f ${busConfig}.new; echo "orbit-hub bus-config failed (exit $code)" >&2; exit 1; }
+mv -f ${busConfig}.new ${busConfig}
+`,
+  unit: (source = readFileSync("crates/agent/assets/systemd/orbit-bus.service", "utf8")) =>
+    source
+      .replaceAll("{{prefix}}", "orbit")
+      .replaceAll("{{binary}}", runtime + "/orbit-bus")
+      .replaceAll("{{config}}", busConfig) +
+    `
+[Service]
+RuntimeDirectory=orbit-bus
+RuntimeDirectoryMode=0700
+ExecStartPre=+/bin/sh /etc/orbit/bus-config
+`,
+  // Once the Hub answers, its database knows the bus role.
+  start: (hub: string) => `
+cat >/etc/orbit/bus-config <<'SH'
+${bus.config(hub)}SH
+cat >/etc/systemd/system/orbit-bus.service <<'UNIT'
+${bus.unit()}UNIT
+systemctl daemon-reload
+systemctl enable --now orbit-bus
+`,
+};
+
+// The Hub is on the bus and can use it. It names none while it cannot.
+export const busUsable = (realtime: any) => !!realtime?.bus?.endpoints?.length && !!realtime.bus.root;
 
 async function configure(w: World, cidr: string) {
   const hub = hubDir(w);
@@ -223,6 +263,7 @@ ${github}
 ${managed ? external(ip) : vault()}
 ORBIT_NATS_URL=nats://127.0.0.1:4222
 ORBIT_AGENT_NATS_URL=nats://${ip}:4222
+ORBIT_HUB_URL=http://${ip}:8080
 ORBIT_SUBJECT_PREFIX=orbit
 ORBIT_SERVING_NODE=gateway
 ORBIT_SERVING_ADDRESS=${ip}
@@ -273,7 +314,7 @@ systemctl enable --now nats-server orbit-hub events
 }
 
 async function ready(w: World, enrolled: boolean) {
-  await until("Hub readiness", 90, () => api(w, "/realtime").status === 200, true);
+  await until("Hub readiness", 90, () => busUsable(get(w, "/realtime")), true);
   if (enrolled)
     for (const name of appNodes(w))
       await until(name + " online", 120, () => {
@@ -365,7 +406,7 @@ function admitNode(w: World, name: Node): string {
     wireguard_ip: host,
     ssh_host_fingerprint: fingerprint,
     ssh_user: "root",
-    ssh_key: "gateway",
+    ssh_key: "hub",
   });
   if (reply.status !== 202) throw Error(`${name} enrollment: ${reply.status} ${reply.code}`);
   return reply.data?.id;
@@ -555,11 +596,13 @@ async function enrolledWorld(w: World) {
     await originServer(w);
     for (const node of devNodes(w)) stageConnServer(w, node);
   }
-  console.error("Configuring Hub and NATS");
+  console.error("Configuring Hub, NATS and the message bus");
   // A managed world keeps its bridge a small part of the WireGuard network, so that a
   // Node's address on the tunnel can differ from the one on the bridge.
   const [a, b, c] = w.ips.gateway.split(".");
   await configure(w, w.release ? `${a}.${b}.0.0/16` : `${a}.${b}.${c}.0/24`);
+  await until("Hub database", 90, () => get(w, "/hub/status").database_ok === true, true);
+  script(w, "gateway", bus.start(hubDir(w)));
   await ready(w, false);
   await timed(w, "enroll", () => enroll(w));
   if (w.release) await timed(w, "roles", () => warmNodes(w));

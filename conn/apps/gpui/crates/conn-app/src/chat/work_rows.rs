@@ -11,9 +11,10 @@ use super::cache::CachedRow;
 use super::color::{hsla, hsla_alpha, muted_icon, prose_foreground};
 use super::spinner::shimmer_text;
 use super::{
-    BODY_FONT_PX, BODY_LINE_HEIGHT_PX, ChatView, MONO_FONT_FAMILY, TIMELINE_INSET_PX, UI_FONT_PX,
-    UI_LINE_HEIGHT_PX, WORK_ICON_GAP_PX, WORK_LABEL_INDENT_PX, WORK_ROW_MIN_HEIGHT_PX, ax_snippet,
-    cards, icons, now_epoch_ms, timeline_spacing, work_icon_box,
+    BODY_FONT_PX, BODY_LINE_HEIGHT_PX, ChatView, MONO_FONT_FAMILY, OUTPUT_FONT_PX,
+    OUTPUT_LINE_HEIGHT_PX, TIMELINE_INSET_PX, UI_FONT_PX, UI_LINE_HEIGHT_PX, WORK_ICON_GAP_PX,
+    WORK_LABEL_INDENT_PX, WORK_ROW_MIN_HEIGHT_PX, ax_snippet, cards, icons, now_epoch_ms,
+    timeline_spacing, work_icon_box,
 };
 use crate::a11y::ConnA11yExt as _;
 
@@ -816,29 +817,30 @@ impl ChatView {
         let mut container = div().flex().flex_col().w_full().min_w_0().child(line);
         if expanded && let Some(detail_text) = detail.filter(|d| !d.trim().is_empty()) {
             // Conn `WorkLogDetails kind="panel"` + `toolCallExpandedBodyClassName`:
-            // indented under label (`30px`), monospace `11.5px` / `18px`, `muted_foreground`.
-            container = container.child(
-                div()
-                    .id(SharedString::from(format!("tool-detail-{id}")))
-                    .a11y_group(
-                        format!("{ax_id}.detail"),
-                        format!("Details: {}", ax_snippet(title)),
-                    )
-                    .ml(px(WORK_LABEL_INDENT_PX))
-                    .mt(px(2.0))
-                    .mb(px(6.0))
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(hsla(self.tokens.code_background))
-                    .border_1()
-                    .border_color(hsla(self.tokens.shell_divider))
-                    .font_family(MONO_FONT_FAMILY)
-                    .text_size(px(11.5))
-                    .line_height(px(18.0))
-                    .text_color(hsla(self.tokens.muted_foreground))
-                    .child(detail_text.to_owned()),
-            );
+            // indented under the label, monospace, `muted_foreground`.
+            let panel = div()
+                .id(SharedString::from(format!("tool-detail-{id}")))
+                .a11y_group(
+                    format!("{ax_id}.detail"),
+                    format!("Details: {}", ax_snippet(title)),
+                )
+                .ml(px(WORK_LABEL_INDENT_PX))
+                .mt(px(2.0))
+                .mb(px(6.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(hsla(self.tokens.code_background))
+                .border_1()
+                .border_color(hsla(self.tokens.shell_divider))
+                .font_family(MONO_FONT_FAMILY)
+                .text_size(px(OUTPUT_FONT_PX))
+                .line_height(px(OUTPUT_LINE_HEIGHT_PX))
+                .text_color(hsla(self.tokens.muted_foreground))
+                .child(detail_text.to_owned());
+            #[cfg(test)]
+            let panel = gpui_kit::TestSupportExt::test_support(panel);
+            container = container.child(panel);
         }
         container.into_any_element()
     }

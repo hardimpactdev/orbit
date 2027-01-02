@@ -1,16 +1,21 @@
 //! Thread management tools on existing engine commands (`toolkits/thread/handlers.ts`):
 //! organize, queue, configure.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use conn_contract::from_json;
+use conn_engine::{OrbitCompletion, OrbitSettleTarget, OrbitTaskSync};
 use serde_json::{Value, json};
 
 use super::{
     Args, Cx, SelectionRefused, ToolError, ToolResult, fail, has_active_run, str_arg, threads,
     u64_arg,
 };
-use crate::{FilingError, McpService, view};
+use crate::{FilingError, McpService, TaskOwner, TaskOwnerError, view};
 
 /// `readThread`: the target (`threadId`, else the caller's own thread) and its projection.
 async fn read_thread(cx: &Cx<'_>, args: &Args) -> Result<(String, Value), ToolError> {
@@ -47,7 +52,8 @@ fn required<'a>(args: &'a Args, name: &str) -> Result<&'a Value, ToolError> {
 /// `conn_thread_organize`: `writesThreads([threadId])`, then one engine command. A thread's own
 /// agent that settles its thread mid-turn gets `settlesWhenTurnEnds` and the thread settles
 /// after the run completes (`ThreadManagementService.settleThread`). `file_project` and
-/// `unfile_project` write the Hub's filing instead ([`file_thread`]) and answer `filing`.
+/// `unfile_project` write the Hub's filing instead ([`file_thread`]) and answer `filing`;
+/// `bind_orbit_task` writes a task's owner there ([`bind_task`]).
 pub(super) async fn organize(cx: &Cx<'_>, args: &Args) -> ToolResult {
     cx.writes_threads(&[str_arg(args, "threadId")]).await?;
     let (id, projection) = read_thread(cx, args).await?;
@@ -59,6 +65,10 @@ pub(super) async fn organize(cx: &Cx<'_>, args: &Args) -> ToolResult {
             let thread_id = projection["thread"]["id"].as_str().unwrap_or(id.as_str());
             return file_thread(cx, thread_id, action == "file_project", args).await;
         }
+        "bind_orbit_task" => {
+            let thread_id = projection["thread"]["id"].as_str().unwrap_or(id.as_str());
+            return bind_task(cx, thread_id, args).await;
+        }
         "settle" => {
             let by_own_agent = cx.caller_thread_id() == Some(id.as_str());
             if by_own_agent
@@ -66,7 +76,7 @@ pub(super) async fn organize(cx: &Cx<'_>, args: &Args) -> ToolResult {
                 && let Some(run) = view::active_run(&projection)
             {
                 let run_id = run["id"].as_str().unwrap_or_default().to_owned();
-                settle_after_run(cx.service, id, run_id);
+                settle_after_run(cx.service, id, run_id, None);
                 return Ok(json!({"settlesWhenTurnEnds": true}));
             }
             json!({"type": "thread.settle", "commandId": command_id, "threadId": id})
@@ -181,6 +191,73 @@ async fn file_thread(cx: &Cx<'_>, thread_id: &str, filing: bool, args: &Args) ->
     Ok(json!({"filing": {"threadId": thread_id, "orbitProject": project}}))
 }
 
+/// A Hub task refusal in words an agent can act on.
+fn task_owner_failure(error: TaskOwnerError) -> ToolError {
+    let (code, text) = match error {
+        TaskOwnerError::Unavailable => (
+            "orchestration_error",
+            "The Orbit Hub did not answer, so the task's owner may be unchanged. Try again later.",
+        ),
+        TaskOwnerError::Invalid => (
+            "orchestration_error",
+            "The Orbit Hub answered with a task this version cannot read.",
+        ),
+        TaskOwnerError::Denied => (
+            "capability_denied",
+            "Orbit refused: this machine's Node needs access to the task's Orbit project.",
+        ),
+        TaskOwnerError::UnknownTask => (
+            "invalid_request",
+            "Orbit knows no such task. Pass the task's id from Orbit, not the number in its key.",
+        ),
+        TaskOwnerError::Ended => (
+            "invalid_request",
+            "The task has ended, so Orbit keeps its owner.",
+        ),
+        TaskOwnerError::OwnerBusy => (
+            "invalid_request",
+            "This thread already owns a running Orbit task, so it cannot take another running one. Finish or park that task first.",
+        ),
+        TaskOwnerError::Rejected => ("invalid_request", "Orbit refused the owner change."),
+    };
+    fail(code, text)
+}
+
+/// `bind_orbit_task`: makes this thread the owner of an Orbit task. The owner is always the
+/// target thread in this environment, as for a filing. The thread's `orbitTasks` shows the task
+/// at once, unless a delivery of the Hub already said more about it: then the next one does.
+async fn bind_task(cx: &Cx<'_>, thread_id: &str, args: &Args) -> ToolResult {
+    let task_id = required(args, "orbitTask")?["taskId"]
+        .as_i64()
+        .filter(|id| (1..=MAX_ORBIT_PROJECT_ID).contains(id))
+        .ok_or_else(|| fail("invalid_request", "Invalid Orbit task id."))?;
+    let config = cx.config();
+    let Some(hub) = config.thread_filings.as_ref() else {
+        return Err(fail(
+            "orchestration_error",
+            "Task owners live in Orbit, and this server does not reach Orbit.",
+        ));
+    };
+    let owner = TaskOwner {
+        environment_id: config.environment_id.clone(),
+        thread_id: thread_id.to_owned(),
+    };
+    let bound = hub
+        .set_task_owner(task_id, owner.clone())
+        .await
+        .map_err(task_owner_failure)?;
+    if bound.owner.as_ref() != Some(&owner) || bound.task.task_id != task_id {
+        return Err(task_owner_failure(TaskOwnerError::Invalid));
+    }
+    let task = json!(bound.task);
+    let sync = OrbitTaskSync::bound(bound.task);
+    if let Err(error) = config.engine.sync_orbit_task(thread_id, sync).await {
+        // The Hub holds the change; its next delivery brings the thread up to date.
+        eprintln!("mcp: orbit task {task_id} on {thread_id}: {error}");
+    }
+    Ok(json!({"taskOwner": {"threadId": thread_id, "orbitTask": task}}))
+}
+
 /// `SETTLE_AFTER_RUN_WAIT_MS`.
 const SETTLE_AFTER_RUN_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -191,20 +268,31 @@ fn is_terminal(run: &Value) -> bool {
     TERMINAL_RUN_STATUSES.contains(&run["status"].as_str().unwrap_or_default())
 }
 
-/// `settleAfterRun`, in the background. At most one waits per thread: a second request for
-/// the same thread while one waits adds nothing. Each waiting task holds one engine
-/// subscription, so their number is bounded by the threads with an active run.
-fn settle_after_run(service: &Arc<McpService>, thread_id: String, run_id: String) {
-    if !crate::lock(&service.settling).insert(thread_id.clone()) {
+/// `settleAfterRun`, in the background: for the thread's own agent, or for `completion`, whose
+/// settle the engine checks again. At most one of each waits per thread: a second request while
+/// it waits adds nothing, and a completion never stands in for the agent's explicit settle. Each
+/// waiting task holds one engine subscription, so their number is bounded by the threads with an
+/// active run and the completions they wait for.
+pub(crate) fn settle_after_run(
+    service: &Arc<McpService>,
+    thread_id: String,
+    run_id: String,
+    completion: Option<OrbitCompletion>,
+) {
+    let key = (thread_id, completion);
+    if !crate::lock(&service.settling).insert(key.clone()) {
         return;
     }
     let service = Arc::clone(service);
     tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + SETTLE_AFTER_RUN_WAIT;
-        if let Err(message) = settle_when_run_ends(&service, &thread_id, &run_id, deadline).await {
+        let (thread_id, completion) = &key;
+        if let Err(message) =
+            settle_when_run_ends(&service, thread_id, &run_id, completion.as_ref(), deadline).await
+        {
             eprintln!("mcp: settle after run {run_id}: {message}");
         }
-        crate::lock(&service.settling).remove(&thread_id);
+        crate::lock(&service.settling).remove(&key);
     });
 }
 
@@ -215,6 +303,7 @@ async fn settle_when_run_ends(
     service: &McpService,
     thread_id: &str,
     run_id: &str,
+    completion: Option<&OrbitCompletion>,
     deadline: tokio::time::Instant,
 ) -> Result<(), String> {
     let engine = service.config.engine.as_ref();
@@ -223,27 +312,81 @@ async fn settle_when_run_ends(
         .subscribe_thread(input)
         .await
         .map_err(|e| format!("{e:?}"))?;
+    let origin_run_id = match completion {
+        Some(completion) => engine.orbit_wake_origin_run(completion).await?,
+        None => None,
+    };
+    let mut run_id = run_id.to_owned();
     let mut waiting_for_end = true;
     let mut sequence = 0;
     loop {
+        if let Some(completion) = completion {
+            match engine.orbit_settle_target(completion).await? {
+                Some(OrbitSettleTarget::AfterRun(target)) if target != run_id => {
+                    run_id = target;
+                    waiting_for_end = true;
+                }
+                Some(OrbitSettleTarget::AfterRun(_)) => {}
+                _ => return Ok(()),
+            }
+        }
         let projection = engine
             .get_thread_projection(thread_id.into())
             .await
             .map_err(|e| format!("{e:?}"))?;
-        let Some(run) = view::run_by_id(&projection, run_id) else {
+        let Some(run) = view::run_by_id(&projection, &run_id) else {
             return Ok(());
         };
         if waiting_for_end && is_terminal(run) {
-            if run["status"] != "completed" {
-                return Ok(());
+            if let Some(completion) = completion {
+                // A steered wake's outbox effect can still be in flight when its target run ends;
+                // wait for it so a declined steer's follow-up run is tracked before deciding.
+                match tokio::time::timeout_at(
+                    deadline,
+                    engine.await_orbit_settle_target(completion),
+                )
+                .await
+                {
+                    Ok(Ok(Some(OrbitSettleTarget::AfterRun(target)))) if target != run_id => {
+                        run_id = target;
+                        continue;
+                    }
+                    Ok(Ok(Some(OrbitSettleTarget::AfterRun(_)))) => {}
+                    Ok(Ok(_)) | Err(_) => return Ok(()),
+                    Ok(Err(error)) => return Err(error),
+                }
+                waiting_for_end = false;
+                // Re-read after waiting on an in-flight steer so any run that arrived meanwhile
+                // is seen before deciding whether to settle.
+                continue;
             }
             waiting_for_end = false;
         }
-        if !waiting_for_end
-            && let Some(done) = try_settle(service, thread_id, run, &projection, sequence).await
-            && done
-        {
-            return Ok(());
+        if !waiting_for_end {
+            let decision = if run["status"] == "completed" {
+                following_work(run, completion, origin_run_id.as_deref(), &projection)
+            } else {
+                Settlement::Keep
+            };
+            match decision {
+                Settlement::Keep => {
+                    if let Some(completion) = completion
+                        && !engine.keep_orbit_completion(completion, &run_id).await?
+                    {
+                        waiting_for_end = true;
+                        continue;
+                    }
+                    return Ok(());
+                }
+                Settlement::Ready => {
+                    if try_settle(service, thread_id, run, completion, &projection, sequence)
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                }
+                Settlement::Wait => {}
+            }
         }
         // The next run change, or the end of the wait.
         loop {
@@ -262,77 +405,164 @@ async fn settle_when_run_ends(
     }
 }
 
-/// One `trySettle`: `Some(true)` when done (settled or given up), `Some(false)` to wait for
-/// the next run change.
+#[derive(Debug, PartialEq, Eq)]
+enum Settlement {
+    Ready,
+    Wait,
+    Keep,
+}
+
+fn active_server_wake(message: &Value) -> bool {
+    message["creationSource"] == "server" && message["activeWake"] == true
+}
+
+fn automatic_message(message: &Value) -> bool {
+    !message["notification"].is_null()
+        || !message["delegatedCompletion"].is_null()
+        || active_server_wake(message)
+}
+
+/// A withdrawn queue entry is harmless. Promotion also cancels the queued run,
+/// but moves its message onto the target turn, where user instructions still count.
+fn following_work(
+    run: &Value,
+    completion: Option<&OrbitCompletion>,
+    origin_run_id: Option<&str>,
+    projection: &Value,
+) -> Settlement {
+    let target_ordinal = run["ordinal"].as_u64().unwrap_or(0);
+    // When a wake was rebound to a later follow-up or promoted run, runs queued after the
+    // wake's original run (e.g. a user follow-up between run 1 and an unread-steer run 3) still
+    // count as subsequent work and must prevent automatic settlement.
+    let since_ordinal = match origin_run_id {
+        Some(origin_id) => view::run_by_id(projection, origin_id)
+            .and_then(|r| r["ordinal"].as_u64())
+            .unwrap_or(0)
+            .min(target_ordinal),
+        None => target_ordinal,
+    };
+    let wake_id = completion.map(OrbitCompletion::wake_id);
+    let target_id = run["id"].as_str();
+    let mut cancelled = HashSet::new();
+    let mut following = Vec::new();
+    for r in projection["runs"].as_array().into_iter().flatten() {
+        // A promotion can move an earlier queued message into a later run after reordering.
+        if r["status"] == "cancelled"
+            && (r["startedAt"].is_null()
+                || wake_id
+                    .as_deref()
+                    .is_some_and(|id| r["userMessageId"] == id))
+        {
+            if let Some(id) = r["userMessageId"].as_str() {
+                cancelled.insert(id);
+            }
+        } else if r["ordinal"].as_u64().unwrap_or(0) > since_ordinal
+            && r["id"].as_str() != target_id
+        {
+            following.push(r);
+        }
+    }
+    let users = projection["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["role"] == "user");
+    if !cancelled.is_empty()
+        && users.clone().any(|m| {
+            let run_id = m["runId"].as_str();
+            // A cross-provider promotion reuses the message as the new run's opening prompt.
+            (run_id == target_id || (origin_run_id.is_some() && run_id == origin_run_id))
+                && m["id"] != run["userMessageId"]
+                && m["id"].as_str().is_some_and(|id| cancelled.contains(id))
+                && !automatic_message(m)
+        })
+    {
+        return Settlement::Keep;
+    }
+    if !following.is_empty() {
+        let by_id: HashMap<_, _> = following
+            .iter()
+            .filter_map(|r| r["id"].as_str().map(|id| (id, *r)))
+            .collect();
+        let mut automatic = HashSet::new();
+        let mut needs_delivery = HashSet::new();
+        for message in users {
+            let Some(run) = message["runId"].as_str().and_then(|id| by_id.get(id)) else {
+                continue;
+            };
+            let Some(id) = message["id"].as_str() else {
+                return Settlement::Keep;
+            };
+            // Recovery may append a continuation after an already queued merge.
+            // Only its initial server message is automatic. A user steer still counts.
+            let continuation = run["restartContinuationOfRunId"].is_string()
+                && run["userMessageId"] == id
+                && message["creationSource"] == "server"
+                && message["createdBy"] == "agent";
+            if !continuation && !automatic_message(message) {
+                return Settlement::Keep;
+            }
+            automatic.insert(id);
+            if active_server_wake(message) || continuation {
+                needs_delivery.insert(id);
+            }
+        }
+        let by_person = following.iter().any(|r| {
+            !r["userMessageId"]
+                .as_str()
+                .is_some_and(|id| automatic.contains(id))
+        });
+        if by_person
+            || following
+                .iter()
+                .any(|r| is_terminal(r) && r["status"] != "completed")
+        {
+            return Settlement::Keep;
+        }
+        // A server wake can carry the last task result. Let it run before settling.
+        if following.iter().any(|r| {
+            (r["status"] != "queued" && !is_terminal(r))
+                || (r["status"] == "queued"
+                    && r["userMessageId"]
+                        .as_str()
+                        .is_some_and(|id| needs_delivery.contains(id)))
+        }) {
+            return Settlement::Wait;
+        }
+    }
+    Settlement::Ready
+}
+
+/// Guard the write with the highest ordinal, including cancelled queue entries, just
+/// as the engine does. A new run between the read and the write calls for another look.
 async fn try_settle(
     service: &McpService,
     thread_id: &str,
     run: &Value,
+    completion: Option<&OrbitCompletion>,
     projection: &Value,
     sequence: u64,
-) -> Option<bool> {
-    let ordinal = run["ordinal"].as_u64().unwrap_or(0);
-    let runs: Vec<&Value> = projection["runs"].as_array()?.iter().collect();
-    let following: Vec<&Value> = runs
-        .iter()
-        .copied()
-        .filter(|r| r["ordinal"].as_u64().unwrap_or(0) > ordinal)
-        .collect();
-    if !following.is_empty() {
-        let following_ids: HashSet<&str> =
-            following.iter().filter_map(|r| r["id"].as_str()).collect();
-        let messages: Vec<&Value> = projection["messages"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|m| {
-                m["role"] == "user"
-                    && m["runId"]
-                        .as_str()
-                        .is_some_and(|id| following_ids.contains(id))
-            })
-            .collect();
-        let automatic: HashSet<&str> = messages
-            .iter()
-            .filter(|m| !m["notification"].is_null() || !m["delegatedCompletion"].is_null())
-            .filter_map(|m| m["id"].as_str())
-            .collect();
-        let by_person = messages
-            .iter()
-            .any(|m| !m["id"].as_str().is_some_and(|id| automatic.contains(id)))
-            || following.iter().any(|r| {
-                !r["userMessageId"]
-                    .as_str()
-                    .is_some_and(|id| automatic.contains(id))
-            });
-        if by_person {
-            return Some(true);
-        }
-        if following
-            .iter()
-            .any(|r| r["status"] != "queued" && !is_terminal(r))
-        {
-            return Some(false);
-        }
-        if following
-            .iter()
-            .any(|r| r["status"] != "queued" && r["status"] != "completed")
-        {
-            return Some(true);
-        }
-    }
+) -> Result<bool, String> {
     let Some(latest) = view::latest_run(projection) else {
-        return Some(true);
+        return Ok(true);
     };
+    if let Some(completion) = completion {
+        let latest = latest["id"].as_str();
+        let settled = service
+            .config
+            .engine
+            .settle_orbit_completion(completion, latest);
+        return Ok(settled.await.is_ok());
+    }
     let command = json!({
         "type": "thread.settle",
         "commandId": format!("server:settle-after-run:{}:{sequence}", run["id"].as_str().unwrap_or_default()),
         "threadId": thread_id,
         "expectedLatestRunId": latest["id"],
     });
-    let command = from_json(command).ok()?;
+    let command = from_json(command).map_err(|e| e.to_string())?;
     // A notification can start between the read and the guarded dispatch: then wait.
-    Some(service.config.engine.dispatch(command).await.is_ok())
+    Ok(service.config.engine.dispatch(command).await.is_ok())
 }
 
 /// `QUEUE_LIST_TEXT_LIMIT` and the `read` limit, in code points (`Array.from`).
@@ -573,6 +803,73 @@ mod tests {
         tests::{Client, agent_of, client, fixture, launch_as_swamp, thread_field},
     };
 
+    #[test]
+    fn promotion_from_an_earlier_queue_position_blocks_both_settlements() {
+        use super::{Settlement, following_work};
+        let run = json!({"id":"merge","ordinal":3,"status":"completed","userMessageId":"wake"});
+        let mut p = json!({
+            "runs":[{"id":"earlier","ordinal":2,"userMessageId":"m","status":"cancelled","startedAt":null}],
+            "messages":[{"id":"m","runId":"earlier","role":"user","creationSource":"web"}],
+        });
+        let completion = conn_engine::OrbitCompletion {
+            thread_id: "t".into(),
+            task_id: 1,
+            event_key: "merge".into(),
+        };
+        assert_eq!(following_work(&run, None, None, &p), Settlement::Ready);
+        // Reordering let run 3 start first. Promotion moved run 2's message into it.
+        p["messages"][0]["runId"] = json!("merge");
+        assert_eq!(following_work(&run, None, None, &p), Settlement::Keep);
+        assert_eq!(
+            following_work(&run, Some(&completion), Some("merge"), &p),
+            Settlement::Keep
+        );
+    }
+
+    #[test]
+    fn only_the_restart_continuation_itself_is_automatic() {
+        use super::{Settlement, following_work};
+        let run = json!({"id":"merge","ordinal":2,"status":"completed"});
+        let mut p = json!({
+            "runs":[{"id":"restart","ordinal":3,"userMessageId":"initial","status":"completed","restartContinuationOfRunId":"earlier"}],
+            "messages":[{"id":"initial","runId":"restart","role":"user","createdBy":"agent","creationSource":"server"}],
+        });
+        assert_eq!(following_work(&run, None, None, &p), Settlement::Ready);
+        p["messages"].as_array_mut().unwrap().push(json!({
+            "id":"steer","runId":"restart","role":"user","createdBy":"user","creationSource":"web"
+        }));
+        assert_eq!(following_work(&run, None, None, &p), Settlement::Keep);
+    }
+
+    #[test]
+    fn only_a_cancelled_run_that_never_started_is_ignored_and_server_wakes_are_automatic() {
+        use super::{Settlement, following_work};
+        let run = json!({"id":"active","ordinal":6,"status":"completed"});
+        let mut p = json!({
+            "runs":[{"id":"later","ordinal":7,"userMessageId":"m","status":"cancelled","startedAt":null}],
+            "messages":[{"id":"m","runId":"later","role":"user","creationSource":"web"}],
+        });
+        let decide = |p: &Value| following_work(&run, None, None, p);
+        assert_eq!(decide(&p), Settlement::Ready);
+        p["runs"][0]["startedAt"] = json!("2026-01-01T00:00:00Z");
+        assert_eq!(decide(&p), Settlement::Keep);
+        p["messages"][0]["creationSource"] = json!("server");
+        p["messages"][0]["activeWake"] = json!(true);
+        assert_eq!(decide(&p), Settlement::Keep);
+        for (status, decision) in [
+            ("failed", Settlement::Keep),
+            ("interrupted", Settlement::Keep),
+            ("running", Settlement::Wait),
+            ("completed", Settlement::Ready),
+            ("queued", Settlement::Wait),
+        ] {
+            p["runs"][0]["status"] = json!(status);
+            assert_eq!(decide(&p), decision, "{status}");
+        }
+        p["messages"][0]["activeWake"] = json!(false);
+        assert_eq!(decide(&p), Settlement::Keep);
+    }
+
     /// The organize result schema takes a Hub filing (third branch) besides `sequence` and
     /// `settlesWhenTurnEnds`, and refuses a malformed filing.
     #[test]
@@ -582,6 +879,7 @@ mod tests {
             json!({"settlesWhenTurnEnds": true}),
             json!({"filing": {"threadId": "t", "orbitProject": {"id": 7, "slug": "acme"}}}),
             json!({"filing": {"threadId": "t", "orbitProject": null}}),
+            json!({"taskOwner": {"threadId": "t", "orbitTask": {"taskId": 7, "taskKey": "A-1"}}}),
         ] {
             assert!(
                 crate::tool_result_matches("conn_thread_organize", &good),
@@ -591,6 +889,8 @@ mod tests {
         for bad in [
             json!({}),
             json!({"filing": {"threadId": "t"}}),
+            json!({"taskOwner": {"threadId": "t"}}),
+            json!({"taskOwner": {"threadId": "t", "orbitTask": {"taskKey": "A-1"}}}),
             json!({"filing": {"orbitProject": null}}),
             json!({"filing": {"threadId": "t", "orbitProject": {"id": 0, "slug": "a"}}}),
             json!({"filing": {"threadId": "t", "orbitProject": {"id": 7, "slug": ""}}}),
@@ -740,6 +1040,92 @@ mod tests {
             )
             .await;
         assert!(pinned["sequence"].as_u64().unwrap() > 0);
+    }
+
+    /// Binding names the target thread in this environment, whatever the caller, and the thread
+    /// shows the task at once. Any delivery of the Hub replaces what the bind wrote, and a bind
+    /// never brings back a task the Hub took away. There is no unbind.
+    #[tokio::test(flavor = "current_thread")]
+    async fn bind_orbit_task_names_the_target_thread_and_yields_to_the_hub() {
+        use conn_engine::{OrbitTaskChange, OrbitTaskSync};
+        let f = fixture("organize-task-owner");
+        let mut swamp = Client::open(&f.service, client(true)).await;
+        let thread = launch_as_swamp(&mut swamp, "Owner", "hang", "full-access", "default").await;
+        let task = crate::OwnedTask {
+            owner: None,
+            task: conn_contract::from_json(json!({
+                "taskId": 41, "taskKey": "ACME-3", "projectSlug": "acme", "title": "Menu",
+                "stage": "todo", "needsAttention": false, "updatedAt": "2026-01-01T00:00:00Z",
+            }))
+            .unwrap(),
+        };
+        f.filings.state.lock().unwrap().tasks = [(41, task.clone())].into();
+        let args = |action: &str, id: i64| json!({"threadId": thread, "action": action, "orbitTask": {"taskId": id}});
+
+        let bound = swamp
+            .ok("conn_thread_organize", args("bind_orbit_task", 41))
+            .await;
+        assert_eq!(bound["taskOwner"]["orbitTask"]["taskKey"], "ACME-3");
+        let owner = f.filings.state.lock().unwrap().tasks[&41].owner.clone();
+        assert_eq!(
+            owner,
+            Some(crate::TaskOwner {
+                environment_id: "env-test".into(),
+                thread_id: thread.clone(),
+            })
+        );
+        assert_eq!(
+            thread_field(&f, &thread, "orbitTasks").await[0]["taskId"],
+            41
+        );
+        let read = swamp
+            .ok("conn_thread_read", json!({"threadId": thread}))
+            .await;
+        assert_eq!(read["thread"]["orbitTasks"][0]["taskKey"], "ACME-3");
+
+        // The Hub's first delivery wins, though its task is older than the bind's answer.
+        let deliver = async |sequence: u64, change: OrbitTaskChange| {
+            let sync = OrbitTaskSync {
+                task_id: 41,
+                sequence,
+                updated_at: "2025-12-31T00:00:00Z".into(),
+                change,
+                completes: None,
+            };
+            let engine = &f.service.config.engine;
+            engine.sync_orbit_task(&thread, sync).await.unwrap();
+        };
+        let mut reviewing = task.task.clone();
+        reviewing.stage = "reviewing".into();
+        deliver(1, OrbitTaskChange::Upsert(Box::new(reviewing))).await;
+        assert_eq!(
+            thread_field(&f, &thread, "orbitTasks").await[0]["stage"],
+            "reviewing"
+        );
+        deliver(2, OrbitTaskChange::Unbound).await;
+        assert!(thread_field(&f, &thread, "orbitTasks").await.is_null());
+        swamp
+            .ok("conn_thread_organize", args("bind_orbit_task", 41))
+            .await;
+        assert!(thread_field(&f, &thread, "orbitTasks").await.is_null());
+
+        for (failure, expected) in [
+            (crate::TaskOwnerError::Denied, "capability_denied"),
+            (crate::TaskOwnerError::Unavailable, "orchestration_error"),
+            (crate::TaskOwnerError::OwnerBusy, "invalid_request"),
+        ] {
+            f.filings.state.lock().unwrap().owner_failure = Some(failure);
+            let (code, _) = swamp
+                .failure("conn_thread_organize", args("bind_orbit_task", 41))
+                .await;
+            assert_eq!(code, expected);
+        }
+        let (code, _) = swamp
+            .failure("conn_thread_organize", args("bind_orbit_task", 0))
+            .await;
+        assert_eq!(code, "invalid_request");
+        let catalog = include_str!("../catalog.jsonl");
+        assert!(!catalog.contains("unbind_orbit_task"));
     }
 
     /// A server that does not reach Orbit refuses a filing and never writes it locally.

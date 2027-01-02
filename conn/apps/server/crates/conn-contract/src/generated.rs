@@ -37,6 +37,7 @@ pub mod lit {
     literal!(AnnotationProjectNotFoundError = "AnnotationProjectNotFoundError");
     literal!(AnnotationRemovedError = "AnnotationRemovedError");
     literal!(AnnotationStoreError = "AnnotationStoreError");
+    literal!(Answer = "answer");
     literal!(AppId = "app-id");
     literal!(AppPath = "app-path");
     literal!(AppThreadCreated = "app_thread.created");
@@ -123,6 +124,7 @@ pub mod lit {
     literal!(ElementTree = "element-tree");
     literal!(EmitInbound = "emit_inbound");
     literal!(Emoji = "emoji");
+    literal!(Ended = "ended");
     literal!(EnvironmentAuthInvalidError = "EnvironmentAuthInvalidError");
     literal!(EnvironmentAuthorizationError = "EnvironmentAuthorizationError");
     literal!(EnvironmentCloudEndpointUnavailableError = "EnvironmentCloudEndpointUnavailableError");
@@ -249,6 +251,7 @@ pub mod lit {
     literal!(OrchestrationV2SearchThreadError = "OrchestrationV2SearchThreadError");
     literal!(OrchestrationV2StopWorkflowError = "OrchestrationV2StopWorkflowError");
     literal!(OrchestrationV2ThreadLaunchError = "OrchestrationV2ThreadLaunchError");
+    literal!(OrchestrationVoiceCallError = "OrchestrationVoiceCallError");
     literal!(OrchestrationWorkflowFileError = "OrchestrationWorkflowFileError");
     literal!(Output = "output");
     literal!(PairingCode = "pairing-code");
@@ -451,6 +454,7 @@ pub mod lit {
     literal!(ThreadFork = "thread.fork");
     literal!(ThreadGuestMessageDismiss = "thread.guest-message.dismiss");
     literal!(ThreadGuestShareClose = "thread.guest-share.close");
+    literal!(ThreadHost = "thread_host");
     literal!(ThreadInteractionModeSet = "thread.interaction-mode.set");
     literal!(ThreadIssueLink = "thread.issue.link");
     literal!(ThreadIssueUnlink = "thread.issue.unlink");
@@ -1955,6 +1959,35 @@ pub struct OrbitProjectRef {
     pub slug: String,
 }
 
+/// An Orbit task the thread owns, as the thread's `orbitTasks` shows it. The Hub is its source:
+/// deliveries and owner changes replace the whole entry, keyed by `taskId`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadOrbitTask {
+    pub task_id: i64,
+    /// The short ID people use, such as `ORB-12`.
+    pub task_key: String,
+    pub project_slug: String,
+    pub title: String,
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_index: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_total: Option<i64>,
+    pub needs_attention: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request_number: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request_url: Option<String>,
+    pub updated_at: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OrchestrationGetWorkflowScriptErrorReason {
     #[serde(rename = "invalid-path")]
@@ -2164,6 +2197,8 @@ pub struct ThreadPullRequestWatch {
     pub conflicting: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rebase_required: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_merge_queue: Option<bool>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -2391,6 +2426,9 @@ pub struct OrchestrationV2AppThread {
         with = "crate::support::double_option"
     )]
     pub orbit_project: Option<Option<OrbitProjectRef>>,
+    /// The Orbit tasks this thread owns. Missing when it owns none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbit_tasks: Option<Vec<ThreadOrbitTask>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -2880,6 +2918,9 @@ pub struct OrchestrationV2ThreadShell {
         with = "crate::support::double_option"
     )]
     pub orbit_project: Option<Option<OrbitProjectRef>>,
+    /// The Orbit tasks this thread owns. Missing when it owns none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbit_tasks: Option<Vec<ThreadOrbitTask>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -3840,6 +3881,19 @@ pub struct OrchestrationV2NotificationSourceMonitorPullRequestSection {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OrchestrationV2NotificationSourceMonitorPullRequestChange {
+    pub kind: String,
+    pub text: String,
+    pub summary: String,
+    pub outcome: OrchestrationV2NotificationSourceMonitorPullRequestSectionOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_checks: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_queue_removal_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OrchestrationV2NotificationSourceMonitorPullRequest {
     pub host: String,
     pub repository: String,
@@ -3848,6 +3902,22 @@ pub struct OrchestrationV2NotificationSourceMonitorPullRequest {
     pub head_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_ended: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_terminal: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhausted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Vec<OrchestrationV2NotificationSourceMonitorPullRequestChange>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_kinds: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_queue_removal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_checks: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<OrchestrationV2NotificationSourceMonitorPullRequestSection>,
 }
@@ -13346,6 +13416,125 @@ tagged_union! {
     fallback []
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationStartVoiceCallInput {
+    /// The client's own name for this call. It only has meaning on the connection that sent it.
+    pub call_id: String,
+    pub thread_id: String,
+    /// The WebRTC SDP offer.
+    pub sdp: String,
+}
+
+impl ::std::fmt::Debug for OrchestrationStartVoiceCallInput {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        f.debug_struct("OrchestrationStartVoiceCallInput")
+            .field("call_id", &self.call_id)
+            .field("thread_id", &self.thread_id)
+            .field("sdp", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationStopVoiceCallInput {
+    pub call_id: String,
+    pub thread_id: String,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationVoiceCallAnswer {
+    pub kind: lit::Answer,
+    pub call_id: String,
+    /// The WebRTC SDP answer.
+    pub sdp: String,
+}
+
+impl ::std::fmt::Debug for OrchestrationVoiceCallAnswer {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        f.debug_struct("OrchestrationVoiceCallAnswer")
+            .field("kind", &self.kind)
+            .field("call_id", &self.call_id)
+            .field("sdp", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OrchestrationVoiceCallEndReason {
+    /// The owner hung up.
+    #[serde(rename = "stopped")]
+    Stopped,
+    /// Codex closed the call.
+    #[serde(rename = "closed")]
+    Closed,
+    /// Codex reported an error on the call.
+    #[serde(rename = "failed")]
+    Failed,
+    /// The thread's Codex session went away.
+    #[serde(rename = "lost")]
+    Lost,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationVoiceCallEnded {
+    pub kind: lit::Ended,
+    pub call_id: String,
+    pub reason: OrchestrationVoiceCallEndReason,
+}
+
+tagged_union! {
+    OrchestrationVoiceCallEvent, "kind",
+    variants { Answer(OrchestrationVoiceCallAnswer), Ended(OrchestrationVoiceCallEnded) },
+    dispatch {
+        "answer" => [Answer(OrchestrationVoiceCallAnswer)],
+        "ended" => [Ended(OrchestrationVoiceCallEnded)],
+    },
+    fallback []
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OrchestrationVoiceCallErrorReason {
+    #[serde(rename = "unsupported")]
+    Unsupported,
+    #[serde(rename = "thread-not-found")]
+    ThreadNotFound,
+    #[serde(rename = "busy")]
+    Busy,
+    #[serde(rename = "not-owner")]
+    NotOwner,
+    #[serde(rename = "timed-out")]
+    TimedOut,
+    #[serde(rename = "failed")]
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationVoiceCallError {
+    #[serde(rename = "_tag")]
+    pub tag: lit::OrchestrationVoiceCallError,
+    pub thread_id: String,
+    pub reason: OrchestrationVoiceCallErrorReason,
+    /// Safe to show. It never holds SDP or a provider's own text.
+    pub message: String,
+    /// The same request can succeed later without a change.
+    pub retryable: bool,
+}
+
+tagged_union! {
+    OrchestrationStartVoiceCallError, "_tag",
+    variants { OrchestrationVoiceCallError(OrchestrationVoiceCallError), EnvironmentAuthorizationError(EnvironmentAuthorizationError) },
+    dispatch {
+        "OrchestrationVoiceCallError" => [OrchestrationVoiceCallError(OrchestrationVoiceCallError)],
+        "EnvironmentAuthorizationError" => [EnvironmentAuthorizationError(EnvironmentAuthorizationError)],
+    },
+    fallback []
+}
+
 tagged_union! {
     OrchestrationStopWorkflowError, "_tag",
     variants { OrchestrationV2StopWorkflowError(OrchestrationV2StopWorkflowError), EnvironmentAuthorizationError(EnvironmentAuthorizationError) },
@@ -13399,6 +13588,47 @@ pub enum AgentPanelKind {
     Terminal,
     #[serde(rename = "addon")]
     Addon,
+    #[serde(rename = "devices")]
+    Devices,
+}
+
+/// The Mac that hosts the requesting thread, whichever Mac the desktop runs on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPanelTargetThreadHost {
+    pub kind: lit::ThreadHost,
+}
+
+/// The one Mac that Devices lists under exactly this node name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPanelTargetNode {
+    pub kind: lit::Node,
+    pub name: String,
+}
+
+tagged_union! {
+    AgentPanelTarget, "kind",
+    variants { ThreadHost(AgentPanelTargetThreadHost), Node(AgentPanelTargetNode) },
+    dispatch {
+        "thread_host" => [ThreadHost(AgentPanelTargetThreadHost)],
+        "node" => [Node(AgentPanelTargetNode)],
+    },
+    fallback []
+}
+
+/// How Devices stands in an `ok` answer. A failure is an answer that is not `ok`, with its `error`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AgentPanelDevicesStatus {
+    /// The panel opened; no Mac was asked for.
+    #[serde(rename = "opening")]
+    Opening,
+    /// The connection was accepted and has shown no frame yet.
+    #[serde(rename = "connecting")]
+    Connecting,
+    /// A frame of the Mac's screen is on display.
+    #[serde(rename = "live")]
+    Live,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -13467,6 +13697,9 @@ pub struct AgentPanelRequest {
         deserialize_with = "crate::support::optional_json::deserialize"
     )]
     pub addon_args: Option<Json>,
+    /// `devices` only: the Mac to connect to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<AgentPanelTarget>,
     pub focus_window: bool,
 }
 
@@ -13539,6 +13772,8 @@ pub struct AgentPanelResponse {
         deserialize_with = "crate::support::optional_json::deserialize"
     )]
     pub addon_result: Option<Json>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices_status: Option<AgentPanelDevicesStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -16112,6 +16347,8 @@ pub struct PullRequestDetail {
     pub auto_merge_method: Option<PullRequestDetailAutoMergeMethod>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_approvals_required: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_merge_queue: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_queue_removal: Option<PullRequestMergeQueueRemoval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -24753,6 +24990,20 @@ pub mod rpc {
             pub type Payload = OrchestrationV2SearchThreadsInput;
             pub type Success = OrchestrationV2SearchThreadsResult;
             pub type Error = OrchestrationSearchThreadsError;
+        }
+        /// `orchestration.startVoiceCall`
+        pub mod start_voice_call {
+            use crate::{support::*, *};
+            pub type Payload = OrchestrationStartVoiceCallInput;
+            pub type Item = OrchestrationVoiceCallEvent;
+            pub type Error = OrchestrationStartVoiceCallError;
+        }
+        /// `orchestration.stopVoiceCall`
+        pub mod stop_voice_call {
+            use crate::{support::*, *};
+            pub type Payload = OrchestrationStopVoiceCallInput;
+            pub type Success = ();
+            pub type Error = OrchestrationStartVoiceCallError;
         }
         /// `orchestration.stopWorkflow`
         pub mod stop_workflow {

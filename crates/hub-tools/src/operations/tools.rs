@@ -378,9 +378,58 @@ pub(crate) async fn verify_darwin_pin(
     Ok(verified)
 }
 
-/// Re-verifies a macOS core agent Tool pin at dispatch, failing closed on missing `AssetOrigin`,
+/// Validates a Linux core `orbit-agent` Tool pin against the target node's Linux architecture.
+///
+/// External release URLs without a conflicting manifest stay allowed; any Hub agent-asset pin or
+/// manifest platform must match [`Platform::for_node`] so an `x86_64` build is never delivered to
+/// an ARM64 node or vice versa.
+pub(crate) fn verify_linux_agent_pin(
+    node: &db::Node,
+    release: Option<&tdb::Release>,
+) -> crate::api::ApiResult<()> {
+    if node.platform != "linux" {
+        return Ok(());
+    }
+    let Some(expected) = Platform::for_node(node) else {
+        return Ok(());
+    };
+    let Some(release) = release else {
+        return Ok(());
+    };
+    let invalid = |message: String| {
+        crate::api::ApiError::new(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "tool.release_invalid",
+            message,
+        )
+    };
+    if let Some((_, pin_platform)) = orbit_hub_core::release_assets::own_pin_target(&release.url)
+        && pin_platform != expected
+    {
+        return Err(invalid(format!(
+            "Linux agent release.url targets {}, but node {} requires {}",
+            pin_platform.as_str(),
+            node.name,
+            expected.as_str(),
+        )));
+    }
+    if let Some(manifest) = release.manifest.as_deref()
+        && manifest.platform != expected.as_str()
+    {
+        return Err(invalid(format!(
+            "Linux agent release.manifest.platform is {}, but node {} requires {}",
+            manifest.platform,
+            node.name,
+            expected.as_str(),
+        )));
+    }
+    Ok(())
+}
+
+/// Re-verifies a core agent Tool pin at dispatch: on Linux enforces architecture compatibility
+/// for Hub agent-asset pins and manifests; on macOS fails closed on missing `AssetOrigin`,
 /// stored legacy/external pins, or missing/corrupt/unverified retained signed archives.
-async fn verify_darwin_dispatch(
+async fn verify_agent_dispatch(
     state: &AppState,
     tool: &Tool,
 ) -> Result<Option<VerifiedDarwinPin>, JobError> {
@@ -390,6 +439,11 @@ async fn verify_darwin_dispatch(
     let Some(node) = db::get_node(&tool.node).await.map_err(db_err)? else {
         return Ok(None);
     };
+    if node.platform == "linux" {
+        verify_linux_agent_pin(&node, tool.release.as_ref())
+            .map_err(|error| JobError::coded(error.code, error.message))?;
+        return Ok(None);
+    }
     if node.platform != "macos" {
         return Ok(None);
     }
@@ -448,7 +502,7 @@ pub async fn write_held(
         action::TOOL_UPDATE
     };
     let mut verified_darwin = None;
-    let res = match verify_darwin_dispatch(state, tool).await {
+    let res = match verify_agent_dispatch(state, tool).await {
         Ok(verified) => {
             verified_darwin = verified;
             match require_online(state, &tool.node).await {
@@ -970,7 +1024,7 @@ async fn send_converge(
     }
     let core = tools.iter().find(|t| t.is_core());
     let verified_darwin = match core {
-        Some(tool) => match verify_darwin_dispatch(state, tool).await {
+        Some(tool) => match verify_agent_dispatch(state, tool).await {
             Ok(verified) => verified,
             Err(e) => {
                 tdb::set_failed(tool.id, verb_of(tool), error_code(&e), Utc::now())
@@ -1268,6 +1322,7 @@ mod tests {
             seal_key: String::new(),
             ai_router_direct_ready: false,
             hub_public_key: None,
+            hub_url: None,
         }
     }
 
@@ -1426,6 +1481,8 @@ mod tests {
             status: "installed".into(),
             installed_version: Some("v1".into()),
             previous_version: None,
+            managed: true,
+            observation: None,
             installed_at: None,
             delivery_attempts: 0,
             available_version: None,

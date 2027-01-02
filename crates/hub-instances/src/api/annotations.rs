@@ -559,7 +559,7 @@ mod tests {
                 "surface",
             ),
             (
-                json!({"origin": "https://app.test", "surface": "commander_browser"}),
+                json!({"origin": "https://app.test", "surface": "unknown_browser"}),
                 "surface",
             ),
             (

@@ -33,7 +33,7 @@ use conn_contract::ChatAttachment;
 
 use super::{ChatEvent, ChatView, icons};
 use crate::a11y::ConnA11yExt as _;
-use crate::panels::chrome::ConnTooltipExt as _;
+use crate::panels::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
 use crate::sidebar::thread_menu::{
     MENU_DISABLED_OPACITY, MENU_FONT_PX, MENU_LINE_PX, MENU_ROW_HEIGHT_PX, MENU_ROW_RADIUS_PX,
     MenuHighlight, menu_surface,
@@ -58,10 +58,10 @@ const MAX_PEEK_CARDS: usize = 2;
 /// rounded top corners, so the tray's sides carry on down behind them.
 const TUCK_PX: f32 = 16.0;
 /// How far the tray's left and right edges sit inside the composer's. Clear of the composer's
-/// 16px corner curve, so the tucked part never shows past it.
+/// corner curve, so the tucked part never shows past it.
 pub(super) const TRAY_INSET_PX: f32 = 20.0;
 /// Corner radius of the tray: the composer's.
-const TRAY_RADIUS_PX: f32 = 16.0;
+const TRAY_RADIUS_PX: f32 = super::composer::COMPOSER_RADIUS_PX;
 /// How far from the composer's fill toward the border colour the light tray's fill sits.
 const LIGHT_FILL_MIX: f32 = 0.75;
 /// How much of the composer's fill the dark tray keeps. The rest is the page background, so the
@@ -111,6 +111,11 @@ pub(super) const fn rows_max_height_px() -> f32 {
 
 /// The closed tray's height: its top border, one row, and the tucked part with its bottom border.
 const CLOSED_TRAY_HEIGHT_PX: f32 = LINE_PX + ROW_HEIGHT_PX + TUCK_PX;
+
+/// The closed pile's height for `items` messages, its tucked part included.
+fn closed_pile_px(items: usize) -> f32 {
+    PEEK_PX * peek_cards(items) as f32 + CLOSED_TRAY_HEIGHT_PX
+}
 
 /// How many cards peek out behind the first in line, for `items` queued and sending messages.
 #[must_use]
@@ -543,7 +548,10 @@ pub(super) fn button_hover_fill(tokens: &Tokens) -> conn_theme::Rgba {
 /// The tray's surface colours: the fill, and the border it shares with the composer.
 #[must_use]
 pub(super) fn tray_surface_colors(tokens: &Tokens) -> (Hsla, Hsla) {
-    (hsla(tray_fill(tokens)), hsla(tokens.shell_inner_border))
+    (
+        hsla(tray_fill(tokens)),
+        conn_ui::chrome::bar_control_border(tokens),
+    )
 }
 
 impl ChatView {
@@ -786,6 +794,14 @@ impl ChatView {
         }
     }
 
+    /// What the closed pile takes above the composer.
+    pub(super) fn queue_closed_px(&self) -> f32 {
+        match self.cache.queued_runs().count() + self.pending_sends.len() {
+            0 => 0.0,
+            items => closed_pile_px(items) - TUCK_PX,
+        }
+    }
+
     /// The pointer entered or left the tray (`tray`) or the pile's closed footprint.
     ///
     /// GPUI reports every element as not hovered while a drag is active, so a row drag would fold
@@ -966,9 +982,8 @@ impl ChatView {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.queue_menu_key(event, window, cx);
             }))
-            .on_mouse_down_out(
-                cx.listener(|this, _, window, cx| this.close_queue_menu(window, cx)),
-            );
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_queue_menu(window, cx)))
+            .dismissed_by_press_on_sheet(|_, _| {});
         for (row_index, (action, enabled)) in actions.into_iter().enumerate() {
             let highlighted = enabled && cursor == Some(row_index);
             let row = div()
@@ -1156,7 +1171,8 @@ impl ChatView {
             .relative()
             .w_full()
             // The pile keeps its closed height, open or not, so the composer never moves.
-            .h(px(PEEK_PX * peek_cards(items) as f32 + CLOSED_TRAY_HEIGHT_PX))
+            .h(px(closed_pile_px(items)))
+            .flex_none()
             // Runs behind the composer card, which paints over the tucked part.
             .mb(px(-TUCK_PX))
             .child(hover_target("chat-queue-pile-hover", TRAY_INSET_PX, TUCK_PX, cx.listener(

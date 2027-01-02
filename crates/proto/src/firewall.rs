@@ -11,8 +11,10 @@ pub mod audit;
 pub mod confirm;
 pub mod exposure;
 mod snapshot;
+pub mod switch;
+pub mod ufw;
 
-pub use snapshot::{Applied, Apply, Digest, PARAM as SNAPSHOT_PARAM, Snapshot};
+pub use snapshot::{Applied, Apply, Digest, PARAM as SNAPSHOT_PARAM, Retire, Snapshot};
 
 /// Whether Orbit enforces default-drop host policy or coexists alongside an external active firewall.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -53,6 +55,38 @@ pub struct Report {
     /// exposure says. None from an agent that does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_ports: Option<BTreeSet<u16>>,
+    /// The mode of the last confirmed table, whatever a pending one gives. None before there is one, and from an agent
+    /// without [`crate::FIREWALL_UFW_RETIRE_CAPABILITY`], which reports no [`Self::retirement`] either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PolicyMode>,
+    /// The access of the last confirmed table, whatever a pending one gives. None from an agent without
+    /// [`crate::FIREWALL_ACCESS_CAPABILITY`], which reports none of the members below either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<exposure::Access>,
+    /// The last switch of the access that the node began. None before the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<switch::Progress>,
+    /// The last retirement of `ufw` that the node began. None before the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retirement: Option<switch::Retirement>,
+    /// Where the node stands with a table that differs from its last confirmed one, as [`FirewallState::unconfirmed`]. One that was put back
+    /// leaves the node at rest, so nothing else here tells of it. None also from an agent that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed: Option<Unconfirmed>,
+    /// A changed table is on record that is neither kept nor put back yet, also one that a crash left behind.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
+    /// Another change of the firewall had its turn while this was read, so it may be out of date already and proves nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub busy: bool,
+}
+
+impl Report {
+    /// Whether the node read all of this at rest, between two changes of its firewall.
+    #[must_use]
+    pub const fn is_stable(&self) -> bool {
+        !self.busy && !self.pending
+    }
 }
 
 /// Allow or deny.
@@ -250,7 +284,8 @@ impl TransportPorts {
 pub struct FirewallState {
     /// The persisted mode used to render the Orbit table.
     pub mode: PolicyMode,
-    /// The mode indicated by the external firewall probe, when the probe succeeded.
+    /// The mode indicated by the external firewall probe, when the probe succeeded. While the node retires `ufw` it is the
+    /// confirmed one: `ufw` is off on purpose then, and no reason to change the mode.
     pub detected_mode: Option<PolicyMode>,
     /// Hub transport ports persisted by the agent, when it has received configuration.
     pub transport_ports: Option<TransportPorts>,
@@ -284,6 +319,15 @@ pub struct FirewallState {
     /// An enforcing node whose agent reports none counts as without it: that agent is from before the unit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<BootUnit>,
+    /// The access of the last confirmed table, as [`Report::access`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<exposure::Access>,
+    /// The last switch of the access that the node began, as [`Report::switch`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<switch::Progress>,
+    /// The last retirement of `ufw` that the node began, as [`Report::retirement`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retirement: Option<switch::Retirement>,
 }
 
 /// The systemd unit that loads the confirmed table before the node's network starts.
@@ -428,6 +472,136 @@ mod tests {
         let newer: BootUnit =
             serde_json::from_value(serde_json::json!({"state": "later"})).unwrap();
         assert_eq!(newer.state, BootUnitState::Unknown);
+    }
+
+    #[test]
+    fn a_report_of_an_earlier_agent_says_nothing_about_access_and_a_new_one_round_trips() {
+        use exposure::Access;
+        use switch::{Failure, Phase, Progress};
+
+        let digest = "ab".repeat(32);
+        let listed = serde_json::json!({
+            "table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": [],
+            "applied": {"revision": 4, "digest": digest}
+        });
+        let state = serde_json::json!({
+            "mode": "enforce", "detected_mode": "enforce", "transport_ports": null, "in_sync": true
+        });
+        let earlier: Report = serde_json::from_value(listed.clone()).unwrap();
+        assert_eq!((earlier.access, &earlier.switch), (None, &None));
+        assert!(earlier.is_stable() && earlier.unconfirmed.is_none());
+        // Nothing of it is sent when there is nothing to say, so an earlier Hub reads the same.
+        assert_eq!(serde_json::to_value(&earlier).unwrap(), listed);
+        let earlier_state: FirewallState = serde_json::from_value(state.clone()).unwrap();
+        assert_eq!((earlier_state.access, &earlier_state.switch), (None, &None));
+
+        let progress = Progress {
+            order: "firewall-switch-1".into(),
+            candidate: Applied {
+                revision: 5,
+                digest: digest.parse().unwrap(),
+            },
+            access: Access::Strict,
+            phase: Phase::Reverted,
+            failure: Some(Failure {
+                code: "firewall.unconfirmed".into(),
+                reason: "no answer".into(),
+            }),
+        };
+        let encoded = serde_json::json!({
+            "order": "firewall-switch-1", "candidate": {"revision": 5, "digest": digest},
+            "access": "strict", "phase": "reverted",
+            "failure": {"code": "firewall.unconfirmed", "reason": "no answer"}
+        });
+        let report = Report {
+            access: Some(Access::Legacy),
+            switch: Some(progress.clone()),
+            unconfirmed: Some(Unconfirmed::Reverted),
+            pending: true,
+            busy: true,
+            ..earlier
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["access"], "legacy");
+        assert_eq!(value["switch"], encoded);
+        assert_eq!(value["unconfirmed"], "reverted");
+        assert!(value["pending"] == true && value["busy"] == true);
+        assert_eq!(serde_json::from_value::<Report>(value).unwrap(), report);
+        assert!(!report.is_stable());
+        let told = FirewallState {
+            access: Some(Access::Legacy),
+            switch: Some(progress),
+            ..earlier_state
+        };
+        let value = serde_json::to_value(&told).unwrap();
+        assert_eq!(value["switch"], encoded);
+        assert_eq!(
+            serde_json::from_value::<FirewallState>(value).unwrap(),
+            told
+        );
+        assert!(!told.needs_reconcile());
+        // What only a later agent knows keeps the rest of the report.
+        let phase: Phase = serde_json::from_value("later".into()).unwrap();
+        assert_eq!(phase, Phase::Unknown);
+    }
+
+    #[test]
+    fn a_report_names_the_mode_and_the_retirement_only_when_the_agent_knows_them() {
+        use switch::{Failure, Phase, Retirement};
+
+        let digest = "ab".repeat(32);
+        let listed = serde_json::json!({
+            "table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": []
+        });
+        let state = serde_json::json!({
+            "mode": "coexist", "detected_mode": "coexist", "transport_ports": null, "in_sync": true
+        });
+        let earlier: Report = serde_json::from_value(listed.clone()).unwrap();
+        assert_eq!((earlier.mode, &earlier.retirement), (None, &None));
+        assert_eq!(serde_json::to_value(&earlier).unwrap(), listed);
+        let earlier_state: FirewallState = serde_json::from_value(state.clone()).unwrap();
+        assert_eq!(earlier_state.retirement, None);
+        assert_eq!(serde_json::to_value(&earlier_state).unwrap(), state);
+
+        let retirement = Retirement {
+            order: "ufw-retire-1".into(),
+            candidate: Applied {
+                revision: 5,
+                digest: digest.parse().unwrap(),
+            },
+            phase: Phase::Pending,
+            failure: Some(Failure {
+                code: "firewall.ufw_restore_failed".into(),
+                reason: "synthetic".into(),
+            }),
+        };
+        let encoded = serde_json::json!({
+            "order": "ufw-retire-1", "candidate": {"revision": 5, "digest": digest}, "phase": "pending",
+            "failure": {"code": "firewall.ufw_restore_failed", "reason": "synthetic"}
+        });
+        let report = Report {
+            mode: Some(PolicyMode::Coexist),
+            retirement: Some(retirement.clone()),
+            pending: true,
+            ..earlier
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            (&value["mode"], &value["retirement"]),
+            (&"coexist".into(), &encoded)
+        );
+        assert_eq!(serde_json::from_value::<Report>(value).unwrap(), report);
+        assert!(!report.is_stable());
+        let told = FirewallState {
+            retirement: Some(retirement),
+            ..earlier_state
+        };
+        let value = serde_json::to_value(&told).unwrap();
+        assert_eq!(value["retirement"], encoded);
+        assert_eq!(
+            serde_json::from_value::<FirewallState>(value).unwrap(),
+            told
+        );
     }
 
     #[test]

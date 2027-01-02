@@ -26,6 +26,7 @@
       "    G->>D: Read the record<br/>tools · processes",
       "    %%> What it does:",
       "    %%> - reads the Tool (`404 not_found`) and the IDs of the Processes that run it",
+      "    %%> - also reads a package that was only observed (`managed: false`). `tool:pin`, `tool:update` and `tool:remove` refuse it with `404 not_found` until it is installed or adopted.",
       "    %%> Not included:",
       "    %%> - no node contact, no Operation, no NATS order",
       "    G-->>C: 200 Tool<br/>Tool fields · processes",

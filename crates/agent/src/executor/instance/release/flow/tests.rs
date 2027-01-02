@@ -1243,3 +1243,39 @@ fn recovery_treats_an_inventory_naming_the_candidate_as_verified() {
         }
     );
 }
+
+/// The Hub opens the ports of the release that it is about to bring back before it asks for that, so both retained ones are told.
+#[test]
+fn a_worker_readback_names_the_services_of_both_releases() {
+    use orbit_proto::production::{ExposedService, ExposedServiceKind};
+
+    let service = |port| ExposedService {
+        kind: ExposedServiceKind::Ssr,
+        unit_name: "orbit-process-1-ssr.service".into(),
+        listen_ip: [192, 168, 6, 10].into(),
+        host_port: port,
+        container_port: 13_714,
+        web_peer_ip: Some([192, 168, 6, 12].into()),
+    };
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    let mut old = m.records["c1"].clone();
+    old.exposed_services = vec![service(20_002)];
+    m.records.insert("c0".into(), old);
+    m.inventory.old = Some("c0".into());
+    let live = m.records.get_mut("c1").unwrap();
+    live.exposed_services = vec![service(20_003)];
+    let out = worker_readback(&mut m).unwrap();
+    assert_eq!((&out["live"], &out["old"]), (&json!("c1"), &json!("c0")));
+    assert_eq!(out["exposed_services"], json!([service(20_003)]));
+    assert_eq!(out["old_exposed_services"], json!([service(20_002)]));
+
+    m.inventory.old = None;
+    assert_eq!(
+        worker_readback(&mut m).unwrap()["old_exposed_services"],
+        json!([])
+    );
+    m.link = Some("c9".into());
+    let changed = worker_readback(&mut m).unwrap_err();
+    assert_eq!(changed.code(), "deployment.selection_invalid");
+}

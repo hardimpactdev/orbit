@@ -594,7 +594,7 @@ final class FeedScrollUITests: XCTestCase {
     }
 
     private func choosePrompt(_ number: Int) {
-        app.buttons["thread.moreButton"].tap()
+        app.buttons["thread.titlePill"].tap()
         let outline = app.buttons["Thread outline"]
         XCTAssertTrue(outline.waitForExistence(timeout: 5), "outline row")
         outline.tap()

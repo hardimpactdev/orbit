@@ -21,6 +21,7 @@ use crate::node_id::NodeId;
 pub const MIGRATION: &str = "2026_12_28_990000_node_ids";
 
 /// A column without a foreign key that names a node. `r` is its table in both expressions.
+#[derive(Clone, Copy)]
 struct Reference {
     table: &'static str,
     column: &'static str,
@@ -75,17 +76,50 @@ const DEPLOYED: &str = "(EXISTS (SELECT 1 FROM routes n WHERE n.id = r.route_id 
 const TASK_OPEN: &str = "EXISTS (SELECT 1 FROM tasks t WHERE t.id = r.task_id
     AND t.status NOT IN ('completed', 'failed', 'cancelled'))";
 const TASK_MADE: Option<&str> = Some("(SELECT t.created_at FROM tasks t WHERE t.id = r.task_id)");
+const PROJECT_MADE: Option<&str> =
+    Some("(SELECT p.created_at FROM projects p WHERE p.id = r.project_id)");
+/// Imported private DNS answers were written together by `vpn:import` (`replace_imported`).
+/// A node that already held its name then, and neither gave up nor took it since, is today's node.
+const VPN_IMPORTED: &str = "EXISTS (
+    SELECT 1 FROM (
+        SELECT created_at FROM activities
+        WHERE command = 'vpn:import' AND status = 'succeeded'
+        ORDER BY julianday(created_at) DESC
+        LIMIT 1
+    ) a
+    WHERE julianday(i.created_at) <= julianday(a.created_at)
+      AND (i.vacated_jd IS NULL OR i.vacated_jd < julianday(a.created_at))
+)";
+/// An imported private DNS override left behind by a node whose removal succeeded: no live node or
+/// peer holds that name today, so `vpn_zone::build` already ignores it.
+macro_rules! removed_dns_requester {
+    () => {
+        "r.requester <> ''
+         AND NOT EXISTS (SELECT 1 FROM nodes n WHERE lower(n.name) = lower(r.requester))
+         AND NOT EXISTS (SELECT 1 FROM vpn_peers p WHERE lower(p.name) = lower(r.requester))
+         AND EXISTS (
+             SELECT 1 FROM operations o
+             WHERE o.kind = 'node.remove' AND o.status = 'succeeded'
+               AND lower(o.node) = lower(r.requester)
+         )"
+    };
+}
+const REMOVED_DNS_REQUESTER: &str = removed_dns_requester!();
 
 /// Every column without a foreign key that names a node, other than the activity log, which keeps the names it recorded.
 const REFERENCES: [Reference; 22] = [
     reference("operations", "node", OPEN, MADE),
     // The Hub's own node, which is never removed.
     reference("vpn", "hub_node", ALWAYS, None).proven("1"),
-    // An answer can also be for a VPN peer, which is no node yet.
+    // An answer can also be for a VPN peer, which is no node yet, or an orphan left by a removed node.
     reference(
         "private_dns_records",
         "requester",
-        "r.requester <> '' AND NOT EXISTS (SELECT 1 FROM vpn_peers p WHERE p.name = r.requester)",
+        concat!(
+            "r.requester <> '' AND NOT EXISTS (SELECT 1 FROM vpn_peers p WHERE p.name = r.requester) AND NOT (",
+            removed_dns_requester!(),
+            ")",
+        ),
         None,
     ),
     // A transfer moves it with its Instance.
@@ -124,7 +158,7 @@ const REFERENCES: [Reference; 22] = [
     )
     // The stack's node, which is checked itself and moves before this.
     .proven("EXISTS (SELECT 1 FROM analytics_stack s WHERE s.node IN (r.node, i.id))"),
-    reference("task_project_runners", "node", ALWAYS, None),
+    reference("task_project_runners", "node", ALWAYS, PROJECT_MADE),
     reference(
         "tasks",
         "runner_node",
@@ -224,7 +258,7 @@ impl Way {
     }
 
     /// `sql` of a table with its keys to `nodes` on the other column.
-    fn table(self, table: &str, sql: &str) -> String {
+    fn table(self, table: &str, sql: &str) -> Result<String> {
         let (from, to) = self.columns();
         let sql = ["nodes (", "nodes("]
             .into_iter()
@@ -235,9 +269,32 @@ impl Way {
                 )
             });
         match (table, self) {
-            ("nodes", Self::ToIds) => sql.replacen(FORMER_KEY, KEY, 1),
-            ("nodes", Self::ToNames) => sql.replacen(KEY, FORMER_KEY, 1),
-            _ => sql,
+            ("nodes", Self::ToIds) => replace_clause(
+                &sql,
+                &["name", "TEXT", "PRIMARY", "KEY"],
+                KEY,
+            )
+            .or_else(|| {
+                replace_clause(
+                    &sql,
+                    &["name", "TEXT", "NOT", "NULL", "PRIMARY", "KEY"],
+                    KEY,
+                )
+            })
+            .ok_or_else(|| {
+                laravel::Error::msg(
+                    "table nodes has no recognizable `name TEXT PRIMARY KEY` column definition",
+                )
+            }),
+            ("nodes", Self::ToNames) => {
+                if !sql.contains(KEY) {
+                    return Err(laravel::Error::msg(
+                        "table nodes has no recognizable `id TEXT NOT NULL PRIMARY KEY` column definition",
+                    ));
+                }
+                Ok(sql.replacen(KEY, FORMER_KEY, 1))
+            }
+            _ => Ok(sql),
         }
     }
 
@@ -256,6 +313,60 @@ impl Way {
             sql.to_owned()
         }
     }
+}
+
+/// Replaces the first whitespace-separated token sequence matching `tokens` (ASCII
+/// case-insensitive) followed by `,` with `replacement`.
+fn replace_clause(sql: &str, tokens: &[&str], replacement: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphanumeric() && bytes[i] != b'_' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut cursor = i;
+        let mut matched = true;
+        for (idx, expected) in tokens.iter().enumerate() {
+            if idx > 0 {
+                let ws_start = cursor;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                if cursor == ws_start {
+                    matched = false;
+                    break;
+                }
+            }
+            let tok_start = cursor;
+            while cursor < bytes.len()
+                && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_')
+            {
+                cursor += 1;
+            }
+            if !sql[tok_start..cursor].eq_ignore_ascii_case(expected) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor < bytes.len() && bytes[cursor] == b',' {
+                let mut out = String::with_capacity(sql.len() + replacement.len());
+                out.push_str(&sql[..start]);
+                out.push_str(replacement);
+                out.push_str(&sql[cursor + 1..]);
+                return Some(out);
+            }
+        }
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+    }
+    None
 }
 
 fn quoted(name: &str) -> String {
@@ -351,15 +462,33 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> Result<()> {
             .await?;
     }
     mark_reused(tx).await?;
+    let has_activities = has_table(tx, "activities").await?;
     let mut references = Vec::new();
-    for reference in &REFERENCES {
+    for &reference in &REFERENCES {
         if has_table(tx, reference.table).await? {
+            let reference = if reference.table == "private_dns_records" && has_activities {
+                reference.proven(VPN_IMPORTED)
+            } else {
+                reference
+            };
             references.push(reference);
         }
     }
     // Every check reads the names, before the first of them moves.
     for reference in &references {
         check(tx, reference).await?;
+    }
+    if has_table(tx, "private_dns_records").await? {
+        // Drop dead overrides leaked by pre-`node_ids` node removals so they cannot attach
+        // to a future node or peer that takes the removed node's name.
+        run(
+            tx,
+            format!(
+                "DELETE FROM private_dns_records
+                 WHERE rowid IN (SELECT r.rowid FROM private_dns_records r WHERE {REMOVED_DNS_REQUESTER})"
+            ),
+        )
+        .await?;
     }
     for reference in &references {
         let Reference { table, column, .. } = reference;
@@ -801,7 +930,7 @@ async fn remake(tx: &mut Transaction<'_>, way: Way, table: &str, columns: &[Stri
     };
     run(
         tx,
-        format!("CREATE TABLE {made} {}", way.table(table, body)),
+        format!("CREATE TABLE {made} {}", way.table(table, body)?),
     )
     .await?;
     run(
@@ -869,4 +998,37 @@ pub async fn undo(tx: &mut Transaction<'_>) -> Result<()> {
         .statement()
         .await?;
     run(tx, "DROP TABLE identities").await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nodes_table_ddl_rewrite_handles_whitespace_and_errors_on_unknown_pk() {
+        for ddl in [
+            "(name TEXT PRIMARY KEY, host TEXT NOT NULL)",
+            "(
+    name       TEXT PRIMARY KEY,
+    host       TEXT NOT NULL
+)",
+            "(
+    name   TEXT   NOT   NULL   PRIMARY   KEY ,
+    host TEXT NOT NULL
+)",
+            "(name text primary key, host text not null)",
+        ] {
+            let to_ids = Way::ToIds.table("nodes", ddl).unwrap();
+            assert!(to_ids.contains(KEY), "expected KEY in: {to_ids}");
+            let back = Way::ToNames.table("nodes", &to_ids).unwrap();
+            assert!(back.contains(FORMER_KEY), "expected FORMER_KEY in: {back}");
+        }
+
+        assert!(Way::ToIds.table("nodes", "(host TEXT NOT NULL)").is_err());
+        assert!(
+            Way::ToNames
+                .table("nodes", "(name TEXT PRIMARY KEY, host TEXT)")
+                .is_err()
+        );
+    }
 }

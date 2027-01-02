@@ -1129,6 +1129,7 @@ fn checkout(
     branch: &str,
     start: Option<&Start>,
     fresh: bool,
+    build_commit: Option<&str>,
 ) -> Result<String, String> {
     let system = orbit_git::NodeSystem::new();
     let at = git_at(project, name)?;
@@ -1162,6 +1163,12 @@ fn checkout(
                 .and_then(|input| input.starting_at(&head))
                 .map_err(git_error)?
         }
+    };
+    // The bundle must still match the fetched branch tip. A native build then
+    // checks out the selected ancestor, even when main advanced during deploy.
+    let order = match build_commit {
+        Some(sha) => order.resetting_to(sha).map_err(git_error)?,
+        None => order,
     };
     let done = orbit_git::checkout(&system, &order).map_err(git_error)?;
     match (done.branch.as_deref(), done.head) {

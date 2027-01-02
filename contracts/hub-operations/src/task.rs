@@ -139,6 +139,8 @@ pub enum TaskAction {
     MoveToTodo,
     /// Start or retry the task. First start rechecks the current todo contract independently of brief verdicts.
     Start,
+    /// Take the next step of a manual task paused at a gate with task:step (including while asleep to queue its wake).
+    Step,
     /// Complete reviewed work.
     Complete,
     /// Cancel the task.
@@ -178,11 +180,13 @@ pub struct DeliveryStages {
     /// `blocked`. With none recorded, the current revision of an open pull request is `active` while a reviewer works on
     /// this commit and `pending` until then; any other revision is `not_applicable`.
     pub review: DeliveryStage,
-    /// The commit's checks: a red GitHub check recorded on the current head is `failed`; otherwise the latest check
-    /// the Hub ran on the delivered commit (`passed`, `failed`, or `pending` while unverified). With none recorded, the
-    /// current revision of an open pull request is `pending` and any other is `not_applicable`.
+    /// The commit's checks: a red GitHub check recorded on the current head is `failed`, and `passed` once a rerun
+    /// turned every selected check of that head green, unless GitHub evicted the head from the merge queue for red CI;
+    /// otherwise the latest check the Hub ran on the delivered commit (`passed`, `failed`, `pending` while
+    /// unverified, or `not_applicable` with the warning in `detail` when no Project check was configured). With none recorded, the current revision of an open pull request is `pending` and any other is
+    /// `not_applicable`.
     pub checks: DeliveryStage,
-    /// The interactive task's live private preview, `active` with its `url`; otherwise `not_applicable`.
+    /// The manual task's live private preview, `active` with its `url`; otherwise `not_applicable`.
     pub preview: DeliveryStage,
     /// The pull request: `active` while open, `passed` once merged, `failed` when closed unmerged or the task was
     /// cancelled, and `superseded` for an earlier revision.

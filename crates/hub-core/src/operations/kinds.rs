@@ -106,6 +106,8 @@ pub mod databases {
     pub const DESTROY: &str = "database.destroy";
     pub const USER_CREATE: &str = "database_user.create";
     pub const SERVER_DESTROY: &str = "database_server.destroy";
+    /// `database:server:restart`: a person restarts a server. Orbit starts none by itself.
+    pub const SERVER_RESTART: &str = "database_server.restart";
     /// `database:server:transfer`: moves a server and its data volume to another database node. It holds the server
     /// and every Instance attached to it (its input's `server_id` and `instance_ids`) while it runs.
     pub const SERVER_TRANSFER: &str = "database_server.transfer";
@@ -120,6 +122,7 @@ pub mod databases {
     pub const SERVER_FENCED: &[&str] = &[
         SERVER_CREATE,
         SERVER_DESTROY,
+        SERVER_RESTART,
         SERVER_TRANSFER,
         CREATE,
         REGISTER,
@@ -151,7 +154,15 @@ pub mod routes {
     /// The Route kinds that hold the Instances named by their input's `instance_id` and `previous_instance_id` while they
     /// run: a deploy, rollback or another Instance change waits for them or is refused, as each Route change rewrites the
     /// Instance's domain, `APP_URL`, `.env` and dev-server units, and converges its node's Caddy.
-    pub const HOLDING_KINDS: [&str; 5] = [CREATE, UPDATE, TARGET_SET, DESTROY, CACHE_TOKEN_ROTATE];
+    pub const HOLDING_KINDS: [&str; 7] = [
+        CREATE,
+        UPDATE,
+        TARGET_SET,
+        DESTROY,
+        CACHE_TOKEN_ROTATE,
+        CERTIFICATE_SET,
+        CERTIFICATE_RENEW,
+    ];
 
     pub const CREATE: &str = "route.create";
     pub const DESTROY: &str = "route.destroy";
@@ -160,6 +171,9 @@ pub mod routes {
     pub const UPDATE: &str = "route.update";
     pub const CACHE_PURGE: &str = "route.cache_purge";
     pub const CACHE_TOKEN_ROTATE: &str = "route.cache_token_rotate";
+    pub const CERTIFICATE_SET: &str = "route.certificate_set";
+    /// The Hub starts it on its own: a certificate is due, or another node answers for its Route.
+    pub const CERTIFICATE_RENEW: &str = "route.certificate_renew";
 }
 pub mod schedules {
     use orbit_proto::action;
@@ -318,4 +332,9 @@ pub mod firewall {
     pub const ALLOW: &str = "firewall.allow";
     pub const DENY: &str = "firewall.deny";
     pub const REMOVE: &str = "firewall.remove";
+    /// A switch of the node's access. Its input names the `access` asked for.
+    pub const ACCESS: &str = "firewall.access";
+    /// Orbit's own table decides on a shared host in place of `ufw`. Its input has the digest of the rules that are accepted to
+    /// stop applying.
+    pub const UFW_RETIRE: &str = "firewall.ufw_retire";
 }

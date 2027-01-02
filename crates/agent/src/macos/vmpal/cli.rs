@@ -9,6 +9,41 @@ pub(crate) const VMPAL_CLI: &str =
 
 use std::time::Duration;
 
+/// A host that a test plays. It runs one VM operation at a time of its own, as each Mac does: the tests of one process are
+/// different Macs, and none waits for the VMs of another.
+#[cfg(test)]
+pub(crate) struct StandIn {
+    /// What it has for [`VMPAL_CLI`].
+    cli: String,
+    pub(super) operations: std::sync::Mutex<()>,
+}
+
+#[cfg(test)]
+impl StandIn {
+    /// It stays until the process ends, like the lock of a real host.
+    pub(crate) fn new(cli: String) -> &'static Self {
+        Box::leak(Box::new(Self {
+            cli,
+            operations: std::sync::Mutex::new(()),
+        }))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The host that this thread's VM operations are for, in place of this one.
+    pub(crate) static STAND_IN: std::cell::Cell<Option<&'static StandIn>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn vmpal_cli() -> String {
+    #[cfg(test)]
+    if let Some(host) = STAND_IN.get() {
+        return host.cli.clone();
+    }
+    VMPAL_CLI.into()
+}
+
 /// The guest port Conn Server listens on; the host forwards one of its own ports to it.
 pub(crate) const GUEST_CONN_PORT: u16 = 3773;
 
@@ -228,7 +263,7 @@ pub(crate) fn argv(run_as: Option<u32>, command: &VmpalCommand) -> Vec<String> {
             .map(str::to_owned),
         );
     }
-    argv.push(VMPAL_CLI.into());
+    argv.push(vmpal_cli());
     argv.push("--cli".into());
     argv.extend(command.args());
     argv

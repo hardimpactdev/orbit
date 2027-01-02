@@ -9,7 +9,7 @@ use orbit_proto::{
     rpc::DependencyScan,
 };
 
-use super::{Context, WORKSPACE, container_name, project_of, release};
+use super::{Context, WORKSPACE, container_name, git_at, mirror, project_of, release};
 
 pub(in crate::executor) fn scan(ctx: &Context, call: DependencyScan) -> Result<Inventory, String> {
     let (project, name) = if call.production {
@@ -32,24 +32,45 @@ pub(in crate::executor) fn scan(ctx: &Context, call: DependencyScan) -> Result<I
     {
         return Err("instance.workspace_unavailable: the Instance workspace is missing".into());
     }
-    orbit_agent::dependencies::scan(|file| {
-        let path = format!("{WORKSPACE}/{}", file.name());
-        let path = FilePath::new(&project, &name, &path).map_err(|error| error.to_string())?;
+    // A file that is missing, too large or unreadable tells nothing.
+    let text = |path: &str| {
+        let path = format!("{WORKSPACE}/{path}");
+        let path = FilePath::new(&project, &name, &path).ok()?;
         let mut bytes = LockfileBuffer::default();
-        let result = client.get_file(path, &mut bytes, deadline);
-        if bytes.oversized {
-            return Err(format!(
-                "dependencies.lockfile_invalid: {} exceeds the lockfile size limit",
-                file.name()
-            ));
-        }
-        result.map(|found| found.map(|_| bytes.bytes)).map_err(|_| {
-            format!(
-                "dependencies.lockfile_unreadable: could not read {}",
-                file.name()
-            )
+        client.get_file(path, &mut bytes, deadline).ok()??;
+        Some(bytes.bytes)
+    };
+    if let Some(branch) = &call.branch {
+        let head = orbit_agent::dependencies::head(|path| text(&format!(".git/{path}")))
+            .ok_or("dependencies.checkout_unusable: the checkout does not tell its commit")?;
+        // The node's own mirror has every commit that came through Orbit, also while the Instance sleeps. The guest has the rest.
+        let mirror = mirror(&ctx.roles, call.instance_id);
+        let guest = git_at(&project, &name)?;
+        let repositories = [(mirror.as_str(), None), (WORKSPACE, Some(&guest))];
+        return orbit_agent::dependencies::committed(&repositories, head, branch, deadline);
+    }
+    let lockfiles = || {
+        orbit_agent::dependencies::scan(|file| {
+            let path = format!("{WORKSPACE}/{}", file.name());
+            let path = FilePath::new(&project, &name, &path).map_err(|error| error.to_string())?;
+            let mut bytes = LockfileBuffer::default();
+            let result = client.get_file(path, &mut bytes, deadline);
+            if bytes.oversized {
+                return Err(format!(
+                    "dependencies.lockfile_invalid: {} exceeds the lockfile size limit",
+                    file.name()
+                ));
+            }
+            result.map(|found| found.map(|_| bytes.bytes)).map_err(|_| {
+                format!(
+                    "dependencies.lockfile_unreadable: could not read {}",
+                    file.name()
+                )
+            })
         })
-    })
+    };
+    let release = call.production.then(|| name.clone());
+    orbit_agent::dependencies::observe(release, text, lockfiles)
 }
 
 #[derive(Default)]

@@ -1,13 +1,15 @@
 //! Keep the internet door's last policy across broker disconnects and agent restarts.
-//! Only the agent needs NATS credentials. The proxy has read-only access to the directory.
+//! Only the agent needs credentials for the Hub. The proxy has read-only access to the directory.
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use futures::StreamExt as _;
+use orbit_agent::{Notice, Uplink};
+use orbit_proto::ask;
 use orbit_proto::egress::{self, Snapshot};
 use tokio::sync::watch;
+use tokio_util::bytes::Bytes;
 
 /// Keep the policy in a root-owned directory separate from the volatile owner list.
 #[cfg(target_os = "linux")]
@@ -15,35 +17,39 @@ pub(crate) fn directory(user: &str) -> PathBuf {
     Path::new("/var/lib").join(user)
 }
 
+/// How long the Hub may take to answer.
+const ANSWER: Duration = Duration::from_secs(10);
+
 pub(crate) async fn follow(
-    client: async_nats::Client,
-    prefix: String,
-    node: String,
+    uplink: Uplink,
     connection: watch::Receiver<(u64, bool)>,
     directory: PathBuf,
 ) -> anyhow::Result<()> {
     let path = directory.join("egress.json");
-    let request = egress::request(&prefix, &node);
-    let subject = egress::updates(&prefix, &node);
     sessions(connection, || async {
         // Queue changes while fetching the authoritative snapshot. Drop the
         // subscription with the session, never the last successfully installed file.
-        let mut updates = client.subscribe(subject.clone()).await?;
-        client.flush().await?;
-        let reply = client.request(request.clone(), Default::default()).await?;
-        install(
-            &path,
-            &egress::assemble(&client, &request, reply.payload).await?,
-        )?;
-        while let Some(message) = updates.next().await {
-            install(
-                &path,
-                &egress::assemble(&client, &request, message.payload).await?,
-            )?;
+        let mut changes = uplink.changes(Notice::Egress, egress::updates).await?;
+        let mut head = None;
+        loop {
+            let head_now = match head {
+                Some(head) => head,
+                None => uplink.ask(ask::EGRESS, Bytes::new(), ANSWER).await?,
+            };
+            install(&path, &whole(&uplink, head_now).await?)?;
+            head = changes.next().await?;
         }
-        anyhow::bail!("egress subscription ended")
     })
     .await
+}
+
+/// The policy that begins with `head`, once all of its parts came.
+async fn whole(uplink: &Uplink, head: Bytes) -> std::io::Result<Bytes> {
+    let part = |part: Vec<u8>| async move {
+        let answer = uplink.ask(ask::EGRESS, part, ANSWER).await;
+        answer.map_err(std::io::Error::other)
+    };
+    egress::assemble_from(head, part).await
 }
 
 async fn sessions<F: Future<Output = anyhow::Result<()>>>(
@@ -72,21 +78,20 @@ async fn sessions<F: Future<Output = anyhow::Result<()>>>(
 #[cfg(target_os = "linux")]
 pub(crate) fn before_import(
     ctx: &crate::executor::Context,
-    nats: &crate::executor::Nats,
+    link: &crate::executor::Link,
     id: u64,
 ) -> Result<(), String> {
     let path = directory(&crate::executor::roles::egress::user(&ctx.roles)).join("egress.json");
-    let subject = egress::request(&ctx.subject_prefix, &ctx.node);
-    let result: anyhow::Result<()> = nats.runtime.block_on(async {
-        let reply = nats
-            .client
-            .request(
-                subject.clone(),
-                serde_json::to_vec(&egress::Request::Import)?.into(),
-            )
-            .await?;
-        let body = egress::assemble(&nats.client, &subject, reply.payload).await?;
-        require_member(&path, &body, id)
+    import(link, &path, id)
+}
+
+#[cfg(target_os = "linux")]
+fn import(link: &crate::executor::Link, path: &Path, id: u64) -> Result<(), String> {
+    let result: anyhow::Result<()> = link.runtime.block_on(async {
+        let import = serde_json::to_vec(&egress::Request::Import)?;
+        let head = link.uplink.ask(ask::EGRESS, import, ANSWER).await?;
+        let body = whole(&link.uplink, head).await?;
+        require_member(path, &body, id)
     });
     result.map_err(|error| format!("instance.host_unavailable: incoming egress policy: {error}"))
 }
@@ -168,6 +173,77 @@ mod tests {
             assert_eq!(saved.revision, expected);
             assert_eq!(saved.instances.contains_key(&7), expected == 5);
         }
+    }
+
+    /// The Hub's policy for the node, as it would send it in frames of 200 bytes.
+    #[cfg(target_os = "linux")]
+    fn answer(policy: &Snapshot, request: &[u8]) -> Vec<u8> {
+        let (head, parts) = policy.encode(200).unwrap();
+        if request.is_empty() {
+            return head.into();
+        }
+        match serde_json::from_slice(request).unwrap() {
+            egress::Request::Import => head.into(),
+            egress::Request::Part { revision, index } => {
+                assert_eq!(revision, policy.revision);
+                parts[index].clone().into()
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn policy(revision: u64, instance: u64) -> Snapshot {
+        let allow = (0..200)
+            .map(|name| format!("{:x}.example.org", name * 7_919_u64.pow(3) + revision))
+            .collect();
+        Snapshot {
+            revision,
+            origin: None,
+            instances: [(instance, egress::Instance { allow })].into(),
+        }
+    }
+
+    /// Over the message bus: a policy larger than one frame comes whole. The node reads it at the start, after a notice, and
+    /// after a connection whose notices it missed, and keeps the last one while it is away. An import brings its own.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn egress_over_the_bus_is_read_again_after_a_notice_and_after_a_missed_one() {
+        use crate::test_bus::{Line, eventually};
+        use std::sync::{Arc, Mutex};
+
+        let mut line = Line::start().await;
+        let current = Arc::new(Mutex::new(policy(1, 7)));
+        assert!(current.lock().unwrap().encode(200).unwrap().1.len() > 5);
+        let held = Arc::clone(&current);
+        let asked = move |request: &[u8]| Ok(answer(&held.lock().unwrap(), request));
+        line.answer(ask::EGRESS, asked).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("egress.json");
+        let saved = || Snapshot::decode(&std::fs::read(&path).ok()?).ok();
+        let follower = follow(line.uplink(), line.connection(), dir.path().to_owned());
+        let follower = tokio::spawn(follower);
+        eventually("the first policy", || saved() == Some(policy(1, 7))).await;
+
+        *current.lock().unwrap() = policy(2, 8);
+        line.notify(Notice::Egress).await;
+        eventually("the changed policy", || saved() == Some(policy(2, 8))).await;
+
+        line.cut().await;
+        *current.lock().unwrap() = policy(3, 9);
+        assert_eq!(saved(), Some(policy(2, 8)), "the last one stays in force");
+        line.mend().await;
+        eventually("the missed policy", || saved() == Some(policy(3, 9))).await;
+        follower.abort();
+
+        *current.lock().unwrap() = policy(4, 10);
+        let link = crate::executor::Link::new(line.uplink());
+        let imported = tokio::task::spawn_blocking(move || {
+            let missing = import(&link, &path, 11).unwrap_err();
+            assert!(missing.contains("missing Instance 11"), "{missing}");
+            import(&link, &path, 10).unwrap();
+            Snapshot::decode(&std::fs::read(path).unwrap()).unwrap()
+        });
+        assert_eq!(imported.await.unwrap(), policy(4, 10));
     }
 
     #[test]

@@ -130,7 +130,7 @@ fn failed() -> ActionError {
 enum Sender<'c> {
     /// This node's out-bucket.
     Nats {
-        nats: &'c crate::executor::Nats,
+        link: &'c crate::executor::Link,
         bucket: String,
     },
     /// The upload the Hub's artifact store expects.
@@ -142,7 +142,7 @@ impl<'c> Sender<'c> {
     fn of(ctx: &'c Context, carrier: Carrier) -> Option<Self> {
         Some(match carrier {
             Carrier::Nats => Self::Nats {
-                nats: ctx.nats.as_ref()?,
+                link: ctx.link.as_ref()?,
                 bucket: object::out_bucket(&ctx.subject_prefix, &ctx.node),
             },
             Carrier::Bulk => Self::Bulk(ctx.lane.as_ref()?),
@@ -156,9 +156,9 @@ impl<'c> Sender<'c> {
             failed()
         };
         match self {
-            Self::Nats { nats, bucket } => nats
+            Self::Nats { link, bucket } => link
                 .runtime
-                .block_on(Self::put(nats, bucket, name, bundle))
+                .block_on(Self::put(link, bucket, name, bundle))
                 .map_err(generic),
             Self::Bulk(lane) => lane
                 .upload(name, bundle, MAX_BUNDLE_BYTES, UPLOAD_TIMEOUT)
@@ -175,7 +175,7 @@ impl<'c> Sender<'c> {
     }
 
     async fn put(
-        nats: &crate::executor::Nats,
+        link: &crate::executor::Link,
         bucket: &str,
         name: &str,
         bundle: &Path,
@@ -183,7 +183,7 @@ impl<'c> Sender<'c> {
         let mut reader = tokio::fs::File::open(bundle)
             .await
             .map_err(|e| format!("open the bundle: {e}"))?;
-        let js = async_nats::jetstream::new(nats.client.clone());
+        let js = async_nats::jetstream::new(link.nats()?);
         tokio::time::timeout(
             UPLOAD_TIMEOUT,
             object::write(&js, bucket, name, &mut reader, MAX_BUNDLE_BYTES),
@@ -192,6 +192,68 @@ impl<'c> Sender<'c> {
         .map_err(|_| "the upload exceeded its deadline")?
         .map(drop)
     }
+}
+
+pub(in crate::executor) fn sync_head(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    use orbit_agent::task_sync::{self, unavailable};
+    use orbit_incus::{Local, LocalCommand};
+    use std::time::{Duration, Instant};
+
+    let order = task_sync::order(params)?;
+    let checkout = &order.checkout;
+    let project = project_of(&ctx.roles, checkout.instance_id)?;
+    let name = container_name(checkout.instance_id);
+    let mirror = super::mirror(&ctx.roles, checkout.instance_id);
+    let head = super::fetch(
+        &mirror,
+        &order.repository_url,
+        &checkout.branch,
+        true,
+        Some(&order.source_token),
+    )
+    .map_err(|_| unavailable())?;
+    if head.as_deref() != Some(order.published.as_str()) {
+        return Err(task_sync::drift());
+    }
+    let dir = tempfile::tempdir().map_err(|_| unavailable())?;
+    let path = dir.path().join("task.bundle");
+    let path = path.to_str().ok_or_else(unavailable)?;
+    let reference = format!("refs/heads/{}", checkout.branch);
+    let bundle = BundleInput::new(&mirror, &reference, path)
+        .and_then(|input| input.excluding(vec![order.starting_commit.as_str().to_owned()]))
+        .map_err(|_| unavailable())?;
+    bundle_ensure(&NodeSystem::new(), &bundle).map_err(|_| unavailable())?;
+    cancellation::checkpoint()?;
+    let guest = format!("/tmp/orbit-sync-{}.bundle", uuid::Uuid::new_v4());
+    if incus::push_node_file(
+        &project,
+        &name,
+        path,
+        &guest,
+        (AGENT_UID, AGENT_UID, "0600"),
+    )
+    .is_err()
+    {
+        let _ = incus::remove_file(&project, &name, &guest);
+        return Err(unavailable());
+    }
+    let argv = task_sync::linux_argv(&order, &guest);
+    let command = LocalCommand {
+        argv: &argv,
+        uid: AGENT_UID,
+        gid: AGENT_UID,
+        cwd: WORKSPACE,
+        stdin: None,
+        max_output: 16384,
+    };
+    let answer = Local::default().exec(
+        &project,
+        &name,
+        &command,
+        Instant::now() + Duration::from_secs(60),
+    );
+    incus::remove_file(&project, &name, &guest).map_err(|_| unavailable())?;
+    task_sync::result(answer.map_err(|_| unavailable())?.code)
 }
 
 pub(in crate::executor) fn fetch_merge_base(
@@ -239,14 +301,18 @@ pub(in crate::executor) fn fetch_merge_base(
     bundle_ensure(&system, &bundle).map_err(|_| failed())?;
     cancellation::checkpoint()?;
     let guest = format!("/tmp/orbit-merge-{}.bundle", uuid::Uuid::new_v4());
-    incus::push_node_file(
+    if incus::push_node_file(
         &project,
         &name,
         path,
         &guest,
         (AGENT_UID, AGENT_UID, "0600"),
     )
-    .map_err(|_| failed())?;
+    .is_err()
+    {
+        let _ = incus::remove_file(&project, &name, &guest);
+        return Err(failed());
+    }
     let tracking = format!("refs/remotes/origin/{}", order.base_branch);
     let fetched = FetchInput::bundle(WORKSPACE, &guest, &reference, &tracking, Some(at.clone()))
         .and_then(|input| orbit_git::fetch(&system, &input));

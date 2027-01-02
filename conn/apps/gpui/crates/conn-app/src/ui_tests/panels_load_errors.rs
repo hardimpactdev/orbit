@@ -30,7 +30,7 @@ pub(super) const BROWSER_VIEW: &str = "browser-load-error";
 pub(super) const BROWSER_RETRY: &str = "browser-load-error-retry";
 
 /// A page whose tools answer at once.
-struct AnsweringPage;
+pub(super) struct AnsweringPage;
 impl Cdp for AnsweringPage {
     fn send(&self, _: &str, _: serde_json::Value) -> CdpFuture {
         Box::pin(async { Ok(json!({ "result": { "value": "pong" } })) })
@@ -80,7 +80,7 @@ fn mount_api_panel(
     (window, app, host)
 }
 
-fn net_failure(url: &str, code: i32) -> LoadSignal {
+pub(super) fn net_failure(url: &str, code: i32) -> LoadSignal {
     LoadSignal::Failed {
         error: LoadError {
             url: url.to_owned(),
@@ -98,13 +98,13 @@ fn finished(url: &str, status: i32) -> LoadSignal {
     }
 }
 
-fn deliver(cx: &mut TestAppContext, host: &Entity<WebPanelHost>, signal: LoadSignal) {
+pub(super) fn deliver(cx: &mut TestAppContext, host: &Entity<WebPanelHost>, signal: LoadSignal) {
     cx.update(|cx| host.update(cx, |host, cx| host.load_report_for_test(signal, cx)));
     cx.run_until_parked();
 }
 
 /// A main-frame load that succeeds: a document starts and finishes with 200.
-fn load(cx: &mut TestAppContext, host: &Entity<WebPanelHost>, url: &str) {
+pub(super) fn load(cx: &mut TestAppContext, host: &Entity<WebPanelHost>, url: &str) {
     deliver(cx, host, LoadSignal::Started);
     deliver(cx, host, finished(url, 200));
 }

@@ -15,6 +15,7 @@ use gpui_kit::{
     canvas, div, px,
 };
 
+use super::card_face::CARD_BODY_RADIUS_PX;
 use super::color::{fade_ends, hsla, hsla_alpha};
 use super::composer_state::thread_draft_key;
 use super::markdown::{self, MarkdownOptions, ProseStyle};
@@ -23,10 +24,10 @@ use super::question_logic::{
     carry_displaced_into_prompt, clamp_context, every_question_answered, markdown_preview_text,
     question_primary, shortcut_option_index, split_recommended_label,
 };
-use super::request_stack::panel_colors;
-use super::{
-    BODY_FONT_PX, CHAT_CONTENT_MAX_WIDTH_PX, ChatView, UI_FONT_PX, UI_LINE_HEIGHT_PX, icons,
+use super::request_stack::{
+    ACTION_RADIUS_PX, HOVER_PAD_PX, REQUEST_PAD_X_PX, REQUEST_PAD_Y_PX, panel_colors,
 };
+use super::{BODY_FONT_PX, ChatView, THREAD_COLUMN_PX, UI_FONT_PX, UI_LINE_HEIGHT_PX, icons};
 use crate::a11y::ConnA11yExt as _;
 
 /// `scrollFade` of `ComposerBanner.Scroll`.
@@ -35,8 +36,6 @@ const FADE_PX: f32 = 24.0;
 const CONTEXT_FONT_PX: f32 = 14.0;
 const CONTEXT_LINE_PX: f32 = 20.0;
 const CONTEXT_MAX_LINES: usize = 3;
-/// The question text and the context sit 17px inside the panel body (`--composer-panel-content-padding`).
-const TEXT_INSET_PX: f32 = 17.0;
 /// Longest typed answer the "Your answer" row shows before it cuts the text.
 const TYPED_PREVIEW_CHARS: usize = 400;
 const SHOW_MORE: &str = "Show more";
@@ -74,7 +73,7 @@ impl QuestionPanelState {
             can_respond: true,
             context: None,
             scroll: ScrollHandle::new(),
-            content_width: CHAT_CONTENT_MAX_WIDTH_PX - 6.0 - 8.0,
+            content_width: THREAD_COLUMN_PX - 6.0,
             clamp: None,
             focus_claimed: None,
             displaced: DisplacedAnswers::default(),
@@ -101,7 +100,7 @@ fn kbd_badge(label: String, tokens: &conn_theme::Tokens) -> impl IntoElement {
         .child(label)
 }
 
-fn system_font(weight: FontWeight) -> Font {
+pub(super) fn system_font(weight: FontWeight) -> Font {
     Font {
         family: ".SystemUIFont".into(),
         features: FontFeatures::default(),
@@ -222,7 +221,7 @@ impl ChatView {
             .map(|(id, questions, _)| (id, questions))
     }
 
-    fn pending_question(&self) -> Option<(String, Vec<UserInputQuestion>, bool)> {
+    pub(super) fn pending_question(&self) -> Option<(String, Vec<UserInputQuestion>, bool)> {
         let id = self.pending_question_id.as_deref()?;
         self.cache.rows().iter().find_map(|row| match &row.entry {
             TimelineEntry::UserInputRequest {
@@ -295,9 +294,9 @@ impl ChatView {
         if !question.allow_custom_answer {
             return;
         }
-        let typed = self
-            .composer
-            .update(cx, |composer, cx| composer.take_answer_text(window, cx));
+        let typed = self.composer.update(cx, |composer, cx| {
+            composer.take_answer_text(entry_id, window, cx)
+        });
         let Some(thread_id) = self.thread_id.as_deref() else {
             return;
         };
@@ -342,9 +341,10 @@ impl ChatView {
         });
     }
 
-    /// The Next / Send pill: through the composer when it takes typed answers, so the typed text
-    /// (or the dictation in progress) becomes the answer, else straight from the card.
-    fn answer_question_from_panel(
+    /// The Next / Send button: through the composer when it takes typed answers, so the typed text
+    /// (or the dictation in progress) becomes the answer, else straight from the card. A queued
+    /// message being edited is not the answer and stays as it is.
+    pub(super) fn answer_question_from_panel(
         &mut self,
         entry_id: &str,
         via_composer: bool,
@@ -356,10 +356,10 @@ impl ChatView {
             return;
         }
         self.composer.update(cx, |composer, cx| {
-            if composer.question_panel_status(cx).voice_active {
+            if composer.question_panel_status(entry_id, cx).voice_active {
                 composer.finish_dictation_and_submit(window, cx);
             } else {
-                composer.submit(window, cx);
+                composer.submit_answer(entry_id, window, cx);
             }
         });
     }
@@ -397,7 +397,7 @@ impl ChatView {
         let muted = hsla(self.tokens.muted_foreground);
         let fg = hsla(self.tokens.foreground);
         let preview = markdown_preview_text(text);
-        let width = self.question_panel.content_width - 2.0 * TEXT_INSET_PX;
+        let width = self.question_panel.content_width - 2.0 * REQUEST_PAD_X_PX;
         let clamped = self.context_clamp(window, &preview, width);
 
         let whole = |this: &Self, with_less: bool, cx: &mut Context<'_, Self>| {
@@ -525,15 +525,18 @@ impl ChatView {
         let context_expanded = state.context_expanded;
 
         // Nothing in a choice-only question takes the keyboard, so the digit shortcuts work at
-        // once (Conn's disabled editor does not hold the focus either).
+        // once (Conn's disabled editor does not hold the focus either). A queued message being
+        // edited keeps it until the edit ends.
+        let editing_queued = self.composer.read(cx).is_editing_queued();
         if !question.allow_custom_answer
+            && !editing_queued
             && self.question_panel.focus_claimed.as_ref() != Some(&(entry_id.clone(), index))
         {
             window.focus(&self.question_panel.focus, cx);
             self.question_panel.focus_claimed = Some((entry_id.clone(), index));
         }
 
-        let status = self.composer.read(cx).question_panel_status(cx);
+        let status = self.composer.read(cx).question_panel_status(&entry_id, cx);
         let typed_active = question.allow_custom_answer && !status.typed.trim().is_empty();
         let answered = typed_active || question.resolve_answer(draft.as_ref()).is_some();
         let primary = question_primary(PrimaryInput {
@@ -570,7 +573,7 @@ impl ChatView {
             .flex_col()
             .gap(px(2.0))
             .mt(px(4.0))
-            .mx(px(TEXT_INSET_PX - 6.0));
+            .mx(px(REQUEST_PAD_X_PX - HOVER_PAD_PX));
         for (opt_idx, option) in question.options.iter().enumerate() {
             let value = option.answer_value().to_owned();
             let selected = !typed_active && question.is_option_selected(draft.as_ref(), &value);
@@ -641,9 +644,8 @@ impl ChatView {
                 .flex_col()
                 .gap(px(6.0))
                 .w_full()
-                .rounded(px(16.0))
-                .px(px(12.0))
-                .py(px(14.0))
+                .rounded(px(ACTION_RADIUS_PX))
+                .p(px(HOVER_PAD_PX))
                 .when(selected, |d| d.bg(hsla_alpha(tokens.foreground, 0.06)))
                 .when(recommended, |d| {
                     // On its own line above the title, so the mark lines up with the title.
@@ -674,29 +676,30 @@ impl ChatView {
                         view.select_user_input_option(&select_id, &picked, &value, window, cx);
                     }));
             }
-            let preview =
-                option
-                    .preview
-                    .as_deref()
-                    .filter(|preview| !preview.trim().is_empty())
-                    .map(|preview| {
-                        // `ps-9.5 pe-3 pb-1.5 text-xs text-foreground/70`, under the button.
-                        let options = MarkdownOptions {
-                            prose: Some(ProseStyle {
-                                color: hsla_alpha(tokens.foreground, 0.70),
-                                size: Some((12.0, 16.0)),
-                            }),
-                            ..MarkdownOptions::default()
-                        };
-                        div().pl(px(38.0)).pr(px(12.0)).pb(px(6.0)).child(
-                            markdown::render_markdown(
-                                &format!("question-preview-{entry_id}-{opt_idx}"),
-                                preview,
-                                tokens,
-                                &options,
-                            ),
-                        )
-                    });
+            let preview = option
+                .preview
+                .as_deref()
+                .filter(|preview| !preview.trim().is_empty())
+                .map(|preview| {
+                    // `pb-1.5 text-xs text-foreground/70`, under the answer's own words.
+                    let options = MarkdownOptions {
+                        prose: Some(ProseStyle {
+                            color: hsla_alpha(tokens.foreground, 0.70),
+                            size: Some((12.0, 16.0)),
+                        }),
+                        ..MarkdownOptions::default()
+                    };
+                    div()
+                        .pl(px(HOVER_PAD_PX + 26.0))
+                        .pr(px(HOVER_PAD_PX))
+                        .pb(px(6.0))
+                        .child(markdown::render_markdown(
+                            &format!("question-preview-{entry_id}-{opt_idx}"),
+                            preview,
+                            tokens,
+                            &options,
+                        ))
+                });
             options = options.child(div().child(row).when_some(preview, |d, p| d.child(p)));
         }
         if typed_active {
@@ -723,39 +726,36 @@ impl ChatView {
         )
         .absolute()
         .inset_0();
-        let content = div()
-            .relative()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .pt(px(16.0))
-            .pb(px(12.0))
-            .child(measure)
-            .child(
-                div()
-                    .px(px(TEXT_INSET_PX))
-                    .text_color(fg)
-                    .child(markdown::render_markdown(
+        let content =
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .py(px(REQUEST_PAD_Y_PX))
+                .child(measure)
+                .child(div().px(px(REQUEST_PAD_X_PX)).text_color(fg).child(
+                    markdown::render_markdown(
                         &format!("question-{entry_id}-{}", question.id),
                         &question.question,
                         tokens,
                         &MarkdownOptions::default(),
-                    )),
-            )
-            .when_some(context, |d, context| {
-                d.child(div().px(px(TEXT_INSET_PX)).child(context))
-            })
-            .child(options)
-            .when_some(error, |d, error| {
-                d.child(
-                    div()
-                        .px(px(TEXT_INSET_PX))
-                        .text_size(px(UI_FONT_PX))
-                        .line_height(px(UI_LINE_HEIGHT_PX))
-                        .text_color(hsla(tokens.destructive))
-                        .child(error),
-                )
-            });
+                    ),
+                ))
+                .when_some(context, |d, context| {
+                    d.child(div().px(px(REQUEST_PAD_X_PX)).child(context))
+                })
+                .child(options)
+                .when_some(error, |d, error| {
+                    d.child(
+                        div()
+                            .px(px(REQUEST_PAD_X_PX))
+                            .text_size(px(UI_FONT_PX))
+                            .line_height(px(UI_LINE_HEIGHT_PX))
+                            .text_color(hsla(tokens.destructive))
+                            .child(error),
+                    )
+                });
 
         // `ComposerBanner.Scroll`: capped height, faded where more waits beyond the edge.
         let scroll = &self.question_panel.scroll;
@@ -765,31 +765,38 @@ impl ChatView {
         let colors = panel_colors(tokens);
         let fade = |top: bool| {
             let (from, to) = fade_ends(colors.inner);
+            // It ends in the body's own colour, so it keeps to the body's corners.
+            let corner = px(CARD_BODY_RADIUS_PX);
             let mut el = div().absolute().left_0().right_0().h(px(FADE_PX));
             el = if top {
-                el.top_0().bg(gpui_kit::linear_gradient(
+                el.top_0().rounded_t(corner).bg(gpui_kit::linear_gradient(
                     180.0,
                     gpui_kit::linear_color_stop(from, 0.0),
                     gpui_kit::linear_color_stop(to, 1.0),
                 ))
             } else {
-                el.bottom_0().bg(gpui_kit::linear_gradient(
-                    0.0,
-                    gpui_kit::linear_color_stop(from, 0.0),
-                    gpui_kit::linear_color_stop(to, 1.0),
-                ))
+                el.bottom_0()
+                    .rounded_b(corner)
+                    .bg(gpui_kit::linear_gradient(
+                        0.0,
+                        gpui_kit::linear_color_stop(from, 0.0),
+                        gpui_kit::linear_color_stop(to, 1.0),
+                    ))
             };
             el
         };
         let scroll_area = div()
             .relative()
+            .flex()
+            .flex_col()
+            .min_h_0()
             .child(
                 div()
                     .id(SharedString::from(format!("question-scroll-{entry_id}")))
                     .track_scroll(scroll)
                     .max_h(px(body_max))
                     .overflow_y_scroll()
-                    .child(div().when(overflows, |d| d.pr(px(8.0))).child(content)),
+                    .child(content),
             )
             .when(overflows && offset < -0.5, |d| d.child(fade(true)))
             .when(overflows && -offset < reach - 0.5, |d| d.child(fade(false)));
@@ -824,6 +831,10 @@ impl ChatView {
                 hsla(colors.inner),
             )
             .test_support()
+            .when(editing_queued, |panel| {
+                // A press on the panel leaves the keyboard to the message in the editor.
+                panel.on_any_mouse_down(|_, window, _| window.prevent_default())
+            })
             .track_focus(&self.question_panel.focus)
             .on_key_down(cx.listener(|view, event, window, cx| {
                 view.on_question_key(event, window, cx, false);
@@ -855,9 +866,8 @@ impl ChatView {
             .items_start()
             .gap(px(10.0))
             .w_full()
-            .rounded(px(16.0))
-            .px(px(12.0))
-            .py(px(14.0))
+            .rounded(px(ACTION_RADIUS_PX))
+            .p(px(HOVER_PAD_PX))
             .bg(hsla_alpha(self.tokens.foreground, 0.06))
             .child(div().flex().items_center().h(px(20.0)).child(indicator))
             .child(
@@ -886,8 +896,7 @@ impl ChatView {
             .into_any_element()
     }
 
-    /// The bottom row: `Back` at the left, `Skip` in the middle and the Next / Send pill at the
-    /// right. `N of M` sits in the panel's header.
+    /// The bottom row: `Back` and `Skip` at the left and the Next / Send button at the right. `N of M` sits in the panel's header.
     #[expect(
         clippy::too_many_arguments,
         reason = "the row's inputs are the panel's own values"
@@ -903,62 +912,48 @@ impl ChatView {
         primary: super::question_logic::QuestionPrimary,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let tokens = &self.tokens;
         let is_last = index + 1 >= total;
         let via_composer = question.allow_custom_answer;
-        let mut back = div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .items_center()
-            .justify_start()
-            .pl(px(8.0));
+        let mut left = Vec::new();
         if index > 0 {
             let back_id = entry_id.to_owned();
-            back = back.child(
-                super::cards::question_text_action(
-                    tokens,
+            left.push(
+                self.request_text_action(
                     format!("question-back-{entry_id}"),
                     format!("chat.question-back-{entry_id}"),
                     "Back",
                     "Back",
                     !responding,
-                    false,
                 )
                 .when(!responding, |d| {
                     d.on_click(cx.listener(move |view, _, _, cx| {
                         view.go_back_user_input(&back_id, cx);
                     }))
-                }),
+                })
+                .test_support()
+                .into_any_element(),
             );
         }
-        let mut skip = div().flex().flex_row().flex_none().items_center();
         if dismissible {
             let dismiss_id = entry_id.to_owned();
-            skip = skip.child(
-                super::cards::question_text_action(
-                    tokens,
+            left.push(
+                self.request_text_action(
                     format!("question-dismiss-{entry_id}"),
                     format!("chat.question.dismiss.{entry_id}"),
                     "Skip question",
                     "Skip",
                     !responding,
-                    false,
                 )
                 .when(!responding, |d| {
                     d.on_click(cx.listener(move |view, _, _, cx| {
                         view.dismiss_user_input(&dismiss_id, cx);
                     }))
-                }),
+                })
+                .test_support()
+                .into_any_element(),
             );
         }
-        let mut next = div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .items_center()
-            .justify_end();
-        if primary.show {
+        let next = primary.show.then(|| {
             let text = if responding {
                 "Submitting..."
             } else if is_last {
@@ -967,26 +962,21 @@ impl ChatView {
                 "Next"
             };
             let primary_id = entry_id.to_owned();
-            next = next.child(
-                self.request_pill(
-                    format!("question-submit-{entry_id}"),
-                    format!("chat.question-submit-{entry_id}"),
-                    text,
-                    "accept",
-                    primary.enabled,
-                )
-                .when(primary.enabled, |pill| {
-                    pill.on_click(cx.listener(move |view, _, window, cx| {
-                        view.answer_question_from_panel(&primary_id, via_composer, window, cx);
-                    }))
-                })
-                .test_support(),
-            );
-        }
-        Self::request_actions()
-            .child(back)
-            .child(skip)
-            .child(next)
+            self.request_button(
+                format!("question-submit-{entry_id}"),
+                format!("chat.question-submit-{entry_id}"),
+                text,
+                "accept",
+                primary.enabled,
+            )
+            .when(primary.enabled, |button| {
+                button.on_click(cx.listener(move |view, _, window, cx| {
+                    view.answer_question_from_panel(&primary_id, via_composer, window, cx);
+                }))
+            })
+            .test_support()
             .into_any_element()
+        });
+        Self::request_actions(left, next).into_any_element()
     }
 }

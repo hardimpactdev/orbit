@@ -20,6 +20,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::protocol::{Inbound, RpcError, notification, reply_error, request};
+use crate::session::realtime::{self, Lines};
 use crate::{launch, network_gate};
 
 /// A line longer than this is dropped. Tool results with inline images stay below it.
@@ -61,7 +62,7 @@ const UNROUTED_KEPT: usize = 32;
 
 /// The child threads a frame names (`withCodexReplayChildMetadata` reads the same fields): a
 /// `subAgentActivity` item's agent thread, a `collabAgentToolCall` item's receivers.
-fn named_children(params: &Value) -> Vec<String> {
+pub(crate) fn named_children(params: &Value) -> Vec<String> {
     let item = &params["item"];
     match item["type"].as_str() {
         Some("subAgentActivity") => item["agentThreadId"]
@@ -95,6 +96,17 @@ pub enum SessionMsg {
     /// Marks of awaited background commands changed: publish the roster in order with the
     /// frames ([`crate::mapper::Mapper::publish_background`]).
     PublishBackground,
+    /// Answered once the session has sent what came before it.
+    Drained(oneshot::Sender<()>),
+    /// A run takes the voice turn Codex already runs, in order with the turn's frames
+    /// ([`crate::mapper::Mapper::take_voice_turn`]). Answers whether that turn was there.
+    TakeVoiceTurn {
+        turn: String,
+        input: Box<conn_provider::TurnInput>,
+        taken: oneshot::Sender<bool>,
+    },
+    /// No run takes it ([`crate::mapper::Mapper::refuse_voice_turn`]).
+    RefuseVoiceTurn(String),
     /// The answer to a child thread's metadata read (`Value::Null` when none came).
     ChildMetadata {
         thread: String,
@@ -192,6 +204,8 @@ struct State {
     /// Closed sessions that wait for their subagents, by session id: the process generation
     /// they wait on and their inbox. That process's exit ends them. At most one per session.
     detached: HashMap<String, (u64, mpsc::Sender<SessionMsg>)>,
+    /// The voice calls on this process, by native thread.
+    realtime: Lines,
 }
 
 pub struct AppServer {
@@ -203,6 +217,8 @@ pub struct AppServer {
     pub(crate) logins: crate::session::Logins,
     closed_threads: tokio::sync::broadcast::Sender<String>,
     process_ended: tokio::sync::Notify,
+    /// Signalled after every change of the voice calls.
+    pub(crate) realtime_changed: tokio::sync::Notify,
     /// Serializes start-up and `initialize`; never held by notification routing.
     starting: tokio::sync::Mutex<()>,
 }
@@ -236,12 +252,23 @@ impl AppServer {
             logins: Default::default(),
             closed_threads: tokio::sync::broadcast::channel(SESSION_INBOX).0,
             process_ended: Default::default(),
+            realtime_changed: Default::default(),
             starting: tokio::sync::Mutex::new(()),
         })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         crate::lock(&self.state)
+    }
+
+    pub(crate) fn read_realtime<T>(&self, read: impl FnOnce(&Lines) -> T) -> T {
+        read(&self.lock().realtime)
+    }
+
+    pub(crate) fn update_realtime<T>(&self, change: impl FnOnce(&mut Lines) -> T) -> T {
+        let changed = change(&mut self.lock().realtime);
+        self.realtime_changed.notify_waiters();
+        changed
     }
 
     pub fn add_session(&self, session_id: &str, inbox: mpsc::Sender<SessionMsg>) {
@@ -303,6 +330,8 @@ impl AppServer {
             }
         }
         if state.sessions.is_empty() {
+            state.realtime.process_ended();
+            self.realtime_changed.notify_waiters();
             state.live.take().map(|live| live.process)
         } else {
             None
@@ -616,6 +645,17 @@ impl AppServer {
     /// the process: a caller that gives up on the answer knows the request went out.
     pub async fn send(self: &Arc<Self>, method: &str, params: Value) -> Result<Reply, CallError> {
         let generation = self.ensure_started().await?;
+        self.send_on(generation, method, params).await
+    }
+
+    /// [`Self::send`] to the process of `generation` only. An error, and a future dropped before
+    /// it is ready, mean that the line never went out.
+    pub async fn send_on(
+        self: &Arc<Self>,
+        generation: u64,
+        method: &str,
+        params: Value,
+    ) -> Result<Reply, CallError> {
         let (id, rx) = self.open_slot(generation);
         let until = deadline(method);
         let reply = Reply {
@@ -818,6 +858,16 @@ impl AppServer {
                 return;
             }
             Inbound::Notification { method, params } => {
+                // What was said goes to the thread's session like its other items, also after the
+                // call's stop: Codex completes the last segments only then. So does which turn
+                // a request started or joined.
+                if method.starts_with("thread/realtime/")
+                    && !realtime::is_speech(method, params)
+                    && !crate::mapper::is_handoff(method, params)
+                {
+                    realtime::on_notification(self, method, params);
+                    return;
+                }
                 if method == "mcpServer/oauthLogin/completed" {
                     let state = self.lock();
                     if state
@@ -875,6 +925,8 @@ impl AppServer {
                     state.loaded.remove(thread);
                     state.pinned_stdio_mcp.remove(thread);
                     let _ = self.closed_threads.send(thread.to_owned());
+                    state.realtime.thread_closed(thread);
+                    self.realtime_changed.notify_waiters();
                 }
                 let route = state.routes.get(thread).cloned();
                 match &route {
@@ -938,7 +990,7 @@ impl AppServer {
         }
     }
 
-    fn deliver(self: &Arc<Self>, inbox: &mpsc::Sender<SessionMsg>, msg: SessionMsg) {
+    pub(crate) fn deliver(self: &Arc<Self>, inbox: &mpsc::Sender<SessionMsg>, msg: SessionMsg) {
         let mut state = self.lock();
         let relay = state
             .relays
@@ -1002,6 +1054,7 @@ impl AppServer {
                 .as_ref()
                 .is_some_and(|l| l.generation == generation);
             let process = if current {
+                state.realtime.process_ended();
                 state.limits = Value::Null;
                 state.live.take().map(|l| l.process)
             } else {
@@ -1037,12 +1090,14 @@ impl AppServer {
             process.terminate(FORCE_KILL_AFTER).await;
         }
         self.process_ended.notify_waiters();
+        self.realtime_changed.notify_waiters();
         for inbox in inboxes {
             self.deliver(&inbox, SessionMsg::Exited(detail.clone()));
         }
     }
 
     async fn on_exit(self: &Arc<Self>, generation: u64, info: &ExitInfo) {
+        let mut had_call = false;
         let inboxes: Vec<mpsc::Sender<SessionMsg>> = {
             let mut state = self.lock();
             let current = state
@@ -1051,6 +1106,7 @@ impl AppServer {
                 .is_some_and(|l| l.generation == generation);
             if current {
                 state.live = None;
+                had_call = state.realtime.process_ended();
                 state.limits = Value::Null;
             }
             // Requests waiting on the dead process fail with `Stopped`.
@@ -1084,10 +1140,14 @@ impl AppServer {
             inboxes
         };
         self.process_ended.notify_waiters();
-        let detail = format!(
-            "The Codex app-server exited unexpectedly ({}).",
+        self.realtime_changed.notify_waiters();
+        // After a call its stderr may quote SDP, and every thread on the process gets this.
+        let ended = if had_call {
+            info.status()
+        } else {
             info.describe()
-        );
+        };
+        let detail = format!("The Codex app-server exited unexpectedly ({ended}).");
         for inbox in inboxes {
             self.deliver(&inbox, SessionMsg::Exited(detail.clone()));
         }
@@ -1095,7 +1155,7 @@ impl AppServer {
 }
 
 /// Pure streaming notifications whose content the item's `item/completed` repeats.
-fn is_delta(frame: &Inbound) -> bool {
+pub(crate) fn is_delta(frame: &Inbound) -> bool {
     matches!(
         frame,
         Inbound::Notification { method, .. } if matches!(

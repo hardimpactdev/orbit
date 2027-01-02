@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 
 use orbit_host::System;
 use orbit_proto::nats::ServerBinary;
+use orbit_proto::role_settings::LinuxArchitecture;
 use orbit_proto::runtimes::NodeRuntimes;
 use serde::Deserialize;
 use serde_json::Value;
@@ -62,7 +63,7 @@ pub(crate) use conn_server::{
 pub use orbit_agent::provider_cli::AgentCli;
 pub(super) use orbit_agent::provider_cli::install as install_agent_cli;
 pub use release::Language;
-pub(super) use release::install as install_release;
+pub(super) use release::{install as install_release, missing_pin_error};
 pub use tools::Tool;
 pub(super) use tools::{install as install_tool, install_in_batch};
 
@@ -80,23 +81,39 @@ pub(in crate::executor) const ACTIONLINT: pins::Artifact = pins::Artifact {
     url: "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz",
     sha256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8",
 };
+pub(in crate::executor) const ACTIONLINT_LINUX_ARM64: pins::Artifact = pins::Artifact {
+    url: "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_arm64.tar.gz",
+    sha256: "325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6",
+};
 
-/// Linux x86-64 build and test tools for development Instances.
+/// Linux build and test tools for development Instances.
 const MOLD_VERSION: &str = "3.0.0";
 const MOLD: pins::Artifact = pins::Artifact {
     url: "https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz",
     sha256: "6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189",
+};
+const MOLD_LINUX_ARM64: pins::Artifact = pins::Artifact {
+    url: "https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-aarch64-linux.tar.gz",
+    sha256: "52c759d3689babaea4c42af2f31062a74ab83e17ffb5a8090232534c67b70577",
 };
 const CARGO_NEXTEST_VERSION: &str = "0.9.154";
 const CARGO_NEXTEST: pins::Artifact = pins::Artifact {
     url: "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz",
     sha256: "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31",
 };
+const CARGO_NEXTEST_LINUX_ARM64: pins::Artifact = pins::Artifact {
+    url: "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-aarch64-unknown-linux-gnu.tar.gz",
+    sha256: "991bd6d0abb41769429936b95e3ae3f925e61a6098cc205d73aca3b1bffabe80",
+};
 
 const SCCACHE_VERSION: &str = "0.23.0";
 const SCCACHE: pins::Artifact = pins::Artifact {
     url: "https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-x86_64-unknown-linux-musl.tar.gz",
     sha256: "14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb",
+};
+const SCCACHE_LINUX_ARM64: pins::Artifact = pins::Artifact {
+    url: "https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-aarch64-unknown-linux-musl.tar.gz",
+    sha256: "1fbb6f1e11cd2ffff123b448c45d4b436f79f308a7134a9f1bfb3f1138109007",
 };
 
 /// The Chrome for Testing `chrome-headless-shell` release Conn Server's preview browser pins
@@ -107,6 +124,45 @@ pub(in crate::executor) const CHROME_HEADLESS_SHELL: pins::Artifact = pins::Arti
     url: "https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.78/linux64/chrome-headless-shell-linux64.zip",
     sha256: "f90329720fb61e5a76da9b6b509b6ad12a484c9c5df0359403e935177c6d153a",
 };
+pub(in crate::executor) const CHROME_HEADLESS_SHELL_LINUX_ARM64: pins::Artifact = pins::Artifact {
+    url: "https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.78/linux-arm64/chrome-headless-shell-linux-arm64.zip",
+    sha256: "912fbf877e53de34d7b3cca5104f3b95607d41bd35412ccc6cd2a599ff0c0dbf",
+};
+
+fn actionlint_artifact(arch: LinuxArchitecture) -> pins::Artifact {
+    match arch {
+        LinuxArchitecture::X86_64 => ACTIONLINT,
+        LinuxArchitecture::Aarch64 => ACTIONLINT_LINUX_ARM64,
+    }
+}
+
+fn mold_artifact(arch: LinuxArchitecture) -> pins::Artifact {
+    match arch {
+        LinuxArchitecture::X86_64 => MOLD,
+        LinuxArchitecture::Aarch64 => MOLD_LINUX_ARM64,
+    }
+}
+
+fn cargo_nextest_artifact(arch: LinuxArchitecture) -> pins::Artifact {
+    match arch {
+        LinuxArchitecture::X86_64 => CARGO_NEXTEST,
+        LinuxArchitecture::Aarch64 => CARGO_NEXTEST_LINUX_ARM64,
+    }
+}
+
+fn sccache_artifact(arch: LinuxArchitecture) -> pins::Artifact {
+    match arch {
+        LinuxArchitecture::X86_64 => SCCACHE,
+        LinuxArchitecture::Aarch64 => SCCACHE_LINUX_ARM64,
+    }
+}
+
+fn chrome_headless_shell_artifact(arch: LinuxArchitecture) -> pins::Artifact {
+    match arch {
+        LinuxArchitecture::X86_64 => CHROME_HEADLESS_SHELL,
+        LinuxArchitecture::Aarch64 => CHROME_HEADLESS_SHELL_LINUX_ARM64,
+    }
+}
 
 /// The Incus config keys that record the PHP and Bun minors a container runs with (`off` for none).
 pub const SELECTION_PHP_KEY: &str = "user.orbit.runtime.php";
@@ -211,10 +267,16 @@ pub(in crate::executor) fn phpactor(s: &Settings) -> String {
     format!("{}/phpactor/current/phpactor.phar", root(s))
 }
 
-/// The Vite+ home's folder name under `<root>/vite-plus/`: 12 hex characters of the SHA-256 of the `vp` release (which
-/// carries the lock of its `vite-plus` package) and the Node release.
+/// The Vite+ home's folder name under `<root>/vite-plus/` for Linux x86_64.
+#[cfg(test)]
 pub fn vite_plus_home_id() -> String {
-    short_digest(&[pins::VP_CLI.sha256, pins::NODE.sha256])
+    vite_plus_home_id_for(LinuxArchitecture::X86_64)
+}
+
+/// The Vite+ home's folder name under `<root>/vite-plus/` for `arch`: 12 hex characters of the SHA-256 of the
+/// architecture's `vp` release (which carries the lock of its `vite-plus` package) and Node release.
+pub fn vite_plus_home_id_for(arch: LinuxArchitecture) -> String {
+    short_digest(&[pins::vp_cli(arch).sha256, pins::node(arch).sha256])
 }
 
 /// `<root>/vite-plus-home`, the live link to the current Vite+ home that containers' writable homes point into.
@@ -317,8 +379,14 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The layout serving `runtimes`. A minor without a pin is left out: the converge that sent it was refused.
+    /// The layout serving `runtimes` on Linux x86_64. A minor without a pin is left out: the converge that sent it was refused.
+    #[cfg(test)]
     pub fn of(runtimes: &NodeRuntimes) -> Self {
+        Self::of_for(runtimes, LinuxArchitecture::X86_64)
+    }
+
+    /// The layout serving `runtimes` on Linux `arch`.
+    pub fn of_for(runtimes: &NodeRuntimes, arch: LinuxArchitecture) -> Self {
         let php: Vec<&pins::Minor> = runtimes.php.iter().filter_map(|m| pins::php(m)).collect();
         let bun: Vec<&pins::Minor> = runtimes.bun.iter().filter_map(|m| pins::bun(m)).collect();
         let pairs = |minors: &[&pins::Minor]| {
@@ -342,23 +410,34 @@ impl Layout {
             cargo_nextest: None,
             sccache: None,
             chrome_headless_shell: None,
-            vp_home_id: vite_plus_home_id(),
+            vp_home_id: vite_plus_home_id_for(arch),
             view: view(php.iter().map(|m| m.minor), pins::NODE_VERSION),
         }
     }
 
-    /// The `app-dev` layout serving `runtimes` plus the development test tools and
+    /// The `app-dev` layout serving `runtimes` on Linux x86_64 plus the development test tools and
+    /// the Conn Server `conn_server` pins (its archive digest folder).
+    #[cfg(test)]
+    pub fn of_dev(
+        runtimes: &NodeRuntimes,
+        conn_server: Option<&orbit_proto::conn_server::ConnServerIdentity>,
+    ) -> Self {
+        Self::of_dev_for(runtimes, conn_server, LinuxArchitecture::X86_64)
+    }
+
+    /// The `app-dev` layout serving `runtimes` on Linux `arch` plus the development test tools and
     /// the Conn Server `conn_server` pins (its archive digest folder).
     ///
     /// Hub pins only the approved Conn Server of its promoted release manifest. Without a pin the layout names no Conn Server:
     /// pruning still keeps `current`'s target and, failing that, every complete install, so an existing Instance keeps
     /// its active Conn Server ([`prune_runtime_tree`]).
-    pub fn of_dev(
+    pub fn of_dev_for(
         runtimes: &NodeRuntimes,
         conn_server: Option<&orbit_proto::conn_server::ConnServerIdentity>,
+        arch: LinuxArchitecture,
     ) -> Self {
-        let mut layout = Self::of(runtimes);
-        layout.nats_server = Some(ServerBinary::pinned().version);
+        let mut layout = Self::of_for(runtimes, arch);
+        layout.nats_server = Some(ServerBinary::pinned_for(arch).version);
         layout.actionlint = Some(ACTIONLINT_VERSION.to_owned());
         layout.mold = Some(MOLD_VERSION.to_owned());
         layout.cargo_nextest = Some(CARGO_NEXTEST_VERSION.to_owned());
@@ -417,15 +496,19 @@ pub fn install_dev(s: &Settings) -> Vec<Step> {
 }
 
 fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
+    let arch = s.effective().linux_arch();
     let root = root(s);
     let runtimes = s.runtimes();
+    let vp_home_id = vite_plus_home_id_for(arch);
     let layout = match flavor {
-        Flavor::Development => Layout::of_dev(&runtimes, s.conn_server.as_ref()),
-        Flavor::Production => Layout::of(&runtimes),
+        Flavor::Development => Layout::of_dev_for(&runtimes, s.conn_server.as_ref(), arch),
+        Flavor::Production => Layout::of_for(&runtimes, arch),
     }
     .with_providers(s.provider_clis.as_ref());
     let cache_dir = cache(s);
-    let node = Download::pinned(&cache_dir, &pins::NODE);
+    let node_pin = pins::node(arch);
+    let vp_pin = pins::vp_cli(arch);
+    let node = Download::pinned(&cache_dir, &node_pin);
     let mut steps = vec![
         Step::Packages(vec!["ca-certificates".into(), "curl".into()]),
         Step::Dir(Owned::root(root.clone(), 0o755)),
@@ -438,17 +521,19 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
         Step::RuntimeTool(Tool::Node {
             root: root.clone(),
             version: pins::NODE_VERSION.into(),
+            arch,
             archive: node.clone(),
         }),
         Step::RuntimeTool(Tool::Vp {
             root: root.clone(),
             version: pins::VITE_PLUS_VERSION.into(),
-            archive: Download::pinned(&cache_dir, &pins::VP_CLI),
+            archive: Download::pinned(&cache_dir, &vp_pin),
         }),
         Step::RuntimeTool(Tool::ViteHome {
             root: root.clone(),
-            id: vite_plus_home_id(),
+            id: vp_home_id.clone(),
             node_version: pins::NODE_VERSION.into(),
+            arch,
             node_archive: node,
             vp_version: pins::VITE_PLUS_VERSION.into(),
         }),
@@ -458,13 +543,15 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
         ),
         Step::Dir(Owned::root(shared_bin(&root), 0o755)),
     ];
-    // Only the Hub's approved set: without one the node keeps the CLIs it has.
+    // Only the Hub's approved set: without one (or without artifacts for this Linux architecture)
+    // the node keeps the CLIs it has and never substitutes another architecture's binaries.
     if let Some(set) = &s.provider_clis {
-        steps.extend(provider_steps(
-            &root,
-            &cache_dir,
-            &orbit_agent::provider_cli::Target::LinuxX64.pins(set),
-        ));
+        match orbit_agent::provider_cli::Target::from_linux_arch(arch).try_pins(set) {
+            Ok(pins) => steps.extend(provider_steps(&root, &cache_dir, &pins)),
+            Err(error) => {
+                tracing::warn!(%error, "approved provider CLI set lacks artifacts for this Linux architecture");
+            }
+        }
     }
     // Each served minor: its patch unpacked and checked, then its live link.
     let served = [
@@ -489,7 +576,10 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
                 root: root.clone(),
                 minor: minor.minor.into(),
                 version: minor.version.into(),
-                archive: Download::pinned(&cache_dir, &minor.artifact),
+                arch,
+                archive: minor
+                    .for_arch(arch)
+                    .map(|pin| Download::pinned(&cache_dir, &pin)),
             });
             steps.push(link(
                 format!("{root}/{folder}/{}", minor.minor),
@@ -504,10 +594,7 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
         link(format!("{root}/composer/current"), pins::COMPOSER_VERSION),
         link(format!("{root}/phpactor/current"), PHPACTOR_VERSION),
         link(format!("{root}/vp/current"), pins::VITE_PLUS_VERSION),
-        link(
-            vite_plus_home(s),
-            format!("vite-plus/{}", vite_plus_home_id()),
-        ),
+        link(vite_plus_home(s), format!("vite-plus/{vp_home_id}")),
     ]);
     let bin = |name: &str| format!("{root}/bin/{name}");
     steps.push(link(bin("composer"), "../composer/current/composer.phar"));
@@ -543,7 +630,10 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
     }
     steps.extend([
         link(
-            format!("{view_dir}/node/node-v{}-linux-x64", pins::NODE_VERSION),
+            format!(
+                "{view_dir}/node/{}",
+                tools::node_top(pins::NODE_VERSION, arch)
+            ),
             format!("../../node/{}", pins::NODE_VERSION),
         ),
         link(format!("{view_dir}/vite-plus/vp"), "../../vp/current/vp"),
@@ -559,11 +649,17 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
             content: crate::executor::providers::LOGIN.into(),
             check: None,
         });
-        let nats = ServerBinary::pinned();
+        let nats = ServerBinary::pinned_for(arch);
+        let actionlint = actionlint_artifact(arch);
+        let mold = mold_artifact(arch);
+        let nextest = cargo_nextest_artifact(arch);
+        let sccache_pin = sccache_artifact(arch);
+        let chrome = chrome_headless_shell_artifact(arch);
         steps.extend([
             Step::RuntimeTool(Tool::NatsServer {
                 root: root.clone(),
                 version: nats.version.clone(),
+                arch,
                 archive: Download::new(&cache_dir, &nats.url, &nats.sha256),
             }),
             link(format!("{root}/nats-server/current"), nats.version),
@@ -573,7 +669,7 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
             Step::RuntimeTool(Tool::Actionlint {
                 root: root.clone(),
                 version: ACTIONLINT_VERSION.into(),
-                archive: Download::pinned(&cache_dir, &ACTIONLINT),
+                archive: Download::pinned(&cache_dir, &actionlint),
             }),
             link(format!("{root}/actionlint/current"), ACTIONLINT_VERSION),
             link(bin("actionlint"), "../actionlint/current/actionlint"),
@@ -582,7 +678,8 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
             Step::RuntimeTool(Tool::Mold {
                 root: root.clone(),
                 version: MOLD_VERSION.into(),
-                archive: Download::pinned(&cache_dir, &MOLD),
+                arch,
+                archive: Download::pinned(&cache_dir, &mold),
             }),
             link(format!("{root}/mold/current"), MOLD_VERSION),
             link(bin("mold"), "../mold/current/bin/mold"),
@@ -590,7 +687,7 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
             Step::RuntimeTool(Tool::CargoNextest {
                 root: root.clone(),
                 version: CARGO_NEXTEST_VERSION.into(),
-                archive: Download::pinned(&cache_dir, &CARGO_NEXTEST),
+                archive: Download::pinned(&cache_dir, &nextest),
             }),
             link(
                 format!("{root}/cargo-nextest/current"),
@@ -603,7 +700,8 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
             Step::RuntimeTool(Tool::Sccache {
                 root: root.clone(),
                 version: SCCACHE_VERSION.into(),
-                archive: Download::pinned(&cache_dir, &SCCACHE),
+                arch,
+                archive: Download::pinned(&cache_dir, &sccache_pin),
             }),
             link(format!("{root}/sccache/current"), SCCACHE_VERSION),
             link(sccache(&root), "../sccache/current/sccache"),
@@ -612,7 +710,8 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
             Step::RuntimeTool(Tool::ChromeHeadlessShell {
                 root: root.clone(),
                 version: CHROME_HEADLESS_SHELL_VERSION.into(),
-                archive: Download::pinned(&cache_dir, &CHROME_HEADLESS_SHELL),
+                arch,
+                archive: Download::pinned(&cache_dir, &chrome),
             }),
             link(
                 format!("{root}/chrome-headless-shell/current"),
@@ -1396,8 +1495,12 @@ pub(crate) fn prune_after_reconcile(s: &Settings) {
         }
     };
     let effective = s.effective();
-    let keep = Layout::of_dev(&effective.runtimes(), effective.conn_server.as_ref())
-        .with_providers(effective.provider_clis.as_ref());
+    let keep = Layout::of_dev_for(
+        &effective.runtimes(),
+        effective.conn_server.as_ref(),
+        effective.linux_arch(),
+    )
+    .with_providers(effective.provider_clis.as_ref());
     if let Err(error) = prune(Path::new(&root(&effective)), &keep) {
         tracing::warn!(%error, "post-reconcile runtime prune failed");
     }

@@ -1,21 +1,27 @@
 //! Agent panel requests: `panel_open` and the file, preview, database and MCP calls agents make.
 
+use conn_contract::source::{
+    DesktopPanelResponse, PanelGroupAnswer, PanelRequestFrame, PanelResponseFrame,
+};
 use conn_state::{PanelOwner, PanelSurface};
-use gpui_kit::{Context, Window};
+use gpui_kit::{App, Context, Entity, Window};
 
 use super::{ConnMacApp, PanelOrigin, PanelReply, agent_panel_tab};
+use crate::panels::addons::{PanelAddon, PanelAddonTool};
 
 impl ConnMacApp {
     /// Dispatches one agent panel request received on `conn-client`'s auto-resubscribed
-    /// `panels.requests` stream (`panel_open`, `database_query`, `mcp_connect`, `mcp_call`) and
-    /// replies via `panels.respond`.
+    /// `panels.requests` stream (`panel_open`, `database_query`, `mcp_connect`, `mcp_call`, and the
+    /// actions on open panels by id) and replies via `panels.respond`.
     ///
-    /// `origin` is the connection the request came from. It reaches only the panel whose owner
-    /// is that environment's `request.thread_id`, resolved when the request is handled: a
-    /// thread id another environment also holds is a different thread.
+    /// `origin` is the connection the request came from. The caller is that environment's
+    /// `request.thread_id`, resolved when the request is handled: a thread id another environment
+    /// also holds is a different thread. A request without an action by id reaches only the panel
+    /// of that thread; one with an action also the panels in windows, which are no thread's
+    /// ([`super::agent_windows`]).
     pub(crate) fn dispatch_agent_panel_request(
         &self,
-        request: conn_contract::source::DesktopPanelRequest,
+        request: PanelRequestFrame,
         origin: PanelOrigin,
         reply: PanelReply,
         cx: &mut Context<'_, Self>,
@@ -28,33 +34,49 @@ impl ConnMacApp {
         let admitted = crate::handover::try_admit_agent_call();
         let draining = admitted.is_none();
         let call = admitted.unwrap_or_default();
+        let PanelRequestFrame {
+            request,
+            group_action,
+        } = request;
         cx.spawn(async move |this, cx| {
             let _call = call;
             let thread = request.panel.thread_id.clone();
+            let owner = this
+                .read_with(cx, |app, _| app.request_owner(&origin, &thread))
+                .map_err(|_| "Conn window closed.".to_owned())
+                .and_then(|owner| owner);
+            if let Some(action) = group_action {
+                let request = request.panel;
+                let answer =
+                    Self::answer_group_action(this, &request, action, owner, draining, cx).await;
+                let (error, group_answer) = match answer {
+                    Ok(PanelGroupAnswer::UnknownId) => (
+                        Some("This Mac has nothing open with that id.".to_owned()),
+                        Some(PanelGroupAnswer::UnknownId),
+                    ),
+                    Ok(answer) => (None, Some(answer)),
+                    Err(error) => (Some(error), None),
+                };
+                let response = plain_response(request.request_id, device_name, error);
+                reply
+                    .send(PanelResponseFrame {
+                        response,
+                        group_answer,
+                    })
+                    .await;
+                return;
+            }
             let owner = if draining {
                 Err(conn_panel_browser::agent_calls::DRAINING_MESSAGE.to_owned())
             } else {
-                this.read_with(cx, |app, _| app.request_owner(&origin, &thread))
-                    .map_err(|_| "Conn window closed.".to_owned())
-                    .and_then(|owner| owner)
+                owner
             };
             let owner = match owner {
                 Ok(owner) => owner,
                 Err(error) => {
-                    let response = conn_contract::source::DesktopPanelResponse {
-                        panel: conn_contract::AgentPanelResponse {
-                            request_id: request.panel.request_id,
-                            ok: false,
-                            device_name: Some(device_name),
-                            error: Some(error),
-                            database: None,
-                            mcp: None,
-                            mcp_call: None,
-                            addon_result: None,
-                        },
-                        selection: None,
-                    };
-                    reply.send(response).await;
+                    let id = request.panel.request_id;
+                    let response = plain_response(id, device_name, Some(error));
+                    reply.send(response.into()).await;
                     return;
                 }
             };
@@ -70,12 +92,12 @@ impl ConnMacApp {
                     cx,
                 )
                 .await;
-                conn_contract::source::DesktopPanelResponse {
+                DesktopPanelResponse {
                     panel,
                     selection: None,
                 }
             };
-            reply.send(response).await;
+            reply.send(response.into()).await;
         })
         .detach();
     }
@@ -157,6 +179,7 @@ impl ConnMacApp {
                 mcp: None,
                 mcp_call: None,
                 addon_result: None,
+                devices_status: None,
             },
             selection,
         }
@@ -181,6 +204,7 @@ impl ConnMacApp {
             mcp: None,
             mcp_call: None,
             addon_result: None,
+            devices_status: None,
         };
 
         // `panel_list_tools` inspects installed add-ons live without focusing the window or
@@ -361,6 +385,19 @@ impl ConnMacApp {
             }
         }
 
+        if request.panel == AgentPanelKind::Devices {
+            let status =
+                Self::show_devices(this, request, owner, window_handle, not_on_thread, cx).await;
+            match status {
+                Ok(status) => resp.devices_status = Some(status),
+                Err(error) => {
+                    resp.ok = false;
+                    resp.error = Some(error);
+                }
+            }
+            return resp;
+        }
+
         if !on_thread {
             let Some(window_handle) = window_handle else {
                 resp.ok = false;
@@ -438,6 +475,7 @@ impl ConnMacApp {
             | AgentPanelKind::Files
             | AgentPanelKind::Mcp
             | AgentPanelKind::Terminal
+            | AgentPanelKind::Devices
             | AgentPanelKind::Addon => None,
         };
 
@@ -479,6 +517,107 @@ impl ConnMacApp {
         }
 
         resp
+    }
+
+    /// `panel_open` for Devices, alone or with a Mac to connect to. The error is why no screen came.
+    async fn show_devices(
+        this: gpui_kit::WeakEntity<Self>,
+        request: conn_contract::AgentPanelRequest,
+        owner: PanelOwner,
+        window_handle: Option<gpui_kit::AnyWindowHandle>,
+        not_on_thread: &str,
+        cx: &mut gpui_kit::AsyncApp,
+    ) -> Result<conn_contract::AgentPanelDevicesStatus, String> {
+        use conn_contract::AgentPanelDevicesStatus as Status;
+        use conn_panel_device::HostScreen;
+        let closed = || "Conn window closed.".to_owned();
+        let window_handle = window_handle.ok_or_else(closed)?;
+        let row = window_handle
+            .update(cx, |_, window, cx| {
+                this.update(cx, |app, cx| {
+                    app.open_devices(&owner, &request, not_on_thread, window, cx)
+                })
+            })
+            .and_then(|opened| opened)
+            .map_err(|_| closed())??;
+        let Some((node, row)) = row else {
+            return Ok(Status::Opening);
+        };
+        row.await?;
+        let screen = window_handle
+            .update(cx, |_, window, cx| {
+                this.update(cx, |app, cx| {
+                    app.show_host_screen(&owner, &node, not_on_thread, window, cx)
+                })
+            })
+            .and_then(|shown| shown)
+            .map_err(|_| closed())??;
+        match screen.await {
+            HostScreen::Connecting => Ok(Status::Connecting),
+            HostScreen::Live => Ok(Status::Live),
+            HostScreen::Failed(why) => Err(why),
+        }
+    }
+
+    /// Opens Devices in `owner`'s panel, or starts looking for the Mac the request names. The panel stays as it is until
+    /// that Mac is ready: showing Devices would reconnect the screen the thread had open before. A thread the user is
+    /// not looking at gets the tab alone, as a screen there would show nobody a frame.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the node and its row's wait, for the one caller above"
+    )]
+    fn open_devices(
+        &mut self,
+        owner: &PanelOwner,
+        request: &conn_contract::AgentPanelRequest,
+        not_on_thread: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<Option<(String, gpui_kit::Task<Result<(), String>>)>, String> {
+        use conn_contract::AgentPanelTarget;
+        let on_thread = self.thread_panels.owner() == Some(owner);
+        let node = match &request.target {
+            None if on_thread => {
+                self.select_right_panel_tab(conn_state::RightPanelTab::Device, cx);
+                return Ok(None);
+            }
+            None => {
+                let refused =
+                    self.prepare_background_panel(owner, request, not_on_thread, window, cx);
+                return refused.map_or(Ok(None), Err);
+            }
+            Some(_) if !on_thread => return Err(not_on_thread.to_owned()),
+            Some(AgentPanelTarget::ThreadHost(_)) => self.thread_host_node(&owner.environment)?,
+            Some(AgentPanelTarget::Node(node)) => node.name.clone(),
+        };
+        // A hidden panel may not have what the app knows by now.
+        self.sync_device_fleet(cx);
+        let device = self
+            .right_panel
+            .update(cx, |panel, cx| panel.ensure_device(window, cx));
+        let row = device.update(cx, |device, cx| device.await_host_row(&node, cx));
+        Ok(Some((node, row)))
+    }
+
+    /// Shows the screen of `node`, whose row is ready, in `owner`'s thread. It is selected before Devices shows, so what
+    /// the thread had open neither shows nor connects.
+    fn show_host_screen(
+        &mut self,
+        owner: &PanelOwner,
+        node: &str,
+        not_on_thread: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<gpui_kit::Task<conn_panel_device::HostScreen>, String> {
+        if self.thread_panels.owner() != Some(owner) {
+            return Err(not_on_thread.to_owned());
+        }
+        let device = self
+            .right_panel
+            .update(cx, |panel, cx| panel.ensure_device(window, cx));
+        device.update(cx, |device, cx| device.select_host_screen(owner, node, cx))?;
+        self.select_right_panel_tab(conn_state::RightPanelTab::Device, cx);
+        Ok(device.update(cx, |device, cx| device.await_host_screen(owner, node, cx)))
     }
 
     async fn handle_addon_panel_request(
@@ -557,46 +696,23 @@ impl ConnMacApp {
         window: &mut gpui_kit::Window,
         cx: &mut Context<'_, Self>,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>, String> {
-        let id = crate::panels::addons::resolve_addon_id(addon_id, &self.panel_addons);
-        let moves = id == crate::panels::addons::PULL_REQUEST_ADDON_ID;
-        let args = moves.then(|| tool_args.clone());
-        let call = self.run_addon_tool(owner, addon_id, tool_name, tool_args, window, cx)?;
-        let Some(args) = args else {
-            return Ok(call);
-        };
-        // Where the Pull requests page went is known once the call succeeded.
-        let (owner, tool) = (owner.clone(), tool_name.to_owned());
-        let profile = self.tab_sync.profile;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        cx.spawn(async move |this, cx| {
-            let outcome = call
-                .await
-                .unwrap_or_else(|_| Err("Panel tool call cancelled.".into()));
-            if let Ok(answer) = &outcome
-                && let Some(shown) = pull_request_shown_by(&tool, &args, answer)
-            {
-                let _ = this.update(cx, |app, cx| {
-                    // Another profile's page went there, if it was bound meanwhile.
-                    if app.tab_sync.profile == profile {
-                        app.note_pull_request(&owner, shown, cx);
-                    }
-                });
-            }
-            let _ = tx.send(outcome);
-        })
-        .detach();
-        Ok(rx)
-    }
-
-    fn run_addon_tool(
-        &mut self,
-        owner: &PanelOwner,
-        addon_id: &str,
-        tool_name: &str,
-        tool_args: serde_json::Value,
-        window: &mut gpui_kit::Window,
-        cx: &mut Context<'_, Self>,
-    ) -> Result<tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>, String> {
+        use crate::panels::pull_request_open::PullRequestCall;
+        // The one route to a pull request, which also checks what the page then shows.
+        if crate::panels::addons::resolve_addon_id(addon_id, &self.panel_addons)
+            == crate::panels::addons::MISSION_CONTROL_ADDON_ID
+            && let Some(call) = PullRequestCall::of_agent(tool_name, &tool_args)
+        {
+            let call = call.map_err(|failure| failure.to_string())?;
+            let opened = self.open_pull_request(Some(owner.clone()), call, window, cx);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            cx.spawn(async move |_, _| {
+                if let Ok(outcome) = opened.await {
+                    let _ = tx.send(outcome.map_err(|failure| failure.to_string()));
+                }
+            })
+            .detach();
+            return Ok(rx);
+        }
         let target = self.owner_panel_target(owner, addon_id)?;
         let tab =
             self.validate_addon_for_tool(owner, addon_id, tool_name, target.has_project, cx)?;
@@ -616,44 +732,18 @@ impl ConnMacApp {
                 }
             }
         }
-        let mut pr_in_flight: Option<tokio::sync::watch::Receiver<bool>> = None;
-        let mut pr_prerequisite: Option<(&'static str, serde_json::Value)> = None;
         if shown {
-            let display_tab = if canonical_id == crate::panels::addons::PULL_REQUEST_ADDON_ID {
-                let active_is_inbox =
-                    self.right_panel_surface().kind() == conn_state::RightPanelTab::PullRequests;
-                let (tab, in_flight, prereq) = self.right_panel.update(cx, |panel, _| {
-                    panel.plan_pr_agent_tool(tool_name, active_is_inbox)
-                });
-                pr_in_flight = in_flight;
-                pr_prerequisite = prereq;
-                tab
-            } else {
-                tab.clone()
-            };
-            self.select_right_panel_tab(display_tab, cx);
+            self.select_right_panel_tab(tab.clone(), cx);
         }
-        let is_pr_transition_tool = shown
-            && canonical_id == crate::panels::addons::PULL_REQUEST_ADDON_ID
-            && matches!(
-                tool_name,
-                "open_inbox" | "open_detail" | "open_pull_request" | "switch_tab"
-            );
         self.right_panel.update(cx, |panel, cx| {
             let host = panel.ensure_owner_web_panel(owner, &tab, target.context, window, cx)?;
             host.update(cx, |host, cx| host.make_page_for_agent(cx));
             #[cfg(feature = "panel-mcp")]
-            if canonical_id == crate::panels::addons::MCP_ADDON_ID
-                && matches!(
-                    crate::panels::addons::current_mcp_addon_route(&self.panel_addons),
-                    crate::panels::addons::McpAddonRoute::Ready(_)
-                )
-                && let Err(error) = conn_mcp_client::disk::verify_store_readable()
-            {
-                host.update(cx, |host, cx| {
-                    host.report_tool_error(tool_name, crate::panels::MCP_PREPARATION_FAILURE, cx);
-                });
-                return Err(error);
+            if matches!(
+                crate::panels::addons::current_mcp_addon_route(&self.panel_addons),
+                crate::panels::addons::McpAddonRoute::Ready(_)
+            ) {
+                check_mcp_store(&host, canonical_id, tool_name, cx)?;
             }
             use crate::panels::web_panel::{TOOL_CALL_TIMEOUT, ToolCallContextScope};
             let scope = if shown {
@@ -661,129 +751,9 @@ impl ConnMacApp {
             } else {
                 ToolCallContextScope::Bound
             };
-            if pr_in_flight.is_some() || pr_prerequisite.is_some() {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let transition_done_tx = if is_pr_transition_tool || pr_prerequisite.is_some() {
-                    let (done_tx, done_rx) = tokio::sync::watch::channel(false);
-                    panel.track_pr_transition(done_rx);
-                    Some(done_tx)
-                } else {
-                    None
-                };
-                let follow_host = host.downgrade();
-                let follow_tool = tool_name.to_owned();
-                let owner_for_revert = owner.clone();
-                let initial_prereq = if pr_in_flight.is_none() {
-                    pr_prerequisite.take().map(|(prereq_tool, prereq_args)| {
-                        let prereq_rx = host.update(cx, |host, cx| {
-                            host.invoke_tool_with(
-                                prereq_tool,
-                                prereq_args,
-                                TOOL_CALL_TIMEOUT,
-                                scope,
-                                cx,
-                            )
-                        });
-                        (prereq_tool, prereq_rx)
-                    })
-                } else {
-                    None
-                };
-                cx.spawn(async move |panel_weak, cx| {
-                    if let Some(mut wait_rx) = pr_in_flight {
-                        let _ = wait_rx.wait_for(|done| *done).await;
-                    }
-                    let prereq_outcome = if let Some((prereq_tool, prereq_rx)) = initial_prereq {
-                        let expected_mode = if prereq_tool == "open_inbox" {
-                            crate::panels::PrAddonMode::Inbox
-                        } else {
-                            crate::panels::PrAddonMode::Detail
-                        };
-                        let outcome = prereq_rx.await.unwrap_or_else(|_| {
-                            Err("Prerequisite PR transition cancelled.".into())
-                        });
-                        if outcome.is_err() {
-                            let _ = panel_weak.update(cx, |panel, _| {
-                                panel.clear_pr_addon_last_mode_if(&owner_for_revert, expected_mode);
-                            });
-                        }
-                        outcome
-                    } else if let Some((prereq_tool, prereq_args)) = pr_prerequisite {
-                        let expected_mode = if prereq_tool == "open_inbox" {
-                            crate::panels::PrAddonMode::Inbox
-                        } else {
-                            crate::panels::PrAddonMode::Detail
-                        };
-                        let prereq_rx = follow_host.update(cx, |host, cx| {
-                            host.invoke_tool_with(
-                                prereq_tool,
-                                prereq_args,
-                                TOOL_CALL_TIMEOUT,
-                                scope,
-                                cx,
-                            )
-                        });
-                        let outcome = match prereq_rx {
-                            Ok(rx) => rx.await.unwrap_or_else(|_| {
-                                Err("Prerequisite PR transition cancelled.".into())
-                            }),
-                            Err(_) => Err("Panel host closed.".into()),
-                        };
-                        if outcome.is_err() {
-                            let _ = panel_weak.update(cx, |panel, _| {
-                                panel.clear_pr_addon_last_mode_if(&owner_for_revert, expected_mode);
-                            });
-                        }
-                        outcome
-                    } else {
-                        Ok(serde_json::Value::Null)
-                    };
-                    let final_outcome = match prereq_outcome {
-                        Ok(_) => {
-                            let next_rx = follow_host.update(cx, |host, cx| {
-                                host.invoke_tool_with(
-                                    &follow_tool,
-                                    tool_args,
-                                    TOOL_CALL_TIMEOUT,
-                                    scope,
-                                    cx,
-                                )
-                            });
-                            match next_rx {
-                                Ok(rx) => rx
-                                    .await
-                                    .unwrap_or_else(|_| Err("Panel tool call cancelled.".into())),
-                                Err(_) => Err("Panel host closed.".into()),
-                            }
-                        }
-                        Err(err) => Err(err),
-                    };
-                    if let Some(done_tx) = transition_done_tx {
-                        let _ = done_tx.send(true);
-                    }
-                    let _ = tx.send(final_outcome);
-                })
-                .detach();
-                return Ok(rx);
-            }
-            let call_rx = host.update(cx, |host, cx| {
+            Ok(host.update(cx, |host, cx| {
                 host.invoke_tool_with(tool_name, tool_args, TOOL_CALL_TIMEOUT, scope, cx)
-            });
-            if is_pr_transition_tool {
-                let (done_tx, done_rx) = tokio::sync::watch::channel(false);
-                panel.track_pr_transition(done_rx);
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                cx.spawn(async move |_, _| {
-                    let outcome = call_rx
-                        .await
-                        .unwrap_or_else(|_| Err("Panel tool call cancelled.".into()));
-                    let _ = done_tx.send(true);
-                    let _ = tx.send(outcome);
-                })
-                .detach();
-                return Ok(rx);
-            }
-            Ok(call_rx)
+            }))
         })
     }
 
@@ -1112,15 +1082,7 @@ impl ConnMacApp {
         }
 
         let live_tools = live_tools_map.remove(&addon.manifest.id);
-        let declared_tools = live_tools.as_deref().unwrap_or(&addon.manifest.tools);
-        let allowed_cold_webmcp = addon.manifest.webmcp && live_tools.is_none();
-        if !allowed_cold_webmcp && !declared_tools.iter().any(|t| t.name == tool_name) {
-            return Err(format_unknown_addon_tool(
-                &addon.manifest.id,
-                tool_name,
-                declared_tools,
-            ));
-        }
+        check_declares(&addon, live_tools.as_deref(), tool_name)?;
 
         Ok(conn_state::RightPanelTab::Addon(addon.manifest.id))
     }
@@ -1208,28 +1170,9 @@ impl ConnMacApp {
     }
 }
 
-/// Where agent tool `tool` took the Pull requests page: a pull request, or `Some(None)` for its
-/// inbox. `None` when it went nowhere, or `answer` does not say where. The page names the pull
-/// request it shows; one from before it did leaves the arguments to tell.
-fn pull_request_shown_by(
-    tool: &str,
-    args: &serde_json::Value,
-    answer: &serde_json::Value,
-) -> Option<Option<conn_state::thread_tabs::Destination>> {
-    use crate::panels::pull_request_of;
-    match tool {
-        "open_inbox" => Some(None),
-        "open_pull_request" => pull_request_of(answer)
-            .or_else(|| pull_request_of(args))
-            .map(Some),
-        "open_detail" | "switch_tab" => pull_request_of(answer).map(Some),
-        _ => None,
-    }
-}
-
 pub(super) struct OwnerPanelTarget {
     pub(super) context: crate::panels::web_panel::WebPanelContext,
-    has_project: bool,
+    pub(super) has_project: bool,
 }
 
 #[cfg(feature = "panel-mcp")]
@@ -1240,6 +1183,65 @@ impl OwnerPanelTarget {
             .project_key
             .as_deref()
             .unwrap_or(conn_mcp_client::bridge::DEFAULT_PROJECT_KEY)
+    }
+}
+
+/// Refuses `tool` when `addon` has no such tool: by what its page reported (`live`), else by its
+/// manifest. A WebMCP page that reported nothing yet answers for itself.
+pub(super) fn check_declares(
+    addon: &PanelAddon,
+    live: Option<&[PanelAddonTool]>,
+    tool: &str,
+) -> Result<(), String> {
+    let declared = live.unwrap_or(&addon.manifest.tools);
+    let answers_itself = addon.manifest.webmcp && live.is_none();
+    if answers_itself || declared.iter().any(|t| t.name == tool) {
+        return Ok(());
+    }
+    Err(format_unknown_addon_tool(
+        &addon.manifest.id,
+        tool,
+        declared,
+    ))
+}
+
+/// Refuses a call to the MCP add-on while Conn cannot read its servers, and tells its page.
+#[cfg(feature = "panel-mcp")]
+pub(super) fn check_mcp_store(
+    page: &Entity<crate::panels::web_panel::WebPanelHost>,
+    addon: &str,
+    tool: &str,
+    cx: &mut App,
+) -> Result<(), String> {
+    if addon != crate::panels::addons::MCP_ADDON_ID {
+        return Ok(());
+    }
+    conn_mcp_client::disk::verify_store_readable().inspect_err(|_| {
+        page.update(cx, |page, cx| {
+            page.report_tool_error(tool, crate::panels::MCP_PREPARATION_FAILURE, cx);
+        });
+    })
+}
+
+/// An answer that says only whether it worked.
+fn plain_response(
+    request_id: String,
+    device_name: String,
+    error: Option<String>,
+) -> DesktopPanelResponse {
+    DesktopPanelResponse {
+        panel: conn_contract::AgentPanelResponse {
+            request_id,
+            ok: error.is_none(),
+            device_name: Some(device_name),
+            error,
+            database: None,
+            mcp: None,
+            mcp_call: None,
+            addon_result: None,
+            devices_status: None,
+        },
+        selection: None,
     }
 }
 

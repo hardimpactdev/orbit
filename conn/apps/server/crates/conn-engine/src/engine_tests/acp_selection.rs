@@ -221,6 +221,7 @@ impl ConnServer {
             Err(
                 DispatchError::Rejected(m)
                 | DispatchError::ThreadArchived(m)
+                | DispatchError::InVoiceCall(m)
                 | DispatchError::SelectionRefused(crate::commands::SelectionRefusal {
                     message: m,
                     ..

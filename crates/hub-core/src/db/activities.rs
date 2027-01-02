@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
+use orbit_hub_shared_operations::TaskTarget;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -59,6 +60,9 @@ pub struct Activity {
     pub target_node: Option<String>,
     pub target_type: Option<String>,
     pub target_id: Option<String>,
+    /// The task that [`Self::task`] names, as the reader may see it ([`crate::extensions::task_targets`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<TaskTarget>,
     pub operation_id: Option<String>,
     pub duration_ms: Option<i64>,
     pub exit_code: Option<i64>,
@@ -67,6 +71,14 @@ pub struct Activity {
 }
 
 impl Activity {
+    /// The ID of the task that the call named, if it named one.
+    pub fn task(&self) -> Option<i64> {
+        let id = self.target_id.as_deref()?;
+        (self.target_type.as_deref() == Some("task"))
+            .then(|| id.parse().ok())
+            .flatten()
+    }
+
     /// The lean list row: no request id, caller address, exit code or properties.
     pub fn row(&self) -> Value {
         let mut v = serde_json::json!(self);
@@ -93,6 +105,7 @@ fn activity_row(r: &Row) -> Result<Activity> {
         target_node: r.try_get(8)?,
         target_type: r.try_get(9)?,
         target_id: r.try_get(10)?,
+        target: None,
         operation_id: r.try_get(11)?,
         duration_ms: r.try_get(12)?,
         exit_code: r.try_get(13)?,
@@ -125,7 +138,25 @@ pub async fn read_sampled(
     .is_some())
 }
 
+/// Records `a`, work of the Hub itself unless it names a node, and counts its command ([`super::counters`]) in one
+/// transaction. Successful reads are sampled, so they do not count.
 pub async fn insert(a: &NewActivity) -> Result<i64> {
+    insert_from(a, super::counters::HUB).await
+}
+
+/// Records `a`, a request from outside, as [`insert`] does. One without a node was refused before its caller was known, so it
+/// never counts as the Hub's own work.
+pub async fn insert_request(a: &NewActivity) -> Result<i64> {
+    insert_from(a, super::counters::UNKNOWN).await
+}
+
+/// `nobody` is the caller that `a` counts for when it names no node.
+async fn insert_from(a: &NewActivity, nobody: &'static str) -> Result<i64> {
+    // On the heap: deep jobs record an activity too, and their stack has no room for a transaction more.
+    Box::pin(super::transaction(async |_| insert_in_tx(a, nobody).await)).await
+}
+
+async fn insert_in_tx(a: &NewActivity, nobody: &'static str) -> Result<i64> {
     let id = sql(
         "INSERT INTO activities (request_id, command, method, path, status, http_status, error_code, message,
              caller_ip, target_node, target_type, target_id, operation_id, duration_ms, properties, created_at, caller_node)
@@ -155,6 +186,9 @@ pub async fn insert(a: &NewActivity) -> Result<i64> {
     let read = a.status == "succeeded" && matches!(a.method.as_str(), "GET" | "HEAD");
     if !read && !a.command.starts_with("activity:") {
         crate::realtime::created(crate::realtime::Record::Activity(id)).await?;
+    }
+    if !read {
+        super::counters::count_command(a, nobody).await?;
     }
     Ok(id)
 }

@@ -48,7 +48,9 @@ pub use fetch::{askpass_env, fetch, remote_head, FetchInput, Fetched};
 pub use hardened::HardenedGit;
 pub use history::{history_read, Answer, History, HistoryInput, Query as HistoryQuery};
 pub use read::{worktree_clean, worktree_read, ReadInput as WorktreeInput, Worktree};
-pub use source::{head_objects, is_tree_path, source_files, SourceEntry};
+pub use source::{
+    committed_files, head_objects, is_tree_path, source_files, Committed, SourceEntry,
+};
 
 /// The `user.name` an Instance's agents commit under when nothing names another: a Linux container's system Git
 /// configuration and a macOS guest checkout's own configuration both carry it.

@@ -40,6 +40,11 @@ Orbit installs and updates every provider CLI and owns PATH. The Conn Server nev
 updates or removes one (Nick, 2026-11-20). Providers sign in through Orbit's AI router; the
 server never holds provider account tokens. See [Provider CLIs](https://github.com/nckrtl/conn/blob/6a1f49065cd0d27d6806525b80e785b5e90f14e2/apps/conn-gpui/docs/reference/conn-features.md#provider-clis).
 
+## Voice calls
+
+The server serves live voice calls on idle Codex threads: [voice-calls.md](voice-calls.md) is
+their contract. It serves no other provider's.
+
 ## Not served, by decision
 
 The Conn Server does not serve these client areas (Nick, 2026-11-20). They stay unregistered,

@@ -755,3 +755,124 @@ fn an_update_that_loses_its_domain_at_commit_withdraws_its_candidate() {
         );
     }));
 }
+
+/// A Hub restart while the create waits for its strict node: the resumed create asks again before anything goes to Caddy. It goes
+/// live when the node admits everyone, and leaves no site and no way behind when an operator closed one by then.
+#[test]
+fn a_resumed_create_asks_for_the_web_ports_again() {
+    use crate::locks::{Key, ResourceKind};
+    use laravel::crypt::{Cipher, Encrypter};
+    use orbit_hub_core::firewall::{exposures::refresh, fake};
+    use orbit_proto::firewall::exposure::Zone;
+
+    for denied in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let agent = Agent::new(|kind, _| match kind {
+            action::INSTANCE_CREATE => Ok(json!({
+                "container": "instance-1", "address": "10.253.0.21", "branch": "main",
+                "commit": "1111111111111111111111111111111111111111", "container_from": "image",
+                "seed": {"snapshot": "seed-1"}, "steps": [], "units": [], "started": [],
+                "conn": {"environment_id": "env-1"}, "mail": {}, "phases": {},
+            })),
+            action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => Ok(json!({"installed": []})),
+            _ => Ok(json!({})),
+        });
+        // Every site that Caddy was sent.
+        let sites = || {
+            let runs = agent.runs().into_iter();
+            let sent = runs.filter(|run| run.kind == action::ROUTE_CADDY_CONVERGE);
+            sent.flat_map(|run| run.params["sites"].as_array().cloned().unwrap())
+                .map(|site| site["domain"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let first = crate::app::testing_on(&path, &key, agent.clone());
+        let id = laravel::testing::__run(first.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let s = state(&first).await;
+            let now = Utc::now();
+            db::insert_node("dev", "10.9.0.5", &["app-dev".into()], now)
+                .await
+                .unwrap();
+            db::set_role("dev", "app-dev", "active", now).await.unwrap();
+            db::set_nats_key("dev", "synthetic-dev").await.unwrap();
+            db::record_seal_key("dev", &agent.seal_key("dev"))
+                .await
+                .unwrap();
+            agent.keep_firewall("dev", fake::Node::default());
+            fake::announce_strict(&s, "dev").await;
+            crate::presence::test_seen("dev", "0.1.0", now)
+                .await
+                .unwrap();
+            refresh(&s).await;
+            let project = json!({"slug": "shop", "type": "laravel-app", "default_branch": "main",
+                "repository_url": "https://github.com/acme/shop.git", "root": "public"});
+            let (status, res) = call(&s, Method::POST, "/api/v1/projects", Some(project)).await;
+            assert_eq!(status, StatusCode::CREATED, "{res}");
+            let lock = Key::new(ResourceKind::FirewallSend, "dev");
+            let busy = s.locks.claim([lock], None).await.unwrap();
+            let body = json!({"project": "shop", "node": "dev", "name": "default",
+                "domain": "shop.example.test"});
+            let (status, res) = call(&s, Method::POST, "/api/v1/instances", Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            let id = res["data"]["id"].as_str().unwrap().to_owned();
+            // Its own send claim on the node says that it got as far as the way to the site.
+            let send = Key::new(ResourceKind::RouteSend, "dev");
+            for _ in 0..1000 {
+                if s.locks.held(&send) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(s.locks.held(&send));
+            std::mem::forget(busy);
+            id
+        }));
+        drop(first);
+        assert_eq!(sites(), [""; 0]);
+
+        let second = crate::app::testing_on(&path, &key, agent.clone());
+        laravel::testing::__run(second.scope(async || {
+            let s = state(&second).await;
+            if denied {
+                let rule = db::firewall::NewRule {
+                    node: "dev",
+                    action: "deny",
+                    port: "443",
+                    protocol: "udp",
+                    source: "any",
+                    label: None,
+                };
+                db::firewall::insert(&rule, Utc::now()).await.unwrap();
+                db::sql("UPDATE firewall_rules SET status = 'active', held = 1")
+                    .unwrap()
+                    .statement()
+                    .await
+                    .unwrap();
+            }
+            crate::presence::test_seen("dev", "0.1.0", Utc::now())
+                .await
+                .unwrap();
+            fake::announce_strict(&s, "dev").await;
+            crate::operations::resume(&s).await.unwrap();
+            let done = finished(&s, &id).await;
+            let route = rdb::by_domain("shop.example.test").await.unwrap().unwrap();
+            if denied {
+                assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
+                assert!(done["error"].as_str().unwrap().contains("denies 443/udp"));
+                assert_eq!(route.status, "failed");
+                assert_eq!(sites(), [""; 0]);
+            } else {
+                assert_eq!(done["status"], "succeeded", "{done}");
+                assert_eq!(route.status, "active");
+                assert_eq!(sites(), ["shop.example.test"]);
+            }
+            assert_eq!(db::held_paths::list().await.unwrap(), []);
+            refresh(&s).await;
+            let held = agent.firewall("dev", |f| f.held.clone()).unwrap();
+            let public = held.exposures.iter().any(|e| e.zone == Zone::Wan);
+            assert_eq!(public, !denied);
+        }));
+    }
+}

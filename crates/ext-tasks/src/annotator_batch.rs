@@ -11,7 +11,7 @@
 //!
 //! Every check that asks the Host runs before [`annotation::arrive`], whose transactions refuse Host calls. Both entries
 //! then go through [`annotation::arrive`]: the Project's annotator reservation, `batch_id` idempotency and the late
-//! batch routing by the reserved task's stage. A batch that finds the Project free creates an interactive task in
+//! batch routing by the reserved task's stage. A batch that finds the Project free creates a manual task in
 //! `backlog` with its start requested. After commit, promotion checks the brief, evidence and runner.
 //! A late batch for a task still in `backlog` or `todo` stays held and never joins the brief: it goes as the
 //! task's first follow-up turn once the task edits ([`annotation::drain`]).

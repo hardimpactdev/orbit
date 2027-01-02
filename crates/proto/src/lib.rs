@@ -21,6 +21,7 @@ pub use action_codes::{ACTION_CODES, ACTION_STEPS, is_action_code, is_action_ste
 pub use action_error::{ACTION_FAILED, ActionError};
 pub mod ingress;
 
+pub mod advisories;
 pub mod apt_repository;
 pub mod ask;
 pub mod bulk;
@@ -28,6 +29,8 @@ pub mod bus_role;
 pub mod cluster;
 pub mod conn;
 pub mod create_failure;
+pub mod dashboard;
+pub mod database_servers;
 pub mod dependencies;
 mod development_mail;
 pub mod docker;
@@ -40,6 +43,7 @@ pub mod github_credentials;
 pub mod health_check;
 pub mod host_link;
 pub mod hub_switch;
+pub mod hub_url;
 pub mod identity;
 pub mod instance;
 pub mod instance_check;
@@ -59,8 +63,10 @@ pub mod nats;
 pub mod nested_fleet;
 pub mod node_key;
 pub mod object;
+pub mod packages;
 pub mod phases;
 pub mod pki;
+pub mod process_states;
 pub mod production;
 pub mod provider_cli;
 pub mod provider_template;
@@ -74,6 +80,7 @@ pub mod seal;
 pub mod server_binary;
 pub mod state;
 pub mod storage;
+pub mod task_insights;
 pub mod tool_pins;
 pub mod version;
 pub mod vm_link;
@@ -87,6 +94,10 @@ pub use role_settings::{RoleSettingError, RoleSettings};
 /// The NATS subject prefix when `ORBIT_SUBJECT_PREFIX` is unset. The Hub and every agent
 /// must use the same prefix.
 pub const DEFAULT_SUBJECT_PREFIX: &str = "orbit";
+
+/// The component a release manifest names Orbit Agent's builds by (`agent-<platform>` entries). The Hub admits and the
+/// agent installs a pin from a manifest only under this name.
+pub const AGENT_COMPONENT: &str = "agent";
 
 /// Whether `token` can stand as one NATS subject token (a node name or the subject prefix).
 pub fn is_subject_token(token: &str) -> bool {
@@ -213,7 +224,7 @@ pub use macos_signing::MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY;
 
 /// The agent carries out `macos.ios_delivery` (advertised dynamically when a valid root-owned
 /// `ios-delivery.toml` is present on a macOS node).
-pub use ios_delivery::MACOS_IOS_DELIVERY_CAPABILITY;
+pub use ios_delivery::{IOS_DELIVERY_BULK_INPUT_CAPABILITY, MACOS_IOS_DELIVERY_CAPABILITY};
 
 /// Policy-gated macOS node capabilities advertised dynamically in [`state::NodeState`] only by
 /// nodes whose local root-owned policy files enable them.
@@ -223,11 +234,16 @@ pub const NODE_CAPABILITIES: &[&str] = &[
     MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY,
     MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY,
     MACOS_IOS_DELIVERY_CAPABILITY,
+    IOS_DELIVERY_BULK_INPUT_CAPABILITY,
 ];
 
 /// The macOS agent carries out `devices.converge` ([`action::DEVICES_CONVERGE`]). An agent that implements it adds this to
 /// its [`state::NodeState::extra_capabilities`]; the Hub sends the order to no other.
 pub const DEVICES_CONVERGE_CAPABILITY: &str = "devices.converge";
+
+/// The agent carries out `remote_control_terminal.converge` ([`action::REMOTE_CONTROL_TERMINAL_CONVERGE`]). An agent that
+/// implements it adds this to its [`state::NodeState::extra_capabilities`]; the Hub sends the order to no other.
+pub const REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY: &str = "remote_control_terminal.converge";
 
 /// The agent reads the names orders give the Hub, Conn, Conn Server and the Agent themselves since the rename: the
 /// `conn_server` pin of `node.converge`, and the `hub` guest of a nested fleet. This Hub sends those names to every agent.
@@ -237,6 +253,11 @@ pub const PRESENT_NAMES_CAPABILITY: &str = "names.present";
 /// The agent pins the Hub's public key an order carries ([`bulk::HUB_KEY_PARAM`]) and reports the pinned one
 /// ([`state::AgentState::hub_public_key`]). It tells an agent that has pinned none yet from one that cannot.
 pub const HUB_KEY_PIN_CAPABILITY: &str = "hub_key.pin";
+
+/// The agent keeps the Hub's HTTP origin an order carries ([`hub_url::PARAM`]) and reports the one it keeps
+/// ([`state::AgentState::hub_url`]). An agent that implements it adds this to its [`state::NodeState::extra_capabilities`];
+/// the Hub sends the origin to no other. It is not in [`CAPABILITIES`]: each agent announces it of its own accord.
+pub const HUB_URL_CAPABILITY: &str = "hub.url";
 
 /// The agent serves, reads and uploads artifacts over the bulk lane ([`action::BULK_OFFER`], [`action::BULK_FETCH`],
 /// [`action::BULK_RELEASE`] and orders of [`bulk::Carrier::Bulk`]). A macOS agent exchanges artifacts with the Hub's store
@@ -253,6 +274,17 @@ pub const FIREWALL_SNAPSHOT_CAPABILITY: &str = "firewall.snapshot";
 /// sends it none of these.
 pub const FIREWALL_STRICT_CAPABILITY: &str = "firewall.strict";
 
+/// The agent reports the access of its confirmed firewall and what became of the last switch of it
+/// ([`firewall::Report::access`], [`firewall::switch`]), and takes an order that names one ([`firewall::Apply::switch`]). The
+/// Hub switches no other node.
+pub const FIREWALL_ACCESS_CAPABILITY: &str = "firewall.access";
+
+/// The agent reads the rules in `ufw` that are not Orbit's ([`rpc::FirewallUfwPreflight`]), retires a shared host's `ufw`
+/// ([`action::FIREWALL_UFW_RETIRE`]) and reports its mode and what became of that ([`firewall::Report::retirement`]). The
+/// Hub sends neither to an agent without it. Only a Linux agent has the handlers, and adds this to its
+/// [`state::NodeState::extra_capabilities`]; every agent reports [`CAPABILITIES`].
+pub const FIREWALL_UFW_RETIRE_CAPABILITY: &str = "firewall.ufw_retire";
+
 /// The agent takes the addresses its peers reach it at from a firewall snapshot ([`firewall::Snapshot::peer_addresses`]),
 /// serves its artifacts on these alone, and opens grants to them. It keeps the grants of a split worker release until the
 /// Hub settles them ([`production::SplitCutoverPhase::SettleGrants`]). The Hub sends neither to an agent without it.
@@ -261,6 +293,11 @@ pub const FIREWALL_GRANTS_CAPABILITY: &str = "firewall.grants";
 /// The agent runs a docker Process with the `command` its order carries, in place of the image's `CMD`. An older agent
 /// would drop the member, or read a confined order that has one as a systemd unit, so the Hub sends it no such order.
 pub const PROCESS_DOCKER_COMMAND_CAPABILITY: &str = "process.docker_command";
+
+/// The agent has a docker Process's image check its files before a container with them takes the place of another
+/// ([`docker::DockerStartup::check_command`]). An older agent would drop the member and replace the container unchecked, so the
+/// Hub sends it no such order.
+pub const PROCESS_STARTUP_CHECK_CAPABILITY: &str = "process.startup_check";
 
 /// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
 /// gates newer orders on these, never on a version.
@@ -271,8 +308,10 @@ pub const CAPABILITIES: &[&str] = &[
     BULK_LANE_CAPABILITY,
     FIREWALL_SNAPSHOT_CAPABILITY,
     FIREWALL_STRICT_CAPABILITY,
+    FIREWALL_ACCESS_CAPABILITY,
     FIREWALL_GRANTS_CAPABILITY,
     PROCESS_DOCKER_COMMAND_CAPABILITY,
+    PROCESS_STARTUP_CHECK_CAPABILITY,
 ];
 
 /// The role of the Hub's own node.
@@ -548,6 +587,10 @@ pub mod action {
     pub const METRICS_EXPORTER_CONVERGE: &str = "metrics.exporter_converge";
     /// Removes the node's Orbit-managed native metrics configuration.
     pub const METRICS_EXPORTER_REMOVE: &str = "metrics.exporter_remove";
+    /// Installs and converges the native cAdvisor of a node without Docker ([`super::metrics::CadvisorConverge`]).
+    pub const METRICS_CADVISOR_CONVERGE: &str = "metrics.cadvisor_converge";
+    /// Removes the native cAdvisor, if the node has one.
+    pub const METRICS_CADVISOR_REMOVE: &str = "metrics.cadvisor_remove";
     /// Applies just the metrics-only Caddy listener when the scraper changes.
     pub const METRICS_CADDY_CONFIGURE: &str = "metrics.caddy_configure";
     pub const ROUTE_CADDY_CHANGE: &str = "route.caddy_change";
@@ -561,8 +604,13 @@ pub mod action {
     pub const CLUSTER_CADDY_CONFIGURE: &str = "cluster.caddy_configure";
     /// Checks the candidate's and the members' HTTPS listeners under the Fleet Root CA.
     pub const CLUSTER_ROUTER_PROBE: &str = "cluster.router_probe";
-    /// Params `{"driver", "slug", "tag", "port", "address", "password", ...}`. Runs a managed PostgreSQL, MySQL or Valkey server.
+    /// Params `{"driver", "slug", "tag", "port", "address", "password", ...}`. Runs a managed PostgreSQL, MySQL or Valkey server. One that
+    /// runs is left as it is, unless its addresses change.
     pub const DATABASE_SERVER_CREATE: &str = "database_server.create";
+    /// Params: [`DATABASE_SERVER_CREATE`]'s. A person restarts the server: its container is made anew on the same volume, with the command
+    /// that servers have now. Answers as [`DATABASE_SERVER_CREATE`] and `{"restarted": true}`, which only a new container has. It is no
+    /// option of the create: an older agent would leave that out, and answer that all is well.
+    pub const DATABASE_SERVER_RESTART: &str = "database_server.restart";
     /// Params `{"driver", "slug", ...}`. Creates a database and its owner (SQL) or ACL user (Valkey).
     pub const DATABASE_CREATE: &str = "database.create";
     /// Params `{"driver", "address", "port", "root_password", "database", "username", "password"}`.
@@ -648,6 +696,8 @@ pub mod action {
     pub const INSTANCE_EXEC: &str = "instance.exec";
     pub const INSTANCE_TASK_EXPORT: &str = "instance.task_export";
     pub const INSTANCE_TASK_VERIFY: &str = "instance.task_verify";
+    /// Fast-forward a clean task branch to a proven published head.
+    pub const INSTANCE_TASK_SYNC: &str = "instance.task_sync";
     pub const INSTANCE_TASK_MERGE_BASE: &str = "instance.task_merge_base";
     /// A production Instance's retained `old` serves again through the same switch, checks and retire as a deploy.
     pub const INSTANCE_ROLLBACK: &str = "instance.rollback";
@@ -779,22 +829,41 @@ pub mod action {
     /// Params `{"instance_id", "subjects"}`. Revokes the sessions under the subjects on the Instance's Conn Server through its HTTP API, which
     /// closes their sockets at once. Answers `{"revoked", "absent"}`.
     pub const CONN_SESSION_REVOKE: &str = "conn.session_revoke";
-    /// Params `{"instance_id"?, "peer_ip"}`, macOS hosts only. Closes every live Remote Control connection from
-    /// WireGuard address `peer_ip` to Instance `instance_id`, or to the host app, the device relay and every Instance
-    /// when `instance_id` is absent, and refuses that peer's new connections there for
-    /// [`crate::remote_control::DROP_REFUSAL_SECS`]. Conn Server routes and other peers are untouched. Answers
-    /// `{"dropped"}`, the number of VM route connections closed.
+    /// Params `{"instance_id"?, "peer_ip", "scope"?}`. Closes every live Remote Control connection from WireGuard
+    /// address `peer_ip` to Instance `instance_id`, or to the host app, the device relay, every Instance and the node's
+    /// Terminal when `instance_id` is absent, and refuses that peer's new connections there for
+    /// [`crate::remote_control::DROP_REFUSAL_SECS`]. `scope` ([`crate::remote_control::DropPeerScope`]) limits it to
+    /// some of these; absent means all. A VM has no Terminal, so an `instance_id` with the scope `terminal` is refused. A
+    /// Mac agent that predates `scope` ignores it, and has no Terminal. Conn Server routes and other peers are untouched.
+    /// Answers `{"dropped"}`, the number of VM route connections closed.
+    ///
+    /// A Linux node serves only the Terminal and refuses an `instance_id`. The scope `host` drops nothing there, and
+    /// `dropped` counts no Terminal stream, so it is always 0.
     pub const REMOTE_CONTROL_DROP_PEER: &str = "remote_control.drop_peer";
     /// Params [`crate::host_link::DevicesOrder`] `{"settings": {"enabled", "allow_agents"}, "identity"?}`, macOS hosts
     /// only. Applies the device relay's settings without touching Remote Control, and reports the order's digest as
     /// [`crate::state::NodeState::device_settings`]. The Hub sends it only to an agent that reports
     /// [`super::DEVICES_CONVERGE_CAPABILITY`].
     pub const DEVICES_CONVERGE: &str = "devices.converge";
+    /// Params [`crate::remote_control::RemoteControlTerminalOrder`] `{"enabled", "login_user"?, "listen_ip"?,
+    /// "allowed_peers"}`. Turns the node's Remote Control Terminal on or off, and reports the order's digest as
+    /// [`crate::state::NodeState::remote_control_terminal_digest`]. Only for an agent that reports
+    /// [`super::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY`]. Answers `{"status", "digest", "state"}`, with the node's
+    /// [`crate::state::NodeState`]: a Linux node's whole, a Mac's without what takes a scan. A Terminal that cannot serve
+    /// is a status, not a failure. The order in force again keeps a Rex that answers, with its sessions, and starts one
+    /// that ended.
+    pub const REMOTE_CONTROL_TERMINAL_CONVERGE: &str = "remote_control_terminal.converge";
     /// Applies the complete, numbered firewall snapshot of a node. Uses [`crate::firewall::Apply`]. The Hub sends it, and
     /// [`crate::firewall::SNAPSHOT_PARAM`] beside other orders, only to an agent that reports
     /// [`super::FIREWALL_SNAPSHOT_CAPABILITY`]. A repeat of the applied snapshot succeeds and touches nothing; a lower
     /// revision, or the same one with other content, is refused.
     pub const FIREWALL_APPLY: &str = "firewall.apply";
+    /// Has Orbit's own table decide on a shared host in place of `ufw`, which it switches off and leaves installed. Uses
+    /// [`crate::firewall::Retire`]. Only for an agent that reports [`super::FIREWALL_UFW_RETIRE_CAPABILITY`]. The node keeps
+    /// it once it reached the Hub with `ufw` on and again with `ufw` off, and otherwise brings `ufw` back before its table
+    /// goes. Answers the [`crate::firewall::switch::Retirement`], which `firewall.list` names too, so a lost answer needs no
+    /// second order. The same order again answers the same and changes nothing.
+    pub const FIREWALL_UFW_RETIRE: &str = "firewall.ufw.retire";
     /// Params `{"manager", "package", "desired_version", "package_owned", "repository", "repository_packages"}`.
     /// Installs a Tool's package; refuses a present package Orbit does not own.
     pub const TOOL_INSTALL: &str = "tool.install";
@@ -947,12 +1016,15 @@ pub mod action {
         ROUTE_CADDY_CONVERGE,
         METRICS_EXPORTER_CONVERGE,
         METRICS_EXPORTER_REMOVE,
+        METRICS_CADVISOR_CONVERGE,
+        METRICS_CADVISOR_REMOVE,
         METRICS_CADDY_CONFIGURE,
         ROUTE_CADDY_CHANGE,
         ROUTE_CADDY_SWITCH,
         ROUTE_INGRESS_WATCH,
         ROUTE_CACHE_PURGE,
         DATABASE_SERVER_CREATE,
+        DATABASE_SERVER_RESTART,
         DATABASE_CREATE,
         DATABASE_REGISTER,
         DATABASE_TEST_CLEAN,
@@ -976,6 +1048,7 @@ pub mod action {
         INSTANCE_TASK_EXPORT,
         INSTANCE_TASK_VERIFY,
         INSTANCE_TASK_MERGE_BASE,
+        INSTANCE_TASK_SYNC,
         INSTANCE_ROLLBACK,
         INSTANCE_RELEASE_READ,
         INSTANCE_RELEASE_ENVIRONMENT,
@@ -1014,7 +1087,9 @@ pub mod action {
         CONN_SESSION_REVOKE,
         REMOTE_CONTROL_DROP_PEER,
         DEVICES_CONVERGE,
+        REMOTE_CONTROL_TERMINAL_CONVERGE,
         FIREWALL_APPLY,
+        FIREWALL_UFW_RETIRE,
         TOOL_INSTALL,
         TOOL_UPDATE,
         TOOL_REMOVE,

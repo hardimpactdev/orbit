@@ -3,8 +3,8 @@
 
 use gpui_kit::App;
 
-use super::super::composer_state::ComposerDraft;
-use super::{AttachmentUploadStatus, Composer, PendingAttachment};
+use super::super::composer_state::{ComposerDraft, queued_edit_key};
+use super::{AttachmentUploadStatus, Composer, ComposerEvent, PendingAttachment};
 use crate::drafts::{DraftAttachment, DraftContent};
 
 /// The part of a draft that outlives the process: its text and its uploaded attachments.
@@ -40,40 +40,47 @@ fn attachment_name_and_size(attachment: &conn_contract::ChatAttachment) -> (Stri
 pub(super) fn before_draft(returned: String, draft: &str) -> String {
     if draft.trim().is_empty() {
         returned
+    } else if returned.trim().is_empty() {
+        draft.to_owned()
     } else {
         format!("{returned}\n\n{draft}")
     }
 }
 
 impl Composer {
-    /// Calls `visit(key, text, attachment count)` for every draft the composer holds: each
-    /// parked one, then the live one under the active key.
-    pub(crate) fn visit_drafts(&self, cx: &App, mut visit: impl FnMut(&str, &str, usize)) {
+    /// Calls `visit(key, text, attachments)` for every draft the composer holds: each parked one,
+    /// then the live one under the active key. During a queued edit no draft is live, and its
+    /// thread's is the one a switch would park now ([`Self::draft_after_unsaved_edit`]).
+    fn each_draft(&self, cx: &App, mut visit: impl FnMut(&str, &str, &[PendingAttachment])) {
+        let editing = self.editing_queued.as_ref();
+        let edited_thread = editing.map(|editing| editing.thread_key.as_str());
         for (key, draft) in self.drafts.parked_drafts() {
-            visit(key, &draft.text, draft.attachments.len());
+            if Some(key) != edited_thread {
+                visit(key, &draft.text, &draft.attachments);
+            }
         }
-        if let Some(key) = self.drafts.active_key() {
+        if let Some(editing) = editing {
+            let draft = self.draft_after_unsaved_edit(editing, cx);
+            visit(&editing.thread_key, &draft.text, &draft.attachments);
+        } else if let Some(key) = self.drafts.active_key() {
             let text = self.textarea.read(cx).value();
-            visit(key, &text, self.attachments.len());
+            visit(key, &text, &self.attachments);
         }
+    }
+
+    /// Calls `visit(key, text, attachment count)` for every draft the composer holds.
+    pub(crate) fn visit_drafts(&self, cx: &App, mut visit: impl FnMut(&str, &str, usize)) {
+        self.each_draft(cx, |key, text, attachments| {
+            visit(key, text, attachments.len());
+        });
     }
 
     /// What every draft holds that outlives a restart, by store key.
     pub(crate) fn saved_drafts(&self, cx: &App) -> Vec<(String, DraftContent)> {
-        let mut saved: Vec<(String, DraftContent)> = self
-            .drafts
-            .parked_drafts()
-            .map(|(key, draft)| {
-                (
-                    key.to_owned(),
-                    saved_content(&draft.text, &draft.attachments),
-                )
-            })
-            .collect();
-        if let Some(key) = self.drafts.active_key() {
-            let text = self.textarea.read(cx).value().to_string();
-            saved.push((key.to_owned(), saved_content(&text, &self.attachments)));
-        }
+        let mut saved = Vec::new();
+        self.each_draft(cx, |key, text, attachments| {
+            saved.push((key.to_owned(), saved_content(text, attachments)));
+        });
         saved
     }
 
@@ -91,13 +98,20 @@ impl Composer {
     }
 
     /// Replaces the live draft with its entry in `saved` (none empties it), without moving the
-    /// keyboard: an update handover's outgoing app had the last word on it.
+    /// keyboard: an update handover's outgoing app had the last word on it. That ends a queued
+    /// edit, whose thread's draft is replaced.
     pub(crate) fn replace_live_draft(
         &mut self,
         saved: &std::collections::HashMap<String, DraftContent>,
         window: &mut gpui_kit::Window,
         cx: &mut gpui_kit::Context<'_, Self>,
     ) {
+        if let Some(editing) = self.editing_queued.take() {
+            let _ = self
+                .drafts
+                .switch(Some(&editing.thread_key), ComposerDraft::default());
+            cx.emit(ComposerEvent::CancelEditQueuedMessage);
+        }
         let Some(key) = self.drafts.active_key() else {
             return;
         };
@@ -179,12 +193,27 @@ impl Composer {
     }
 
     /// Drops `key`'s draft once it is sent or discarded (`clearDraftThread`) and returns what
-    /// it held, for an undo. The live draft clears on the next sync.
-    pub(crate) fn discard_draft_key(&mut self, key: &str, cx: &App) -> Option<DraftContent> {
-        let live = (self.drafts.active_key() == Some(key)).then(|| {
-            let text = self.textarea.read(cx).value().to_string();
-            saved_content(&text, &self.attachments)
-        });
+    /// it held, for an undo. The live draft clears on the next sync, and so does a queued edit in
+    /// the draft's thread, which ends.
+    pub(crate) fn discard_draft_key(
+        &mut self,
+        key: &str,
+        cx: &mut gpui_kit::Context<'_, Self>,
+    ) -> Option<DraftContent> {
+        let edit = self
+            .editing_queued
+            .take_if(|editing| editing.thread_key == key);
+        let live = if let Some(editing) = edit {
+            let draft = self.draft_after_unsaved_edit(&editing, cx);
+            let _ = self.drafts.discard(&queued_edit_key(&editing.run_id));
+            cx.emit(ComposerEvent::CancelEditQueuedMessage);
+            Some(saved_content(&draft.text, &draft.attachments))
+        } else {
+            (self.drafts.active_key() == Some(key)).then(|| {
+                let text = self.textarea.read(cx).value().to_string();
+                saved_content(&text, &self.attachments)
+            })
+        };
         let parked = self
             .drafts
             .discard(key)

@@ -16,6 +16,7 @@ pub mod exposures;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fake;
 pub mod paths;
+pub mod preview;
 pub mod snapshot;
 
 use std::net::IpAddr;
@@ -1039,6 +1040,7 @@ mod tests {
             protocol: protocol.into(),
             port: port.into(),
             status: "active".into(),
+            waiting: false,
             error_code: None,
             drift: drift::UNVERIFIABLE.into(),
             drift_at: None,

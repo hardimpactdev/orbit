@@ -110,15 +110,14 @@ struct PullRepo {
 }
 
 #[derive(Serialize)]
-struct Text<'a> {
-    title: &'a str,
+struct Update<'a> {
     body: &'a str,
 }
 
 #[derive(Serialize)]
 struct Open<'a> {
-    #[serde(flatten)]
-    text: Text<'a>,
+    title: &'a str,
+    body: &'a str,
     head: &'a str,
     base: &'a str,
     draft: bool,
@@ -209,12 +208,11 @@ fn not_open() -> Refusal {
 }
 
 /// What a publication does on GitHub.
-#[derive(Debug, PartialEq, Eq)]
 enum Target {
     /// Open the task's first pull request.
     Open,
-    /// Update the task's open pull request with this number.
-    Update(u64),
+    /// Update the task's verified open pull request.
+    Update(Box<Pull>),
 }
 
 /// A task with a recorded pull request only ever updates that one, still open on its branch; only a task with none
@@ -222,8 +220,8 @@ enum Target {
 fn target(open: Option<Pull>, recorded: Option<u64>) -> HostResult<Target> {
     match (open, recorded) {
         (None, None) => Ok(Target::Open),
-        (Some(pull), None) => Ok(Target::Update(pull.number)),
-        (Some(pull), Some(number)) if pull.number == number => Ok(Target::Update(number)),
+        (Some(pull), None) => Ok(Target::Update(Box::new(pull))),
+        (Some(pull), Some(number)) if pull.number == number => Ok(Target::Update(Box::new(pull))),
         (_, Some(_)) => Err(not_open()),
     }
 }
@@ -345,10 +343,6 @@ async fn publish(
 ) -> HostResult<Pull> {
     let path = format!("{}/pulls", branch.repository.path());
     let call = |method, path: &str| request(api, token, method, path);
-    let text = Text {
-        title: &review.title,
-        body: &review.body,
-    };
     let commit = review.commit.as_str();
     let open = branch
         .open_pull(commit, &HEAD_LAG, || list(api, token, branch))
@@ -358,7 +352,8 @@ async fn publish(
             send(
                 call(Method::POST, &path)
                     .json_body(&Open {
-                        text,
+                        title: &review.title,
+                        body: &review.body,
                         head: branch.head,
                         base: branch.base,
                         draft: review.draft,
@@ -367,11 +362,12 @@ async fn publish(
             )
             .await?
         }
-        // Only edit the review text. An existing draft stays under its owner’s control.
-        Target::Update(number) => {
+        Target::Update(pull) if review.preserve_body => *pull,
+        // Preserve the existing title and draft status, including edits made on GitHub.
+        Target::Update(pull) => {
             send(
-                call(Method::PATCH, &format!("{path}/{number}"))
-                    .json_body(&text)
+                call(Method::PATCH, &format!("{path}/{}", pull.number))
+                    .json_body(&Update { body: &review.body })
                     .map_err(|_| failed())?,
             )
             .await?
@@ -399,14 +395,137 @@ mod tests {
     const STALE: (&str, &str) = ("0ld", "orbit[bot]");
     const FRESH: (&str, &str) = (REVIEWED, "orbit[bot]");
 
-    fn pull((sha, login): (&str, &str)) -> Pull {
-        serde_json::from_value(serde_json::json!({
+    fn pull(data: (&str, &str)) -> Pull {
+        serde_json::from_value(pull_json(data)).unwrap()
+    }
+
+    fn pull_json((sha, login): (&str, &str)) -> serde_json::Value {
+        serde_json::json!({
             "number": 458, "node_id": "PR_1", "html_url": "https://github.com/acme/shop/pull/458",
             "state": "open", "draft": false, "user": {"login": login, "type": "Bot"},
             "head": {"ref": "task-1", "sha": sha, "repo": {"full_name": "acme/shop"}},
             "base": {"ref": "main", "sha": "base", "repo": {"full_name": "acme/shop", "id": 1}}
-        }))
-        .unwrap()
+        })
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn maintenance_verifies_the_pull_and_marks_ready_without_editing_it(
+        _app: laravel::Application,
+    ) {
+        use axum::{
+            Json, Router,
+            routing::{get, patch, post},
+        };
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+
+        const SHA: &str = "1111111111111111111111111111111111111111";
+        let mut existing = pull_json((SHA, "orbit[bot]"));
+        existing["draft"] = json!(true);
+        existing["title"] = json!("Edited title");
+        existing["body"] = json!("Edited description");
+        let pull = Arc::new(Mutex::new(existing));
+        let patches = Arc::new(Mutex::new(Vec::new()));
+        let requests = Arc::clone(&patches);
+        let read = Arc::clone(&pull);
+        let update = Arc::clone(&pull);
+        let ready_pull = Arc::clone(&pull);
+        let routes = Router::new()
+            .route("/repos/acme/shop/pulls", get(async move || Json(vec![read.lock().unwrap().clone()])))
+            .route("/repos/acme/shop/pulls/458", patch(async move |Json(body): Json<Value>| {
+                requests.lock().unwrap().push(body.clone());
+                let mut pull = update.lock().unwrap();
+                pull["body"] = body["body"].clone();
+                Json(pull.clone())
+            }))
+            .route("/graphql", post(async move |Json(body): Json<Value>| {
+                assert!(body["query"].as_str().unwrap().contains("markPullRequestReadyForReview"));
+                assert_eq!(body["variables"]["id"], "PR_1");
+                ready_pull.lock().unwrap()["draft"] = json!(false);
+                Json(json!({"data":{"change":{"pullRequest":{"headRefOid": SHA, "isDraft": false}}}}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let repository = Repository::parse("acme/shop").unwrap();
+        let branch = || Branch {
+            repository: &repository,
+            head: "task-1",
+            base: "main",
+            app_slug: "orbit",
+        };
+        let review = || ReviewedPullRequest {
+            draft: false,
+            preserve_body: true,
+            commit: orbit_proto::instance_check::Commit::parse(SHA).unwrap(),
+            title: "Repair".into(),
+            body: "Review pending".into(),
+            pull_request: Some(458),
+        };
+
+        ready(
+            &api,
+            "test",
+            branch(),
+            ReviewedPullRequest {
+                draft: true,
+                ..review()
+            },
+        )
+        .await
+        .unwrap();
+        ready_for_review(&api, "test", branch(), review())
+            .await
+            .unwrap();
+        {
+            let current = pull.lock().unwrap();
+            assert_eq!(current["title"], "Edited title");
+            assert_eq!(current["body"], "Edited description");
+            assert_eq!(current["draft"], false);
+        }
+        let mut draft = review();
+        draft.draft = true;
+        assert_eq!(
+            ready(&api, "test", branch(), draft).await.unwrap_err().code,
+            "tasks.github_failed"
+        );
+        let mut replaced = review();
+        replaced.pull_request = Some(459);
+        assert_eq!(
+            ready(&api, "test", branch(), replaced)
+                .await
+                .unwrap_err()
+                .code,
+            "tasks.pull_request_not_open"
+        );
+        let mut foreign = branch();
+        foreign.app_slug = "other";
+        assert_eq!(
+            ready(&api, "test", foreign, review())
+                .await
+                .unwrap_err()
+                .code,
+            UNOWNED
+        );
+        let mut stale = review();
+        stale.commit = orbit_proto::instance_check::Commit::parse(&"2".repeat(40)).unwrap();
+        assert_eq!(
+            ready(&api, "test", branch(), stale).await.unwrap_err().code,
+            HEAD_MISMATCH
+        );
+
+        assert!(patches.lock().unwrap().is_empty());
+        let mut full = review();
+        full.preserve_body = false;
+        full.body = "Full description".into();
+        ready(&api, "test", branch(), full).await.unwrap();
+        assert_eq!(
+            *patches.lock().unwrap(),
+            [json!({"body": "Full description"})]
+        );
+        let current = pull.lock().unwrap();
+        assert_eq!(current["title"], "Edited title");
+        assert_eq!(current["body"], "Full description");
     }
 
     /// Reads the task branch's open pull request through `read`, which gets the read's index. Answers the reads made.
@@ -434,19 +553,29 @@ mod tests {
         (result, reads.get())
     }
 
-    #[tokio::test]
-    async fn draft_publication_requires_the_task_repository_and_base() {
+    #[test]
+    fn only_opening_a_pull_request_sets_its_title() {
         let payload = serde_json::to_value(Open {
-            text: Text {
-                title: "Checked branch",
-                body: "Review pending",
-            },
+            title: "Checked branch",
+            body: "Review pending",
             head: "task-1",
             base: "main",
             draft: true,
         })
         .unwrap();
-        assert_eq!(payload["draft"], true);
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "title": "Checked branch", "body": "Review pending",
+                "head": "task-1", "base": "main", "draft": true
+            })
+        );
+        let update = serde_json::to_value(Update { body: "Reviewed" }).unwrap();
+        assert_eq!(update, serde_json::json!({"body": "Reviewed"}));
+    }
+
+    #[tokio::test]
+    async fn draft_publication_requires_the_task_repository_and_base() {
         for alter in [
             (|p: &mut Pull| p.base.name = "release".into()) as fn(&mut Pull),
             |p| p.head.repo.as_mut().unwrap().full_name = "fork/shop".into(),
@@ -481,20 +610,18 @@ mod tests {
     /// of opening another.
     #[test]
     fn a_recorded_pull_request_is_updated_and_never_replaced() {
-        assert_eq!(target(None, None).unwrap(), Target::Open);
-        assert_eq!(
-            target(Some(pull(FRESH)), None).unwrap(),
-            Target::Update(458)
-        );
-        assert_eq!(
-            target(Some(pull(FRESH)), Some(458)).unwrap(),
-            Target::Update(458)
-        );
+        assert!(matches!(target(None, None).unwrap(), Target::Open));
+        for recorded in [None, Some(458)] {
+            assert!(matches!(
+                target(Some(pull(FRESH)), recorded).unwrap(),
+                Target::Update(pull) if pull.number == 458
+            ));
+        }
         for refused in [
             target(None, Some(458)),
             target(Some(pull(FRESH)), Some(457)),
         ] {
-            assert_eq!(refused.unwrap_err().code, "tasks.pull_request_not_open");
+            assert_eq!(refused.err().unwrap().code, "tasks.pull_request_not_open");
         }
     }
 

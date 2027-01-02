@@ -1,9 +1,14 @@
 //! Typed calls to extensions registered by the Hub binary.
 
+use chrono::{DateTime, Utc};
 use orbit_extension::{DatabaseCredentialTarget, Registry};
+use orbit_hub_shared_operations::{TaskTarget, TaskTargetKind};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, LazyLock, OnceLock};
 use tokio::sync::watch;
+
+use crate::access::{Caller, Scope};
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
 static EMPTY: LazyLock<Registry> = LazyLock::new(Registry::new);
@@ -40,6 +45,38 @@ pub async fn registered_panel(
         }
     }
     Ok(None)
+}
+
+/// The tasks that records are about, each with the time of its record, as `caller` may see them: with the identifier and title that
+/// the enabled extension gives them, all in one query. Without the Hub access that reading a task needs, none has a name.
+/// Neither has one that is gone, also when a later task got its ID.
+pub async fn task_targets(
+    state: &crate::AppState,
+    caller: &Caller,
+    records: &[(i64, DateTime<Utc>)],
+) -> crate::api::ApiResult<Vec<TaskTarget>> {
+    let mut names = HashMap::new();
+    if !records.is_empty()
+        && crate::access::admit(state, caller, &Scope::Hub)
+            .await?
+            .is_ok()
+    {
+        let ids: Vec<i64> = records.iter().map(|(id, _)| *id).collect();
+        let enabled = crate::db::extensions::enabled().await?;
+        for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+            names.extend(extension.task_names(&ids).await?);
+        }
+    }
+    let target = |(id, at): &(i64, DateTime<Utc>)| {
+        let named = names.get(id).filter(|task| task.created_at <= *at);
+        TaskTarget {
+            kind: TaskTargetKind::Task,
+            id: *id,
+            name: named.map(|task| task.identifier.clone()),
+            title: named.map(|task| task.title.clone()),
+        }
+    };
+    Ok(records.iter().map(target).collect())
 }
 
 /// Dispatches database credential invalidations after the SQLite write has committed.
@@ -86,6 +123,45 @@ pub fn firewall_changed(node: String) {
             }
         }
     });
+}
+
+/// Asks each enabled extension whether what it keeps for the firewall of `node` can follow a retirement of `ufw` that brings the
+/// waiting `allows` to the node ([`orbit_extension::Extension::ufw_retirement_ready`]).
+///
+/// # Errors
+///
+/// The first refusal, or when the switches cannot be read.
+pub async fn ufw_retirement_ready(
+    node: &str,
+    allows: &[i64],
+) -> Result<(), orbit_extension::Refusal> {
+    let enabled = crate::db::extensions::enabled().await.map_err(|error| {
+        tracing::error!(%error, node, "could not read enabled extensions before a retirement of ufw");
+        orbit_extension::Refusal::new(500, "internal", "Could not read the enabled extensions.")
+    })?;
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        extension.ufw_retirement_ready(node, allows).await?;
+    }
+    Ok(())
+}
+
+/// Has each extension record that `ufw` is retired on `node`, in the caller's transaction
+/// ([`orbit_extension::Extension::ufw_retired`]).
+///
+/// # Errors
+///
+/// When one of them cannot, so that the caller records nothing either.
+pub async fn ufw_retired(node: &str) -> crate::db::Result<()> {
+    for extension in registry().iter() {
+        extension.ufw_retired(node).await.map_err(|error| {
+            laravel::Error::msg(format!(
+                "extension {} could not record that ufw is retired: {}",
+                extension.slug(),
+                error.code
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 /// Dispatches post-converge hooks without changing the node Operation's outcome.
@@ -224,7 +300,7 @@ pub async fn copy_admission_may_reopen(instance: i64) -> crate::db::Result<()> {
 pub async fn spawn_copy_admission_signal(instance: i64) {
     spawn_admission_signal(async move {
         match crate::db::instances::get(instance).await {
-            Ok(Some(i)) if i.is_default() => copy_admission_may_have_reopened(i.project_id).await,
+            Ok(Some(i)) if i.has_own_seed() => copy_admission_may_have_reopened(i.project_id).await,
             Ok(_) => {}
             Err(_) => tracing::warn!(
                 instance,
@@ -273,6 +349,51 @@ pub async fn taken_linux_task_slots(node: &str, except: Option<i64>) -> crate::d
         }
     }
     crate::db::instances::taken_linux_task_slots(node, &claimed, except).await
+}
+
+/// Whether sleeping Instance `instance` on `node` may not wake for its task yet: it is a Linux task copy, its node limits
+/// `task_slots`, and no extension claimed its slots ([`orbit_extension::Extension::claimed_linux_wakes`]). It was awake
+/// when its wake was admitted, for example because its sleep still ran, so the wake never asked for them. Read it in the
+/// transaction that records the wake.
+pub async fn wake_lacks_task_slots(instance: i64, node: &str) -> crate::db::Result<bool> {
+    if !crate::db::instances::is_sleeping_linux_task_copy(instance).await?
+        || crate::db::get_node(node)
+            .await?
+            .is_none_or(|node| node.settings.task_slots.is_none())
+    {
+        return Ok(false);
+    }
+    for slug in crate::db::extensions::enabled().await? {
+        if let Some(extension) = registry().find(&slug)
+            && extension
+                .claimed_linux_wakes(node)
+                .await
+                .contains(&instance)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The Linux nodes whose next free task slots a deferred wake waits for, so they take no new task copy
+/// ([`orbit_extension::Extension::deferred_linux_wake_nodes`]). They are no usage: [`taken_linux_task_slots`] leaves them
+/// out. A caller that places a copy on the answer reads it in the transaction that records the copy.
+pub async fn linux_nodes_reserved_for_wakes()
+-> crate::db::Result<std::collections::BTreeSet<String>> {
+    let mut reserved = std::collections::BTreeSet::new();
+    for slug in crate::db::extensions::enabled().await? {
+        if let Some(extension) = registry().find(&slug) {
+            let nodes = extension.deferred_linux_wake_nodes().await;
+            reserved.extend(nodes.map_err(|error| {
+                laravel::Error::msg(format!(
+                    "extension {slug} could not name the nodes its deferred wakes wait for: {}",
+                    error.code
+                ))
+            })?);
+        }
+    }
+    Ok(reserved)
 }
 
 /// Sends the typed VM-capacity signal for macOS node `node` once the caller's transaction commits (now, outside one).
@@ -373,6 +494,50 @@ async fn tell_deployment_settled(event: &orbit_extension::DeploymentSettled) {
                 extension = extension.slug(),
                 code = error.code,
                 "deployment hook failed"
+            );
+        }
+    }
+}
+
+/// Spawns the signal that a deploy or rollback succeeded ([`orbit_extension::Extension::instance_deployed`]). Counted with the
+/// admission signals, so a test that settles those settles this one too.
+pub async fn spawn_instance_deployed(event: orbit_extension::InstanceDeployed) {
+    spawn_admission_signal(async move { tell_instance_deployed(&event).await }).await;
+}
+
+async fn tell_instance_deployed(event: &orbit_extension::InstanceDeployed) {
+    let Ok(enabled) = crate::db::extensions::enabled().await else {
+        tracing::warn!(
+            deployment = event.deployment_id,
+            "could not read enabled extensions for a deployed Instance"
+        );
+        return;
+    };
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        if let Err(error) = extension.instance_deployed(event).await {
+            tracing::warn!(
+                deployment = event.deployment_id,
+                extension = extension.slug(),
+                code = error.code,
+                "hook for a deployed Instance failed"
+            );
+        }
+    }
+}
+
+/// Tells enabled extensions that the Conn Servers of `environments` may answer again
+/// ([`orbit_extension::Extension::conn_servers_returned`]).
+pub(crate) async fn tell_conn_servers_returned(environments: &[String]) {
+    let Ok(enabled) = crate::db::extensions::enabled().await else {
+        tracing::warn!("could not read enabled extensions for a Conn Server signal");
+        return;
+    };
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        if let Err(error) = extension.conn_servers_returned(environments).await {
+            tracing::warn!(
+                extension = extension.slug(),
+                code = error.code,
+                "Conn Server hook failed"
             );
         }
     }

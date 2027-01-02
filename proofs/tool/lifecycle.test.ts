@@ -133,6 +133,13 @@ test(
           const seen = JSON.stringify(scan.managers);
           for (const name of ["proof-legacy", "socat"]) expect(seen).toContain(name);
           expect(seen).not.toContain("proof-widget");
+          // The scan is kept: one record for each package, with its evidence, and none of them is a Tool.
+          const all = ok("GET", `/tools?node=${node}&observed=true`).data;
+          const legacy = all.filter((t: any) => t.package === "proof-legacy");
+          expect(legacy).toHaveLength(1);
+          expect(legacy[0]).toMatchObject({ managed: false, owned: false, pinned: false, status: "observed", installed_version: "1.0.0" });
+          expect(legacy[0].observation).toMatchObject({ observed_at: scan.observed_at, installed: [{ version: "1.0.0", architecture: "amd64" }] });
+          expect(tools().some((t: any) => t.package === "proof-legacy")).toBe(false);
           // Linux has no public catalog to search, so this answers without leaving the Hub.
           expect(ok("GET", `/tools/search?node=${node}&q=ripgrep&limit=1`).data).toEqual({ groups: [], warnings: [] });
         });

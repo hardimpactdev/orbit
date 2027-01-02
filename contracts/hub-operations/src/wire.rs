@@ -30,6 +30,23 @@ pub enum NodeRemoteControlStatus {
     NotRunning,
 }
 
+/// Last Remote Control Terminal report from a Linux or macOS node. Check the node's online status separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum NodeRemoteControlTerminalStatus {
+    /// The node was not told to serve a Terminal.
+    Off,
+    /// The Terminal is on, and its software is not on the node.
+    NotInstalled,
+    /// The node is starting it.
+    Starting,
+    /// The node serves it.
+    Ready,
+    /// The node could not start it.
+    Failed,
+}
+
 /// Whether one device platform of a Mac can serve devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

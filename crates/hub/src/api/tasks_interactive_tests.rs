@@ -38,14 +38,14 @@ use super::runner::{
 };
 use super::{
     READY, T, code, command, create, last_check, lifecycle_done, ready, reserved, settle_check,
-    show, tool, update,
+    show, tool,
 };
 use crate::api::tests::{HubRequests as _, TestState, call};
 use crate::bus::{Bus, fake::Agent};
 use crate::db;
 
 const TEMPLATE: &str = "nick-vm";
-const COMMIT_1: &str = "1111111111111111111111111111111111111111";
+pub(super) const COMMIT_1: &str = "1111111111111111111111111111111111111111";
 const COMMIT_2: &str = "2222222222222222222222222222222222222222";
 
 #[derive(Default)]
@@ -192,7 +192,7 @@ pub(super) fn conn_server_selection(sent: &Value) -> Value {
     saved
 }
 
-fn queue_app() -> Application {
+pub(super) fn queue_app() -> Application {
     crate::app::testing_mcp_with(|state| {
         let agent = Agent::new(|kind, params| match kind {
             action::INSTANCE_CREATE => Ok(vm_made(params)),
@@ -203,7 +203,7 @@ fn queue_app() -> Application {
     })
 }
 
-async fn seed_mac_task_instance(project: i64, task_id: i64, name: &str) -> i64 {
+pub(super) async fn seed_mac_task_instance(project: i64, task_id: i64, name: &str) -> i64 {
     seed_task_instance(MAC, project, task_id, name).await
 }
 
@@ -228,7 +228,9 @@ async fn seed_task_instance(host: &str, project: i64, task_id: i64, name: &str) 
     db::instances::set_status(instance.id, "active", now)
         .await
         .unwrap();
-    db::instances::restrict_guest(instance.id).await.unwrap();
+    db::instances::restrict_guest(instance.id, db::instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     db::instances::set_vm_template(instance.id, TEMPLATE)
         .await
         .unwrap();
@@ -336,19 +338,58 @@ async fn finish_on(
     crate::api::tests::finish_handoff(node, &envelope, &run, handoff, receipt).await;
 }
 
+async fn ensure_interactive_owner_env() {
+    let now = Utc::now();
+    db::insert_node("interactive-owner", "10.44.0.99", &[], now)
+        .await
+        .unwrap();
+    db::conn::upsert_node_env(
+        "interactive-owner",
+        "env-interactive",
+        "interactive-owner",
+        "https://interactive-owner.test",
+        "session",
+        None,
+        None,
+        now,
+    )
+    .await
+    .unwrap();
+}
+
 async fn interactive_todo(s: &TestState, project: i64, extra: Value) -> Value {
+    ensure_interactive_owner_env().await;
     let mut body = json!({
         "project_id": project,
         "title": "Interactive desktop tweak",
         "status": "todo",
-        "mode": "interactive",
+        "mode": "manual",
         "brief": READY,
         "objectives":command(),
+        "owner": {
+            "environment_id": "env-interactive",
+            "thread_id": format!("thread-interactive-{}", Uuid::new_v4()),
+        },
     });
     body.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
-    super::create_unqueued(s, body).await
+    let task = super::create_unqueued(s, body).await;
+    edit_loop(task["id"].as_i64().unwrap()).await;
+    task
+}
+
+/// Makes `task` one an annotation batch created: only such a task edits in turns of its own until `task:finish`.
+async fn edit_loop(task: i64) {
+    db::sql(
+        "INSERT INTO task_annotation_batches (project_id, kind, batch_id, task_id, annotations_sha256, route, received_at)
+         SELECT project_id, 'annotator', 'batch-of-' || id, id, '', 'created', created_at FROM tasks WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(task)
+    .statement()
+    .await
+    .unwrap();
 }
 
 /// Interactive tasks opt in explicitly, refuse without a macOS runner (no silent Linux fallback), refuse an offline
@@ -367,7 +408,7 @@ async fn interactive_mac_task_requires_macos_runner_handles_offline_and_vm_queue
         json!({
             "project_id": project,
             "title": "Bad interactive",
-            "mode": "interactive",
+            "mode": "manual",
             "brief": READY,
             "subtasks": [
                 {"title": "A", "brief": "**Slice:** A", "objectives":command()},
@@ -381,7 +422,7 @@ async fn interactive_mac_task_requires_macos_runner_handles_offline_and_vm_queue
     // A web Project's task without a macOS runner would start on a Linux copy (see the web tests below); with the
     // Project's runner set, it always starts on that runner and never falls back to Linux.
     let no_runner = interactive_todo(&s, project, json!({})).await;
-    assert_eq!(no_runner["mode"], "interactive");
+    assert_eq!(no_runner["mode"], "manual");
     assert_eq!(no_runner["interactive"]["phase"], "pending");
 
     // Offline Mac node refuses 503 node.unavailable without reserving.
@@ -531,6 +572,7 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
 
         // 2. Create interactive task via MCP `task-create`, in backlog, and move it to todo without its automatic
         // start: this fixture binds its copy itself.
+        ensure_interactive_owner_env().await;
         let (created_task, is_err) = tool(
             &s,
             "task-create",
@@ -538,16 +580,21 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
                 "project_id": project,
                 "title": "Polish macOS sidebar",
                 "status": "backlog",
-                "mode": "interactive",
+                "mode": "manual",
                 "runner": runner(MAC, TEMPLATE),
                 "brief": READY,
                 "objectives":command(),
+                "owner": {
+                    "environment_id": "env-interactive",
+                    "thread_id": "thread-interactive-e2e",
+                },
             }),
         )
         .await;
         assert!(!is_err, "{created_task}");
         let task_id = created_task["data"]["id"].as_i64().unwrap();
-        assert_eq!(created_task["data"]["mode"], "interactive");
+        assert_eq!(created_task["data"]["mode"], "manual");
+        edit_loop(task_id).await;
         assert_eq!(created_task["data"]["interactive"]["phase"], "pending");
         // Its brief is approved through MCP `task-brief-review`, as a reviewer would.
         let (reviewed, is_err) = tool(
@@ -714,7 +761,7 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
         // Verify prompt text is NOT exposed on task:show, task:list, task:agent:list, or operations.
         let shown2 = show(&s, &json!(task_id)).await;
         assert!(!shown2.to_string().contains(secret_marker));
-        let (_, listed) = call(&s, Method::GET, &format!("{T}?mode=interactive"), None).await;
+        let (_, listed) = call(&s, Method::GET, &format!("{T}?mode=manual"), None).await;
         assert!(!listed.to_string().contains(secret_marker));
         let (_, agents) = call(&s, Method::GET, &format!("{T}/{task_id}/agents"), None).await;
         assert!(!agents.to_string().contains(secret_marker));
@@ -947,7 +994,7 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
         //     and automatically runs check -> reviewer on Turn 1 delivery receipt without explicit Finish.
         let auto_task = todo(&s, project, json!({})).await;
         let auto_id = auto_task["id"].as_i64().unwrap();
-        assert_eq!(auto_task["mode"], "automated");
+        assert_eq!(auto_task["mode"], "autopilot");
         assert_eq!(auto_task["interactive"], Value::Null);
         let (refused, is_err) =
             tool(&s, "task-turn", json!({"task": auto_id, "prompt": "No"})).await;
@@ -1909,6 +1956,13 @@ fn assert_checked(check: &db::Operation, shown: &Value) {
     assert!(prompt.contains(&format!("Independently review checked commit {COMMIT_1}")));
     assert!(prompt.contains("Objective tests: passed"));
     assert!(prompt.contains("| verified tests"));
+    // Finish goes on to the review with or without a Project check, and says which it was.
+    let kept = &shown["evidence"]["checks"][0];
+    let unconfigured = kept["status"] == "unconfigured";
+    assert!(unconfigured || kept["status"] == "passed", "{kept}");
+    assert_eq!(kept["exit_code"].is_null(), unconfigured);
+    let warned = prompt.contains("Warning — No Project check configured");
+    assert_eq!(warned, unconfigured, "{prompt}");
 }
 
 fn assert_refused(check: &db::Operation, shown: &Value) {
@@ -2106,7 +2160,9 @@ async fn seed_web_copy(project: i64, default: i64, task_id: i64, name: &str) -> 
     db::instances::set_status(instance.id, "active", now)
         .await
         .unwrap();
-    db::instances::restrict_guest(instance.id).await.unwrap();
+    db::instances::restrict_guest(instance.id, db::instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     db::conn::reserve(instance.id, DEV, "10.44.0.5", (3800, 3899), now)
         .await
         .unwrap()
@@ -2305,9 +2361,16 @@ async fn queued_task_edit_interactive_web_task_edits_a_private_linux_preview_unt
         // Cancel destroys the copy, withdraws only its Route and ends the preview.
         let (status, body) = call(&s, Method::POST, &format!("{T}/{task_id}/cancel"), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-        let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
-        assert_eq!(done.status, orbit_extension::OperationStatus::Succeeded, "{done:?}");
-        let gone = show(&s, &json!(task_id)).await;
+        // The failed publication parked the copy, so the cancel may wake it once to read its work before it goes on.
+        lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+        let mut gone = show(&s, &json!(task_id)).await;
+        for _ in 0..500 {
+            if gone["status"] == "cancelled" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            gone = show(&s, &json!(task_id)).await;
+        }
         assert_eq!(gone["status"], "cancelled");
         assert_eq!(gone["interactive"]["preview"], Value::Null);
         assert!(db::instances::get(instance_id).await.unwrap().is_none());
@@ -2320,42 +2383,24 @@ async fn queued_task_edit_interactive_web_task_edits_a_private_linux_preview_unt
     server.abort();
 }
 
-/// An interactive task of a package has no Linux preview: it still needs a macOS runner.
-#[laravel::test(app = queue_app)]
-async fn interactive_package_task_still_requires_a_macos_runner(app: Application) {
+/// A manual task runs anywhere: one of a package, which serves no web, gets a Linux copy without a preview domain.
+#[laravel::test(app = linux_app)]
+async fn manual_package_task_starts_on_linux_without_a_preview(app: Application) {
     let s = crate::api::tests::state(&app).await;
     let (_, project) = web_default(&s, "lib", "laravel-package").await;
-    // Entering todo refuses a task that can never start: nothing is created, reserved or sent.
-    let body = json!({
-        "project_id": project, "title": "Package tweak", "status": "todo", "mode": "interactive",
-        "brief": READY, "objectives":command(),
-    });
-    let (status, refused) = create(&s, body.clone()).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
-    assert_eq!(code(&refused), "tasks.macos_runner_required");
-    let mut backlog = body;
-    backlog["status"] = json!("backlog");
-    let (status, created) = create(&s, backlog).await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    let task = created["data"].clone();
-    let (status, refused) = update(&s, &task["id"], json!({"status": "todo"})).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
-    assert_eq!(code(&refused), "tasks.macos_runner_required");
-    assert_eq!(show(&s, &task["id"]).await["status"], "backlog");
-    assert_eq!(reserved(&task["id"]).await, None);
-    assert!(creates(&s).is_empty());
-
-    // A task that reached todo another way still refuses task:start for the same reason.
+    task_settings(DEV, Some(true), Some(1)).await;
     let task = interactive_todo(&s, project, json!({})).await;
-    assert_eq!(
-        show(&s, &task["id"]).await["hub"]["available_actions"],
-        json!(["cancel"])
-    );
-    let (status, body) = start(&s, &task).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(code(&body), "tasks.macos_runner_required");
-    assert_eq!(reserved(&task["id"]).await, None);
-    assert!(creates(&s).is_empty());
+    let (status, body) = start_with(&s, task["id"].as_i64().unwrap(), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    created(&s, 1).await;
+    let name = reserved(&task["id"]).await.unwrap();
+    let copy = copy_live(project, &name).await;
+    assert_eq!((copy.node.as_str(), copy.domain), (DEV, None));
+    assert!(db::routes::for_instance(copy.id).await.unwrap().is_empty());
+    lifecycle_done(&app, &body["data"], "tasks.provision").await;
+    let shown = show(&s, &task["id"]).await;
+    assert_eq!(shown["mode"], "manual");
+    assert_eq!(shown["interactive"]["preview"], Value::Null, "{shown}");
 }
 
 /// What a Linux app-dev node answers: a copy it made, and the steps of a replica refresh it carries out.

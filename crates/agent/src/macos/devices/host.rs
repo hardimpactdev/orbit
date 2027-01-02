@@ -9,14 +9,15 @@ use std::{
     time::Instant,
 };
 
+use orbit_agent::Uplink;
 use orbit_agent_tools::agent_install::launchd::{Service, parse_print};
 use orbit_proto::{ActionError, managed};
 use serde_json::Value;
 use tokio::sync::Notify;
 
-use super::super::{host, host_remote_control, ipc::NatsHandle, nats, sync::MacSync};
+use super::super::{host, host_remote_control, orders, sync::MacSync};
 use super::job::{self, Desired, Job, LABELS, Missing, NO_DOMAIN, NO_SERVICE, Tools};
-use nats::ToolOrderParams;
+use orders::ToolOrderParams;
 
 /// The account the device tools run under.
 #[derive(Clone, Debug)]
@@ -43,6 +44,11 @@ pub(super) trait Host: Send + Sync {
     fn tools(&self, desired: &Desired) -> Result<Tools, Missing>;
     /// Writes one Tool as the `primary_user`. The caller holds the Mac's mutation lock.
     fn write(&self, tool: &ToolOrderParams) -> Result<Value, ActionError>;
+    /// A free loopback port for the engine's next start. launchd starts the engine in a process of its own, so only the
+    /// number reaches it.
+    fn engine_port(&self) -> io::Result<u16> {
+        super::free_port()
+    }
     /// Runs `job` as `uid`.
     fn execute(&self, uid: u32, job: &Job) -> io::Result<()>;
     /// The engine's and the driver's services, `None` for one launchd does not hold.
@@ -61,7 +67,7 @@ pub(in crate::macos) struct LiveHost {
     /// Wakes the full node state, which lists the installed Tools.
     installed: Arc<Notify>,
     connected: Arc<AtomicBool>,
-    hub: Arc<RwLock<Option<NatsHandle>>>,
+    hub: Arc<RwLock<Option<Uplink>>>,
     /// npm's global package folder. Asking npm takes a Node start, so it is asked again only after an install.
     npm_root: Mutex<Option<PathBuf>>,
 }
@@ -72,7 +78,7 @@ impl LiveHost {
         sync: Arc<MacSync>,
         installed: Arc<Notify>,
         connected: Arc<AtomicBool>,
-        hub: Arc<RwLock<Option<NatsHandle>>>,
+        hub: Arc<RwLock<Option<Uplink>>>,
     ) -> Self {
         Self {
             user,
@@ -146,7 +152,7 @@ impl Host for LiveHost {
 
     fn write(&self, tool: &ToolOrderParams) -> Result<Value, ActionError> {
         let result =
-            nats::apply_tool_write(&self.sync.permissions, self.user.as_deref(), tool, false);
+            orders::apply_tool_write(&self.sync.permissions, self.user.as_deref(), tool, false);
         *self.npm_root.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.installed.notify_one();
         result

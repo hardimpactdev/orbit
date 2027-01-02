@@ -11,12 +11,13 @@
 //! - at equal status a field an update lacks is kept, and a field both carry takes the value of the
 //!   later GitHub read (`read_at`); a read no later than the stored one never replaces a set field.
 //!
-//! A rerun is a new run attempt with its own job IDs, so it never overwrites the earlier attempt.
+//! A rerun is a new run attempt with its own job IDs, so it never overwrites the earlier attempt. Each write marks which
+//! jobs of the run a later attempt ran again ([`job_reruns`]), so the reads need no more than the mark.
 
 use chrono::{DateTime, TimeDelta, Utc};
 use laravel::db::Row;
 
-use super::{Result, opt_time, sql, time, ts};
+use super::{Result, job_reruns, opt_time, sql, time, ts};
 
 /// How long a finished run attempt, with its jobs, is kept after GitHub reported it `completed`.
 pub const RETENTION: TimeDelta = TimeDelta::days(30);
@@ -90,6 +91,11 @@ pub struct Source {
     pub discovery: Option<Cursor>,
     /// The code of the last read GitHub refused.
     pub last_refusal_code: Option<String>,
+    /// When GitHub last refused a read since the last reconciliation. Only the next one takes it back: a read of one run or head
+    /// that GitHub answers does not say what else happened meanwhile.
+    pub last_refused_at: Option<DateTime<Utc>>,
+    /// Since when the source is observed, but for its gaps ([`gaps`]). `None` before the first reconciliation.
+    pub observed_from: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -136,6 +142,8 @@ pub struct Attempt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
     pub job_id: i64,
+    /// What GitHub calls the job. `None` for one stored before names were kept.
+    pub name: Option<String>,
     pub labels: Vec<String>,
     pub status: Status,
     pub created_at: DateTime<Utc>,
@@ -171,6 +179,8 @@ pub enum Discovery {
 pub struct Progress {
     /// Set when this write ends a complete reconciliation of the source.
     pub reconciled_at: Option<DateTime<Utc>>,
+    /// Where the recent discovery of that reconciliation began: it read every run created since.
+    pub discovered_from: Option<DateTime<Utc>>,
     pub discovery: Discovery,
 }
 
@@ -203,6 +213,10 @@ pub async fn remove_source(repository_id: i64) -> Result<()> {
             .update()
             .await?;
         sql("DELETE FROM ci_actions_attempts WHERE repository_id = ?1")?
+            .bind(repository_id)
+            .update()
+            .await?;
+        sql("DELETE FROM ci_actions_gaps WHERE repository_id = ?1")?
             .bind(repository_id)
             .update()
             .await?;
@@ -247,7 +261,7 @@ async fn set_state(
 ) -> Result<()> {
     let changed = sql(
         "UPDATE ci_actions_sources SET state = ?2, retry_after = ?3, last_refusal_code = ?4,
-            updated_at = ?5
+            last_refused_at = ?5, updated_at = ?5
          WHERE repository_id = ?1",
     )?
     .bind(repository_id)
@@ -282,8 +296,26 @@ pub async fn record(
         _ => None,
     };
     super::transaction(async |_| {
+        if let (Some(_), Some(from)) = (progress.reconciled_at, progress.discovered_from) {
+            // What lies between the last reconciliation and this discovery is never read any more.
+            sql(
+                "INSERT INTO ci_actions_gaps (repository_id, started_at, ended_at, refusal_code)
+                 SELECT repository_id, last_reconciled_at, ?2,
+                    CASE WHEN last_refused_at IS NOT NULL THEN last_refusal_code END
+                 FROM ci_actions_sources
+                 WHERE repository_id = ?1 AND observed_from IS NOT NULL AND last_reconciled_at < ?2
+                 ON CONFLICT (repository_id, started_at) DO NOTHING",
+            )?
+            .bind(repository_id)
+            .bind(ts(from))
+            .update()
+            .await?;
+        }
         let changed = sql(
             "UPDATE ci_actions_sources SET state = 'current', retry_after = NULL,
+                observed_from = CASE WHEN ?2 IS NULL THEN observed_from
+                    ELSE COALESCE(observed_from, ?9) END,
+                last_refused_at = CASE WHEN ?2 IS NULL THEN last_refused_at END,
                 last_reconciled_at = COALESCE(?2, last_reconciled_at),
                 discovery_since = CASE ?3 WHEN 0 THEN discovery_since ELSE ?4 END,
                 discovery_page = CASE ?3 WHEN 0 THEN discovery_page ELSE ?5 END,
@@ -300,6 +332,7 @@ pub async fn record(
         .bind(cursor.map(|c| c.total))
         .bind(cursor.map(|c| c.newest_run))
         .bind(ts(now))
+        .bind(progress.discovered_from.map(ts))
         .update()
         .await?;
         if changed == 0 {
@@ -369,13 +402,13 @@ async fn store_attempt(incoming: &Attempt, jobs: &[Job]) -> Result<()> {
         let labels = serde_json::to_string(&merged.labels)
             .map_err(|err| laravel::Error::msg(format!("job labels: {err}")))?;
         sql("INSERT INTO ci_actions_jobs (repository_id, run_id, run_attempt, job_id, labels,
-                status, created_at, started_at, completed_at, runner_id, runner_name, conclusion, read_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                status, created_at, started_at, completed_at, runner_id, runner_name, conclusion, read_at, name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT (repository_id, run_id, run_attempt, job_id) DO UPDATE SET
                 labels = excluded.labels, status = excluded.status, created_at = excluded.created_at,
                 started_at = excluded.started_at, completed_at = excluded.completed_at,
                 runner_id = excluded.runner_id, runner_name = excluded.runner_name,
-                conclusion = excluded.conclusion, read_at = excluded.read_at")?
+                conclusion = excluded.conclusion, read_at = excluded.read_at, name = excluded.name")?
         .bind(incoming.repository_id)
         .bind(incoming.run_id)
         .bind(incoming.run_attempt)
@@ -389,10 +422,59 @@ async fn store_attempt(incoming: &Attempt, jobs: &[Job]) -> Result<()> {
         .bind(&merged.runner_name)
         .bind(&merged.conclusion)
         .bind(ts(merged.read_at))
+        .bind(&merged.name)
+        .update()
+        .await?;
+    }
+    mark_replaced(incoming.repository_id, incoming.run_id).await
+}
+
+/// Marks the jobs of a run that a later attempt ran again, by all that is stored of the run now.
+async fn mark_replaced(repository_id: i64, run_id: i64) -> Result<()> {
+    let rows = sql(
+        "SELECT j.run_attempt, j.job_id, j.name, j.conclusion, j.runner_id, j.started_at, j.completed_at,
+            a.status = 'completed', j.replaced
+         FROM ci_actions_jobs j
+         JOIN ci_actions_attempts a ON a.repository_id = j.repository_id AND a.run_id = j.run_id
+            AND a.run_attempt = j.run_attempt
+         WHERE j.repository_id = ?1 AND j.run_id = ?2 ORDER BY j.run_attempt, j.job_id",
+    )?
+    .bind(repository_id)
+    .bind(run_id)
+    .select()
+    .await?;
+    let jobs = rows.iter().map(decode_ran).collect::<Result<Vec<_>>>()?;
+    let replaced = job_reruns::replaced(&jobs);
+    for (row, job) in rows.iter().zip(&jobs) {
+        let now = replaced.contains(&(job.attempt, job.job_id));
+        if row.try_get::<bool>(8)? == now {
+            continue;
+        }
+        sql("UPDATE ci_actions_jobs SET replaced = ?5
+             WHERE repository_id = ?1 AND run_id = ?2 AND run_attempt = ?3 AND job_id = ?4")?
+        .bind(repository_id)
+        .bind(run_id)
+        .bind(job.attempt)
+        .bind(job.job_id)
+        .bind(now)
         .update()
         .await?;
     }
     Ok(())
+}
+
+/// The first eight columns of a row, as [`mark_replaced`] and the migration that added the mark select them.
+pub(crate) fn decode_ran(r: &Row) -> Result<job_reruns::Ran> {
+    Ok(job_reruns::Ran {
+        attempt: r.try_get(0)?,
+        job_id: r.try_get(1)?,
+        name: r.try_get(2)?,
+        conclusion: r.try_get(3)?,
+        runner_id: r.try_get(4)?,
+        started_at: r.try_get(5)?,
+        completed_at: r.try_get(6)?,
+        ended: r.try_get(7)?,
+    })
 }
 
 /// How an update relates to the stored record: `None` when it is ignored as a whole, else
@@ -465,6 +547,7 @@ fn merge_job(stored: Option<&Job>, incoming: &Job) -> Option<Job> {
     let labels = |job: &Job| (!job.labels.is_empty()).then(|| job.labels.clone());
     let merged = Job {
         job_id: stored.job_id,
+        name: pick(stored.name.as_ref(), incoming.name.as_ref(), replace),
         labels: pick(labels(stored).as_ref(), labels(incoming).as_ref(), replace)
             .unwrap_or_default(),
         status: stored.status.max(incoming.status),
@@ -522,10 +605,15 @@ pub async fn remove_run(repository_id: i64, run_id: i64) -> Result<()> {
 }
 
 /// Removes run attempts, with their jobs, that GitHub reported `completed` at least
-/// [`RETENTION`] before `now`. Active attempts are always kept. Returns the attempts removed.
+/// [`RETENTION`] before `now`, and the gaps that no read over time reaches any more. Active attempts are always kept.
+/// Returns the attempts removed.
 pub async fn sweep(now: DateTime<Utc>) -> Result<u64> {
     let cutoff = ts(now - RETENTION);
     super::transaction(async |_| {
+        sql("DELETE FROM ci_actions_gaps WHERE ended_at <= ?1")?
+            .bind(ts(now - RETENTION * 2))
+            .update()
+            .await?;
         sql(
             "DELETE FROM ci_actions_jobs WHERE (repository_id, run_id, run_attempt) IN (
                 SELECT repository_id, run_id, run_attempt FROM ci_actions_attempts
@@ -542,28 +630,54 @@ pub async fn sweep(now: DateTime<Utc>) -> Result<u64> {
     .await
 }
 
+macro_rules! source_columns {
+    () => {
+        "repository_id, installation_id, state, retry_after, last_reconciled_at, discovery_since, \
+         discovery_page, updated_at, last_refusal_code, discovery_total, discovery_newest, \
+         last_refused_at, observed_from"
+    };
+}
+
 pub async fn source(repository_id: i64) -> Result<Option<Source>> {
-    let Some(r) = sql("SELECT repository_id, installation_id, state, retry_after,
-            last_reconciled_at, discovery_since, discovery_page, updated_at, last_refusal_code,
-            discovery_total, discovery_newest
-         FROM ci_actions_sources WHERE repository_id = ?1")?
+    sql(concat!(
+        "SELECT ",
+        source_columns!(),
+        " FROM ci_actions_sources WHERE repository_id = ?1"
+    ))?
     .bind(repository_id)
     .select_one()
     .await?
-    else {
-        return Ok(None);
-    };
+    .as_ref()
+    .map(decode_source)
+    .transpose()
+}
+
+/// Every source, by repository ID.
+pub async fn sources() -> Result<Vec<Source>> {
+    sql(concat!(
+        "SELECT ",
+        source_columns!(),
+        " FROM ci_actions_sources ORDER BY repository_id"
+    ))?
+    .select()
+    .await?
+    .iter()
+    .map(decode_source)
+    .collect()
+}
+
+fn decode_source(r: &Row) -> Result<Source> {
     let state: String = r.try_get(2)?;
-    let since = opt_time(&r, 5)?;
+    let since = opt_time(r, 5)?;
     let page: Option<i64> = r.try_get(6)?;
     let total: Option<i64> = r.try_get(9)?;
     let newest: Option<i64> = r.try_get(10)?;
-    Ok(Some(Source {
+    Ok(Source {
         repository_id: r.try_get(0)?,
         installation_id: r.try_get(1)?,
         state: source_state(&state)?,
-        retry_after: opt_time(&r, 3)?,
-        last_reconciled_at: opt_time(&r, 4)?,
+        retry_after: opt_time(r, 3)?,
+        last_reconciled_at: opt_time(r, 4)?,
         discovery: match (since, page, total, newest) {
             (Some(since), Some(page), Some(total), Some(newest_run)) => Some(Cursor {
                 since,
@@ -574,8 +688,40 @@ pub async fn source(repository_id: i64) -> Result<Option<Source>> {
             _ => None,
         },
         last_refusal_code: r.try_get(8)?,
-        updated_at: time(&r, 7)?,
-    }))
+        last_refused_at: opt_time(r, 11)?,
+        observed_from: opt_time(r, 12)?,
+        updated_at: time(r, 7)?,
+    })
+}
+
+/// A time in which the Hub did not read a source, and never will.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gap {
+    pub repository_id: i64,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: DateTime<Utc>,
+    /// Why GitHub refused in it, if it did.
+    pub refusal_code: Option<String>,
+}
+
+/// The gaps of every source, oldest first.
+pub async fn gaps() -> Result<Vec<Gap>> {
+    sql(
+        "SELECT repository_id, started_at, ended_at, refusal_code FROM ci_actions_gaps
+         ORDER BY started_at, repository_id",
+    )?
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        Ok(Gap {
+            repository_id: r.try_get(0)?,
+            started_at: time(r, 1)?,
+            ended_at: time(r, 2)?,
+            refusal_code: r.try_get(3)?,
+        })
+    })
+    .collect()
 }
 
 fn source_state(raw: &str) -> Result<SourceState> {
@@ -672,7 +818,7 @@ pub async fn active_attempts(repository_id: i64) -> Result<Vec<Attempt>> {
 macro_rules! job_columns {
     () => {
         "job_id, labels, status, created_at, started_at, completed_at, runner_id, runner_name, \
-         conclusion, read_at"
+         conclusion, read_at, name"
     };
 }
 
@@ -690,6 +836,7 @@ fn decode_job(r: &Row) -> Result<Job> {
         runner_name: r.try_get(7)?,
         conclusion: r.try_get(8)?,
         read_at: time(r, 9)?,
+        name: r.try_get(10)?,
     })
 }
 
@@ -737,13 +884,14 @@ pub async fn jobs(repository_id: i64, run_id: i64, run_attempt: i64) -> Result<V
 /// The most jobs [`recent_jobs`] lists.
 pub const RECENT_JOBS_LIMIT: i64 = 200;
 
-/// One stored job with the facts of its run attempt, as `ci:inventory` lists it.
+/// One stored job with the facts of its run attempt, as `ci:inventory` and `ci:jobs` list it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedJob {
     pub repository_id: i64,
     pub run_id: i64,
     pub run_attempt: i64,
     pub job_id: i64,
+    pub name: Option<String>,
     pub workflow: String,
     pub head_sha: String,
     pub event: String,
@@ -759,49 +907,194 @@ pub struct ListedJob {
     pub read_at: DateTime<Utc>,
 }
 
+macro_rules! listed_jobs {
+    () => {
+        "SELECT j.repository_id, j.run_id, j.run_attempt, j.job_id, a.workflow, a.head_sha, a.event,
+            a.pull_request, j.labels, j.status, j.conclusion, j.runner_id, j.runner_name, j.created_at,
+            j.started_at, j.completed_at, j.read_at, j.name
+         FROM ci_actions_jobs j
+         JOIN ci_actions_attempts a ON a.repository_id = j.repository_id AND a.run_id = j.run_id
+            AND a.run_attempt = j.run_attempt
+         "
+    };
+}
+
 /// Every job GitHub has not reported `completed`, however old, and every job completed at or after `since` (by its
 /// creation when GitHub gave no completion time), at most [`RECENT_JOBS_LIMIT`]. Active jobs come first, so the limit
 /// never drops one for a finished job; each group is ordered by its latest activity (completion, start, creation),
 /// newest first, then by job ID. A job whose stored labels do not read as a list of strings lists none.
 pub async fn recent_jobs(since: DateTime<Utc>) -> Result<Vec<ListedJob>> {
-    sql("SELECT j.repository_id, j.run_id, j.run_attempt, j.job_id, a.workflow, a.head_sha, a.event,
-            a.pull_request, j.labels, j.status, j.conclusion, j.runner_id, j.runner_name, j.created_at,
-            j.started_at, j.completed_at, j.read_at
-         FROM ci_actions_jobs j
-         JOIN ci_actions_attempts a ON a.repository_id = j.repository_id AND a.run_id = j.run_id
-            AND a.run_attempt = j.run_attempt
-         WHERE j.status != 'completed' OR COALESCE(j.completed_at, j.created_at) >= ?1
+    sql(concat!(
+        listed_jobs!(),
+        "WHERE j.status != 'completed' OR COALESCE(j.completed_at, j.created_at) >= ?1
          ORDER BY j.status = 'completed',
             COALESCE(j.completed_at, j.started_at, j.created_at) DESC, j.job_id DESC
-         LIMIT ?2")?
+         LIMIT ?2"
+    ))?
     .bind(ts(since))
     .bind(RECENT_JOBS_LIMIT)
     .select()
     .await?
     .iter()
-    .map(|r| {
-        let labels: String = r.try_get(8)?;
-        Ok(ListedJob {
-            repository_id: r.try_get(0)?,
-            run_id: r.try_get(1)?,
-            run_attempt: r.try_get(2)?,
-            job_id: r.try_get(3)?,
-            workflow: r.try_get(4)?,
-            head_sha: r.try_get(5)?,
-            event: r.try_get(6)?,
-            pull_request: r.try_get(7)?,
-            labels: serde_json::from_str(&labels).unwrap_or_default(),
-            status: status(r, 9)?,
-            conclusion: r.try_get(10)?,
-            runner_id: r.try_get(11)?,
-            runner_name: r.try_get(12)?,
-            created_at: time(r, 13)?,
-            started_at: opt_time(r, 14)?,
-            completed_at: opt_time(r, 15)?,
-            read_at: time(r, 16)?,
-        })
-    })
+    .map(decode_listed)
     .collect()
+}
+
+fn decode_listed(r: &Row) -> Result<ListedJob> {
+    let labels: String = r.try_get(8)?;
+    Ok(ListedJob {
+        repository_id: r.try_get(0)?,
+        run_id: r.try_get(1)?,
+        run_attempt: r.try_get(2)?,
+        job_id: r.try_get(3)?,
+        workflow: r.try_get(4)?,
+        head_sha: r.try_get(5)?,
+        event: r.try_get(6)?,
+        pull_request: r.try_get(7)?,
+        labels: serde_json::from_str(&labels).unwrap_or_default(),
+        status: status(r, 9)?,
+        conclusion: r.try_get(10)?,
+        runner_id: r.try_get(11)?,
+        runner_name: r.try_get(12)?,
+        created_at: time(r, 13)?,
+        started_at: opt_time(r, 14)?,
+        completed_at: opt_time(r, 15)?,
+        read_at: time(r, 16)?,
+        name: r.try_get(17)?,
+    })
+}
+
+/// A place in the jobs, newest first: by creation, then by job ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobPlace {
+    pub created_at: DateTime<Utc>,
+    pub job_id: i64,
+}
+
+/// Which jobs [`list_jobs`] lists. Everything but the repositories and the times is optional.
+#[derive(Debug, Clone)]
+pub struct JobFilter<'a> {
+    pub repositories: &'a [i64],
+    /// Created at or after this.
+    pub from: DateTime<Utc>,
+    /// After this place. `JobPlace { created_at, job_id: 0 }` is every job created before that time.
+    pub after: JobPlace,
+    pub status: Option<Status>,
+    pub conclusion: Option<&'a str>,
+    pub workflow: Option<&'a str>,
+    pub runner: Option<&'a str>,
+}
+
+/// The query of [`list_jobs`]. Its order is that of `ci_actions_jobs_created`, so it reads no more than it has to pass by.
+const LIST_JOBS: &str = concat!(
+    listed_jobs!(),
+    "WHERE j.created_at >= ?1 AND (j.created_at, j.job_id) < (?2, ?3)
+        AND +j.repository_id IN (SELECT value FROM json_each(?4))
+        AND (?5 IS NULL OR +j.status = ?5)
+        AND (?6 IS NULL OR j.conclusion = ?6)
+        AND (?7 IS NULL OR a.workflow = ?7)
+        AND (?8 IS NULL OR j.runner_name = ?8)
+        AND j.replaced = 0
+      ORDER BY j.created_at DESC, j.job_id DESC LIMIT ?9"
+);
+
+/// At most `limit` jobs of `filter`, newest first. A job that was run again is listed with its latest attempt only.
+pub async fn list_jobs(filter: &JobFilter<'_>, limit: usize) -> Result<Vec<ListedJob>> {
+    sql(LIST_JOBS)?
+        .bind(ts(filter.from))
+        .bind(ts(filter.after.created_at))
+        .bind(filter.after.job_id)
+        .bind(ids(filter.repositories)?)
+        .bind(filter.status.map(Status::as_str))
+        .bind(filter.conclusion)
+        .bind(filter.workflow)
+        .bind(filter.runner)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .select()
+        .await?
+        .iter()
+        .map(decode_listed)
+        .collect()
+}
+
+fn ids(repositories: &[i64]) -> Result<String> {
+    serde_json::to_string(repositories)
+        .map_err(|err| laravel::Error::msg(format!("repository IDs: {err}")))
+}
+
+/// The most jobs [`jobs_over_time`] reads.
+pub const OVER_TIME_LIMIT: usize = 100_000;
+
+/// What `insights:ci` counts of one job attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedJob {
+    pub repository_id: i64,
+    pub run_id: i64,
+    pub workflow: String,
+    pub labels: Vec<String>,
+    pub status: Status,
+    pub conclusion: Option<String>,
+    pub runner_id: Option<i64>,
+    pub runner_name: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub read_at: DateTime<Utc>,
+    /// Whether GitHub still works on its run attempt. A job of a finished one neither waits nor runs, whatever its own status.
+    pub active: bool,
+    /// Whether no later attempt ran this job again, as far as that is known.
+    pub latest: bool,
+}
+
+const JOBS_OVER_TIME: &str =
+    "SELECT j.repository_id, a.workflow, j.labels, j.status, j.conclusion, j.runner_id, j.runner_name, j.created_at,
+        j.started_at, j.completed_at, j.read_at, a.status != 'completed',
+        j.replaced = 0, j.run_id
+      FROM ci_actions_jobs j
+      JOIN ci_actions_attempts a ON a.repository_id = j.repository_id AND a.run_id = j.run_id
+         AND a.run_attempt = j.run_attempt
+      WHERE j.created_at >= ?1 AND j.created_at < ?3
+         AND (j.created_at >= ?2 OR j.completed_at IS NULL OR j.completed_at > ?2)
+         AND +j.repository_id IN (SELECT value FROM json_each(?4))
+      ORDER BY j.created_at DESC, j.job_id DESC LIMIT ?5";
+
+/// The job attempts of `repositories` created from `start` to `end`, and those created since `overlap` that had not ended at
+/// `start`, newest first. At most one more than [`OVER_TIME_LIMIT`], which says that there are more.
+pub async fn jobs_over_time(
+    repositories: &[i64],
+    overlap: DateTime<Utc>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<Vec<TimedJob>> {
+    sql(JOBS_OVER_TIME)?
+        .bind(ts(overlap))
+        .bind(ts(start))
+        .bind(ts(end))
+        .bind(ids(repositories)?)
+        .bind(i64::try_from(OVER_TIME_LIMIT + 1).unwrap_or(i64::MAX))
+        .select()
+        .await?
+        .iter()
+        .map(|r| {
+            let labels: String = r.try_get(2)?;
+            Ok(TimedJob {
+                repository_id: r.try_get(0)?,
+                workflow: r.try_get(1)?,
+                labels: serde_json::from_str(&labels).unwrap_or_default(),
+                status: status(r, 3)?,
+                conclusion: r.try_get(4)?,
+                runner_id: r.try_get(5)?,
+                runner_name: r.try_get(6)?,
+                created_at: time(r, 7)?,
+                started_at: opt_time(r, 8)?,
+                completed_at: opt_time(r, 9)?,
+                read_at: time(r, 10)?,
+                active: r.try_get(11)?,
+                latest: r.try_get(12)?,
+                run_id: r.try_get(13)?,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -903,6 +1196,7 @@ mod tests {
     fn queued(job_id: i64, read: i64) -> Job {
         Job {
             job_id,
+            name: Some(format!("job {job_id}")),
             labels: vec!["self-hosted".into(), "orbit".into()],
             status: Status::Queued,
             created_at: at(0),
@@ -1214,6 +1508,7 @@ mod tests {
         };
         let progress = Progress {
             reconciled_at: Some(at(40)),
+            discovered_from: None,
             discovery: Discovery::At(cursor),
         };
         // A job the database refuses (job ID 0) fails the whole write: no attempt, no job,
@@ -1266,6 +1561,7 @@ mod tests {
         };
         let done = Progress {
             reconciled_at: None,
+            discovered_from: None,
             discovery: Discovery::Done,
         };
         assert!(record(ORBIT, &[foreign], &done, at(41)).await.is_err());
@@ -1314,12 +1610,563 @@ mod tests {
         );
     }
 
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_job_keeps_its_name_and_one_stored_without_gets_it_while_it_is_unfinished() {
+        sources().await;
+        let unnamed = |job: Job| Job { name: None, ..job };
+        let jobs = vec![unnamed(queued(70, 2)), unnamed(completed(71, 5, 2))];
+        store(run(ORBIT, 7, 1, Status::InProgress, 2), jobs).await;
+        assert_eq!(stored_job(7, 1, 70).await.name, None);
+
+        let jobs = vec![queued(70, 3), completed(71, 5, 3)];
+        store(run(ORBIT, 7, 1, Status::InProgress, 3), jobs).await;
+        assert_eq!(stored_job(7, 1, 70).await.name.as_deref(), Some("job 70"));
+        assert_eq!(stored_job(7, 1, 71).await.name, None, "it had ended");
+        // A read without the name does not take it away.
+        store(
+            run(ORBIT, 7, 1, Status::InProgress, 4),
+            vec![unnamed(queued(70, 4))],
+        )
+        .await;
+        assert_eq!(stored_job(7, 1, 70).await.name.as_deref(), Some("job 70"));
+    }
+
+    /// Ends a reconciliation at minute `done` whose discovery began at `from`.
+    async fn reconcile(from: i64, done: i64) {
+        let progress = Progress {
+            reconciled_at: Some(at(done)),
+            discovered_from: Some(at(from)),
+            discovery: Discovery::Done,
+        };
+        record(ORBIT, &[], &progress, at(done)).await.unwrap();
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn only_time_that_no_discovery_covers_is_a_gap() {
+        sources().await;
+        let day = 24 * 60;
+        let stored = async || -> Vec<_> {
+            let gaps = gaps().await.unwrap().into_iter();
+            gaps.map(|gap| (gap.started_at, gap.ended_at, gap.refusal_code))
+                .collect()
+        };
+        assert_eq!(source(ORBIT).await.unwrap().unwrap().observed_from, None);
+        reconcile(-day, 0).await;
+        reconcile(-15, 5).await;
+        // Refused for an hour: the next discovery begins before the last good read.
+        mark_unknown(ORBIT, "github.forbidden", at(10))
+            .await
+            .unwrap();
+        reconcile(-10, 65).await;
+        assert_eq!(stored().await, []);
+
+        // Refused for two days, of which the first is lost.
+        mark_rate_limited(ORBIT, at(90), "github.rate_limited", at(70))
+            .await
+            .unwrap();
+        reconcile(65 + day, 65 + 2 * day).await;
+        let refused = (at(65), at(65 + day), Some("github.rate_limited".into()));
+        assert_eq!(stored().await, vec![refused.clone()]);
+        // Away for three days without a refusal since the last good read.
+        reconcile(65 + 4 * day, 65 + 5 * day).await;
+        let away = (at(65 + 2 * day), at(65 + 4 * day), None);
+        assert_eq!(stored().await, [refused, away.clone()]);
+
+        let source = source(ORBIT).await.unwrap().unwrap();
+        assert_eq!(source.observed_from, Some(at(-day)));
+        sweep(at(65 + day) + RETENTION * 2).await.unwrap();
+        assert_eq!(stored().await, [away]);
+        remove_source(ORBIT).await.unwrap();
+        assert_eq!(stored().await, []);
+    }
+
+    fn every(repositories: &[i64]) -> JobFilter<'_> {
+        JobFilter {
+            repositories,
+            from: at(-60),
+            after: JobPlace {
+                created_at: at(10_000),
+                job_id: 0,
+            },
+            status: None,
+            conclusion: None,
+            workflow: None,
+            runner: None,
+        }
+    }
+
+    async fn listed(filter: &JobFilter<'_>, limit: usize) -> Vec<i64> {
+        let jobs = list_jobs(filter, limit).await.unwrap().into_iter();
+        jobs.map(|job| job.job_id).collect()
+    }
+
+    fn created(job: Job, minute: i64) -> Job {
+        Job {
+            created_at: at(minute),
+            ..job
+        }
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn pages_of_jobs_neither_repeat_nor_hide_one_while_jobs_arrive() {
+        sources().await;
+        // Two were created at the same time.
+        let jobs = [(1, 1), (2, 2), (3, 2), (4, 3), (5, 4)];
+        let jobs = jobs.map(|(id, minute)| created(queued(id, 9), minute));
+        store(run(ORBIT, 7, 1, Status::InProgress, 9), jobs.into()).await;
+
+        let mut filter = every(&[ORBIT]);
+        let mut found = listed(&filter, 3).await;
+        assert_eq!(found, [5, 4, 3]);
+        filter.after = JobPlace {
+            created_at: at(2),
+            job_id: 3,
+        };
+        store(
+            run(ORBIT, 8, 1, Status::InProgress, 9),
+            vec![created(queued(6, 9), 5), created(queued(7, 9), 5)],
+        )
+        .await;
+        found.extend(listed(&filter, 3).await);
+        assert_eq!(found, [5, 4, 3, 2, 1]);
+        assert_eq!(listed(&every(&[ORBIT]), 3).await, [7, 6, 5]);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn each_filter_lists_only_its_jobs() {
+        sources().await;
+        let failed = Job {
+            conclusion: Some("failure".into()),
+            ..completed(3, 6, 9)
+        };
+        store(
+            run(ORBIT, 7, 1, Status::InProgress, 9),
+            vec![queued(1, 9), assigned(2, 5, 9), failed],
+        )
+        .await;
+        let release = Attempt {
+            workflow: "Release".into(),
+            ..run(ORBIT, 8, 1, Status::InProgress, 9)
+        };
+        store(release, vec![created(completed(4, 5, 9), 20)]).await;
+        store(
+            run(OTHER, 9, 1, Status::InProgress, 9),
+            vec![created(queued(5, 9), 30)],
+        )
+        .await;
+
+        let both = [ORBIT, OTHER];
+        let all = every(&both);
+        assert_eq!(listed(&all, 50).await, [5, 4, 3, 2, 1]);
+        let other = [OTHER];
+        for (filter, expected) in [
+            (every(&other), vec![5]),
+            (every(&[]), vec![]),
+            (
+                JobFilter {
+                    status: Some(Status::Queued),
+                    ..all.clone()
+                },
+                vec![5, 1],
+            ),
+            (
+                JobFilter {
+                    conclusion: Some("failure"),
+                    ..all.clone()
+                },
+                vec![3],
+            ),
+            (
+                JobFilter {
+                    workflow: Some("Release"),
+                    ..all.clone()
+                },
+                vec![4],
+            ),
+            (
+                JobFilter {
+                    runner: Some("orbit-runner-5"),
+                    ..all.clone()
+                },
+                vec![4, 2],
+            ),
+            (
+                JobFilter {
+                    from: at(20),
+                    ..all.clone()
+                },
+                vec![5, 4],
+            ),
+            (
+                JobFilter {
+                    after: JobPlace {
+                        created_at: at(20),
+                        job_id: 0,
+                    },
+                    ..all.clone()
+                },
+                vec![3, 2, 1],
+            ),
+        ] {
+            assert_eq!(listed(&filter, 50).await, expected, "{filter:?}");
+        }
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_job_that_was_run_again_is_one_job_with_its_latest_attempt() {
+        sources().await;
+        let named = |name: Option<&str>, job: Job| Job {
+            name: name.map(Into::into),
+            ..job
+        };
+        store(
+            run(ORBIT, 7, 1, Status::Completed, 3),
+            vec![
+                named(Some("rust"), completed(71, 5, 3)),
+                named(Some("docs"), completed(72, 5, 3)),
+                // Two jobs of one attempt can have the same name.
+                named(Some("docs"), completed(73, 5, 3)),
+            ],
+        )
+        .await;
+        store(
+            run(ORBIT, 7, 2, Status::InProgress, 4),
+            vec![named(Some("rust"), created(assigned(81, 6, 4), 4))],
+        )
+        .await;
+        // Stored before names were kept, and the only job of its run.
+        for (attempt, job) in [(1, 91), (2, 92)] {
+            store(
+                run(ORBIT, 9, attempt, Status::Completed, 5),
+                vec![named(None, created(completed(job, 5, 5), attempt))],
+            )
+            .await;
+        }
+        let filter = every(&[ORBIT]);
+        assert_eq!(listed(&filter, 50).await, [81, 92, 73, 72]);
+        let jobs = list_jobs(&filter, 50).await.unwrap();
+        assert_eq!((jobs[0].run_attempt, jobs[1].name.as_deref()), (2, None));
+
+        // Every attempt is there for the work of a runner, and says whether it is the latest.
+        let all = jobs_over_time(&[ORBIT], at(-60), at(0), at(60))
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 6);
+        assert_eq!(all.iter().filter(|job| job.latest).count(), 4);
+        assert_eq!(all.iter().filter(|job| job.active).count(), 1);
+    }
+
+    /// A job by its ID, name, label, result and the minute it began.
+    type Told = (i64, Option<&'static str>, &'static str, &'static str, i64);
+
+    /// What is left of run 7 after `attempts`. The list and what is summed up agree, and every attempt stays for the work of its
+    /// runner.
+    async fn left_of(attempts: &[&[Told]]) -> Vec<i64> {
+        sources().await;
+        let mut all = 0;
+        for (number, jobs) in (1..).zip(attempts) {
+            let jobs = jobs
+                .iter()
+                .map(|(id, name, label, conclusion, minute)| Job {
+                    name: name.map(Into::into),
+                    labels: vec![(*label).into()],
+                    conclusion: Some((*conclusion).into()),
+                    created_at: at(*minute),
+                    started_at: Some(at(*minute)),
+                    completed_at: Some(at(minute + 1)),
+                    ..completed(*id, 5, 50)
+                });
+            let jobs: Vec<Job> = jobs.collect();
+            all += jobs.len();
+            store(run(ORBIT, 7, number, Status::Completed, 50), jobs).await;
+        }
+        let mut left = listed(&every(&[ORBIT]), 50).await;
+        left.sort_unstable();
+        let timed = jobs_over_time(&[ORBIT], at(-60), at(0), at(60))
+            .await
+            .unwrap();
+        assert_eq!(timed.len(), all, "every attempt stays");
+        assert_eq!(timed.iter().filter(|job| job.latest).count(), left.len());
+        left
+    }
+
+    /// The jobs left that ended so.
+    async fn left_with(conclusion: &str) -> Vec<i64> {
+        let filter = JobFilter {
+            conclusion: Some(conclusion),
+            ..every(&[ORBIT])
+        };
+        let mut left = listed(&filter, 50).await;
+        left.sort_unstable();
+        left
+    }
+
+    /// The build was retried, and the package that needs it followed. The test on the Mac failed by itself and was not.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_retry_with_a_dependent_hides_no_other_failure() {
+        let left = left_of(&[
+            &[
+                (1, None, "linux", "failure", 1),
+                (2, None, "mac", "failure", 1),
+                (3, None, "linux", "skipped", 2),
+            ],
+            &[
+                (11, Some("build"), "linux", "success", 5),
+                (13, Some("package"), "linux", "success", 7),
+            ],
+        ])
+        .await;
+        // Without names nothing tells which two these were, so all are told.
+        assert_eq!(left, [1, 2, 3, 11, 13]);
+        assert_eq!(left_with("failure").await, [1, 2]);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_retry_with_a_dependent_is_told_once_by_its_names() {
+        let left = left_of(&[
+            &[
+                (1, Some("build"), "linux", "failure", 1),
+                (2, Some("test"), "mac", "failure", 1),
+                (3, Some("package"), "linux", "skipped", 2),
+            ],
+            // The pool was full, so the build went to another kind of runner.
+            &[
+                (11, Some("build"), "ubuntu-24.04", "success", 5),
+                (13, Some("package"), "linux", "success", 7),
+            ],
+        ])
+        .await;
+        assert_eq!(left, [2, 11, 13]);
+        assert_eq!(left_with("failure").await, [2]);
+    }
+
+    /// GitHub lets anybody retry the job that passed. Then the failed one of the same name was not run again.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_retry_of_either_of_two_jobs_with_the_same_name_keeps_both() {
+        let build = Some("build");
+        let left = left_of(&[
+            &[
+                (1, build, "linux", "success", 1),
+                (2, build, "linux", "failure", 1),
+            ],
+            &[(11, build, "linux", "success", 5)],
+        ])
+        .await;
+        assert_eq!(left, [1, 2, 11]);
+        assert_eq!(left_with("failure").await, [2]);
+        assert_eq!(left_with("success").await, [1, 11]);
+    }
+
+    /// That as many jobs of a name came again does not tell that they are the same: one can be new.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn as_many_jobs_as_before_do_not_replace_those_that_were_there() {
+        let test = Some("test");
+        let left = left_of(&[
+            &[
+                (1, test, "linux", "success", 1),
+                (2, test, "mac", "failure", 1),
+            ],
+            &[
+                (11, test, "linux", "success", 5),
+                (12, test, "linux", "success", 6),
+            ],
+        ])
+        .await;
+        assert_eq!(left, [1, 2, 11, 12]);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_retry_in_a_run_without_names_keeps_every_job_of_it() {
+        let left = left_of(&[
+            &[
+                (1, None, "linux", "success", 1),
+                (2, None, "linux", "failure", 1),
+            ],
+            &[(11, Some("rust"), "linux", "failure", 5)],
+            // It can be the one before, or one without a name that is called the same.
+            &[(21, Some("rust"), "linux", "success", 9)],
+        ])
+        .await;
+        assert_eq!(left, [1, 2, 11, 21]);
+    }
+
+    /// GitHub can list a job that was not run again in the new attempt too, with the times it had. Those are known, and so is the
+    /// one job that is left.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_job_that_an_attempt_carries_over_is_one_job() {
+        let left = left_of(&[
+            &[
+                (1, Some("a"), "linux", "success", 1),
+                (2, Some("b"), "linux", "failure", 2),
+                (3, Some("b"), "linux", "success", 3),
+            ],
+            &[
+                (11, Some("a"), "linux", "success", 1),
+                (12, Some("b"), "linux", "success", 5),
+                (13, Some("b"), "linux", "success", 3),
+            ],
+        ])
+        .await;
+        assert_eq!(left, [11, 12, 13]);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_run_without_names_that_an_attempt_carries_over_is_told_once() {
+        let left = left_of(&[
+            &[
+                (1, None, "linux", "success", 1),
+                (2, None, "linux", "failure", 2),
+            ],
+            &[
+                (11, Some("a"), "linux", "success", 1),
+                (12, Some("b"), "linux", "success", 5),
+            ],
+        ])
+        .await;
+        assert_eq!(left, [11, 12]);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn jobs_over_time_has_those_that_reach_into_the_time() {
+        sources().await;
+        store(
+            run(ORBIT, 7, 1, Status::InProgress, 30),
+            vec![
+                created(completed(1, 5, 9), -30),
+                created(completed(2, 5, 11), -30),
+                created(assigned(3, 6, 30), -30),
+                created(assigned(4, 6, 30), -90),
+                created(queued(5, 30), 10),
+                created(queued(6, 30), 20),
+            ],
+        )
+        .await;
+        let jobs = jobs_over_time(&[ORBIT], at(-60), at(10), at(20))
+            .await
+            .unwrap();
+        let minutes = jobs
+            .iter()
+            .map(|job| (job.created_at - at(0)).num_minutes());
+        assert_eq!(minutes.collect::<Vec<_>>(), [10, -30, -30]);
+        assert!(
+            jobs_over_time(&[OTHER], at(-60), at(10), at(20))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// The runs that the previous release stored with a rerun are told as those stored now, and so is a refusal it left.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_upgrade_marks_the_reruns_and_the_refusal_it_finds() {
+        sources().await;
+        let failed = Job {
+            conclusion: Some("failure".into()),
+            ..completed(2, 5, 3)
+        };
+        store(
+            run(ORBIT, 7, 1, Status::Completed, 3),
+            vec![completed(1, 5, 2), failed],
+        )
+        .await;
+        store(
+            run(ORBIT, 7, 2, Status::Completed, 6),
+            vec![completed(11, 5, 6)],
+        )
+        .await;
+        // The only job of its run.
+        for (attempt, job) in [(1, 21), (2, 22)] {
+            store(
+                run(ORBIT, 8, attempt, Status::Completed, 6),
+                vec![completed(job, 5, 5 + attempt)],
+            )
+            .await;
+        }
+        mark_unknown(ORBIT, "github.forbidden", at(9))
+            .await
+            .unwrap();
+        for statement in [
+            "DROP TABLE ci_runners",
+            "DROP TABLE ci_runner_listings",
+            "DROP TABLE ci_actions_gaps",
+            "DROP INDEX ci_actions_jobs_created",
+            "ALTER TABLE ci_actions_jobs DROP COLUMN name",
+            "ALTER TABLE ci_actions_jobs DROP COLUMN replaced",
+            "ALTER TABLE ci_actions_sources DROP COLUMN observed_from",
+            "ALTER TABLE ci_actions_sources DROP COLUMN last_refused_at",
+            "DELETE FROM migrations WHERE migration = '2027_01_01_150000_ci_jobs_over_time'",
+        ] {
+            sql(statement).unwrap().statement().await.unwrap();
+        }
+        crate::app::migrate().await.unwrap();
+        let mut left = listed(&every(&[ORBIT]), 50).await;
+        left.sort_unstable();
+        assert_eq!(
+            left,
+            [1, 2, 11, 22],
+            "which of the two was retried is not known"
+        );
+        let refused = source(ORBIT).await.unwrap().unwrap().last_refused_at;
+        assert_eq!(refused, Some(at(9)));
+        assert_eq!(source(OTHER).await.unwrap().unwrap().last_refused_at, None);
+    }
+
+    /// Both reads follow the index on the creation time in a month with 100,000 jobs, and sort nothing.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn the_reads_over_a_month_of_jobs_use_the_index() {
+        sources().await;
+        for statement in [
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+             INSERT INTO ci_actions_attempts (repository_id, run_id, run_attempt, workflow, head_sha, event, status,
+                completed_at, read_at)
+             SELECT 1486801149, i, 1, 'CI', 'a', 'push', 'completed', '2026-12-16 09:00:00+00:00',
+                '2026-12-16 09:00:00+00:00' FROM n",
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 99999)
+             INSERT INTO ci_actions_jobs (repository_id, run_id, run_attempt, job_id, labels, status, created_at,
+                read_at, name)
+             SELECT 1486801149, i / 20 + 1, 1, i + 1, '[]', 'completed',
+                strftime('%Y-%m-%d %H:%M:%S+00:00', '2026-11-16 09:00:00', (i * 25) || ' seconds'),
+                '2026-12-16 09:00:00+00:00', 'job ' || (i % 20) FROM n",
+            "ANALYZE",
+        ] {
+            sql(statement).unwrap().statement().await.unwrap();
+        }
+        for (query, parameters) in [(LIST_JOBS, 9), (JOBS_OVER_TIME, 5)] {
+            let query: &'static str = format!("EXPLAIN QUERY PLAN {query}").leak();
+            let mut plan = sql(query).unwrap();
+            for _ in 0..parameters {
+                plan = plan.bind(None::<String>);
+            }
+            let rows = plan.select().await.unwrap();
+            let rows = rows.iter().map(|row| row.try_get::<String>(3).unwrap());
+            let plan = rows.collect::<Vec<_>>().join("\n");
+            assert!(
+                plan.starts_with("SEARCH j USING INDEX ci_actions_jobs_created"),
+                "{plan}"
+            );
+            let scanned = plan.lines().filter(|line| line.starts_with("SCAN"));
+            let scanned: Vec<_> = scanned.collect();
+            assert_eq!(scanned, ["SCAN json_each VIRTUAL TABLE INDEX 1:"], "{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
+        let filter = JobFilter {
+            from: at(-30 * 24 * 60),
+            ..every(&[ORBIT])
+        };
+        assert_eq!(listed(&filter, 51).await.len(), 51);
+        let month = jobs_over_time(&[ORBIT], at(-60 * 24 * 60), at(-31 * 24 * 60), at(0))
+            .await
+            .unwrap();
+        assert_eq!(month.len(), 100_000);
+    }
+
     /// An existing database upgrades to the new tables with its rows intact, and observations
     /// survive a restart.
     #[test]
     fn ci_actions_upgrade_keeps_existing_rows_and_new_rows_survive_a_restart() {
         const MIGRATION: &str = "2026_12_16_090000_ci_actions_observations";
         const OBSERVER: &str = "2026_12_16_230000_ci_actions_observer";
+        const OVER_TIME: &str = "2027_01_01_150000_ci_jobs_over_time";
         let dir =
             std::env::temp_dir().join(format!("orbit-actions-upgrade-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1349,6 +2196,9 @@ mod tests {
             crate::app::migrate().await.unwrap();
             // As the previous release left it: no observation tables, no record of their migration.
             for statement in [
+                "DROP TABLE ci_runners",
+                "DROP TABLE ci_runner_listings",
+                "DROP TABLE ci_actions_gaps",
                 "DROP TABLE ci_actions_jobs",
                 "DROP TABLE ci_actions_attempts",
                 "DROP TABLE ci_actions_sources",
@@ -1358,10 +2208,11 @@ mod tests {
             ] {
                 db::sql(statement).unwrap().statement().await.unwrap();
             }
-            db::sql("DELETE FROM migrations WHERE migration IN (?1, ?2)")
+            db::sql("DELETE FROM migrations WHERE migration IN (?1, ?2, ?3)")
                 .unwrap()
                 .bind(MIGRATION)
                 .bind(OBSERVER)
+                .bind(OVER_TIME)
                 .statement()
                 .await
                 .unwrap();

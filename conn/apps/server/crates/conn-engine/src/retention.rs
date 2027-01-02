@@ -630,6 +630,10 @@ pub fn compact_v2_storage(
         "shell_changes",
         "turn_item_positions",
         "legacy_cleanup",
+        "orbit_tasks",
+        "orbit_task_completions",
+        "orbit_task_pr_links",
+        "orbit_task_wake_deliveries",
     ] {
         copy_table(&src, &mut dst, table, None)?;
     }

@@ -24,14 +24,15 @@ The full list, `view=summary` and [`task:show`](/api/task/show) return the same 
 | `merged_at` | When the pull request merged. The task can end later. |
 | `pull_request.state`, `pull_request.checks` | `open`, `merged` or `closed`, and `passing`, `pending` or `failing`, as the Hub last observed them. |
 | `pull_request.is_draft`, `pull_request.in_merge_queue` | Whether the pull request is a draft and whether it is in GitHub's merge queue, as the Hub last observed them. Both are `false` once it is closed or merged. `in_merge_queue` is `null` while the Hub cannot tell. |
-| `line_diff` | The pull request's `additions` and `deletions`, as the Hub last observed them. |
-| `tokens` | The known tokens of all the task's agents, cached input included. |
+| `line_diff` | The pull request's `additions` and `deletions`, as the Hub last observed them. Before that, those of the task's checkout since the commit it started from, `null` while nothing changed. |
+| `tokens` | The tokens all the task's agents reported so far, cached input included. |
 | `objective_counts` | The `checked` and `total` objectives. |
 
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **Ended in a span**: `finished_from` and `finished_before` are RFC 3339 times and go together, with `status` `completed`, `failed` or `cancelled`. They list the tasks that ended from the first and before the second, the last one first and by `id` when several ended at once. Use the same three parameters with the cursor. Such a page reads only the tasks it shows, so it has no `meta.lane_counts`, which are totals of the whole board.
 - **Hub facts**: Each top-level task carries the same `hub` object as [`task:show`](/api/task/show), including `hub.instance_state` (`unassigned`, `creating`, `asleep`, `waking`, `awake`, `failed`, `removing`, `missing` or `unknown`), `hub.instance_id` (the task instance that state describes, or `null`) and the actions the caller may take now, such as `wake` for a sleeping task instance. See [Task instance state](/api/task/show#task-instance-state).
 - **Passive read**: Listing tasks never wakes a task instance, never acquires a Conn session, and never starts, resumes or advances a task.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-list` when `tasks` is enabled.

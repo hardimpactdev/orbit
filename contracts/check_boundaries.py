@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -68,8 +69,11 @@ def metadata(root: Path, manifest: str, offline: bool) -> dict:
     command = ["cargo", "metadata", "--locked", "--format-version", "1", "--manifest-path", str(root / manifest)]
     if offline:
         command.append("--offline")
+    # It compiles nothing, so it asks rustc itself and not the compiler cache. Cargo keeps a failed probe in
+    # target/.rustc_info.json and repeats it, so one lost connection to the cache would fail every later run.
+    env = {**os.environ, "RUSTC_WRAPPER": ""}
     # Each workspace builds with its own pinned toolchain: run from its folder.
-    done = subprocess.run(command, cwd=(root / manifest).parent, capture_output=True, text=True)
+    done = subprocess.run(command, cwd=(root / manifest).parent, env=env, capture_output=True, text=True)
     if done.returncode != 0:
         raise RuntimeError(f"{manifest}: cargo metadata --locked failed:\n{done.stderr.strip()}")
     return json.loads(done.stdout)

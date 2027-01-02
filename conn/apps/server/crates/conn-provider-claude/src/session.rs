@@ -1374,6 +1374,10 @@ async fn drive(
                 }
             },
             Some(QueryEvent::Cancel { id }) => Inbound::ControlCancel { request_id: id },
+            Some(QueryEvent::InputAccepted { marker }) => {
+                inner.lock().mapper.submitting_prompt(&marker);
+                continue;
+            }
             Some(QueryEvent::End(end)) => {
                 let facts = EndFacts {
                     native: &native,
@@ -1716,15 +1720,13 @@ async fn on_end(
             } else {
                 end_detail(end)
             };
-            // The start still waits on this query: it returns the recoverable error, and a
-            // terminal here would fail the run the engine recovers.
-            let mut outs = if missing && state.mapper.start_pending() {
-                state.mapper.withdraw_start()
+            // The start still owns this turn until `query.input` settles: leave the turn
+            // intact so `start_turn_inner` decides whether to withdraw or fail it.
+            if state.mapper.start_pending() {
+                state.mapper.end_process_subagents(generation, expected)
             } else {
-                Vec::new()
-            };
-            outs.extend(state.mapper.on_exit(expected, &detail));
-            outs
+                state.mapper.on_exit(expected, &detail)
+            }
         } else if state.generation == generation && !state.mapper.turn_active() {
             // Idle expiry and release take Live before closing the query. The
             // roster still belongs to this process until a replacement starts.
@@ -2502,25 +2504,6 @@ impl ClaudeSession {
         Ok(live_change)
     }
 
-    /// The provider's continuation turn: replays the output held for it.
-    async fn start_continuation(&self, mut input: TurnInput) -> ProviderResult<()> {
-        let (outs, query) = {
-            let mut state = self.inner.lock();
-            if state.mapper.turn_active() {
-                return Err(failed_err("start_turn", "a turn is running"));
-            }
-            let Some(live) = &state.live else {
-                return Err(ProviderError::SessionStopped);
-            };
-            let query = live.query.clone();
-            let mode = live.permission_mode.clone();
-            adopt_provider_thread(&mut input.provider_thread, &live.native_thread_id);
-            (state.mapper.begin_continuation(&input, &mode), query)
-        };
-        self.inner.deliver(Some(&query), outs).await;
-        Ok(())
-    }
-
     async fn start_turn_inner(&self, mut input: TurnInput) -> ProviderResult<()> {
         // Upstream emits the provider turn right after `query()`, which returns at once. Ours opens
         // the query through the SDK host, and on a cold start the host first has to launch
@@ -2537,6 +2520,7 @@ impl ClaudeSession {
         })
         .await
         .unwrap_or_default();
+        let uuid = SystemEnv.uuid();
         let early = {
             let mut state = self.inner.lock();
             if state.mapper.turn_active() {
@@ -2571,7 +2555,7 @@ impl ClaudeSession {
             state.mapper.auto_compact_window = compact_window;
             if state.live.is_none() && !state.closed {
                 let mode = plain_policy(&input.runtime_policy).permission_mode;
-                Some(state.mapper.begin_turn(&input, &mode))
+                Some(state.mapper.begin_prompt(&input, &mode, &uuid))
             } else {
                 None
             }
@@ -2607,7 +2591,7 @@ impl ClaudeSession {
         let (content, policy) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                {
+                let fresh = {
                     let mut state = self.inner.lock();
                     state.attachment_budget = original_budget;
                     // A fresh session that never opened saved nothing: this turn's prompt is
@@ -2617,12 +2601,15 @@ impl ClaudeSession {
                     if opened_early && fresh {
                         state.mapper.drop_prompt();
                     }
-                }
+                    fresh
+                };
                 if opened_early {
                     let outs = if self.inner.start_abandoned(run_id) {
                         // The engine ended the run; the early turn ends as Stop ends a turn.
                         self.inner.lock().mapper.abandon_start()
-                    } else if is_missing_session_err(&error) {
+                    } else if is_missing_session_err(&error)
+                        || (!fresh && error == ProviderError::SessionStopped)
+                    {
                         // A terminal here would fail the run the engine recovers.
                         self.inner.lock().mapper.withdraw_start()
                     } else {
@@ -2630,83 +2617,133 @@ impl ClaudeSession {
                     };
                     self.inner.deliver(None, outs).await;
                 }
-                return Err(error);
+                return Err(if fresh { error } else { error.before_prompt() });
             }
         };
         self.inner.lock().turn_prompt_effort = effort.clone();
         let inner = &self.inner;
-        let (outs, fallback, query, uuid, content, offer) = {
+        let prepared_send = {
             let mut state = inner.lock();
-            let Some(query) = state.live.as_ref().map(|l| l.query.clone()) else {
-                // The query ended before the prompt; a resume Claude Code reported gone is
-                // recoverable.
-                return Err(match native_thread_id(&input.provider_thread) {
-                    Some(native)
-                        if inner.missing_sessions.contains(&native)
-                            && launch_resumes(&state, &input, &native) =>
-                    {
-                        missing_session_err(&native)
+            if let Some(query) = state.live.as_ref().map(|l| l.query.clone()) {
+                let mode = state
+                    .live
+                    .as_ref()
+                    .map_or(policy.permission_mode.clone(), |l| {
+                        l.permission_mode.clone()
+                    });
+                let outs = if opened_early {
+                    state.mapper.set_permission_mode(&mode);
+                    Vec::new()
+                } else {
+                    if let Some(live) = &state.live {
+                        adopt_provider_thread(&mut input.provider_thread, &live.native_thread_id);
                     }
-                    _ => ProviderError::SessionStopped,
-                });
-            };
-            let mode = state
-                .live
-                .as_ref()
-                .map_or(policy.permission_mode.clone(), |l| {
-                    l.permission_mode.clone()
-                });
-            let outs = if opened_early {
-                state.mapper.set_permission_mode(&mode);
-                Vec::new()
+                    state.mapper.begin_prompt(&input, &mode, &uuid)
+                };
+                // A reused query may have received init before the turn attached.
+                let fallback = state.take_auto_fallback();
+                let native = state
+                    .live
+                    .as_ref()
+                    .map(|l| l.native_thread_id.clone())
+                    .unwrap_or_default();
+                let unseen = state.app_context.unseen(&native, &input.app_context, false);
+                let (content, offered) = with_app_context(content, &unseen);
+                state.app_context.offered = None;
+                let offer =
+                    offered.then(|| state.app_context.offer(native, &input.app_context, true));
+                Ok((outs, fallback, query, content, offer))
             } else {
-                if let Some(live) = &state.live {
-                    adopt_provider_thread(&mut input.provider_thread, &live.native_thread_id);
+                // The query ended before the prompt; a resume Claude Code reported gone is
+                // recoverable, while a cold start that never opened fails the early turn.
+                let fresh = native_thread_id(&input.provider_thread)
+                    .is_none_or(|native| !launch_resumes(&state, &input, &native));
+                let missing = native_thread_id(&input.provider_thread)
+                    .filter(|native| !fresh && inner.missing_sessions.contains(native));
+                let outs = if opened_early {
+                    if fresh {
+                        state.mapper.drop_prompt();
+                        state
+                            .mapper
+                            .fail_start("The Claude process stopped before the turn started.")
+                    } else {
+                        state.mapper.withdraw_start()
+                    }
+                } else {
+                    Vec::new()
+                };
+                let err = match missing {
+                    Some(native) => missing_session_err(&native),
+                    None if fresh => ProviderError::SessionStopped,
+                    None => ProviderError::TurnNotSent,
+                };
+                Err((outs, err))
+            }
+        };
+        let (outs, fallback, query, content, offer) = match prepared_send {
+            Ok(parts) => parts,
+            Err((outs, err)) => {
+                if !outs.is_empty() {
+                    inner.deliver(None, outs).await;
                 }
-                state.mapper.begin_turn(&input, &mode)
-            };
-            // A reused query may have received init before the turn attached.
-            let fallback = state.take_auto_fallback();
-            let uuid = SystemEnv.uuid();
-            state.mapper.set_prompt_uuid(&uuid);
-            let native = state
-                .live
-                .as_ref()
-                .map(|l| l.native_thread_id.clone())
-                .unwrap_or_default();
-            let unseen = state.app_context.unseen(&native, &input.app_context, false);
-            let (content, offered) = with_app_context(content, &unseen);
-            state.app_context.offered = None;
-            let offer = offered.then(|| state.app_context.offer(native, &input.app_context, true));
-            (outs, fallback, query, uuid, content, offer)
+                return Err(err);
+            }
         };
         inner.deliver_with_fallback(&query, outs, fallback).await;
+        // Keep the start pending until the driver observes `InputAccepted` in stdout order.
         let offered = query
-            .input(
+            .input_marked(
                 user_message_value(content, &uuid, Delivery::Turn),
+                uuid.clone(),
                 CONTROL_TIMEOUT,
             )
             .await;
         if let Err(error) = offered {
-            let outs = {
+            let (outs, fresh) = {
                 let mut state = inner.lock();
                 state.attachment_budget = original_budget;
                 if let Some(offer) = offer {
                     state.app_context.refused(offer);
                 }
+                let fresh = native_thread_id(&input.provider_thread)
+                    .is_none_or(|native| !launch_resumes(&state, &input, &native));
                 // A fresh CLI that took no prompt before `init` saved no session.
-                if state.live.as_ref().is_some_and(left_no_session) {
+                if state.live.as_ref().is_some_and(left_no_session) || fresh {
                     state.mapper.drop_prompt();
                 }
-                state
-                    .mapper
-                    .on_exit(false, "The Claude process stopped before the turn started.")
+                // Query::input reports SessionStopped only before handing anything to the writer.
+                // A failed request after that point (or a cold start) has no recoverable session.
+                let outs = if !fresh && error == ProviderError::SessionStopped {
+                    state.mapper.withdraw_start()
+                } else {
+                    state
+                        .mapper
+                        .on_exit(false, "The Claude process stopped before the turn started.")
+                };
+                (outs, fresh)
             };
             inner.deliver(None, outs).await;
-            return Err(error);
+            return Err(if fresh { error } else { error.before_prompt() });
         }
-        if let Some(offer) = offer {
-            inner.lock().app_context.accepted(offer);
+        let exit_outs = {
+            let mut state = inner.lock();
+            if let Some(offer) = offer {
+                state.app_context.accepted(offer);
+            }
+            // If the query channel overflow-aborted before `InputAccepted` reached the driver,
+            // finish the abandoned turn now.
+            if state.live.is_none() && state.mapper.start_pending() {
+                state.mapper.submitting_prompt(&uuid);
+                state.mapper.on_exit(
+                    false,
+                    "The Claude process stopped after the prompt was sent.",
+                )
+            } else {
+                Vec::new()
+            }
+        };
+        if !exit_outs.is_empty() {
+            inner.deliver(None, exit_outs).await;
         }
         Ok(())
     }
@@ -3328,14 +3365,44 @@ impl Session for ClaudeSession {
     /// A message the provider asked for (`createdBy: agent`, `creationSource: provider`) starts
     /// a turn that shows the output Claude already holds, and sends no prompt
     /// (`isClaudeProviderContinuationTurn`).
+    fn replay_continuation(
+        &self,
+        mut input: TurnInput,
+        generation: String,
+    ) -> BoxFuture<'_, ProviderResult<bool>> {
+        Box::pin(async move {
+            let _serial = self.inner.turn_control.lock().await;
+            if self.inner.start_abandoned(input.run_id.as_str()) {
+                return Err(abandoned_error());
+            }
+            let (outs, query) = {
+                let mut state = self.inner.lock();
+                if state.mapper.turn_active() {
+                    return Err(failed_err("start_turn", "a turn is running"));
+                }
+                let Some(live) = state
+                    .live
+                    .as_ref()
+                    .filter(|l| l.query.is_open() && state.mapper.owns_wake(&generation))
+                else {
+                    return Ok(false);
+                };
+                let query = live.query.clone();
+                let mode = live.permission_mode.clone();
+                adopt_provider_thread(&mut input.provider_thread, &live.native_thread_id);
+                (state.mapper.begin_continuation(&input, &mode), query)
+            };
+            self.inner.deliver(Some(&query), outs).await;
+            Ok(true)
+        })
+    }
+
     fn start_turn(&self, input: TurnInput) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async move {
             let _serial = self.inner.turn_control.lock().await;
             let run_id = input.run_id.as_str().to_owned();
             let result = if self.inner.start_abandoned(&run_id) {
                 Err(abandoned_error())
-            } else if input.message.is_provider_continuation() {
-                self.start_continuation(input).await
             } else {
                 self.start_turn_inner(input).await
             };

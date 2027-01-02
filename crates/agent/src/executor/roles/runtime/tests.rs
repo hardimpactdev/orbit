@@ -76,6 +76,7 @@ fn the_vite_plus_home_follows_the_vp_release_and_node() {
             &Tool::Node {
                 root: r.clone(),
                 version: pins::NODE_VERSION.into(),
+                arch: LinuxArchitecture::X86_64,
                 archive: cached(&pins::NODE),
             },
             &Tool::Vp {
@@ -87,6 +88,7 @@ fn the_vite_plus_home_follows_the_vp_release_and_node() {
                 root: r,
                 id: vite_plus_home_id(),
                 node_version: pins::NODE_VERSION.into(),
+                arch: LinuxArchitecture::X86_64,
                 node_archive: cached(&pins::NODE),
                 vp_version: pins::VITE_PLUS_VERSION.into(),
             },
@@ -118,9 +120,12 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
                 let (_, part) = tool.input();
                 Some((part.url.as_str(), part.sha256.as_str()))
             }
-            Step::RuntimeAgentCli { archive, .. } | Step::RuntimeRelease { archive, .. } => {
+            Step::RuntimeAgentCli { archive, .. } => {
                 Some((archive.url.as_str(), archive.sha256.as_str()))
             }
+            Step::RuntimeRelease { archive, .. } => archive
+                .as_ref()
+                .map(|archive| (archive.url.as_str(), archive.sha256.as_str())),
             _ => None,
         })
         .collect();
@@ -318,7 +323,7 @@ fn each_served_minor_is_unpacked_and_checked_before_its_link_flips() {
     let at = |pred: &dyn Fn(&Step) -> bool| steps.iter().position(pred).unwrap();
     let release = |language: Language, version: &str| {
         at(&|st| {
-            matches!(st, Step::RuntimeRelease { language: l, root, minor: _, version: v, archive }
+            matches!(st, Step::RuntimeRelease { language: l, root, minor: _, version: v, arch: LinuxArchitecture::X86_64, archive: Some(archive) }
                 if *l == language && root == "/opt/orbit-runtime" && v == version
                     && archive.dest.ends_with(if language == Language::Php { php.artifact.sha256 } else { bun.artifact.sha256 }))
         })
@@ -573,6 +578,7 @@ fn tool_steps(
         Step::RuntimeTool(Tool::Node {
             root: r.clone(),
             version: node.0.into(),
+            arch: LinuxArchitecture::X86_64,
             archive: fixture_download(node.1),
         }),
         Step::RuntimeTool(Tool::Vp {
@@ -584,6 +590,7 @@ fn tool_steps(
             root: r,
             id: home_id.into(),
             node_version: node.0.into(),
+            arch: LinuxArchitecture::X86_64,
             node_archive: fixture_download(node.1),
             vp_version: vp.0.into(),
         }),
@@ -2923,6 +2930,7 @@ fn only_app_dev_installs_the_pinned_nats_server_for_live_tests() {
         *st == Step::RuntimeTool(Tool::NatsServer {
             root: "/opt/orbit-runtime".into(),
             version: NATS_SERVER_VERSION.into(),
+            arch: LinuxArchitecture::X86_64,
             archive: Download {
                 url: nats.url.to_owned(),
                 sha256: nats.sha256.to_owned(),
@@ -2967,7 +2975,7 @@ fn nats_server_unpacks_once_and_refuses_another_version() {
     let dir = dir.path();
     let root = dir.join("opt/orbit-runtime");
     let archive = |name: &str, version: &str, line: &str, executable: bool| {
-        let top = super::super::nats::release_folder(version);
+        let top = super::super::nats::release_folder(version, LinuxArchitecture::X86_64);
         let src = dir.join(format!("{name}.src"));
         let binary = src.join(&top).join("nats-server");
         write_exec(
@@ -2988,6 +2996,7 @@ fn nats_server_unpacks_once_and_refuses_another_version() {
     let tool = |version: &str, archive: &Path| Tool::NatsServer {
         root: root.to_str().unwrap().to_owned(),
         version: version.to_owned(),
+        arch: LinuxArchitecture::X86_64,
         archive: fixture_download(archive),
     };
     let release = |version: &str| root.join("nats-server").join(version);
@@ -3157,11 +3166,13 @@ fn rust_task_tool(name: &str, version: &str, root: String, archive: Download) ->
         "mold" => Tool::Mold {
             root,
             version,
+            arch: LinuxArchitecture::X86_64,
             archive,
         },
         "sccache" => Tool::Sccache {
             root,
             version,
+            arch: LinuxArchitecture::X86_64,
             archive,
         },
         _ => Tool::CargoNextest {
@@ -3341,6 +3352,7 @@ fn only_app_dev_installs_the_pinned_chrome_headless_shell_for_overlay_tests() {
         *st == Step::RuntimeTool(Tool::ChromeHeadlessShell {
             root: "/opt/orbit-runtime".into(),
             version: CHROME_HEADLESS_SHELL_VERSION.into(),
+            arch: LinuxArchitecture::X86_64,
             archive: Download {
                 url: CHROME_HEADLESS_SHELL.url.to_owned(),
                 sha256: CHROME_HEADLESS_SHELL.sha256.to_owned(),
@@ -3435,6 +3447,7 @@ fn chrome_headless_shell_unpacks_once_and_refuses_a_binary_that_is_no_elf() {
     let tool = |version: &str, archive: String| Tool::ChromeHeadlessShell {
         root: root.to_string_lossy().into_owned(),
         version: version.into(),
+        arch: LinuxArchitecture::X86_64,
         archive: fixture_download(Path::new(&archive)),
     };
     let good = archive("good.zip", &elf);
@@ -3465,6 +3478,202 @@ fn chrome_headless_shell_unpacks_once_and_refuses_a_binary_that_is_no_elf() {
             .join("chrome-headless-shell/.157.0.8103.79.stage")
             .exists()
     );
+}
+
+#[test]
+fn arm64_app_dev_uses_verified_native_tools_providers_bun_and_php() {
+    let mut s = settings("orbit").with_role_settings(&orbit_proto::RoleSettings {
+        linux_architecture: Some(LinuxArchitecture::Aarch64),
+        ..Default::default()
+    });
+    s.provider_clis = Some(orbit_proto::provider_cli::ApprovedSet::core());
+    s.runtimes = Some(NodeRuntimes {
+        php: [pins::PHP_DEFAULT.to_owned()].into(),
+        bun: [pins::BUN_DEFAULT.to_owned()].into(),
+    });
+    let steps = install_dev(&s);
+    let links = links(&steps);
+    let view = Layout::of_for(&s.runtimes(), LinuxArchitecture::Aarch64).view;
+    assert_eq!(
+        links[format!(
+            "/opt/orbit-runtime/{view}/node/node-v{}-linux-arm64",
+            pins::NODE_VERSION
+        )
+        .as_str()],
+        format!("../../node/{}", pins::NODE_VERSION)
+    );
+    assert_eq!(
+        links["/opt/orbit-runtime/vite-plus-home"],
+        format!(
+            "vite-plus/{}",
+            vite_plus_home_id_for(LinuxArchitecture::Aarch64)
+        )
+    );
+    assert_ne!(
+        vite_plus_home_id_for(LinuxArchitecture::Aarch64),
+        vite_plus_home_id_for(LinuxArchitecture::X86_64)
+    );
+    let inputs: Vec<(&str, &str)> = steps
+        .iter()
+        .filter_map(|st| match st {
+            Step::RuntimeTool(tool) => {
+                let (_, part) = tool.input();
+                Some((part.url.as_str(), part.sha256.as_str()))
+            }
+            Step::RuntimeAgentCli { archive, .. } => {
+                Some((archive.url.as_str(), archive.sha256.as_str()))
+            }
+            Step::RuntimeRelease { archive, .. } => archive
+                .as_ref()
+                .map(|archive| (archive.url.as_str(), archive.sha256.as_str())),
+            _ => None,
+        })
+        .collect();
+    let bun_arm64 = pins::bun(pins::BUN_DEFAULT)
+        .unwrap()
+        .for_arch(LinuxArchitecture::Aarch64)
+        .unwrap();
+    let php_arm64 = pins::php(pins::PHP_DEFAULT)
+        .unwrap()
+        .for_arch(LinuxArchitecture::Aarch64)
+        .unwrap();
+    let nats_arm64 = ServerBinary::pinned_for(LinuxArchitecture::Aarch64);
+    for (url, sha256) in [
+        (pins::NODE_LINUX_ARM64.url, pins::NODE_LINUX_ARM64.sha256),
+        (
+            pins::VP_CLI_LINUX_ARM64.url,
+            pins::VP_CLI_LINUX_ARM64.sha256,
+        ),
+        (
+            pins::CLAUDE_CODE_LINUX_ARM64.url,
+            pins::CLAUDE_CODE_LINUX_ARM64.sha256,
+        ),
+        (pins::CODEX_LINUX_ARM64.url, pins::CODEX_LINUX_ARM64.sha256),
+        (pins::AGY_LINUX_ARM64.url, pins::AGY_LINUX_ARM64.sha256),
+        (pins::GROK_LINUX_ARM64.url, pins::GROK_LINUX_ARM64.sha256),
+        (bun_arm64.url, bun_arm64.sha256),
+        (php_arm64.url, php_arm64.sha256),
+        (nats_arm64.url.as_str(), nats_arm64.sha256.as_str()),
+        (ACTIONLINT_LINUX_ARM64.url, ACTIONLINT_LINUX_ARM64.sha256),
+        (MOLD_LINUX_ARM64.url, MOLD_LINUX_ARM64.sha256),
+        (
+            CARGO_NEXTEST_LINUX_ARM64.url,
+            CARGO_NEXTEST_LINUX_ARM64.sha256,
+        ),
+        (SCCACHE_LINUX_ARM64.url, SCCACHE_LINUX_ARM64.sha256),
+        (
+            CHROME_HEADLESS_SHELL_LINUX_ARM64.url,
+            CHROME_HEADLESS_SHELL_LINUX_ARM64.sha256,
+        ),
+    ] {
+        assert!(
+            inputs.contains(&(url, sha256)),
+            "missing ARM64 pin {url} ({sha256})"
+        );
+    }
+    // Never substitute x86_64 binaries on Linux ARM64.
+    let php_x64 = pins::php(pins::PHP_DEFAULT).unwrap().artifact;
+    for x64 in [
+        pins::NODE.url,
+        pins::VP_CLI.url,
+        pins::CLAUDE_CODE.url,
+        pins::CODEX.url,
+        pins::AGY.url,
+        pins::GROK.url,
+        php_x64.url,
+        ACTIONLINT.url,
+        MOLD.url,
+        CARGO_NEXTEST.url,
+        SCCACHE.url,
+        CHROME_HEADLESS_SHELL.url,
+    ] {
+        assert!(
+            !inputs.iter().any(|&(url, _)| url == x64),
+            "unexpected x86_64 artifact on ARM64: {x64}"
+        );
+    }
+    // An absent pin must still fail before the agent changes the node.
+    let mut php = steps
+        .into_iter()
+        .find(|step| {
+            matches!(
+                step,
+                Step::RuntimeRelease {
+                    language: Language::Php,
+                    arch: LinuxArchitecture::Aarch64,
+                    archive: Some(_),
+                    ..
+                }
+            )
+        })
+        .expect("ARM64 PHP release");
+    if let Step::RuntimeRelease { archive, .. } = &mut php {
+        *archive = None;
+    }
+    let err = super::super::prerequisites::check_paths(&[php]).unwrap_err();
+    assert_eq!(err.code(), "role.prerequisite_conflict");
+    assert!(err.message().contains("linux-aarch64"), "{err}");
+
+    // A Bun-only node requests no PHP archive.
+    s.runtimes = Some(NodeRuntimes {
+        php: Default::default(),
+        bun: [pins::BUN_DEFAULT.to_owned()].into(),
+    });
+    let bun_only = install_dev(&s);
+    assert!(!bun_only.iter().any(|st| matches!(
+        st,
+        Step::RuntimeRelease {
+            language: Language::Php,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn chrome_headless_shell_arm64_accepts_aarch64_elf_and_rejects_x86_64_elf() {
+    use std::io::Write as _;
+    use zip::write::SimpleFileOptions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let root = dir.join("opt/orbit-runtime");
+    let make_elf = |machine: u16| {
+        let mut elf = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0".to_vec();
+        elf.extend_from_slice(&machine.to_le_bytes());
+        elf
+    };
+    let archive = |name: &str, binary: &[u8]| {
+        let path = dir.join(name);
+        let mut writer = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        writer
+            .start_file(
+                "chrome-headless-shell-linux-arm64/chrome-headless-shell",
+                SimpleFileOptions::default().unix_permissions(0o755),
+            )
+            .unwrap();
+        writer.write_all(binary).unwrap();
+        writer.finish().unwrap();
+        path
+    };
+    let good = archive("arm64.zip", &make_elf(183));
+    let tool = Tool::ChromeHeadlessShell {
+        root: root.to_string_lossy().into_owned(),
+        version: "157.0.8103.78".into(),
+        arch: LinuxArchitecture::Aarch64,
+        archive: fixture_download(&good),
+    };
+    assert_eq!(install_tool(&tool), Ok(true));
+
+    let wrong = archive("x64.zip", &make_elf(62));
+    let bad_tool = Tool::ChromeHeadlessShell {
+        root: root.to_string_lossy().into_owned(),
+        version: "157.0.8103.79".into(),
+        arch: LinuxArchitecture::Aarch64,
+        archive: fixture_download(&wrong),
+    };
+    let err = install_tool(&bad_tool).unwrap_err();
+    assert!(err.contains("no executable aarch64"), "{err}");
+    assert!(!root.join("chrome-headless-shell/157.0.8103.79").exists());
 }
 
 #[test]

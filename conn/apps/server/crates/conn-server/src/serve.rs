@@ -190,7 +190,7 @@ pub async fn serve_with_instances(
             conn_provider_support::agent_scope::AgentScope::start(&state_dir).await,
         );
     }
-    let projects: Vec<ProjectConfig> = projects
+    let mut projects: Vec<ProjectConfig> = projects
         .iter()
         .map(|root| ProjectConfig {
             title: root
@@ -225,6 +225,21 @@ pub async fn serve_with_instances(
         environment.scratch_dir.clone_from(dir);
     }
     let environment = Arc::new(environment);
+    let mut linked_roots = Vec::new();
+    // An inert copy keeps the projects it was copied with.
+    if !inert {
+        let descriptor = environment.descriptor();
+        let workspace = tokio::task::spawn_blocking(move || {
+            let folders = &crate::project::INSTANCE_WORKSPACES;
+            let project = crate::project::instance_workspace(&descriptor, folders)?;
+            let links = crate::project::linked_workspaces(&project.workspace_root, folders);
+            Some((project, links))
+        });
+        if let Some((project, links)) = workspace.await.ok().flatten() {
+            projects.push(project);
+            linked_roots = links;
+        }
+    }
     // The label and Orbit Instance facts follow the file, the hostname and SIGHUP.
     crate::reload::start(environment.clone(), hangup);
     let restart = environment.restart.clone();
@@ -295,6 +310,7 @@ pub async fn serve_with_instances(
     });
     let mut config = EngineConfig::new(state_dir.join("engine.sqlite"));
     config.projects = projects;
+    config.linked_roots.clone_from(&linked_roots);
     config.scratch = scratch_dir;
     config.provider_set = Some(providers.clone());
     config.idle_session = session_idle;
@@ -321,6 +337,10 @@ pub async fn serve_with_instances(
         "cannot open the engine",
     ));
     let engine: Arc<dyn Engine> = sqlite_engine.clone();
+    or_exit(
+        crate::project::move_saved_rows(&laravel_app, engine.as_ref(), &linked_roots).await,
+        "cannot move the checkout's project",
+    );
     let features = or_exit(
         feature_services(
             &state_dir,
@@ -411,6 +431,12 @@ pub async fn serve_with_instances(
             worktree_cleanup: worktree_cleanup.clone(),
         },
     );
+    if !inert && let Some(mcp) = &deps.mcp {
+        or_exit(
+            mcp.restore_orbit_settlements().await,
+            "restore Orbit settlements",
+        );
+    }
     // After the MCP service, which settled threads' cleanup uses: the first sweep may settle.
     // An inert rehearsal copy settles nothing.
     let settlement = (!inert).then(|| {

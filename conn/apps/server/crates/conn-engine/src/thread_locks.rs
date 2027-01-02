@@ -25,6 +25,14 @@ pub(crate) struct Guard<'a> {
 }
 
 impl ThreadLocks {
+    /// How many hold the thread's lock or wait for it.
+    #[cfg(test)]
+    pub(crate) fn users(&self, thread: &str) -> usize {
+        crate::lock(&self.0)
+            .get(thread)
+            .map_or(0, |entry| Arc::strong_count(entry) - 1)
+    }
+
     pub(crate) async fn lock(&self, thread: &str) -> Guard<'_> {
         let entry = crate::lock(&self.0)
             .entry(thread.to_owned())

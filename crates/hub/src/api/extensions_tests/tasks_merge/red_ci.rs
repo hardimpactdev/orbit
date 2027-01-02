@@ -14,6 +14,7 @@ use super::webhook::{
     red_ci_node_order, red_ci_task, repairs,
 };
 use super::*;
+use crate::api::metrics_node_tests::{self, MetricsNode};
 
 const MAIN_RED: &str = "tasks.pr_merge.main_red";
 
@@ -29,9 +30,12 @@ fn repair_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
         {
             Ok(json!({"thread_id": "implementer", "run_id": params["request_id"]}))
         }
-        rpc::kind::TASK_RECEIPT | rpc::kind::TASK_TURN | rpc::kind::TASK_METRICS => {
-            red_ci_node_order(kind, params)
-        }
+        rpc::kind::TASK_RECEIPT
+        | rpc::kind::TASK_TURN
+        | rpc::kind::TASK_METRICS
+        | rpc::kind::TASK_WORK
+        | rpc::kind::TASK_HISTORY
+        | action::INSTANCE_DESTROY => red_ci_node_order(kind, params),
         _ => Err(ActionError::coded(
             "fixture.refused",
             "The fixture runs no other order.",
@@ -55,15 +59,19 @@ async fn first_ci(task: i64) -> Option<(String, String, Option<String>)> {
     ))
 }
 
-/// Waits until every red CI round sent so far has run.
-async fn rounds_settled(app: &Application, tasks: &[i64]) {
-    for op in operations("tasks.feedback_dispatch").await {
-        let host = app.resolve::<dyn Host>().await;
-        host.wait_operation(op.id, Duration::from_secs(5))
-            .await
-            .unwrap();
-    }
+/// A CI read can start a retry, a feedback round or admission for any pull request in the fixture.
+async fn ci_settled() {
+    super::reconcile::wait_operations(&[
+        "tasks.ci_retry",
+        "tasks.feedback_dispatch",
+        "tasks.pr_merge",
+    ])
+    .await;
     crate::extensions::settle_background().await;
+}
+
+async fn rounds_settled(app: &Application, tasks: &[i64]) {
+    ci_settled().await;
     for &task in tasks {
         crate::api::tests::task_settled(app, task).await;
     }
@@ -1053,8 +1061,17 @@ async fn a_destroyed_group_before_its_dequeue_holds_the_head_until_the_reason_ar
 
         // A second queue cycle of the same head, again destroyed before its dequeue: the earlier `QUEUE_CLEARED` no
         // longer applies, so the head waits for this cycle's reason and is never queued in between.
-        github.lock().unwrap().queued.retain(|&pr| pr != 63);
-        deliver_signed(&s, "merge_group", &destroyed(63)).await;
+        let group2 = "5555555555555555555555555555555555555555";
+        {
+            let mut gh = github.lock().unwrap();
+            gh.queued.retain(|&pr| pr != 63);
+            gh.commits.insert(group2, vec![failure("lint")]);
+        }
+        let destroyed_cycle2 = json!({"action": "destroyed", "reason": "dequeued", "merge_group": {
+            "head_ref": "refs/heads/gh-readonly-queue/main/pr-63-0123",
+            "base_ref": "refs/heads/main", "head_sha": group2
+        }});
+        deliver_signed(&s, "merge_group", &destroyed_cycle2).await;
         rounds_settled(&app, &[tasks[2]]).await;
         assert_eq!(enqueues(63), 1);
         assert_eq!(
@@ -1073,7 +1090,7 @@ async fn a_destroyed_group_before_its_dequeue_holds_the_head_until_the_reason_ar
             work[0]["brief"]
                 .as_str()
                 .unwrap()
-                .contains(&format!("CI failed on merge queue group {GROUP}")),
+                .contains(&format!("CI failed on merge queue group {group2}")),
             "{work:?}"
         );
     })
@@ -1248,7 +1265,7 @@ async fn red_ci_on_a_draft_is_no_first_ci_result_and_its_promotion_records_the_f
 
 /// The oldest red task pull request in the open snapshot of `task:insights`, by task.
 async fn oldest_red(s: &TestState) -> Value {
-    let (status, body) = call(s, Method::GET, "/api/v1/task-insights?period=24h", None).await;
+    let (status, body) = metrics_node_tests::read(s, "/api/v1/task-insights?period=24h").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body["data"]["open"]["oldest_red_pr"]["task_id"].clone()
 }
@@ -1260,6 +1277,7 @@ async fn a_red_pull_request_closed_unmerged_leaves_the_open_snapshot_and_keeps_i
     app.scope(async || {
         let s = state(&app).await;
         let task = red_ci_task(&s, &github).await;
+        let _metrics = MetricsNode::start(&app, &s).await;
         github.lock().unwrap().actions = vec![failure("lint")];
         accepted(&s, "check_run", &check_run(HEAD, "failure"), "scheduled").await;
         rounds_settled(&app, &[task]).await;
@@ -1430,7 +1448,8 @@ async fn a_real_failure_the_task_ignores_after_ci_infrastructure_ends_the_wait()
         crate::extensions::settle_background().await;
         for &task in &tasks {
             assert_eq!(admission_refusal(&s, task).await, CI_INFRA_FAILURE);
-            db::sql("UPDATE tasks SET mode = 'interactive' WHERE id = ?1")
+            // A task still in its edit loop takes no red CI round.
+            db::sql("UPDATE task_workflows SET state = json_set(state, '$.interactive', json('{\"turns\": 1}')) WHERE task_id = ?1")
                 .unwrap()
                 .bind(task)
                 .statement()
@@ -1902,6 +1921,7 @@ async fn green_ci_rerun_recovers_approved_draft_from_check_failed_and_enqueues()
         }
         // First reconcile observes red CI on the approved draft and starts a repair round.
         tick().await;
+        rounds_settled(&app, &[task]).await;
         assert_eq!(repairs(&s, task).await.len(), 1);
         assert_eq!(github.lock().unwrap().ready_calls, 0);
 
@@ -1941,12 +1961,303 @@ async fn green_ci_rerun_recovers_approved_draft_from_check_failed_and_enqueues()
         // A rerun turns CI green on the exact same HEAD.
         github.lock().unwrap().actions = vec![("lint", "completed", Some("success"))];
         tick().await;
+        rounds_settled(&app, &[task]).await;
 
         let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(shown["data"]["status"], "waiting_for_review", "{shown}");
         assert_eq!(shown["data"]["needs_attention"], json!(false), "{shown}");
         assert_eq!(github.lock().unwrap().ready_calls, 1);
         assert!(github.lock().unwrap().enqueues.contains(&61));
+    })
+    .await;
+}
+
+/// A manual task paused for red CI gets a review comment, and then the rerun is green: the comment opens the next gate on
+/// an awake task instance, and the head does not merge past it.
+#[tokio::test]
+async fn green_ci_rerun_of_a_manual_task_pauses_for_the_feedback_that_waited() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "on"})).await.0,
+            StatusCode::OK
+        );
+        db::sql("UPDATE tasks SET mode = 'interactive' WHERE id = ?1")
+            .unwrap()
+            .bind(task)
+            .statement()
+            .await
+            .unwrap();
+        {
+            let mut gh = github.lock().unwrap();
+            gh.pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
+            gh.actions = vec![failure("lint")];
+            gh.logs.insert("lint", Ok("transient flake".into()));
+        }
+        let gate = async || {
+            let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            shown["data"].clone()
+        };
+        tick().await;
+        rounds_settled(&app, &[task]).await;
+        let shown = gate().await;
+        assert_eq!(shown["manual_gate"], "post_publish_attention", "{shown}");
+        db::sql(
+            "INSERT INTO task_feedback_fixups (task_id, source, brief, ci_charge)
+             VALUES (?1, 'review:5', 'Handle an empty cart.', 'none')",
+        )
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
+
+        github.lock().unwrap().actions = vec![("lint", "completed", Some("success"))];
+        tick().await;
+        rounds_settled(&app, &[task]).await;
+        let shown = gate().await;
+        assert_eq!(shown["manual_gate"], "post_publish_attention", "{shown}");
+        let detail = &shown["manual_gate_context"]["detail"];
+        assert_eq!(detail, "Handle an empty cart.", "{shown}");
+        let asleep = db::sql(
+            "SELECT json_extract(state, '$.gate.wake') FROM task_workflows WHERE task_id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .scalar::<Option<bool>>()
+        .await
+        .unwrap()
+        .flatten();
+        assert_eq!(asleep, None, "the gate has its awake task instance");
+        // The fixture's two other tasks are green too; this one stays out of the queue.
+        let mut enqueues = super::merge_queue::enqueues(&github);
+        enqueues.sort_unstable();
+        assert_eq!(enqueues, [62, 63]);
+    })
+    .await;
+}
+
+/// Gives `task` a running conflict round whose published resolution `HEAD` passed its check.
+async fn conflict_round(task: i64) {
+    let round = json!({"head": PENDING, "base": BASE, "base_branch": "main"});
+    for (statement, value) in [
+        (
+            "UPDATE task_workflows SET state = json_set(state, '$.merge_round', json(?2),
+                 '$.conflict_merged', json('true')) WHERE task_id = ?1",
+            round.to_string(),
+        ),
+        (
+            "INSERT INTO task_conflict_rounds (task_id, pull_request, head, base, base_branch, operation_id,
+                 source, request_id, prepared, created_at)
+             SELECT ?1, 61, json_extract(?2, '$.head'), json_extract(?2, '$.base'), 'main',
+                 '01890000-0000-7000-8000-000000000001', 'event', '01890000-0000-7000-8000-000000000002', 1,
+                 '2026-12-20 10:00:00+00:00'",
+            round.to_string(),
+        ),
+        (
+            "INSERT INTO task_published_revisions (task_id, commit_sha, pr_number, pr_url, published_at)
+             VALUES (?1, ?2, 61, 'https://github.com/acme/probe-project/pull/61', '2026-12-20 10:00:00+00:00')",
+            HEAD.to_owned(),
+        ),
+    ] {
+        db::sql(statement)
+            .unwrap()
+            .bind(task)
+            .bind(value)
+            .statement()
+            .await
+            .unwrap();
+    }
+}
+
+/// The checks stage of `task`'s current revision `HEAD`, as `task:show` answers it: its state and detail.
+async fn shown_checks(s: &TestState, task: i64) -> (Value, Value) {
+    let (_, shown) = call(s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+    let revision = shown["data"]["delivery_revisions"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(revision["commit"], HEAD, "{revision}");
+    let checks = &revision["stages"]["checks"];
+    (checks["state"].clone(), checks["detail"].clone())
+}
+
+/// The approved resolution of a conflict round fails CI, and a rerun turns it green while the repair turn is at work.
+/// The checks of its revision show that at once. When the turn ends without a new commit, the approval comes back, the
+/// round is complete and the pull request joins the merge queue. The first failure stays recorded throughout.
+#[tokio::test]
+async fn green_ci_rerun_completes_an_approved_conflict_round_and_enqueues() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "on"})).await.0,
+            StatusCode::OK
+        );
+        managed_draft(task, HEAD, DraftReview::Received).await;
+        conflict_round(task).await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+            gh.pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
+            gh.actions = vec![failure("lint")];
+            gh.logs.insert("lint", Ok("transient flake".into()));
+        }
+        let failed = (json!("failed"), json!("lint"));
+        let passed = (json!("passed"), Value::Null);
+        let evidence = async || {
+            let row = db::sql(
+                "SELECT json_array(p.failed_sha, p.failed_check, p.failed_at, c.head_sha, c.outcome, c.first_check,
+                     c.recorded_at)
+                 FROM task_pull_state p JOIN task_first_ci c ON c.pull_request = p.pull_request
+                 WHERE p.pull_request = 61",
+            )
+            .unwrap()
+            .scalar::<String>()
+            .await
+            .unwrap();
+            serde_json::from_str::<Value>(&row.unwrap()).unwrap()
+        };
+        let open_round = async || -> i64 {
+            db::sql("SELECT count(*) FROM task_conflict_rounds WHERE task_id = ?1 AND completed_at IS NULL")
+                .unwrap()
+                .bind(task)
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        tick().await;
+        rounds_settled(&app, &[task]).await;
+        assert_eq!(repairs(&s, task).await.len(), 1);
+        // A tick that still reads red CI changes nothing.
+        tick().await;
+        assert_eq!(shown_checks(&s, task).await, failed);
+        let first = evidence().await;
+        assert_eq!(
+            [&first[0], &first[1], &first[3], &first[4], &first[5]],
+            [HEAD, "lint", HEAD, "failed", "lint"]
+        );
+
+        // Green while the repair turn is at work: shown, but the turn and its round go on.
+        github.lock().unwrap().actions = vec![("lint", "completed", Some("success"))];
+        tick().await;
+        assert_eq!(shown_checks(&s, task).await, passed);
+        assert_eq!(evidence().await, first);
+        assert_eq!(open_round().await, 1);
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+
+        // CI fails again and no delivery names it: a tick alone shows that, whether the repair turn is at work or
+        // delivered the same commit again and has nothing left to run. The recovery then reads red and does nothing.
+        let step = async || {
+            db::sql("SELECT json_extract(state, '$.step') FROM task_workflows WHERE task_id = ?1")
+                .unwrap()
+                .bind(task)
+                .scalar::<String>()
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let put = async |step: &str| {
+            db::sql("UPDATE task_workflows SET state = json_set(state, '$.step', json(?2)) WHERE task_id = ?1")
+                .unwrap()
+                .bind(task)
+                .bind(step.to_owned())
+                .statement()
+                .await
+                .unwrap();
+        };
+        let at_work = step().await;
+        let idle = json!({"Checking": {"handoff": 1, "commit": HEAD, "operation": null}}).to_string();
+        // So it is while the base advanced into another conflict: the open round goes on, and CI still reports.
+        for (case, step, mergeable) in [
+            ("idle", &idle, true),
+            ("at work", &at_work, true),
+            ("at work in conflict", &at_work, false),
+            ("idle in conflict", &idle, false),
+        ] {
+            let unchanged = async || {
+                assert_eq!(evidence().await, first, "{case}");
+                assert_eq!(open_round().await, 1, "{case}");
+                assert_eq!(repairs(&s, task).await.len(), 1, "{case}");
+                let github = github.lock().unwrap();
+                assert_eq!(github.ready_calls, 0, "{case}");
+                assert_eq!(github.pulls[&61]["draft"], true, "{case}");
+                assert!(!github.enqueues.contains(&61), "{case}");
+            };
+            // An idle turn on a mergeable head would recover, so that case turns green while the turn is at work.
+            put(if mergeable { &at_work } else { step }).await;
+            {
+                let mut github = github.lock().unwrap();
+                github.pulls.get_mut(&61).unwrap()["mergeable"] = json!(mergeable);
+                github.actions = vec![("lint", "completed", Some("success"))];
+            }
+            tick().await;
+            assert_eq!(shown_checks(&s, task).await, passed, "{case}");
+            unchanged().await;
+            put(step).await;
+            github.lock().unwrap().actions = vec![failure("lint")];
+            for _ in 0..2 {
+                tick().await;
+                assert_eq!(shown_checks(&s, task).await, failed, "{case}");
+            }
+            unchanged().await;
+        }
+
+        // The next green read of the mergeable head still recovers the idle task.
+        put(&idle).await;
+        {
+            let mut github = github.lock().unwrap();
+            github.pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
+            github.actions = vec![("lint", "completed", Some("success"))];
+        }
+        tick().await;
+        rounds_settled(&app, &[task]).await;
+        let (_, data) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(data["data"]["status"], "waiting_for_review", "{data}");
+        assert_eq!(shown_checks(&s, task).await, passed);
+        assert_eq!(open_round().await, 0);
+        assert_eq!(evidence().await, first);
+        assert_eq!(github.lock().unwrap().ready_calls, 1);
+        assert!(github.lock().unwrap().enqueues.contains(&61));
+    })
+    .await;
+}
+
+/// A Ready pull request in a conflict round is never admitted, yet its checks follow each read of its head too.
+#[tokio::test]
+async fn a_ready_head_in_a_conflict_round_shows_its_current_checks() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        github.lock().unwrap().actions = vec![failure("lint")];
+        github
+            .lock()
+            .unwrap()
+            .logs
+            .insert("lint", Ok("transient flake".into()));
+        tick().await;
+        conflict_round(task).await;
+        let failed = (json!("failed"), json!("lint"));
+        let passed = (json!("passed"), Value::Null);
+        assert_eq!(shown_checks(&s, task).await, failed);
+        for mergeable in [json!(true), json!(false), Value::Null] {
+            github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = mergeable.clone();
+            for (conclusion, expected) in [("success", &passed), ("failure", &failed)] {
+                github.lock().unwrap().actions = vec![("lint", "completed", Some(conclusion))];
+                tick().await;
+                assert_eq!(&shown_checks(&s, task).await, expected, "{mergeable}");
+            }
+        }
+        assert!(!github.lock().unwrap().queued.contains(&61));
     })
     .await;
 }
@@ -1990,19 +2301,7 @@ async fn read_once(app: &Application, task: i64) {
         .task_published(task)
         .await
         .unwrap();
-    let host = app.resolve::<dyn Host>().await;
-    for kind in [
-        "tasks.ci_retry",
-        "tasks.feedback_dispatch",
-        "tasks.pr_merge",
-    ] {
-        for op in operations(kind).await {
-            host.wait_operation(op.id, Duration::from_secs(5))
-                .await
-                .unwrap();
-        }
-    }
-    crate::extensions::settle_background().await;
+    ci_settled().await;
 }
 
 /// The rerun rows as `(head, state)`, oldest first.
@@ -3497,7 +3796,7 @@ async fn a_held_failure_of_a_checked_conflict_draft_is_assigned_in_its_round() {
             .unwrap();
         let before = webhook::runs(&s, rpc::kind::TASK_TURN).len();
         // It was the last review of its loop, so a start needs guidance that corrects the approach.
-        let rounds: Vec<_> = [9001, 9002, 9003, review]
+        let rounds: Vec<_> = [9001, 9002, review]
             .map(|handoff| json!({"handoff": handoff, "commit": HEAD, "blockers": findings["blocking_findings"]}))
             .into();
         db::sql(
@@ -4464,6 +4763,161 @@ async fn newly_failing_unrelated_check_does_not_falsely_release_main_red_hold() 
     .await;
 }
 
+#[tokio::test]
+async fn queue_reentry_during_eviction_ci_never_withdraws_or_records_a_retry() {
+    use tokio::sync::Notify;
+    for delivery in [false, true] {
+        let github = MockGitHub::default();
+        let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+        app.scope(async || {
+            let s = state(&app).await;
+            let task = feedback_group(&s, &github).await[0].0;
+            evict(&s, false).await;
+            let (started, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            {
+                let mut gh = github.lock().unwrap();
+                gh.actions.clear();
+                gh.commits.insert(GROUP, vec![failure("lint")]);
+                gh.pause_checks = Some((started.clone(), resume.clone()));
+            }
+            let destroyed = json!({"action":"destroyed", "reason":"dequeued", "merge_group":{
+                "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main","head_sha":GROUP}});
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(deliver_signed(&s, "merge_group", &destroyed), async {
+                    started.notified().await;
+                    github.lock().unwrap().queued.push(61);
+                    if delivery {
+                        let event = json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
+                        deliver_signed(&s, "pull_request", &event).await;
+                    }
+                    resume.notify_one();
+                });
+            }).await.unwrap();
+            crate::extensions::settle_background().await;
+            assert!(github.lock().unwrap().queued.contains(&61));
+            assert!(repairs(&s, task).await.is_empty());
+            let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            assert_eq!(shown["data"]["needs_attention"], false, "{shown}");
+            assert_eq!(db::sql("SELECT count(*) FROM task_ci_retries WHERE task_id = ?1")
+                .unwrap().bind(task).scalar::<i64>().await.unwrap(), Some(0));
+        }).await;
+    }
+}
+
+#[tokio::test]
+async fn delayed_old_merge_group_destruction_cannot_replace_newer_eviction_group() {
+    let group2 = "5555555555555555555555555555555555555555";
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = feedback_group(&s, &github).await[0].0;
+        // Cycle 0: PR 61 is queued and checks_requested saw GROUP, then dequeue arrived while GROUP destruction was delayed.
+        github.lock().unwrap().queued.push(61);
+        let requested_g1 = json!({"action":"checks_requested", "merge_group":{
+            "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main",
+            "head_sha":GROUP,"head_commit":{"timestamp":"2026-12-31T18:00:00Z"}}});
+        deliver_signed(&s, "merge_group", &requested_g1).await;
+        rounds_settled(&app, &[task]).await;
+        github.lock().unwrap().queued.clear();
+        evict(&s, false).await;
+        rounds_settled(&app, &[task]).await;
+        // Manual re-entry clears cycle 0, retires GROUP, and advances queue_cycle.
+        github.lock().unwrap().queued.push(61);
+        let enqueued =
+            json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
+        accepted(&s, "pull_request", &enqueued, "ignored").await;
+        rounds_settled(&app, &[task]).await;
+        // Cycle 1: evicted again bare before group2's destruction arrives.
+        github.lock().unwrap().queued.clear();
+        evict(&s, false).await;
+        rounds_settled(&app, &[task]).await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions.clear();
+            gh.commits
+                .insert(group2, vec![("lint", "completed", Some("success"))]);
+            gh.commits.insert(GROUP, vec![failure("lint")]);
+        }
+
+        // Delayed cycle-0 destruction for retired GROUP arrives BEFORE group2:
+        // must be rejected without setting Veto::Now or triggering an immediate bare fix-up round.
+        let destroyed_g1 = json!({"action":"destroyed", "reason":"dequeued", "merge_group":{
+            "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main",
+            "head_sha":GROUP,"head_commit":{"timestamp":"2026-12-31T18:00:00Z"}}});
+        deliver_signed(&s, "merge_group", &destroyed_g1).await;
+        rounds_settled(&app, &[task]).await;
+        assert!(
+            repairs(&s, task).await.is_empty(),
+            "rejected retired group destruction must not trigger an immediate bare eviction round"
+        );
+
+        // Now cycle 1's real group2 destruction arrives and is recorded cleanly.
+        let destroyed_g2 = json!({"action":"destroyed", "reason":"dequeued", "merge_group":{
+            "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main",
+            "head_sha":group2,"head_commit":{"timestamp":"2026-12-31T18:05:00Z"}}});
+        deliver_signed(&s, "merge_group", &destroyed_g2).await;
+        rounds_settled(&app, &[task]).await;
+        // Another replay of GROUP after group2 still cannot overwrite group2.
+        deliver_signed(&s, "merge_group", &destroyed_g1).await;
+        rounds_settled(&app, &[task]).await;
+
+        let stored = db::sql(
+            "SELECT dequeued_group_sha, queue_cycle FROM task_pull_state WHERE pull_request = 61",
+        )
+        .unwrap()
+        .select_one()
+        .await
+        .unwrap()
+        .unwrap();
+        let stored_group: Option<String> = stored.try_get(0).unwrap();
+        let stored_cycle: i64 = stored.try_get(1).unwrap();
+        assert_eq!(stored_group.as_deref(), Some(group2));
+        assert_eq!(stored_cycle, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn paused_bare_eviction_does_not_act_after_reentry_and_second_bare_eviction() {
+    use tokio::sync::Notify;
+
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = feedback_group(&s, &github).await[0].0;
+        // Cycle 0: bare CI eviction (no destroyed group recorded).
+        evict(&s, false).await;
+        let (started, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        github.lock().unwrap().pause_checks = Some((started.clone(), resume.clone()));
+
+        // Start a tick that reads cycle 0's bare eviction and pauses during CI read.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(tick(), async {
+                started.notified().await;
+                // Re-enter (advances queue_cycle to 1) while paused, then evict again bare on cycle 1.
+                github.lock().unwrap().queued.push(61);
+                let enqueued =
+                    json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
+                deliver_signed(&s, "pull_request", &enqueued).await;
+                github.lock().unwrap().queued.clear();
+                evict(&s, false).await;
+                resume.notify_one();
+            });
+        })
+        .await
+        .unwrap();
+        crate::extensions::settle_background().await;
+        // Cycle 0's paused bare eviction must not have recorded a fix-up round for cycle 1.
+        assert!(
+            repairs(&s, task).await.is_empty(),
+            "stale bare eviction from cycle 0 must not act on cycle 1"
+        );
+    })
+    .await;
+}
+
 /// A merge-queue eviction caused by an unrelated file (such as another PR ahead in the merge queue)
 /// goes through the same attribution path as PR checks: it flags `check_failed` attention without
 /// redrafting, revoking approval, or waking the implementer, and subsequent ticks do not flap it
@@ -4516,6 +4970,16 @@ async fn a_merge_group_eviction_from_an_unrelated_failure_flags_attention_withou
             after["data"]["attention"]["reason"], "check_failed",
             "{after}"
         );
+        assert!(repairs(&s, task).await.is_empty());
+
+        // Once GitHub actually queues this same head again, the old group's question is obsolete.
+        github.lock().unwrap().queued.push(61);
+        let event = json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
+        deliver_signed(&s, "pull_request", &event).await;
+        crate::extensions::settle_background().await;
+        let (_, queued) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(queued["data"]["needs_attention"], false, "{queued}");
+        assert!(github.lock().unwrap().queued.contains(&61));
         assert!(repairs(&s, task).await.is_empty());
     })
     .await;
@@ -4816,6 +5280,410 @@ async fn evicted_group_denied_rerun_with_unfinished_sibling_keeps_claimed_and_at
         assert_eq!(retry_state().await, "cleared");
         let (_, cleared) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(cleared["data"]["needs_attention"], false, "{cleared}");
+    })
+    .await;
+}
+
+/// Check-start and rerun webhooks (`check_run` `created`, `check_suite` `rerequested`, `status`
+/// `pending`) clear hosted-CI `check_failed` attention immediately — including when a required
+/// GitHub Actions summary (`Required checks`) and `Checks verdict` still report attempt 1's failure
+/// while the failed concrete job runs again — and subsequent rerun deliveries in the burst make no
+/// GitHub reads.
+#[tokio::test]
+async fn check_rerun_webhooks_clear_hosted_ci_check_failed_immediately_including_required_aggregate()
+ {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        let unrelated = format!(
+            "thread 'tests::unrelated' (1) panicked at crates/other/src/other.rs:42:5:\n{}",
+            actions::failed("orbit-agent", "tests::unrelated")
+        );
+        {
+            let mut gh = github.lock().unwrap();
+            gh.required_checks = vec![json!({"context": "Required checks", "app_id": 15368})];
+            gh.actions = vec![
+                failure("lint"),
+                failure("Checks verdict"),
+                failure("Required checks"),
+            ];
+            gh.logs.insert("lint", Ok(String::new()));
+            gh.ci.raw_logs = HashMap::from([("lint", unrelated)]);
+        }
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
+        crate::extensions::settle_background().await;
+
+        let (_, flagged) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(flagged["data"]["needs_attention"], true, "{flagged}");
+        assert_eq!(
+            flagged["data"]["attention"]["reason"], "check_failed",
+            "{flagged}"
+        );
+        assert!(repairs(&s, task).await.is_empty());
+
+        // "Re-run failed jobs": `lint` turns `in_progress` while `Checks verdict` and
+        // `Required checks` still show attempt 1's `completed/failure`.
+        github.lock().unwrap().actions = vec![
+            ("lint", "in_progress", None),
+            failure("Checks verdict"),
+            failure("Required checks"),
+        ];
+        accepted(
+            &s,
+            "check_run",
+            &json!({
+                "action": "created",
+                "check_run": {"head_sha": HEAD, "pull_requests": [{"number": 61}]}
+            }),
+            "scheduled",
+        )
+        .await;
+        let (_, cleared) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(cleared["data"]["needs_attention"], false, "{cleared}");
+        assert_eq!(cleared["data"]["attention"], Value::Null, "{cleared}");
+
+        // A tick while the concrete job is still running and the summary still reports attempt 1
+        // must not re-flag `check_failed`.
+        tick().await;
+        crate::extensions::settle_background().await;
+        let (_, still_clear) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(
+            still_clear["data"]["needs_attention"], false,
+            "{still_clear}"
+        );
+
+        // Additional `check_run` `created` / `check_suite` `requested` deliveries in the burst
+        // exit in SQLite with zero GitHub reads.
+        let before = github.lock().unwrap().requests.len();
+        accepted(
+            &s,
+            "check_run",
+            &json!({
+                "action": "created",
+                "check_run": {"head_sha": HEAD, "pull_requests": [{"number": 61}]}
+            }),
+            "ignored",
+        )
+        .await;
+        accepted(
+            &s,
+            "check_suite",
+            &json!({
+                "action": "requested",
+                "check_suite": {"head_sha": HEAD, "pull_requests": [{"number": 61}]}
+            }),
+            "ignored",
+        )
+        .await;
+        assert_eq!(github.lock().unwrap().requests.len(), before);
+
+        // Also cover direct (non-aggregate) reruns via `check_suite` `rerequested` and `status` `pending`.
+        for (event, payload) in [
+            (
+                "check_suite",
+                json!({
+                    "action": "rerequested",
+                    "check_suite": {"head_sha": HEAD, "pull_requests": [{"number": 61}]}
+                }),
+            ),
+            ("status", json!({"sha": HEAD, "state": "pending"})),
+        ] {
+            {
+                let mut gh = github.lock().unwrap();
+                gh.required_checks.clear();
+                gh.actions = vec![failure("lint")];
+            }
+            accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
+            crate::extensions::settle_background().await;
+            let (_, red) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            assert_eq!(red["data"]["needs_attention"], true, "{event}: {red}");
+            assert_eq!(
+                red["data"]["attention"]["reason"], "check_failed",
+                "{event}: {red}"
+            );
+
+            github.lock().unwrap().actions = vec![("lint", "in_progress", None)];
+            accepted(&s, event, &payload, "scheduled").await;
+            let (_, ok) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            assert_eq!(ok["data"]["needs_attention"], false, "{event}: {ok}");
+        }
+    })
+    .await;
+}
+
+/// Check-start webhooks must spend zero GitHub calls for normal unaffected tasks and for tasks
+/// held on a repeated failure of the same head (whose `check_failed` attention stays set).
+#[tokio::test]
+async fn check_start_webhooks_skip_github_reads_for_unaffected_and_held_repeated_failure_tasks() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+
+        let before = github.lock().unwrap().requests.len();
+        for (event, payload) in [
+            (
+                "check_suite",
+                json!({"action": "requested", "check_suite": {"head_sha": HEAD, "pull_requests": [{"number": 61}]}}),
+            ),
+            (
+                "check_run",
+                json!({"action": "created", "check_run": {"head_sha": HEAD, "pull_requests": [{"number": 61}]}}),
+            ),
+            (
+                "check_run",
+                json!({"action": "rerequested", "check_run": {"head_sha": HEAD, "pull_requests": [{"number": 61}]}}),
+            ),
+            ("status", json!({"sha": HEAD, "state": "pending"})),
+        ] {
+            accepted(&s, event, &payload, "ignored").await;
+        }
+        assert_eq!(
+            github.lock().unwrap().requests.len(),
+            before,
+            "unaffected task must not contact GitHub on check-start deliveries"
+        );
+
+        // Record a held repeated failure on HEAD alongside hosted-CI `check_failed` attention.
+        let project: i64 = db::sql("SELECT project_id FROM tasks WHERE id = ?1")
+            .unwrap()
+            .bind(task)
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+        let now = db::ts(Utc::now());
+        db::sql(
+            "INSERT INTO task_ci_retries
+                (project_id, pull_request, task_id, head_sha, run_id, attempt, repeat_attempt,
+                 repeat_head_sha, state, signatures, repeated, evidence, claimed_at, updated_at)
+             VALUES (?1, 61, ?2, ?3, 7, 1, 2, ?3, 'held', '[]', '[]', 'lint (attempt 1)', ?4, ?4)",
+        )
+        .unwrap()
+        .bind(project)
+        .bind(task)
+        .bind(HEAD)
+        .bind(&now)
+        .statement()
+        .await
+        .unwrap();
+        db::sql(
+            "UPDATE tasks SET attention_reason = 'check_failed', attention_since = ?2,
+                attention_message = ?3 WHERE id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(&now)
+        .bind(format!(
+            "Hosted CI needs a person: a failure this change did not cause came back after its one rerun. head {HEAD}"
+        ))
+        .statement()
+        .await
+        .unwrap();
+
+        let before = github.lock().unwrap().requests.len();
+        for (event, payload) in [
+            (
+                "check_suite",
+                json!({"action": "rerequested", "check_suite": {"head_sha": HEAD, "pull_requests": [{"number": 61}]}}),
+            ),
+            (
+                "check_run",
+                json!({"action": "created", "check_run": {"head_sha": HEAD, "pull_requests": [{"number": 61}]}}),
+            ),
+            ("status", json!({"sha": HEAD, "state": "pending"})),
+        ] {
+            accepted(&s, event, &payload, "ignored").await;
+        }
+        assert_eq!(
+            github.lock().unwrap().requests.len(),
+            before,
+            "held repeated-failure task must not contact GitHub on check-start deliveries"
+        );
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["needs_attention"], true, "{shown}");
+        assert_eq!(
+            shown["data"]["attention"]["reason"], "check_failed",
+            "{shown}"
+        );
+    })
+    .await;
+}
+
+/// Evicted merge-group check webhooks (`head_sha = GROUP`, `pull_requests = []`) match back to
+/// their open task via `task_pull_state.dequeued_group_sha`: a rerun start clears hosted-CI
+/// `check_failed` immediately (while preserving attention if a check is still failing beside an
+/// unfinished sibling), and a completed green merge-group webhook settles attention and retries
+/// without waiting for a reconciliation tick.
+#[tokio::test]
+async fn evicted_merge_group_rerun_and_green_webhooks_match_task_and_clear_check_failed() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = feedback_group(&s, &github).await[0].0;
+        let unrelated = format!(
+            "thread 'tests::unrelated' (1) panicked at crates/other/src/other.rs:42:5:\n{}",
+            actions::failed("orbit-agent", "tests::unrelated")
+        );
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions.clear();
+            gh.commits.insert(
+                GROUP,
+                vec![failure("lint"), ("sibling", "in_progress", None)],
+            );
+            gh.workflow_runs.insert("lint", 7);
+            gh.workflow_runs.insert("sibling", 8);
+            gh.logs.insert("lint", Ok(String::new()));
+            gh.ci.raw_logs = HashMap::from([("lint", unrelated)]);
+        }
+        evict(&s, true).await;
+        rounds_settled(&app, &[task]).await;
+        crate::extensions::settle_background().await;
+
+        let (_, flagged) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(flagged["data"]["needs_attention"], true, "{flagged}");
+        assert_eq!(
+            flagged["data"]["attention"]["reason"], "check_failed",
+            "{flagged}"
+        );
+
+        // While `lint` is still failed beside an unfinished sibling, a `check_run` `created` for
+        // `GROUP` must NOT clear `check_failed`.
+        accepted(
+            &s,
+            "check_run",
+            &json!({"action": "created", "check_run": {"head_sha": GROUP, "pull_requests": []}}),
+            "ignored",
+        )
+        .await;
+        let (_, still_flagged) =
+            call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(
+            still_flagged["data"]["needs_attention"], true,
+            "{still_flagged}"
+        );
+
+        // Once `lint` itself is rerunning (`in_progress`) with no failing checks left on `GROUP`,
+        // `check_suite` `rerequested` clears `check_failed` immediately without calling `tick()`.
+        github.lock().unwrap().commits.insert(
+            GROUP,
+            vec![
+                ("lint", "in_progress", None),
+                ("sibling", "in_progress", None),
+            ],
+        );
+        accepted(
+            &s,
+            "check_suite",
+            &json!({"action": "rerequested", "check_suite": {"head_sha": GROUP, "pull_requests": []}}),
+            "scheduled",
+        )
+        .await;
+        let (_, cleared) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(cleared["data"]["needs_attention"], false, "{cleared}");
+
+        // Aggregate summary on `GROUP`: re-flag with `Required checks` + `Checks verdict` + `lint`
+        // failed, then rerun `lint` (`in_progress`) while the summaries still report failure.
+        {
+            let mut gh = github.lock().unwrap();
+            gh.required_checks = vec![json!({"context": "Required checks", "app_id": 15368})];
+            gh.actions = vec![("Required checks", "completed", Some("success"))];
+            gh.commits.insert(
+                GROUP,
+                vec![
+                    failure("lint"),
+                    failure("Checks verdict"),
+                    failure("Required checks"),
+                ],
+            );
+        }
+        tick().await;
+        crate::extensions::settle_background().await;
+        let (_, reflagged) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(reflagged["data"]["needs_attention"], true, "{reflagged}");
+
+        github.lock().unwrap().commits.insert(
+            GROUP,
+            vec![
+                ("lint", "in_progress", None),
+                failure("Checks verdict"),
+                failure("Required checks"),
+            ],
+        );
+        accepted(
+            &s,
+            "check_run",
+            &json!({"action": "created", "check_run": {"head_sha": GROUP, "pull_requests": []}}),
+            "scheduled",
+        )
+        .await;
+        let (_, cleared_agg) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(
+            cleared_agg["data"]["needs_attention"], false,
+            "{cleared_agg}"
+        );
+        tick().await;
+        crate::extensions::settle_background().await;
+        let (_, after_tick) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(after_tick["data"]["needs_attention"], false, "{after_tick}");
+
+        // Completed green `check_suite` naming `GROUP` (empty `pull_requests`) matches via
+        // `dequeued_group_sha` and clears both `check_failed` and a claimed merge-group retry
+        // without waiting for a tick.
+        {
+            let mut gh = github.lock().unwrap();
+            gh.required_checks.clear();
+            gh.actions.clear();
+            gh.commits.insert(GROUP, vec![failure("lint")]);
+            checkout_outage(&mut gh.ci, "failure");
+            gh.ci.rerun_status = Some(403);
+        }
+        tick().await;
+        for op in operations("tasks.ci_retry").await {
+            settled(&app, op.id, task).await;
+        }
+        crate::extensions::settle_background().await;
+
+        let retry_state = async || -> String {
+            db::sql("SELECT state FROM task_ci_retries WHERE pull_request = 61 AND head_sha = ?1")
+                .unwrap()
+                .bind(HEAD)
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(retry_state().await, "claimed");
+        let (_, denied) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(denied["data"]["needs_attention"], true, "{denied}");
+
+        github
+            .lock()
+            .unwrap()
+            .commits
+            .insert(GROUP, vec![("lint", "completed", Some("success"))]);
+        accepted(
+            &s,
+            "check_suite",
+            &json!({
+                "action": "completed",
+                "check_suite": {"head_sha": GROUP, "conclusion": "success", "pull_requests": []}
+            }),
+            "ignored",
+        )
+        .await;
+        crate::extensions::settle_background().await;
+        assert_eq!(retry_state().await, "cleared");
+        let (_, green_group) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(
+            green_group["data"]["needs_attention"], false,
+            "{green_group}"
+        );
     })
     .await;
 }

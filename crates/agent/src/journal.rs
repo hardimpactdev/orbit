@@ -1,7 +1,8 @@
 //! The agent's order journal (Orbit's ADR 0271): records when an order starts and then stores its result.
 //! A resent order with a result is answered from here. A started order without a result recovers if resent, unless its
 //! kind runs at most once ([`at_most_once`]): then it fails as interrupted and never runs twice.
-//! An order whose id names another kind is refused. The Linux and macOS agents share it. One file per order, written to a
+//! An order whose id names another kind is refused. The Linux and macOS agents share it, for the orders from NATS
+//! ([`crate::orders`]) and those from the message bus ([`crate::bus_orders`]) alike. One file per order, written to a
 //! temporary name, synced and renamed, so a crash leaves the old state or the new one. Results may
 //! hold secrets, so the folder is root only.
 
@@ -10,6 +11,7 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use orbit_proto::rpc::OrderOutcomeReply;
 use orbit_proto::seal::SealKey;
 use orbit_proto::{ActionError, ActionRequest, ActionResult, Order, action, is_order_id};
 use serde::{Deserialize, Serialize};
@@ -136,24 +138,55 @@ where
             ));
         }
     };
-    if recall == Recall::New
-        && let Err(err) = journal.start(&order.id, &order.kind)
+    let resuming = recall == Recall::Resume;
+    perform(journal, &order.id, &order.kind, resuming, params, run).await
+}
+
+/// Runs the order `id` with `run`. The journal records the start before it, unless the order is `resuming`, and the result
+/// after it. Answers `None` when the journal could not record either: the order has no answer yet and comes back.
+///
+/// The caller holds the order's claim, recalled it under that, and checked the order.
+pub async fn perform<T, F, Fut>(
+    journal: &Journal,
+    id: &str,
+    kind: &str,
+    resuming: bool,
+    params: serde_json::Value,
+    run: F,
+) -> Option<Answered<T>>
+where
+    F: FnOnce(ActionRequest) -> Fut,
+    Fut: Future<Output = (ActionResult, Option<T>)>,
+{
+    let (order, of) = (id.to_owned(), kind.to_owned());
+    if !resuming
+        && let Err(err) = journal
+            .off_worker(move |journal| journal.start(&order, &of))
+            .await
     {
-        tracing::error!(%err, id = %order.id, "could not journal order start");
+        tracing::error!(%err, %id, "could not journal order start");
         return None;
     }
-    tracing::info!(id = %order.id, kind = %order.kind, "order");
+    tracing::info!(%id, %kind, "order");
     let request = ActionRequest {
         id: uuid::Uuid::new_v4(),
-        kind: order.kind.clone(),
+        kind: kind.to_owned(),
         params,
     };
     let (result, after) = run(request).await;
-    if let Err(err) = journal.put(&order.id, &order.kind, &result) {
-        // Without the journal a resend would run the action again; leave the order unacknowledged.
-        tracing::error!(%err, id = %order.id, "journal write failed");
-        return None;
-    }
+    let (order, of) = (id.to_owned(), kind.to_owned());
+    let stored = journal.off_worker(move |journal| {
+        journal.put(&order, &of, &result)?;
+        Ok(result)
+    });
+    let result = match stored.await {
+        Ok(result) => result,
+        Err(err) => {
+            // Without the journal a resend would run the action again; leave the order unanswered.
+            tracing::error!(%err, %id, "journal write failed");
+            return None;
+        }
+    };
     Some(Answered {
         result,
         fresh: true,
@@ -176,6 +209,23 @@ impl Journal {
         Ok(Self {
             dir: dir.to_owned(),
         })
+    }
+
+    /// Does `work` on a thread that may block. Its reads and disk syncs would otherwise hold up every other task of the
+    /// worker thread, such as the acknowledgements of the orders beside it.
+    ///
+    /// Once it began, `work` ends even if the future is dropped. So the caller holds the order's claim and is not cancelled
+    /// while it waits, or a late write could undo that of the order's next run.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `work`, or one that says that it panicked or that the runtime ended before it began.
+    pub(crate) async fn off_worker<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Self) -> std::io::Result<T> + Send + 'static,
+    ) -> std::io::Result<T> {
+        let journal = self.clone();
+        tokio::task::spawn_blocking(move || work(&journal)).await?
     }
 
     fn path(&self, order: &str) -> Option<PathBuf> {
@@ -239,6 +289,29 @@ impl Journal {
         }
     }
 
+    /// What became of `order`, of which `running` says whether the agent has it now. It changes nothing. The caller keeps the order
+    /// from ending in between, or one that just ended would look interrupted.
+    ///
+    /// # Errors
+    /// The words of a failed `order.outcome` call: the id is invalid, or the journal cannot be read.
+    pub fn outcome(&self, order: &str, running: bool) -> Result<OrderOutcomeReply, String> {
+        if !is_order_id(order) {
+            return Err("validation.failed: invalid order id".into());
+        }
+        let entry = self
+            .get(order)
+            .map_err(|err| format!("order.outcome_failed: could not read the journal: {err}"))?;
+        Ok(match entry {
+            Some(Entry {
+                result: Some(result),
+                ..
+            }) => OrderOutcomeReply::Ended(result),
+            _ if running => OrderOutcomeReply::Running,
+            Some(_) => OrderOutcomeReply::Interrupted,
+            None => OrderOutcomeReply::Unknown,
+        })
+    }
+
     /// Stores the kind and result of `order` durably before the receipt goes out.
     pub fn put(&self, order: &str, kind: &str, result: &ActionResult) -> std::io::Result<()> {
         self.write(order, kind, Some(result.clone()))
@@ -286,6 +359,26 @@ impl Journal {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_outcome_is_ended_only_with_a_result_and_is_no_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let kind = action::CI_SCALESET_RUN;
+        let outcome = |running| journal.outcome("op.1", running).unwrap();
+        assert_eq!(outcome(false), OrderOutcomeReply::Unknown);
+        assert_eq!(outcome(true), OrderOutcomeReply::Running, "it waits");
+        journal.start("op.1", kind).unwrap();
+        assert_eq!(outcome(true), OrderOutcomeReply::Running);
+        assert_eq!(outcome(false), OrderOutcomeReply::Interrupted);
+        assert_eq!(journal.get("op.1").unwrap().unwrap().result, None);
+        let result = ActionResult::success(uuid::Uuid::nil(), json!({"n": 1}));
+        journal.put("op.1", kind, &result).unwrap();
+        for running in [true, false] {
+            assert_eq!(outcome(running), OrderOutcomeReply::Ended(result.clone()));
+        }
+        assert!(journal.outcome("../op", false).is_err());
+    }
 
     #[test]
     fn stores_and_reads_results_by_order_and_refuses_bad_ids() {

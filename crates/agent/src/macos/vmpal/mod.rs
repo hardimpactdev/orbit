@@ -1,5 +1,5 @@
 //! macOS VMPal clone lifecycle covering creation, sleep, wake, destruction and startup reconciliation. The task orders
-//! (`instance.task_merge_base`, `instance.check`, `instance.task_verify`, `instance.task_export`) run in the clone through
+//! (`instance.task_sync`, `instance.task_merge_base`, `instance.check`, `instance.task_verify`, `instance.task_export`) run in the clone through
 //! `vmpal exec` and `vmpal cp`.
 //!
 //! A task Instance on a Mac is a VMPal clone of a validated `vm_template`, named `orbit-task-<instance_id>`, in
@@ -49,7 +49,10 @@ use orbit_proto::{ActionError, instance_inventory};
 use serde_json::Value;
 
 #[cfg(test)]
-pub(crate) use cli::VmpalCommand;
+pub(crate) use cli::{STAND_IN, StandIn, VmpalCommand};
+/// Real VM routes for the tests of a drop, which covers more than VMs.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use route::{Key as RouteKey, fake as fake_route};
 // The Linux build of this module has no order consumer to hold a sink.
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(crate) use export::{BundleSink, JetStreamSink, LaneSink};
@@ -62,7 +65,7 @@ pub(crate) use lifecycle::Templates;
 #[cfg(target_os = "macos")]
 pub(super) use lifecycle::template;
 pub(crate) use lifecycle::{Host, ModelFiles, Ownership, clone_address, clone_instances};
-// Only the macOS agent's UDP relay wiring (`nats.rs`) looks clone ownership up from outside.
+// Only the macOS agent's UDP relay wiring (`clones.rs`) looks clone ownership up from outside.
 #[cfg(target_os = "macos")]
 pub(crate) use lifecycle::clone_ownership;
 #[cfg(test)]
@@ -76,6 +79,8 @@ pub(crate) use route::Routes;
 pub(crate) use system::SystemHost;
 #[cfg(target_os = "macos")]
 pub(crate) use tunnel::tunnel_admit;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use {route::Admitter, tunnel::TunnelAdmitter, tunnel::tests as tunnel_tests};
 
 /// The host side of VMPal's `shared` NAT network: the address clones reach the host on.
 pub(crate) const BRIDGE: Ipv4Addr = Ipv4Addr::new(192, 168, 64, 1);
@@ -107,8 +112,16 @@ pub(crate) fn guest(
 /// One VM operation at a time: the host runs at most 2 VMs.
 static VM_OPERATIONS: Mutex<()> = Mutex::new(());
 
+fn operations() -> &'static Mutex<()> {
+    #[cfg(test)]
+    if let Some(host) = STAND_IN.get() {
+        return &host.operations;
+    }
+    &VM_OPERATIONS
+}
+
 pub(super) fn exclusive() -> MutexGuard<'static, ()> {
-    VM_OPERATIONS
+    operations()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -181,25 +194,22 @@ pub(super) struct TaskSweep<'a> {
 
 /// Startup must not queue behind a long-running VM operation or recover a poisoned lock.
 pub(super) fn try_exclusive() -> Result<MutexGuard<'static, ()>, String> {
-    VM_OPERATIONS
+    operations()
         .try_lock()
         .map_err(|_| "VM operations unavailable".to_owned())
 }
 
-/// Runs on a blocking worker, holding the same guard as create until all cleanup has settled.
+/// Runs on a blocking worker, holding the same guard as create until all cleanup has settled. `fetch` brings the Hub's answer to
+/// one [`instance_inventory::Request`] of `node`, who the agent is there.
 pub(super) fn reconcile_task_orphans(
     _guard: MutexGuard<'static, ()>,
     sweep: &TaskSweep<'_>,
-    prefix: &str,
     node: &str,
-    fetch: impl FnOnce(String, Vec<u8>) -> Result<Vec<u8>, String>,
+    fetch: impl FnOnce(Vec<u8>) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u64>, String> {
     lifecycle::reconcile_orphans(sweep, || {
         let request = instance_inventory::Request::fresh();
-        let reply = fetch(
-            instance_inventory::subject(prefix, node),
-            serde_json::to_vec(&request).map_err(|e| e.to_string())?,
-        )?;
+        let reply = fetch(serde_json::to_vec(&request).map_err(|e| e.to_string())?)?;
         request.validate(node, &reply).map_err(str::to_owned)
     })
 }
@@ -733,6 +743,19 @@ pub(crate) fn check(run_as: Option<u32>, params: &Value) -> Result<Value, Action
     check::run(&SystemHost::new(run_as), params)
 }
 
+pub(crate) fn task_sync(
+    run_as: Option<u32>,
+    state_dir: &Path,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    git::sync_head(
+        &SystemHost::new(run_as),
+        &git::MirrorOrigin::new(state_dir),
+        run_as,
+        params,
+    )
+}
+
 /// Runs a macOS `instance.task_merge_base` order. Its mirrors live under `state_dir`.
 pub(crate) fn task_merge_base(
     run_as: Option<u32>,
@@ -762,9 +785,9 @@ mod tests {
 
     use super::lifecycle::fake::{FakeHost, FakeOrigin, exit_error, model_files, ok};
     use super::route::fake::{
-        FakeGuest, bind_released, claim, claim_released, claimed, claimed_guest, connect, echo,
-        ended, holder, open_stream, rebinds, refused, refuses_now, retry_taken_port, routes_for,
-        stand_in, status, unbound_port, unreachable,
+        FakeGuest, assert_holder_accepts, bind_released, claim, claim_released, claimed,
+        claimed_guest, echo, ended, holder, open_stream, own_port, refused, refuses_now,
+        retry_taken_port, routes_for, stand_in, status, unreachable,
     };
     use super::*;
     use serde_json::json;
@@ -1580,8 +1603,6 @@ mod tests {
         assert_eq!(routes.instances(), [7, 8]);
         routes.close(7);
         let _rc_claim7 = claim_released(rc7);
-        // The pass closes the Conn route and binds its endpoint again at once.
-        let _rebind7 = rebinds(at7);
         routes.open(7, at7).unwrap();
         assert_eq!(routes.at(Key::remote_control(7)), None);
         assert!(recovering(&host, &ports, &routes).unwrap().is_empty());
@@ -1602,7 +1623,7 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let port = unbound_port(listen);
+        let port = own_port();
         let mac = Mac::new(listen);
         for listen in [
             json!("0.0.0.0"),
@@ -1665,10 +1686,7 @@ mod tests {
             mac.host.words().iter().filter(|w| *w == "clone").count(),
             clones_before
         );
-        holder.set_nonblocking(true).unwrap();
-        let _client = connect(held).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        assert!(holder.accept().is_ok(), "the holder still accepts");
+        assert_holder_accepts(&holder, held);
         mac.destroy(8).unwrap();
     }
 
@@ -1827,7 +1845,7 @@ mod tests {
         };
         ports.reserve(7, &reservation(at7.port(), "env-7")).unwrap();
         // A port file with no clone behind it: a stale record, never published and never removed.
-        let stale = unbound_port(listen);
+        let stale = own_port();
         ports.reserve(9, &reservation(stale, "env-9")).unwrap();
         // A clone whose record names only a port, as an earlier agent wrote it.
         let host = FakeHost::with_template("mac-base");
@@ -1835,7 +1853,7 @@ mod tests {
         for clone in ["orbit-task-7", "orbit-task-8"] {
             host.vms.borrow_mut().insert(clone.into());
         }
-        let legacy = unbound_port(listen);
+        let legacy = own_port();
         std::fs::write(
             state.path().join("conn-ports").join("8"),
             format!("{legacy}\n"),
@@ -1881,7 +1899,7 @@ mod tests {
         // The port must stay unbound while the guest boots, so another socket may take it meanwhile: then the test
         // starts again on a new port.
         retry_taken_port(|| {
-            let port = unbound_port(listen);
+            let port = own_port();
             let at = SocketAddrV4::new(listen, port);
             let state = tempfile::tempdir().unwrap();
             let ports = Ports::new(state.path());
@@ -2076,7 +2094,7 @@ mod tests {
         let host = FakeHost::with_template("mac-base");
         let routes = Routes::with_admitter(Box::new(TunnelAdmitter::with_probe(
             || None,
-            format!("nats://{control}:4222"),
+            super::tunnel::tests::nats(control),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         )));
 
@@ -2170,7 +2188,7 @@ mod tests {
         let host = FakeHost::with_template("mac-base");
         let routes = Arc::new(Routes::with_admitter(Box::new(TunnelAdmitter::with_probe(
             || None,
-            format!("nats://{control}:4222"),
+            super::tunnel::tests::nats(control),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         ))));
 
@@ -2195,7 +2213,7 @@ mod tests {
         )
         .unwrap();
         // A stale reservation for a nonexistent clone must never create or revive a guest/route.
-        let stale_port = unbound_port(listen);
+        let stale_port = own_port();
         ports
             .reserve(
                 99,
@@ -2300,6 +2318,26 @@ mod tests {
             vm_templates(None, Path::new("/nonexistent"), cancel).unwrap_err(),
             "cancelled"
         );
+    }
+
+    /// The startup pass gives up at once while its Mac works on a VM, so the VMs of another test's Mac must not count.
+    #[test]
+    fn a_stand_in_waits_for_its_own_vm_operations_alone() {
+        let on = |host: &'static StandIn| {
+            let free = move || {
+                STAND_IN.set(Some(host));
+                try_exclusive().is_ok()
+            };
+            std::thread::spawn(free).join().unwrap()
+        };
+        let [one, other] = ["one", "other"].map(|cli| StandIn::new(cli.into()));
+        STAND_IN.set(Some(one));
+        let guard = exclusive();
+        assert!(!on(one), "it does one VM operation at a time");
+        assert!(on(other), "another Mac's VMs are its own");
+        drop(guard);
+        assert!(on(one));
+        STAND_IN.set(None);
     }
 
     #[test]

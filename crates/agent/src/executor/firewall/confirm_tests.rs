@@ -11,7 +11,7 @@ use orbit_proto::firewall::ClusterLanProtocol;
 use super::super::grants::{End, Tuple};
 use super::super::tests::{TestKernel, lan, only, rule, settings, snapshot, test_ports};
 use super::super::*;
-use super::Hub;
+use super::{Broker, Hub};
 use crate::test_nats::Nats;
 
 fn no_answer(_: Applied) -> Result<(), String> {
@@ -54,8 +54,10 @@ fn ssh_ports(host: &HostFirewall<'_, &TestKernel>) -> Vec<u16> {
     state.ssh_ports.unwrap().into_iter().collect()
 }
 
+/// Where the node says it stands, in its state report and in its answer alike.
 fn standing(host: &HostFirewall<'_, &TestKernel>) -> Option<Unconfirmed> {
     let state = host.observe(|| Ok(PolicyMode::Enforce)).unwrap().unwrap();
+    assert_eq!(host.list().unwrap().unconfirmed, state.unconfirmed);
     state.unconfirmed
 }
 
@@ -917,7 +919,7 @@ fn a_rejected_local_candidate_is_not_retried_in_a_loop() {
     assert!(opens(&kernel.ruleset(), "floor:role-https"));
 }
 
-fn credentials(dir: &tempfile::TempDir) -> PathBuf {
+pub(in crate::executor) fn credentials(dir: &tempfile::TempDir) -> PathBuf {
     let path = dir.path().join("nats.nkey");
     let seed = nkeys::KeyPair::new_user().seed().unwrap();
     fs::write(&path, format!("{seed}\n")).unwrap();
@@ -926,13 +928,82 @@ fn credentials(dir: &tempfile::TempDir) -> PathBuf {
 }
 
 fn hub(dir: &tempfile::TempDir, url: String) -> Hub {
-    Hub {
-        bootstrap: url,
-        switch: crate::hub_switch::Store::in_state_dir(dir.path()),
+    Hub::over(Broker {
+        active: crate::executor::hub_switch::Broker::new(&url),
         credentials: credentials(dir),
         node: "n1".into(),
         prefix: "orbit".into(),
-    }
+    })
+}
+
+/// Over the message bus: each question goes over a connection that was not there before, and the agent's own one proves nothing.
+/// The answer counts only for this very question.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_firewall_is_confirmed_over_a_new_bus_connection_alone() {
+    use crate::test_bus::{Line, NODE};
+    use orbit_proto::ask::FIREWALL_CONFIRM;
+    use orbit_proto::firewall::confirm::Request;
+
+    let mut line = Line::start().await;
+    // What the Hub does with a question: the snapshot it gave out, and whether it answers for another node.
+    let applied = snapshot(1, Vec::new(), Vec::new()).applied();
+    let other = snapshot(2, vec![deny(2, "25")], Vec::new()).applied();
+    let forges = Arc::new(AtomicBool::new(false));
+    let forged = Arc::clone(&forges);
+    let answer = move |request: &[u8]| {
+        let request: Request = serde_json::from_slice(request).unwrap();
+        if request.applied != applied {
+            return Err(orbit_bus_proto::Refusal::new(
+                "hub.request_denied",
+                "never given out",
+            ));
+        }
+        let node = if forged.load(Ordering::SeqCst) {
+            "n2"
+        } else {
+            NODE
+        };
+        Ok(serde_json::to_vec(&request.confirm(node)).unwrap())
+    };
+    line.answer(FIREWALL_CONFIRM, answer).await;
+
+    let (opens, reached) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let (dial, opened, open) = (line.dial(), Arc::clone(&opens), Arc::clone(&reached));
+    let hub = Hub::over_bus(
+        NODE,
+        Arc::new(move || {
+            opened.fetch_add(1, Ordering::SeqCst);
+            // A table that lets no new connection through. What is open stays open.
+            if !open.load(Ordering::SeqCst) {
+                return Box::pin(std::future::ready(Err("no way through".into())));
+            }
+            dial()
+        }),
+    );
+    let ask = |applied, limit| tokio::task::block_in_place(|| hub.ask(applied, limit));
+    let (long, short) = (Duration::from_secs(10), Duration::from_secs(1));
+    ask(applied, long).unwrap();
+    ask(applied, long).unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 2, "one for each question");
+
+    let refused = ask(other, short).unwrap_err();
+    assert!(refused.contains("hub.request_denied"), "{refused}");
+    forges.store(true, Ordering::SeqCst);
+    let refused = ask(applied, short).unwrap_err();
+    assert!(refused.contains("confirms another firewall"), "{refused}");
+    forges.store(false, Ordering::SeqCst);
+
+    reached.store(false, Ordering::SeqCst);
+    let refused = ask(applied, short).unwrap_err();
+    assert!(refused.contains("no way through"), "{refused}");
+    // The agent's own connection is answered all the while.
+    let request = Request::fresh(applied);
+    let payload = serde_json::to_vec(&request).unwrap();
+    let answer = line.uplink().ask(FIREWALL_CONFIRM, payload, long).await;
+    assert!(request.confirmed_by(NODE, &answer.unwrap()));
 }
 
 #[tokio::test(start_paused = true)]
@@ -994,7 +1065,7 @@ fn path_to(broker: &str) -> Way {
 }
 
 /// Answers the confirmation requests of `node` with what `change` makes of the right answer.
-async fn answers(
+pub(in crate::executor) async fn answers(
     client: &async_nats::Client,
     node: &str,
     change: impl Fn(Value) -> Value + Send + 'static,
@@ -1028,11 +1099,15 @@ async fn live_nats_an_already_open_connection_does_not_confirm() {
 
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(&dir, path.url.clone());
-    let open = crate::nats_options(&hub.credentials, "n1", "orbit-agent n1")
-        .unwrap()
-        .connect(&path.url)
-        .await
-        .unwrap();
+    let open = crate::nats_options(
+        &hub.broker.as_ref().unwrap().credentials,
+        "n1",
+        "orbit-agent n1",
+    )
+    .unwrap()
+    .connect(&path.url)
+    .await
+    .unwrap();
     let applied = snapshot(1, Vec::new(), Vec::new()).applied();
     let limit = Duration::from_secs(2);
     // A new connection reaches the Hub, and is not named like the agent's own.
@@ -1570,7 +1645,7 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
 fn start(host: &HostFirewall<'_, &TestKernel>, roles: &roles::Settings) -> String {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let restore = |_: &roles::Settings| host.restore(|| panic!("the mode is known")).map(drop);
-    let connect = || async { Err(anyhow::anyhow!("the connection")) };
+    let connect = || async { Err::<(), _>(anyhow::anyhow!("the connection")) };
     let started = runtime.block_on(crate::boot_connect(roles, restore, connect));
     started.unwrap_err().to_string()
 }

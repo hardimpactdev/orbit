@@ -30,15 +30,11 @@ impl TaskPublicationHook for PublicationHint {
 /// The settings passed into Laravel's environment. laravel-rust
 /// also reads Laravel's names (`DB_*`, `LOG_CHANNEL`, `QUEUE_CONNECTION`) with its own allowed
 /// values, so everything else is configured here from `ORBIT_*`.
-const PASSED_THROUGH: [&str; 8] = [
+const PASSED_THROUGH: [&str; 4] = [
     "APP_KEY",
     "APP_CIPHER",
     "APP_PREVIOUS_KEYS",
     orbit_extension::task_merge::TRUSTED_REVIEWERS_ENV,
-    "ORBIT_TASKS_OSV_QUERY_URL",
-    "ORBIT_TASKS_NPM_REGISTRY",
-    "ORBIT_TASKS_COMPOSER_REGISTRY",
-    "ORBIT_TASKS_CARGO_INDEX",
 ];
 
 use orbit_hub_core::app::database_file;
@@ -216,7 +212,7 @@ pub fn serve(
             .filter_map(|name| std::env::var(name).ok().map(|value| (name, value))),
     );
     let listen = config.listen.clone();
-    let database = sqlite(&config.db_path);
+    let database = orbit_hub_core::app::existing_sqlite(&config.db_path);
     let candidate_listen = config.listen.clone();
     let serving = config.serving.clone();
     let migrating_as = config.serving.clone();
@@ -364,6 +360,12 @@ pub fn serve(
                     .map_err(|error| {
                         laravel::Error::msg(format!("firewall confirmation: {error:#}"))
                     })?;
+                orbit_hub_databases::measured::register(&state, &mut ready)
+                    .await
+                    .map_err(|error| laravel::Error::msg(format!("database servers: {error:#}")))?;
+                orbit_hub_core::process_states::register(&state, &mut ready)
+                    .await
+                    .map_err(|error| laravel::Error::msg(format!("Process states: {error:#}")))?;
                 let requests = crate::conn_relay::start(&state).await.map_err(|error| {
                     laravel::Error::msg(format!("Conn relay inventory: {error:#}"))
                 })?;
@@ -482,10 +484,14 @@ pub fn serve(
                     .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))?;
                 crate::api::github::spawn_webhook_catchup((*state).clone());
                 laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
+                let unsettled = crate::api::routes::unsettled_nodes().await?;
                 operations::resume(&state).await?;
+                crate::api::routes::restore_recorded(&state, unsettled).await;
                 if let Err(error) = crate::api::converge::reconcile_macs(&state).await {
                     tracing::warn!(%error, "could not check the Macs' settings at startup");
                 }
+                // Grants and addresses may have changed while the Hub was down.
+                state.reconcile_terminals(None);
                 // Reconcile desired peer policy once after startup KV seeding so a Mac departure that
                 // happened while the Hub was down withdraws its direct peer; digest comparison
                 // suppresses delivery when nothing changed.
@@ -570,6 +576,8 @@ pub fn serve(
                 laravel::task::spawn(orbit_hub_core::node_wire::resume((*state).clone()));
                 // Node intermediates renew before they run out, converge or not; a lost timer loses only renewals.
                 laravel::task::spawn(crate::pki::renewal::run((*state).clone()));
+                // So do the public certificates of private Routes, which also follow the node that answers clients.
+                laravel::task::spawn(crate::api::routes::certificate::run((*state).clone()));
                 let progress = (*state).clone();
                 laravel::task::spawn(async move {
                     // Phase reports only add detail; a lost listener loses no Operation.
@@ -596,10 +604,11 @@ fn not_schedulable() -> api::ApiError {
 }
 
 fn with_access_hooks(mut state: AppState) -> AppState {
-    state.hooks = orbit_hub_core::state::Hooks {
-        resolve_bootstrap_agent: Some(|state| {
+    *state.hooks = orbit_hub_core::state::Hooks {
+        resolve_bootstrap_agent: Some(|state, architecture| {
             Box::pin(crate::hub_release::agent_assets::ensure_bootstrap_agent(
                 state,
+                architecture,
             ))
         }),
         verify_darwin_agent_pin: Some(|state, desired_version, release| {
@@ -618,8 +627,17 @@ fn with_access_hooks(mut state: AppState) -> AppState {
                 ),
             )
         }),
-        refresh_cluster_routes: Some(|state, members| {
-            Box::pin(operations::clusters::refresh_routes(state, members))
+        cluster_routes: Some(|state, step, members| {
+            use orbit_hub_core::state::ClusterRoutesStep;
+
+            match step {
+                ClusterRoutesStep::Settle => {
+                    Box::pin(operations::clusters::settle_routers(state, members))
+                }
+                ClusterRoutesStep::Refresh => {
+                    Box::pin(operations::clusters::refresh_routes(state, members))
+                }
+            }
         }),
         clear_departed_clusters: Some(|state, node| {
             Box::pin(operations::clusters::clear_abandoned(state, node))
@@ -631,6 +649,7 @@ fn with_access_hooks(mut state: AppState) -> AppState {
             Box::pin(crate::vpn::sync_cluster_lan_for(state, node))
         }),
         reconcile_mac: Some(crate::api::converge::reconcile_mac),
+        reconcile_terminals: Some(crate::api::converge::reconcile_terminals),
         settle_release: Some(|op, outcome| {
             Box::pin(crate::hub_release::finish_hub_release(op, outcome))
         }),
@@ -756,12 +775,15 @@ fn with_access_hooks(mut state: AppState) -> AppState {
 pub(crate) fn answer_over_bus(state: &AppState, egress: orbit_hub_core::egress::BusRequests) {
     presence::answer_nodes(state);
     operations::progress::answer_nodes(state);
+    orbit_hub_core::bus_orders::answer_nodes(state);
     crate::conn_relay::answer_inventory(state);
     crate::conn_relay::answer_chats(state);
     egress.answer_nodes(&state.asks);
     crate::managed::answer_nodes(state);
     orbit_hub_core::node_requests::answer_instance_inventory(state);
     orbit_hub_core::node_requests::answer_firewall_confirmation(state);
+    orbit_hub_databases::measured::answer_nodes(state);
+    orbit_hub_core::process_states::answer_nodes(state);
     crate::objects::answer_nodes(state, |api, node, request| {
         Box::pin(crate::github::credentials::answer(api, node, request))
     });
@@ -1169,6 +1191,7 @@ mod tests {
         };
         let progress = Progress {
             reconciled_at: None,
+            discovered_from: None,
             discovery: Discovery::At(cursor),
         };
         store::record(ORBIT.repository_id, &[], &progress, now)
@@ -1249,10 +1272,10 @@ mod tests {
     fn a_command_takes_only_its_database_from_the_working_directory() {
         const CHILD: &str = "ORBIT_TEST_WORKING_DIRECTORY_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            let app = tool("orbit.db", WireGuardNetwork::testing());
+            let app = tool("hub.db", WireGuardNetwork::testing());
             laravel::testing::__run(app.scope(async || migrate().await.unwrap()));
             drop(app);
-            offline_tool(std::path::Path::new("orbit.db"), true);
+            offline_tool(std::path::Path::new("hub.db"), true);
             return;
         }
         let project = tempfile::tempdir().unwrap();
@@ -1271,7 +1294,7 @@ mod tests {
         let output = String::from_utf8_lossy(&child.stdout);
         assert!(child.status.success(), "{output}");
         assert!(output.contains("1 passed"), "{output}");
-        assert!(project.path().join("orbit.db").is_file());
+        assert!(project.path().join("hub.db").is_file());
     }
 
     #[test]

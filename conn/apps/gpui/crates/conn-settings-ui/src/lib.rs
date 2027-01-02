@@ -1,15 +1,12 @@
 //! Settings route modal matching Conn's `AppRouteModal` shell design.
 //!
 //! Layout:
-//! - Frosted modal frame (`shell_fill`, `18px` window radius) over a dimmed scrim.
-//! - Transparent `44px` header (`shell_header_height`) with title, breadcrumb,
-//!   and circular close button (Escape also closes).
-//! - Inset left navigation panel (`General`, `Appearance`, `Connections`,
-//!   `Keyboard`) with `sidebar_row_hover`/`sidebar_row_selected` lighting fills
-//!   joined to the inset content card by a `1px` `shell_divider`.
-//! - Inset content card (`shell_inner_fill`, `14px` outer corners) holding
-//!   raised `SettingsGroup` cards (`shell_settings_card`, `shell_settings_card_border`,
-//!   `shell_divider_raised` between square rows, no trailing divider).
+//! It is a window over the window, as `conn/tools/design-labs/lab-gpui` draws it:
+//! - A frame of outer shell (`18px` corners, a line around its outside) over a dimmed scrim.
+//! - A `44px` header with title, breadcrumb and close button (Escape also closes).
+//! - Two of the shell's cards, `4px` from the frame and from each other: the pages, a side list
+//!   under a search that stays while they scroll, and the page.
+//! - A page is a column of [`controls::settings_section`] groups.
 
 #![forbid(unsafe_code)]
 
@@ -30,21 +27,21 @@ use conn_theme::{Appearance, Rgba, ShellGeometry, Tokens};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent,
-    MouseButton, ParentElement as _, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
-    actions, anchored, div, point, px,
+    AnyElement, App, AppContext as _, BoxShadow, ClickEvent, Context, Div, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
+    KeyDownEvent, MouseButton, ParentElement as _, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, TestSupportExt as _, Window, actions,
+    anchored, div, point, px, relative,
 };
 
 use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::chrome;
 use conn_ui::icons;
 use conn_ui::theme::{hsla, hsla_alpha};
 
-const INNER_BORDER_PX: f32 = 0.5;
-const DIVIDER_WIDTH_PX: f32 = 1.0;
-
-use self::controls::{kbd_cap, pill_switch, settings_row, settings_row_with_id, settings_section};
+use self::controls::{
+    kbd_cap, pill_switch, round_group_row, settings_row, settings_row_with_id, settings_section,
+};
 pub use self::scheduled_tasks::ScheduledTaskProjectOption;
 pub(crate) use self::scheduled_tasks::{ScheduledTasksInit, ScheduledTasksView};
 
@@ -57,8 +54,24 @@ pub fn register_keybindings(cx: &mut App) {
 
 const MODAL_MAX_WIDTH_PX: f32 = 1040.0;
 const MODAL_MAX_HEIGHT_PX: f32 = 720.0;
-const NAV_WIDTH_PX: f32 = 208.0;
-const NAV_ROW_HEIGHT_PX: f32 = 32.0;
+/// From the frame to the window's edges, at least.
+const MODAL_MARGIN_PX: f32 = 24.0;
+const MODAL_LINE_PX: f32 = 1.0;
+const PAGE_COLUMN_PX: f32 = 720.0;
+/// The list of pages takes this share of the cards' width, up to its full width.
+const NAV_MAX_WIDTH_PX: f32 = 208.0;
+const NAV_SHARE: f32 = 0.34;
+/// From the search to the first page, and from one page to the next.
+const NAV_TOP_PX: f32 = 8.0;
+const NAV_ROW_GAP_PX: f32 = 2.0;
+/// A page's icon has its centre under that of the search's icon, its name starts under the
+/// search's text.
+const NAV_ROW_PAD_PX: f32 =
+    chrome::BAR_FIELD_PAD_PX + (chrome::BAR_FIELD_ICON_PX - icons::CHROME_ICON_PX) / 2.0;
+const NAV_ICON_GAP_PX: f32 =
+    chrome::BAR_FIELD_PAD_PX + chrome::BAR_FIELD_ICON_PX + chrome::BAR_FIELD_GAP_PX
+        - NAV_ROW_PAD_PX
+        - icons::CHROME_ICON_PX;
 
 /// Sections listed in the Settings left navigation rail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -556,8 +569,12 @@ impl SettingsModal {
 
     fn render_header(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let fg = hsla(self.tokens.foreground);
-        let muted = hsla(self.tokens.muted_foreground);
+        let muted = hsla(chrome::muted_on_outer_shell(
+            &self.tokens,
+            self.tokens.muted_foreground,
+        ));
         let close_hover = hsla(self.tokens.shell_header_control_hover);
+        let inset = self.geometry.shell_inset_px;
 
         div()
             .flex()
@@ -567,8 +584,8 @@ impl SettingsModal {
             .w_full()
             .h(px(self.geometry.header_height_px))
             .flex_shrink_0()
-            .pl(px(20.0))
-            .pr(px(self.geometry.workspace_controls_right_px))
+            .pl(px(inset + 20.0))
+            .pr(px(inset + self.geometry.workspace_controls_right_px))
             .child(
                 div()
                     .flex()
@@ -592,152 +609,170 @@ impl SettingsModal {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(28.0))
-                    .rounded(px(9999.0))
+                    .size(px(chrome::BAR_CONTROL_PX))
+                    .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
                     .cursor_pointer()
                     .hover(move |s| s.bg(close_hover))
                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                         this.close(cx);
                     }))
-                    .child(icons::chrome(IconName::X, muted)),
+                    .child(icons::chrome(IconName::X, muted))
+                    .test_support(),
             )
     }
 
-    fn render_nav(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let fg = hsla(self.tokens.sidebar_foreground);
-        let muted = hsla(self.tokens.sidebar_muted_foreground);
-        let hover_bg = hsla(self.tokens.sidebar_row_hover);
-        let selected_bg = hsla(self.tokens.sidebar_row_selected);
-        let inset = px(self.geometry.shell_inset_px);
-        let corner = px(self.geometry.shell_corner_px);
-        let border = px(INNER_BORDER_PX);
-        let frame = over(self.tokens.shell_fill, self.tokens.sidebar);
-        let inner_fill = if self.reduce_transparency {
-            hsla(self.tokens.shell_card)
-        } else {
-            hsla(over(self.tokens.shell_inner_fill, frame))
-        };
+    /// One of the modal's two cards: the surface and corners of the window's.
+    fn card(&self) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .min_h_0()
+            .rounded(px(self.geometry.shell_corner_px))
+            .bg(hsla(chrome::card_solid_fill(&self.tokens)))
+    }
 
-        let mut items = Vec::with_capacity(ALL_PAGES.len());
+    fn render_nav(&self, window: &Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let fg = hsla(self.tokens.sidebar_foreground);
+        let hover_bg = chrome::hover_fill(&self.tokens);
+        let selected_bg = chrome::selected_fill(&self.tokens);
+        let searching = !self.needle(cx).is_empty();
+
+        // Half of the gap belongs to the row on either side of it, so the pointer is always on one.
+        let half_gap = NAV_ROW_GAP_PX / 2.0;
+        let mut rows = div()
+            .id("conn-settings-pages")
+            .test_support()
+            .a11y_group("settings.pages", "Settings pages")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .px(px(chrome::BAR_INSET_PX))
+            .pt(px(NAV_TOP_PX - chrome::BAR_INSET_PX - half_gap))
+            .mb(px(chrome::CARD_LIST_CLEAR_PX - half_gap));
         for (idx, page) in ALL_PAGES.into_iter().enumerate() {
-            let active = self.active_page == page;
-            let icon_color = if active { fg } else { muted };
+            let active = !searching && self.active_page == page;
             let nav_ax_id = SharedString::from(format!(
                 "settings.nav.{}",
                 page.label().to_ascii_lowercase()
             ));
-            let mut row = div()
-                .id(("conn-settings-nav", idx))
-                .a11y_tab(nav_ax_id, page.label(), active)
+            let group = nav_ax_id.clone();
+            let mut shape = div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(NAV_ICON_GAP_PX))
                 .w_full()
-                .h(px(NAV_ROW_HEIGHT_PX))
-                .px(px(10.0))
-                .rounded(px(8.0))
-                .cursor_pointer()
-                .text_size(px(self.geometry.ui_font_size_px))
-                .line_height(px(self.geometry.ui_line_height_px))
-                .text_color(if active { fg } else { muted })
-                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.select_page(page, cx);
-                }))
-                .child(page.icon_element(icon_color))
-                .child(div().flex_1().truncate().child(page.label()));
-
-            if active {
-                row = row.bg(selected_bg).font_weight(FontWeight::MEDIUM);
+                .h(px(chrome::BAR_CONTROL_PX))
+                .pl(px(NAV_ROW_PAD_PX))
+                .pr(px(chrome::BAR_FIELD_PAD_PX))
+                .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
+                .child(page.icon_element(fg))
+                .child(div().flex_1().min_w_0().truncate().child(page.label()));
+            shape = if active {
+                shape.bg(selected_bg)
             } else {
-                row = row.hover(move |s| s.bg(hover_bg));
-            }
-            items.push(row.test_support());
-        }
-
-        let query = self.search_input.read(cx).value().to_string();
-        let has_query = !query.trim().is_empty();
-        let search_to_clear = self.search_input.clone();
-
-        let mut search_bar = div()
-            .id("conn-settings-search")
-            .a11y(gpui_kit::Role::Search, "settings.search", "Search settings")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .w_full()
-            .h(px(30.0))
-            .px(px(8.0))
-            .mb(px(6.0))
-            .rounded(px(7.0))
-            .bg(hsla(self.tokens.shell_control))
-            .border_1()
-            .border_color(hsla(self.tokens.shell_inner_border))
-            .child(icons::chrome(IconName::Search, muted))
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.search_input)
-                        .appearance(false)
-                        .text_size(px(self.geometry.ui_font_size_px)),
-                ),
-            );
-        if has_query {
-            search_bar = search_bar.child(
+                shape.group_hover(group.clone(), move |s| s.bg(hover_bg))
+            };
+            rows = rows.child(
                 div()
-                    .id("conn-settings-search-clear")
-                    .a11y_button("settings.search.clear", "Clear search")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(16.0))
-                    .rounded(px(4.0))
+                    .id(("conn-settings-nav", idx))
+                    .test_support()
+                    .a11y_tab(nav_ax_id, page.label(), active)
+                    .group(group)
+                    .flex_shrink_0()
+                    .w_full()
+                    .py(px(half_gap))
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_click(move |_, window, cx| {
-                        search_to_clear.update(cx, |state, cx| {
-                            state.set_value(String::new(), window, cx);
-                        });
-                    })
-                    .child(icons::concept("superhero/close.svg", 11.0, muted)),
+                    .text_size(px(self.geometry.ui_font_size_px))
+                    .line_height(px(self.geometry.ui_line_height_px))
+                    .text_color(fg)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        // A search shows its results in place of the page.
+                        this.clear_search(window, cx);
+                        this.select_page(page, cx);
+                    }))
+                    .child(shape),
             );
         }
 
-        div()
-            .flex()
-            .flex_col()
-            .w(px(NAV_WIDTH_PX))
+        self.card()
+            .id("conn-settings-nav-card")
+            .test_support()
+            .w(relative(NAV_SHARE))
+            .max_w(px(NAV_MAX_WIDTH_PX))
             .flex_shrink_0()
-            .min_h_0()
-            .ml(inset)
-            .mb(inset)
-            .p(px(8.0))
-            .gap(px(2.0))
-            .rounded_tl(corner)
-            .rounded_bl(corner)
-            .bg(inner_fill)
-            .border_color(hsla(self.tokens.shell_inner_border))
-            .border_t(border)
-            .border_b(border)
-            .border_l(border)
-            .child(search_bar)
-            .children(items)
+            .child(chrome::bar_row(&self.tokens).child(self.render_search(window, cx)))
+            .child(rows)
+    }
+
+    fn render_search(&self, window: &Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let muted = hsla(self.tokens.muted_foreground);
+        let focused = self.search_input.focus_handle(cx).is_focused(window);
+        let has_text = !self.search_input.read(cx).value().is_empty();
+        let clear = has_text.then(|| {
+            chrome::bar_button(
+                "conn-settings-search-clear",
+                &self.tokens,
+                chrome::BarButtonState::Idle,
+            )
+            .test_support()
+            .a11y_button("settings.search.clear", "Clear search")
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.clear_search(window, cx);
+                this.focus_search(window, cx);
+            }))
+            .child(icons::concept("superhero/close.svg", 12.0, muted))
+            .into_any_element()
+        });
+        chrome::bar_field(
+            &self.tokens,
+            focused,
+            "superhero/search.svg",
+            chrome::bar_input(&self.search_input),
+            clear,
+        )
+        .id("conn-settings-search")
+        .test_support()
+        .a11y(gpui_kit::Role::Search, "settings.search", "Search settings")
+        .cursor_text()
+        .text_color(hsla(self.tokens.foreground))
+        // A press beside the text lands in it too.
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                window.prevent_default();
+                this.focus_search(window, cx);
+            }),
+        )
+    }
+
+    /// What is searched for, or nothing.
+    fn needle(&self, cx: &App) -> String {
+        self.search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase()
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.search_input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx);
+        });
+        cx.notify();
+    }
+
+    fn focus_search(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.search_input
+            .update(cx, |state, cx| state.focus(window, cx));
     }
 
     fn render_content(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let inset = px(self.geometry.shell_inset_px);
-        let corner = px(self.geometry.shell_corner_px);
-        let border = px(INNER_BORDER_PX);
-        let frame = over(self.tokens.shell_fill, self.tokens.sidebar);
-        let inner_fill = if self.reduce_transparency {
-            hsla(self.tokens.shell_card)
-        } else {
-            hsla(over(self.tokens.shell_inner_fill, frame))
-        };
-
-        let query = self.search_input.read(cx).value().to_string();
-        let needle = query.trim().to_ascii_lowercase();
-
+        let needle = self.needle(cx);
         let page_content: AnyElement = if !needle.is_empty() {
             self.render_search_results(&needle, cx)
         } else {
@@ -754,34 +789,23 @@ impl SettingsModal {
             }
         };
 
-        div()
+        self.card()
             .id("conn-settings-content")
-            .flex()
-            .flex_col()
+            .test_support()
+            .a11y_group("settings.page", "Settings page")
             .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .mr(inset)
-            .mb(inset)
-            .rounded_tr(corner)
-            .rounded_br(corner)
-            .bg(inner_fill)
-            .border_color(hsla(self.tokens.shell_inner_border))
-            .border_t(border)
-            .border_b(border)
-            .border_r(border)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .flex_shrink_0()
                     .w_full()
-                    .max_w(px(720.0))
+                    .max_w(px(PAGE_COLUMN_PX))
                     .px(px(28.0))
                     .pt(px(20.0))
                     .pb(px(32.0))
-                    .gap(px(20.0))
                     .child(page_content),
             )
     }
@@ -839,14 +863,10 @@ impl SettingsModal {
     }
 
     fn render_appearance_page(&self, cx: &mut Context<'_, Self>) -> AnyElement {
-        let orbit_rows: Vec<AnyElement> = self
-            .themes
-            .iter()
-            .filter(|t| t.from_orbit)
-            .map(|theme| self.render_single_theme_row(theme, cx))
-            .collect();
-        let dark_rows = self.render_theme_rows(Appearance::Dark, cx);
-        let light_rows = self.render_theme_rows(Appearance::Light, cx);
+        let orbit_rows = self.render_theme_rows(|t| t.from_orbit, cx);
+        let of = |appearance| move |t: &ThemeOption| !t.from_orbit && t.appearance == appearance;
+        let dark_rows = self.render_theme_rows(of(Appearance::Dark), cx);
+        let light_rows = self.render_theme_rows(of(Appearance::Light), cx);
 
         let entity = cx.entity();
         let reduce_switch = pill_switch(
@@ -919,16 +939,14 @@ impl SettingsModal {
     fn render_search_results(&self, needle: &str, cx: &mut Context<'_, Self>) -> AnyElement {
         let mut sections: Vec<AnyElement> = Vec::new();
 
-        let matching_themes: Vec<AnyElement> = self
-            .themes
-            .iter()
-            .filter(|t| {
+        let matching_themes = self.render_theme_rows(
+            |t| {
                 t.name.to_ascii_lowercase().contains(needle)
                     || t.id.to_ascii_lowercase().contains(needle)
                     || "theme appearance color".contains(needle)
-            })
-            .map(|theme| self.render_single_theme_row(theme, cx))
-            .collect();
+            },
+            cx,
+        );
         if !matching_themes.is_empty() {
             sections.push(
                 settings_section("Themes", matching_themes, &self.tokens, &self.geometry)
@@ -1061,29 +1079,34 @@ impl SettingsModal {
             .into_any_element()
     }
 
+    /// The rows of one group: the themes that are `shown`.
     fn render_theme_rows(
         &self,
-        appearance: Appearance,
+        shown: impl Fn(&ThemeOption) -> bool,
         cx: &mut Context<'_, Self>,
     ) -> Vec<AnyElement> {
-        self.themes
-            .iter()
-            .filter(|t| !t.from_orbit && t.appearance == appearance)
-            .map(|theme| self.render_single_theme_row(theme, cx))
+        let themes: Vec<&ThemeOption> = self.themes.iter().filter(|t| shown(t)).collect();
+        let count = themes.len();
+        themes
+            .into_iter()
+            .enumerate()
+            .map(|(index, theme)| {
+                round_group_row(self.render_theme_row(theme, cx), index, count).into_any_element()
+            })
             .collect()
     }
 
-    fn render_single_theme_row(
+    fn render_theme_row(
         &self,
         theme: &ThemeOption,
         cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
+    ) -> impl IntoElement + Styled + use<> {
         let fg = hsla(self.tokens.foreground);
         let muted_raised = hsla(self.tokens.muted_foreground_raised);
-        let hover_bg = hsla(self.tokens.sidebar_row_hover);
-        let selected_bg = hsla(self.tokens.shell_highlight);
+        let hover_bg = chrome::hover_fill(&self.tokens);
+        let selected_bg = chrome::selected_fill(&self.tokens);
         let ring = hsla(self.tokens.ring);
-        let border = hsla(self.tokens.shell_settings_card_border);
+        let border = chrome::bar_control_border(&self.tokens);
 
         let is_active = theme.id == self.active_theme_id;
         let theme_id = theme.id.clone();
@@ -1119,6 +1142,7 @@ impl SettingsModal {
 
         let mut row = div()
             .id(SharedString::from(format!("conn-theme-row-{}", theme.id)))
+            .test_support()
             .a11y_button(
                 SharedString::from(format!("settings.theme.{}", theme.id)),
                 theme.name.clone(),
@@ -1180,7 +1204,7 @@ impl SettingsModal {
             row = row.hover(move |s| s.bg(hover_bg));
         }
 
-        row.into_any_element()
+        row
     }
 
     fn render_connections_page(&self, cx: &mut Context<'_, Self>) -> AnyElement {
@@ -1517,6 +1541,18 @@ impl SettingsModal {
             OrbitSyncStatus::Offline(reason) => {
                 ("Hub unreachable".to_owned(), muted, reason.clone())
             }
+            OrbitSyncStatus::Refused(reason) => (
+                "Access refused".to_owned(),
+                hsla(self.tokens.warning),
+                format!(
+                    "{} Conn shows what it last read and asks nothing more. Once that is fixed in Orbit, choose Sync now.",
+                    match reason {
+                        conn_desktop::orbit::TasksErrorReason::NotANode =>
+                            "The Orbit Hub does not know this Mac as a node.",
+                        _ => "The Orbit Hub refused this Mac: it needs access to the Hub.",
+                    }
+                ),
+            ),
         };
 
         let sync_btn = div()
@@ -1525,6 +1561,7 @@ impl SettingsModal {
                 "settings.orbit.sync-now",
                 "Sync Orbit profile and fleet now",
             )
+            .test_support()
             .px(px(10.0))
             .py(px(5.0))
             .rounded(px(7.0))
@@ -1548,6 +1585,9 @@ impl SettingsModal {
             .gap(px(10.0))
             .child(
                 div()
+                    .id("conn-settings-orbit-status")
+                    .a11y_group("settings.orbit.status", orbit_status_text.clone())
+                    .test_support()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1839,6 +1879,7 @@ impl SettingsModal {
 
         let operator_save_btn = div()
             .id("conn-settings-operator-save")
+            .test_support()
             .a11y_button("settings.operator.save", "Save operator settings")
             .px(px(10.0))
             .py(px(5.0))
@@ -2088,22 +2129,8 @@ impl Render for SettingsModal {
         let viewport_w = f32::from(viewport.width);
         let viewport_h = f32::from(viewport.height);
 
-        let modal_w = MODAL_MAX_WIDTH_PX.min((viewport_w - 48.0).max(520.0));
-        let modal_h = MODAL_MAX_HEIGHT_PX.min((viewport_h - 48.0).max(380.0));
-
-        let scrim_alpha = match self.tokens.appearance {
-            Appearance::Dark => 0.50,
-            Appearance::Light => 0.25,
-        };
-        let scrim = hsla_alpha(self.tokens.background, scrim_alpha);
-        // GPUI cannot blur in-window content, so the frame's frosted tint is flattened onto
-        // the sidebar color: the same look as Conn's frame over its own sidebar, never the
-        // chat showing through.
-        let frame_bg = if self.reduce_transparency {
-            hsla(self.tokens.shell_card)
-        } else {
-            hsla(over(self.tokens.shell_fill, self.tokens.sidebar))
-        };
+        let modal_w = MODAL_MAX_WIDTH_PX.min(viewport_w - 2.0 * MODAL_MARGIN_PX);
+        let modal_h = MODAL_MAX_HEIGHT_PX.min(viewport_h - 2.0 * MODAL_MARGIN_PX);
 
         let body = div()
             .flex()
@@ -2111,14 +2138,10 @@ impl Render for SettingsModal {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .child(self.render_nav(cx))
-            .child(
-                div()
-                    .w(px(DIVIDER_WIDTH_PX))
-                    .flex_shrink_0()
-                    .mb(px(self.geometry.shell_inset_px))
-                    .bg(hsla(self.tokens.shell_divider)),
-            )
+            .gap(px(self.geometry.shell_inset_px))
+            .px(px(self.geometry.shell_inset_px))
+            .pb(px(self.geometry.shell_inset_px))
+            .child(self.render_nav(window, cx))
             .child(self.render_content(cx));
 
         let modal = div()
@@ -2143,10 +2166,9 @@ impl Render for SettingsModal {
             .h(px(modal_h))
             .rounded(px(self.geometry.window_radius_px))
             .overflow_hidden()
-            .bg(frame_bg)
-            .border_1()
-            .border_color(hsla(self.tokens.shell_inner_border))
-            .shadow_lg()
+            // GPUI cannot blur in-window content, so the frame is opaque: never the chat showing
+            // through.
+            .bg(hsla(chrome::outer_shell_solid_fill(&self.tokens)))
             .font_family(".SystemUIFont")
             .text_size(px(self.geometry.ui_font_size_px))
             .line_height(px(self.geometry.ui_line_height_px))
@@ -2155,6 +2177,22 @@ impl Render for SettingsModal {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(self.render_header(cx))
             .child(body);
+
+        // The line stands outside of the frame, so the cards are as far from its edge as the
+        // window's are. GPUI's blur radius is a sigma, half of the lab's `0 16px 48px #0005`.
+        let framed = div()
+            .flex_shrink_0()
+            .rounded(px(self.geometry.window_radius_px + MODAL_LINE_PX))
+            .border(px(MODAL_LINE_PX))
+            .border_color(chrome::bar_control_border(&self.tokens))
+            .shadow(vec![BoxShadow {
+                color: gpui_kit::hsla(0.0, 0.0, 0.0, 1.0 / 3.0),
+                offset: point(px(0.0), px(16.0)),
+                blur_radius: px(24.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
+            .child(modal);
 
         conn_ui::overlay::deferred(
             anchored().position(point(px(0.0), px(0.0))).child(
@@ -2165,16 +2203,16 @@ impl Render for SettingsModal {
                     .justify_center()
                     .w(viewport.width)
                     .h(viewport.height)
-                    .bg(scrim)
+                    .bg(scrim())
                     .occlude()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _window, cx| this.close(cx)),
                     )
-                    .child(modal),
+                    .child(framed),
             ),
         )
-        .with_priority(conn_ui::chrome::MODAL_LAYER_PRIORITY)
+        .with_priority(chrome::MODAL_LAYER_PRIORITY)
     }
 }
 
@@ -2184,15 +2222,9 @@ pub fn render_overlay(modal: &Entity<SettingsModal>) -> AnyElement {
     modal.clone().into_any_element()
 }
 
-/// Source-over compositing of `top` on an opaque `below`.
-fn over(top: conn_theme::Rgba, below: conn_theme::Rgba) -> conn_theme::Rgba {
-    let a = top.a;
-    conn_theme::Rgba::new(
-        top.r * a + below.r * (1.0 - a),
-        top.g * a + below.g * (1.0 - a),
-        top.b * a + below.b * (1.0 - a),
-        1.0,
-    )
+/// What dims the window behind Settings: the lab's half of a near black, in light and dark.
+fn scrim() -> Hsla {
+    hsla(Rgba::new(10.0 / 255.0, 12.0 / 255.0, 15.0 / 255.0, 0.5))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2326,6 +2358,44 @@ mod tests {
 
     use super::{OrbitNodeRoleBadge, orbit_node_role_badge};
 
+    /// Quads of the last frame with what the layout checks read: bounds, corner and line.
+    fn painted(
+        window: &gpui_kit::Window,
+    ) -> Vec<(gpui_kit::Bounds<gpui_kit::Pixels>, gpui_kit::Quad)> {
+        use gpui_kit::{Bounds, point, px};
+        let scale = window.scale_factor();
+        let at = |v: gpui_kit::ScaledPixels| px(v.as_f32() / scale);
+        window
+            .painted_quads()
+            .into_iter()
+            .map(|quad| {
+                let bounds = Bounds::from_corners(
+                    point(at(quad.bounds.left()), at(quad.bounds.top())),
+                    point(at(quad.bounds.right()), at(quad.bounds.bottom())),
+                );
+                (bounds, quad)
+            })
+            .collect()
+    }
+
+    /// A row's shape with the half gap above and below it.
+    fn grown(mut row: gpui_kit::Bounds<gpui_kit::Pixels>) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+        row.origin.y -= gpui_kit::px(1.0);
+        row.size.height += gpui_kit::px(2.0);
+        row
+    }
+
+    fn close(a: gpui_kit::Bounds<gpui_kit::Pixels>, b: gpui_kit::Bounds<gpui_kit::Pixels>) -> bool {
+        [
+            a.left() - b.left(),
+            a.right() - b.right(),
+            a.top() - b.top(),
+            a.bottom() - b.bottom(),
+        ]
+        .iter()
+        .all(|apart| f32::from(*apart).abs() <= 0.5)
+    }
+
     fn node_target(name: &str, roles: &[&str], is_primary_agent: bool) -> OrbitServerTarget {
         OrbitServerTarget {
             server_id: format!("node-{name}"),
@@ -2384,10 +2454,15 @@ mod tests {
     ) {
         use conn_desktop::orbit::{OrbitFleet, OrbitTargetKind, OrbitTargetStatus};
         use gpui_kit::test::TestWindowExt as _;
-        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+        use gpui_kit::{
+            AppContext as _, Bounds, Corners, Point, ScrollDelta, WindowBounds, WindowOptions,
+            point, px, size,
+        };
 
-        use super::{SettingsConnectionInfo, SettingsModal, SettingsPage};
+        use super::{ALL_PAGES, SettingsConnectionInfo, SettingsModal, SettingsPage};
         use crate::orbit_info::{LinkedEnvironmentInfo, LinkedEnvironmentState, OrbitSettingsInfo};
+        use conn_ui::chrome;
+        use conn_ui::theme::hsla;
 
         let tokens = conn_theme::Tokens::derive(
             &conn_theme::theme_by_id("dark-ocean").expect("dark-ocean built-in theme missing"),
@@ -2443,6 +2518,18 @@ mod tests {
             ..OrbitSettingsInfo::default()
         };
         orbit.linked_instance_ids.push("inst-mini".to_owned());
+        // A long list, half of it with one name.
+        for n in 0..24_i64 {
+            let mut instance = orbit.fleet.instances[0].clone();
+            instance.server_id = format!("inst-more-{n}");
+            if n % 2 == 0 {
+                instance.label = format!("instance-{n}");
+            }
+            if let OrbitTargetKind::Instance { instance_id, .. } = &mut instance.kind {
+                *instance_id = 100 + n;
+            }
+            orbit.fleet.instances.push(instance);
+        }
 
         let connection = SettingsConnectionInfo {
             server_label: Some("mini".to_owned()),
@@ -2493,7 +2580,234 @@ mod tests {
         // on duplicate AccessKit node IDs.
         cx.update_window(window, |_, w, cx| w.render_frame(cx))
             .expect("Settings -> Connections render frame failed");
-        let _ = modal;
+
+        // The modal's width, its height, and that of the pages: at most 208px or 34%.
+        let sizes = [
+            ((1200.0, 840.0), (1040.0, 720.0), 208.0),
+            // The app's smallest window.
+            ((760.0, 480.0), (712.0, 432.0), 208.0),
+            ((500.0, 300.0), (452.0, 252.0), 0.34 * 444.0),
+        ];
+        for theme_id in ["dark-ocean", "conn-light"] {
+            let tokens = conn_theme::Tokens::derive(
+                &conn_theme::theme_by_id(theme_id).expect("a built-in theme"),
+            );
+            cx.update(|cx| modal.update(cx, |m, cx| m.set_tokens(theme_id, tokens.clone(), cx)));
+            for ((vw, vh), (w, h), nav_w) in sizes {
+                let at = format!("{theme_id} {vw}x{vh}");
+                cx.simulate_window_resize(window, size(px(vw), px(vh)));
+                cx.update_window(window, |_, win, cx| {
+                    win.render_frame(cx);
+                    let scale = win.scale_factor();
+                    let corners = |r: f32| Corners::all(px(r)).scale(scale);
+                    let frame = win.find("conn-settings-modal").bounds();
+                    let want = Bounds::new(
+                        point(px((vw - w) / 2.0), px((vh - h) / 2.0)),
+                        size(px(w), px(h)),
+                    );
+                    assert!(close(frame, want), "{at}: {frame:?}");
+
+                    let pages = win.find("conn-settings-nav-card").bounds();
+                    let page = win.find("conn-settings-content").bounds();
+                    let (top, bottom) = (frame.top() + px(44.0), frame.bottom() - px(4.0));
+                    let left = frame.left() + px(4.0);
+                    let want_pages =
+                        Bounds::from_corners(point(left, top), point(left + px(nav_w), bottom));
+                    let want_page = Bounds::from_corners(
+                        point(left + px(nav_w + 4.0), top),
+                        point(frame.right() - px(4.0), bottom),
+                    );
+                    assert!(close(pages, want_pages), "{at}: {pages:?}");
+                    assert!(close(page, want_page), "{at}: {page:?}");
+
+                    let quads = painted(win);
+                    let around = |of: Bounds<gpui_kit::Pixels>| {
+                        quads
+                            .iter()
+                            .filter(|(b, _)| close(*b, of))
+                            .map(|(_, quad)| *quad)
+                            .collect::<Vec<_>>()
+                    };
+                    for card in [pages, page] {
+                        let [fill] = around(card)[..] else {
+                            panic!("{at}: one quad for a card, not {:?}", around(card));
+                        };
+                        let surface = hsla(chrome::card_solid_fill(&tokens));
+                        assert_eq!(fill.background, surface.into(), "{at}");
+                        assert_eq!(fill.corner_radii, corners(14.0), "{at}");
+                        assert_eq!(fill.border_widths.left.as_f32(), 0.0, "{at}");
+                        assert_eq!(fill.border_widths.top.as_f32(), 0.0, "{at}");
+                    }
+                    let drawn_between = quads.iter().find(|(b, _)| {
+                        b.left() < page.left() - px(0.5)
+                            && b.right() > pages.right() + px(0.5)
+                            && b.top() > top
+                            && b.bottom() < bottom
+                    });
+                    assert!(drawn_between.is_none(), "{at}: {drawn_between:?}");
+                    let [shell, ..] = around(frame)[..] else {
+                        panic!("{at}: no frame");
+                    };
+                    let outer = hsla(chrome::outer_shell_solid_fill(&tokens));
+                    assert_eq!(shell.background, outer.into(), "{at}");
+                    assert_eq!(shell.corner_radii, corners(18.0), "{at}");
+
+                    // The search and the rows under it.
+                    let search = win.find("conn-settings-search").bounds();
+                    let wide = pages.size.width - px(8.0);
+                    let want_search =
+                        Bounds::new(pages.origin + point(px(4.0), px(4.0)), size(wide, px(28.0)));
+                    assert!(close(search, want_search), "{at}: {search:?}");
+                    let row = |n: usize| {
+                        Bounds::new(
+                            point(search.left(), search.bottom() + px(8.0 + 30.0 * n as f32)),
+                            size(wide, px(28.0)),
+                        )
+                    };
+                    let chosen = ALL_PAGES
+                        .iter()
+                        .position(|p| *p == SettingsPage::Connections)
+                        .expect("listed");
+                    let fill_of = |win: &gpui_kit::Window, n: usize| {
+                        painted(win)
+                            .into_iter()
+                            .find(|(b, quad)| {
+                                close(*b, row(n)) && quad.corner_radii == corners(10.0)
+                            })
+                            .map(|(_, quad)| quad.background)
+                    };
+                    for n in 0..ALL_PAGES.len() {
+                        // A row reacts in half of the gap on either side of it.
+                        let hit = win.find(("conn-settings-nav", n)).bounds();
+                        assert!(close(hit, grown(row(n))), "{at}: row {n} {hit:?}");
+                    }
+                    if vh > 300.0 {
+                        win.hover(("conn-settings-nav", 1_usize), cx);
+                        let selected = chrome::selected_fill(&tokens);
+                        assert_eq!(fill_of(win, chosen), Some(selected.into()), "{at}");
+                        let hovered = chrome::hover_fill(&tokens);
+                        assert_eq!(fill_of(win, 1), Some(hovered.into()), "{at}");
+                        assert_eq!(fill_of(win, 2), None, "{at}");
+                    }
+
+                    // Every group on the page.
+                    let groups: Vec<_> = painted(win)
+                        .into_iter()
+                        .filter(|(_, quad)| quad.background == chrome::bar_fill(&tokens).into())
+                        .filter(|(b, _)| b.left() == page.left() + px(28.0))
+                        .collect();
+                    assert!(!groups.is_empty(), "{at}: no groups");
+                    for (bounds, quad) in groups {
+                        assert_eq!(quad.corner_radii, corners(12.0), "{at}: {bounds:?}");
+                        let column = page.size.width.min(px(720.0)) - px(56.0);
+                        assert!((bounds.size.width - column).abs() < px(0.6), "{at}");
+                    }
+
+                    // Each card scrolls by itself, and the search stays.
+                    let last_row = ("conn-settings-nav", ALL_PAGES.len() - 1);
+                    let first_top = win.find(("conn-settings-nav", 0_usize)).bounds().top();
+                    let far = ScrollDelta::Pixels(point(px(0.0), px(-90000.0)));
+                    win.scroll("conn-settings-content", far, cx);
+                    win.render_frame(cx);
+                    assert_eq!(
+                        win.find(("conn-settings-nav", 0_usize)).bounds().top(),
+                        first_top,
+                        "{at}: the pages stay"
+                    );
+                    let save = win.find("conn-settings-operator-save").bounds();
+                    // Below the app's smallest window a control may be wider than its row.
+                    if vw >= 760.0 {
+                        let inside = save.top() > page.top()
+                            && save.bottom() <= page.bottom() - px(32.0)
+                            && save.left() > page.left()
+                            && save.right() <= page.right() - px(28.0);
+                        assert!(inside, "{at}: the last action {save:?} in {page:?}");
+                    }
+                    win.scroll("conn-settings-pages", far, cx);
+                    win.render_frame(cx);
+                    assert_eq!(
+                        win.find("conn-settings-operator-save").bounds(),
+                        save,
+                        "{at}: the page stays"
+                    );
+                    let last = win.find(last_row).bounds();
+                    assert!(last.bottom() <= pages.bottom(), "{at}: {last:?}");
+                    assert_eq!(win.find("conn-settings-search").bounds(), search, "{at}");
+                    let near = ScrollDelta::Pixels(point(px(0.0), px(90000.0)));
+                    win.scroll("conn-settings-pages", near, cx);
+                    win.scroll("conn-settings-content", near, cx);
+
+                    // Nothing matches, then the clear button brings the page back.
+                    assert!(win.try_find("conn-settings-search-clear").is_none(), "{at}");
+                    win.click("conn-settings-search", cx);
+                    win.input("zzzz", cx);
+                    win.render_frame(cx);
+                    assert!(
+                        win.try_find("conn-settings-operator-save").is_none(),
+                        "{at}"
+                    );
+                    assert_eq!(fill_of(win, chosen), None, "{at}: none is chosen");
+                    let tab = win.find(("conn-settings-nav", chosen));
+                    assert_eq!(tab.selected(), Some(false), "{at}");
+                    win.click("conn-settings-search-clear", cx);
+                    win.render_frame(cx);
+                    assert!(win.try_find("conn-settings-search-clear").is_none(), "{at}");
+                    let tab = win.find(("conn-settings-nav", chosen));
+                    assert_eq!(tab.selected(), Some(true), "{at}");
+                    win.input("q", cx);
+                    win.render_frame(cx);
+                    assert!(
+                        win.try_find("conn-settings-search-clear").is_some(),
+                        "{at}: the search keeps the keyboard"
+                    );
+                    win.click("conn-settings-search-clear", cx);
+                    win.scroll("conn-settings-content", far, cx);
+                    win.render_frame(cx);
+                    assert_eq!(
+                        win.find("conn-settings-operator-save").bounds(),
+                        save,
+                        "{at}"
+                    );
+                    win.scroll("conn-settings-content", near, cx);
+                })
+                .expect("the window is open");
+            }
+        }
+
+        // Results of many pages at once have no duplicate IDs either, and a page's row leaves
+        // them. The first and last theme's fill follows the group's corners.
+        cx.simulate_window_resize(window, size(px(1200.0), px(840.0)));
+        cx.update_window(window, |_, win, cx| {
+            for needle in ["o", "s", "t", "status", "connection", "theme", "window"] {
+                win.click("conn-settings-search", cx);
+                win.input(needle, cx);
+                win.render_frame(cx);
+                win.click("conn-settings-search-clear", cx);
+            }
+            win.click("conn-settings-search", cx);
+            win.input("theme", cx);
+            let themes = conn_theme::builtin_themes();
+            let first = format!("conn-theme-row-{}", themes[0].id);
+            win.hover(gpui_kit::SharedString::from(first.clone()), cx);
+            let row = win.find(gpui_kit::SharedString::from(first)).bounds();
+            let (_, fill) = painted(win)
+                .into_iter()
+                .find(|(b, _)| close(*b, row))
+                .expect("a hovered theme has a fill");
+            let radius = px(11.0).scale(win.scale_factor());
+            assert_eq!(fill.corner_radii.top_left, radius);
+            assert_eq!(fill.corner_radii.top_right, radius);
+            assert_eq!(fill.corner_radii.bottom_left.as_f32(), 0.0);
+
+            win.click(("conn-settings-nav", 0_usize), cx);
+            win.render_frame(cx);
+            assert!(win.try_find("conn-settings-search-clear").is_none());
+            assert!(
+                win.try_find("conn-settings-auto-reload-when-idle")
+                    .is_some()
+            );
+        })
+        .expect("the window is open");
     }
 
     #[gpui_kit::test]
@@ -2583,5 +2897,28 @@ mod tests {
         cx.update(|cx| modal.update(cx, |m, cx| m.set_auto_reload_when_idle(true, cx)));
         assert!(cx.read(|cx| modal.read(cx).auto_reload_when_idle()));
         assert_eq!(events.borrow().len(), 2);
+
+        // One press is one choice. A filter, its clear button and another page tell nothing and
+        // keep it.
+        let switch = "conn-settings-auto-reload-when-idle";
+        cx.update_window(window, |_, w, cx| {
+            w.click(switch, cx);
+            assert_eq!(w.find(switch).checked(), Some(false));
+            w.click("conn-settings-search", cx);
+            w.input("zzzz", cx);
+            w.render_frame(cx);
+            assert!(w.try_find(switch).is_none(), "filtered out");
+            w.click("conn-settings-search-clear", cx);
+            assert_eq!(w.find(switch).checked(), Some(false));
+            w.click(("conn-settings-nav", 8_usize), cx);
+            assert!(w.try_find(switch).is_none(), "another page");
+            w.click(("conn-settings-nav", 0_usize), cx);
+            assert_eq!(w.find(switch).checked(), Some(false));
+        })
+        .expect("window");
+        assert_eq!(
+            events.borrow()[2..],
+            [SettingsEvent::AutoReloadWhenIdle(false)]
+        );
     }
 }

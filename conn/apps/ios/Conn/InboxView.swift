@@ -72,9 +72,16 @@ struct InboxView: View {
                     groupHeading("Pinned", count: pinned.count, first: true)
                     ForEach(pinned) { row in threadGroup(row) }
                 }
-                if !unpinned.isEmpty {
-                    groupHeading("Active", count: unpinned.count, first: pinned.isEmpty)
-                    ForEach(unpinned) { row in threadGroup(row) }
+                // Between them, the unpinned threads that own Orbit tasks.
+                let tasks = unpinned.filter { !$0.thread.orbitTasks.isEmpty }
+                let others = unpinned.filter { $0.thread.orbitTasks.isEmpty }
+                if !tasks.isEmpty {
+                    groupHeading("Tasks", count: tasks.count, first: pinned.isEmpty)
+                    ForEach(tasks) { row in threadGroup(row) }
+                }
+                if !others.isEmpty {
+                    groupHeading("Active", count: others.count, first: pinned.isEmpty && tasks.isEmpty)
+                    ForEach(others) { row in threadGroup(row) }
                 }
                 if !settled.isEmpty || missing > 0 {
                     Button {
@@ -946,6 +953,8 @@ struct InboxBranchFixture: View {
             agent("b2", "List threads idle for a day", .waiting, nested: 1),
         ]),
         thread("thread3", "Upstream Features and AI CLI Upgrades", .working, []),
+        thread("thread4", "Deliver the sidebar's task section", .working, []),
+        thread("thread5", "Approve the release", .question, []),
     ]
 }
 #endif

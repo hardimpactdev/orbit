@@ -41,7 +41,7 @@ pub fn tool_manager_list(ctx: &Context, params: &Value) -> Result<Value, String>
 }
 
 use crate::executor::roles;
-use orbit_agent::lane::HubKey;
+use orbit_agent::{Uplink, bus::HubOrigin, lane::HubKey};
 use orbit_agent_tools::agent_install::{self, Health, runtime};
 
 /// What every heartbeat and node state report carries about the agent itself; read once at start.
@@ -58,6 +58,8 @@ pub struct Facts {
     direct: DirectReady,
     /// The Hub's public key this node pinned. An order may pin it while the agent runs, so every report reads it anew.
     hub_key: HubKey,
+    /// The Hub's HTTP origin this node keeps, as an order may bring one too.
+    hub_origin: HubOrigin,
 }
 
 impl Facts {
@@ -68,6 +70,7 @@ impl Facts {
         seal_key: String,
         direct: DirectReady,
         hub_key: HubKey,
+        hub_origin: HubOrigin,
     ) -> Self {
         let exe = Path::new(&settings.agent.path);
         let root = PathBuf::from(settings.agent_folder());
@@ -80,6 +83,7 @@ impl Facts {
             seal_key,
             direct,
             hub_key,
+            hub_origin,
         }
     }
 
@@ -98,6 +102,7 @@ impl Facts {
             seal_key: self.seal_key.clone(),
             ai_router_direct_ready: settled && self.direct.get(),
             hub_public_key: self.hub_key.text(),
+            hub_url: self.hub_origin.get(),
         }
     }
 
@@ -142,13 +147,26 @@ fn install_record(state: &Path) -> Option<InstallRecord> {
     serde_json::from_slice(&std::fs::read(agent_install::record_path(state)).ok()?).ok()
 }
 
-/// Publishes periodic heartbeats and reports a startup swap as soon as it finishes.
-/// Writes the swap's health file only after the presence bucket stores the heartbeat.
-pub async fn run(js: async_nats::jetstream::Context, subject: String, facts: Facts) {
-    run_with(facts, |payload| {
-        orbit_proto::kv::put(&js, subject.clone(), payload)
-    })
-    .await;
+/// Publishes periodic heartbeats over NATS and reports a startup swap as soon as it finishes, for as long as `uplink` goes there.
+/// Writes the swap's health file only after the presence bucket stores the heartbeat. Once the agent is on the message bus a
+/// heartbeat proves nothing, also one that was on its way: only the state reports count there.
+pub async fn run(
+    js: async_nats::jetstream::Context,
+    subject: String,
+    facts: Facts,
+    uplink: Uplink,
+) {
+    let heartbeats = run_with(facts, |payload| async {
+        orbit_proto::kv::put(&js, subject.clone(), payload).await?;
+        if uplink.is_bus() {
+            return Err("the agent left NATS meanwhile".into());
+        }
+        Ok(())
+    });
+    tokio::select! {
+        () = heartbeats => {}
+        () = uplink.left_nats() => {}
+    }
 }
 
 async fn run_with<F: Future<Output = Result<(), String>>>(
@@ -223,6 +241,7 @@ mod tests {
             seal_key: "seal-pub".into(),
             direct: DirectReady::new(std::sync::Arc::default()),
             hub_key: HubKey::default(),
+            hub_origin: HubOrigin::default(),
         };
         (facts, record)
     }
@@ -298,6 +317,13 @@ mod tests {
         facts.hub_key.pin(&key, |_| Ok(())).unwrap();
         assert_eq!(facts.agent_state().hub_public_key.as_ref(), Some(&key));
         assert_eq!(facts.heartbeat().hub_public_key, Some(key));
+
+        // The origin is in the state report alone.
+        assert_eq!(facts.agent_state().hub_url, None);
+        let order = serde_json::json!({"hub_url": "https://Hub.example.com:8443/"});
+        facts.hub_origin.keep_ordered(&order, |_| Ok(())).unwrap();
+        let kept = facts.agent_state().hub_url;
+        assert_eq!(kept.as_deref(), Some("https://hub.example.com:8443"));
     }
 
     #[test]

@@ -26,13 +26,46 @@ use gpui_kit::prelude::FluentBuilder as _;
 
 use super::{
     ConnMacApp, FocusBrowserAddress, NewRightPanelSurface, NewThread, RENDERS, SeamDrag,
-    ToggleRightPanel, ToggleSidebar, ToggleTerminal, clamp_terminal_drawer_height, regions,
+    ToggleRightPanel, ToggleSidebar, ToggleTerminal, regions,
 };
 
 /// How far one arrow key press moves a focused gap.
 const GAP_KEY_STEP_PX: f32 = 8.0;
 /// The line in a gap that has the keyboard focus.
 const GAP_FOCUS_LINE_PX: f32 = 2.0;
+
+/// Notes every pointer press, release, move and scroll in the window it is in, for the idle
+/// auto-reload clock. Keys are noted where the app gets them, for every window at once
+/// (`ConnMacApp::new`).
+pub(crate) fn input_activity_probe() -> impl gpui_kit::IntoElement {
+    gpui_kit::canvas(
+        |_, _, _| {},
+        |_, (), window, _| {
+            window.on_mouse_event(|_: &gpui_kit::MouseDownEvent, phase, _, _| {
+                if phase == gpui_kit::DispatchPhase::Capture {
+                    conn_ui::activity::note_user_input();
+                }
+            });
+            window.on_mouse_event(|_: &gpui_kit::MouseUpEvent, phase, _, _| {
+                if phase == gpui_kit::DispatchPhase::Capture {
+                    conn_ui::activity::note_user_input();
+                }
+            });
+            window.on_mouse_event(|_: &gpui_kit::MouseMoveEvent, phase, _, _| {
+                if phase == gpui_kit::DispatchPhase::Capture {
+                    conn_ui::activity::note_user_input();
+                }
+            });
+            window.on_mouse_event(|_: &gpui_kit::ScrollEvent, phase, _, _| {
+                if phase == gpui_kit::DispatchPhase::Capture {
+                    conn_ui::activity::note_user_input();
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
+}
 
 impl ConnMacApp {
     /// The resize handle over the gap beside the sidebar or the right panel: it takes the gap and
@@ -101,7 +134,7 @@ impl ConnMacApp {
                     _ => return,
                 };
                 cx.stop_propagation();
-                app.move_seam_by(right_panel, by, viewport);
+                app.move_seam_by(right_panel, by, viewport, cx);
                 app.save_thread_panels(cx);
                 cx.notify();
             }))
@@ -177,22 +210,16 @@ impl ConnMacApp {
     pub(super) fn render_chat_column(
         &self,
         (viewport_w, viewport_h): (f32, f32),
+        drawer_height: f32,
         scale_factor: f32,
         cx: &mut Context<'_, Self>,
     ) -> impl IntoElement {
         let header = regions::header_region(&self.regions.header, self.geometry.header_height_px);
 
-        let beside = Beside {
-            left: self.sidebar_beside_chat(viewport_w),
-            right: self.right_panel_beside_chat(viewport_w),
-        };
+        let beside = self.beside_chat(viewport_w);
 
         // Conn hosts the terminal as a bottom sheet in the chat card (`ThreadTerminalDrawer`).
-        // The right panel's Terminal tab shows the same view, so the drawer yields to it.
-        let drawer_visible = self.terminal_drawer_open
-            && !(self.layout.right_panel_open
-                && self.layout.right_panel_tab == RightPanelTab::Terminal);
-        let chat = if drawer_visible {
+        let chat = if self.terminal_drawer_visible() {
             let terminal = self.right_panel.read(cx).terminal_entity();
             // A thread shown again with its drawer open starts the shell here, as the tab does.
             terminal.update(cx, |terminal, cx| terminal.ensure_started(cx));
@@ -208,7 +235,7 @@ impl ConnMacApp {
                 )
                 .child(super::terminal_drawer::render_terminal_drawer(
                     &terminal,
-                    clamp_terminal_drawer_height(self.terminal_drawer_height, viewport_h),
+                    drawer_height,
                     &self.tokens,
                     cx,
                 ))
@@ -337,10 +364,11 @@ impl ConnMacApp {
     pub(super) fn render_right_panel_column(
         &self,
         viewport_w: f32,
+        window: &Window,
         cx: &mut Context<'_, Self>,
     ) -> impl IntoElement {
         use crate::panels::header::{
-            PanelHeaderCallbacks, PanelHeaderProps, PanelRouteSwitcher, render_panel_header,
+            PanelHeaderCallbacks, PanelHeaderProps, PanelRouteSwitcher, render_panel_header_with,
         };
         use std::rc::Rc;
         let app = cx.entity();
@@ -352,6 +380,7 @@ impl ConnMacApp {
                 .displayed_surface(self.right_panel_surface(), &open_tabs, cx);
         let browser_titles = self.browser_tab_titles(cx);
         let terminal_machine = self.right_panel.read(cx).terminal_machine(cx);
+        let tab_bar = self.right_panel.read(cx).tab_bar.clone();
         let active_route_addon = self.route_addon_for_surface(&active_surface);
         let active_route_default = active_route_addon
             .as_ref()
@@ -410,15 +439,19 @@ impl ConnMacApp {
             }
         });
         let owns_window_leading_edge = self.right_panel_maximized && !self.layout.sidebar_open;
-        let header = render_panel_header(
+        let windows = self.header_windows(cx);
+        let header = render_panel_header_with(
             PanelHeaderProps {
                 open_tabs: &open_tabs,
                 browser_titles: &browser_titles,
                 active_tab: self.right_panel_tabs.id_of(&active_surface),
+                tab_bar: &tab_bar,
+                room: Some((self.right_panel_drawn_width(viewport_w), window)),
                 maximized: self.right_panel_maximized,
                 owns_window_leading_edge,
                 panel_open: self.layout.right_panel_open,
                 add_menu_open: self.right_panel_add_menu_open,
+                add_menu_place: &self.right_panel_add_menu_place,
                 available_tabs: &available_tabs,
                 addons: &self.panel_addons,
                 has_project: self.shown_thread_has_project(),
@@ -467,6 +500,10 @@ impl ConnMacApp {
                         });
                     })
                 },
+                on_dismiss_add_menu: {
+                    let app = app.clone();
+                    Rc::new(move |_, cx| app.update(cx, |this, cx| this.dismiss_add_menu(cx)))
+                },
                 on_add_tab: {
                     let app = app.clone();
                     Rc::new(move |tab, _, cx| {
@@ -482,10 +519,7 @@ impl ConnMacApp {
                 on_toggle_panel: {
                     let app = app.clone();
                     Rc::new(move |_, cx| {
-                        app.update(cx, |this, cx| {
-                            this.right_panel_add_menu_open = false;
-                            this.toggle_right_panel(cx);
-                        });
+                        app.update(cx, |this, cx| this.toggle_right_panel(cx));
                     })
                 },
                 on_open_sidebar: Rc::new(move |_, cx| {
@@ -501,6 +535,7 @@ impl ConnMacApp {
                     })
                 },
             },
+            Some(windows),
         );
 
         let narrow = is_narrow(viewport_w);
@@ -601,12 +636,7 @@ impl ConnMacApp {
                     settled: drag.settled.clone(),
                 },
             };
-            (
-                drag.id.clone(),
-                drag.from,
-                drag.target.as_ref().map(|t| t.section),
-                projection,
-            )
+            (drag, drag.target.as_ref().map(|t| t.section), projection)
         });
         let draft_rows = self.sidebar_draft_rows(cx);
         let draft_environment_id = self.environment_id();
@@ -686,14 +716,21 @@ impl ConnMacApp {
                         .pending_drop
                         .as_ref()
                         .map(|p| (&p.drop, &p.thread)),
-                    drag: drag_view.as_ref().map(|(held, from, target, projection)| {
+                    drag: drag_view.as_ref().map(|(drag, target, projection)| {
+                        let (tasks, active) = if drag.owns_tasks {
+                            (&projection.active, &drag.resting)
+                        } else {
+                            (&drag.resting, &projection.active)
+                        };
                         crate::sidebar::thread_list::DragMarks {
-                            held,
-                            from: *from,
+                            held: &drag.id,
+                            from: drag.from,
                             target: *target,
                             pinned: &projection.pinned,
-                            active: &projection.active,
+                            tasks,
+                            active,
                             settled: &projection.settled,
+                            owns_tasks: drag.owns_tasks,
                         }
                     }),
                     sweep: self.sidebar.sweep.as_ref().map(|sweep| {
@@ -773,7 +810,6 @@ impl Render for ConnMacApp {
             .track_focus(&self.focus_handle)
             .capture_key_down(
                 cx.listener(|app, event: &gpui_kit::KeyDownEvent, window, cx| {
-                    conn_ui::activity::note_user_input();
                     if std::mem::take(&mut app.keystroke_consumed) {
                         return;
                     }
@@ -836,10 +872,6 @@ impl Render for ConnMacApp {
                     // A click outside open header popovers closes them (their triggers and items
                     // stop propagation).
                     let mut changed = false;
-                    if app.right_panel_add_menu_open {
-                        app.right_panel_add_menu_open = false;
-                        changed = true;
-                    }
                     if app.panel_route_menu_open {
                         app.panel_route_menu_open = false;
                         changed = true;
@@ -902,7 +934,7 @@ impl Render for ConnMacApp {
             .size_full()
             .overflow_hidden()
             .bg(hsla(outer_shell_fill(&self.tokens)))
-            .font_family(".SystemUIFont")
+            .font_family(crate::shell::UI_FONT)
             .text_size(px(self.geometry.ui_font_size_px))
             .line_height(px(self.geometry.ui_line_height_px))
             .text_color(hsla(self.tokens.foreground));
@@ -935,15 +967,21 @@ impl Render for ConnMacApp {
 
         if !maximized {
             // The thread is laid out for the width it is drawn at, before it renders this frame.
-            let chat_width = ChatWidth::of(self.chat_column_width(viewport_w));
+            let chat_width = self.chat_column_width(viewport_w);
+            let (left, right) = self.beside_chat(viewport_w).margins_px(&self.geometry);
+            let card_width = chat_width - left - right;
+            self.chat
+                .update(cx, |chat, cx| chat.set_width(chat_width, card_width, cx));
             let under_side_cards =
                 narrow && (self.layout.sidebar_open || self.layout.right_panel_open);
+            let (chat_height, drawer_height) = self.chat_and_drawer_heights(viewport_h, cx);
             self.chat.update(cx, |chat, cx| {
-                chat.set_width(chat_width, cx);
+                chat.set_height(chat_height, cx);
                 chat.set_under_side_cards(under_side_cards, cx);
             });
             root = root.child(self.render_chat_column(
                 (viewport_w, viewport_h),
+                drawer_height,
                 window.scale_factor(),
                 cx,
             ));
@@ -953,7 +991,15 @@ impl Render for ConnMacApp {
         let mut covered_chat = Vec::new();
         let mut covered_panel = Vec::new();
         if self.layout.right_panel_open {
-            let column = self.render_right_panel_column(viewport_w, cx);
+            // An agent's conversation in the panel is laid out for the panel's width.
+            if let Some(agent) = &self.task_agent {
+                let width = self.right_panel_drawn_width(viewport_w);
+                // It is read only and shows no request, which alone goes by the card's own width.
+                agent
+                    .chat
+                    .update(cx, |chat, cx| chat.set_width(width, width, cx));
+            }
+            let column = self.render_right_panel_column(viewport_w, window, cx);
             root = if narrow && !maximized {
                 let bounds = narrow_panel_bounds(viewport, &self.geometry);
                 covered_chat.push(bounds);
@@ -987,35 +1033,9 @@ impl Render for ConnMacApp {
 
         // Every pointer press, release, move and scroll anywhere in the window is user activity
         // (the idle auto-reload clock, `conn_ui::activity`); the listeners only stamp the clock.
-        root = root.child(
-            gpui_kit::canvas(
-                |_, _, _| {},
-                |_, (), window, _| {
-                    window.on_mouse_event(|_: &gpui_kit::MouseDownEvent, phase, _, _| {
-                        if phase == gpui_kit::DispatchPhase::Capture {
-                            conn_ui::activity::note_user_input();
-                        }
-                    });
-                    window.on_mouse_event(|_: &gpui_kit::MouseUpEvent, phase, _, _| {
-                        if phase == gpui_kit::DispatchPhase::Capture {
-                            conn_ui::activity::note_user_input();
-                        }
-                    });
-                    window.on_mouse_event(|_: &gpui_kit::MouseMoveEvent, phase, _, _| {
-                        if phase == gpui_kit::DispatchPhase::Capture {
-                            conn_ui::activity::note_user_input();
-                        }
-                    });
-                    window.on_mouse_event(|_: &gpui_kit::ScrollEvent, phase, _, _| {
-                        if phase == gpui_kit::DispatchPhase::Capture {
-                            conn_ui::activity::note_user_input();
-                        }
-                    });
-                },
-            )
-            .absolute()
-            .size_full(),
-        );
+        root = root.child(input_activity_probe());
+        root = root.children(self.render_panel_tab_menu_closer(cx));
+        root = root.children(self.render_add_menu_closer(cx));
 
         // A row held or swept (`SidebarPointerSensor`): window-level capture listeners follow the
         // pointer over any surface, end the gesture on release, and `Escape` cancels it.
@@ -1083,6 +1103,7 @@ impl Render for ConnMacApp {
                                             f32::from(event.position.x),
                                             f32::from(event.position.y),
                                             (viewport_w, viewport_h),
+                                            cx,
                                         );
                                     } else {
                                         app.seam_drag = None;
@@ -1133,6 +1154,7 @@ impl Render for ConnMacApp {
                 .into_any_element(),
             );
         }
+        overlays.extend(self.render_panel_tab_menu(cx));
         if let Some(viewer) = &self.image_viewer {
             overlays.push(crate::chat::image_viewer::render_overlay(viewer).into_any_element());
         }

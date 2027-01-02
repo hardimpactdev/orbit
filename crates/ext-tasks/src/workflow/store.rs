@@ -1,10 +1,13 @@
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use orbit_extension::{AcceptedTaskTurn, HostResult, Refusal};
 use orbit_proto::{
     conn::{LineDiff, Usage},
     instance_check::{Commit, MergeRound},
+    rpc::DeliveryEvidence,
 };
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::json;
+use uuid::Uuid;
 
 use super::{Agent, AgentState, Role, Step, Workflow};
 use crate::{
@@ -34,17 +37,29 @@ pub(super) async fn active_workflows() -> HostResult<Vec<i64>> {
     .collect()
 }
 
+fn strip_interactive_managed_draft(workflow: &mut Workflow) {
+    if workflow.interactive.is_some() {
+        workflow.review.delivery = None;
+        workflow.review.draft = None;
+        workflow.review.restore = None;
+    }
+}
+
 pub(super) async fn workflow(task: i64) -> HostResult<Option<Workflow>> {
-    let workflow = sql("SELECT state FROM task_workflows WHERE task_id = ?1")?
-        .bind(task)
-        .scalar::<String>()
-        .await
-        .map_err(crate::database_error)?
-        .map(|text| Workflow::decode(&text).map_err(invalid_record))
-        .transpose()?;
-    let Some(mut workflow) = workflow else {
+    let Some(row) = sql("SELECT w.state
+         FROM task_workflows w
+         JOIN tasks t ON t.id = w.task_id
+         WHERE w.task_id = ?1")?
+    .bind(task)
+    .select_one()
+    .await
+    .map_err(crate::database_error)?
+    else {
         return Ok(None);
     };
+    let text: String = row.try_get(0).map_err(crate::database_error)?;
+    let mut workflow = Workflow::decode(&text).map_err(invalid_record)?;
+    strip_interactive_managed_draft(&mut workflow);
     // Rarely needed, and every step of the workflow holds this future.
     Box::pin(recover_history(task, &mut workflow)).await?;
     Ok(Some(workflow))
@@ -122,9 +137,10 @@ async fn recover_history(task: i64, workflow: &mut Workflow) -> HostResult<()> {
 /// `task:show`. The workflow itself still refuses it through [`workflow`].
 pub(super) async fn workflows(tasks: &[i64]) -> HostResult<Vec<(i64, Workflow)>> {
     let ids = serde_json::to_string(tasks).map_err(invalid_record)?;
-    let rows = sql(
-        "SELECT task_id, state FROM task_workflows WHERE task_id IN (SELECT value FROM json_each(?1))",
-    )?
+    let rows = sql("SELECT w.task_id, w.state
+         FROM task_workflows w
+         JOIN tasks t ON t.id = w.task_id
+         WHERE w.task_id IN (SELECT value FROM json_each(?1))")?
     .bind(ids)
     .select()
     .await
@@ -134,7 +150,10 @@ pub(super) async fn workflows(tasks: &[i64]) -> HostResult<Vec<(i64, Workflow)>>
         let task: i64 = row.try_get(0).map_err(crate::database_error)?;
         let state: String = row.try_get(1).map_err(crate::database_error)?;
         match Workflow::decode(&state) {
-            Ok(workflow) => workflows.push((task, workflow)),
+            Ok(mut workflow) => {
+                strip_interactive_managed_draft(&mut workflow);
+                workflows.push((task, workflow));
+            }
             Err(error) => {
                 tracing::warn!(task_id = task, %error, "Skipping an unreadable task workflow state");
             }
@@ -158,15 +177,39 @@ pub(super) async fn running_operations(
         .collect()
 }
 
+/// Saves `workflow`. A manual task that pauses at gates is saved as [`super::ManualStep`] describes.
 pub(super) async fn save(task: i64, workflow: &Workflow) -> HostResult<()> {
+    let mut state = serde_json::to_value(workflow).map_err(invalid_record)?;
+    if workflow.interactive.is_none()
+        && let Some(implementer) = manual_implementer(task).await?
+    {
+        state["manual"] = json!({
+            "step": state["step"].take(),
+            "publish_operation": state["publish_operation"].take(),
+        });
+        state["step"] = json!({"InteractiveIdle": {"agent_id": implementer}});
+        state["interactive"] = json!({"turns": 0});
+    }
     sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)
          ON CONFLICT (task_id) DO UPDATE SET state = excluded.state")?
     .bind(task)
-    .bind(serde_json::to_string(workflow).map_err(invalid_record)?)
+    .bind(state.to_string())
     .statement()
     .await
     .map_err(crate::database_error)?;
     Ok(())
+}
+
+/// The implementer of `task` when it is manual.
+async fn manual_implementer(task: i64) -> HostResult<Option<i64>> {
+    sql(
+        "SELECT a.id FROM tasks t JOIN task_agents a ON a.task_id = t.id AND a.role = 'implementer'
+         WHERE t.id = ?1 AND t.task_mode = 'manual' ORDER BY a.id DESC LIMIT 1",
+    )?
+    .bind(task)
+    .scalar::<i64>()
+    .await
+    .map_err(crate::database_error)
 }
 
 pub(super) async fn agent_for(task: i64, role: Role) -> HostResult<i64> {
@@ -224,12 +267,14 @@ pub(crate) async fn agents(task: i64, work: Option<i64>) -> HostResult<Vec<Agent
 
 /// Stores the metrics Conn reported for exactly `agent`'s conversation `conversation` on `environment`, on the agent's
 /// row and on that conversation's own record. A reply about a conversation the agent no longer holds is stale, from an
-/// earlier attempt, and changes neither.
+/// earlier attempt, and changes neither. A reply asked for (`asked_at`) before the stored one was is late and changes
+/// neither. Called inside a transaction.
 pub(crate) async fn save_metrics(
     agent: i64,
     (environment, conversation): (&str, &str),
     usage: Option<&Usage>,
     diff: Option<&LineDiff>,
+    asked_at: DateTime<Utc>,
 ) -> HostResult<()> {
     let usage = usage.map(encode).transpose()?;
     let diff = diff.map(encode).transpose()?;
@@ -239,17 +284,22 @@ pub(crate) async fn save_metrics(
         conversation,
         usage.as_deref(),
         diff.as_deref(),
+        asked_at,
     )
     .await?;
     sql(
         "UPDATE task_agents SET usage = coalesce(?4, usage), line_diff = coalesce(?5, line_diff)
-         WHERE id = ?1 AND environment_id = ?2 AND conversation_id = ?3",
+         WHERE id = ?1 AND environment_id = ?2 AND conversation_id = ?3
+           AND NOT EXISTS (SELECT 1 FROM task_agent_conversations
+                           WHERE agent_id = ?1 AND environment_id = ?2 AND conversation_id = ?3
+                             AND metrics_updated_at > ?6)",
     )?
     .bind(agent)
     .bind(environment)
     .bind(conversation)
     .bind(usage)
     .bind(diff)
+    .bind(ts(asked_at))
     .statement()
     .await
     .map_err(crate::database_error)?;
@@ -413,15 +463,51 @@ pub(super) async fn delivery(
     handoff: i64,
     commit: &Commit,
 ) -> HostResult<Option<Delivery>> {
-    Ok(sql("SELECT receipt FROM task_handoffs
+    Ok(named_delivery(task, handoff, commit)
+        .await?
+        .map(|(_, delivery)| delivery))
+}
+
+/// [`delivery`] with the handoff ID its receipt is named after.
+pub(super) async fn named_delivery(
+    task: i64,
+    handoff: i64,
+    commit: &Commit,
+) -> HostResult<Option<(String, Delivery)>> {
+    let row = sql("SELECT run_id, receipt FROM task_handoffs
          WHERE id = ?1 AND task_id = ?2 AND kind = 'delivery' AND commit_sha = ?3")?
     .bind(handoff)
     .bind(task)
     .bind(commit.as_str())
-    .scalar::<String>()
+    .select_one()
     .await
-    .map_err(crate::database_error)?
-    .and_then(|text| serde_json::from_str(&text).ok()))
+    .map_err(crate::database_error)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let id: String = row.try_get(0).map_err(crate::database_error)?;
+    let text: String = row.try_get(1).map_err(crate::database_error)?;
+    Ok(serde_json::from_str(&text)
+        .ok()
+        .map(|delivery| (id, delivery)))
+}
+
+/// The files a review of `commit` may read: those of the delivery whose check the review follows. `None` when it has none.
+pub(super) async fn review_evidence(
+    task: i64,
+    commit: &Commit,
+) -> HostResult<Option<DeliveryEvidence>> {
+    let Some(check) = crate::task_checks::observation(task, task, commit).await? else {
+        return Ok(None);
+    };
+    Ok(named_delivery(task, check.handoff, commit)
+        .await?
+        .and_then(|(id, delivery)| {
+            Some(DeliveryEvidence {
+                delivery: Uuid::parse_str(&id).ok()?,
+                digest: delivery.attachments_digest()?,
+            })
+        }))
 }
 
 /// The assumptions of exactly delivery `handoff` of `commit`, as lines to show. None when that delivery recorded none.
@@ -620,7 +706,7 @@ pub(crate) fn invalid_record(error: impl std::fmt::Display) -> Refusal {
     crate::database_error(laravel::Error::msg(error.to_string()))
 }
 
-fn missing_review() -> Refusal {
+pub(super) fn missing_review() -> Refusal {
     invalid_record("missing review receipt for the checked commit")
 }
 

@@ -16,6 +16,7 @@ mod destroy;
 mod dump;
 pub mod import;
 mod init;
+pub mod measure;
 mod mysql;
 mod privilege;
 #[cfg(test)]
@@ -169,7 +170,7 @@ fn salt() -> Result<[u8; 16], String> {
 ///
 /// A server that runs and answers is recorded active on the node ([`database::update_active`]). A first create that
 /// fails is not, so the database role never starts its container. The Hub rebinds an active server with this
-/// action too; when that fails the server stays active on the node, as it does in the Hub's record, so it stays
+/// action too. When that fails the server stays active on the node, as it does in the Hub's record, so it stays
 /// watched and reachable.
 pub fn server_create(
     settings: &Settings<'_>,
@@ -177,11 +178,39 @@ pub fn server_create(
     bridge_gateway: impl FnOnce() -> Result<Option<Ipv4Addr>, String>,
     set_lan: impl Fn(&str, Option<LanListener>) -> Result<Option<Ipv4Addr>, String>,
 ) -> Result<Value, String> {
+    run_and_record(settings, params, None, bridge_gateway, set_lan)
+}
+
+/// A person restarts a server. As [`server_create`] on its volume, in a new container with the command that servers have now, however well
+/// the one from before fits. That one comes back when the new one does not answer.
+pub fn server_restart(
+    settings: &Settings<'_>,
+    params: &Value,
+    bridge_gateway: impl FnOnce() -> Result<Option<Ipv4Addr>, String>,
+    set_lan: impl Fn(&str, Option<LanListener>) -> Result<Option<Ipv4Addr>, String>,
+) -> Result<Value, String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let restart = now.map_or(0, |now| now.as_nanos()).to_string();
+    let mut out = run_and_record(settings, params, Some(restart), bridge_gateway, set_lan)?;
+    if out["changed"] != true {
+        return Err("database.server_not_restarted: the container is the one from before".into());
+    }
+    out["restarted"] = json!(true);
+    Ok(out)
+}
+
+fn run_and_record(
+    settings: &Settings<'_>,
+    params: &Value,
+    restart: Option<String>,
+    bridge_gateway: impl FnOnce() -> Result<Option<Ipv4Addr>, String>,
+    set_lan: impl Fn(&str, Option<LanListener>) -> Result<Option<Ipv4Addr>, String>,
+) -> Result<Value, String> {
     let Some(slug) = params["slug"].as_str().filter(|s| valid_slug(s)) else {
-        return create_server(settings, params, bridge_gateway, &set_lan);
+        return create_server(settings, params, restart, bridge_gateway, &set_lan);
     };
     let path = database::active_servers_file(settings.state);
-    let out = create_server(settings, params, bridge_gateway, &set_lan);
+    let out = create_server(settings, params, restart, bridge_gateway, &set_lan);
     let record_live = out
         .as_ref()
         .is_ok_and(|value| value["rebound"].as_bool() != Some(false));
@@ -205,6 +234,7 @@ fn record_create(path: &str, slug: &str, live: bool) -> Result<(), String> {
 fn create_server(
     settings: &Settings<'_>,
     params: &Value,
+    restart: Option<String>,
     bridge_gateway: impl FnOnce() -> Result<Option<Ipv4Addr>, String>,
     set_lan: impl Fn(&str, Option<LanListener>) -> Result<Option<Ipv4Addr>, String>,
 ) -> Result<Value, String> {
@@ -238,7 +268,12 @@ fn create_server(
     if !admin_password_ok(password) {
         return Err(session::PASSWORD_ERROR.into());
     }
-    let server = database::server(settings.prefix, driver, slug, port.get());
+    let mut server = database::server(settings.prefix, driver, slug, port.get());
+    if restart.is_some() && !database::container_exists(&server.container)? {
+        // Only Orbit's own container holds the data that a new one goes on with.
+        return Err("database.server_container_missing: there is no container to restart".into());
+    }
+    server.restart = restart;
     if bool_param(params, "rebind")?
         && !database::container_exists(&server.container)?
         && std::net::TcpStream::connect_timeout(

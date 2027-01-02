@@ -6,17 +6,21 @@
 use conn_theme::{ShellGeometry, Tokens};
 use gpui_kit::{
     AnyElement, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled,
     TestSupportExt as _, Window, div, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
+use crate::chrome;
 use crate::theme::hsla;
 
 const SWITCH_TRACK_W_PX: f32 = 34.0;
 const SWITCH_TRACK_H_PX: f32 = 20.0;
 const SWITCH_THUMB_PX: f32 = 16.0;
 const SWITCH_INSET_PX: f32 = 2.0;
+
+const GROUP_RADIUS_PX: f32 = 12.0;
+const GROUP_LINE_PX: f32 = 1.0;
 
 /// Raised `Kbd` key cap matching Conn's `ui/kbd.tsx` (`variant="raised"`):
 /// `shell_highlight` fill and `foreground` text, 20px tall, 4px radius.
@@ -157,10 +161,40 @@ pub fn disabled_pill_switch(
         .test_support()
 }
 
+/// The container of a group of settings, and of a form or a notice that stands in place of one:
+/// `12px` corners, a `1px` line and the control fill, as the lab's `.settings-group`.
+#[must_use]
+pub fn settings_group(tokens: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .rounded(px(GROUP_RADIUS_PX))
+        .bg(chrome::bar_fill(tokens))
+        .border(px(GROUP_LINE_PX))
+        .border_color(chrome::bar_control_border(tokens))
+}
+
+/// Rounds row `index` of the `count` in a [`settings_section`] where it touches the group's
+/// corners: GPUI clips to rectangles, so a selected or hovered fill would square them off.
+#[must_use]
+pub fn round_group_row<E: Styled>(row: E, index: usize, count: usize) -> E {
+    let radius = px(GROUP_RADIUS_PX - GROUP_LINE_PX);
+    let row = if index == 0 {
+        row.rounded_t(radius)
+    } else {
+        row
+    };
+    if index + 1 == count {
+        row.rounded_b(radius)
+    } else {
+        row
+    }
+}
+
 /// Renders a Settings section: normal sentence-case title (`13px` medium,
-/// `foreground`) above a raised `SettingsGroup` card (`shell_settings_card` fill,
-/// `shell_settings_card_border` border, `8px` radius) whose square rows are
-/// divided by `1px` `shell_divider_raised` with no trailing divider.
+/// `foreground`) above a [`settings_group`] whose rows are divided by its own line, with no
+/// trailing divider. A row with a fill of its own follows the corners: [`round_group_row`].
 #[must_use]
 pub fn settings_section(
     title: &str,
@@ -182,25 +216,15 @@ pub fn settings_section_with_header_action(
     geometry: &ShellGeometry,
 ) -> Stateful<Div> {
     let fg = hsla(tokens.foreground);
-    let card_bg = hsla(tokens.shell_settings_card);
-    let card_border = hsla(tokens.shell_settings_card_border);
-    let row_divider = hsla(tokens.shell_divider_raised);
+    let row_divider = chrome::bar_control_border(tokens);
 
-    let mut group = div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .rounded(px(8.0))
-        .overflow_hidden()
-        .bg(card_bg)
-        .border_1()
-        .border_color(card_border);
+    let mut group = settings_group(tokens).overflow_hidden();
 
     let row_count = rows.len();
     for (idx, row) in rows.into_iter().enumerate() {
         group = group.child(row);
         if idx + 1 < row_count {
-            group = group.child(div().w_full().h(px(1.0)).bg(row_divider));
+            group = group.child(div().w_full().h(px(GROUP_LINE_PX)).bg(row_divider));
         }
     }
 

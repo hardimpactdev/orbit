@@ -46,6 +46,15 @@ mod settled_wakes;
 #[path = "engine_tests/steer_fallback.rs"]
 mod steer_fallback;
 
+#[path = "engine_tests/linked_roots.rs"]
+mod linked_roots;
+
+#[path = "engine_tests/orbit_tasks.rs"]
+mod orbit_tasks;
+
+#[path = "engine_tests/pr_wakes.rs"]
+mod pr_wakes;
+
 #[path = "engine_tests/membership.rs"]
 mod membership;
 
@@ -5841,15 +5850,20 @@ async fn a_restart_cancels_a_queued_buffered_provider_notification() {
             .await;
         }
         dispatch(&engine, message("t1", "c5", "after")).await;
+        let mut saved = provider_wake("c6", "Command finished");
+        saved["providerContinuation"] = json!({"generation":"held","providerThreadId":"provider-thread:t1",
+            "providerSessionId":"prior","providerInstanceId":"claudeAgent","completions":[{"taskId":"build","outcome":"completed"}]});
+        // Provider metadata belongs to the internal dispatch, outside the client contract.
+        assert!(engine.inner().dispatch_value(saved).await.is_ok());
         let p = projection(&engine, "t1").await;
-        for run in ["run:t1:2", "run:t1:3", "run:t1:4"] {
+        for run in ["run:t1:2", "run:t1:3", "run:t1:4", "run:t1:5"] {
             assert_eq!(run_of(&p, run)["status"], "queued", "{run}");
         }
     }
     let engine = open_held(&db);
     let p = projection(&engine, "t1").await;
     assert_eq!(run_of(&p, "run:t1:2")["status"], "cancelled");
-    for run in ["run:t1:3", "run:t1:4"] {
+    for run in ["run:t1:3", "run:t1:4", "run:t1:5"] {
         assert_eq!(run_of(&p, run)["status"], "queued", "{run}");
         assert_eq!(run_of(&p, run)["queueHeld"], true, "{run}");
     }
@@ -19156,6 +19170,420 @@ async fn idle_sweep_keeps_a_session_that_started_work_while_another_closed() {
             .iter()
             .any(|r| r["id"] == run && r["status"] == "running")
     );
+}
+
+async fn pull_request_notice(engine: &SqliteEngine, outcome: &str, text: &str) -> Value {
+    dispatch(engine, watch_command("watch", 7, true)).await;
+    let watch = current_watch(engine, 7).await;
+    json!({"commandId": "sync", "threadId": "t1", "host": "github.com",
+        "repository": "o/r", "number": 7, "startedAt": watch["startedAt"], "watch": null,
+        "wake": {"messageId": "pr-wake", "text": text,
+            "notification": {"source": {"kind": "monitor"}, "outcome": outcome, "summary": text}}})
+}
+
+#[tokio::test]
+async fn pull_request_merge_and_close_steer_into_a_running_non_goal_turn() {
+    for (outcome, text) in [("completed", "PR merged"), ("updated", "PR closed")] {
+        let db = TempDb::new("pr-watch-terminal");
+        let (engine, _) = open_with(
+            &db,
+            FakeProvider::new("claudeAgent").with_non_interrupting_steering(),
+        );
+        hanging_parent(&engine).await;
+        let sync = pull_request_notice(&engine, outcome, text).await;
+        engine.sync_pull_request_watch(sync).await.unwrap();
+        assert_eq!(run_statuses(&projection(&engine, "t1").await).len(), 1);
+        let p = run_to_end(&engine, "t1", "run:t1:1").await;
+        assert_eq!(run_statuses(&p).len(), 1);
+        assert!(item_texts(&p).contains(&format!("assistant_message steered: {text}")));
+        let item = item_of(&p, "turn-item:pr-wake");
+        assert_eq!(item["type"], "notification");
+        assert_eq!(item["source"]["pullRequest"]["watchEnded"], true);
+        assert_eq!(item["runId"], "run:t1:1");
+    }
+}
+
+#[tokio::test]
+async fn pull_request_watch_steers_a_batch_with_a_secondary_close() {
+    let db = TempDb::new("pr-watch-batch");
+    let (engine, _) = open_with(
+        &db,
+        FakeProvider::new("claudeAgent").with_non_interrupting_steering(),
+    );
+    hanging_parent(&engine).await;
+    let mut sync =
+        pull_request_notice(&engine, "failed", "Checks failed and another PR closed").await;
+    sync["watch"] = current_watch(&engine, 7).await;
+    dispatch(&engine, watch_command("watch8", 8, true)).await;
+    let watch = current_watch(&engine, 8).await;
+    sync["others"] = json!([{"host": "github.com", "repository": "o/r", "number": 8,
+        "startedAt": watch["startedAt"], "watch": null}]);
+    sync["wake"]["sections"] = json!([section(7),
+        {"text": "PR closed", "outcome": "updated", "summary": "#8 closed"}]);
+    engine.sync_pull_request_watch(sync).await.unwrap();
+    let p = run_to_end(&engine, "t1", "run:t1:1").await;
+    assert_eq!(run_statuses(&p).len(), 1);
+    let item = item_of(&p, "turn-item:pr-wake");
+    assert_eq!(item["source"]["otherPullRequests"][0]["watchEnded"], true);
+}
+
+#[tokio::test]
+async fn pull_request_watch_queues_ordinary_updates_and_unsafe_steers() {
+    let safe = || FakeProvider::new("claudeAgent").with_non_interrupting_steering();
+    for (provider, outcome, watch_field) in [
+        (safe(), "completed", Some("watch")),
+        (safe(), "updated", Some("endedWatch")),
+        (safe(), "failed", None),
+        (FakeProvider::new("claudeAgent"), "completed", None),
+        (safe().without_steering(), "updated", None),
+    ] {
+        let db = TempDb::new("pr-watch-queue");
+        let (engine, provider) = open_with(&db, provider);
+        hanging_parent(&engine).await;
+        let mut sync = pull_request_notice(&engine, outcome, "PR update").await;
+        if let Some(field) = watch_field {
+            sync[field] = current_watch(&engine, 7).await;
+        }
+        engine.sync_pull_request_watch(sync).await.unwrap();
+        let p = projection(&engine, "t1").await;
+        assert_eq!(run_of(&p, "run:t1:1")["status"], "running");
+        assert_eq!(run_for(&p, "pr-wake")["status"], "queued");
+        assert_eq!(
+            provider
+                .steer_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn pull_request_watch_waits_for_pending_approvals_and_questions() {
+    for prompt in ["ask", "question"] {
+        let db = TempDb::new("pr-watch-request");
+        let (engine, provider) = open_with(
+            &db,
+            FakeProvider::new("claudeAgent").with_non_interrupting_steering(),
+        );
+        dispatch(&engine, create("t1", "c1")).await;
+        dispatch(&engine, message("t1", "c2", prompt)).await;
+        let request = until_pending_request(&engine, "t1").await;
+        let sync = pull_request_notice(&engine, "completed", "PR merged").await;
+        engine.sync_pull_request_watch(sync).await.unwrap();
+        let p = projection(&engine, "t1").await;
+        assert_eq!(run_for(&p, "pr-wake")["status"], "queued", "{prompt}");
+        assert_eq!(p["runtimeRequests"][0], request);
+        assert_eq!(count(&provider.steer_calls), 0);
+        let mut reply = json!({"type": "runtime-request.respond", "commandId": "reply",
+            "threadId": "t1", "requestId": request["id"]});
+        if prompt == "ask" {
+            reply["decision"] = json!("accept");
+        } else {
+            reply["answers"] = json!({"q": ["yes"]});
+        }
+        dispatch(&engine, reply).await;
+        let p = run_to_end(&engine, "t1", "run:t1:2").await;
+        assert_eq!(run_for(&p, "pr-wake")["status"], "completed");
+    }
+}
+
+/// The provider reports the failed end of t1's first turn.
+async fn speak_first_turn_failure(engine: &SqliteEngine, provider: &FakeProvider, class: &str) {
+    let terminal = json!({
+        "type": "turn.terminal", "providerThreadId": provider_thread_of_t1(engine).await,
+        "providerTurnId": "turn:run:t1:1", "runOrdinal": 1, "status": "failed",
+        "failure": {"class": class, "message": "Provider disconnected.",
+            "code": null, "retryable": false}, "threadDisposition": "reusable"
+    });
+    provider.speak([from_json(terminal).unwrap()]).await;
+}
+
+async fn fail_first_provider_turn(
+    engine: &SqliteEngine,
+    provider: &FakeProvider,
+    class: &str,
+) -> Value {
+    speak_first_turn_failure(engine, provider, class).await;
+    let p = run_to_end(engine, "t1", "run:t1:1").await;
+    assert_eq!(run_of(&p, "run:t1:1")["status"], "failed");
+    p
+}
+
+async fn unread_steer(
+    engine: &SqliteEngine,
+    provider: &FakeProvider,
+    message_id: &str,
+    cancelled: bool,
+) {
+    let item_id = format!("turn-item:{message_id}");
+    until_projected(engine, "t1", |p| {
+        item_of(p, &item_id)["status"] == "pending"
+    })
+    .await;
+    if cancelled {
+        // Claude cancels each unread steer just before the turn terminal.
+        let cancel = json!({"type": "steer.updated", "threadId": "t1", "runId": "run:t1:1",
+            "messageId": message_id, "status": "cancelled"});
+        provider.speak([from_json(cancel).unwrap()]).await;
+        until_projected(engine, "t1", |p| {
+            item_of(p, &item_id)["status"] == "cancelled"
+        })
+        .await;
+    }
+}
+
+async fn fail_turn_with_unread_steer(
+    engine: &SqliteEngine,
+    provider: &FakeProvider,
+    message_id: &str,
+    cancelled: bool,
+) -> Value {
+    unread_steer(engine, provider, message_id, cancelled).await;
+    let p = fail_first_provider_turn(engine, provider, "provider_error").await;
+    let item_id = format!("turn-item:{message_id}");
+    let follow_up = run_for(&p, message_id);
+    assert_eq!(follow_up["status"], "queued");
+    assert_eq!(follow_up["queueHeld"], true);
+    assert_eq!(follow_up["steerFollowUpOfRunId"], "run:t1:1");
+    assert_eq!(item_of(&p, &item_id)["status"], "pending");
+    p
+}
+
+#[tokio::test]
+async fn pull_request_watch_recovers_provider_cancelled_steer() {
+    check_unread_pull_request_failure(true).await;
+}
+
+#[tokio::test]
+async fn pull_request_watch_interruption_does_not_requeue() {
+    let db = TempDb::new("pr-watch-interrupted");
+    let (engine, provider) = open_with(
+        &db,
+        FakeProvider::new("claudeAgent")
+            .with_non_interrupting_steering()
+            .leaving_steers_unread(),
+    );
+    hanging_parent(&engine).await;
+    let sync = pull_request_notice(&engine, "completed", "PR merged").await;
+    engine.sync_pull_request_watch(sync).await.unwrap();
+    unread_steer(&engine, &provider, "pr-wake", true).await;
+    dispatch(&engine, stop("t1", "stop")).await;
+    let p = run_to_end(&engine, "t1", "run:t1:1").await;
+    assert_eq!(
+        run_statuses(&p),
+        [("run:t1:1".into(), "interrupted".into())]
+    );
+    assert_eq!(item_of(&p, "turn-item:pr-wake")["status"], "cancelled");
+}
+
+/// A running turn that never confirms a Stop, with the unread `pr-wake` steer cancelled.
+async fn stuck_turn_with_unread_wake(db: &TempDb) -> (SqliteEngine, Arc<FakeProvider>) {
+    let (engine, provider) = open_with(
+        db,
+        FakeProvider::new("claudeAgent")
+            .with_non_interrupting_steering()
+            .leaving_steers_unread(),
+    );
+    dispatch(&engine, create("t1", "c1")).await;
+    dispatch(&engine, message("t1", "c2", "stuck")).await;
+    until_projected(&engine, "t1", |p| {
+        p["providerTurns"][0]["status"] == "running"
+    })
+    .await;
+    let sync = pull_request_notice(&engine, "completed", "PR merged").await;
+    engine.sync_pull_request_watch(sync).await.unwrap();
+    unread_steer(&engine, &provider, "pr-wake", true).await;
+    (engine, provider)
+}
+
+/// The first run failed, and the Stop holds its unread wake: a validation error alone would not.
+fn assert_failed_with_held_wake(p: &Value) {
+    assert_eq!(run_of(p, "run:t1:1")["status"], "failed");
+    let follow_up = run_for(p, "pr-wake");
+    assert_eq!(follow_up["status"], "queued");
+    assert_eq!(follow_up["queueHeld"], true);
+}
+
+/// The provider fails the turn while the Stop it got is still unanswered.
+#[tokio::test]
+async fn pull_request_watch_stop_holds_failed_follow_up() {
+    let db = TempDb::new("pr-watch-stop-failure");
+    let (engine, provider) = stuck_turn_with_unread_wake(&db).await;
+    let (entered, interrupting) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel();
+    *crate::lock(&provider.interrupt_gate) = Some((entered, held));
+    dispatch(&engine, stop("t1", "stop")).await;
+    interrupting.await.unwrap();
+    let p = fail_first_provider_turn(&engine, &provider, "validation_error").await;
+    assert_failed_with_held_wake(&p);
+    let settled = crate::lock(&engine.inner().worker_hooks).settled.clone();
+    let settled = settled.notified();
+    release.send(()).unwrap();
+    settled.await;
+    assert_failed_with_held_wake(&projection(&engine, "t1").await);
+}
+
+/// The Stop reaches the engine after the provider's failure but before that end is stored. The
+/// provider's end decides; the Stop must not store `interrupted` ahead of it.
+#[tokio::test]
+async fn pull_request_watch_stop_waits_for_a_failure_being_stored() {
+    let db = TempDb::new("pr-watch-stop-storing-failure");
+    let (engine, provider) = stuck_turn_with_unread_wake(&db).await;
+    let live = engine.inner().live_thread("t1").unwrap();
+    let (paused, storing) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel();
+    crate::lock(&engine.inner().worker_hooks).terminal_pause = Some((paused, held));
+    speak_first_turn_failure(&engine, &provider, "validation_error").await;
+    storing.await.unwrap();
+    dispatch(&engine, stop("t1", "stop")).await;
+    while !live.has_stored_waiter() {
+        let p = projection(&engine, "t1").await;
+        assert_eq!(run_of(&p, "run:t1:1")["status"], "running");
+    }
+    let settled = crate::lock(&engine.inner().worker_hooks).settled.clone();
+    let settled = settled.notified();
+    release.send(()).unwrap();
+    assert_failed_with_held_wake(&run_to_end(&engine, "t1", "run:t1:1").await);
+    settled.await;
+    assert_failed_with_held_wake(&projection(&engine, "t1").await);
+}
+
+#[tokio::test]
+async fn pull_request_watch_late_rejection_obeys_failure_hold() {
+    for class in ["validation_error", "provider_error"] {
+        let db = TempDb::new("pr-watch-late-rejection");
+        let (engine, provider) = open_with(
+            &db,
+            FakeProvider::new("claudeAgent").with_non_interrupting_steering(),
+        );
+        hanging_parent(&engine).await;
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        *crate::lock(&provider.steer_receipt) = Some((entered, held));
+        let sync = pull_request_notice(&engine, "completed", "PR merged").await;
+        engine.sync_pull_request_watch(sync).await.unwrap();
+        waiting.await.unwrap();
+        let p = fail_first_provider_turn(&engine, &provider, class).await;
+        assert_eq!(run_statuses(&p).len(), 1);
+        assert_eq!(item_of(&p, "turn-item:pr-wake")["status"], "completed");
+        provider.set_steering(false);
+        release.send(()).unwrap();
+        let p = until_projected(&engine, "t1", |p| run_of(p, "run:t1:2").is_object()).await;
+        let follow_up = run_for(&p, "pr-wake");
+        assert_eq!(follow_up["steerFollowUpOfRunId"], "run:t1:1");
+        assert_eq!(follow_up["queueHeld"] == true, class == "provider_error");
+        if class == "provider_error" {
+            assert_eq!(follow_up["status"], "queued");
+            dispatch(
+                &engine,
+                json!({"type": "queue.resume", "commandId": "resume", "threadId": "t1"}),
+            )
+            .await;
+        }
+        let p = run_to_end(&engine, "t1", "run:t1:2").await;
+        assert_eq!(run_for(&p, "pr-wake")["status"], "completed");
+        assert_eq!(run_statuses(&p).len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn pull_request_watch_holds_an_unread_steer_after_provider_failure_until_resume() {
+    check_unread_pull_request_failure(false).await;
+}
+
+async fn check_unread_pull_request_failure(cancelled: bool) {
+    let db = TempDb::new(&format!("pr-watch-failure-{cancelled}"));
+    let (engine, provider) = open_with(
+        &db,
+        FakeProvider::new("claudeAgent")
+            .with_non_interrupting_steering()
+            .leaving_steers_unread(),
+    );
+    hanging_parent(&engine).await;
+    let sync = pull_request_notice(&engine, "completed", "PR merged").await;
+    engine.sync_pull_request_watch(sync).await.unwrap();
+    let p = fail_turn_with_unread_steer(&engine, &provider, "pr-wake", cancelled).await;
+    assert_eq!(
+        item_of(&p, "turn-item:pr-wake")["source"]["pullRequest"]["watchEnded"],
+        true
+    );
+    let decline = json!({"type": "steer.declined", "threadId": "t1",
+        "runId": "run:t1:1", "messageId": "pr-wake"});
+    provider.speak([from_json(decline).unwrap()]).await;
+    dispatch(
+        &engine,
+        json!({"type": "queue.resume", "commandId": "resume", "threadId": "t1"}),
+    )
+    .await;
+    let p = run_to_end(&engine, "t1", "run:t1:2").await;
+    assert_eq!(count(&provider.steer_calls), 1);
+    assert_eq!(run_statuses(&p).len(), 2);
+    assert_eq!(run_for(&p, "pr-wake")["status"], "completed");
+    assert_eq!(
+        item_texts(&p)
+            .iter()
+            .filter(|s| *s == "assistant_message echo: PR merged")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn pull_request_watch_delivers_declined_and_unread_steers_once() {
+    for mode in ["rejected", "declined", "unread"] {
+        let db = TempDb::new("pr-watch-follow-up");
+        let provider = FakeProvider::new("claudeAgent").with_non_interrupting_steering();
+        let provider = match mode {
+            "declined" => provider.declining_steers_late(),
+            "unread" => provider.leaving_steers_unread(),
+            _ => provider,
+        };
+        let (engine, provider) = open_with(&db, provider);
+        dispatch(&engine, create("t1", "c1")).await;
+        dispatch(&engine, message("t1", "c2", "hang-complete")).await;
+        until_projected(&engine, "t1", |p| {
+            p["providerTurns"][0]["status"] == "running"
+        })
+        .await;
+        if mode == "rejected" {
+            provider.set_steering(false);
+        }
+        let sync = pull_request_notice(&engine, "completed", "PR merged").await;
+        engine.sync_pull_request_watch(sync).await.unwrap();
+        if mode == "unread" {
+            until_projected(&engine, "t1", |p| {
+                item_of(p, "turn-item:pr-wake")["status"] == "pending"
+            })
+            .await;
+        } else {
+            let p = until_projected(&engine, "t1", |p| {
+                run_of(p, "run:t1:2")["status"] == "queued"
+            })
+            .await;
+            assert_eq!(run_for(&p, "pr-wake")["steerFollowUpOfRunId"], "run:t1:1");
+        }
+        provider.finish_turn.notify_one();
+        let p = run_to_end(&engine, "t1", "run:t1:2").await;
+        assert_eq!(
+            provider
+                .steer_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(run_statuses(&p).len(), 2);
+        assert_eq!(run_for(&p, "pr-wake")["status"], "completed");
+        let item = item_of(&p, "turn-item:pr-wake");
+        assert_eq!(item["type"], "notification");
+        assert_eq!(item["runId"], "run:t1:2");
+        assert_eq!(item["source"]["pullRequest"]["watchEnded"], true);
+        assert_eq!(
+            item_texts(&p)
+                .iter()
+                .filter(|s| *s == "assistant_message echo: PR merged")
+                .count(),
+            1
+        );
+    }
 }
 
 /// Server-created PR watch wakes steer into an active running goal turn instead of queuing

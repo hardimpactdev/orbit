@@ -45,7 +45,10 @@ use crate::{
         node_services as nsdb,
         websockets::{self as wdb, App},
     },
-    firewall::{exposures::Records, paths},
+    firewall::{
+        exposures::Records,
+        paths::{self, Admission, Ways},
+    },
     split_services,
 };
 
@@ -1260,17 +1263,44 @@ impl Change {
 
     /// Opens the way from the node of each of `orders` to every endpoint that this change writes or adds, or that is new to the
     /// Instance, also when another Instance has it on record. What the Instance had already is in use and needs nothing, so a
-    /// change that only takes something out opens nothing. Answers the paths that it uses.
+    /// change that only takes something out opens nothing. Answers the paths that it uses, and the admission to them, which its caller
+    /// keeps until the last order is answered. An Operation that did so as `step` before a Hub restart asks nobody again, unless a switch
+    /// to strict access came since.
     async fn open_paths(
         &self,
         state: &AppState,
         i: &Instance,
         orders: &[Order],
-    ) -> Result<Vec<Opening>, super::JobError> {
+        step: &str,
+    ) -> Result<(Vec<Opening>, Option<Admission>), super::JobError> {
         if self.set.is_empty() && self.adds.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
-        let records = Records::load(state, None).await?;
+        let used = std::sync::Mutex::new(Vec::new());
+        let using = &used;
+        let plan = move || async move {
+            let records = Records::load(state, None).await?;
+            let opened = self.openings(state, i, orders, &records).await?;
+            *using.lock().expect("used paths") = paths::used(&records, &opened);
+            Ok((records, Ways::opened(opened)))
+        };
+        let what: Vec<_> = orders
+            .iter()
+            .map(|order| (&order.node, &order.access["endpoints"]))
+            .collect();
+        let step = format!("{step}-paths");
+        let admission = paths::open_once(state, &step, json!(what), plan).await?;
+        Ok((used.into_inner().expect("used paths"), Some(admission)))
+    }
+
+    /// What [`Self::open_paths`] opens, by `records`.
+    async fn openings(
+        &self,
+        state: &AppState,
+        i: &Instance,
+        orders: &[Order],
+        records: &Records,
+    ) -> Result<Vec<Opening>, super::JobError> {
         let mut openings = Vec::new();
         for order in orders {
             let consumer = order.node.as_str();
@@ -1311,9 +1341,7 @@ impl Change {
                 openings.extend(records.endpoints(consumer, &access, &known));
             }
         }
-        let used = paths::used(&records, &openings);
-        paths::open_by(state, records, openings, Vec::new()).await?;
-        Ok(used)
+        Ok(openings)
     }
 
     /// Records, as `step`, what `orders` may leave in the environment before the first of them is sent, with the `openings` it
@@ -1502,7 +1530,34 @@ pub async fn open_rebind(
         former.extend(ways.map_err(db_err)?);
     }
     paths::keep(state, former).await?;
-    change.open_paths(state, i, &orders).await.map(drop)
+    // The rebind itself opens them again: a move does so for all of them before the first one.
+    let step = format!("open-{}", i.id);
+    let opened = change.open_paths(state, i, &orders, &step).await;
+    opened.map(drop)
+}
+
+/// Has the record of what `change` adds wait for a switch of a node on the way to strict access, while nothing of the Instance runs: the
+/// record alone opens the ways of its sides there, and its first deploy uses them. The caller keeps the answer until that is written.
+///
+/// # Errors
+///
+/// As [`paths::open`], when it had to wait and the node does not let a side through then. The first deploy finds out about any other node.
+pub async fn before_record(
+    state: &AppState,
+    change: &Change,
+) -> Result<Admission, super::JobError> {
+    let i = idb::get(change.instance_id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("instance {} was removed", change.instance_id))?;
+    let orders = change.orders(state, &i, "record").await?;
+    let (i, orders) = (&i, &orders);
+    let plan = move || async move {
+        let records = Records::load(state, None).await?;
+        let ways = Ways::opened(change.openings(state, i, orders, &records).await?);
+        Ok((records, ways))
+    };
+    paths::before_record(state, plan).await
 }
 
 /// The ways of the side of `order` to the listeners that it may have before it: the last certain one and, when that is in doubt,
@@ -1544,6 +1599,8 @@ pub async fn rebind_websocket(
 ) -> JobResult {
     require_online(state, &i.node).await?;
     let (change, mut orders) = rebind(state, i, listeners, step).await?;
+    // [`open_rebind`] opened them. A switch to strict access can have come since.
+    let (_, _admission) = Box::pin(change.open_paths(state, i, &orders, step)).await?;
     let left = held_paths::unfinished(i.id).await.map_err(db_err)?;
     for order in &mut orders {
         let (access, nothing) = (order.access.take(), BTreeSet::new());
@@ -1717,13 +1774,11 @@ where
     }
     let left = held_paths::unfinished(id).await.map_err(db_err)?;
     let mut orders = change.orders(&state, &current, step).await?;
-    // An Operation that goes on after a Hub restart had its paths open before it sent anything.
+    // An Operation that goes on after a Hub restart had its paths open before it sent anything, and holds them.
     let began = format!("{step}-unfinished");
     let begun = super::load_step(&began).await?.and_then(|id| id.as_i64());
-    let openings = match begun {
-        Some(_) => Vec::new(),
-        None => Box::pin(change.open_paths(&state, &current, &orders)).await?,
-    };
+    let (openings, _admission) =
+        Box::pin(change.open_paths(&state, &current, &orders, step)).await?;
     // What an unfinished change left has its paths open already, so it is none of those above.
     let settles = change.settles();
     for order in &mut orders {

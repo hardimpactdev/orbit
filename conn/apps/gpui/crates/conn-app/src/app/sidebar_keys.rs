@@ -403,6 +403,11 @@ impl ConnMacApp {
             self.consume_keystroke(cx);
             return;
         }
+        // The menu of a panel's tab, wherever the keyboard is.
+        if keystroke.key == "escape" && self.dismiss_panel_tab_menu(cx) {
+            self.consume_keystroke(cx);
+            return;
+        }
         if self.thread_menu.is_some() && self.thread_menu_focus.is_focused(window) {
             if let Some(key) = menu_key(&keystroke.key, mods)
                 && self.thread_menu_key(key, keystroke.modifiers.shift, window, cx)
@@ -648,11 +653,13 @@ impl ConnMacApp {
         self.sidebar_search_input.read(cx).value().to_string()
     }
 
-    /// The threads the search lists, in the order the arrow keys walk them: pinned, active,
-    /// every settled one, then those listed for their messages (`threadSearchResults`).
+    /// The threads the search lists, in the order the arrow keys walk them: pinned, those that own
+    /// Orbit tasks, active, every settled one, then those listed for their messages
+    /// (`threadSearchResults`).
     fn sidebar_search_results(&self, query: &str) -> Vec<String> {
         let SidebarLists {
             pinned,
+            tasks,
             active,
             settled,
             messages,
@@ -667,6 +674,7 @@ impl ConnMacApp {
         );
         pinned
             .iter()
+            .chain(&tasks)
             .chain(&active)
             .chain(&settled)
             .chain(&messages)
@@ -737,6 +745,12 @@ impl ConnMacApp {
             }
         });
         cx.notify();
+    }
+
+    /// Gives the keyboard to the search box.
+    pub(crate) fn focus_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.sidebar_search_input
+            .update(cx, |input, cx| input.focus(window, cx));
     }
 
     /// Opens a search result and ends the search (`selectThreadSearchResult`). The keyboard
@@ -1082,7 +1096,12 @@ impl ConnMacApp {
             .pending_drop
             .as_ref()
             .map(|p| (&p.drop, &p.thread));
-        let SidebarLists { pinned, active, .. } = sidebar_lists(
+        let SidebarLists {
+            pinned,
+            tasks,
+            active,
+            ..
+        } = sidebar_lists(
             &self.shell,
             &self.orbit.workspaces,
             self.active_workspace.as_deref(),
@@ -1099,6 +1118,7 @@ impl ConnMacApp {
         let mut order = Vec::new();
         for id in pinned
             .into_iter()
+            .chain(tasks)
             .chain(active)
             .map(|t| t.id.as_str())
             .chain(shelf.iter().map(String::as_str))

@@ -16,16 +16,19 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use conn_panel_browser::handover_queue::{LockedQueue, QUEUE_LOCK_WAIT, QueuedRecord};
+use conn_panel_browser::handover_queue::{self, LockedQueue, QUEUE_LOCK_WAIT, QueuedRecord};
+use conn_state::WindowPanelId;
 use serde::{Deserialize, Serialize};
 
-use super::{DONE, GO, Go, Pid, Started, read_file, read_message, write_message};
+use super::{
+    BoundProfile, DONE, GO, Go, GroupWindows, Pid, Started, read_file, read_message, write_message,
+};
 
 /// The outgoing app's offer, written before `open -n -g` and refreshed right before sealing.
 pub(crate) const OFFER: &str = "offer.json";
 /// The one immutable decision: [`Outcome`].
 pub(crate) const OUTCOME: &str = "outcome.json";
-/// The outgoing app stopped capturing input after DONE.
+/// The outgoing app heard DONE, and all it captured so far is in the queue.
 pub(crate) const OUTGOING_QUIESCED: &str = "outgoing-quiesced.json";
 /// Taken for the commit and the cutover.
 pub(crate) const COMMIT_LOCK: &str = "commit.lock";
@@ -77,6 +80,28 @@ pub(crate) enum PageOwner {
     BrowserTab { tab: u64 },
     /// A web panel, by its ledger key.
     Panel { owner_panel_key: String },
+    /// A page of a panel window, by the id its panel has for good and the key it has in the profile
+    /// it belongs to, bound or not.
+    WindowPanel {
+        panel: WindowPanelId,
+        owner_key: String,
+    },
+}
+
+/// Where the new copy shows a page.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PagePlace {
+    RightPanel,
+    Window(WindowPanelId),
+}
+
+impl PageOwner {
+    pub(crate) fn place(&self) -> PagePlace {
+        match self {
+            Self::BrowserTab { .. } | Self::Panel { .. } => PagePlace::RightPanel,
+            Self::WindowPanel { panel, .. } => PagePlace::Window(panel.clone()),
+        }
+    }
 }
 
 /// One handed-over page.
@@ -87,13 +112,22 @@ pub(crate) struct HandoverPageBinding {
     /// The page has keyboard focus.
     #[serde(default)]
     pub(crate) focused: bool,
-    /// The page shows in the right panel (observed before READY).
+    /// The page shows in the right panel or in its window (observed before READY).
     #[serde(default)]
     pub(crate) visible: bool,
+    /// It holds text that was typed into it. The copy that takes the page over cannot see that.
+    #[serde(default = "may_be_typed")]
+    pub(crate) typed: bool,
+}
+
+/// A copy that does not say whether a page holds text leaves it open. Then it does: an agent that is
+/// refused to close the page loses nothing, and text that is closed is lost.
+fn may_be_typed() -> bool {
+    true
 }
 
 /// `offer.json`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Offer {
     /// The outgoing app, OS-verified.
@@ -101,9 +135,34 @@ pub(crate) struct Offer {
     pub(crate) cef_host_incarnation: Option<HostIncarnation>,
     pub(crate) handover_nonce: u64,
     pub(crate) pages: Vec<HandoverPageBinding>,
+    /// The panel windows as they were when this was written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) group_windows: Option<GroupWindows>,
+    /// The bound profile then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) profile: Option<BoundProfile>,
+}
+
+/// The pages that show, each with where: one in the right panel and one in each window.
+pub(crate) fn visible_pages(pages: &[HandoverPageBinding]) -> Vec<(PagePlace, u64)> {
+    let mut visible: Vec<(PagePlace, u64)> = Vec::new();
+    for binding in pages.iter().filter(|binding| binding.visible) {
+        let place = binding.owner.place();
+        if visible.iter().all(|(taken, _)| *taken != place) {
+            visible.push((place, binding.page));
+        }
+    }
+    visible
 }
 
 impl Offer {
+    /// How many panel windows are open (`handover.log`).
+    pub(crate) fn window_count(&self) -> usize {
+        self.group_windows
+            .as_ref()
+            .map_or(0, |now| now.windows.len())
+    }
+
     /// The pages, in order.
     pub(crate) fn page_ids(&self) -> Vec<u64> {
         self.pages.iter().map(|binding| binding.page).collect()
@@ -212,15 +271,19 @@ impl CommitLock {
 
 /// The pages the new copy observes and takes over.
 pub(crate) trait GuestPages {
-    /// Lifts read-only mode once and takes control of `pages` (a page the host no longer holds
-    /// is skipped).
-    fn promote(&mut self, pages: &[u64]);
+    /// Lifts read-only mode once and takes control of `pages`. Returns those the host answered
+    /// for: this copy controls it now, or it is closed.
+    #[must_use]
+    fn promote(&mut self, pages: &[u64]) -> Vec<u64>;
+    /// Lets go of the pages promoted so far without closing one: the outgoing app takes them
+    /// back.
+    fn give_back(&mut self);
     /// Replays queued input on the promoted pages.
     fn replay(&mut self, records: &[QueuedRecord]);
 }
 
 impl GuestPages for conn_panel_browser::handover_observer::ObserverSession {
-    fn promote(&mut self, pages: &[u64]) {
+    fn promote(&mut self, pages: &[u64]) -> Vec<u64> {
         let ids: Vec<_> = pages
             .iter()
             .map(|page| conn_panel_browser::handover_observer::PageId(*page))
@@ -232,6 +295,13 @@ impl GuestPages for conn_panel_browser::handover_observer::ObserverSession {
             report.unknown.len(),
             report.failed.len()
         ));
+        let settled = report.promoted.iter().chain(&report.unknown);
+        settled.map(|page| page.0).collect()
+    }
+
+    fn give_back(&mut self) {
+        Self::give_back(self);
+        super::note("gave_back pages=all");
     }
 
     fn replay(&mut self, records: &[QueuedRecord]) {
@@ -246,17 +316,22 @@ pub(crate) type SharedSession = std::sync::Arc<
     std::sync::Mutex<Option<conn_panel_browser::handover_observer::ObserverSession>>,
 >;
 
-/// The new copy's pages through its shared session; without one (no host, or none observed)
-/// there is nothing to promote or replay.
+/// The new copy's pages through its shared session. Without one the host answers for none.
 pub(crate) struct SessionPages(pub(crate) Option<SharedSession>);
 
 impl GuestPages for SessionPages {
-    fn promote(&mut self, pages: &[u64]) {
+    fn promote(&mut self, pages: &[u64]) -> Vec<u64> {
+        let mut session = self.0.as_ref().and_then(|session| session.lock().ok());
+        let session = session.as_mut().and_then(|session| session.as_mut());
+        session.map_or_else(Vec::new, |session| GuestPages::promote(session, pages))
+    }
+
+    fn give_back(&mut self) {
         if let Some(session) = &self.0
             && let Ok(mut session) = session.lock()
             && let Some(session) = session.as_mut()
         {
-            GuestPages::promote(session, pages);
+            GuestPages::give_back(session);
         }
     }
 
@@ -275,13 +350,17 @@ impl GuestPages for SessionPages {
 pub(crate) enum CommitStep {
     /// DONE is written; the cutover runs next.
     Done,
-    /// The outgoing app took GO back, an outcome exists, or the lock stayed held: quit.
+    /// The outgoing app took GO back, an outcome exists, the lock stayed held, or a page could not
+    /// be promoted (then every page went back and the cancel is published): quit.
     Refused,
 }
 
 /// The new copy commits: under [`COMMIT_LOCK`] it checks GO and that no outcome exists,
 /// promotes GO's pages, replays what the queue holds so far, writes DONE and lets go of the
-/// lock at once.
+/// lock at once. All pages change over or none. This is the one place that decides it: the host has
+/// answered for every page of GO, that this copy controls it or that it is closed. Anything else, in
+/// whatever state the connection is, replays no input, gives the others back and publishes `cancel`,
+/// so the outgoing app takes over again at once.
 pub(crate) fn guest_commit(dir: &Path, pages: &mut dyn GuestPages) -> CommitStep {
     let Ok(lock) = CommitLock::take(dir, COMMIT_LOCK_WAIT) else {
         return CommitStep::Refused;
@@ -292,17 +371,24 @@ pub(crate) fn guest_commit(dir: &Path, pages: &mut dyn GuestPages) -> CommitStep
     let Some(go) = read_message::<Go>(dir, GO) else {
         return CommitStep::Refused;
     };
-    pages.promote(&go.page_ids());
-    if let Ok(queue) = lock.lock_queue()
-        && let Ok(records) = queue.records()
-    {
-        pages.replay(&records);
+    let call_off = |pages: &mut dyn GuestPages, why: &str| {
+        super::note(format_args!("commit refused reason={why}"));
+        pages.give_back();
+        if let Err(err) = publish_outcome(dir, OutcomeKind::Cancel) {
+            log::warn!("handover: could not publish the refusal: {err}");
+        }
+        CommitStep::Refused
+    };
+    let settled = pages.promote(&go.page_ids());
+    if !go.page_ids().iter().all(|page| settled.contains(page)) {
+        return call_off(pages, "page_not_promoted");
     }
+    replay_queue(lock.lock_queue(), pages);
     let done = Pid {
         pid: std::process::id(),
     };
     if write_message(dir, DONE, &done).is_err() {
-        return CommitStep::Refused;
+        return call_off(pages, "done_not_written");
     }
     drop(lock);
     CommitStep::Done
@@ -317,20 +403,37 @@ pub(crate) enum CutoverResult {
     Lost,
 }
 
-/// Closes the queue under `lock`, then replays everything in it.
-fn close_and_replay(lock: &CommitLock, pages: &mut dyn GuestPages) {
-    match lock.lock_queue() {
-        Ok(queue) => match queue.close_and_drain() {
-            Ok(records) => pages.replay(&records),
-            Err(err) => log::warn!("handover: could not drain the input queue: {err}"),
-        },
-        Err(err) => log::warn!("handover: could not lock the input queue: {err}"),
+/// Replays what is queued so far. The session sends each record once.
+fn replay_queue(queue: io::Result<LockedQueue>, pages: &mut dyn GuestPages) {
+    match queue.and_then(|queue| queue.records()) {
+        Ok(records) => pages.replay(&records),
+        Err(err) => log::warn!("handover: could not read the input queue: {err}"),
     }
 }
 
-/// After DONE: waits (bounded) for the outgoing app to stop capturing (or exit), then under
-/// [`COMMIT_LOCK`] closes the queue, replays what is left, and races for `cutover_complete`.
+/// This copy won and the old process still runs: what either window took since reaches the pages
+/// now. The last of it follows once that process is gone.
+pub(crate) fn follow_queue(dir: &Path, pages: &mut dyn GuestPages) {
+    replay_queue(LockedQueue::lock(dir, QUEUE_LOCK_WAIT), pages);
+}
+
+/// After DONE: waits (bounded) for the outgoing app to have heard it (or exit), then under
+/// [`COMMIT_LOCK`] replays what came since and races for `cutover_complete`. Keys go on being
+/// queued, by both copies ([`follow_queue`]). Losing gives every page back.
 pub(crate) fn guest_cutover(
+    dir: &Path,
+    pages: &mut dyn GuestPages,
+    outgoing_gone: &dyn Fn() -> bool,
+    poll: Duration,
+) -> CutoverResult {
+    let result = race_for_cutover(dir, pages, outgoing_gone, poll);
+    if result == CutoverResult::Lost {
+        pages.give_back();
+    }
+    result
+}
+
+fn race_for_cutover(
     dir: &Path,
     pages: &mut dyn GuestPages,
     outgoing_gone: &dyn Fn() -> bool,
@@ -356,7 +459,7 @@ pub(crate) fn guest_cutover(
     if outcome_exists(dir) {
         return CutoverResult::Lost;
     }
-    close_and_replay(&lock, pages);
+    replay_queue(lock.lock_queue(), pages);
     let published = publish_outcome(dir, OutcomeKind::CutoverComplete);
     drop(lock);
     match published {
@@ -381,8 +484,9 @@ pub(crate) fn guest_takeover(dir: &Path, pages: &mut dyn GuestPages) -> CutoverR
         .map(|go| go.page_ids())
         .or_else(|| read_message::<Offer>(dir, OFFER).map(|offer| offer.page_ids()))
         .unwrap_or_default();
-    pages.promote(&ids);
-    close_and_replay(&lock, pages);
+    // Nobody is left to take a page back: one that fails loads again.
+    let _ = pages.promote(&ids);
+    replay_queue(lock.lock_queue(), pages);
     drop(lock);
     CutoverResult::Won
 }
@@ -512,83 +616,66 @@ pub(crate) fn retire_guest(
     true
 }
 
-/// The outgoing app's pages.
+/// The outgoing app's pages. Their handles are known before the first key is captured, so every way
+/// out can give the keys back.
 pub(crate) trait OutgoingPages {
-    /// Takes each page back under a new epoch and reopens its input.
-    fn reclaim(&self);
-    /// Replays queued input with its replay ids.
-    fn replay(&self, records: &[QueuedRecord]);
+    /// Takes control of each sealed page again and reopens its input. Whether all are back: a page
+    /// that closed is no loss.
+    fn take_back(&self) -> bool;
+    /// Sends queued input with its replay ids, in order. Whether all of it went out.
+    fn deliver(&self, records: &[QueuedRecord]) -> bool;
     /// Lets the host forget the handover's replay ids.
     fn finalize(&self, handover_nonce: u64);
 }
 
-/// The outgoing app keeps its pages: once the new copy is gone (or given up on), reclaims every
-/// page, closes the queue under [`COMMIT_LOCK`] and replays it with its replay ids (the host
-/// skips any the new copy already applied), then finalizes. Returns whether the channel may be
-/// deleted (the new copy exited).
-pub(crate) fn rollback(
+/// The one way back: this app keeps its pages. Takes them back, however long the host needs to
+/// answer: a page left frozen would stay so for good. Keys go on being queued until then. Then
+/// delivers everything typed since the capture began, into whichever copy; from there on input goes
+/// straight to the pages again. The new copy is gone by now, or waits, warm, for a later GO. Returns
+/// whether everything was delivered, so the channel may go.
+pub(crate) fn give_back(
     dir: &Path,
     pages: &dyn OutgoingPages,
     handover_nonce: u64,
-    guest_gone: bool,
+    poll: Duration,
 ) -> bool {
-    pages.reclaim();
-    let records = match CommitLock::take(dir, COMMIT_LOCK_WAIT) {
-        Ok(lock) => lock
-            .lock_queue()
-            .and_then(|queue| queue.close_and_drain())
-            .unwrap_or_else(|err| {
-                log::warn!("handover: could not take the input queue back: {err}");
-                Vec::new()
-            }),
-        Err(err) => {
-            log::warn!("handover: could not take the commit lock for the rollback: {err}");
-            Vec::new()
+    while !pages.take_back() {
+        std::thread::sleep(poll);
+    }
+    // Before the queue's lock, as everywhere. A new copy that hangs while it holds this one reads
+    // nothing any more.
+    let _lock = CommitLock::take(dir, COMMIT_LOCK_WAIT);
+    match handover_queue::deliver_and_end(dir, |records| pages.deliver(records)) {
+        Ok(count) => {
+            pages.finalize(handover_nonce);
+            super::note(format_args!("give_back delivered={count}"));
+            true
         }
-    };
-    pages.replay(&records);
-    pages.finalize(handover_nonce);
-    super::note(format_args!("rollback replayed={}", records.len()));
-    guest_gone
-}
-
-/// An automatic handover deferred before its pages were sealed: the input captured since GO
-/// was being prepared goes back to this app's own pages, in order and with its replay ids, and
-/// the queue is emptied and reopened, so the warm guest's later GO never replays stale input.
-/// Runs under [`COMMIT_LOCK`], as [`rollback`] does, after the capture stopped. The pages were
-/// never frozen, so nothing is reclaimed. Returns how many records went back.
-pub(crate) fn take_back_before_seal(
-    dir: &Path,
-    pages: &dyn OutgoingPages,
-    handover_nonce: u64,
-) -> usize {
-    let records = match CommitLock::take(dir, COMMIT_LOCK_WAIT) {
-        Ok(lock) => lock
-            .lock_queue()
-            .and_then(|queue| {
-                let records = queue.close_and_drain()?;
-                queue.reset()?;
-                Ok(records)
-            })
-            .unwrap_or_else(|err| {
-                log::warn!("handover: could not take the input queue back: {err}");
-                Vec::new()
-            }),
         Err(err) => {
-            log::warn!("handover: could not take the commit lock for a deferral: {err}");
-            Vec::new()
+            log::warn!("handover: the queued input is lost: {err}");
+            super::note("give_back gave_up=true");
+            handover_queue::give_up();
+            false
         }
-    };
-    pages.replay(&records);
-    pages.finalize(handover_nonce);
-    super::note(format_args!("deferral replayed={}", records.len()));
-    records.len()
+    }
 }
 
 /// The outgoing app's live pages: each binding's page and a handle on its commands.
+#[derive(Default)]
 pub(crate) struct ClientPages(pub(crate) Vec<(u64, conn_web::proxy::PageClient)>);
 
 impl ClientPages {
+    /// The pages that are not in `others`.
+    pub(crate) fn without(self, others: &Self) -> Self {
+        let known = |page: u64| others.0.iter().any(|(other, _)| *other == page);
+        Self(
+            self.0
+                .into_iter()
+                .filter(|(page, _)| !known(*page))
+                .collect(),
+        )
+    }
+
     /// Freezes and seals every page's input. Returns how many sealed.
     pub(crate) fn freeze_and_seal(&self) -> usize {
         self.0
@@ -607,31 +694,46 @@ impl ClientPages {
 }
 
 impl OutgoingPages for ClientPages {
-    fn reclaim(&self) {
+    fn take_back(&self) -> bool {
+        let mut back = true;
         for (page, client) in &self.0 {
+            if !client.is_frozen() || !client.is_open() {
+                continue;
+            }
             if let Err(err) = client.reclaim_controller_and_unfreeze() {
-                log::warn!("handover: page {page} was not reclaimed: {err}");
-                client.unfreeze();
+                log::warn!("handover: page {page} is not back: {err}");
+                back &= !client.is_open();
             }
         }
+        back
     }
 
-    fn replay(&self, records: &[QueuedRecord]) {
+    fn deliver(&self, records: &[QueuedRecord]) -> bool {
         use conn_panel_browser::handover_queue::QueuedInput;
         for record in records {
-            let Some((_, client)) = self.0.iter().find(|(page, _)| *page == record.page) else {
+            let client = self.0.iter().find(|(page, _)| *page == record.page);
+            let Some((_, client)) = client.filter(|(_, client)| client.is_open()) else {
+                // Its page closed.
                 continue;
             };
-            let replayed = match &record.input {
+            let sent = match &record.input {
                 QueuedInput::Event { event } => client.replay_input(event.clone(), record.replay),
                 QueuedInput::Edit { command } => {
                     client.replay_edit_command(*command, record.replay)
                 }
             };
-            if let Err(err) = replayed {
-                log::warn!("handover: a queued input was not replayed: {err}");
+            if let Err(err) = sent
+                && client.is_open()
+            {
+                log::warn!("handover: a queued input was not sent: {err}");
+                return false;
             }
         }
+        // Behind the keys, which were typed before the page lost the focus.
+        for (_, client) in &self.0 {
+            let _ = client.send_kept_focus();
+        }
+        true
     }
 
     fn finalize(&self, handover_nonce: u64) {

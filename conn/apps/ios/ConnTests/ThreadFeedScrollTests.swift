@@ -427,7 +427,7 @@ extension ThreadFeedScrollTests {
     }
 
     private static func screen(_ store: CoreStore, _ thread: String) -> ThreadView {
-        ThreadView(store: store, threadId: thread, initialTitle: "Test", initialProjectTitle: nil, initialBranch: nil,
+        ThreadView(store: store, threadId: thread, initialTitle: "Test",
                    initialSettled: false, onOpenThread: { _, _ in }, onOpenLink: { _ in }, onTemplate: { _ in },
                    onOpenPullRequest: { _ in })
     }

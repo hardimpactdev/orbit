@@ -186,7 +186,7 @@ final class CoreStore {
     /// Bumped by every link and by anything that supersedes one; a resolution applies only under
     /// the generation it started with.
     @ObservationIgnored private var linkGeneration: UInt64 = 0
-    /// The Hub client that resolves task agents' links, made on first use.
+    /// The app's one Hub client (`hubClient`).
     @ObservationIgnored private var linkOrbit: OrbitCore?
     /// Asks Hub where a task agent's link stands (`OrbitCore.resolveAgentLink`). Tests replace it.
     @ObservationIgnored var resolveAgentLink: (@MainActor (FfiAgentLinkTarget) async throws -> FfiAgentLinkDisposition)?
@@ -281,23 +281,21 @@ final class CoreStore {
         }
     }
 
-    @ObservationIgnored private var pullRequestFollower: PullRequestChangeFollower?
+    /// Hub's change notices for the visible screen. Only the root store follows them.
+    @ObservationIgnored lazy var realtime = OrbitRealtime(hub: .init(
+        start: { [weak self] listener in try self?.hubClient().startRealtime(listener: listener) },
+        stop: { [weak self] in self?.linkOrbit?.stopRealtime() },
+        retry: { [weak self] in self?.linkOrbit?.retryAfterAccessRefresh() }))
 
-    /// Hub's pull request notices while the Pull requests page is on screen.
-    var pullRequestChanges: PullRequestChangeFollower {
-        if let pullRequestFollower { return pullRequestFollower }
-        let created = PullRequestChangeFollower(
-            listen: { [weak self] changed in
-                guard let orbit = try? self?.hubClient() else { return }
-                orbit.startRealtime(listener: PullRequestsListener(changed))
-            },
-            stop: { [weak self] in self?.linkOrbit?.stopRealtime() })
-        pullRequestFollower = created
-        return created
+    /// The workspace is on screen in the foreground: follows Hub's notices, if nothing does yet.
+    func followHub() {
+        guard scope.isEmpty, !inBackground else { return }
+        realtime.start()
     }
 
-    /// The Hub client shared by task agents' links and the Pull requests page, made on first use.
-    private func hubClient() throws -> OrbitCore {
+    /// The app's one Hub client, for Tasks, Pull requests, task agents' links and Hub's notices. Made
+    /// on first use.
+    func hubClient() throws -> OrbitCore {
         if let linkOrbit { return linkOrbit }
         let created = try OrbitCore(hubUrl: Self.taskHub)
         linkOrbit = created
@@ -321,12 +319,13 @@ final class CoreStore {
     @ObservationIgnored private var receivedInitialPath = false
     @ObservationIgnored private var inBackground = false
 
-    private func pathChanged(available: Bool) {
+    func pathChanged(available: Bool) {
         defer { receivedInitialPath = true }
         guard receivedInitialPath, available, !inBackground else { return }
         for store in [self] + Array(linked.values) {
             store.core?.probe(rebindQuic: true)
         }
+        if scope.isEmpty { realtime.restart() }
         Task { await discoverLinked() }
     }
 
@@ -436,6 +435,16 @@ final class CoreStore {
         case let .failed(message, _, _) where hasConnected: .failed(message: message)
         default: nil
         }
+    }
+
+    /// The connection that is up now.
+    var liveConnection: UInt64? { status == .connected ? state?.connectionId : nil }
+
+    /// Reads the Hub's Project names and icons into this store's thread list. A failed read keeps
+    /// what is shown.
+    func refreshProjectIdentity() async {
+        guard liveConnection != nil, let session else { return }
+        _ = try? await session.refreshProjectIdentity()
     }
 
     var isPaired: Bool {
@@ -873,6 +882,52 @@ final class CoreStore {
         return try await core.turnPatch(threadId: thread, turn: turn)
     }
 
+    // MARK: Voice call
+
+    /// This store's call with Codex. Tests replace its hardware.
+    @ObservationIgnored var voiceCall = VoiceCallController()
+
+    /// Why the phone of the open thread cannot start a call now.
+    enum VoiceCallBlock: Equatable {
+        case notConnected, ending, working, goal, sending, unsupported
+
+        var hint: String {
+            switch self {
+            case .notConnected: "Not connected"
+            case .ending: "The last call is still ending"
+            case .working: "Codex is working"
+            case .goal: "Codex is working toward a goal"
+            case .sending: "A message is on its way"
+            case .unsupported: "This server does not support voice calls yet"
+            }
+        }
+    }
+
+    func voiceCallBlock(_ threadId: String) -> VoiceCallBlock? {
+        guard let connection = liveConnection, let thread = openThread, thread.threadId == threadId else { return .notConnected }
+        if voiceCall.unsupportedConnection == connection { return .unsupported }
+        if voiceCall.isEnding(on: threadId) { return .ending }
+        if thread.working { return .working }
+        switch thread.openState.goal?.status {
+        case .active, .checking: return .goal
+        default: break
+        }
+        // A reply that is still going would start its turn under the call.
+        return thread.outbox.contains { $0.state != .failed } ? .sending : nil
+    }
+
+    /// Calls Codex on the open thread, on the connection that is up now. The server has the last
+    /// word: it refuses a thread that became busy meanwhile.
+    func startVoiceCall(threadId: String) {
+        guard voiceCallBlock(threadId) == nil, let connection = liveConnection else { return }
+        voiceCall.start(thread: threadId, connection: connection) { [weak self] sdp in
+            guard let self, liveConnection == connection, openThreadId == threadId, let core else {
+                throw FfiVoiceCallError.Disconnected
+            }
+            return core.startVoiceCall(threadId: threadId, sdp: sdp)
+        }
+    }
+
     func setupFeed(thread: String) throws -> WorktreeSetupFeed {
         guard let core, status == .connected else { throw URLError(.notConnectedToInternet) }
         return try core.worktreeSetup(threadId: thread)
@@ -881,7 +936,10 @@ final class CoreStore {
     func openThread(_ threadId: String) {
         guard openThreadId != threadId else { return }
         perfMark(stage: "swift.open_thread_call")
-        if let previous = openThreadId { persist(position, for: previous) }
+        if let previous = openThreadId {
+            persist(position, for: previous)
+            voiceCall.end(on: previous)
+        }
         if let openThread { coveredThread = openThread }
         openThread = nil
         resyncing = false
@@ -1000,6 +1058,7 @@ final class CoreStore {
     }
 
     func closeThread(_ threadId: String) {
+        voiceCall.end(on: threadId)
         if openThreadId == threadId {
             persist(position, for: threadId)
             openThreadId = nil
@@ -1025,6 +1084,12 @@ final class CoreStore {
         // needs the server now.
         guard sender.status == .connected || reply, let core = sender.core, drafts[draftKey] === draft,
               draft.hasContent, !draft.locked else { return nil }
+        // The server refuses messages until it has ended the thread's call, not only until the hang-up.
+        if case let .reply(threadId, _) = target, voiceCall.isActive(on: threadId) || voiceCall.isEnding(on: threadId) {
+            draft.error = voiceCall.isActive(on: threadId)
+                ? VoiceCallController.Text.hangUpFirst : VoiceCallController.Text.stillEnding
+            return nil
+        }
         draft.error = nil
         let epoch = identityEpoch
         let senderEpoch = sender.identityEpoch
@@ -1640,6 +1705,7 @@ final class CoreStore {
     }
 
     func disconnect() {
+        voiceCall.leaveServer()
         supersedeLinks()
         imageThumbnails.clear()
         discardComposerDrafts()
@@ -1670,16 +1736,22 @@ final class CoreStore {
         switch phase {
         case .active:
             endBackgroundTask()
+            let returned = inBackground
             for store in stores {
                 store.inBackground = false
                 store.session?.foreground()
             }
+            if returned, scope.isEmpty { realtime.restart() }
         case .background:
             guard !inBackground else { return }
+            if scope.isEmpty { realtime.stop() }
             discoveryRun?.cancel()
             discoveryRun = nil
             demandRefreshTask?.cancel()
             let sessions = stores.compactMap(\.session)
+            // Before the connection pauses, so the hang-up still goes out on it.
+            let calls = stores.map(\.voiceCall)
+            for call in calls { call.end(because: VoiceCallController.Text.background) }
             let task = UIApplication.shared.beginBackgroundTask(withName: "Save conversations") { [weak self] in
                 self?.endBackgroundTask()
             }
@@ -1694,6 +1766,7 @@ final class CoreStore {
                     for session in sessions {
                         group.addTask { await session.finishBackground() }
                     }
+                    for call in calls { group.addTask { await call.released() } }
                 }
                 if backgroundTask == task { endBackgroundTask() }
             }
@@ -1931,6 +2004,7 @@ final class CoreStore {
             hasFleetAnswer = false
             orbitOff = false
             hasPrimaryInventory = false
+            voiceCall.leaveServer()
             openThread = nil
             coveredThread = nil
             openThreadId = nil
@@ -1938,6 +2012,7 @@ final class CoreStore {
         // The pump may publish its first inventory before the session attaches its core.
         let wasAttached: Bool = if case .live = state?.phase { state?.connectionId == newState.connectionId } else { false }
         state = newState
+        voiceCall.connectionChanged(to: liveConnection)
         if case .live = newState.phase, !wasAttached { handleShell(connectionId: newState.connectionId) }
         if newState.hasConnected { coldLaunchSession = nil }
         switch newState.phase {
@@ -2037,6 +2112,7 @@ final class CoreStore {
 
     private func discardThread(_ threadId: String) {
         drafts[.thread(threadId)] = nil
+        voiceCall.end(on: threadId)
         if openThreadId == threadId {
             position = nil
             pendingSeek = nil
@@ -2145,21 +2221,6 @@ private final class SessionBridge: SessionListener, @unchecked Sendable {
 
     func onProvidersChanged() {
         Task { @MainActor [weak store] in store?.handleProvidersChanged() }
-    }
-}
-
-/// Hub's pull request notices, handed over on the main actor.
-private final class PullRequestsListener: OrbitListener, @unchecked Sendable {
-    private let changed: @MainActor () -> Void
-
-    init(_ changed: @escaping @MainActor () -> Void) { self.changed = changed }
-
-    func onTasksChanged(taskId: Int64?) {}
-    func onRealtimeStatus(status: FfiTasksLiveStatus) {}
-    func onFleetChanged() {}
-    func onProfileChanged() {}
-    func onPullRequestsChanged() {
-        Task { @MainActor [changed] in changed() }
     }
 }
 

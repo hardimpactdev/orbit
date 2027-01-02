@@ -23,7 +23,7 @@ use super::card_face::{
 };
 use super::color::{hsla, hsla_alpha};
 use super::spinner::TurningArc;
-use super::{ChatView, MONO_FONT_FAMILY, icons};
+use super::{ChatView, MONO_FONT_FAMILY, OUTPUT_FONT_PX, OUTPUT_LINE_HEIGHT_PX, icons};
 use crate::a11y::ConnA11yExt as _;
 
 /// A stage row's text: 13px on the card's list line.
@@ -560,8 +560,8 @@ impl ChatView {
             .border_color(hsla_alpha(self.tokens.border, 0.80))
             .bg(hsla(self.tokens.code_background))
             .font_family(MONO_FONT_FAMILY)
-            .text_size(px(12.0))
-            .line_height(px(18.0))
+            .text_size(px(OUTPUT_FONT_PX))
+            .line_height(px(OUTPUT_LINE_HEIGHT_PX))
             .text_color(if failed {
                 hsla(self.tokens.destructive)
             } else {

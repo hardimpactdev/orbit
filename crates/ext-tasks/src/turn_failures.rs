@@ -20,9 +20,6 @@ use crate::store::{self, sql, ts};
 /// Starts the `run_id` of a row that names the cause of a flag no Conn run raised. The flag's event ID follows.
 pub(crate) const FLAG: &str = "flag:";
 
-/// The longest class or code kept, in bytes.
-const MAX_WORD: usize = 64;
-
 /// One run's failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TurnFailure {
@@ -31,16 +28,24 @@ pub(crate) struct TurnFailure {
     pub code: Option<String>,
 }
 
-/// `text` when it is one plain identifier or number that no redaction rule touches. A provider's code is untrusted.
+/// `text` when it is one plain word. A provider's code is untrusted.
 fn word(text: Option<&str>) -> Option<String> {
-    let text = text?.trim();
-    let name = text.starts_with(|c: char| c.is_ascii_alphabetic())
-        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    let number = text.parse::<i32>().is_ok();
-    ((name || number)
-        && text.len() <= MAX_WORD
-        && orbit_redact::redact_credentials(&orbit_redact::redact_text(text)) == text)
-        .then(|| text.to_owned())
+    text.and_then(orbit_redact::plain_word)
+}
+
+/// The exact tool refusal safe to log, and its subcode (or the tool if no code was given).
+/// A plain word must match in full, including any whitespace the redactor would trim.
+pub(crate) fn refused_tool(error: &Refusal) -> Option<(&str, &str)> {
+    let refusal = error
+        .message
+        .strip_prefix("conn.prompt_refused: Conn refused ")?;
+    let plain = |word: &str| orbit_redact::plain_word(word).as_deref() == Some(word);
+    let code = match refusal.split_once(' ') {
+        None => refusal,
+        Some((tool, code)) if plain(tool) => code.strip_prefix('(')?.strip_suffix(')')?,
+        Some(_) => return None,
+    };
+    plain(code).then_some((refusal, code))
 }
 
 impl TurnFailure {
@@ -74,10 +79,28 @@ impl TurnFailure {
         }
     }
 
-    /// Why a turn's prompt did not go out, with the last part of the refusal's code. The message can hold a provider's or
-    /// a person's text, so it is never read.
+    /// Only known agent envelopes can refine a generic dispatch error. Never keep their free text.
     pub(crate) fn dispatch(error: &Refusal) -> Self {
-        let reason = match error.code {
+        let code = match error.code {
+            "conn.prompt_failed" if error.message.starts_with("conn.provider_cli_missing:") => {
+                "conn.provider_cli_missing"
+            }
+            "conn.prompt_failed" if error.message.starts_with("conn.instance_unavailable:") => {
+                "conn.instance_unavailable"
+            }
+            "conn.prompt_failed" => {
+                if let Some((_, code)) = refused_tool(error) {
+                    return Self {
+                        reason: TurnFailureReason::DispatchFailed,
+                        class: Some("prompt_refused".into()),
+                        code: Some(code.to_owned()),
+                    };
+                }
+                error.code
+            }
+            code => code,
+        };
+        let reason = match code {
             "tasks.instance_unavailable" | "conn.instance_unavailable" => {
                 TurnFailureReason::InstanceUnavailable
             }
@@ -90,7 +113,7 @@ impl TurnFailure {
         Self {
             reason,
             class: None,
-            code: word(error.code.rsplit('.').next()),
+            code: word(code.rsplit('.').next()),
         }
     }
 }
@@ -223,12 +246,15 @@ async fn write(
 
 /// The run's retry was claimed and its prompt saved, in the caller's transaction.
 pub(crate) async fn retried(task: i64, run: &str) -> HostResult<()> {
-    sql("UPDATE task_turn_failures SET outcome = 'retried' WHERE task_id = ?1 AND run_id = ?2 AND outcome = 'waiting'")?
-        .bind(task)
-        .bind(run)
-        .statement()
-        .await
-        .map_err(crate::database_error)?;
+    sql(
+        "UPDATE task_turn_failures SET outcome = 'retried', retries = retries + 1
+         WHERE task_id = ?1 AND run_id = ?2 AND outcome = 'waiting'",
+    )?
+    .bind(task)
+    .bind(run)
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
     Ok(())
 }
 
@@ -261,6 +287,30 @@ pub(crate) async fn undecided(
         return Ok(None);
     };
     stored(&row).map(Some)
+}
+
+/// Why run `run` of `task` did not end well, or `None` when it did.
+pub(crate) async fn ended_badly(task: i64, run: &str) -> HostResult<Option<TurnFailureReason>> {
+    let reason = sql("SELECT reason FROM task_turn_failures
+         WHERE task_id = ?1 AND run_id = ?2 AND outcome <> 'settled'")?
+    .bind(task)
+    .bind(run)
+    .scalar::<String>()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(reason.as_deref().map(TurnFailureReason::parse))
+}
+
+/// Whether Orbit gave run `run` of `task` up, rather than Conn reporting how it ended: the run can still go on there.
+pub(crate) async fn given_up(task: i64, run: &str) -> HostResult<bool> {
+    Ok(ended_badly(task, run).await?.is_some_and(|reason| {
+        matches!(
+            reason,
+            TurnFailureReason::Stalled
+                | TurnFailureReason::Unconfirmed
+                | TurnFailureReason::InstanceUnavailable
+        )
+    }))
 }
 
 /// The failure and its time in a row of `reason, error_class, error_code, failed_at`.
@@ -328,8 +378,8 @@ pub(crate) async fn shown(ids: &str) -> store::Result<HashMap<i64, Shown>> {
                 reason: TurnFailureReason::parse(&row.try_get::<String>(2)?)
                     .as_str()
                     .to_owned(),
-                error_class: row.try_get(3)?,
-                error_code: row.try_get(4)?,
+                error_class: word(row.try_get::<Option<String>>(3)?.as_deref()),
+                error_code: word(row.try_get::<Option<String>>(4)?.as_deref()),
                 retries: row.try_get(5)?,
                 failed_at: store::parse_time(&row.try_get::<String>(6)?)?,
             },
@@ -415,6 +465,76 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_keeps_only_exact_agent_subcodes() {
+        use TurnFailureReason::{DispatchFailed, InstanceUnavailable};
+        let dispatch = |message: &str| {
+            TurnFailure::dispatch(&Refusal::new(502, "conn.prompt_failed", message))
+        };
+        for (message, reason, class, code) in [
+            (
+                "conn.prompt_refused: Conn refused open_folder (folder_owned_by_other_project)",
+                DispatchFailed,
+                Some("prompt_refused"),
+                "folder_owned_by_other_project",
+            ),
+            (
+                "conn.prompt_refused: Conn refused open_folder",
+                DispatchFailed,
+                Some("prompt_refused"),
+                "open_folder",
+            ),
+            (
+                "conn.provider_cli_missing: TOKEN=synthetic-test-value",
+                DispatchFailed,
+                None,
+                "provider_cli_missing",
+            ),
+            (
+                "conn.instance_unavailable: /srv/private",
+                InstanceUnavailable,
+                None,
+                "instance_unavailable",
+            ),
+        ] {
+            let failure = dispatch(message);
+            assert_eq!(
+                (
+                    failure.reason,
+                    failure.class.as_deref(),
+                    failure.code.as_deref()
+                ),
+                (reason, class, Some(code))
+            );
+        }
+        let generic = dispatch("untrusted");
+        for suffix in [
+            "",
+            "tool (code) trailing",
+            "tool ( code)",
+            "tool (code )",
+            "tool (code",
+            "tool ()",
+            "tool  (code)",
+            "tool (TOKEN=synthetic-test-value)",
+            "/srv/private (code)",
+            "tool\n",
+        ] {
+            assert_eq!(
+                dispatch(&format!("conn.prompt_refused: Conn refused {suffix}")),
+                generic
+            );
+        }
+        for message in [
+            "prefix conn.provider_cli_missing:",
+            "conn.instance_unavailable_extra:",
+            "conn.prompt_refused: denied",
+            "conn.other: Conn refused tool",
+        ] {
+            assert_eq!(dispatch(message), generic);
+        }
+    }
+
+    #[test]
     fn turn_failure_words_never_carry_a_secret_or_free_text() {
         for kept in [
             "provider_error",
@@ -433,7 +553,7 @@ mod tests {
             "ghp_synthetic_test_value",
             "/srv/private/path",
             "retry later",
-            &"x".repeat(MAX_WORD + 1),
+            &"x".repeat(orbit_redact::MAX_WORD + 1),
         ] {
             assert_eq!(word(Some(dropped)), None, "{dropped}");
         }

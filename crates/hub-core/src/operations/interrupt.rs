@@ -290,6 +290,9 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                 fdb::set_status(id, fdb::status::FAILED, Some(CODE), now).await?;
             }
         }
+        // Only a restore ends one: a restart resumes it. The node says itself what it confirmed: one that holds something newer than
+        // the backup waits for an operator.
+        firewall::ACCESS | firewall::UFW_RETIRE => fdb::forget_switch(&op.node, op.id).await?,
         kinds::MACOS_APP_INSTALL => {
             if let Some(app_id) = text("app") {
                 let package = text("package").unwrap_or(app_id);
@@ -416,6 +419,47 @@ mod tests {
         assert_eq!(ended.error_code.as_deref(), Some(CODE));
         assert_eq!(ended.error, Some(error(&op)));
         assert_eq!(ended.input, json!({"task_id": 7}));
+
+        // It counted once, whatever ends it again: a repeated finish with another outcome, or the next restart.
+        let node = db::node_ids::require("gw").await.unwrap().to_string();
+        let counted = async || crate::testing::counted_operations("tasks.provision", &node).await;
+        assert_eq!(counted().await, ([0, 1, 0], 1));
+        let again = db::Operation {
+            status: db::Status::Succeeded,
+            finished_at: Some(Utc::now()),
+            ..op.clone()
+        };
+        db::finish_operation(&again).await.unwrap();
+        super::super::resume(&state, |_, _| None).await.unwrap();
+        assert_eq!(counted().await, ([0, 1, 0], 1));
+
+        // A cancel is a status of its own. The transaction that ends the Operation takes the count with it.
+        let mut cancelled = interrupted("tasks.provision", json!({"task_id": 8}));
+        cancelled.created_at = Utc::now() - chrono::TimeDelta::seconds(90);
+        db::insert_operation(&cancelled).await.unwrap();
+        cancelled.status = db::Status::Cancelled;
+        cancelled.finished_at = Some(cancelled.created_at + chrono::TimeDelta::seconds(90));
+        let rolled_back = db::transaction(async |_| {
+            db::finish_operation_in_tx(&cancelled).await?;
+            assert_eq!(counted().await, ([0, 1, 1], 2));
+            Err::<(), _>(laravel::Error::msg("roll back"))
+        })
+        .await;
+        assert!(rolled_back.is_err());
+        assert_eq!(counted().await, ([0, 1, 0], 1));
+        let open = db::get_operation(cancelled.id).await.unwrap().unwrap();
+        assert_eq!(open.status, db::Status::Running);
+        db::finish_operation(&cancelled).await.unwrap();
+        assert_eq!(counted().await, ([0, 1, 1], 2));
+        let all = db::counters::read().await.unwrap();
+        let durations = &all.durations[0];
+        // 90 seconds: above the bounds up to 60, within 120.
+        assert_eq!(durations.cumulative[4..6], [1, 2]);
+        assert!(
+            (90_000..91_000).contains(&durations.sum_ms),
+            "{durations:?}"
+        );
+        assert!(durations.baseline.zero, "it stood at zero while it ran");
     }
 
     /// A route:destroy the snapshot held running ends with its Route `removing`. The first startup after the restore

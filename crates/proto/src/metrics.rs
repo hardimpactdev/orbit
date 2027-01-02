@@ -1,11 +1,94 @@
 //! Exporter configuration and Caddy scrape targets.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use serde::{Deserialize, Serialize};
 
 pub const NODE_EXPORTER_PORT: u16 = 9100;
 pub const CADDY_METRICS_PORT: u16 = 19101;
+/// Where Prometheus listens on the node that runs Metrics, on the loopback address only.
+pub const PROMETHEUS_PORT: u16 = 19090;
+/// How often Prometheus scrapes each target, in seconds.
+pub const SCRAPE_SECONDS: i64 = 60;
+/// The Prometheus job that scrapes the Hub's event counters.
+pub const EVENT_COUNTERS_JOB: &str = "event-counters";
+/// The Prometheus job that scrapes the message bus through the Hub.
+pub const BUS_JOB: &str = "bus";
+
+/// Whether `label` can be a name in the Hub's event counters, such as a command, a node or a model, and not free text. It has nothing
+/// that a query would have to escape.
+#[must_use]
+pub fn is_label(label: &str) -> bool {
+    (1..=100).contains(&label.len())
+        && label
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.:/@+[]".contains(&c))
+}
+
+/// Where the agent of a Linux node writes what it measures itself, for the `node_exporter` to show. The native one's package reads this
+/// folder by itself.
+pub const TEXTFILE_DIRECTORY: &str = "/var/lib/prometheus/node-exporter";
+
+/// The arguments of the `node_exporter` that runs in Docker, which sees the node under [`crate::docker::HOST_ROOT`].
+#[must_use]
+pub fn node_exporter_arguments(address: SocketAddrV4) -> Vec<String> {
+    let root = crate::docker::HOST_ROOT;
+    vec![
+        format!("--path.rootfs={root}"),
+        format!("--web.listen-address={address}"),
+        format!("--collector.textfile.directory={root}{TEXTFILE_DIRECTORY}"),
+    ]
+}
+
+/// The Prometheus job that scrapes the `node_exporter` of every node.
+pub const NODE_EXPORTER_JOB: &str = "node_exporter";
+/// The Prometheus job that scrapes the cAdvisor of every node.
+pub const CADVISOR_JOB: &str = "cadvisor";
+/// The metrics of cAdvisor that the CPU and memory of a Process are read from.
+pub const PROCESS_CPU: &str = "container_cpu_usage_seconds_total";
+pub const PROCESS_MEMORY: &str = "container_memory_working_set_bytes";
+/// The cgroup of the service of an Orbit Process, below that of the Instance it is in. `<id>` follows.
+pub const PROCESS_UNIT: &str = "/system[.]slice/orbit-process-";
+/// The port of the native cAdvisor, or the first free one after it when node_exporter is there. The one that runs in Docker has
+/// another, so both can run while one takes over.
+pub const NATIVE_CADVISOR_PORT: u16 = 19104;
+/// Has cAdvisor read what is under every Instance's own cgroup, `/lxc.payload.<Incus project>_<container>`.
+const INSTANCES_ARGUMENT: &str = "--raw_cgroup_prefix_whitelist=/lxc.payload.";
+
+/// What cAdvisor reads beside the node itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CadvisorReads {
+    /// The containers of the node's Docker.
+    Docker,
+    /// Those, and the Instances. cAdvisor matches cgroups by prefix only, so the groups inside an Instance come along, and
+    /// Prometheus drops them.
+    Instances,
+}
+
+/// The arguments of cAdvisor, in Docker and native.
+#[must_use]
+pub fn cadvisor_arguments(address: SocketAddrV4, reads: CadvisorReads) -> Vec<String> {
+    let mut arguments = vec![
+        format!("--listen_ip={}", address.ip()),
+        format!("--port={}", address.port()),
+        "--enable_metrics=cpu,memory".into(),
+        "--store_container_labels=false".into(),
+        // Leaves out the systemd units of the node.
+        "--docker_only=true".into(),
+    ];
+    if reads == CadvisorReads::Instances {
+        arguments.push(INSTANCES_ARGUMENT.into());
+    }
+    arguments
+}
+
+/// Whether a cAdvisor with these `arguments` was told to read the Instances ([`cadvisor_arguments`]).
+#[must_use]
+pub fn reads_instances(arguments: &[String]) -> bool {
+    arguments
+        .iter()
+        .any(|argument| argument == INSTANCES_ARGUMENT)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaddyMetricsListener {
@@ -33,6 +116,13 @@ const fn node_exporter_port() -> u16 {
 pub struct ExporterConverged {
     pub docker_available: bool,
     pub caddy_metrics_configured: bool,
+}
+
+/// The native cAdvisor of a node that hosts Instances and has no Docker.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CadvisorConverge {
+    pub wireguard_ip: Ipv4Addr,
+    pub port: u16,
 }
 
 /// The listener and routed Instances Caddy currently serves.

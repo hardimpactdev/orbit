@@ -3,12 +3,12 @@
 //! Visual parity with real Conn (`ChatComposer.tsx`, `ComposerSurface.tsx`,
 //! `ComposerControlsBar.tsx`, `ComposerPrimaryActions.tsx`, `ComposerSpeechButton.tsx`,
 //! `ProviderModelPicker.tsx`, `ComposerCommandMenu.tsx`):
-//! - Card: `16px` radius (`rounded-2xl`), `tokens.card` (light) / `tokens.shell_field` (dark)
-//!   fill, `1px` `tokens.shell_inner_border` hairline border.
-//! - Body: `px-4 pt-4 pb-2` (`16px` / `16px` / `8px`), `14px` text, `2` min lines, `8` max lines.
-//! - Footer: `px-2 pb-2` (`8px` / `8px`), right-aligned controls (`gap-2` = `8px`):
-//!   provider icon + model name (`28px` height), microphone button (`28px`, button only),
-//!   and `32px` round send button (or destructive stop button while working).
+//! Its shape and measures are the design lab's (`lab-gpui`, Composer), with its line included:
+//! - Card: `10px` corners, `tokens.card` (light) / `tokens.shell_field` (dark) fill, a `1px` line,
+//!   `93px` high with two lines of text.
+//! - Body: the text `16px` from the sides and `10px` under the top, `14/22`, `2` to `8` lines.
+//! - Footer: `4px` under the text, `28px` controls with `8px` corners, `4px` apart. The attach
+//!   icon starts where the text does; the send (or stop) button ends `6px` from the edges.
 
 mod actions;
 mod branch_picker;
@@ -36,6 +36,7 @@ pub(crate) use self::actions::{FollowUpBehavior, SendDispatch};
 pub(crate) use self::branch_picker::{BranchAction, BranchContext};
 pub(crate) use self::context_meter::ContextWindowSnapshot;
 pub(crate) use self::machine_picker::{MachineChoice, MachinePicker, MachineState};
+pub(super) use self::menus::goal_command_supported;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -66,9 +67,22 @@ use super::composer_state::{
 pub(super) const COMPOSER_PLACEHOLDER: &str = super::composer_state::DEFAULT_COMPOSER_PLACEHOLDER;
 pub(super) const COMPOSER_MIN_LINES: usize = 2;
 pub(super) const COMPOSER_MAX_LINES: usize = 8;
+/// The height of a line of the prompt.
+const TEXT_LINE_PX: f32 = 22.0;
 
-/// Composer card corner radius matching Conn's `rounded-2xl` (`16px`).
-const COMPOSER_RADIUS_PX: f32 = 16.0;
+/// The composer's corners, which everything attached to it shares.
+pub(super) const COMPOSER_RADIUS_PX: f32 = conn_ui::chrome::BAR_CONTROL_RADIUS_PX;
+/// The composer's line, which its padding stands inside.
+const COMPOSER_LINE_PX: f32 = 1.0;
+/// From the inside of the composer's line to its text.
+const TEXT_INSET_PX: f32 = super::COMPOSER_TEXT_PX - COMPOSER_LINE_PX;
+/// From the composer's line to the text under it, and from its other sides to the tools.
+const CARD_PAD_TOP_PX: f32 = 10.0;
+const CARD_PAD_PX: f32 = 5.0;
+/// From the text to the tools, and from one tool to the next.
+const TOOLS_GAP_PX: f32 = 4.0;
+/// From staged files to the text under them.
+const STRIP_GAP_PX: f32 = 14.0;
 /// Side of a staged image's chip in the attachment strip, in logical px.
 const STAGED_CHIP_PX: f32 = 64.0;
 /// Composer card shadow: a large blur, a low alpha and a small upward offset. GPUI's blur radius
@@ -78,13 +92,10 @@ const COMPOSER_SHADOW_BLUR_PX: f32 = 32.0;
 const COMPOSER_SHADOW_OFFSET_Y_PX: f32 = -4.0;
 const COMPOSER_SHADOW_ALPHA_DARK: f32 = 0.22;
 const COMPOSER_SHADOW_ALPHA_LIGHT: f32 = 0.08;
-/// Bottom gap below the composer card when the context strip is hidden: the card's bottom
-/// lines up with the bottom of the sidebar's last line (Conn's `sm:h-[1.25rem]` was 4px lower).
-const COMPOSER_BOTTOM_SPACER_PX: f32 =
-    crate::sidebar::thread_list::SIDEBAR_LAST_LINE_BOTTOM_INSET_PX;
 /// Symmetric vertical margin around the `22px` bottom context strip (`9px` top + `9px` bottom)
 /// so the strip sits visually balanced between the composer card and the bottom of the chat card.
 const CONTEXT_STRIP_VERTICAL_MARGIN_PX: f32 = 9.0;
+const CONTEXT_STRIP_PX: f32 = 22.0;
 /// Maximum width of the model name label in the trigger (`max-w-56` = `224px`).
 const MODEL_LABEL_MAX_WIDTH_PX: f32 = 224.0;
 /// Maximum file mention results requested from `projects.searchEntries`.
@@ -166,11 +177,17 @@ impl DictationState {
 }
 
 /// Active queued-message edit session in the composer (`useQueuedRunEdit.ts`).
+///
+/// The edit has the editor under a key of its own (`composer_state::queued_edit_key`). The note it
+/// stands in for and a question's answer stay parked under theirs, whichever request shows.
 #[derive(Clone, Debug, PartialEq)]
 struct EditingQueuedRun {
     run_id: String,
-    /// Draft text captured before entering edit mode, restored on cancel or save.
-    saved_draft: String,
+    /// The draft key of the thread the message is queued in: an edit that ends without Save or
+    /// Cancel leaves its revision there.
+    thread_key: String,
+    /// The draft to show once the edit ends: the thread's, or the answer of its question on top.
+    next_key: String,
     /// The queued message's text as Edit loaded it: what the revision is compared with.
     queued_text: String,
     /// Attachments already uploaded on the queued message (removable locally until saved).
@@ -255,6 +272,13 @@ pub(crate) struct Composer {
     thread_branch: Option<String>,
     worktree_active: bool,
     is_draft: bool,
+    /// Whether it stands at the thread's bottom, under messages. A draft's does once its first
+    /// message shows, before the server has started the thread.
+    docked: bool,
+    /// The most lines of text shown before the prompt scrolls.
+    max_lines: usize,
+    /// The height of the card around its text, from the last frame.
+    card_around_text_px: f32,
     /// Mirrors Conn's `settings.persistComposerContextStrip` (`BranchToolbar.logic.ts:72`).
     persist_context_strip: bool,
     /// What tucks under the card's bottom edge: the chat's goal tray. The card paints over its
@@ -329,8 +353,8 @@ pub(crate) struct Composer {
     picker_highlighted_index: usize,
     /// Composer width and distance from the top of the window to its picker anchor.
     picker_room_px: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
-    /// The thread's layout (`ChatView::set_width`): its lane padding and whether the trigger
-    /// has room for the effort word.
+    /// The thread's layout (`ChatView::set_width`): whether the trigger has room for the effort
+    /// word.
     chat_width: super::ChatWidth,
     active_trigger: Option<ComposerTrigger>,
     dismissed_trigger_text: Option<String>,
@@ -517,6 +541,13 @@ impl Composer {
             thread_branch: None,
             worktree_active: false,
             is_draft: false,
+            docked: true,
+            max_lines: COMPOSER_MAX_LINES,
+            card_around_text_px: 2.0 * COMPOSER_LINE_PX
+                + CARD_PAD_TOP_PX
+                + TOOLS_GAP_PX
+                + footer::FOOTER_CONTROL_HEIGHT_PX
+                + CARD_PAD_PX,
             persist_context_strip: false,
             below_card: None,
             below_card_focused: None,
@@ -566,7 +597,7 @@ impl Composer {
             picker_provider_filter: None,
             picker_highlighted_index: 0,
             picker_room_px: std::rc::Rc::default(),
-            chat_width: super::ChatWidth::Regular,
+            chat_width: super::ChatWidth::default(),
             active_trigger: None,
             dismissed_trigger_text: None,
             menu_highlighted_index: 0,
@@ -937,14 +968,6 @@ impl Composer {
         }
     }
 
-    /// True while the editor shows a non-empty answer to the question of timeline entry
-    /// `entry_id`: the user is answering it, so the request stack keeps it on top.
-    pub(crate) fn is_answering_question(&self, entry_id: &str, cx: &gpui_kit::App) -> bool {
-        self.drafts.active_key()
-            == Some(super::composer_state::question_answer_draft_key(entry_id).as_str())
-            && !self.textarea.read(cx).value().trim().is_empty()
-    }
-
     /// Sets the pending approval or question a send answers.
     pub(crate) fn set_pending_request(
         &mut self,
@@ -1013,23 +1036,59 @@ impl Composer {
         }
     }
 
-    /// Marks whether the composer is currently composing a new-thread draft and whether launch is
-    /// in flight.
+    /// Marks whether the composer is currently composing a new-thread draft, whether it is `docked`
+    /// under messages, and whether launch is in flight.
     pub(crate) fn set_draft_mode(
         &mut self,
         is_draft: bool,
+        docked: bool,
         submitting: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.is_draft == is_draft && self.submitting == submitting {
+        if (self.is_draft, self.docked, self.submitting) == (is_draft, docked, submitting) {
             return;
         }
         if self.is_draft != is_draft {
             self.close_overlays(cx);
         }
         self.is_draft = is_draft;
+        self.docked = docked;
         self.submitting = submitting;
         cx.notify();
+    }
+
+    /// Shows at most `lines` of the prompt; the rest scrolls.
+    pub(crate) fn set_max_lines(&mut self, lines: usize, cx: &mut Context<'_, Self>) {
+        if self.max_lines != lines {
+            self.max_lines = lines;
+            self.textarea.update(cx, |input, cx| {
+                input.set_auto_grow(COMPOSER_MIN_LINES, lines, cx);
+            });
+        }
+    }
+
+    /// The least height of the docked composer: its card as last drawn (staged files and tools take
+    /// more lines in a narrow thread) with the fewest lines of text, and what stands under it. The
+    /// goal is the chat's to count.
+    pub(super) fn least_height_px(&self) -> f32 {
+        COMPOSER_MIN_LINES as f32 * TEXT_LINE_PX + self.card_around_text_px + self.bottom_px()
+    }
+
+    /// Notes what the card just drawn takes besides its text. A change lays the thread out again.
+    fn note_card_around_text(&mut self, height_px: f32, cx: &mut Context<'_, Self>) {
+        if (self.card_around_text_px - height_px).abs() > 0.5 {
+            self.card_around_text_px = height_px;
+            cx.notify();
+        }
+    }
+
+    /// The space under the docked card: the context strip with its margins, or the card's inset.
+    fn bottom_px(&self) -> f32 {
+        if self.persist_context_strip {
+            CONTEXT_STRIP_PX + 2.0 * CONTEXT_STRIP_VERTICAL_MARGIN_PX
+        } else {
+            super::COLUMN_INSET_PX
+        }
     }
 
     /// Whether the prompt input has the keyboard.
@@ -1039,7 +1098,8 @@ impl Composer {
     }
 
     /// The selection a saved session keeps, as (draft key, UTF-8 byte range): one still waiting
-    /// for its draft, else the shown draft's when it holds text.
+    /// for its draft, else the shown draft's when it holds text. A revised queued edit starts the
+    /// draft its thread keeps, so its selection is that draft's; an unchanged one leaves no text.
     pub(crate) fn saved_selection(
         &self,
         cx: &gpui_kit::App,
@@ -1047,7 +1107,12 @@ impl Composer {
         if self.pending_selection.is_some() {
             return self.pending_selection.clone();
         }
-        let key = self.drafts.active_key()?;
+        let key = match &self.editing_queued {
+            Some(editing) => self
+                .is_revised(editing, cx)
+                .then_some(editing.thread_key.as_str()),
+            None => self.drafts.active_key(),
+        }?;
         let input = self.textarea.read(cx);
         (!input.value().is_empty()).then(|| (key.to_owned(), input.selected_range()))
     }
@@ -1129,9 +1194,12 @@ impl Composer {
         }
     }
 
-    /// Shows the draft for `key` (a thread or the new-thread draft), parking the current one.
+    /// Shows the draft for `key` (a thread, its question's answer or the new-thread draft), parking
+    /// the current one. `thread_key` is the draft key of the thread `key` belongs to: a queued edit
+    /// of that thread keeps the editor, and `key` shows once it ends. Another thread ends it.
     pub(crate) fn sync_draft_key(
         &mut self,
+        thread_key: Option<&str>,
         key: Option<&str>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -1142,22 +1210,36 @@ impl Composer {
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.on_draft_changed(cx);
         }
+        if let Some(editing) = &mut self.editing_queued
+            && let Some(key) = key
+            && thread_key == Some(editing.thread_key.as_str())
+        {
+            if editing.next_key != key {
+                key.clone_into(&mut editing.next_key);
+            }
+            return;
+        }
         if self.drafts.active_key() == key {
             return;
         }
-        let current = match self.editing_queued.take() {
-            Some(editing) => {
-                cx.emit(ComposerEvent::CancelEditQueuedMessage);
-                self.draft_after_unsaved_edit(editing, cx)
-            }
-            None => ComposerDraft {
-                text: self.textarea.read(cx).value().to_string(),
-                attachments: std::mem::take(&mut self.attachments),
-            },
+        if self.park_unsaved_edit(cx) {
+            cx.emit(ComposerEvent::CancelEditQueuedMessage);
+        }
+        self.show_draft(key, window, cx);
+    }
+
+    /// Parks what the editor holds under its key and shows the draft of `key`.
+    pub(super) fn show_draft(
+        &mut self,
+        key: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let current = ComposerDraft {
+            text: self.textarea.read(cx).value().to_string(),
+            attachments: std::mem::take(&mut self.attachments),
         };
-        let Some(next) = self.drafts.switch(key, current) else {
-            return;
-        };
+        let next = self.drafts.switch(key, current).unwrap_or_default();
         self.close_overlays(cx);
         self.attachments = next.attachments;
         self.textarea.update(cx, |input, cx| {
@@ -1178,6 +1260,12 @@ impl Composer {
     }
 }
 
+/// The most lines the prompt shows with `spare_px` more than its least height.
+pub(super) fn lines_with(spare_px: f32) -> usize {
+    let more = (spare_px / TEXT_LINE_PX).clamp(0.0, COMPOSER_MAX_LINES as f32) as usize;
+    (COMPOSER_MIN_LINES + more).min(COMPOSER_MAX_LINES)
+}
+
 /// Composer card surface fill and border from `conn_theme::Tokens`.
 ///
 /// Mirrors Conn's `--shell-composer` (`var(--card)` in light, lifted surface in dark)
@@ -1186,7 +1274,7 @@ pub(crate) fn composer_surface_colors(tokens: &Tokens) -> (gpui_kit::Hsla, gpui_
     let bg = hsla(composer_fill(tokens));
     // Web Conn's glass is 80% over a 12px backdrop blur. GPUI has no per-element backdrop blur
     // (gpui-kit#3598), so the card stays opaque until it lands (Nick, 2026-11-23).
-    (bg, hsla(tokens.shell_inner_border))
+    (bg, conn_ui::chrome::bar_control_border(tokens))
 }
 
 /// The composer card's fill token: `card` in light, `shell_field` in dark. The queue tray

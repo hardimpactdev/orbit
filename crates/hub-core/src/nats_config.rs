@@ -53,8 +53,8 @@ pub fn from_env(
     tool: fn(&str, WireGuardNetwork) -> laravel::Application,
     offline_tool: fn(&Path, bool) -> laravel::Application,
 ) -> anyhow::Result<String> {
-    let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
-    let phase = db::nats_user::read_stored(Path::new(&db_path))?;
+    let db_path = crate::state::database_path()?;
+    let phase = db::nats_user::read_stored(&db_path)?;
     let keys = Keys::from_seed(&crate::state::nats_seed()?)?.in_phase(phase);
     let Some(url) = realtime_url()? else {
         return Ok(keys.server_config());
@@ -75,7 +75,7 @@ pub fn from_env(
 
     let host = url.host_str().context("missing NATS WebSocket host")?;
     let now = Utc::now();
-    let stored_root = read_stored_root_certificate(Path::new(&db_path));
+    let stored_root = read_stored_root_certificate(&db_path);
     if stored_root
         .as_deref()
         .is_some_and(|root_cert| existing_pem_valid(root_cert, path, host, now))
@@ -87,13 +87,12 @@ pub fn from_env(
         ));
     }
 
-    let db_path = Path::new(&db_path);
     let app = if stored_root.is_some() {
-        offline_tool(db_path, true)
+        offline_tool(&db_path, true)
     } else {
         tool(db_path.to_str().context("invalid ORBIT_DB")?, network)
     };
-    let root = root_of(&app, db_path)?;
+    let root = root_of(&app, &db_path)?;
     render_at(&keys, &root, &url, &listen.to_string(), &pem, now)
 }
 

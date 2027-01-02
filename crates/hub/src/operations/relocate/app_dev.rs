@@ -66,6 +66,12 @@ impl Playbook for AppDev {
 async fn admit(a: Admission<'_>) -> ApiResult<Map<String, Value>> {
     let (source, target) = (a.source.name.as_str(), a.target.name.as_str());
     let instances = idb::development_on(source).await?;
+    if !instances.is_empty() && a.source.settings.linux_arch() != a.target.settings.linux_arch() {
+        return Err(ApiError::conflict(
+            "instance.placement_conflict",
+            "Development containers require the same CPU architecture on both nodes.",
+        ));
+    }
     let replicated: Vec<i64> = db::replicas::enabled(None)
         .await?
         .into_iter()
@@ -116,13 +122,13 @@ async fn admit(a: Admission<'_>) -> ApiResult<Map<String, Value>> {
         admission::guard_private_routes(i, target).await?;
         admission::refuse_nested_fleet(i).await?;
         admission::check_development(a.state, i, target).await?;
-        ordered.push((i.is_default() || !copies.is_empty(), i.id));
+        ordered.push((i.has_own_seed() || !copies.is_empty(), i.id));
     }
     if task_slots > 0 {
         admission::check_task_capacity(a.target, task_slots).await?;
     }
     if has_conn(&ordered).await? {
-        crate::api::private_address(a.target)?;
+        crate::api::instances::conn_address(a.target)?;
     }
     ordered.sort();
     let instance_ids: Vec<i64> = ordered.into_iter().map(|(_, id)| id).collect();

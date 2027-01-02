@@ -49,6 +49,7 @@ pub(super) struct Scope {
     model_selection: Value,
     runtime_mode: String,
     has_policy_override: bool,
+    voice: bool,
     subagent: Option<String>,
 }
 
@@ -67,6 +68,7 @@ impl Turn {
             model_selection: self.model_selection.clone(),
             runtime_mode: self.runtime_mode.clone(),
             has_policy_override: self.has_policy_override,
+            voice: self.voice,
             subagent: self.subagent.clone(),
         }
     }
@@ -839,19 +841,36 @@ impl<E: Env> Mapper<E> {
         );
     }
 
+    /// Marks the subagents that `native_turn` spawned as a voice turn's, and names them.
+    pub(super) fn mark_voice_children(&mut self, native_turn: &str) -> HashSet<String> {
+        let spawned = |sub: &Sub| sub.parent.native_turn_id == native_turn;
+        let mut children = HashSet::new();
+        for (child, sub) in self.subagents.iter_mut().filter(|(_, sub)| spawned(sub)) {
+            sub.parent.voice = true;
+            children.insert(child.clone());
+        }
+        children
+    }
+
     /// `updateSubagentStates`: the children's states a collab call reports.
-    fn update_states(&mut self, item: &Value, out: &mut Vec<Out>) {
+    fn update_states(&mut self, turn_id: &str, item: &Value, out: &mut Vec<Out>) {
+        let told_in_voice = self.turns.get(turn_id).is_some_and(|turn| turn.voice);
         let Some(states) = item["agentsStates"].as_object() else {
             return;
         };
         for (native_thread, state) in states {
-            if !self.subagents.contains_key(native_thread) {
+            let Some(sub) = self.subagents.get(native_thread) else {
                 continue;
-            }
+            };
             let Some(status) = collab_status(&state["status"]) else {
                 continue;
             };
-            let result = (!state["message"].is_null()).then(|| state["message"].clone());
+            let voice = told_in_voice || sub.parent.voice;
+            let result = (!state["message"].is_null()).then(|| match status {
+                "failed" if voice => json!(super::voice::CHILD_FAILED),
+                "interrupted" | "cancelled" if voice => json!(super::voice::CHILD_STOPPED),
+                _ => state["message"].clone(),
+            });
             self.task_update(
                 native_thread,
                 TaskUpdate {
@@ -901,7 +920,7 @@ impl<E: Env> Mapper<E> {
             return;
         }
         if kind == "collabAgentToolCall" && item["tool"] != "spawnAgent" {
-            self.update_states(item, out);
+            self.update_states(turn_id, item, out);
             return;
         }
         if !self.turns.contains_key(turn_id) {
@@ -910,7 +929,7 @@ impl<E: Env> Mapper<E> {
         self.mark_subagent_usage(turn_id);
         if kind == "collabAgentToolCall" {
             self.register_spawned(turn_id, item, out);
-            self.update_states(item, out);
+            self.update_states(turn_id, item, out);
         } else {
             self.subagent_activity(Some(turn_id), item, out);
         }
@@ -1038,6 +1057,7 @@ impl<E: Env> Mapper<E> {
             recovered_retries: 0,
             continues: Vec::new(),
             hook_stop_reason: None,
+            voice: parent.voice,
         };
         let task_ref = sub.task["nativeTaskRef"].clone();
         let mut provider_thread = sub.provider_thread.clone();
@@ -1264,7 +1284,8 @@ impl<E: Env> Mapper<E> {
                 provider_thread_id: parent.provider_thread_id.as_str().into(),
                 detail: Some(detail),
                 notification: notice,
-                delivery: Some("message_text".into()),
+                delivery: Some(conn_provider::ContinuationDelivery::MessageText),
+                voice_turn: None,
             },
         )));
     }

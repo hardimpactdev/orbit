@@ -91,6 +91,24 @@ pub enum DraftState {
     Ready,
 }
 
+/// Who put a pull request into its current draft state, read from GitHub's timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "callers must decide every draft origin explicitly"
+)]
+pub enum DraftOrigin {
+    /// The pull request is not a draft on GitHub.
+    Ready,
+    /// The latest draft transition on GitHub was `ConvertToDraftEvent` by a GitHub App bot with this account ID.
+    ConvertedByBot(u64),
+    /// The pull request is a draft with no `ConvertToDraftEvent` or `ReadyForReviewEvent` on its timeline
+    /// (it has been a draft since it was opened).
+    OpenedAsDraft,
+    /// The latest draft transition was by a person, deleted account, or non-bot actor (or was unreadable).
+    External,
+}
+
 /// A client for one repository. The caller supplies the installation token minted by the Hub's GitHub App. Clones
 /// share the token, so a token replaced after GitHub refused it serves every later call.
 #[derive(Clone)]
@@ -98,6 +116,8 @@ pub struct RepositoryClient {
     api_service: GitHubApi,
     caller: &'static str,
     priority: Priority,
+    /// How reads use the cache of the whole process.
+    reads: CachePolicy,
     api: Url,
     owner: String,
     name: String,
@@ -156,6 +176,7 @@ impl RepositoryClient {
             api_service: GitHubApi::standalone(),
             caller: "github_repository",
             priority: Priority::Critical,
+            reads: CachePolicy::Conditional,
             api,
             owner,
             name,
@@ -186,6 +207,14 @@ impl RepositoryClient {
     #[must_use]
     pub fn with_priority(mut self, priority: Priority) -> Self {
         self.priority = priority;
+        self
+    }
+
+    /// Sends every read as if it were the first. A conditional one carries the `ETag` of the last answer, and only where there was
+    /// one: that says which files a repository has, and what is in them.
+    #[must_use]
+    pub fn without_conditional_reads(mut self) -> Self {
+        self.reads = CachePolicy::Bypass;
         self
     }
 
@@ -375,13 +404,57 @@ impl RepositoryClient {
         Ok(bot)
     }
 
-    /// Reads the active rulesets applicable to the base branch, including inherited rules. `None` when GitHub does
-    /// not show them (403 or 404), as on a private repository without a paid plan: that says nothing about the rules,
-    /// so the caller decides whether it may go on. Classic branch protection is read separately.
+    /// Whether the tree of `commit` holds a GitHub Actions workflow: a `.yml` or `.yaml` entry in `.github/workflows`.
+    /// Requires Contents read.
+    ///
+    /// Each directory is read by itself, from the root tree of exactly this commit down. `false` is therefore proven: a
+    /// repository or commit GitHub does not show fails the first read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SHA is invalid, a tree cannot be read completely, or `.github` or `workflows` is
+    /// something else than a directory.
+    pub async fn has_workflows(&self, commit: &str) -> Result<bool> {
+        if !valid_sha(commit) {
+            return Err(Error::Invalid("commit SHA"));
+        }
+        let mut entries = self.tree(commit).await?;
+        for name in [".github", "workflows"] {
+            let Some(entry) = entries.into_iter().find(|entry| entry.path == name) else {
+                return Ok(false);
+            };
+            let sha = entry
+                .sha
+                .filter(|sha| entry.kind == "tree" && valid_sha(sha))
+                .ok_or(Error::Response)?;
+            entries = self.tree(&sha).await?;
+        }
+        Ok(entries.iter().any(|entry| {
+            let name = entry.path.to_ascii_lowercase();
+            [".yml", ".yaml"].iter().any(|end| name.ends_with(end))
+        }))
+    }
+
+    /// Reads the direct entries of one tree, named by its own SHA or its commit's. Only a complete answer counts.
+    async fn tree(&self, sha: &str) -> Result<Vec<TreeEntry>> {
+        let url = path(&self.repository, &["git", "trees", sha])?;
+        let response = self.send(self.request(Method::GET, &url)).await?;
+        if response.status() != StatusCode::OK {
+            return Err(Error::Http(response.status()));
+        }
+        let (_, tree): (_, Tree) = decode(&response)?;
+        if tree.truncated {
+            return Err(Error::Response);
+        }
+        Ok(tree.tree)
+    }
+
+    /// Reads the active rulesets applicable to the base branch, including inherited rules, or why GitHub does not show
+    /// them (403 or 404). Classic branch protection is read separately.
     ///
     /// # Errors
     /// Returns an error for any other failure to read the complete rules.
-    pub async fn ruleset(&self, branch: &str) -> Result<Option<Ruleset>> {
+    pub async fn ruleset(&self, branch: &str) -> Result<BranchRules> {
         #[derive(Deserialize)]
         #[serde(tag = "type", rename_all = "snake_case")]
         enum Rule {
@@ -389,6 +462,26 @@ impl RepositoryClient {
             RequiredStatusChecks {
                 parameters: Parameters,
             },
+            /// Rules about who may change the branch and how, which wait for no result.
+            #[serde(
+                rename = "deletion",
+                alias = "creation",
+                alias = "update",
+                alias = "non_fast_forward",
+                alias = "required_linear_history",
+                alias = "required_signatures",
+                alias = "pull_request",
+                alias = "commit_message_pattern",
+                alias = "commit_author_email_pattern",
+                alias = "committer_email_pattern",
+                alias = "branch_name_pattern",
+                alias = "tag_name_pattern",
+                alias = "file_path_restriction",
+                alias = "file_extension_restriction",
+                alias = "max_file_path_length",
+                alias = "max_file_size"
+            )]
+            NoResult,
             #[serde(other)]
             Other,
         }
@@ -398,12 +491,17 @@ impl RepositoryClient {
         }
 
         let url = path(&self.repository, &["rules", "branches", branch])?;
-        let rules = match self.pages(url, |rules: Vec<Rule>| Ok((rules, None))).await {
+        let rules = match self
+            .pages_refused(url, |rules: Vec<Rule>| Ok((rules, None)))
+            .await
+        {
             Ok(rules) => rules,
-            Err(Error::Http(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)) => {
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
+            Err(Refused { by_plan: true, .. }) => return Ok(BranchRules::UnavailableByPlan),
+            Err(Refused {
+                error: Error::Http(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+                ..
+            }) => return Ok(BranchRules::Unread),
+            Err(Refused { error, .. }) => return Err(error),
         };
         let mut ruleset = Ruleset::default();
         for rule in rules {
@@ -412,10 +510,11 @@ impl RepositoryClient {
                 Rule::RequiredStatusChecks { parameters } => {
                     ruleset.checks.extend(parameters.required_status_checks);
                 }
-                Rule::Other => {}
+                Rule::NoResult => {}
+                Rule::Other => ruleset.other_results = true,
             }
         }
-        Ok(Some(ruleset))
+        Ok(BranchRules::Known(ruleset))
     }
 
     /// Reads classic branch protection with Contents access, without an Administration grant.
@@ -885,6 +984,88 @@ impl RepositoryClient {
         Ok(())
     }
 
+    /// Reads who put `pull` into its current draft state from GitHub's timeline.
+    ///
+    /// # Errors
+    /// Returns an error if GitHub refuses the query or returns a missing/unusable payload.
+    pub async fn draft_origin(&self, pull: &PullRequest) -> Result<DraftOrigin> {
+        #[derive(Deserialize)]
+        struct Data {
+            node: Option<Node>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Node {
+            is_draft: bool,
+            timeline_items: Timeline,
+        }
+        #[derive(Deserialize)]
+        struct Timeline {
+            nodes: Vec<Option<Event>>,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "__typename")]
+        enum Event {
+            #[serde(rename = "ConvertToDraftEvent")]
+            ConvertToDraft { actor: Option<Actor> },
+            #[serde(rename = "ReadyForReviewEvent")]
+            ReadyForReview {},
+            #[serde(other)]
+            Other,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "__typename")]
+        enum Actor {
+            Bot {
+                #[serde(rename = "databaseId")]
+                database_id: Option<u64>,
+            },
+            #[serde(other)]
+            Other,
+        }
+        let body = QueueRequest {
+            query: "query DraftOrigin($id: ID!) {
+                node(id: $id) { ... on PullRequest {
+                    isDraft
+                    timelineItems(last: 1, itemTypes: [CONVERT_TO_DRAFT_EVENT, READY_FOR_REVIEW_EVENT]) {
+                        nodes {
+                            __typename
+                            ... on ConvertToDraftEvent {
+                                actor { __typename ... on Bot { databaseId } }
+                            }
+                        }
+                    }
+                } }
+            }",
+            variables: QueueVariables { id: &pull.node_id },
+        };
+        let request = self
+            .request(Method::POST, &self.graphql)
+            .json_body(&body)
+            .map_err(|_| Error::Invalid("GraphQL request"))?;
+        let (_, reply): (_, GraphQlReply<Data>) = self.read(request).await?;
+        if !reply.errors.is_empty() {
+            return Err(Error::GraphQl);
+        }
+        let node = reply
+            .data
+            .and_then(|data| data.node)
+            .ok_or(Error::Response)?;
+        if !node.is_draft {
+            return Ok(DraftOrigin::Ready);
+        }
+        match node.timeline_items.nodes.last() {
+            None => Ok(DraftOrigin::OpenedAsDraft),
+            Some(Some(Event::ConvertToDraft {
+                actor:
+                    Some(Actor::Bot {
+                        database_id: Some(id),
+                    }),
+            })) => Ok(DraftOrigin::ConvertedByBot(*id)),
+            Some(_) => Ok(DraftOrigin::External),
+        }
+    }
+
     /// Takes the pull request with node ID `id` out of the merge queue. Requires Pull requests write.
     ///
     /// # Errors
@@ -965,7 +1146,7 @@ impl RepositoryClient {
             Priority::Critical
         };
         let cache = if is_read {
-            CachePolicy::Conditional
+            self.reads
         } else {
             CachePolicy::Bypass
         };
@@ -1037,6 +1218,17 @@ impl RepositoryClient {
         url: Url,
         unpack: impl Fn(Page) -> Result<(Vec<Row>, Option<usize>)>,
     ) -> Result<Vec<Row>> {
+        self.pages_refused(url, unpack)
+            .await
+            .map_err(|refused| refused.error)
+    }
+
+    /// [`Self::pages`], which also says whether GitHub refused for the repository's plan.
+    async fn pages_refused<Row, Page: DeserializeOwned>(
+        &self,
+        url: Url,
+        unpack: impl Fn(Page) -> Result<(Vec<Row>, Option<usize>)>,
+    ) -> std::result::Result<Vec<Row>, Refused> {
         let mut all = Vec::new();
         let mut total = None;
         for page in 1..=MAX_PAGES {
@@ -1044,18 +1236,22 @@ impl RepositoryClient {
                 ("per_page".to_owned(), PAGE_SIZE.to_string()),
                 ("page".to_owned(), page.to_string()),
             ]);
-            let (headers, body) = self.read(request).await?;
+            let response = self.send(request).await?;
+            let (headers, body) = decode(&response).map_err(|error| Refused {
+                error,
+                by_plan: refused_by_plan(&response),
+            })?;
             let (rows, count) = unpack(body)?;
             let empty = rows.is_empty();
             if rows.len() > PAGE_SIZE || total.is_some_and(|total| count != Some(total)) {
-                return Err(Error::Response);
+                return Err(Error::Response.into());
             }
             all.extend(rows);
             total = count;
             let next = has_next(&headers);
             if let Some(total) = total {
                 if all.len() > total || (all.len() == total && next) {
-                    return Err(Error::Response);
+                    return Err(Error::Response.into());
                 }
                 if all.len() == total {
                     return Ok(all);
@@ -1064,10 +1260,10 @@ impl RepositoryClient {
                 return Ok(all);
             }
             if empty {
-                return Err(Error::Response);
+                return Err(Error::Response.into());
             }
         }
-        Err(Error::Response)
+        Err(Error::Response.into())
     }
 }
 
@@ -1173,6 +1369,21 @@ pub struct Actor {
     pub kind: String,
 }
 
+/// What GitHub says about the active rules of one branch.
+#[derive(Debug, Clone)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "admission must decide every answer explicitly"
+)]
+pub enum BranchRules {
+    /// The complete rules, which may be none.
+    Known(Ruleset),
+    /// The plan of this private repository has no rulesets, so none applies.
+    UnavailableByPlan,
+    /// GitHub does not show the rules, which says nothing about them.
+    Unread,
+}
+
 /// The active rules of one branch that decide what merges into it.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -1181,6 +1392,9 @@ pub struct Ruleset {
     pub merge_queue: bool,
     /// The status checks the rules require.
     pub checks: Vec<RequiredCheck>,
+    /// Whether a rule waits for a result other than those checks, such as required workflows, code scanning or a
+    /// deployment. A rule type this client does not know counts too.
+    pub other_results: bool,
 }
 
 /// A required context, optionally restricted to its reporting GitHub App.
@@ -1415,6 +1629,35 @@ pub struct MergeQueueEntry {
 }
 
 #[derive(Deserialize)]
+struct Tree {
+    tree: Vec<TreeEntry>,
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct TreeEntry {
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+    sha: Option<String>,
+}
+
+/// A failed read of a list.
+struct Refused {
+    error: Error,
+    by_plan: bool,
+}
+
+impl From<Error> for Refused {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            by_plan: false,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct CheckRuns {
     total_count: usize,
     check_runs: Vec<CheckRun>,
@@ -1587,6 +1830,21 @@ fn decode<T: DeserializeOwned>(response: &Response) -> Result<(HeaderMap, T)> {
     }
     let decoded = response.json().map_err(|_| Error::Response)?;
     Ok((response.headers().clone(), decoded))
+}
+
+/// Whether GitHub refused a feature that the plan of this private repository does not have: `403` with "Upgrade to GitHub
+/// Pro or make this repository public to enable this feature." A missing permission says something else.
+fn refused_by_plan(response: &Response) -> bool {
+    #[derive(Deserialize)]
+    struct Refusal {
+        message: String,
+    }
+    response.status() == StatusCode::FORBIDDEN
+        && response.json::<Refusal>().is_ok_and(|refusal| {
+            let message = refusal.message.trim().trim_end_matches('.');
+            message.starts_with("Upgrade to GitHub ")
+                && message.ends_with(" to enable this feature")
+        })
 }
 
 #[cfg(test)]

@@ -36,8 +36,8 @@ spec.loader.exec_module(fleet)
 
 
 class MockHub:
-    """A fake inner Hub. Lists of running Operations come from `running` ({node: [operation, ...]}, empty by default);
-    every other request goes to `handler`."""
+    """A fake inner Hub, ready on NATS. Lists of running Operations come from `running` ({node: [operation, ...]}, empty by
+    default); every other request goes to `handler`."""
 
     def __init__(self, handler, running=None):
         self.handler = handler
@@ -58,10 +58,14 @@ class MockHub:
                     "body": body,
                     "raw": raw,
                 }
-                gateway.requests.append(rec)
                 url = urllib.parse.urlsplit(self.path)
+                status_read = url.path == "/api/v1/hub/status"
+                if not status_read:
+                    gateway.requests.append(rec)
                 query = urllib.parse.parse_qs(url.query)
-                if url.path == "/api/v1/operations" and query.get("status") == ["running"]:
+                if status_read:
+                    status, payload = 200, {"data": {"database_ok": True, "nats_connected": True}}
+                elif url.path == "/api/v1/operations" and query.get("status") == ["running"]:
                     status, payload = 200, {"data": gateway.running.get(query["node"][0], []), "meta": {"next_cursor": None}}
                 else:
                     status, payload = gateway.handler(rec)
@@ -510,16 +514,23 @@ class FleetRemoveTest(unittest.TestCase):
 GW_BIN = "a" * 64
 AGENT_BIN = "b" * 64
 STALE_BIN = "c" * 64
+BUS_BIN = "d" * 64
 
 
 class FakeGuests:
     """Answer one batched shell inspection per guest from PID and digest tables."""
 
     def __init__(self, pids, files):
-        self.pids, self.files, self.calls = pids, files, []
+        self.pids, self.files, self.calls, self.bus = pids, files, [], None
+        self.status = {"database_ok": True, "nats_connected": True}
 
     def __call__(self, name, *argv, check=True, input_text=None):
         self.calls.append((name, argv))
+        if argv == ("test", "-x", fleet.BUS):
+            return subprocess.CompletedProcess(argv, 0 if (name, fleet.BUS) in self.files else 1, "", "")
+        if argv[0] == "curl":
+            data = {"bus": self.bus} if argv[-1].endswith("/realtime") else self.status
+            return subprocess.CompletedProcess(argv, 22 if data is None else 0, json.dumps({"data": data}) if data else "", "")
         if argv[:3] == ("sh", "-c", fleet.INSPECT):
             unit, staged, agent, _ = argv[-4:]
             pid = self.pids.get((name, unit), "")
@@ -572,12 +583,13 @@ class AttestTest(unittest.TestCase):
         guests = FakeGuests(*healthy_guests())
 
         def concurrent(*args, **kwargs):
-            barrier.wait(timeout=5)
+            if args[1] == "sh":
+                barrier.wait(timeout=5)
             return guests(*args, **kwargs)
 
         fleet.guest = concurrent
         self.assertEqual(fleet.attest()[0], 0)
-        self.assertEqual(len(guests.calls), 3)
+        self.assertEqual(len([argv for _, argv in guests.calls if argv[0] == "sh"]), 3)
 
     def test_inspection_hashes_live_exe_only_when_needed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -622,7 +634,58 @@ class AttestTest(unittest.TestCase):
         self.assertEqual(procs["app-dev"]["role"], "technician")
         self.assertEqual(procs["app-dev"]["pid"], 202)
         self.assertEqual({p["status"] for p in evidence["processes"]}, {"ok"})
-        self.assertCountEqual([n for n, _ in fleet.guest.calls], ["gateway", "app-dev", "app-prod"])
+        self.assertCountEqual([n for n, argv in fleet.guest.calls if argv[0] == "sh"], ["gateway", "app-dev", "app-prod"])
+
+    def with_bus(self, running=BUS_BIN):
+        pids, files = healthy_guests()
+        hub = fleet.HUB_GUEST
+        pids[(hub, "orbit-bus.service")] = "404"
+        files |= {(hub, fleet.BUS): BUS_BIN, (hub, "/proc/404/exe"): running}
+        return pids, files
+
+    def test_the_message_bus_of_a_runtime_is_attested_like_its_hub(self):
+        code, evidence = self.run_attest(*self.with_bus())
+        self.assertEqual((code, [(p["role"], p["unit"], p["status"]) for p in evidence["processes"]][:2]),
+                         (0, [("hub", "orbit-hub.service", "ok"), ("bus", "orbit-bus.service", "ok")]))
+        self.assertEqual(self.run_attest(*self.with_bus(STALE_BIN))[0], 10)
+        pids, files = self.with_bus()
+        pids[(fleet.HUB_GUEST, "orbit-bus.service")] = "0"
+        self.assertEqual(self.run_attest(pids, files)[0], 12)
+
+    def test_check_fails_while_the_hub_cannot_use_the_bus_of_its_runtime(self):
+        usable = {"endpoints": ["quic://10.232.2.11:4470"], "root": "token=synthetic-secret"}
+        states = lambda name, _: {"online": True, "roles": [{"role": r, "status": "active"} for r in fleet.NODES[name]["roles"]]}
+        for bus, want in ((usable, 0), (None, 1), ({**usable, "endpoints": []}, 1), ({**usable, "root": None}, 1)):
+            fleet.guest = FakeGuests(*self.with_bus())
+            fleet.guest.bus = bus
+            out = io.StringIO()
+            with (patch.object(fleet, "wait_online", side_effect=states), patch.object(fleet, "HUB_WAIT", 0),
+                  contextlib.redirect_stdout(out)):
+                self.assertEqual(fleet.check(), want, bus)
+            self.assertIn("database up, message bus usable" if want == 0 else "no database or usable message bus", out.getvalue())
+            self.assertNotIn("synthetic-secret", out.getvalue())
+        # A runtime from before the bus is not asked for one.
+        fleet.guest = FakeGuests(*healthy_guests())
+        with patch.object(fleet, "wait_online", side_effect=states), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fleet.check(), 0)
+        self.assertFalse([argv for _, argv in fleet.guest.calls if argv[-1].endswith("/realtime")])
+
+    def test_check_needs_the_database_and_what_the_runtime_runs_on(self):
+        states = lambda name, _: {"online": True, "roles": [{"role": r, "status": "active"} for r in fleet.NODES[name]["roles"]]}
+        usable = {"endpoints": ["quic://10.232.2.11:4470"], "root": "synthetic root"}
+        nats = {"database_ok": True, "nats_connected": True}
+        # With the bus the status needs to say nothing of NATS. Without it NATS counts.
+        for guests, bus, status, want in ((self.with_bus(), usable, {"database_ok": True}, 0), (self.with_bus(), usable, None, 1),
+                                          (self.with_bus(), usable, {"database_ok": False}, 1), (self.with_bus(), None, nats, 1),
+                                          (healthy_guests(), None, nats, 0), (healthy_guests(), None, None, 1),
+                                          (healthy_guests(), None, {**nats, "database_ok": False}, 1),
+                                          (healthy_guests(), None, {**nats, "nats_connected": False}, 1)):
+            with self.subTest(bus=bus, status=status):
+                fleet.guest = FakeGuests(*guests)
+                fleet.guest.bus, fleet.guest.status = bus, status
+                with (patch.object(fleet, "wait_online", side_effect=states), patch.object(fleet, "HUB_WAIT", 0),
+                      contextlib.redirect_stdout(io.StringIO())):
+                    self.assertEqual(fleet.check(), want)
 
     def test_stale_agent_despite_matching_symlink_fails(self):
         pids, files = healthy_guests()
@@ -814,12 +877,29 @@ class ShareTest(unittest.TestCase):
         answers = [subprocess.CompletedProcess([], 0, body, "") for body in
                    ("", "", '{"data": {"database_ok": true, "nats_connected": false}}', "",
                     '{"data": {"database_ok": true, "nats_connected": true}}')]
-        with patch.object(fleet, "guest", side_effect=answers) as guest, patch.object(fleet.time, "sleep"):
+        no_bus = subprocess.CompletedProcess([], 1, "", "")
+        with patch.object(fleet, "guest", side_effect=[no_bus, *answers]) as guest, patch.object(fleet.time, "sleep"):
             fleet.wait_hub()
-            self.assertEqual(guest.call_count, 5)
-        with (patch.object(fleet, "guest", return_value=answers[0]), patch.object(fleet, "HUB_WAIT", 0),
+            self.assertEqual(guest.call_count, 6)
+        with (patch.object(fleet, "guest", side_effect=[no_bus, *answers[:2]]), patch.object(fleet, "HUB_WAIT", 0),
               self.assertRaisesRegex(SystemExit, "no database or NATS")):
             fleet.wait_hub()
+
+    def test_a_moved_unit_of_a_runtime_with_the_bus_waits_for_that_bus_and_not_for_nats(self):
+        def hub(status, realtime):
+            def guest(_, *argv, check=True):
+                body = {"test": None, "curl": realtime if argv[-1].endswith("/realtime") else status}[argv[0]]
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"data": body}), "")
+            return patch.object(fleet, "guest", side_effect=guest)
+
+        usable = {"bus": {"endpoints": ["quic://10.232.2.11:4470"], "root": "synthetic root"}}
+        with hub({"database_ok": True}, usable):
+            fleet.wait_hub()
+        nats = {"database_ok": True, "nats_connected": True}
+        for status, realtime in ((nats, {"bus": None}), (nats, {}), ({"database_ok": False}, usable)):
+            with (hub(status, realtime), patch.object(fleet, "HUB_WAIT", 0),
+                  self.assertRaisesRegex(SystemExit, "no database or usable message bus")):
+                fleet.wait_hub()
 
     def test_a_refused_mount_stops_join_and_agents(self):
         for command in (fleet.agents, fleet.join):
@@ -844,7 +924,9 @@ class ShareTest(unittest.TestCase):
                   {"role": r, "status": "active"} for r in fleet.NODES[n]["roles"]]})):
             self.assertEqual(fleet.check(), 0)
             self.assertEqual(fleet.attest()[0], 0)
-        self.assertTrue(all(argv[:3] == ("sh", "-c", fleet.INSPECT) for _, argv in guests.calls))
+        reads = lambda argv: argv[0] == "curl" and "--request" not in argv and "--data-binary" not in argv
+        self.assertTrue(all(argv[:3] == ("sh", "-c", fleet.INSPECT) or argv == ("test", "-x", fleet.BUS) or reads(argv)
+                            for _, argv in guests.calls))
 
 
 class GuestDiskTest(unittest.TestCase):
@@ -1019,6 +1101,7 @@ hub_env_ensure() { echo hub_env_ensure >>"$BOX/log"; }
 hub_db_ready() { echo hub_db_ready >>"$BOX/log"; }
 nats_auth_ensure() { echo nats_auth_ensure >>"$BOX/log"; }
 hub_unit_fix() { echo hub_unit_fix >>"$BOX/log"; }
+bus_restart() { echo bus_restart >>"$BOX/log"; }
 wait_fleet c 120
 """
         (self.box / "log").write_text("")
@@ -1026,9 +1109,10 @@ wait_fleet c 120
                              env={**os.environ, "FANOUT_HOST": "beast", "PROG": "t"})
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         log = (self.box / "log").read_text().splitlines()
-        self.assertEqual(log[-4:], ["hub_env_ensure", "hub_db_ready", "nats_auth_ensure", "hub_unit_fix"])
+        # The bus last: its new config needs the database that the Hub then has.
+        self.assertEqual(log[-5:], ["hub_env_ensure", "hub_db_ready", "nats_auth_ensure", "hub_unit_fix", "bus_restart"])
         for name in self.guests:
-            self.assertEqual(self.ran(log[:-4], name), self.CAP)
+            self.assertEqual(self.ran(log[:-5], name), self.CAP)
 
 
 suite = unittest.TestSuite()
@@ -1049,8 +1133,10 @@ sed -e "s|^RT=.*|RT=$RT_TEST|" -e "s|^AG=.*|AG=$tmp/agent|" -e "s|^SRC=.*|SRC=$t
     -e "s|^NATS_CONF=.*|NATS_CONF=$tmp/etc/nats/nats.conf|" \
     -e "s|^NATS_AUTH=.*|NATS_AUTH=$tmp/etc/nats/nats-auth.conf|" \
     -e 's|^commit=.*|commit=$TEST_COMMIT|' -e "s|/opt/orbit-runtime/current/bin/|$RT_TEST/current/bin/|g" \
+    -e "s|^CANDIDATE=.*|CANDIDATE=$tmp/candidate|" -e "s|^BUS_UNIT=.*|BUS_UNIT=$tmp/orbit-bus.service|" \
     -e "s|^RECORD=.*|RECORD=$tmp/record|" -e "s|^PENDING=.*|PENDING=$tmp/pending|" -e "s|^LOCK=.*|LOCK=$tmp/lock|" -e "s|^PROC = .*|PROC = \"$tmp/proc\"|" \
     -e "s|1000000, 1000000|$(id -u), $(id -g)|" -e "s|/proc/\$pid/exe|$tmp/proc/\$pid/exe|g" \
+    -e "s|/proc/\$1/environ|$tmp/proc/\$1/environ|g" \
     "$HERE/orbit-runtime-refresh" >"$tmp/refresh"
 # A unit's executable is a link: to its own running binary, or to systemd-executor mid-restart.
 mkdir -p "$tmp/stale/bin" "$tmp/proc/nats-server" "$tmp/proc/orbit-hub" "$tmp/lib/systemd"
@@ -1080,6 +1166,9 @@ case "$1" in
     echo "$2" >>"$RT_TEST/restarts"
     echo "restart $2" >>"$RT_TEST/events"
     ln -sfn "$(readlink -f "$RT_TEST/current/bin/$2")" "$RT_TEST/../proc/$2/exe"
+    # As its EnvironmentFile, for the Hub: what the file holds at the start.
+    [ "$2" != orbit-hub ] || [ ! -f "$RT_TEST/../etc/orbit/hub.env" ] \
+      || tr '\n' '\0' <"$RT_TEST/../etc/orbit/hub.env" >"$RT_TEST/../proc/$2/environ"
     ;;
   *) exit 1 ;;
 esac
@@ -1275,29 +1364,76 @@ diff -u <(printf 'restart nats-server\nrestart orbit-hub\n') "$RT_TEST/events"
 # 7. fanout-common.sh runtime_install pushes tooling BEFORE invoking orbit-runtime-refresh.
 mkdir -p "$tmp/fanout"
 : >"$tmp/fanout/fanout-slots.sh"
-install_calls=$(
+publish_calls() ( # publish_calls [failing step]: runtime_install's steps in order
+    broken=${1:-none}
     fn=$(sed -n '/^runtime_install() {/,/^}$/p' "$HERE/fanout-common.sh")
     [ -n "$fn" ] || { echo "runtime_install not found" >&2; exit 1; }
     fn+=$'\n'$(sed -n '/^runtime_publish() {/,/^}$/p' "$HERE/fanout-common.sh")
     NO_BUILD=0 DRY_RUN=0 FANOUT_HERE="$tmp/fanout" FANOUT_HOST=beast WORKSPACE=/srv/workspace
     RUNTIME_REFRESH=/usr/local/sbin/orbit-runtime-refresh
     say() { :; }
-    die() { echo "die $*" >&2; exit 1; }
+    die() { echo "die $*"; exit 1; }
+    warn() { echo "warn $*"; }
+    BUS_UNIT_SOURCE=unit
     runtime_stale_reason() { echo "stale"; }
     rust_toolchain_ensure() { :; }
     mig_slot_acquire_guarded() { :; }
     mig_slot_release() { :; }
-    as_agent() { :; }
+    as_agent() { case "$3" in test) [ "${has_bus:-1}" = 1 ] ;; env | install) echo "as_agent ${*:3}" ;; esac; }
     hub_env_ensure() { echo "hub_env_ensure $1"; }
     hub_proxy_ensure() { echo "hub_proxy_ensure $1"; }
     tooling_push() { echo "tooling_push $1"; }
     cx() { echo "cx $*"; [ "${3:-}" != resume ]; }
-    hub_db_ready() { echo "hub_db_ready $1"; }
-    nats_auth_ensure() { echo "nats_auth_ensure $1"; }
+    hub_db_ready() { echo "hub_db_ready $1"; [ "$broken" != hub_db_ready ]; }
+    nats_auth_ensure() { echo "nats_auth_ensure $1"; [ "$broken" != nats_auth_ensure ]; }
     eval "$fn"
     runtime_install orbit-base
 )
-diff -u <(printf 'tooling_push orbit-base\ncx orbit-base /usr/local/sbin/orbit-runtime-refresh resume\nhub_env_ensure orbit-base\nhub_proxy_ensure orbit-base\ncx orbit-base /usr/local/sbin/orbit-runtime-refresh\nhub_db_ready orbit-base\nnats_auth_ensure orbit-base\n') <(printf '%s\n' "$install_calls")
+refresh_tool=/usr/local/sbin/orbit-runtime-refresh
+steps="tooling_push orbit-base
+cx orbit-base $refresh_tool resume
+hub_env_ensure orbit-base
+hub_proxy_ensure orbit-base
+cx orbit-base $refresh_tool candidate
+hub_db_ready orbit-base
+nats_auth_ensure orbit-base
+cx orbit-base $refresh_tool commit"
+# The bus gets its config only in the commit, once the candidate Hub has its database and NATS.
+diff -u <(echo "$steps") <(publish_calls | grep -v '^as_agent')
+diff -u <(echo '--release -p orbit-hub -p orbit-agent -p orbit-bus
+as_agent install -m 0644 unit target/release/') <(publish_calls | grep '^as_agent' | sed 's/.*\(--release\)/\1/')
+# A checkout from before the bus builds and stages none.
+diff -u <(echo '--release -p orbit-hub -p orbit-agent') <(has_bus=0 publish_calls | grep '^as_agent' | sed 's/.*\(--release\)/\1/')
+for broken in hub_db_ready nats_auth_ensure; do
+    # Whichever fails between the two, the runtime from before comes back and nothing is committed.
+    if calls=$(publish_calls "$broken"); then echo "FAIL: a failed $broken must fail the publish" >&2; exit 1; fi
+    diff -u <(printf '%s\n' "$broken orbit-base" "cx orbit-base $refresh_tool rollback" "die the new inner Hub's database or NATS is not ready in orbit-base") <(tail -n 3 <<<"$calls")
+    ! grep -q ' commit$' <<<"$calls"
+done
+
+# The probe of the inner Hub's health. A runtime with orbit-bus is ready on a bus that the Hub can use, and one without on NATS.
+health() { # health <orbit-bus: yes|no> <status data> <realtime data>: the probe's words and exit code
+    local code=0
+    printf '%s' "$2" >"$tmp/status"; printf '%s' "$3" >"$tmp/realtime"
+    rm -f "$tmp/orbit-bus"; [ "$1" = no ] || { : >"$tmp/orbit-bus"; chmod +x "$tmp/orbit-bus"; }
+    bash -c "$(FANOUT_HOST=beast PROG=t bash -c '. "$1/fanout-common.sh"; printf %s "$HUB_HEALTH_SH"' t "$HERE")" health http://hub ready "$tmp/orbit-bus" || code=$?
+    echo "exit $code"
+}
+cat >"$tmp/curl" <<'SH'
+#!/bin/sh
+for url do :; done
+case "$*" in *http_code*) printf 200; exit 0 ;; esac
+case "$url" in */realtime) printf '{"data": %s}' "$(cat "$RT_TEST/../realtime")" ;; *) printf '{"data": %s}' "$(cat "$RT_TEST/../status")" ;; esac
+SH
+chmod +x "$tmp/curl"
+usable='{"bus": {"endpoints": ["quic://10.232.2.11:4470"], "root": "synthetic-root"}}'
+expect_health() { diff -u <(printf '%s\n' "$1" "$2") <(health "${@:3}"); }
+expect_health "health 200, database_ok True, message bus usable, version v" "exit 0" yes '{"database_ok": true, "version": "v"}' "$usable"
+expect_health "health 200, database_ok True, message bus not usable, version v" "exit 1" yes '{"database_ok": true, "nats_connected": true, "version": "v"}' '{"bus": null}'
+expect_health "health 200, database_ok False, message bus usable, version v" "exit 1" yes '{"database_ok": false, "version": "v"}' "$usable"
+expect_health "health 200, database_ok True, nats_connected True, version v" "exit 0" no '{"database_ok": true, "nats_connected": true, "version": "v"}' '{"bus": null}'
+expect_health "health 200, database_ok True, nats_connected False, version v" "exit 1" no '{"database_ok": true, "nats_connected": false, "version": "v"}' "$usable"
+rm "$tmp/curl"
 
 # 8. A checkout ahead of its runtime (a task copy starts at main, its fleet at its seed's commit): the runtime is stale
 # only when a runtime input changed since VERSION's commit.
@@ -1307,6 +1443,7 @@ stale() ( # stale: runtime_stale_reason for $seeded against the checkout in $tmp
     eval "$(grep '^RUNTIME_SOURCES=' "$HERE/fanout-common.sh")"
     WORKSPACE="$tmp/checkout"
     runtime_commit() { echo "$seeded"; }
+    runtime_lacks_bus() { [ "${lacks_bus:-0}" = 1 ]; }
     as_agent() { (cd "$2" && shift 2 && "$@"); }
     eval "$fn"
     runtime_stale_reason task-copy
@@ -1320,6 +1457,8 @@ seeded=$(repo rev-parse HEAD)
 echo text >"$tmp/checkout/docs/page.md"
 repo add . && repo commit -qm docs
 [ -z "$(stale)" ]
+# A Hub that could run beside the bus and does not is stale at any commit.
+[ "$(lacks_bus=1 stale)" = "the runtime has no orbit-bus beside its Hub" ]
 echo two >"$tmp/checkout/crates/lib.rs"
 repo add . && repo commit -qm code
-case "$(stale)" in "runtime built from ${seeded:0:12}, HEAD "*" changes crates "*) ;; *) echo "a changed runtime input was not seen" >&2; exit 1 ;; esac
+case "$(stale)" in "runtime built from ${seeded:0:12}, HEAD "*" changes crates contracts "*) ;; *) echo "a changed runtime input was not seen" >&2; exit 1 ;; esac

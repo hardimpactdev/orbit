@@ -11,13 +11,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use orbit_proto::ingress::RestrictedProxy;
+use orbit_proto::pki::PublicCertificate;
 
 use super::config::{
-    Admin, AdminConfig, Apps, AutomaticHttps, Automation, CertificateAuthority, Config, FileCaPool,
-    Handler, HeaderOperations, Http, Issuer, KeepAlive, Log, Logging, Matcher, Metrics,
-    NetworkProxy, Pki, Policy, ProxyHeaders, ProxyResponse, ProxyRewrite, RemoteIp,
-    ResponseMatcher, ReverseProxy, Route, Server, Storage, Tls, Transport, TransportTls,
-    TrustedProxies, Upstream,
+    Admin, AdminConfig, Apps, AutomaticHttps, Automation, CertificateAuthority, Certificates,
+    Config, FileCaPool, Handler, HeaderOperations, Http, Issuer, KeepAlive, LoadedCertificate, Log,
+    Logging, Matcher, Metrics, NetworkProxy, Pki, Policy, ProxyHeaders, ProxyResponse,
+    ProxyRewrite, RemoteIp, ResponseMatcher, ReverseProxy, Route, Server, Storage, Tls, Transport,
+    TransportTls, TrustedProxies, Upstream,
 };
 use super::site::{Dial, Publication, Site, within};
 use super::state::{Authority, Listener, MetricsListener, State};
@@ -26,6 +27,9 @@ use super::state::{Authority, Listener, MetricsListener, State};
 pub const SITES: &str = "orbit";
 /// Loopback HTTP for private sites when Caddy runs behind another web server on the same host.
 pub const LOOPBACK_HTTP: &str = "orbit_http";
+/// The one handler that every site on [`SITES`] and [`LOOPBACK_HTTP`] consists of, with all others inside it. So its count is that of
+/// the site's requests, with the code that the visitor got.
+pub const SITE_HANDLER: &str = "subroute";
 /// Reverb's listener for Instances (websocket role).
 pub const WEBSOCKET: &str = "websocket";
 /// The scraper-only HTTP listener for Caddy and FrankenPHP.
@@ -69,6 +73,31 @@ impl Base {
     }
 }
 
+/// The name of the authority of private sites in the configuration.
+fn authority_name(base: &Base) -> String {
+    base.root_sha256.as_ref().map_or_else(
+        || AUTHORITY.to_owned(),
+        |hash| format!("{AUTHORITY}-{hash}"),
+    )
+}
+
+/// Deletes the certificate that Caddy made for `domain` under its own authority and keeps in its storage. It has no use for it while
+/// it presents another one. Back on its own authority, it would present that old one until it ends, also when the node's CA was
+/// renewed since to cover the name.
+pub(crate) fn forget_own_leaf(base: &Base, domain: &str) {
+    if !super::site::valid_domain(domain) {
+        return;
+    }
+    let authority = authority_name(base);
+    let kept = std::path::Path::new(&base.storage).join("certificates");
+    let kept = kept.join(authority).join(domain);
+    if let Err(error) = std::fs::remove_dir_all(&kept)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, path = %kept.display(), "an unused certificate stays in Caddy's storage");
+    }
+}
+
 /// The `@id` of a Route's site on the HTTPS server.
 pub fn route_id(id: i64) -> String {
     format!("route-{id}")
@@ -106,10 +135,16 @@ pub fn config(base: &Base, state: &State) -> Config {
     let mut edge_origins = Vec::new();
     let mut private = Vec::new();
     let mut public = Vec::new();
-    let authority = base.root_sha256.as_ref().map_or_else(
-        || AUTHORITY.to_owned(),
-        |hash| format!("{AUTHORITY}-{hash}"),
-    );
+    let mut loaded = Vec::new();
+    // A private name presents the certificate the Hub sent for it, or one from the node's authority.
+    let mut present = |domain: &str, certificate: Option<&PublicCertificate>| match certificate {
+        Some(certificate) => loaded.push(LoadedCertificate {
+            certificate: certificate.chain.clone(),
+            key: certificate.key.clone(),
+        }),
+        None => private.push(domain.to_owned()),
+    };
+    let authority = authority_name(base);
     for site in &sites {
         let inner = site_routes(base, state, site);
         https.push(Route {
@@ -122,7 +157,7 @@ pub fn config(base: &Base, state: &State) -> Config {
             ..Route::default()
         });
         match site.publication {
-            Publication::Private => private.push(site.domain.clone()),
+            Publication::Private => present(&site.domain, site.certificate.as_ref()),
             Publication::Public => public.push(site.domain.clone()),
         }
         if site.edge_cache.is_some() {
@@ -167,7 +202,7 @@ pub fn config(base: &Base, state: &State) -> Config {
                 if local_domains.contains(proxy.domain.as_str()) {
                     continue;
                 }
-                private.push(proxy.domain.clone());
+                present(&proxy.domain, proxy.certificate.as_ref());
                 https.push(cluster_route(
                     *id,
                     index,
@@ -239,7 +274,7 @@ pub fn config(base: &Base, state: &State) -> Config {
     }
 
     if let Some(listener) = &state.websocket.listener {
-        private.push(listener.hostname.clone());
+        present(&listener.hostname, None);
         servers.insert(WEBSOCKET.to_owned(), listener_server(listener));
     }
     if let Some(listener) = state.metrics_listener {
@@ -284,6 +319,7 @@ pub fn config(base: &Base, state: &State) -> Config {
             },
             tls: Tls {
                 automation: Automation { policies },
+                certificates: (!loaded.is_empty()).then_some(Certificates { load_pem: loaded }),
             },
             pki: Some(Pki {
                 certificate_authorities: BTreeMap::from([(

@@ -225,7 +225,84 @@ async fn only_the_records_the_agent_holds_leave_the_container() {
     agent.abort();
 }
 
-/// No loop on a clock reads Instance containers: a file that ticks an interval runs no command in a container.
+/// Over the message bus: a run stays on the node until the Hub says that it has it. What the Hub took before its answer was
+/// lost comes again as the same run, so the Hub counts it once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unconfirmed_run_goes_over_the_bus_again_and_counts_once() {
+    use crate::test_bus::{Line, eventually};
+    use orbit_bus_proto::Refusal;
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    let mut line = Line::start().await;
+    // What the Hub got, and what it recorded.
+    let (got, recorded) = (
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(BTreeSet::new())),
+    );
+    let (all, runs) = (Arc::clone(&got), Arc::clone(&recorded));
+    let answer = move |report: &[u8]| {
+        let run: orbit_proto::ScheduleRun = serde_json::from_slice(report).unwrap();
+        let mut all = all.lock().unwrap();
+        all.push(report.to_vec());
+        let reply = |ok| Ok(serde_json::to_vec(&ScheduleRunReply { ok }).unwrap());
+        match all.len() {
+            // It could not record this one.
+            1 => return reply(false),
+            2 => return Ok(b"no answer to a run".to_vec()),
+            _ => {}
+        }
+        runs.lock()
+            .unwrap()
+            .insert((run.schedule_id.clone(), run.finished_at));
+        // It took this one, and its answer never came.
+        if all.len() == 3 {
+            return Err(Refusal::new("hub.failed", "synthetic"));
+        }
+        reply(true)
+    };
+    line.answer(ask::SCHEDULE_RUN, answer).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let queue = dir.path().join("queue");
+    let caller = Caller {
+        project: "p".into(),
+        container: "instance-7".into(),
+        instance_id: 7,
+    };
+    let run = |id: &str| format!("{id} 1765000000 success exited 0 enabled active\n");
+    let left = || runs::read_queue(&queue).unwrap().len();
+    runs::accept_in(&queue, &caller, &run(ID)).unwrap();
+    let (folder, queued) = (queue.clone(), Arc::new(Notify::new()));
+    let held: Held = Arc::new(move || runs::read_queue(&folder));
+    let delivery = tokio::spawn(deliver_held(line.uplink(), held, Arc::clone(&queued)));
+    let sent = || got.lock().unwrap().len();
+    for tries in 1..=3 {
+        eventually("the run is sent", || sent() == tries).await;
+        assert_eq!(left(), 1, "it is not confirmed");
+        // The next report brings it along, before the pause is over.
+        queued.notify_one();
+    }
+    eventually("the confirmed run is gone", || left() == 0).await;
+    {
+        let got = got.lock().unwrap();
+        assert_eq!(got.len(), 4);
+        assert!(got.iter().all(|report| *report == got[0]), "one run");
+    }
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    // One that ends while nobody is there goes out by itself after.
+    line.cut().await;
+    runs::accept_in(&queue, &caller, &run(OTHER)).unwrap();
+    queued.notify_one();
+    line.mend().await;
+    eventually("the run of the outage arrives", || left() == 0).await;
+    assert_eq!(recorded.lock().unwrap().len(), 2);
+    delivery.abort();
+}
+
+/// No loop on a clock reads Instance containers: a file that ticks an interval runs no command in a container. Above all none
+/// whose output Incus records, as that is written under the mount point that a destroy is about to remove.
 #[test]
 fn no_timer_loop_execs_into_a_container() {
     fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -250,12 +327,18 @@ fn no_timer_loop_execs_into_a_container() {
         "exec_private(",
         "\"exec\"",
     ];
+    // Incus records nothing of a `LocalCommand`. Whether a Process runs is known only inside its Instance: one short look a
+    // minute, and never at one that sleeps.
+    let look = "src/process_states.rs";
     let mut offenders = Vec::new();
     for file in &files {
         let text = std::fs::read_to_string(file).unwrap();
         // Test modules may tick for their own fakes.
         let code = text.split("#[cfg(test)]").next().unwrap_or_default();
-        if code.contains("time::interval(") && execs.iter().any(|exec| code.contains(exec)) {
+        if code.contains("time::interval(")
+            && (execs.iter().any(|exec| code.contains(exec))
+                || code.contains("LocalCommand") && !file.ends_with(look))
+        {
             offenders.push(file.display().to_string());
         }
     }

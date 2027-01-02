@@ -7,7 +7,7 @@ Its dark palette and 16px icons come from the native client. Composer messages
 stay in the page and never start an agent run.
 
 The default is the conversation with the right panel closed. Use `?panel=browser`, `?panel=database`,
-`?panel=terminal`, `?panel=files`, `?panel=diff`, `?panel=pull-requests`, `?panel=devices`, `?panel=tasks`, `?panel=mcp`, `?panel=api`, or `?panel=mission-control` to open a panel. Use `?theme=light` for the light appearance. Select a
+`?panel=terminal`, `?panel=files`, `?panel=diff`, `?panel=pull-requests`, `?panel=devices`, `?panel=tasks`, `?panel=mcp`, `?panel=api`, or `?panel=mission-control` to open a panel. `?panel-group=<panel>` shows a [panel group](#panel-groups) in its own window on a bare desktop. Use `?theme=light` for the light appearance. Select a
 thread to update the link, or pass its fixture ID in `?thread=`.
 
 ## Approved for building
@@ -17,6 +17,7 @@ These designs are approved for the Mac app:
 - **Conn's own window:** [Window](#window), [Thread list](#thread-list), [Composer](#composer), [Thread details](#thread-details), [Thread hover card](#thread-hover-card) and [Settings](#settings).
 - **Panels:** [Browser](#browser), [Database](#database), [Files](#files), [Devices](#devices), [MCP](#mcp), [API](#api), [Terminal](#terminal) and [Diff](#diff).
 - **Mission Control:** its [navigation](#navigation), the [Dashboard](#dashboard), [Nodes](#nodes), [Projects](#projects), [Instances](#instances) and [Activity](#activity), each with the pages of what is in it.
+- **[Panel groups](#panel-groups):** besides the one that every thread has, more of them in windows of their own, without a thread.
 
 Still being designed, so not to be built from the lab yet: Mission Control's other pages (Routes, Firewall, Runners, Processes, Schedules, Databases, Operations, AI router), Tasks and Pull requests.
 
@@ -192,8 +193,8 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 - **Cards:** 14px corners on all four, 4px from the window's edge and from each other, no line around them, all three with the same background. The gap is bare shell.
 - **Top bar:** 44px of bare shell over the cards, without a line. Everything in it is centred on its height. Its buttons are 28px with 10px corners and a 16px muted icon, 4px apart; hovered they have the hover fill, pressed the selected one, with the icon in the text colour.
   - **Over the list:** the window's three buttons, then hide list at x 90px, and Settings, which ends 10px before the card's end.
-  - **Over the thread:** 20px from the card's start a 14px folder, the project, a slash, and the thread's title (14/20, the title medium, the rest muted); a subagent has its parent's title before its own. At the end thread details, terminal and right panel, the last one 11px before the card's end.
-  - **Over the panel:** its tabs, then add; at the end maximize and close, also 11px before the card's end, so that the last button stays in place when the panel opens. A tab is 28px, 10px corners, 8px at the sides, 4px apart, at most 160px wide, 14/20, its icon in a 20px slot that shows a cross while the tab is hovered. The open one has the selected fill and the text colour.
+  - **Over the thread:** 20px from the card's start a 14px folder, the project, a slash, and the thread's title (14/20, the title medium, the rest muted); a subagent has its parent's title before its own. At the end thread details, then terminal and right panel while the right panel is closed. When it opens, only thread details stays over the thread, as in the app; the lab keeps all three. The last one shown ends 11px before the card's end.
+  - **Over the panel:** its tabs, then add; at the end maximize and close, also 11px before the card's end, so that the last button stays in place when the panel opens. A tab is 28px, 10px corners, 8px at the sides, 4px apart, at most 160px wide, 14/20, its icon in a 20px slot that shows a cross while the tab is hovered. The open one has the selected fill and the text colour. Dragged along the row a tab takes another place; without room the row scrolls, the open one in sight. When it closes, the one that takes its place shows. The menu of add hangs from its button.
 - **Short divider:** 1 by 16px, in the middle of the gap and of the top bar, between two cards that stand side by side. It is decoration: the window is dragged through it.
 - **Widths:** the right panel 600px, at least 360px, at most 1000px and 70% of the window; the thread keeps at least 280px beside it. The panel gives way first, in a small window also below its 360px. The list's limits are the app's.
 - **Resizing:** drag the gap or up to 4px of the card on either side; only the pointer's shape says so. The handle stops at the limits and responds at once when it is dragged back.
@@ -236,7 +237,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Keyboard:** as in the app, its focus ring in the row's new shape.
 
-**Unlike the app:** its search is a 32px pill beside a 32px round group, 8px from the edges; its rows are fully round and 8px from the edges, with the mark 10px inside. What the lab does not draw stays: drafts, the Settled shelf, "show more", a match's excerpt, renaming, the settle button on hover, the jump numbers, picking and dragging rows, the update button, the thread's menu. As far as they are rows they get this shape, these edges and these columns; what stands at a row's end is centred where the pin is.
+**Unlike the app:** what the lab does not draw stays there: drafts, the Settled shelf, "show more", a match's excerpt, renaming, the settle button on hover, the jump numbers, picking and dragging rows, the update button, the thread's menu. As far as they are rows they have this shape, these edges and these columns; what stands at a row's end is centred where the pin is. In a pinned row the settle button stands before the pin, and the title gives way to it. Escape empties the app's search and keeps the keyboard there.
 
 ### Composer
 
@@ -266,7 +267,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Keyboard:** as in the app.
 
-**Unlike the app:** its box has 16px corners and stands 48px from the sides (16px in a narrow thread) and 16px from the bottom; its messages keep those 48px too. Its buttons are round, send and stop 32px; the queue, the goal and the requests have the box's 16px. What the lab does not draw stays: the context meter, the chips for permissions, plan mode and machine, the strip with branch and worktree under the box, the stash, the menus for files, skills and commands, dictation's states, what is said about the provider. A chip or button of these in the tools is 28px with 8px corners.
+**Unlike the app:** what the lab does not draw stays there: the prompt minimap (compact beside the messages' text, whole where a wide thread leaves 48px beside the box), the context meter, the chips for permissions, plan mode and machine, the strip with branch and worktree under the box, the stash, the menus for files, skills and commands, dictation's states, what is said about the provider. A chip or button of these in the tools is 28px with 8px corners.
 
 **Not part of this:** the messages themselves, their cards and the space between them stay as they are in the app, also where the lab spaces them differently. Only their column changes, the size of their code, and the corners of their cards: 10px, as the box, and 7px for what is in them, 3px further in. A message of your own has them too, and a card or an image in it the 7px. **Code** in the messages is 13/21 JetBrains Mono, as in an approval, so that its letters are as large as the 14px text around it: code blocks, changed files (13/22) and code within a sentence; tool output is 12px. A code block starts 14px from its card's edge, under the drawn icon.
 
@@ -311,7 +312,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Keyboard:** Escape closes it. It never takes the focus, and does not open while a menu, a dialog or the thread details are open, or while something is dragged.
 
-**Unlike the app:** the app's card has a larger shadow of its own; it also opens while the thread details are open, and Escape does not close it.
+**Unlike the app:** the app's card also opens while the thread details are open, and Escape does not close it.
 
 ### Settings
 
@@ -336,7 +337,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Keyboard:** as in the app: ⌘, opens and closes it, Escape and a click beside it close it, and the focus goes back to where it was. While the search has the focus its container has the focus line.
 
-**Unlike the app:** the pages and the page are one shape there, with a line between them; its search is 30px with 7px corners, its rows are 32px with 8px corners, close is round, and its groups have 8px corners. In light its scrim is lighter, 25%. The list of pages stays the app's, with Editor and Passwords; the lab's "Projects" is only a sample.
+**Unlike the app:** the list of pages stays the app's, with Editor and Passwords; the lab's "Projects" is only a sample.
 
 **Not part of this:** the controls on the pages (switches, fields, choices, forms, tables). They stay as they are in the app, in the groups and rows described here; its switch is 34 by 20px, larger than the one the lab draws here.
 
@@ -496,7 +497,7 @@ All of them stand on the panel's own surface, with its 14px corners. All but Ter
 - **Cursor:** an outline of one character, filled while the terminal has the focus.
 - **Message:** under the output, 13/20 muted, 16px from the sides and 8px above and below, with a line over it. None while the shell simply runs.
 - **The machine** is not named; a screen reader hears "Terminal on node-2".
-- **[Under the thread](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.terminalDrawer=open)** (⌘J) it is the same panel, inside the thread's card: 280px high, a 1px line over it, and the card's own corners at the bottom. The composer keeps its 4px, now from that line. The line is dragged for the height, from 180px to three quarters of the window's height (the lab takes the card's), a double click sets it back; only the pointer's shape says so, 3px on either side. It has no tabs and no close button: ⌘J or its button in the top bar closes it. In the app the two are one view of one shell, so while the right panel shows Terminal it is not under the thread; the lab shows both.
+- **[Under the thread](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.terminalDrawer=open)** (⌘J) it is the same panel, inside the thread's card: 280px high, a 1px line over it, and the card's own corners at the bottom. The composer keeps its 4px, now from that line. The line is dragged for the height, from 180px to three quarters of the window's height (the lab takes the card's), a double click sets it back; only the pointer's shape says so, 3px on either side. It has no tabs and no close button: ⌘J closes it, and so does its button in the top bar while the right panel is closed. In the app the two are one view of one shell, so while the right panel shows Terminal it is not under the thread; the lab shows both.
 
 | State | |
 | --- | --- |
@@ -509,7 +510,7 @@ All of them stand on the panel's own surface, with its 14px corners. All but Ter
 
 **Keyboard:** as in the app, unchanged: copy, paste, select all and scrolling back are the panel's own, the other keys go to the shell while the terminal has the focus.
 
-**Unlike the app:** its actions are a 32px round group 8px from the edges, with the machine's name in it, and its first row is centred on those 32px. Under the thread it is the same there too.
+**Unlike the app:** under the thread the app's composer keeps its own distance from the line. In the app a cell's height follows the terminal's settings; the first row stays centred on the actions, but starts at least 4px under the card's top.
 
 ### Diff
 
@@ -534,6 +535,153 @@ All of them stand on the panel's own surface, with its 14px corners. All but Ter
 **Keyboard:** as in the app.
 
 **Unlike the app:** in a narrow bar the app shortens the head first and then the base, where the lab cuts a long base off; its scrollbar starts under the pinned head, so it takes no press from the checkbox. What the lab does not draw stays: the review of a pull request's file (threads, drafts, the verdict), and opening a definition from the code.
+
+## Panel groups
+
+A panel group in a window of its own: [with three panels](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser), and [with one](http://127.0.0.1:5800/?panel-group=browser). The links open in the dark; add `&theme=light` for the light one. What only the mock does is under [What the mock fakes](#what-the-mock-fakes); all else is the design.
+
+### The model
+
+- **A panel group** is a bar of tabs that shows one panel at a time.
+- **Every thread has exactly one,** which can be shown or hidden: its right panel. It stands in Conn's own window, and its measures are under [Window](#window).
+- **More of them** can be opened, each in a window of its own, made to stand on another display. Only these belong to no thread: such a window has no thread list, no composer and no thread's title, and stays as it is when another thread is opened. This section is about them.
+- **Can be in such a window:** Mission Control, Browser, Database, MCP, API and Devices, each as often as one likes, also twice in one window.
+- **Can not:** Terminal, Files and Diff. They are only in a thread's own group, and nothing offers to open them in a window.
+- **Always a new one:** opening a panel in a window makes a new one, that starts as a new panel does. The thread's own tab stays, with what is in it. Nothing is moved or shared between the two, not even drafts.
+- **Each panel keeps its state** while another tab shows, while tabs change places and while the bar is hidden: what was typed, how far it was scrolled, what was open.
+- **The rule:** the window covers none of a panel's controls, and nothing comes or moves because the pointer is somewhere. Only a tab's icon turns into its cross.
+
+### The window
+
+From top to bottom: the bar, and right under it the panel's card, with 2px of the shell at its other three sides.
+
+| Measure | Value | Token |
+| --- | --- | --- |
+| Bar | 36px: 4px, the tabs' 28px, 4px. From the window's top edge to the card, over the window's whole width | `--bar-control`, `--control-inset` |
+| Window's corners | 16px, all four: those that macOS (27.2) gives every normal window. The native window has the system's own shape | `--group-window-radius` |
+| Around the card | 2px of the shell at the left, the right and the bottom, so that all curves are parallel: the window's 16px less 2 are the card's 14px, and less the 4px in it the 10px of a container | `--group-window-inset` |
+| Card | 14px on all four corners, as every card, and no line around it. Behind the corners is the shell | `--shell-radius` |
+| Window buttons | the centre of the red one 20px from the left and 18px from the top. In the mock dots of 14px, 9px apart, so the first starts 13px from the left and 11px from the top, and the others have their centres at 43px and 66px | |
+| First tab | starts at 82px. Its icon has its centre at 100px, its name starts at 114px | |
+| "+" | 28px square, 4px after the last tab, 10px corners, a 16px icon | `--bar-control`, `--control-corner` |
+| Bare at the bar's end | at least 28px, however many tabs there are | |
+| Smallest window | 360 by 280px | |
+
+| Colour | Token | Dark | Light |
+| --- | --- | --- | --- |
+| Shell: the bar and around the card | `--shell-fill` over the window's material in dark, `--chrome` in light | `#25292d` at 60%; `#27292b` on a neutral grey | `#eeeeee`, opaque |
+| Card, opaque | `--side` | `#1a1e21` | `#fbfbfb` |
+| Open tab, hovered tab | `--selected` on the bar | `#ffffff` 7.5% | `#000000` 9%, so `#d8d8d8` |
+| A tab while it is dragged, opaque | the bar with 12% of the text colour | `#3c3e41` | `#d3d3d4` |
+| Hovered "+" | `--hover` on the bar | `#ffffff` 5% | `#000000` 6%, so `#e0e0e0` |
+| Icon and name of an open or hovered tab and of a single panel; a hovered "+" | `--ink` | `#fbfcfd` | `#27272a` |
+| Icon and name of the other tabs, "+" | `--muted` on the shell; in dark with 44% of the text colour | `#bcbec0` | `#64646d` |
+
+**The shell is glass in dark.** It is the same material as the outer shell of Conn's own window, and in the app one implementation serves both: the window's material (`vibrancy.rs`) and the colour over it (`outer_shell_fill` in `conn-ui`).
+
+- **Dark:** the shell's colour at 60% over macOS's under-window material, so what is behind the window shows, blurred. With Reduce Transparency it is opaque, as there.
+- **Light:** opaque, as there: a tint over the material would take its colour from the desktop, and the card would no longer stand out from the shell.
+- **Always on:** in Conn's own window the material follows whether the window is active. Here it looks the same while the window is not, because these windows mostly stand on a second display while another window is in use. In the app that is the view's state: active, instead of following the window.
+- **Nothing more:** no highlight, no reflection, no refraction. The card and all in the panel are opaque (`card_solid_fill`), unlike the cards in Conn's own window, which in dark let some of the shell through.
+- **Quiet text is brighter in this bar:** over a bright desktop the shell gets brighter too, and `#8e9092` would fall to 2.8:1. In the mock the brighter one keeps at least 4.5:1, also with white behind the window. Menus are opaque and keep the usual one.
+
+**The card**
+
+- **The corners** cut all that a panel draws up to its edge.
+- **No half pixel:** a card in Conn's own window has an unseen edge of half a pixel (`--card-edge`). Here it has none, so that a panel's dividers reach the card's edge.
+- **Window buttons and the panel's first icon:** the red button stands right over the first button in a panel's bar, and does not move when another tab shows. Where a panel starts with a row or a field, its icon stands with those of every list and field, a little further in. That is meant to be so; do not move them.
+
+| Panel | Centre of its first icon | From the red button's |
+| --- | --- | --- |
+| Browser (Back), MCP (Servers), API (Saved requests), Mission Control below 720px (Sections) | 20px | 0 |
+| Mission Control (Dashboard), Devices (search) | 23.5px | 3.5px |
+| Database (connection) | 24px | 4px |
+
+- **Two levels of tabs:** which panel it is stands in the bar, as a filled shape with an icon, 14/20. What is in it stands under the bar, on the card's colour, as words with a line under them, 13/20 and without an icon, or in a container. Keep both as they are, so that they are not taken for each other.
+- **Not active:** [the window buttons are grey](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser&state.panel-group.window=inactive), and the shadow is the smaller one of a window in the back. Nothing else changes, the glass neither.
+
+**Holding the window**
+
+- **Moving:** all that is bare in the bar, and the name of a single panel. Tabs, "+" and the window buttons do not move it.
+- **Double click** in the same places zooms the window, and again brings its size back. A zoomed window that is dragged away has its own size again, under the pointer.
+- **Resizing:** at all four edges and corners.
+
+**⌘B** [hides the bar](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser&state.panel-group.bar=hidden) of the active window and brings it back; another window keeps its own.
+
+- The card then starts 2px under the window's top, so that the shell goes all round it and all four corners stay parallel.
+- The window's size and place stay. The tabs and the window buttons are gone until ⌘B is pressed again.
+- The top 4px of the window, where no panel has a control, still move it, and a double click there zooms it.
+- In Conn's own window ⌘B keeps hiding the thread list.
+
+### The tabs in a window
+
+- **A tab:** 28px high (`--bar-control`), 10px corners (`--control-corner`), 8px at its sides, at most 160px wide, 4px to the next. In it a 20px slot with the panel's 16px icon, 4px, then the name, 14/20 regular, which ends in "…" without room. While the pointer is on the tab its slot shows a cross.
+- **[One panel](http://127.0.0.1:5800/?panel-group=browser)** is not a tab but the window's title: its icon and its name in the text colour, without a shape, a hover fill, a cross or a menu. They stand exactly where they do on a tab, so nothing moves when a second panel comes. "+" follows as always. The red button closes it.
+- **Switching:** a tab shows its panel as soon as it is pressed.
+- **Order:** a tab is dragged along the row, from 4px on. It stays under the pointer, and the others make way as soon as another place is nearer. It does not leave the row or its window.
+- **"+"** opens a menu with the six panels: Mission Control, Browser, Database, MCP, API, Devices. The chosen one is always a new one, comes at the end and shows.
+- **Closing:** the cross, a middle click, or "Close tab". The tab that is now in its place shows, or the last one, as over a thread. When the open tab is not the one that closes, it stays open.
+- **The last one:** when a window's last panel closes, the window closes. The red button closes the window with all its panels.
+- **[Many tabs](http://127.0.0.1:5800/?panel-group=browser.database.mcp.api*.devices.mission-control.browser.database&state.panel-group.size=small),** also in a narrow window: they keep their width, and the row scrolls sideways, without a scrollbar and without a fade. The open tab is always in full view. "+" and the bare end stay where they are.
+
+### Opening a panel from a thread
+
+| Where | Words | Icon | |
+| --- | --- | --- | --- |
+| Right click on a tab over a thread | "Open in new window" | `picture-in-picture` | first |
+| | "Open in Devices window", with the name of the panel that shows there | `layout` | under it, one for each open window, at most the two used last, the last one first. "+1" at the end, muted, when that window has one more panel |
+| | "Close tab" | `close` | after a line. For Terminal, Files and Diff it is the only one |
+| "+" over a thread | "Open in new window" | `picture-in-picture` | a button at the end of the row of each of the six panels, 32px wide, its icon 14px and muted. The words are its tooltip |
+| | "Open in Devices window" | `layout` | a second such button before it while a window is open, only for the one used last |
+| Right click on a tab in a window | "Close tab" | `close` | nothing else |
+| "+" in either | "Add panel" | `add` | its tooltip and its name for a screen reader |
+
+- A screen reader hears the panel first for the buttons at a row's end: "Browser: Open in new window".
+- A right click opens the [Menu](#parts), 184 to 320px wide, as wide as its words. The add menu hangs from "+", 4px under it and from its left edge, or to the left where there is no room.
+- [A new window, or the chosen one](#states-of-such-a-window), comes to the front and is active. The rest of a row in the add menu does what it did: it opens the panel in the thread.
+
+### Unlike a thread's own group
+
+The bar over a thread's right panel stays as it is, 44px high, also when the panel is maximized. The tabs, their cross, their order and how they scroll are the same in both. What differs:
+
+| | In a thread | In a window of its own |
+| --- | --- | --- |
+| Height | 44px, 8px over and under the tabs | 36px, 4px over and under them |
+| First tab | 8px from the panel's edge; 84px when the panel is maximized, to clear the window buttons | 82px from the window's edge |
+| At the end | maximize and close | nothing |
+| One panel | a tab | the window's title |
+| "+" | every panel; shows the one that is open | the six; always a new one |
+| A tab's menu | opens in a window, or closes | closes |
+| The last tab closes | the right panel is hidden | the window closes |
+
+**Unlike the app today:** its tabs have 8px corners and its "+" is 24px; in a window of its own they are 10px and 28px, as here. It moves a dragged tab when it is let go on another one, not while it is dragged.
+
+### States of such a window
+
+| State | |
+| --- | --- |
+| Panels | [one](http://127.0.0.1:5800/?panel-group=mission-control), [three](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser), [many](http://127.0.0.1:5800/?panel-group=browser.database.mcp.api*.devices.mission-control.browser.database), [two windows](http://127.0.0.1:5800/?panel-group=mission-control.browser.database,devices.mcp) |
+| Size | [small](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser&state.panel-group.size=small), [normal](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser), [zoomed](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser&state.panel-group.size=fill) |
+| Not active | [grey window buttons](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser&state.panel-group.window=inactive) |
+| Bar hidden | [with ⌘B](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser&state.panel-group.bar=hidden) |
+| Behind it | [a picture](http://127.0.0.1:5800/?panel-group=browser.api.devices), [a plain desktop](http://127.0.0.1:5800/?panel-group=browser.api.devices&state.panel-group.desktop=plain) |
+| Opened from a thread | [one window](http://127.0.0.1:5800/?thread=orbit-task-receipt&panel=api&state.panel-group.size=small&state.panel-group.opened=mission-control.devices), [two](http://127.0.0.1:5800/?thread=orbit-task-receipt&panel=api&state.panel-group.size=small&state.panel-group.opened=mission-control.devices,browser). Right click on the tab, or press "+" |
+| Empty, failed | [no database](http://127.0.0.1:5800/?panel-group=database&state.panel-group.size=small&state.database.env=off&state.database.vault=none), [no answer from Orbit](http://127.0.0.1:5800/?panel-group=mission-control&state.panel-group.size=small&state.tasks.data=unavailable), [no connection](http://127.0.0.1:5800/?panel-group=mcp&state.panel-group.size=small&state.mcp.connection=error): as in a thread |
+
+### What the mock fakes
+
+None of this is the design.
+
+- **The display** is the lab's stage, and a zoomed window fills all of it. Windows open in fixed places, 1000 by 720px, 420 by 640px as "small", two of them side by side or 28px apart. Over a thread they lie on Conn's window, in the same page.
+- **What macOS does** is drawn: the window's shape with its 16px corners, the window buttons with their colours (`#ff6058`, `#ffbd2e`, `#28c841`, grey: in dark a quarter of the text colour over the glass, in light `#d1d1d1`) and signs, the shadow, and the 6px outside the window that resize it. The yellow button does nothing, and the green one zooms, as a double click does. In the app all of them are the system's and do what they do in Conn's own window.
+- **The State inspector** sets the bar, the size and active or not for all windows at once. Ctrl+B does what ⌘B does.
+- **The glass** is imitated with CSS. The shell's colour and its 60% are the app's; the material under it is not macOS's: a blur of 30px, 1.6 times the saturation and a grey tint (`#2a2a2a`, 60%), chosen by eye. What the app shows is right.
+- **The desktop picture** is made of gradients, with bright and dark parts to see the glass on.
+- **Two panels of a kind** share what the inspector sets, so MCP's section and what is open in Devices too. In the app every panel has its own.
+- **All panels are named by their kind,** so two Browsers have the same name.
+- **The URL** has the groups in `panel-group`, over a thread in `state.panel-group.opened`: a dot between two panels, a comma between two windows, a star after the panel that shows when it is not the first.
+
+**The lab leaves open:** where a window opens and how large, and whether it comes back after a restart; which project a panel without a thread works on (Database's own connection, MCP's servers); where annotations from Browser and Devices go; a key to switch tabs, also while the bar is hidden.
 
 ## The approved pages of Mission Control
 

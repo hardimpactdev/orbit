@@ -9,6 +9,12 @@ use serde::Deserialize;
 
 use super::github::output;
 
+/// A Core YAML key and the corresponding upstream filename for a version.
+type AssetSpec = (&'static str, fn(&Version) -> String);
+
+/// All architecture pins for one release, updated together.
+type ReleasePins = (Version, Vec<(&'static str, Artifact)>);
+
 #[derive(Deserialize)]
 struct NodeRelease {
     version: String,
@@ -66,8 +72,8 @@ fn github_release(
     repository: &str,
     prefix: &str,
     current: &Version,
-    asset_name: impl Fn(&Version) -> String,
-) -> Result<Option<(Version, Artifact)>> {
+    assets: &[AssetSpec],
+) -> Result<Option<ReleasePins>> {
     // Every page: a repository that also publishes other releases (this one) can push a
     // product's newest tag past the first hundred.
     let lines = output(
@@ -85,18 +91,18 @@ fn github_release(
         .filter(|line| !line.trim().is_empty())
         .map(serde_json::from_str)
         .collect::<Result<Vec<GitHubRelease>, _>>()?;
-    select_release(releases, repository, prefix, current, asset_name)
+    select_release(releases, repository, prefix, current, assets)
 }
 
-/// The newest allowed release among `releases` whose tag is `prefix` plus a version, and its
-/// asset's pin. The asset must download from `repository` itself, under that release's tag.
+/// The newest allowed release among `releases` whose tag is `prefix` plus a version, and each
+/// requested asset's pin. Every asset must download from `repository` itself, under that release's tag.
 fn select_release(
     releases: Vec<GitHubRelease>,
     repository: &str,
     prefix: &str,
     current: &Version,
-    asset_name: impl Fn(&Version) -> String,
-) -> Result<Option<(Version, Artifact)>> {
+    assets: &[AssetSpec],
+) -> Result<Option<ReleasePins>> {
     let Some((version, release)) = releases
         .into_iter()
         .filter(|release| !release.draft && !release.prerelease)
@@ -109,12 +115,16 @@ fn select_release(
     else {
         return Ok(None);
     };
-    let name = asset_name(&version);
-    let (url, digest) = release.asset(repository, &version, &name)?;
-    Ok(Some((version, download_pin(url, &digest)?)))
+    let mut pins = Vec::with_capacity(assets.len());
+    for &(key, asset_name) in assets {
+        let name = asset_name(&version);
+        let (url, digest) = release.asset(repository, &version, &name)?;
+        pins.push((key, download_pin(url, &digest)?));
+    }
+    Ok(Some((version, pins)))
 }
 
-fn node_release(current: &Version) -> Result<Option<(Version, Artifact)>> {
+fn node_release(current: &Version) -> Result<Option<ReleasePins>> {
     let releases: Vec<NodeRelease> =
         serde_json::from_str(&fetch("https://nodejs.org/dist/index.json")?)?;
     let Some(version) = releases
@@ -127,19 +137,23 @@ fn node_release(current: &Version) -> Result<Option<(Version, Artifact)>> {
         return Ok(None);
     };
     let base = format!("https://nodejs.org/dist/v{version}");
-    let file = format!("node-v{version}-linux-x64.tar.xz");
     let checksums = fetch(&format!("{base}/SHASUMS256.txt"))?;
-    let checksum = checksums
-        .lines()
-        .find(|line| line.split_whitespace().nth(1) == Some(&file))
-        .context("Node.js release has no checksum for the Linux x64 build")?;
+    let pin = |file: String, label: &str| -> Result<Artifact> {
+        let checksum = checksums
+            .lines()
+            .find(|line| line.split_whitespace().nth(1) == Some(file.as_str()))
+            .with_context(|| format!("Node.js release has no checksum for the {label} build"))?;
+        download_pin(format!("{base}/{file}"), checksum)
+    };
+    let x64 = pin(format!("node-v{version}-linux-x64.tar.xz"), "Linux x64")?;
+    let arm64 = pin(format!("node-v{version}-linux-arm64.tar.xz"), "Linux arm64")?;
     Ok(Some((
         version,
-        download_pin(format!("{base}/{file}"), checksum)?,
+        vec![("NODE", x64), ("NODE_LINUX_ARM64", arm64)],
     )))
 }
 
-fn composer_release(current: &Version) -> Result<Option<(Version, Artifact)>> {
+fn composer_release(current: &Version) -> Result<Option<ReleasePins>> {
     let mut channels: BTreeMap<String, Vec<ComposerRelease>> =
         serde_json::from_str(&fetch("https://getcomposer.org/versions")?)?;
     let Some((version, release)) = channels
@@ -158,7 +172,10 @@ fn composer_release(current: &Version) -> Result<Option<(Version, Artifact)>> {
     );
     let url = format!("https://getcomposer.org{}", release.path);
     let checksum = fetch(&format!("{url}.sha256sum"))?;
-    Ok(Some((version, download_pin(url, &checksum)?)))
+    Ok(Some((
+        version,
+        vec![("COMPOSER", download_pin(url, &checksum)?)],
+    )))
 }
 
 pub(super) fn newer(name: &str, pin: &Package) -> Result<Option<Package>> {
@@ -171,33 +188,61 @@ pub(super) fn newer(name: &str, pin: &Package) -> Result<Option<Package>> {
     // WireGuard and the agent are node-managed. The Hub's promoted release manifest
     // pins the Linux Conn Server.
     let result = match name {
-        "caddy" => github_release("caddyserver/caddy", "v", &current, |version| {
-            format!("caddy_{version}_linux_amd64.deb")
-        })?,
+        "caddy" => github_release(
+            "caddyserver/caddy",
+            "v",
+            &current,
+            &[
+                ("CADDY_DEB", |version| {
+                    format!("caddy_{version}_linux_amd64.deb")
+                }),
+                ("CADDY_DEB_LINUX_ARM64", |version| {
+                    format!("caddy_{version}_linux_arm64.deb")
+                }),
+            ],
+        )?,
         "node" => node_release(&current)?,
         "composer" => composer_release(&current)?,
-        "vp" => github_release("voidzero-dev/vite-plus", "v", &current, |_| {
-            "vp-x86_64-unknown-linux-gnu.tar.gz".into()
-        })?,
-        "mailpit" => github_release("axllent/mailpit", "v", &current, |_| {
-            "mailpit-linux-amd64.tar.gz".into()
-        })?,
+        "vp" => github_release(
+            "voidzero-dev/vite-plus",
+            "v",
+            &current,
+            &[
+                ("VP_CLI", |_| "vp-x86_64-unknown-linux-gnu.tar.gz".into()),
+                ("VP_CLI_LINUX_ARM64", |_| {
+                    "vp-aarch64-unknown-linux-gnu.tar.gz".into()
+                }),
+            ],
+        )?,
+        "mailpit" => github_release(
+            "axllent/mailpit",
+            "v",
+            &current,
+            &[
+                ("MAILPIT_TARBALL", |_| "mailpit-linux-amd64.tar.gz".into()),
+                ("MAILPIT_TARBALL_LINUX_ARM64", |_| {
+                    "mailpit-linux-arm64.tar.gz".into()
+                }),
+            ],
+        )?,
         _ => return Ok(None),
     };
-    let Some((version, artifact)) = result else {
+    let Some((version, artifacts)) = result else {
         return Ok(None);
     };
     let mut updated = pin.clone();
     ensure!(
-        updated.artifacts.len() == 1,
-        "{name} must pin exactly one released artifact"
+        updated.artifacts.len() == artifacts.len(),
+        "{name} must pin exactly {} released artifact(s)",
+        artifacts.len()
     );
-    let slot = updated
-        .artifacts
-        .values_mut()
-        .next()
-        .context("missing pin artifact")?;
-    *slot = artifact;
+    for (key, artifact) in artifacts {
+        let slot = updated
+            .artifacts
+            .get_mut(key)
+            .with_context(|| format!("missing pin artifact {key}"))?;
+        *slot = artifact;
+    }
     updated.version = Some(version.to_string());
     Ok(Some(updated))
 }
@@ -248,9 +293,9 @@ mod tests {
             REPOSITORY,
             PREFIX,
             &Version::parse(current).unwrap(),
-            asset,
+            &[("TOOL", asset)],
         )
-        .map(|found| found.map(|(version, artifact)| (version, artifact.url)))
+        .map(|found| found.map(|(version, mut artifacts)| (version, artifacts.remove(0).1.url)))
     }
 
     #[test]
@@ -356,6 +401,35 @@ mod tests {
             .browser_download_url
             .replace("tool-v0.7.5/", "tool-v0.7.4/");
         assert!(pick(vec![moved], "0.7.3").is_err());
+    }
+
+    #[test]
+    fn a_release_missing_the_arm_archive_cannot_update_just_x64() {
+        let version = Version::new(0, 7, 5);
+        let x64 = release(
+            REPOSITORY,
+            "tool-v0.7.5",
+            State::Published,
+            &asset(&version),
+        );
+        let error = select_release(
+            vec![x64],
+            REPOSITORY,
+            PREFIX,
+            &Version::new(0, 7, 3),
+            &[
+                ("TOOL", asset),
+                ("TOOL_LINUX_ARM64", |v| {
+                    format!("tool-{v}-linux-arm64.tar.gz")
+                }),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("missing tool-0.7.5-linux-arm64.tar.gz")
+        );
     }
 
     #[test]

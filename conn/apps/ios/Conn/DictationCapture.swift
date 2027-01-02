@@ -216,6 +216,8 @@ final class StreamRecorder: @unchecked Sendable {
     private let microphone: any DictationMicrophone
     private let timeline: DictationTimeline
     private let sink: @Sendable ([Int16]) -> Void
+    /// Goes back once the microphone has closed.
+    private let lease: MicrophoneLease
     private let lock = NSLock()
     private var state = State.wanted
     /// Every engine and audio session change runs here, in order: activating the session and
@@ -223,8 +225,10 @@ final class StreamRecorder: @unchecked Sendable {
     private let audioQueue = DispatchQueue(label: "dev.hardimpact.conn.ios.dictation.audio", qos: .userInteractive)
 
     /// `sink` gets each chunk in order on the audio thread.
-    init(microphone: any DictationMicrophone, timeline: DictationTimeline, sink: @escaping @Sendable ([Int16]) -> Void) {
+    init(microphone: any DictationMicrophone, lease: MicrophoneLease, timeline: DictationTimeline,
+         sink: @escaping @Sendable ([Int16]) -> Void) {
         self.microphone = microphone
+        self.lease = lease
         self.timeline = timeline
         self.sink = sink
         microphone.observe { [weak self] event in self?.handle(event) }
@@ -233,7 +237,10 @@ final class StreamRecorder: @unchecked Sendable {
     /// The composer went away while recording: the microphone must not stay open in the background.
     deinit {
         guard state != .ended else { return }
-        audioQueue.async { [microphone] in microphone.close() }
+        audioQueue.async { [microphone, lease] in
+            microphone.close()
+            lease.release()
+        }
     }
 
     /// Opens the microphone off the main thread; `done` gets the error, or `nil` once it runs.
@@ -253,7 +260,10 @@ final class StreamRecorder: @unchecked Sendable {
     /// No more samples reach the sink after this returns; the engine stops in the background.
     func stop() {
         lock.withLock { state = .ended }
-        audioQueue.async { [self] in microphone.close() }
+        audioQueue.async { [self] in
+            microphone.close()
+            lease.release()
+        }
     }
 
     private var isWanted: Bool { lock.withLock { state == .wanted } }
@@ -319,11 +329,11 @@ final class DictationCapture: @unchecked Sendable {
     private var total = 0
 
     init(route: VoiceRoute, microphone: any DictationMicrophone, stream: (any DictationStreaming)?,
-         timeline: DictationTimeline) throws {
+         timeline: DictationTimeline, lease: MicrophoneLease) throws {
         self.route = route
         self.stream = stream
         writer = try PCMFileWriter()
-        recorder = StreamRecorder(microphone: microphone, timeline: timeline) { [weak self] chunk in self?.receive(chunk) }
+        recorder = StreamRecorder(microphone: microphone, lease: lease, timeline: timeline) { [weak self] chunk in self?.receive(chunk) }
     }
 
     /// Seconds of audio captured so far. Time without audio does not count.

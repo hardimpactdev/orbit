@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# The combined repository's Orbit task check (a Project's task_check), for Linux and macOS task Instances:
+# Orbit runs this project check automatically at handoff. It always selects the `--task-check` profile.
+# Use `--plan` to inspect the selection.
 #
 #   cd /srv/workspace && monorepo/task-check.sh                     # base: refs/remotes/origin/main
 #   cd /srv/workspace && TASK_CHECK_BASE=<40-hex commit> monorepo/task-check.sh
 #   cd /srv/workspace && monorepo/task-check.sh --plan              # print the selection only
 #   cd /srv/workspace && monorepo/task-check.sh --report <file>     # also write check.py's JSON report
 #
-# Exit codes: 0 every check passed, 1 an executed check failed, 2 a setup, infrastructure or usage failure
-# (check.py's contract; a check failure wins when both occur). With --report, a setup failure of this script
-# before check.py runs writes a report of the same shape, with that failure as its only step.
+# Exit codes: 0 every check passed, 1 an executed check failed (including a stale base behind refs/remotes/origin/main
+# or TASK_CHECK_BASE), 2 a setup, infrastructure or usage failure (check.py's contract; a check failure wins when both
+# occur). With --report, a failure of this script before check.py runs writes a report of the same shape, with that
+# failure as its only step.
 #
 # Orbit runs task_check with bash -e in the Instance's application folder (`/srv/workspace/<root>`, a `docs`
 # root override included). On Linux the launcher starts from a fresh environment (HOME, USER, Conn Server's unit
@@ -19,10 +21,13 @@
 # `~/.cargo/bin`, `~/.bun/bin`), then Orbit's runtime, the system and Homebrew, each folder once and only absolute ones. It selects Python 3.11+ explicitly
 # (a Mac's /usr/bin/python3 is older) and puts a private `python3` link to it first on PATH, so every step and nested
 # tool that runs bare python3 uses it. It requires git, cargo, rustup and node, resolves the base with checked
-# assignments, and runs `monorepo/check.py run --strict --task-check` on base's merge base..HEAD. The strict run fails
+# assignments, and runs `monorepo/check.py run --strict --task-check --since <merge base>`: the branch's commits plus
+# staged, unstaged and untracked changes, so nothing has to be committed first. In a clean tree that is merge base..HEAD.
+# It never edits a tracked file, and runs builds and tests one at a time. The strict run fails
 # a missing tool, an empty selection or a run where no step executed, and reports platform and live steps as
-# inapplicable, never as passed. --task-check skips, as `skipped` with its reason, the multi-target, release and
-# negative-proof steps hosted CI runs on its parallel runners (check.py's TASK_CHECK_DEFERRED). A task check never
+# inapplicable, never as passed. --task-check runs contracts/check-hub-api.sh when a Hub API input changed, and skips, as
+# `skipped` with its reason, the multi-target, release and negative-proof steps hosted CI runs on its parallel runners
+# (check.py's TASK_CHECK_DEFERRED). A task check never
 # replaces CI's hosted Required checks.
 set -euo pipefail
 
@@ -51,16 +56,27 @@ head=""
 json_text() {
   printf '%s' "$1" | tr '\000-\037' ' ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
-# A setup failure before check.py ran: exit 2, with --report a report of check.py's shape.
-fail() {
-  printf 'task-check: %s\n' "$*" >&2
+write_failure_report() {
+  local status=$1 code=$2 check_count=$3 setup_count=$4 step=$5 failure=$6 message=$7
   if [ -n "$report" ]; then
     local head_json=null
     [ -z "$head" ] || head_json="\"$head\""
-    printf '{\n  "head": %s,\n  "status": "setup_failure",\n  "exit_code": 2,\n  "failures": {"check": 0, "setup": 1},\n  "steps": [\n    {"group": "task-check", "step": "setup", "result": "failed", "failure": "setup", "message": "%s"}\n  ]\n}\n' \
-      "$head_json" "$(json_text "$*")" >"$report" || printf 'task-check: cannot write the report %s\n' "$report" >&2
+    printf '{\n  "head": %s,\n  "status": "%s",\n  "exit_code": %s,\n  "failures": {"check": %s, "setup": %s},\n  "steps": [\n    {"group": "task-check", "step": "%s", "result": "failed", "failure": "%s", "message": "%s"}\n  ]\n}\n' \
+      "$head_json" "$status" "$code" "$check_count" "$setup_count" "$step" "$failure" "$(json_text "$message")" >"$report" ||
+      printf 'task-check: cannot write the report %s\n' "$report" >&2
   fi
+}
+# A setup failure before check.py ran: exit 2, with --report a report of check.py's shape.
+fail() {
+  printf 'task-check: %s\n' "$*" >&2
+  write_failure_report setup_failure 2 0 1 setup setup "$*"
   exit 2
+}
+# A check failure detected before check.py ran (such as a branch behind its base): exit 1, with --report a check_failure report.
+fail_check() {
+  printf 'task-check: %s\n' "$*" >&2
+  write_failure_report check_failure 1 1 0 "base current" check "$*"
+  exit 1
 }
 
 unset CDPATH
@@ -115,7 +131,14 @@ else
   source="refs/remotes/origin/main"
 fi
 merge=$(git merge-base "$base" "$head") || fail "HEAD $head shares no history with $source ($base)"
-[ "$merge" != "$head" ] || fail "HEAD $head is already in $source ($base): no commit to check (for uncommitted worktree changes, run: python3 monorepo/check.py plan --task-check --worktree)"
+# Untracked files count whatever the user's status.showUntrackedFiles says.
+changes=$(git --no-optional-locks status --porcelain --untracked-files=normal) || fail "cannot read the working tree's changes"
+[ "$merge" != "$head" ] || [ -n "$changes" ] ||
+  fail "HEAD $head is already in $source ($base) and the working tree is clean: nothing to check"
+if [ "$merge" != "$base" ]; then
+  behind=$(git rev-list --count "$merge..$base") || fail "cannot count commits between $merge and $base"
+  fail_check "HEAD $head is $behind commit(s) behind $source ($base; merge base $merge): merge $source into this branch and re-run"
+fi
 
 # Steps and the tools they start call `python3` by name: a private link makes that the selected Python.
 shim=$(mktemp -d "${TMPDIR:-/tmp}/task-check.XXXXXX") || fail "cannot create a temporary folder in ${TMPDIR:-/tmp}"
@@ -123,14 +146,14 @@ trap 'rm -rf "$shim"' EXIT
 ln -s "$python" "$shim/python3" || fail "cannot link python3 to $python in $shim"
 export PATH="$shim:$PATH"
 
-printf 'task-check: %s..%s (merge base of %s %s and HEAD; %s)\n' "$merge" "$head" "$source" "$base" "$python"
+printf 'task-check: %s..%s%s (merge base of %s %s and HEAD; %s)\n' "$merge" "$head" "${changes:+ plus uncommitted changes}" "$source" "$base" "$python"
 status=0
 if [ "$mode" = plan ]; then
-  "$python" -I monorepo/check.py plan --task-check --diff "$merge..$head" || status=$?
+  "$python" -I monorepo/check.py plan --task-check --since "$merge" || status=$?
 else
   # A stale report never stands for this run: check.py fills the emptied file.
   if [ -n "$report" ]; then : >"$report" || { r=$report; report=""; fail "cannot write the report $r"; }; fi
-  "$python" -I monorepo/check.py run --strict --task-check --diff "$merge..$head" ${report:+--report "$report"} || status=$?
+  "$python" -I monorepo/check.py run --strict --task-check --since "$merge" ${report:+--report "$report"} || status=$?
 fi
 case "$status" in
   0 | 1 | 2) ;;

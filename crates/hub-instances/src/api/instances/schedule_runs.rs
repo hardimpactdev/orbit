@@ -185,7 +185,7 @@ pub(super) async fn create(
         preview: false,
         elsewhere: None,
     };
-    match clone_restricted(state, clone).await {
+    match clone_restricted(state, idb::RestrictedGuestOwner::ScheduleRun, clone).await {
         Ok((instance, operation)) => {
             wdb::bind_instance(id, instance).await?;
             Ok((instance, operation))
@@ -686,7 +686,7 @@ async fn owned(run: &ProjectScheduleRun, workflow: &WorkflowRun) -> ApiResult<Op
     let tasks = laravel::resolve::<dyn TaskGroups>().await?;
     let own = i.created_at >= claimed_at
         && !i.is_production()
-        && !i.is_default()
+        && !i.has_own_seed()
         && idb::restricted_guest(i.id).await?
         && idb::vm_template(i.id).await?.is_none()
         && !wdb::names_instance(Some(&run.id), i.project_id, name, i.id).await?

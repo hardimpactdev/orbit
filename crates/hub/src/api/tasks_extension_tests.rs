@@ -60,7 +60,22 @@ async fn ready(app: &Application) -> (TestState, i64) {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    (s, body["data"]["id"].as_i64().unwrap())
+    let project = body["data"]["id"].as_i64().unwrap();
+    on_autopilot(project).await;
+    (s, project)
+}
+
+/// Makes `autopilot` the mode of the Project's new tasks, for tests of what Orbit does by itself.
+async fn on_autopilot(project: i64) {
+    db::sql(
+        "INSERT INTO task_project_settings (project_id, task_mode, updated_at) VALUES (?1, 'autopilot', '')
+         ON CONFLICT (project_id) DO UPDATE SET task_mode = excluded.task_mode",
+    )
+    .unwrap()
+    .bind(project)
+    .statement()
+    .await
+    .unwrap();
 }
 
 async fn create(s: &TestState, body: Value) -> (StatusCode, Value) {
@@ -168,6 +183,10 @@ async fn a_backlog_task_shows_its_full_record_and_readiness(app: Application) {
             "power": "unknown", "setup": "unknown", "conn_server": "unknown", "instance_state": "unassigned",
             "instance_id": null, "available_actions": ["cancel"], "head_sha": null, "review_approval_id": null,
         })
+    );
+    assert_eq!(
+        shown.as_object_mut().unwrap().remove("interventions"),
+        Some(json!([]))
     );
     assert_eq!(shown, *task);
     update(
@@ -661,8 +680,8 @@ async fn a_project_with_open_tasks_stays_and_one_without_takes_its_history(app: 
     let (s, project) = ready(&app).await;
     let body = history_fixture(&s, project).await;
     let id = body["data"]["id"].as_i64().unwrap();
-    db::sql("INSERT INTO task_project_settings (project_id, implementer_agent, reviewer_agent, updated_at)
-         VALUES (?1,'per_subtask','per_task_group','t')")
+    db::sql("UPDATE task_project_settings SET implementer_agent = 'per_subtask', reviewer_agent = 'per_task_group'
+         WHERE project_id = ?1")
         .unwrap()
         .bind(project)
         .statement()
@@ -964,10 +983,11 @@ async fn assert_recovery(s: &TestState, task: &Value) {
     let (status, http) = call(s, Method::GET, T, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(listed, http);
-    // A list row is the read without its show-only `evidence` and `delivery_revisions`.
+    // A list row is the read without its show-only `evidence`, `delivery_revisions` and `interventions`.
     let mut row = shown["data"].clone();
     row.as_object_mut().unwrap().remove("evidence");
     row.as_object_mut().unwrap().remove("delivery_revisions");
+    row.as_object_mut().unwrap().remove("interventions");
     assert!(listed["data"].as_array().unwrap().contains(&row));
     assert_eq!(shown["data"]["hub"]["conn_server"], "unknown");
     assert_eq!(
@@ -1000,7 +1020,9 @@ async fn task_recovery_before_a_conversation_requires_authority_and_instance_ide
     )
     .await
     .unwrap();
-    db::instances::restrict_guest(instance.id).await.unwrap();
+    db::instances::restrict_guest(instance.id, db::instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     db::instances::set_status(instance.id, "active", now)
         .await
         .unwrap();
@@ -1061,6 +1083,10 @@ async fn the_mcp_tools_answer_the_api_json(app: Application) {
     assert!(row.as_object_mut().unwrap().remove("evidence").is_some());
     assert_eq!(
         row.as_object_mut().unwrap().remove("delivery_revisions"),
+        Some(json!([]))
+    );
+    assert_eq!(
+        row.as_object_mut().unwrap().remove("interventions"),
         Some(json!([]))
     );
     assert_eq!(listed["data"][0], row);
@@ -1795,6 +1821,7 @@ async fn waiting_fixture(s: &TestState, slug: &str, ids: i64) -> (i64, i64) {
         .unwrap()
         .unwrap()
         .project_id;
+    on_autopilot(project).await;
     assert_eq!(project, ids + 1, "the resume test's own Project ID");
     (default, project)
 }
@@ -3400,7 +3427,9 @@ async fn wake_bind_on(
     db::instances::set_status(instance.id, instance_status, now)
         .await
         .unwrap();
-    db::instances::restrict_guest(instance.id).await.unwrap();
+    db::instances::restrict_guest(instance.id, db::instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     wake_sql(
         "UPDATE instances SET power = ?2 WHERE id = ?1",
         instance.id,
@@ -4029,6 +4058,61 @@ async fn task_wake_answers_alike_over_http_and_mcp_and_replays_by_request_id() {
             1
         );
         assert_eq!(operations_of("instance.wake").await, 1);
+    })
+    .await;
+}
+
+/// One owner runs one task at a time: `task:wake` of its parked task is refused while another one is awake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_wake_refuses_a_second_task_of_a_busy_owner() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_hub(&app).await;
+        let (busy, busy_instance) = wake_fixture(&s, project, "running", "active", "awake").await;
+        let (parked, _) = wake_fixture(&s, project, "waiting_for_review", "active", "asleep").await;
+        for task in [&busy, &parked] {
+            wake_sql(
+                "UPDATE tasks SET owner_environment_id = 'env-a', owner_thread_id = ?2 WHERE id = ?1",
+                task.as_i64().unwrap(),
+                "thread-a",
+            )
+            .await;
+        }
+        let records = task_records().await;
+        let request = uuid::Uuid::new_v4();
+        let (status, body) = wake_http(&s, &parked, request).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "tasks.owner_busy"),
+            "{body}"
+        );
+        let (refused, error) = wake_tool(&s, &parked, request).await;
+        assert!(error);
+        assert_eq!(
+            (&refused["status"], &refused["error"]["code"]),
+            (&json!(409), &json!("tasks.owner_busy"))
+        );
+        assert_eq!(task_records().await, records, "refusals changed nothing");
+        assert_eq!(operations_of("instance.wake").await, 0);
+
+        // The document names the wait and the refusal.
+        let document: Value =
+            serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
+        let codes = &document["components"]["schemas"]["TaskStartWaiting"]["properties"]["code"];
+        assert!(codes["enum"].as_array().unwrap().contains(&json!("tasks.owner_busy")));
+        let wake = &document["paths"]["/api/v1/tasks/{task}/wake"]["post"]["responses"]["409"];
+        assert!(wake["description"].as_str().unwrap().contains("`tasks.owner_busy`"));
+
+        // The other task parked: the same request goes through.
+        wake_sql(
+            "UPDATE instances SET power = ?2 WHERE id = ?1",
+            busy_instance,
+            "asleep",
+        )
+        .await;
+        let (status, body) = wake_http(&s, &parked, request).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     })
     .await;
 }
@@ -5684,7 +5768,9 @@ async fn wake_replace(project: i64, task: &Value, old: i64) -> i64 {
     db::instances::set_status(new.id, "active", now)
         .await
         .unwrap();
-    db::instances::restrict_guest(new.id).await.unwrap();
+    db::instances::restrict_guest(new.id, db::instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     wake_sql(
         "UPDATE instances SET power = ?2 WHERE id = ?1",
         new.id,
@@ -6598,6 +6684,12 @@ mod pull_request_list;
 #[path = "tasks_interactive_tests.rs"]
 mod interactive;
 
+#[path = "tasks_step_tests.rs"]
+mod step;
+
+#[path = "tasks_owner_delivery_tests.rs"]
+mod owner_delivery;
+
 #[path = "tasks_request_changes_tests.rs"]
 mod tasks_request_changes_tests;
 
@@ -6670,7 +6762,10 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             vm_observations: Default::default(),
             devices: None,
             device_settings: None,
+            remote_control_terminal: None,
+            remote_control_terminal_digest: None,
             vm_templates: Vec::new(),
+            database_sizes: None,
             running_vm_templates: Vec::new(),
             vm_template_clis: None,
             lan_addresses: Vec::new(),
@@ -6707,6 +6802,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             firewall: None,
             tool_updates: Default::default(),
             tool_updates_checked_at: None,
+            packages: Default::default(),
         },
         chrono::Utc::now(),
     );
@@ -7343,7 +7439,7 @@ async fn tasks_annotator_batches_create_hold_and_replay_over_http_only(app: Appl
     assert_eq!(created["data"]["route"], "created");
     assert_eq!(created["data"]["status"], "backlog");
     let task = show(&s, &id).await;
-    assert_eq!(task["mode"], "interactive");
+    assert_eq!(task["mode"], "manual");
     assert!(task["start_requested_at"].is_string(), "{task}");
     assert_eq!(task["objectives"][0]["id"], "annotations-addressed");
 

@@ -144,6 +144,8 @@ Where they differ, because the engine does not do it yet:
 - `conn_thread_organize`: the own agent's settle mid-turn waits in the background for the run
   (`settleAfterRun`, 24 h, at most one wait per thread). It does not check upstream's "a watch
   started after the request keeps the thread active".
+  `bind_orbit_task` sets the target thread as the task's owner in the Hub and shows it in the
+  thread's `orbitTasks`, until the Hub's own delivery replaces it.
 - Delegation: `delegate_task` dispatches the engine's `delegated_task.request`, which makes the
   child (lineage `subagent`) and wakes the parent (`always`; `settled_only` for `mode: wait`,
   upgraded when the wait gives up). Task ids are `node:delegated-task:<commandId>`.
@@ -239,6 +241,7 @@ Codex). `preview_*` in **O** names all 13 preview tools.
 | `device_screenshot` | served | readsAsCaller | `conn-devices` | D |
 | `device_close` | served | actsAsCaller | `conn-devices` | |
 | `panel_open` | served | actsAsCaller | Desktop panel broker, plus `preview` for `url` or `tabId` | |
+| `panel_close` | served (new) | actsAsCaller | Desktop panel broker, desktops that answer group actions only | |
 | `database_query` | served | actsAsCaller | desktop client: panels (the database panel) | |
 | `mcp_connect` | not served | actsAsCaller | desktop client: panels (the MCP panel) | |
 | `mcp_call` | not served | actsAsCaller | desktop client: panels (the MCP panel) | |
@@ -304,6 +307,13 @@ port). Reference: `PeerForwarding.ts`, `McpToolAccess.routed`, the link handlers
   cancel, stops the thread there, and the follower carries an unsent stop across restarts.
   A forwarded `conn_thread_send` that started or queued a run on a finished task's thread is a
   follow-up: a new task here, whose `taskId` the send returns (`RemoteDelegation.followUp`).
+  An Orbit task's agent turns are followed the same way for the thread that owns the task
+  (`McpService::attach_orbit_agent`, from [`/api/orbit/tasks/deliver`](../../docs/orbit-sidecar.md#6-task-delivery)).
+  Each of those tasks is one run of the agent's thread: another run there is a task of its own, and
+  a stop names the run. A run that goes on with it after a restart there is still that task's: its
+  requests name the first run (`workRunId`), and waits and stops of the first run reach it. Such a task
+  stays open when Orbit no longer knows its environment, as only the Hub knows how the turn ended.
+  Any other task fails then.
   At most 1,024 followers run at once.
 
 `tools.implemented` is the served set. `agent_texts_name_only_known_unserved_tools` checks
@@ -433,6 +443,27 @@ the server returns the [browser refusal](src/preview-unavailable.txt) before sen
 panel request or contacting a tab. With access, the [desktop relay](../conn-preview/README.md)
 navigates the thread’s tab to `url` or selects the tab named by `tabId`. Either makes that
 tab current for the agent.
+
+`panel_open` with `panel: "devices"` answers with a `status`: `opening`, `connecting`, `live` or
+`failed` with a `reason`. An optional `target` names the thread's host or one Mac. The desktop
+resolves it, because only the desktop knows which Mac hosts this server and which Macs Devices
+lists. A desktop that refuses, or stays silent for 15 seconds, is `failed`. A missing desktop fails
+the call.
+
+A window of its own holds a group of panels, which belongs to no thread. The desktop makes one id for
+each of the calling thread's tabs (`tab-…`), each group (`group-…`) and each panel in one
+(`panel-…`), unique across Macs. `panel_list_tools` lists them in `open`. It waits for every Mac, but
+at most 2 seconds after the first answer, and names in `unanswered` the ones that are missing. The
+add-on catalog keeps its own 15 seconds. When one of the two fails, the other is answered with
+`panelsError` or `openError`, and the call fails only when both do.
+`panel_open` with `panelId`, `panel_list_tools`, `panel_call_tool` and `panel_close` take the ids. The
+server knows them by those prefixes, so any other `panelId` is an add-on's and goes to every
+desktop as before. An installed add-on with such an id is left out of `panels` and named in
+`conflicts`. A request with an id also goes to every Mac, but only the one that has it acts, and
+its answer or refusal is the result. `panel_open` with `window: "new"` goes to exactly one Mac, by its
+name in `mac` when several are connected. All of this reaches only desktops whose subscription
+says `hostsPanelGroups`: an older one would open a tab in the thread. `url` with `window` needs
+`preview` too.
 
 `mcp_call` and `mcp_connect` go through the same panel broker, with upstream's 90-second action
 timeout.

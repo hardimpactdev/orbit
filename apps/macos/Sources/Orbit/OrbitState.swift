@@ -289,12 +289,12 @@ final class OrbitState {
             showingOnboardingDone = true
             return
         }
-        let enrolled = try await client.selfEnroll()
+        let user = NSUserName()
+        let enrolled = try await client.selfEnroll(primaryUser: user)
         whoami = enrolled.data
 
-        let user = NSUserName()
         try await Task.detached { [client] in
-            try client.enroll(who: enrolled.data, natsSeed: enrolled.credentials.natsSeed, primaryUser: user)
+            try client.enroll(enrolled, primaryUser: user)
         }.value
         showingOnboardingDone = true
         await refresh()

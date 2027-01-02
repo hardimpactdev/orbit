@@ -89,10 +89,16 @@ pub struct Client {
 
 impl Client {
     pub fn connect(address: SocketAddr) -> Result<Self, String> {
-        let stream = TcpStream::connect_timeout(&address, IO_TIMEOUT)
-            .map_err(|_| "database.connect_failed: could not connect to Valkey".to_owned())?;
-        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+        let stream = TcpStream::connect_timeout(&address, IO_TIMEOUT);
+        stream
+            .and_then(|stream| Self::over(stream, IO_TIMEOUT))
+            .map_err(|_| "database.connect_failed: could not connect to Valkey".to_owned())
+    }
+
+    /// The one over `stream`, in which each read and each write may take `limit`.
+    pub fn over(stream: TcpStream, limit: Duration) -> std::io::Result<Self> {
+        stream.set_read_timeout(Some(limit))?;
+        stream.set_write_timeout(Some(limit))?;
         Ok(Self {
             reader: BufReader::new(stream),
         })

@@ -599,6 +599,25 @@ fn mac_provider_template_inspection_waits_for_a_deleted_task_vm() {
 const SECOND_LIST: Duration = Duration::from_secs(1);
 
 #[test]
+fn linux_guest_can_run_during_refresh_without_hiding_reservations() {
+    let mac = Mac::new();
+    let worker = mac.worker("inspect");
+    for (name, guest, allowed) in [
+        ("web", "Linux", true),
+        ("other", "macOS", false),
+        ("unknown", "", false),
+        (TASK, "Linux", false),
+    ] {
+        let listed = parse_list(
+            &serde_json::json!({"vms":[{"name": name, "guest":guest, "state":"running"}]})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(worker.vacant(listed).is_ok(), allowed, "{name}");
+    }
+}
+
+#[test]
 fn mac_provider_template_inspection_still_refuses_a_busy_mac() {
     let mac = Mac::new();
     let task = Disk {

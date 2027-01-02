@@ -148,11 +148,18 @@ pub enum OrderOutcomeReply {
 
 pub const CANCELLED: &str = "operation.cancelled";
 
-/// Reads the root lockfiles in an Instance's workspace (the live release for production).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Reads the root lockfiles in an Instance's workspace (the live release for production), or those of the commit that a development
+/// checkout is at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependencyScan {
     pub instance_id: u64,
     pub production: bool,
+    /// The branch whose commit to read, which local edits do not change. The checkout has to be on it, and the answer names the
+    /// commit ([`Inventory::head`]). Without one the files of the workspace are read.
+    ///
+    /// [`Inventory::head`]: crate::dependencies::Inventory::head
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 impl Call for DependencyScan {
@@ -272,7 +279,8 @@ pub struct ToolScanReply {
     pub managers: Vec<ManagerScan>,
 }
 
-/// One manager's scan: `complete` with its observed package facts, or `not_observed` when its scope is absent.
+/// One manager's scan: `complete` with every package it has, `not_observed` when its scope is absent, or `incomplete` when
+/// its scope is there and could not be read or sent whole. Only a complete scan says what is not installed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManagerScan {
     pub manager: String,
@@ -287,6 +295,15 @@ pub struct ManagerScan {
 pub enum ScanState {
     Complete,
     NotObserved,
+    Incomplete,
+}
+
+impl ManagerScan {
+    /// Makes this scan `incomplete`: it then names its scope and no package.
+    pub fn fail(&mut self) {
+        self.scan_state = ScanState::Incomplete;
+        self.facts.retain(|fact, _| fact == "scope");
+    }
 }
 
 impl Call for ToolScan {
@@ -475,6 +492,16 @@ impl Call for FirewallAudit {
     type Reply = crate::firewall::audit::Audit;
 }
 
+/// `firewall.ufw.preflight`: reads the rules in `ufw` that are not Orbit's, changing nothing
+/// ([`crate::firewall::ufw`]). It answers all of them or an error, never a part.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallUfwPreflight {}
+
+impl Call for FirewallUfwPreflight {
+    const KIND: &'static str = kind::FIREWALL_UFW_PREFLIGHT;
+    type Reply = crate::firewall::ufw::Preflight;
+}
+
 /// Checks whether the local Reverb accepts a signed read with the current app credentials.
 #[derive(Serialize, Deserialize)]
 pub struct WebsocketHealth(pub crate::websocket_apps::App);
@@ -573,6 +600,82 @@ impl Call for AnnotationDeliver {
     type Reply = AnnotationDeliverReply;
 }
 
+/// Create the idle General thread that will own a task. Retries keep the same request ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskOwnerThread {
+    /// None selects the node's own Conn Server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<u64>,
+    pub environment_id: String,
+    pub request_id: uuid::Uuid,
+    pub title: String,
+    pub model: TaskTurnModel,
+}
+
+/// What became of a [`TaskOwnerThread`]. The message is the Agent's own text, never the Conn Server's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum TaskOwnerThreadReply {
+    /// A replay returns the original thread with `created` false.
+    Created {
+        thread_id: String,
+        created: bool,
+    },
+    Permanent {
+        code: String,
+        message: String,
+    },
+    Retryable {
+        code: String,
+        message: String,
+    },
+}
+
+impl Call for TaskOwnerThread {
+    const KIND: &'static str = kind::TASK_OWNER_THREAD;
+    type Reply = TaskOwnerThreadReply;
+}
+
+/// One task event for the Conn Server its owner thread is on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDeliver {
+    /// The Instance whose Conn Server serves the environment. None for the node's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<u64>,
+    pub event: crate::conn::TaskDelivery,
+}
+
+/// What became of a [`TaskDeliver`]. The message is the Agent's own text, never the Conn Server's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum TaskDeliverReply {
+    /// Conn Server took the event. `posted`: it woke the thread now. `synced` false: a newer event superseded it.
+    /// `attached`: the event's [`crate::conn::DeliveredTask::active_agent`] is a subagent of the thread, so Conn Server
+    /// wakes the thread when that turn ends. An agent or Conn Server from before it never says so.
+    Delivered {
+        posted: bool,
+        synced: bool,
+        #[serde(default)]
+        attached: bool,
+    },
+    /// The same event fails again however often it is sent.
+    Permanent { code: String, message: String },
+    /// Conn Server could not be reached or failed: send the same event again.
+    Retryable { code: String, message: String },
+}
+
+impl Call for TaskDeliver {
+    const KIND: &'static str = kind::TASK_DELIVER;
+    type Reply = TaskDeliverReply;
+}
+
+/// [`TaskDeliverReply::Permanent`], as the Hub itself answers: it knows no Conn environment of the owner's.
+pub const ENVIRONMENT_MISSING: &str = "conn.environment_missing";
+/// [`TaskDeliverReply::Permanent`]: the owner thread is missing or deleted.
+pub const THREAD_MISSING: &str = "conn.thread_missing";
+/// [`TaskDeliverReply::Permanent`]: the owner thread is archived and takes no wake.
+pub const THREAD_ARCHIVED: &str = "conn.thread_archived";
+
 /// Positive acknowledgement before a review prompt crosses the Agent boundary.
 #[derive(Serialize, Deserialize)]
 pub struct TaskReviewReady {}
@@ -624,6 +727,9 @@ pub enum TaskTurnTarget {
         /// repair scope. An older Agent ignores it and shows them too.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_branch: Option<String>,
+        /// The files of the accepted delivery that the reviewer may read. An older Agent ignores it and offers none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<DeliveryEvidence>,
         supersedes: Option<String>,
     },
     Existing {
@@ -640,8 +746,16 @@ pub enum TaskTurnTarget {
     },
 }
 
-/// The model a task turn asks for. The Orbit Agent maps `effort` to the option its Conn Server
-/// advertises for this provider instance and model.
+/// Which files a review may read beside the commit: those the receipt of `delivery` declares, if they still have `digest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryEvidence {
+    /// The handoff ID of the accepted delivery, never the reviewer's own.
+    pub delivery: uuid::Uuid,
+    /// SHA-256 over one `<sha256> <bytes> <path>` line per declared file, in the receipt's order.
+    pub digest: String,
+}
+
+/// Conn Server maps the neutral `effort` to the option advertised by this instance and model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskTurnModel {
@@ -847,6 +961,68 @@ impl Call for CaddyMetricsDiscovery {
     type Reply = Option<crate::metrics::CaddyMetricsTargets>;
 }
 
+/// Reads what one resource counted from the Prometheus on this node. It changes nothing, so it can be asked again. The node
+/// answers with gaps when Prometheus does not answer in time or has too much to say.
+impl Call for crate::dashboard::Query {
+    const KIND: &'static str = kind::METRICS_DASHBOARD;
+    type Reply = crate::dashboard::Reply;
+}
+
+/// Reads the requests to some Routes, as [`crate::dashboard::Query`] reads what a resource counted.
+impl Call for crate::dashboard::routes::Query {
+    const KIND: &'static str = kind::METRICS_ROUTES;
+    type Reply = crate::dashboard::routes::Reply;
+}
+
+/// Reads what ran, as [`crate::dashboard::Query`] reads what a resource counted.
+impl Call for crate::dashboard::runs::Query {
+    const KIND: &'static str = kind::METRICS_RUNS;
+    type Reply = crate::dashboard::runs::Reply;
+}
+
+/// Reads how the database servers were used, as [`crate::dashboard::Query`] reads what a resource counted.
+impl Call for crate::dashboard::databases::Query {
+    const KIND: &'static str = kind::METRICS_DATABASES;
+    type Reply = crate::dashboard::databases::Reply;
+}
+
+/// Reads Processes over time, as [`crate::dashboard::Query`] reads what a resource counted.
+impl Call for crate::dashboard::processes::Query {
+    const KIND: &'static str = kind::METRICS_PROCESSES;
+    type Reply = crate::dashboard::processes::Reply;
+}
+
+/// Changes the copy of the task facts on the node that runs Metrics, or asks how far it has come. A page that the node has is
+/// taken again without effect.
+impl Call for crate::task_insights::FactsCall {
+    const KIND: &'static str = kind::METRICS_TASK_FACTS;
+    type Reply = crate::task_insights::Cursor;
+}
+
+/// Computes the Tasks report from that copy. It changes nothing.
+impl Call for crate::task_insights::Query {
+    const KIND: &'static str = kind::METRICS_TASK_REPORT;
+    type Reply = crate::task_insights::Reply;
+}
+
+/// Computes the rolling summary that Metrics scrapes from that copy. It changes nothing.
+impl Call for crate::task_insights::RollingQuery {
+    const KIND: &'static str = kind::METRICS_TASK_ROLLING;
+    type Reply = crate::task_insights::RollingReply;
+}
+
+/// Matches locked packages in the public advisories on the node that runs Metrics. It changes nothing.
+impl Call for crate::advisories::Query {
+    const KIND: &'static str = kind::METRICS_ADVISORIES;
+    type Reply = crate::advisories::Reply;
+}
+
+/// Starts the check of those advisories that is due, if any, and answers how they are.
+impl Call for crate::advisories::Refresh {
+    const KIND: &'static str = kind::METRICS_ADVISORIES_REFRESH;
+    type Reply = Vec<crate::advisories::Feed>;
+}
+
 /// The private HTTP listener in a FrankenPHP guest.
 pub const FRANKENPHP_METRICS_PORT: u16 = 19180;
 
@@ -854,6 +1030,8 @@ pub const FRANKENPHP_METRICS_PORT: u16 = 19180;
 pub mod kind {
     pub const MODEL_CATALOG_DELIVER: &str = "model_catalog.deliver";
     pub const ANNOTATION_DELIVER: &str = "annotation.deliver";
+    pub const TASK_OWNER_THREAD: &str = "task.owner_thread";
+    pub const TASK_DELIVER: &str = "task.deliver";
     pub const TASK_REVIEW_READY: &str = "task.review.ready";
     pub const TASK_TURN: &str = "task:turn";
     pub const TASK_METRICS: &str = "task.metrics";
@@ -863,9 +1041,20 @@ pub mod kind {
     pub const DOCKER_PROCESS_STATE: &str = "process.docker_state";
     pub const DOCKER_AVAILABLE: &str = "docker.available";
     pub const CADDY_METRICS_DISCOVERY: &str = "metrics.caddy_discovery";
+    pub const METRICS_DASHBOARD: &str = "metrics.dashboard";
+    pub const METRICS_ROUTES: &str = "metrics.routes";
+    pub const METRICS_RUNS: &str = "metrics.runs";
+    pub const METRICS_DATABASES: &str = "metrics.databases";
+    pub const METRICS_PROCESSES: &str = "metrics.processes";
+    pub const METRICS_TASK_FACTS: &str = "metrics.task_facts";
+    pub const METRICS_TASK_REPORT: &str = "metrics.task_report";
+    pub const METRICS_TASK_ROLLING: &str = "metrics.task_rolling";
+    pub const METRICS_ADVISORIES: &str = "metrics.advisories";
+    pub const METRICS_ADVISORIES_REFRESH: &str = "metrics.advisories_refresh";
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
     pub const FIREWALL_LIST: &str = "firewall.list";
     pub const FIREWALL_AUDIT: &str = "firewall.audit";
+    pub const FIREWALL_UFW_PREFLIGHT: &str = "firewall.ufw.preflight";
     pub const PROCESS_LOGS: &str = "process.logs";
     pub const SCHEDULE_LOGS: &str = "schedule.logs";
     pub const NODE_DOCTOR: &str = "node.doctor";
@@ -879,6 +1068,8 @@ pub mod kind {
     pub const ALL: &[&str] = &[
         MODEL_CATALOG_DELIVER,
         ANNOTATION_DELIVER,
+        TASK_OWNER_THREAD,
+        TASK_DELIVER,
         TASK_REVIEW_READY,
         TASK_TURN,
         TASK_METRICS,
@@ -888,9 +1079,20 @@ pub mod kind {
         DOCKER_PROCESS_STATE,
         DOCKER_AVAILABLE,
         CADDY_METRICS_DISCOVERY,
+        METRICS_DASHBOARD,
+        METRICS_ROUTES,
+        METRICS_RUNS,
+        METRICS_DATABASES,
+        METRICS_PROCESSES,
+        METRICS_TASK_FACTS,
+        METRICS_TASK_REPORT,
+        METRICS_TASK_ROLLING,
+        METRICS_ADVISORIES,
+        METRICS_ADVISORIES_REFRESH,
         WEBSOCKET_HEALTH,
         FIREWALL_LIST,
         FIREWALL_AUDIT,
+        FIREWALL_UFW_PREFLIGHT,
         PROCESS_LOGS,
         SCHEDULE_LOGS,
         NODE_DOCTOR,
@@ -918,6 +1120,20 @@ pub trait Handler: Send + Sync + 'static {
         _: AnnotationDeliver,
     ) -> impl Future<Output = Result<AnnotationDeliverReply, String>> + Send {
         std::future::ready(Err("rpc.unsupported: no annotation.deliver handler".into()))
+    }
+
+    fn task_owner_thread(
+        &self,
+        _: TaskOwnerThread,
+    ) -> impl Future<Output = Result<TaskOwnerThreadReply, String>> + Send {
+        std::future::ready(Err("rpc.unsupported: no task.owner_thread handler".into()))
+    }
+
+    fn task_deliver(
+        &self,
+        _: TaskDeliver,
+    ) -> impl Future<Output = Result<TaskDeliverReply, String>> + Send {
+        std::future::ready(Err("rpc.unsupported: no task.deliver handler".into()))
     }
 
     fn task_turn(&self, _: TaskTurn) -> impl Future<Output = Result<TaskTurnReply, String>> + Send {
@@ -952,6 +1168,11 @@ pub trait Handler: Send + Sync + 'static {
         std::future::ready(Err("rpc.unknown: no task.history handler".into()))
     }
 
+    /// What became of the order `id` until now. It looks once: whoever answers the call waits ([`OrderOutcome::wait_seconds`]).
+    fn order_outcome(&self, _id: &str) -> Result<OrderOutcomeReply, String> {
+        Err("rpc.unknown: no order.outcome handler".into())
+    }
+
     fn docker_process_state(&self, _: DockerProcessState) -> Result<Option<String>, String> {
         Err("rpc.unknown: no process.docker_state handler".into())
     }
@@ -968,6 +1189,78 @@ pub trait Handler: Send + Sync + 'static {
         std::future::ready(Err("rpc.unknown: no metrics.caddy_discovery handler".into()))
     }
 
+    fn metrics_dashboard(
+        &self,
+        _: crate::dashboard::Query,
+    ) -> impl Future<Output = Result<crate::dashboard::Reply, String>> + Send {
+        std::future::ready(Err("rpc.unknown: no metrics.dashboard handler".into()))
+    }
+
+    fn metrics_routes(
+        &self,
+        _: crate::dashboard::routes::Query,
+    ) -> impl Future<Output = Result<crate::dashboard::routes::Reply, String>> + Send {
+        std::future::ready(Err("rpc.unknown: no metrics.routes handler".into()))
+    }
+
+    fn metrics_runs(
+        &self,
+        _: crate::dashboard::runs::Query,
+    ) -> impl Future<Output = Result<crate::dashboard::runs::Reply, String>> + Send {
+        std::future::ready(Err("rpc.unknown: no metrics.runs handler".into()))
+    }
+
+    fn metrics_databases(
+        &self,
+        _: crate::dashboard::databases::Query,
+    ) -> impl Future<Output = Result<crate::dashboard::databases::Reply, String>> + Send {
+        std::future::ready(Err("rpc.unknown: no metrics.databases handler".into()))
+    }
+
+    fn metrics_processes(
+        &self,
+        _: crate::dashboard::processes::Query,
+    ) -> impl Future<Output = Result<crate::dashboard::processes::Reply, String>> + Send {
+        std::future::ready(Err("rpc.unknown: no metrics.processes handler".into()))
+    }
+
+    fn metrics_task_facts(
+        &self,
+        _: crate::task_insights::FactsCall,
+    ) -> Result<crate::task_insights::Cursor, String> {
+        Err("rpc.unknown: no metrics.task_facts handler".into())
+    }
+
+    fn metrics_task_report(
+        &self,
+        _: crate::task_insights::Query,
+    ) -> Result<crate::task_insights::Reply, String> {
+        Err("rpc.unknown: no metrics.task_report handler".into())
+    }
+
+    fn metrics_task_rolling(
+        &self,
+        _: crate::task_insights::RollingQuery,
+    ) -> Result<crate::task_insights::RollingReply, String> {
+        Err("rpc.unknown: no metrics.task_rolling handler".into())
+    }
+
+    fn metrics_advisories(
+        &self,
+        _: crate::advisories::Query,
+    ) -> Result<crate::advisories::Reply, String> {
+        Err("rpc.unknown: no metrics.advisories handler".into())
+    }
+
+    fn metrics_advisories_refresh(
+        &self,
+        _: crate::advisories::Refresh,
+    ) -> impl Future<Output = Result<Vec<crate::advisories::Feed>, String>> + Send {
+        std::future::ready(Err(
+            "rpc.unknown: no metrics.advisories_refresh handler".into()
+        ))
+    }
+
     fn cancel_order(&self, _: CancelOrder) -> Result<CancelOrderReply, String> {
         Err("rpc.unknown: no operation.cancel handler".into())
     }
@@ -982,6 +1275,13 @@ pub trait Handler: Send + Sync + 'static {
 
     fn firewall_audit(&self, _: FirewallAudit) -> Result<crate::firewall::audit::Audit, String> {
         Err("rpc.unknown: no firewall.audit handler".into())
+    }
+
+    fn firewall_ufw_preflight(
+        &self,
+        _: FirewallUfwPreflight,
+    ) -> Result<crate::firewall::ufw::Preflight, String> {
+        Err("rpc.unknown: no firewall.ufw.preflight handler".into())
     }
 
     fn process_logs(&self, call: ProcessLogs) -> Result<ProcessLogsReply, String>;
@@ -1048,14 +1348,64 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
     if Utc::now() > order.expires_at {
         return refused("rpc.expired: the call expired before the node read it");
     }
-    let params = match order.open(node, key) {
-        Ok(params) => params,
-        Err(err) => {
-            return refused(&format!(
-                "{err}: the call's params do not open with this node's seal key"
-            ));
+    match order.open(node, key) {
+        Ok(params) => decide(&order.kind, params, handler).await,
+        Err(err) => refused(&format!(
+            "{err}: the call's params do not open with this node's seal key"
+        )),
+    }
+}
+
+/// The encoded answer to one [`Request`], which is `payload`: the same as to the call on NATS.
+pub async fn answer_request<H: Handler>(handler: Arc<H>, payload: &[u8]) -> Vec<u8> {
+    match serde_json::from_slice::<Request>(payload) {
+        Ok(mut request) => {
+            let params = std::mem::take(&mut request.params);
+            decide(&request.kind, params, handler).await
         }
-    };
+        // The parser's own words may quote a parameter.
+        Err(_) => refused("rpc.request_invalid: the request is not a call"),
+    }
+}
+
+/// Whether `payload` asks what became of an order ([`OrderOutcome`]). Such a call runs nothing and may wait for long.
+#[must_use]
+pub fn asks_outcome(payload: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Asked {
+        kind: String,
+    }
+    serde_json::from_slice::<Asked>(payload).is_ok_and(|asked| asked.kind == OrderOutcome::KIND)
+}
+
+/// How often a call looks whether the order it asks about ended.
+const OUTCOME_POLL: Duration = Duration::from_millis(250);
+/// The longest that a node waits for an order to end, whatever the call says.
+const OUTCOME_LONGEST: Duration = Duration::from_secs(60);
+
+/// What became of an order, once it ended or the call's time is over.
+async fn order_outcome<H: Handler>(
+    handler: Arc<H>,
+    call: OrderOutcome,
+) -> Result<OrderOutcomeReply, String> {
+    let wait = Duration::from_secs(call.wait_seconds).min(OUTCOME_LONGEST);
+    let until = tokio::time::Instant::now() + wait;
+    let id: Arc<str> = call.id.into();
+    loop {
+        let (looks, id) = (Arc::clone(&handler), Arc::clone(&id));
+        let outcome = tokio::task::spawn_blocking(move || looks.order_outcome(&id))
+            .await
+            .unwrap_or_else(|_| Err("rpc.failed: the call panicked".to_owned()))?;
+        let now = tokio::time::Instant::now();
+        if outcome != OrderOutcomeReply::Running || now >= until {
+            return Ok(outcome);
+        }
+        tokio::time::sleep_until(until.min(now + OUTCOME_POLL)).await;
+    }
+}
+
+/// The encoded answer to the call `kind` with `params`, whatever brought it.
+async fn decide<H: Handler>(kind: &str, params: serde_json::Value, handler: Arc<H>) -> Vec<u8> {
     macro_rules! run {
         ($call:ty, $method:ident) => {{
             let call: $call = decode!($call);
@@ -1078,7 +1428,7 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
             }
         };
     }
-    match order.kind.as_str() {
+    match kind {
         kind::MODEL_CATALOG_DELIVER => {
             let Ok(call) = serde_json::from_value(params) else {
                 return refused("validation.failed: invalid model catalog delivery");
@@ -1088,6 +1438,14 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         kind::ANNOTATION_DELIVER => {
             let call = decode!(AnnotationDeliver);
             encode(&Answer::from(handler.annotation_deliver(call).await))
+        }
+        kind::TASK_OWNER_THREAD => {
+            let call = decode!(TaskOwnerThread);
+            encode(&Answer::from(handler.task_owner_thread(call).await))
+        }
+        kind::TASK_DELIVER => {
+            let call = decode!(TaskDeliver);
+            encode(&Answer::from(handler.task_deliver(call).await))
         }
         kind::TASK_REVIEW_READY => encode(&Answer::Ok(true)),
         kind::TASK_TURN => {
@@ -1114,13 +1472,50 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
             let call = decode!(CaddyMetricsDiscovery);
             encode(&Answer::from(handler.caddy_metrics_discovery(call).await))
         }
+        kind::METRICS_DASHBOARD => {
+            let call = decode!(crate::dashboard::Query);
+            encode(&Answer::from(handler.metrics_dashboard(call).await))
+        }
+        kind::METRICS_ROUTES => {
+            let call = decode!(crate::dashboard::routes::Query);
+            encode(&Answer::from(handler.metrics_routes(call).await))
+        }
+        kind::METRICS_RUNS => {
+            let call = decode!(crate::dashboard::runs::Query);
+            encode(&Answer::from(handler.metrics_runs(call).await))
+        }
+        kind::METRICS_DATABASES => {
+            let call = decode!(crate::dashboard::databases::Query);
+            encode(&Answer::from(handler.metrics_databases(call).await))
+        }
+        kind::METRICS_PROCESSES => {
+            let call = decode!(crate::dashboard::processes::Query);
+            encode(&Answer::from(handler.metrics_processes(call).await))
+        }
+        kind::METRICS_TASK_FACTS => run!(crate::task_insights::FactsCall, metrics_task_facts),
+        kind::METRICS_TASK_REPORT => run!(crate::task_insights::Query, metrics_task_report),
+        kind::METRICS_TASK_ROLLING => {
+            run!(crate::task_insights::RollingQuery, metrics_task_rolling)
+        }
+        kind::METRICS_ADVISORIES => run!(crate::advisories::Query, metrics_advisories),
+        kind::METRICS_ADVISORIES_REFRESH => {
+            let call = decode!(crate::advisories::Refresh);
+            encode(&Answer::from(
+                handler.metrics_advisories_refresh(call).await,
+            ))
+        }
 
+        OrderOutcome::KIND => {
+            let call = decode!(OrderOutcome);
+            encode(&Answer::from(order_outcome(handler, call).await))
+        }
         CancelOrder::KIND => run!(CancelOrder, cancel_order),
         kind::DOCKER_PROCESS_STATE => run!(DockerProcessState, docker_process_state),
         kind::DOCKER_AVAILABLE => run!(DockerAvailable, docker_available),
         kind::WEBSOCKET_HEALTH => run!(WebsocketHealth, websocket_health),
         kind::FIREWALL_LIST => run!(FirewallList, firewall_list),
         kind::FIREWALL_AUDIT => run!(FirewallAudit, firewall_audit),
+        kind::FIREWALL_UFW_PREFLIGHT => run!(FirewallUfwPreflight, firewall_ufw_preflight),
         kind::PROCESS_LOGS => run!(ProcessLogs, process_logs),
         kind::SCHEDULE_LOGS => run!(ScheduleLogs, schedule_logs),
         kind::NODE_DOCTOR => run!(NodeDoctor, node_doctor),
@@ -1365,6 +1760,39 @@ mod tests {
             instance_id: "codex-work".into(),
             model: "gpt-5.5".into(),
             effort: effort.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn task_owner_thread_wire_round_trips() {
+        assert_eq!(TaskOwnerThread::KIND, "task.owner_thread");
+        assert!(kind::ALL.contains(&TaskOwnerThread::KIND));
+        let call = TaskOwnerThread {
+            instance_id: None,
+            environment_id: "env".into(),
+            request_id: uuid::Uuid::from_u128(9),
+            title: "ACME-3: Fix the menu".into(),
+            model: task_model(Some("high")),
+        };
+        let wire = serde_json::to_value(&call).unwrap();
+        assert_eq!(
+            wire,
+            json!({
+                "environment_id":"env", "request_id":call.request_id, "title":call.title,
+                "model":{"instance_id":"codex-work","model":"gpt-5.5","effort":"high"}
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<TaskOwnerThread>(wire).unwrap(),
+            call
+        );
+        for wire in [
+            json!({"outcome":"created","thread_id":"t1","created":false}),
+            json!({"outcome":"permanent","code":"tasks.model_refused","message":"Unlisted model"}),
+            json!({"outcome":"retryable","code":"conn.unavailable","message":"Unavailable"}),
+        ] {
+            let reply: TaskOwnerThreadReply = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(reply).unwrap(), wire);
         }
     }
 
@@ -1862,6 +2290,15 @@ mod tests {
         assert_eq!(
             run.completed_at.unwrap().to_rfc3339(),
             "2026-12-27T10:00:00+00:00"
+        );
+        assert_eq!(run.work, None, "an older Conn Server does not say");
+        let cut = r#"{"runId":"r1","status":"cancelled","work":{"firstRunId":"r1","lastRunId":"r3","status":"running"}}"#;
+        let cut: RunState = serde_json::from_str(cut).unwrap();
+        let again: RunState = serde_json::from_value(serde_json::json!(cut)).unwrap();
+        let work = again.work.unwrap();
+        assert_eq!(
+            (work.first_run_id, work.last_run_id, work.status),
+            ("r1".into(), "r3".into(), "running".into())
         );
     }
 

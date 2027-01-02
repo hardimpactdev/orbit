@@ -9,9 +9,10 @@
 //!   up, point-to-point `utunN` interface owned by a single connected official macOS WireGuard
 //!   NetworkExtension service (`Type: VPN`, `SubType: com.wireguard.macos`,
 //!   `NEProviderBundleIdentifier: com.wireguard.macos.network-extension`) whose live `scutil --nc
-//!   status` binds that exact `utunN` and `conn.listen`, and the kernel route to the configured
-//!   Orbit control-plane endpoint must exit through that same `utunN` (`UP`, neither `REJECT` nor
-//!   `BLACKHOLE`).
+//!   status` binds that exact `utunN` and `conn.listen`, and the kernel route to every address at
+//!   which the agent reaches its Hub now must exit through that same `utunN` (`UP`, neither `REJECT`
+//!   nor `BLACKHOLE`). The agent says at each check which those are: they change when it moves to the
+//!   message bus and when the bus moves.
 //!
 //! All system queries go through [`HostProbe`] using absolute Apple binaries with empty
 //! environments, bounded timeouts, and bounded output — no shells and no logging of profile
@@ -20,7 +21,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::CStr;
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs as _};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -216,41 +217,45 @@ pub(crate) fn valid_service_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// Where the agent reaches its Hub now, each as [`parse_control_endpoint`] reads it.
+type ControlTargets = Box<dyn Fn() -> Vec<String> + Send + Sync>;
+
 /// Production tunnel admitter: validates the managed tunnel when present, otherwise proves an exact
-/// connected official macOS WireGuard service, its `utun` interface, and the control-plane route.
+/// connected official macOS WireGuard service, its `utun` interface, and the control-plane routes.
 pub(crate) struct TunnelAdmitter {
     managed_interface: Box<dyn Fn() -> Option<String> + Send + Sync>,
-    control_url: String,
+    control_targets: ControlTargets,
     probe: Arc<dyn HostProbe>,
 }
 
 impl TunnelAdmitter {
     pub(crate) fn new(
         managed_interface: impl Fn() -> Option<String> + Send + Sync + 'static,
-        control_url: String,
+        control_targets: impl Fn() -> Vec<String> + Send + Sync + 'static,
     ) -> Self {
-        Self::with_probe(managed_interface, control_url, Arc::new(SystemProbe))
+        Self::with_probe(managed_interface, control_targets, Arc::new(SystemProbe))
     }
 
     pub(crate) fn with_probe(
         managed_interface: impl Fn() -> Option<String> + Send + Sync + 'static,
-        control_url: String,
+        control_targets: impl Fn() -> Vec<String> + Send + Sync + 'static,
         probe: Arc<dyn HostProbe>,
     ) -> Self {
         Self {
             managed_interface: Box::new(managed_interface),
-            control_url,
+            control_targets: Box::new(control_targets),
             probe,
         }
     }
 }
 
-/// The production admission check wired into [`super::route::Routes`].
+/// The production admission check of [`super::route::Routes`] and the device relay. Each check asks `control_targets` anew for
+/// every address at which the agent reaches its Hub at that moment, and the managed tunnel's check does not ask at all.
 pub(crate) fn tunnel_admit(
     managed_interface: impl Fn() -> Option<String> + Send + Sync + 'static,
-    control_url: String,
+    control_targets: impl Fn() -> Vec<String> + Send + Sync + 'static,
 ) -> Box<dyn Admitter> {
-    Box::new(TunnelAdmitter::new(managed_interface, control_url))
+    Box::new(TunnelAdmitter::new(managed_interface, control_targets))
 }
 
 impl Admitter for TunnelAdmitter {
@@ -341,7 +346,8 @@ impl Admitter for TunnelAdmitter {
         };
 
         // Shared control-plane target resolution and kernel route observation across all candidates.
-        let control_routes = match observe_control_routes(&self.control_url, self.probe.as_ref()) {
+        let control_targets = (self.control_targets)();
+        let control_routes = match observe_control_routes(&control_targets, self.probe.as_ref()) {
             Ok(routes) => routes,
             Err(err) => {
                 for (addr, _) in candidates {
@@ -567,58 +573,104 @@ struct ControlRoute {
     egress: Result<String, String>,
 }
 
-/// Parsed Orbit control-plane endpoint from the agent's configured `nats_url`.
+/// An address of the Hub's control plane: its HTTP origin, its NATS server or a message bus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ControlTarget {
     Ip(IpAddr),
     Host { host: String, port: u16 },
 }
 
-pub(crate) fn parse_control_endpoint(nats_url: &str) -> Result<ControlTarget, String> {
-    let trimmed = nats_url.trim();
-    if trimmed.is_empty() || trimmed.contains(',') {
-        return Err("Orbit control endpoint must be a single valid URL".into());
-    }
-    let addr: async_nats::ServerAddr = trimmed
-        .parse()
-        .map_err(|e| format!("invalid Orbit control endpoint URL: {e}"))?;
-    let raw_host = addr.host().trim();
-    let host = raw_host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(raw_host);
-    if host.is_empty() || addr.port() == 0 {
-        return Err("Orbit control endpoint is missing host or port".into());
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(ControlTarget::Ip(ip));
-    }
-    Ok(ControlTarget::Host {
-        host: host.to_owned(),
-        port: addr.port(),
+/// The port of NATS, for a URL that names none.
+const NATS_PORT: u16 = 4222;
+
+/// Reads `http(s)://host[:port]`, `nats://` or `tls://` with `host[:port]`, and `quic://host:port` or a plain `host:port`. An IPv6
+/// address is in brackets.
+///
+/// # Errors
+/// Anything else, credentials among it. The text is not repeated: it may hold them.
+pub(crate) fn parse_control_endpoint(endpoint: &str) -> Result<ControlTarget, String> {
+    let invalid =
+        || "Orbit control endpoint must be one valid address without credentials".to_owned();
+    let text = endpoint.trim();
+    let (scheme, authority) = match text.split_once("://") {
+        Some((scheme, authority)) => (Some(scheme), authority),
+        None => (None, text),
+    };
+    let default_port = match scheme {
+        Some("http") => Some(80),
+        Some("https") => Some(443),
+        Some("nats" | "tls") => Some(NATS_PORT),
+        Some("quic") | None => None,
+        Some(_) => return Err(invalid()),
+    };
+    let authority = match default_port {
+        Some(_) => authority.strip_suffix('/').unwrap_or(authority),
+        None => authority,
+    };
+    let (ip, host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (address, port) = rest.split_once(']').ok_or_else(invalid)?;
+        let address: Ipv6Addr = address.parse().map_err(|_| invalid())?;
+        (Some(IpAddr::V6(address)), address.to_string(), port)
+    } else {
+        let (host, port) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+        let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
+        if host.is_empty() || !host.bytes().all(plain) {
+            return Err(invalid());
+        }
+        let ip = host.parse::<Ipv4Addr>().ok().map(IpAddr::V4);
+        (ip, host.to_owned(), port)
+    };
+    let port = match port.strip_prefix(':') {
+        None if port.is_empty() => default_port,
+        None => None,
+        Some(digits) => Some(digits)
+            .filter(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|digits| digits.parse().ok())
+            .filter(|port| *port != 0),
+    };
+    let port = port.ok_or_else(invalid)?;
+    Ok(match ip {
+        Some(ip) => ControlTarget::Ip(ip),
+        None => ControlTarget::Host { host, port },
     })
 }
 
+/// The kernel's route to every address of every one of `endpoints`, each address once.
+///
+/// # Errors
+/// There is no endpoint, or one of them cannot be read or resolved: the others prove nothing about it.
 fn observe_control_routes(
-    control_url: &str,
+    endpoints: &[String],
     probe: &dyn HostProbe,
 ) -> Result<Vec<ControlRoute>, String> {
-    let targets = match parse_control_endpoint(control_url)
-        .map_err(|e| format!("conn.listen_unavailable: {e}"))?
-    {
-        ControlTarget::Ip(ip) => vec![ip],
-        ControlTarget::Host { host, port } => {
-            let resolved = probe.resolve_host(&host, port).map_err(|e| {
-                format!("conn.listen_unavailable: cannot resolve Orbit control endpoint: {e}")
-            })?;
-            if resolved.is_empty() {
-                return Err(
-                    "conn.listen_unavailable: Orbit control endpoint resolved to no address".into(),
-                );
+    if endpoints.is_empty() {
+        return Err("conn.listen_unavailable: this Mac knows no Orbit control endpoint".into());
+    }
+    let mut targets = Vec::new();
+    for endpoint in endpoints {
+        let resolved = match parse_control_endpoint(endpoint)
+            .map_err(|e| format!("conn.listen_unavailable: {e}"))?
+        {
+            ControlTarget::Ip(ip) => vec![ip],
+            ControlTarget::Host { host, port } => {
+                let resolved = probe.resolve_host(&host, port).map_err(|e| {
+                    format!("conn.listen_unavailable: cannot resolve Orbit control endpoint: {e}")
+                })?;
+                if resolved.is_empty() {
+                    return Err(
+                        "conn.listen_unavailable: Orbit control endpoint resolved to no address"
+                            .into(),
+                    );
+                }
+                resolved
             }
-            resolved
+        };
+        for target in resolved {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
         }
-    };
+    }
 
     let mut routes = Vec::with_capacity(targets.len());
     for target in targets {
@@ -1067,6 +1119,11 @@ pub(crate) mod tests {
     pub(crate) const SERVICE_OTHER_VPN: &str = "99999999-8888-7777-6666-555555555555";
     pub(crate) const SERVICE_SECOND_WG: &str = "22222222-3333-4444-5555-666666666666";
 
+    /// The control targets of an agent whose Hub's NATS server is at `ip`.
+    pub(crate) fn nats(ip: Ipv4Addr) -> impl Fn() -> Vec<String> + Send + Sync + 'static {
+        move || vec![format!("nats://{ip}:4222")]
+    }
+
     pub(crate) fn nc_list_fixture(connected_id: &str) -> String {
         format!(
             "\
@@ -1424,7 +1481,7 @@ destination: {target}
         let probe = Arc::new(FakeProbe::healthy(listen, "utun4", control));
         let admitter = TunnelAdmitter::with_probe(
             || None,
-            format!("nats://{control}:4222"),
+            nats(control),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         );
 
@@ -1457,7 +1514,7 @@ destination: {target}
         );
         let admitter = TunnelAdmitter::with_probe(
             || None,
-            "nats://hub.internal.test:4222".into(),
+            || vec!["nats://hub.internal.test:4222".into()],
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         );
         assert_eq!(admitter.check(listen), Ok(()));
@@ -1477,6 +1534,66 @@ destination: {target}
         assert!(err.starts_with("conn.listen_unsafe"), "{err}");
     }
 
+    /// Every address that the agent goes to has to be reached through the tunnel. Each is looked at once, and a check asks for them
+    /// anew.
+    #[test]
+    fn every_control_target_must_route_over_the_verified_tunnel() {
+        let listen = Ipv4Addr::new(10, 200, 0, 6);
+        let [hub, one] = [2, 7].map(|last| Ipv4Addr::new(10, 200, 0, last));
+        let six: IpAddr = "fd44::7".parse().unwrap();
+        let probe = Arc::new(FakeProbe::healthy(listen, "utun4", hub));
+        let route = |ip: IpAddr, interface: &str| {
+            let fixture = route_get_fixture(ip, interface, "UP,HOST,DONE");
+            probe.state.lock().unwrap().routes.insert(ip, Ok(fixture));
+        };
+        route(one.into(), "utun4");
+        route(six, "utun4");
+        let targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let now = Arc::clone(&targets);
+        let admitter = TunnelAdmitter::with_probe(
+            || None,
+            move || now.lock().unwrap().clone(),
+            Arc::clone(&probe) as Arc<dyn HostProbe>,
+        );
+        let check = |to: &[&str]| {
+            *targets.lock().unwrap() = to.iter().map(|to| (*to).to_owned()).collect();
+            admitter.check(listen)
+        };
+
+        let error = check(&[]).unwrap_err();
+        assert!(error.starts_with("conn.listen_unavailable"), "{error}");
+        let all = [
+            "http://10.200.0.2:8080",
+            "quic://10.200.0.7:4470",
+            "10.200.0.7:4471",
+            "quic://[fd44::7]:4470",
+        ];
+        assert_eq!(probe.route_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(check(&all), Ok(()));
+        assert_eq!(probe.route_calls.load(Ordering::SeqCst), 3, "each once");
+
+        // One that leads elsewhere, that has no route, that is unreadable or that nobody can resolve spoils the rest.
+        route(six, "en0");
+        let error = check(&all).unwrap_err();
+        assert!(error.contains("fd44::7 routes via en0"), "{error}");
+        assert_eq!(check(&all[..3]), Ok(()));
+        for (bad, code) in [
+            ("quic://10.200.0.99:4470", "conn.listen_unavailable"),
+            ("quic://127.0.0.1:4470", "conn.listen_unsafe"),
+            ("https://elsewhere.test", "conn.listen_unavailable"),
+            ("", "conn.listen_unavailable"),
+            (
+                "https://user:synthetic-hunter2@10.200.0.2",
+                "conn.listen_unavailable",
+            ),
+            ("10.200.0.2:4470,10.200.0.7:4470", "conn.listen_unavailable"),
+        ] {
+            let error = check(&[all[0], bad]).unwrap_err();
+            assert!(error.starts_with(code), "{bad}: {error}");
+            assert!(!error.contains("synthetic"), "{error}");
+        }
+    }
+
     #[test]
     fn managed_tunnel_never_falls_through_on_mismatch_and_runs_zero_subprocesses() {
         let listen = Ipv4Addr::new(10, 200, 0, 6);
@@ -1485,7 +1602,7 @@ destination: {target}
         let probe = Arc::new(FakeProbe::healthy(listen, "utun4", control));
         let admitter = TunnelAdmitter::with_probe(
             || Some("utun9".into()),
-            format!("nats://{control}:4222"),
+            nats(control),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         );
         let err = admitter.check(listen).unwrap_err();
@@ -1497,7 +1614,7 @@ destination: {target}
         // Managed interface matching succeeds with zero subprocesses.
         let matching = TunnelAdmitter::with_probe(
             || Some("utun4".into()),
-            format!("nats://{control}:4222"),
+            || panic!("the managed tunnel needs no control target"),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         );
         assert_eq!(matching.check(listen), Ok(()));
@@ -1510,11 +1627,7 @@ destination: {target}
         let listen = Ipv4Addr::new(10, 200, 0, 6);
         let control = Ipv4Addr::new(10, 200, 0, 2);
         let make = |probe: Arc<FakeProbe>| {
-            TunnelAdmitter::with_probe(
-                || None,
-                format!("nats://{control}:4222"),
-                probe as Arc<dyn HostProbe>,
-            )
+            TunnelAdmitter::with_probe(|| None, nats(control), probe as Arc<dyn HostProbe>)
         };
 
         // 1. Address absent from host interfaces: fails closed with zero subprocesses.
@@ -1765,7 +1878,7 @@ destination: {target}
         }
         let admitter = TunnelAdmitter::with_probe(
             || None,
-            format!("nats://{control}:4222"),
+            nats(control),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         );
         // Unique owner on utun4 with matching control route succeeds; utun5 fails route check!
@@ -1809,12 +1922,69 @@ destination: {target}
                 port: 4222,
             }
         );
+        let host = |host: &str, port| ControlTarget::Host {
+            host: host.into(),
+            port,
+        };
+        for (text, target) in [
+            ("http://hub.orbit", host("hub.orbit", 80)),
+            ("https://hub.orbit/", host("hub.orbit", 443)),
+            ("https://hub.orbit:8443", host("hub.orbit", 8443)),
+            (
+                "http://10.200.0.2:8080",
+                ControlTarget::Ip("10.200.0.2".parse().unwrap()),
+            ),
+            (
+                "https://[fd44::2]",
+                ControlTarget::Ip("fd44::2".parse().unwrap()),
+            ),
+            (
+                "quic://10.200.0.2:4470",
+                ControlTarget::Ip("10.200.0.2".parse().unwrap()),
+            ),
+            (
+                "quic://[fd44::2]:4470",
+                ControlTarget::Ip("fd44::2".parse().unwrap()),
+            ),
+            ("quic://bus.orbit:4470", host("bus.orbit", 4470)),
+            ("bus.orbit:4470", host("bus.orbit", 4470)),
+            (
+                "10.200.0.2:4470",
+                ControlTarget::Ip("10.200.0.2".parse().unwrap()),
+            ),
+            (
+                "[fd44::2]:4470",
+                ControlTarget::Ip("fd44::2".parse().unwrap()),
+            ),
+        ] {
+            assert_eq!(parse_control_endpoint(text), Ok(target), "{text}");
+        }
         for bad in [
             "",
+            "  ",
             "nats://10.200.0.2:4222,nats://10.200.0.3:4222",
+            "10.200.0.2:4470,10.200.0.3:4470",
             "://bad",
+            "nats://",
+            "nats://user:synthetic-hunter2@10.200.0.2:4222",
+            "https://user:synthetic-hunter2@hub.orbit",
+            "quic://synthetic-hunter2@10.200.0.2:4470",
+            "https://hub.orbit/synthetic-hunter2",
+            "https://hub.orbit?token=synthetic-hunter2",
+            "ftp://10.200.0.2:21",
+            "quic://10.200.0.2",
+            "10.200.0.2",
+            "fd44::2",
+            "fd44::2:4470",
+            "[fd44::2",
+            "[hub]:4470",
+            "quic://10.200.0.2:0",
+            "https://hub.orbit:",
+            "https://hub.orbit:+443",
+            "https://hub.orbit:65536",
         ] {
-            assert!(parse_control_endpoint(bad).is_err(), "accepted {bad:?}");
+            let refused = parse_control_endpoint(bad).expect_err(bad);
+            assert!(!refused.contains("synthetic"), "{refused}");
         }
 
         // Loopback or self-IP control target is refused even when route_get would match.
@@ -1822,7 +1992,7 @@ destination: {target}
         let probe = Arc::new(FakeProbe::healthy(listen, "utun4", listen));
         let self_admitter = TunnelAdmitter::with_probe(
             || None,
-            format!("nats://{listen}:4222"),
+            nats(listen),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         );
         assert!(
@@ -1839,11 +2009,8 @@ destination: {target}
             Ok(format!("malformed {secret}\n")),
         );
         let control = Ipv4Addr::new(10, 200, 0, 2);
-        let admitter = TunnelAdmitter::with_probe(
-            || None,
-            format!("nats://{control}:4222"),
-            probe as Arc<dyn HostProbe>,
-        );
+        let admitter =
+            TunnelAdmitter::with_probe(|| None, nats(control), probe as Arc<dyn HostProbe>);
         let err = admitter.check(listen).unwrap_err();
         assert!(err.starts_with("conn.listen_unavailable"), "{err}");
         assert!(!err.contains(secret), "leaked profile contents: {err}");
@@ -1920,7 +2087,7 @@ Extended Status <dictionary> {{
         );
         let admitter = TunnelAdmitter::with_probe(
             || None,
-            format!("nats://{control}:4222"),
+            nats(control),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         );
         assert_eq!(admitter.check(listen), Ok(()));

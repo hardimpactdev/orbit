@@ -57,7 +57,10 @@ pub(crate) fn release_unattended_holds(
 pub(super) fn release_held(tx: &mut Tx<'_>, thread_id: &str) -> StoreResult<bool> {
     let mut released = false;
     for mut run in queued_runs(tx, thread_id)? {
-        if run["queueHeld"] == true {
+        if run["queueHeld"] == true || run["replayOnly"] == true {
+            if let Some(fields) = run.as_object_mut() {
+                fields.remove("replayOnly");
+            }
             run["queueHeld"] = json!(false);
             let id = run["id"].as_str().unwrap_or_default().to_owned();
             tx.append(Draft::new(thread_id, "run.updated", run).run(Some(&id)))?;
@@ -67,8 +70,16 @@ pub(super) fn release_held(tx: &mut Tx<'_>, thread_id: &str) -> StoreResult<bool
     Ok(released)
 }
 
-/// Cancels the queued runs of buffered provider notifications: their output lived in the
-/// provider process that is gone (upstream's `isBufferedProviderNotification` at recovery).
+/// A process may be replaced, but its output belongs to just one conversation.
+pub(super) fn stale_continuation(message: &Value, thread: &Value) -> bool {
+    let origin = &message["providerContinuation"];
+    origin.is_object()
+        && (origin["providerThreadId"] != thread["activeProviderThreadId"]
+            || origin["providerInstanceId"] != thread["providerInstanceId"])
+}
+
+/// Only discard buffer-only notifications. A saved completion survives process loss
+/// and follows the same restart hold as other queued messages.
 pub(crate) fn cancel_buffered_notifications(tx: &mut Tx<'_>, thread_id: &str) -> StoreResult<()> {
     for run in queued_runs(tx, thread_id)? {
         let message_id = run["userMessageId"].as_str().unwrap_or_default();
@@ -79,6 +90,7 @@ pub(crate) fn cancel_buffered_notifications(tx: &mut Tx<'_>, thread_id: &str) ->
                     && m["creationSource"] == "provider"
                     && !is_null(&m, "notification")
                     && is_null(&m, "delegatedCompletion")
+                    && !m["providerContinuation"]["generation"].is_string()
             });
         if buffered {
             let run_id = run["id"].as_str().unwrap_or_default();
@@ -88,9 +100,64 @@ pub(crate) fn cancel_buffered_notifications(tx: &mut Tx<'_>, thread_id: &str) ->
     Ok(())
 }
 
-/// Sets `queueHeld` on every queued run, so they wait for the user.
+/// Sets `queueHeld` on every queued run, so they wait for the user. A voice turn's run is free:
+/// the turn works already.
 pub(crate) fn hold_queue(tx: &mut Tx<'_>, thread_id: &str) -> StoreResult<()> {
     hold_queued(tx, thread_id, Held::All)
+}
+
+/// The message of a turn the provider started on its own for something said in a voice call
+/// ([`conn_provider::ContinuationRequest::voice_turn`]). Its run takes that turn, which works
+/// already: it starts at once, during the call too, ahead of the queue and past every hold.
+pub(crate) fn is_voice_request(message: &Value) -> bool {
+    message["createdBy"] == "agent"
+        && message["creationSource"] == "provider"
+        && message["id"]
+            .as_str()
+            .is_some_and(|id| conn_provider::realtime::message_turn(id).is_some())
+}
+
+/// The native turn `run` takes, when it is a voice turn's run.
+pub(crate) fn voice_turn(tx: &Tx<'_>, thread_id: &str, run: &Value) -> StoreResult<Option<String>> {
+    let id = run["userMessageId"].as_str().unwrap_or_default();
+    let Some(turn) = conn_provider::realtime::message_turn(id) else {
+        return Ok(None);
+    };
+    let message = tx.entity(thread_id, "messages", id)?;
+    Ok(message
+        .is_some_and(|message| is_voice_request(&message))
+        .then(|| turn.to_owned()))
+}
+
+/// The next queued run of a voice turn.
+pub(super) fn queued_voice_run(tx: &Tx<'_>, thread_id: &str) -> StoreResult<Option<Value>> {
+    for run in queued_runs(tx, thread_id)? {
+        if voice_turn(tx, thread_id, &run)?.is_some() {
+            return Ok(Some(run));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a voice turn has yet to show in its run. Text sent now would have to go first, and
+/// Codex would put it into that turn.
+pub(crate) fn voice_turn_waits(tx: &Tx<'_>, thread_id: &str) -> StoreResult<bool> {
+    if queued_voice_run(tx, thread_id)?.is_some() {
+        return Ok(true);
+    }
+    let Some(active) = active_run(tx, thread_id)? else {
+        return Ok(false);
+    };
+    if !matches!(active["status"].as_str(), Some("starting" | "running"))
+        || voice_turn(tx, thread_id, &active)?.is_none()
+    {
+        return Ok(false);
+    }
+    Ok(tx
+        .entities_where(thread_id, "providerTurns", "nodeId", {
+            active["rootNodeId"].as_str().unwrap_or_default()
+        })?
+        .is_empty())
 }
 
 /// Which queued runs a hold leaves free.
@@ -112,12 +179,21 @@ pub(super) fn is_buffered_provider_notification(message: &Value) -> bool {
 
 pub(crate) fn hold_queued(tx: &mut Tx<'_>, thread_id: &str, held: Held) -> StoreResult<()> {
     for mut run in queued_runs(tx, thread_id)? {
+        if voice_turn(tx, thread_id, &run)?.is_some() {
+            continue;
+        }
         if held == Held::ExceptBufferedWakes && run["queueHeld"] != true {
             let message = match run["userMessageId"].as_str() {
                 Some(id) => tx.entity(thread_id, "messages", id)?,
                 None => None,
             };
-            if message.is_some_and(|m| is_buffered_provider_notification(&m)) {
+            if let Some(message) = message.filter(is_buffered_provider_notification) {
+                if message["providerContinuation"]["generation"].is_string() {
+                    // Only the adapter can prove that no prompt is needed.
+                    run["replayOnly"] = json!(true);
+                    let id = run["id"].as_str().unwrap_or_default().to_owned();
+                    tx.append(Draft::new(thread_id, "run.updated", run).run(Some(&id)))?;
+                }
                 continue;
             }
         }
@@ -140,6 +216,10 @@ struct QueuedRun {
 fn queued_run(tx: &Tx<'_>, c: &QueuedRun) -> Result<Value, CommandError> {
     live_thread(tx, &c.thread_id)?;
     match tx.entity(&c.thread_id, "runs", &c.run_id)? {
+        // It starts by itself in a moment, and its turn works already.
+        Some(run) if run["status"] == "queued" && voice_turn(tx, &c.thread_id, &run)?.is_some() => {
+            reject("This spoken request is already running. Stop it once it shows.")
+        }
         Some(run) if run["status"] == "queued" => Ok(run),
         Some(_) => reject(format!("Run {} is no longer queued.", c.run_id)),
         None => reject(format!("Run {} does not exist.", c.run_id)),
@@ -274,6 +354,21 @@ pub(super) fn queued_run_edit(tx: &mut Tx<'_>, command: Value) -> Outcome {
             .filter_map(|a| a["id"].as_str().map(str::to_owned))
             .collect()
     };
+    let pr_wake = crate::pull_requests::is_watch_wake(&message);
+    let edited_wake = message["providerContinuation"].is_object()
+        || pr_wake
+        || crate::orbit_tasks::detach_edited_wake(tx, &c.thread_id, message_id)?
+        || (message["activeWake"] == true && message["creationSource"] == "server");
+    if edited_wake {
+        message["creationSource"] = json!("web");
+        message["createdBy"] = json!("user");
+        if let Some(fields) = message.as_object_mut() {
+            fields.remove("activeWake");
+            if pr_wake || fields.remove("providerContinuation").is_some() {
+                fields.remove("notification");
+            }
+        }
+    }
     let before = ids(&message["attachments"]);
     message["text"] = json!(c.text);
     if let Some(attachments) = c.attachments {
@@ -286,6 +381,10 @@ pub(super) fn queued_run_edit(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let kept = ids(&message["attachments"]);
     // A declined steer already has its timeline item; the run reuses it when it starts.
     if let Some(mut item) = message_turn_item(tx, &c.thread_id, message_id, &c.run_id)? {
+        if edited_wake {
+            item["creationSource"] = message["creationSource"].clone();
+            item["createdBy"] = message["createdBy"].clone();
+        }
         item["text"] = message["text"].clone();
         item["attachments"] = message["attachments"].clone();
         if message["context"].is_object() {
@@ -409,6 +508,14 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
     let Some(message) = tx.entity(&c.thread_id, "messages", &message_id)? else {
         return reject(format!("Message {message_id} does not exist."));
     };
+    if stale_continuation(&message, &live_thread(tx, &c.thread_id)?)
+        || (message["providerContinuation"].is_object()
+            && target["freshContext"] == true
+            && target["providerThreadId"].is_null())
+    {
+        finish_run(tx, &c.thread_id, &c.queued_run_id, "cancelled", None)?;
+        return Ok(vec![]);
+    }
     let has_attachments = message["attachments"]
         .as_array()
         .is_some_and(|a| !a.is_empty());
@@ -448,6 +555,7 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
         for field in [
             "context",
             "notification",
+            "providerContinuation",
             "scheduledTaskId",
             "senderThreadId",
             "linkedSender",
@@ -512,6 +620,8 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
             .cloned(),
         title_seed: None,
         target_capabilities: None,
+        active_wake: message["activeWake"] == true,
+        provider_continuation: message.get("providerContinuation").cloned(),
         notification: message
             .get("notification")
             .filter(|v| v.is_object())
@@ -520,7 +630,7 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
         fresh_context: None,
         idle_compaction: None,
     };
-    let mut effects = steer_into(tx, &dispatch, &target)?;
+    let mut effects = steer_into(tx, &dispatch, &target, None)?;
     // The item records that it came from the queue.
     let item_id = format!("turn-item:{}", dispatch.message_id);
     if let Some(mut item) = tx.entity(&c.thread_id, "turnItems", &item_id)? {

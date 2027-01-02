@@ -11,7 +11,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use laravel::http::{Next, Request, middleware};
-pub use orbit_extension::{Api, Operation};
+use orbit_extension::insights::FinishedPlace;
+pub use orbit_extension::{Api, Operation, Recorded};
 use serde_json::{Map, Value, json};
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -185,6 +186,25 @@ pub fn page_limit(limit: Option<usize>) -> ApiResult<usize> {
 /// Cursors are opaque to callers; inside they are a hex-encoded position.
 pub fn encode_cursor(position: &str) -> String {
     position.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The span of a list read's `finished_from` and `finished_before`, if it has one.
+pub fn finished_window(
+    from: Option<&str>,
+    before: Option<&str>,
+) -> ApiResult<Option<std::ops::Range<chrono::DateTime<chrono::Utc>>>> {
+    orbit_extension::insights::finished_window(from, before).map_err(|(parameter, message)| {
+        ApiError::validation(parameter, format!("{parameter} {message}"))
+    })
+}
+
+/// The place in `window` that `cursor` holds.
+pub fn finished_place(
+    cursor: &str,
+    window: &std::ops::Range<chrono::DateTime<chrono::Utc>>,
+) -> ApiResult<FinishedPlace> {
+    FinishedPlace::parse(&decode_cursor(cursor)?, window)
+        .ok_or_else(|| ApiError::validation("cursor", "invalid cursor"))
 }
 
 pub fn decode_cursor(cursor: &str) -> ApiResult<String> {

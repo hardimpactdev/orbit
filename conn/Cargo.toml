@@ -37,6 +37,8 @@ conn-contract = { path = "apps/server/crates/conn-contract" }
 # The typed Hub operations, a standalone crate beside the server (its own workspace and lock).
 # Without its `gen` feature it builds on serde and serde_json only: no HTTP client, no generator.
 conn-hub-api = { path = "apps/server/crates/conn-hub-api" }
+orbit-bus-client = { path = "../contracts/bus-client" }
+orbit-bus-proto = { path = "../contracts/bus-proto" }
 orbit-github-pr = { path = "../contracts/github-pr" }
 screen-transport = { path = "../contracts/screen-transport" }
 
@@ -59,12 +61,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 ring = "0.17"
 subtle = { version = "2", default-features = false }
 tracing = "=0.1.44"
-# Orbit NATS (Slice 2b): Orbit `EVENTS` over NATS on a WebSocket when `GET /api/v1/realtime`
-# names a `url`. conn-orbit builds the `ConnectOptions` (platform TLS) and decodes each record
-# envelope itself. The same git pin as apps/server (past 0.53.0 for upstream b8f5af176f:
-# `native-certs` off, and a supplied `tls_client_config` reads no system roots). Back to
-# crates.io at 0.54.0.
-async-nats = { git = "https://github.com/nats-io/nats.rs", rev = "5e7011dcf1afc1062b19fa4e0495506a00eb3eea", default-features = false, features = ["ring", "jetstream", "kv", "nuid", "server_2_14", "websockets"] }
 url = "2"
 
 # The same lint set as apps/gpui. `unsafe_code` is forbidden per crate (conn-client,

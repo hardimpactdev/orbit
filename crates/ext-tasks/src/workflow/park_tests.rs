@@ -147,7 +147,9 @@ async fn drafted(group: &Row, verdict: Value) {
         last_progress_at: None,
         baseline_progress: None,
         progress: None,
+        checkpoint: None,
         ended_at: None,
+        unreachable: false,
     };
     workflow.review.draft = Some(Draft {
         head: commit(HEAD),
@@ -156,6 +158,7 @@ async fn drafted(group: &Row, verdict: Value) {
         reviewed: true,
         rejection: matches!(review, Review::ChangesRequested { .. }).then_some(handoff),
         ready: false,
+        update_body: false,
     });
     workflow.only_work = Some(commit(HEAD));
     store::save(group.id, &workflow).await.unwrap();
@@ -222,7 +225,7 @@ async fn an_approved_draft_parks_while_hosted_ci_runs_and_turns_ready_asleep(_ap
 
     ci_ends(&fake, group.id, None).await;
     ready(group.id, &commit(HEAD)).await.unwrap();
-    crate::wake::settled().await;
+    crate::wake::settled_claims().await;
     let task = tasks::find(group.id).await.unwrap();
     assert_eq!(
         tasks::status_of(&task).unwrap(),
@@ -242,7 +245,7 @@ async fn a_parked_draft_wakes_for_the_repair_of_red_ci(_app: Application) {
 
     ci_ends(&fake, group.id, Some("lint failed on this head")).await;
     woken(&fake).await;
-    crate::wake::settled().await;
+    crate::wake::settled_claims().await;
     let turn = fake
         .calls()
         .iter()
@@ -820,10 +823,57 @@ async fn feedback_during_a_held_sleep_is_recorded_at_once_and_its_round_runs_aft
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
 }
 
+/// The task instance still reads awake while the node freezes it, so feedback that comes then asks for no slot. Once it
+/// sleeps, its wake takes its turn behind the older one that waits for two slots.
 #[laravel::test(app = app)]
-async fn an_interactive_linux_task_never_parks_also_after_finish_and_publication(
-    _app: Application,
-) {
+async fn feedback_during_a_held_sleep_waits_behind_an_older_deferred_wake(_app: Application) {
+    use super::deferred_wakes::{OTHER, another, ask, reserved, signal, slots, waiting};
+
+    let group = task_with_instance().await;
+    published(&group).await;
+    let older = another().await;
+    published(&tasks::find(older).await.unwrap()).await;
+    let fake = fake("awake").await;
+    *fake.instance_override.lock().unwrap() = Some(Box::new(|facts| {
+        if facts.id == OTHER {
+            facts.power = "asleep".into();
+        }
+    }));
+    fake.needed_task_slots.lock().unwrap().insert(OTHER, 2);
+    slots(&fake, 2, 2);
+    ask(&fake, older).await;
+    let (gate, parking) = park_held(&fake, group.id).await;
+    feedback_round(&fake.host(), &group).await;
+    wake::settled_claims().await;
+    assert_eq!(waiting(group.id).await, Value::Null);
+
+    // The sleep frees one slot; another task instance keeps the other.
+    *fake.used_task_slots.lock().unwrap() = 1;
+    gate.notify_one();
+    assert!(parking.await.unwrap());
+    woken(&fake).await;
+    crate::queue::settled().await;
+    signal(&fake).await;
+    let shown = waiting(group.id).await;
+    let message = shown["message"].as_str().unwrap();
+    assert!(message.contains("an older wake waits"), "{message}");
+    assert!(tasks_store::wake_requested(group.id).await.unwrap());
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+    assert_eq!(fake.power(), "asleep");
+    assert_eq!(reserved().await, ["dev"]);
+    assert!(!fake.calls().contains(&"task_turn"));
+
+    // Both slots are free: the older wake claims them.
+    let wakes = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&wakes));
+    *fake.used_task_slots.lock().unwrap() = 0;
+    signal(&fake).await;
+    assert_eq!(wake::claimed_on("dev").await, [OTHER]);
+    assert_eq!(waiting(group.id).await["since"], shown["since"]);
+}
+
+#[laravel::test(app = app)]
+async fn a_finished_edit_loop_parks_once_it_is_published(_app: Application) {
     let group = interactive_started().await;
     // The user finished: the finished commit was checked, approved and published, and the task waits for review.
     let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
@@ -862,10 +912,8 @@ async fn an_interactive_linux_task_never_parks_also_after_finish_and_publication
             .is_none()
     );
     let fake = fake("awake").await;
-    stays_awake(&fake, group.id).await;
-    reconcile(&fake.host()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(sleeps(&fake), 0);
+    assert!(consider(&fake, group.id).await);
+    assert_eq!(sleeps(&fake), 1);
 }
 
 #[laravel::test(app = app)]

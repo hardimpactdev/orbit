@@ -1841,3 +1841,910 @@ fn purge_token(agent: &Agent, id: i64) -> String {
         .unwrap()
         .to_owned()
 }
+
+/// Runs `test` on a Hub with a fake agent.
+fn with_hub(test: impl AsyncFnOnce(crate::api::tests::TestState, Arc<Agent>)) {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        test(state(&app).await, agent).await;
+    }));
+}
+
+/// The online node `name`, with this address on WireGuard.
+async fn enrolled(agent: &Agent, name: &str, wireguard: Option<&str>) {
+    let now = Utc::now();
+    let settings = orbit_proto::RoleSettings::default();
+    let host = format!("{name}.example.test");
+    db::insert_node_with_settings(name, &host, &[], &settings, wireguard, now)
+        .await
+        .unwrap();
+    db::set_nats_key(name, &format!("synthetic-{name}"))
+        .await
+        .unwrap();
+    let seal = agent.seal_key(name);
+    db::record_seal_key(name, &seal).await.unwrap();
+    crate::presence::test_seen(name, "0.1.0", now)
+        .await
+        .unwrap();
+}
+
+/// `edge`, which serves Routes.
+async fn proxy_node(agent: &Agent, wireguard: Option<&str>) {
+    enrolled(agent, "edge", wireguard).await;
+    db::set_role("edge", "app-prod", "active", Utc::now())
+        .await
+        .unwrap();
+}
+
+/// Gives `name` strict access and an agent that keeps its firewall, which holds what the records give it by now.
+async fn make_strict(s: &crate::api::tests::TestState, agent: &Agent, name: &str) {
+    use orbit_hub_core::firewall::{exposures::refresh, fake};
+
+    agent.keep_firewall(name, fake::Node::default());
+    fake::announce_strict(s, name).await;
+    crate::presence::test_come_online(s, name, Utc::now())
+        .await
+        .unwrap();
+    refresh(s).await;
+    assert!(agent.firewall(name, |f| f.held.is_some()));
+}
+
+/// A Docker Process of `node` that publishes `port`.
+async fn node_process(node: &str, name: &str, port: &str) {
+    let spec = json!({"image": "example.test/a:1", "ports": [port]});
+    let process = db::processes::NewProcess {
+        node: node.into(),
+        instance_id: None,
+        project_process_id: None,
+        name: name.into(),
+        runtime: "docker".into(),
+        spec: spec.as_object().unwrap().clone(),
+        desired_state: "running".into(),
+    };
+    db::processes::insert_process(&process, Utc::now())
+        .await
+        .unwrap();
+}
+
+/// An operator's rule that its node takes with the next snapshot.
+async fn rule(node: &str, action: &str, port: &str, source: &str) -> i64 {
+    let rule = db::firewall::NewRule {
+        node,
+        action,
+        port,
+        protocol: "any",
+        source,
+        label: None,
+    };
+    let id = db::firewall::insert(&rule, Utc::now()).await.unwrap();
+    db::sql("UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
+    id
+}
+
+/// Sends a Route change and answers its Operation once it ended.
+async fn change(s: &crate::api::tests::TestState, method: Method, uri: &str, body: Value) -> Value {
+    let (status, res) = call(s, method, uri, Some(body)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    finished(s, res["data"]["id"].as_str().unwrap()).await
+}
+
+/// Creates a private Route on `node` to `upstream`.
+async fn proxy(
+    s: &crate::api::tests::TestState,
+    domain: &str,
+    node: &str,
+    upstream: &str,
+) -> Value {
+    let body = json!({"domain": domain, "node": node, "upstream": upstream});
+    change(s, Method::POST, "/api/v1/routes", body).await
+}
+
+/// The Operation failed because a strict node did not open a path, for this reason.
+fn refused(done: &Value, why: &str) {
+    let code = orbit_hub_core::firewall::paths::NOT_OPEN;
+    assert_eq!(done["error_code"], code, "{done}");
+    assert!(done["error"].as_str().unwrap().contains(why), "{done}");
+}
+
+fn succeeded(done: &Value) {
+    assert_eq!(done["status"], "succeeded", "{done}");
+}
+
+/// How many orders the Caddy of `edge` got.
+fn caddy_orders(agent: &Agent) -> usize {
+    let runs = agent.runs();
+    let to_edge = runs.iter().filter(|r| r.node == "edge");
+    to_edge.filter(|r| r.kind.starts_with("route.")).count()
+}
+
+/// The exposures that `node` holds, by name.
+fn exposed(agent: &Agent, node: &str) -> Vec<String> {
+    let held = agent.firewall(node, |f| f.held.clone()).unwrap();
+    held.exposures.into_iter().map(|e| e.name).collect()
+}
+
+/// A Route that proxies to a Process on a node with strict access: that node opens the port to the Route's own node before
+/// Caddy gets the Route, for a new one and for a new upstream of an existing one.
+#[test]
+fn a_route_to_a_process_on_a_strict_node_waits_for_its_firewall() {
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    with_hub(async |s, agent| {
+        proxy_node(&agent, Some("10.44.0.11")).await;
+        enrolled(&agent, "services", Some("10.44.0.10")).await;
+        node_process("services", "panel", "10.44.0.10:3000:80").await;
+        node_process("services", "search", "10.44.0.10:7700:80").await;
+        make_strict(&s, &agent, "services").await;
+        let fails = |code| agent.firewall("services", |f| f.fails = code);
+        let panel = "http://10.44.0.10:3000";
+
+        fails(Some("firewall.apply_failed"));
+        refused(
+            &proxy(&s, "one.orbit", "edge", panel).await,
+            "firewall.apply_failed",
+        );
+        assert_eq!(caddy_orders(&agent), 0);
+        let route = rdb::by_domain("one.orbit").await.unwrap().unwrap();
+        assert_eq!(route.status, "failed");
+        fails(None);
+        refresh(&s).await;
+        assert_eq!(exposed(&agent, "services"), [""; 0]);
+
+        // The node takes the revision, but an operator's deny comes before what it opens.
+        let deny = rule("services", "deny", "3000", "10.44.0.11").await;
+        refused(
+            &proxy(&s, "denied.orbit", "edge", panel).await,
+            "denies 3000/tcp",
+        );
+        assert_eq!(caddy_orders(&agent), 0);
+        db::firewall::delete(deny).await.unwrap();
+
+        // No Process publishes this port, so nothing opens it. An operator's rule can.
+        let unknown = "http://10.44.0.10:9000";
+        refused(
+            &proxy(&s, "unknown.orbit", "edge", unknown).await,
+            "nothing opens 9000/tcp",
+        );
+        assert_eq!(caddy_orders(&agent), 0);
+        assert_eq!(exposed(&agent, "services"), [""; 0]);
+        let allow = rule("services", "allow", "9000", "10.44.0.11").await;
+        succeeded(&proxy(&s, "known.orbit", "edge", unknown).await);
+        db::firewall::delete(allow).await.unwrap();
+
+        succeeded(&proxy(&s, "two.orbit", "edge", panel).await);
+        let open = ["process-3000-tcp-wireguard-docker"];
+        assert_eq!(exposed(&agent, "services"), open);
+
+        let route = rdb::by_domain("two.orbit").await.unwrap().unwrap();
+        let uri = format!("/api/v1/routes/{}", route.id);
+        let moved = json!({"upstream": "http://10.44.0.10:7700"});
+        let before = caddy_orders(&agent);
+        fails(Some("firewall.apply_failed"));
+        refused(
+            &change(&s, Method::PATCH, &uri, moved.clone()).await,
+            "firewall.apply_failed",
+        );
+        assert_eq!(caddy_orders(&agent), before);
+        let kept = rdb::get(route.id).await.unwrap().unwrap();
+        assert_eq!(kept.upstream.as_deref(), Some(panel));
+        fails(None);
+        refresh(&s).await;
+        assert_eq!(exposed(&agent, "services"), open);
+        succeeded(&change(&s, Method::PATCH, &uri, moved).await);
+        // The former port closes once nobody uses it.
+        refresh(&s).await;
+        let open = ["process-7700-tcp-wireguard-docker"];
+        assert_eq!(exposed(&agent, "services"), open);
+    });
+}
+
+/// What a proxy has on its own node, at any of its addresses, does not pass its firewall.
+#[test]
+fn a_proxy_to_its_own_strict_node_opens_nothing() {
+    with_hub(async |s, agent| {
+        proxy_node(&agent, Some("10.44.0.11")).await;
+        node_process("edge", "panel", "10.44.0.11:3000:80").await;
+        make_strict(&s, &agent, "edge").await;
+        let before = agent.runs().len();
+        // It could not even take a revision.
+        agent.firewall("edge", |f| f.fails = Some("firewall.apply_failed"));
+        for (domain, upstream) in [
+            ("loopback.orbit", "http://127.0.0.1:3000"),
+            ("named.orbit", "http://localhost:3000"),
+            ("own.orbit", "http://10.44.0.11:3000"),
+            ("host.orbit", "http://10.44.0.11:9000"),
+        ] {
+            succeeded(&proxy(&s, domain, "edge", upstream).await);
+        }
+        let runs = agent.runs().split_off(before);
+        assert!(runs.iter().all(|r| r.kind != action::FIREWALL_APPLY));
+        assert_eq!(db::held_paths::list().await.unwrap(), []);
+    });
+}
+
+/// A VPN, and with it the private DNS: each node answers as `<node>.fleet.test`.
+async fn private_names() {
+    let vpn = db::vpn::Settings {
+        address: "10.44.0.1/24".into(),
+        listen_port: 51820,
+        endpoint: None,
+        domain: "fleet.test".into(),
+        hub_node: None,
+        imported_domains: Vec::new(),
+        zone_digest: None,
+        applied_input: None,
+        peer_policy: None,
+        converged_at: None,
+    };
+    db::vpn::set_settings(&vpn, Utc::now()).await.unwrap();
+}
+
+/// The private DNS answers the proxy for an upstream that is a name, and that node's firewall counts.
+#[test]
+fn an_upstream_with_a_private_name_waits_for_its_strict_node() {
+    with_hub(async |s, agent| {
+        proxy_node(&agent, Some("10.44.0.11")).await;
+        enrolled(&agent, "services", Some("10.44.0.10")).await;
+        node_process("services", "panel", "10.44.0.10:3000:80").await;
+        make_strict(&s, &agent, "services").await;
+        private_names().await;
+        let named = "http://services.fleet.test:3000";
+
+        let deny = rule("services", "deny", "3000", "any").await;
+        refused(
+            &proxy(&s, "denied.orbit", "edge", named).await,
+            "denies 3000/tcp",
+        );
+        assert_eq!(caddy_orders(&agent), 0);
+        db::firewall::delete(deny).await.unwrap();
+        succeeded(&proxy(&s, "named.orbit", "edge", named).await);
+        let open = ["process-3000-tcp-wireguard-docker"];
+        assert_eq!(exposed(&agent, "services"), open);
+        // A name that only another DNS knows is no managed node.
+        let outside = "http://services.example.com:9000";
+        succeeded(&proxy(&s, "outside.orbit", "edge", outside).await);
+    });
+}
+
+/// The web ports of a public Route's node are open to everyone, over UDP too, before Caddy serves it. A private Route never
+/// opens them.
+#[test]
+fn only_a_public_route_opens_the_web_ports_and_does_so_first() {
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    with_hub(async |s, agent| {
+        proxy_node(&agent, Some("10.44.0.11")).await;
+        make_strict(&s, &agent, "edge").await;
+        let public = |exposures: Vec<String>| {
+            let wan = exposures.into_iter().filter(|name| name.ends_with("-wan"));
+            wan.collect::<Vec<_>>()
+        };
+        let web = ["web-443-tcp-wan", "web-443-udp-wan", "web-80-tcp-wan"];
+        // What `edge` had open to the internet when its Caddy got order number `nth`.
+        let held_at = |nth: usize| {
+            let runs = agent.runs();
+            let caddy = |(_, r): &(usize, &crate::bus::fake::Run)| r.kind.starts_with("route.");
+            let (at, _) = runs.iter().enumerate().filter(caddy).nth(nth).unwrap();
+            let mut applied = runs[..at].iter();
+            let last = applied.rfind(|r| r.kind == action::FIREWALL_APPLY);
+            let exposures = last.map(|r| r.params["snapshot"]["exposures"].clone());
+            let exposures = exposures.unwrap_or(json!([]));
+            let names = exposures.as_array().unwrap().iter();
+            public(names.map(|e| e["name"].as_str().unwrap().into()).collect())
+        };
+        let upstream = "http://203.0.113.20:8080";
+        let private = proxy(&s, "shop.orbit", "edge", upstream).await;
+        succeeded(&private);
+        refresh(&s).await;
+        assert_eq!(held_at(0), [""; 0]);
+        assert_eq!(public(exposed(&agent, "edge")), [""; 0]);
+
+        // HTTP/3 alone is closed.
+        let deny = db::firewall::NewRule {
+            node: "edge",
+            action: "deny",
+            port: "443",
+            protocol: "udp",
+            source: "any",
+            label: None,
+        };
+        let deny = db::firewall::insert(&deny, Utc::now()).await.unwrap();
+        let hold = "UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1";
+        let query = db::sql(hold).unwrap().bind(deny);
+        query.statement().await.unwrap();
+        let body = json!({"domain": "shop.example.test", "node": "edge", "upstream": upstream,
+            "publication": "public"});
+        let create = async || change(&s, Method::POST, "/api/v1/routes", body.clone()).await;
+        refused(&create().await, "denies 443/udp");
+        let id = private["result"]["route"]["id"].as_i64().unwrap();
+        let uri = format!("/api/v1/routes/{id}");
+        let publish = json!({"publication": "public"});
+        refused(
+            &change(&s, Method::PATCH, &uri, publish.clone()).await,
+            "denies 443/udp",
+        );
+        assert_eq!(caddy_orders(&agent), 1);
+        db::firewall::delete(deny).await.unwrap();
+        refresh(&s).await;
+        assert_eq!(public(exposed(&agent, "edge")), [""; 0]);
+
+        // A private Route that becomes public, and the way back.
+        succeeded(&change(&s, Method::PATCH, &uri, publish).await);
+        assert_eq!(held_at(1), web);
+        let hide = json!({"publication": "private"});
+        succeeded(&change(&s, Method::PATCH, &uri, hide).await);
+        refresh(&s).await;
+        assert_eq!(public(exposed(&agent, "edge")), [""; 0]);
+
+        succeeded(&create().await);
+        assert_eq!(held_at(3), web);
+        refresh(&s).await;
+        assert_eq!(public(exposed(&agent, "edge")), web);
+    });
+}
+
+/// Two Clusters use one LAN address for a host service that no record names. The Route's own Cluster decides which node's
+/// firewall counts, whichever of the two names comes first.
+#[test]
+fn an_upstream_on_a_shared_lan_address_asks_the_node_of_its_own_cluster() {
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    for (ours, theirs) in [("a-backend", "z-backend"), ("z-backend", "a-backend")] {
+        with_hub(async |s, agent| {
+            let now = Utc::now();
+            proxy_node(&agent, Some("10.44.0.11")).await;
+            enrolled(&agent, ours, Some("10.44.0.12")).await;
+            enrolled(&agent, theirs, Some("10.44.0.13")).await;
+            for (name, members) in [
+                ("home", vec![("edge", 30), (ours, 40)]),
+                ("away", vec![(theirs, 40)]),
+            ] {
+                let fields = db::clusters::Fields {
+                    name: name.into(),
+                    tld: Some(name.into()),
+                };
+                let cluster = db::clusters::insert(&fields, now).await.unwrap();
+                for (node, lan) in members {
+                    db::node_settings::set_lan_ip(node, Some([192, 168, 6, lan].into()))
+                        .await
+                        .unwrap();
+                    db::clusters::add_member(cluster, node, now).await.unwrap();
+                }
+            }
+            for name in [ours, theirs] {
+                make_strict(&s, &agent, name).await;
+            }
+            refresh(&s).await;
+            let upstream = "http://192.168.6.40:9000";
+            let allow = rule(ours, "allow", "9000", "192.168.6.30").await;
+            succeeded(&proxy(&s, "one.orbit", "edge", upstream).await);
+
+            db::firewall::delete(allow).await.unwrap();
+            rule(ours, "deny", "9000", "192.168.6.30").await;
+            rule(theirs, "allow", "9000", "192.168.6.30").await;
+            let before = caddy_orders(&agent);
+            refused(
+                &proxy(&s, "two.orbit", "edge", upstream).await,
+                "denies 9000/tcp",
+            );
+            assert_eq!(caddy_orders(&agent), before);
+        });
+    }
+}
+
+/// The proxy is in no Cluster and has no LAN address on record, so nothing shows that it reaches the backend's LAN. The only
+/// Process at that address is on a strict node all the same, and that one lets it in only when it can tell who comes.
+#[test]
+fn a_proxy_without_a_lan_address_never_skips_the_strict_node_of_its_upstream() {
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    with_hub(async |s, agent| {
+        proxy_node(&agent, Some("10.44.0.11")).await;
+        enrolled(&agent, "backend", Some("10.44.0.12")).await;
+        let lan = async |name: &str, last: u8| {
+            let address = Some([192, 168, 6, last].into());
+            db::node_settings::set_lan_ip(name, address).await.unwrap();
+        };
+        lan("backend", 40).await;
+        node_process("backend", "panel", "192.168.6.40:3000:80").await;
+        make_strict(&s, &agent, "backend").await;
+        refresh(&s).await;
+        let deny = rule("backend", "deny", "3000", "any").await;
+        let upstream = "http://192.168.6.40:3000";
+        refused(
+            &proxy(&s, "denied.orbit", "edge", upstream).await,
+            "node edge has no address",
+        );
+        db::firewall::delete(deny).await.unwrap();
+        refused(
+            &proxy(&s, "nameless.orbit", "edge", upstream).await,
+            "node edge has no address",
+        );
+        assert_eq!(caddy_orders(&agent), 0);
+        // With an address on that LAN the backend can admit it.
+        lan("edge", 30).await;
+        succeeded(&proxy(&s, "known.orbit", "edge", upstream).await);
+    });
+}
+
+/// The private DNS answers a Cluster's Router its own address for `shop-alt.prod`, but its Caddy dials the member that serves the
+/// name, on that member's own HTTPS port. The member's firewall counts, not the Router's.
+#[test]
+fn a_production_name_on_its_router_waits_for_the_strict_member_behind_it() {
+    use orbit_hub_core::vpn_zone::ClusterAnswer;
+
+    with_hub(async |s, agent| {
+        let now = Utc::now();
+        proxy_node(&agent, Some("10.44.0.11")).await;
+        enrolled(&agent, "shops", Some("10.44.0.12")).await;
+        db::set_role("shops", "app-prod", "active", now)
+            .await
+            .unwrap();
+        let settings = orbit_proto::RoleSettings {
+            caddy_https_port: Some(8443),
+            ..Default::default()
+        };
+        db::node_settings::set_settings("shops", &settings)
+            .await
+            .unwrap();
+        let fields = db::clusters::Fields {
+            name: "production".into(),
+            tld: None,
+        };
+        let cluster = db::clusters::insert(&fields, now).await.unwrap();
+        for (node, last) in [("edge", 30), ("shops", 40)] {
+            db::node_settings::set_lan_ip(node, Some([192, 168, 6, last].into()))
+                .await
+                .unwrap();
+            db::clusters::add_member(cluster, node, now).await.unwrap();
+        }
+        let active = db::clusters::State::Active;
+        db::clusters::set_router(cluster, Some("edge"), Some("active"), None, active, now)
+            .await
+            .unwrap();
+        let served = db::routes::NewRoute {
+            domain: "shop-alt.prod".into(),
+            node: "shops".into(),
+            publication: "private".into(),
+            upstream: Some("http://127.0.0.1:9000".into()),
+            instance_id: None,
+            web_root: None,
+        };
+        let served = rdb::insert(&served, now).await.unwrap().unwrap();
+        rdb::set_status(served, "active", now).await.unwrap();
+        private_names().await;
+        let router = ClusterAnswer {
+            cluster_id: cluster,
+            tld: None,
+            names: vec!["shop-alt.prod".into()],
+            router_address: [10, 44, 0, 11].into(),
+        };
+        db::vpn::set_cluster_answer(&router, now).await.unwrap();
+        make_strict(&s, &agent, "shops").await;
+
+        let shop = "https://shop-alt.prod";
+        let create = async |domain: &str, upstream: &str| {
+            let body = json!({"domain": domain, "node": "edge", "publication": "public",
+                "upstream": upstream});
+            change(&s, Method::POST, "/api/v1/routes", body).await
+        };
+        let done = create("live.example.test", "http://203.0.113.20:8080").await;
+        succeeded(&done);
+        let live = done["result"]["route"]["id"].as_i64().unwrap();
+        let uri = format!("/api/v1/routes/{live}");
+        let switch = async || {
+            let body = json!({"upstream": shop});
+            change(&s, Method::PATCH, &uri, body).await
+        };
+        let before = caddy_orders(&agent);
+        let kept = async || {
+            assert_eq!(caddy_orders(&agent), before);
+            let route = rdb::get(live).await.unwrap().unwrap();
+            assert_eq!(route.upstream.as_deref(), Some("http://203.0.113.20:8080"));
+        };
+
+        // The member is away and has said nothing to this Hub.
+        s.presence.forget("shops");
+        refused(&create("away.example.test", shop).await, "node.offline");
+        refused(&switch().await, "node.offline");
+        kept().await;
+        crate::presence::test_come_online(&s, "shops", now)
+            .await
+            .unwrap();
+
+        // Its own port counts, not the one in the name's URL.
+        let deny = rule("shops", "deny", "8443", "192.168.6.30").await;
+        refused(
+            &create("denied.example.test", shop).await,
+            "denies 8443/tcp",
+        );
+        refused(&switch().await, "denies 8443/tcp");
+        kept().await;
+        // What the Router serves itself is a local dial, over HTTP under the same name too.
+        succeeded(&proxy(&s, "own.orbit", "edge", "https://10.44.0.11").await);
+        succeeded(&proxy(&s, "plain.orbit", "edge", "http://shop-alt.prod").await);
+        // The part of the Hub under test has no Cluster changes, which end this once the Router followed the two private Routes.
+        db::clusters::router_settled(cluster, "edge").await.unwrap();
+        db::firewall::delete(deny).await.unwrap();
+
+        // A cleared LAN address that the Router did not take yet: its Caddy still dials over the LAN, whatever its record says.
+        let lan = |last: Option<u8>| last.map(|last| [192, 168, 6, last].into());
+        db::node_settings::set_lan_ip("edge", lan(None))
+            .await
+            .unwrap();
+        let former = Some("192.168.6.30");
+        db::clusters::record_router_lan_change(cluster, "edge", former, None, now)
+            .await
+            .unwrap();
+        let why = "changing the address of node edge";
+        refused(&create("changing.example.test", shop).await, why);
+        refused(&switch().await, why);
+        assert_eq!(caddy_orders(&agent), before + 2);
+        let route = rdb::get(live).await.unwrap().unwrap();
+        assert_eq!(route.upstream.as_deref(), Some("http://203.0.113.20:8080"));
+        db::node_settings::set_lan_ip("edge", lan(Some(30)))
+            .await
+            .unwrap();
+        db::clusters::finish_router_lan_change(cluster)
+            .await
+            .unwrap();
+
+        rule("shops", "deny", "443", "192.168.6.30").await;
+        succeeded(&switch().await);
+        succeeded(&create("shop.example.test", shop).await);
+        assert!(exposed(&agent, "shops").contains(&"web-8443-tcp-lan".to_owned()));
+        assert_eq!(db::held_paths::list().await.unwrap(), []);
+    });
+}
+
+/// A new cache token changes the public site, so its Route needs its way as for any other change.
+#[test]
+fn a_token_rotation_waits_for_the_firewall_and_keeps_the_token() {
+    with_hub(async |s, agent| {
+        enrolled(&agent, "edge", Some("10.44.0.11")).await;
+        db::set_role("edge", "ingress", "active", Utc::now())
+            .await
+            .unwrap();
+        enrolled(&agent, "services", Some("10.44.0.10")).await;
+        node_process("services", "panel", "10.44.0.10:3000:80").await;
+        make_strict(&s, &agent, "services").await;
+        make_strict(&s, &agent, "edge").await;
+        let body = json!({"domain": "shop.example.test", "node": "edge", "publication": "public",
+            "upstream": "http://10.44.0.10:3000", "edge_cache": true});
+        let done = change(&s, Method::POST, "/api/v1/routes", body).await;
+        succeeded(&done);
+        let id = done["result"]["route"]["id"].as_i64().unwrap();
+        let uri = format!("/api/v1/routes/{id}/cache/token");
+        let token = async || {
+            let (status, res) = call(&s, Method::GET, &uri, None).await;
+            assert_eq!(status, StatusCode::OK);
+            res["data"]["token"].as_str().unwrap().to_owned()
+        };
+        let rotate = async || {
+            let (status, res) = call(&s, Method::POST, &format!("{uri}/rotate"), None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            finished(&s, res["data"]["id"].as_str().unwrap()).await
+        };
+        let original = token().await;
+        let before = caddy_orders(&agent);
+        for (node, port, why) in [
+            ("services", "3000", "denies 3000/tcp"),
+            ("edge", "443", "denies 443/"),
+        ] {
+            let deny = rule(node, "deny", port, "any").await;
+            refused(&rotate().await, why);
+            assert_eq!(caddy_orders(&agent), before);
+            assert!(token().await == original);
+            db::firewall::delete(deny).await.unwrap();
+        }
+        succeeded(&rotate().await);
+        assert_eq!(caddy_orders(&agent), before + 1);
+        assert!(token().await != original);
+    });
+}
+
+/// An operator closes HTTP/3 alone on `node`.
+async fn deny_http3(node: &str) -> i64 {
+    let deny = rule(node, "deny", "443", "any").await;
+    db::sql("UPDATE firewall_rules SET protocol = 'udp' WHERE id = ?1")
+        .unwrap()
+        .bind(deny)
+        .statement()
+        .await
+        .unwrap();
+    deny
+}
+
+/// A public Route switches to another Instance only while its strict node lets everyone in. Refused, the previous target serves on
+/// and neither Instance changes.
+#[test]
+fn a_target_switch_waits_for_the_web_ports_and_keeps_the_target() {
+    with_hub(async |s, agent| {
+        let (first, id) = dev_instance_with_route(&agent).await;
+        let project = idb::get(first).await.unwrap().unwrap().project_id;
+        let failed = idb::status::FAILED;
+        idb::set_status(first, failed, Utc::now()).await.unwrap();
+        let second = second_dev_instance(project, "replacement", "10.253.0.21").await;
+        let public = json!({"domain": "shop.example.test", "publication": "public"});
+        let uri = format!("/api/v1/routes/{id}");
+        succeeded(&change(&s, Method::PATCH, &uri, public).await);
+        let address = "10.44.0.11".parse().unwrap();
+        db::vpn::set_wireguard_ip("prod", Some(address))
+            .await
+            .unwrap();
+        db::set_nats_key("prod", "synthetic-prod").await.unwrap();
+        let seal = agent.seal_key("prod");
+        db::record_seal_key("prod", &seal).await.unwrap();
+        crate::presence::test_seen("prod", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        make_strict(&s, &agent, "prod").await;
+
+        let uri = format!("{uri}/target");
+        let switch = async || {
+            let body = json!({"instance_id": second});
+            change(&s, Method::PUT, &uri, body).await
+        };
+        let sent = |since: usize| {
+            let runs = agent.runs().split_off(since).into_iter();
+            let kinds = runs.map(|r| r.kind).filter(|k| !k.starts_with("firewall."));
+            kinds.collect::<Vec<_>>()
+        };
+        let deny = deny_http3("prod").await;
+        let since = agent.runs().len();
+        refused(&switch().await, "denies 443/udp");
+        assert_eq!(sent(since), [""; 0]);
+        let route = rdb::get(id).await.unwrap().unwrap();
+        assert_eq!(route.instance_id, Some(first));
+        assert_eq!(idb::get(second).await.unwrap().unwrap().domain, None);
+        assert_eq!(db::held_paths::list().await.unwrap(), []);
+
+        db::firewall::delete(deny).await.unwrap();
+        succeeded(&switch().await);
+        assert_eq!(sent(since)[0], action::ROUTE_CADDY_CONVERGE);
+        let route = rdb::get(id).await.unwrap().unwrap();
+        assert_eq!(route.instance_id, Some(second));
+    });
+}
+
+/// Every Route that one send makes live is admitted before the first of them goes out.
+#[test]
+fn one_refused_route_holds_back_the_whole_set() {
+    with_hub(async |s, agent| {
+        proxy_node(&agent, Some("10.44.0.11")).await;
+        enrolled(&agent, "services", Some("10.44.0.10")).await;
+        node_process("services", "panel", "10.44.0.10:3000:80").await;
+        make_strict(&s, &agent, "services").await;
+        let mut pending = Vec::new();
+        for (domain, port) in [("open.orbit", 3000), ("closed.orbit", 9000)] {
+            let new = rdb::NewRoute {
+                domain: domain.into(),
+                publication: "private".into(),
+                node: "edge".into(),
+                instance_id: None,
+                web_root: None,
+                upstream: Some(format!("http://10.44.0.10:{port}")),
+            };
+            let id = rdb::insert(&new, Utc::now()).await.unwrap().unwrap();
+            pending.push(rdb::get(id).await.unwrap().unwrap());
+        }
+        let publish = async || {
+            let op = crate::operations::record("edge", "proof.publish", json!({})).await;
+            let (op, routes) = (op.unwrap(), pending.clone());
+            let id = op.id.to_string();
+            crate::operations::run(&s, op, |s| async move {
+                crate::api::routes::publish_step(&s, "edge", &routes, "publish").await
+            });
+            finished(&s, &id).await
+        };
+        refused(&publish().await, "nothing opens 9000/tcp");
+        assert_eq!(caddy_orders(&agent), 0);
+        rule("services", "allow", "9000", "10.44.0.11").await;
+        succeeded(&publish().await);
+        assert_eq!(caddy_orders(&agent), 1);
+        let last = agent.runs().pop().unwrap();
+        assert_eq!(last.params["sites"].as_array().unwrap().len(), 2);
+    });
+}
+
+const PANEL: &str = "http://10.44.0.10:3000";
+const SEARCH: &str = "http://10.44.0.10:7700";
+
+/// `live.orbit` on `edge` proxies to [`PANEL`] on the strict node `services`, which publishes [`SEARCH`] too. Answers the Route.
+async fn live_proxy(s: &crate::api::tests::TestState, agent: &Agent) -> i64 {
+    proxy_node(agent, Some("10.44.0.11")).await;
+    enrolled(agent, "services", Some("10.44.0.10")).await;
+    node_process("services", "panel", "10.44.0.10:3000:80").await;
+    node_process("services", "search", "10.44.0.10:7700:80").await;
+    make_strict(s, agent, "services").await;
+    succeeded(&proxy(s, "live.orbit", "edge", PANEL).await);
+    rdb::by_domain("live.orbit").await.unwrap().unwrap().id
+}
+
+/// The site of [`live_proxy`] is as it was: its record, its way, and no other.
+async fn untouched(s: &crate::api::tests::TestState, agent: &Agent, id: i64) {
+    let route = rdb::get(id).await.unwrap().unwrap();
+    assert_eq!(
+        (route.upstream.as_deref(), &*route.status),
+        (Some(PANEL), "active")
+    );
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    orbit_hub_core::firewall::exposures::refresh(s).await;
+    let open = ["process-3000-tcp-wireguard-docker"];
+    assert_eq!(exposed(agent, "services"), open);
+}
+
+/// Waits until a Route change holds its new way.
+async fn wait_for_path() {
+    for _ in 0..1000 {
+        if !db::held_paths::list().await.unwrap().is_empty() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("the change asked for no path");
+}
+
+/// A cancel while the strict node has yet to confirm: Caddy gets nothing, and the way it waited for closes.
+#[test]
+fn a_cancelled_wait_leaves_the_site_and_its_way() {
+    use crate::locks::{Key, ResourceKind};
+
+    with_hub(async |s, agent| {
+        let id = live_proxy(&s, &agent).await;
+        let before = caddy_orders(&agent);
+        let key = Key::new(ResourceKind::FirewallSend, "services");
+        let busy = s.locks.claim([key], None).await.unwrap();
+        let uri = format!("/api/v1/routes/{id}");
+        let body = json!({"upstream": SEARCH});
+        let (status, res) = call(&s, Method::PATCH, &uri, Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let op = res["data"]["id"].as_str().unwrap();
+        wait_for_path().await;
+        assert!(s.operation_runs.request(op.parse().unwrap()));
+        let done = finished(&s, op).await;
+        assert_eq!(done["status"], "cancelled", "{done}");
+        drop(busy);
+        assert_eq!(caddy_orders(&agent), before);
+        untouched(&s, &agent, id).await;
+    });
+}
+
+/// A Hub restart ends the change of an upstream while it waits for the strict node, or after Caddy took it (`sent`). The new way
+/// closes with it, so Caddy has to dial the recorded one, which stayed open.
+fn restart_during_a_change(sent: bool) {
+    use crate::locks::{Key, ResourceKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    let id = laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&first).await;
+        let id = live_proxy(&s, &agent).await;
+        let lock = Key::new(ResourceKind::FirewallSend, "services");
+        let busy = if sent {
+            agent.hold_kind(action::ROUTE_CADDY_SWITCH);
+            None
+        } else {
+            Some(s.locks.claim([lock], None).await.unwrap())
+        };
+        let uri = format!("/api/v1/routes/{id}");
+        let body = json!({"upstream": SEARCH});
+        let (status, res) = call(&s, Method::PATCH, &uri, Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        if sent {
+            agent.wait_for_held_receipt().await;
+        } else {
+            wait_for_path().await;
+        }
+        std::mem::forget(busy);
+        id
+    }));
+    drop(first);
+    agent.hold(false);
+    let before = agent.runs().len();
+
+    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(second.scope(async || {
+        use orbit_hub_core::firewall::fake;
+
+        let s = state(&second).await;
+        for node in ["edge", "services"] {
+            let now = Utc::now();
+            crate::presence::test_seen(node, "0.1.0", now)
+                .await
+                .unwrap();
+        }
+        fake::announce_strict(&s, "services").await;
+        let unsettled = crate::api::routes::unsettled_nodes().await.unwrap();
+        assert_eq!(unsettled, BTreeSet::from(["edge".to_owned()]));
+        crate::operations::resume(&s, |_, op| panic!("unexpected durable job {}", op.kind))
+            .await
+            .unwrap();
+        crate::api::routes::restore_recorded(&s, unsettled).await;
+        let restored = "SELECT id FROM operations WHERE kind = 'route.caddy_converge'";
+        let restored: Option<String> = db::sql(restored).unwrap().scalar().await.unwrap();
+        succeeded(&finished(&s, &restored.unwrap()).await);
+        untouched(&s, &agent, id).await;
+        let runs = agent.runs().split_off(before);
+        let last = runs.iter().rfind(|r| r.kind.starts_with("route.")).unwrap();
+        assert_eq!(last.kind, action::ROUTE_CADDY_CONVERGE);
+        assert_eq!(last.params["sites"][0]["upstream"], PANEL);
+        assert_eq!(last.params["keep"], json!([]));
+    }));
+}
+
+#[test]
+fn a_restart_during_the_wait_leaves_the_site_and_its_way() {
+    restart_during_a_change(false);
+}
+
+#[test]
+fn a_restart_after_caddy_took_the_change_restores_the_site() {
+    restart_during_a_change(true);
+}
+
+/// The backend's node is about to get strict access, and its private address is only the host that it was enrolled with. The Caddy gets no
+/// site before that is over. When the node keeps legacy access, its operator's deny counts for the Route that waited.
+#[test]
+fn a_route_waits_for_the_switch_of_a_backend_known_by_its_host_alone() {
+    use orbit_hub_core::firewall::fake;
+
+    with_hub(async |s, agent| {
+        proxy_node(&agent, Some("10.44.0.11")).await;
+        enrolled(&agent, "services", Some("10.44.0.10")).await;
+        db::sql("UPDATE nodes SET host = '10.0.0.5', lan_ip = NULL WHERE name = 'services'")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        agent.keep_firewall("services", fake::Node::default());
+        crate::presence::test_come_online(&s, "services", Utc::now())
+            .await
+            .unwrap();
+        fake::make_switchable(&s, "services").await;
+        agent.firewall("services", |f| {
+            f.reverts = Some(("firewall.unconfirmed", "no answer"));
+        });
+        let publish = async |domain: &'static str| {
+            let before = caddy_orders(&agent);
+            let switch = fake::queue_strict(&s, "services").await;
+            let hub = s.clone();
+            let published = laravel::task::spawn(async move {
+                proxy(&hub, domain, "edge", "http://10.0.0.5:9000").await
+            });
+            fake::until_waiting(1).await;
+            assert_eq!(
+                caddy_orders(&agent),
+                before,
+                "no site before the switch is over"
+            );
+            let switched = switch.ends(&s).await;
+            assert_eq!(switched.status, db::Status::Failed, "{switched:?}");
+            published.await.unwrap()
+        };
+        succeeded(&publish("open.orbit").await);
+
+        rule("services", "deny", "9000", "10.44.0.11").await;
+        let before = caddy_orders(&agent);
+        refused(
+            &publish("denied.orbit").await,
+            "denies 9000/tcp to 10.44.0.11",
+        );
+        assert_eq!(caddy_orders(&agent), before);
+        let route = rdb::by_domain("denied.orbit").await.unwrap().unwrap();
+        assert_eq!(route.status, "failed");
+    });
+}

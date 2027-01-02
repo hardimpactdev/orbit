@@ -27,6 +27,7 @@ use gpui_kit::{
 use crate::a11y::ConnA11yExt as _;
 use crate::app::ConnMacApp;
 use crate::panels::chrome::FloatingSurfaceExt as _;
+use crate::sidebar::thread_list::LIST_INSET_PX;
 use crate::sidebar::{hub_icon_to_orbit, project_icon_color, render_icon_face};
 use crate::theme::{hsla, hsla_alpha};
 
@@ -290,8 +291,6 @@ fn color_name(color: ProjectIconColor) -> String {
 }
 
 const TILE_PX: f32 = 26.0;
-/// The popover's inset from the sidebar's edges.
-const SIDEBAR_INSET_PX: f32 = 8.0;
 
 /// Renders the popover for `editor`, spanning the sidebar under its search row, so it stays
 /// inside the window at any sidebar width.
@@ -551,9 +550,8 @@ pub(crate) fn render_project_icon_editor(
         .a11y_group("sidebar.project-icon", format!("Edit icon for {label}"))
         .absolute()
         .top_full()
-        .left(px(SIDEBAR_INSET_PX))
-        .right(px(SIDEBAR_INSET_PX))
-        .mt(px(-4.0))
+        .left(px(LIST_INSET_PX))
+        .right(px(LIST_INSET_PX))
         .rounded(px(10.0))
         .bg(hsla(tokens.popover))
         .border_1()
@@ -568,6 +566,10 @@ pub(crate) fn render_project_icon_editor(
         .text_color(fg)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .floating_surface()
+        .dismissed_by_press_on_sheet({
+            let app = cx.entity();
+            move |_, cx| app.update(cx, |app, cx| app.close_project_icon_editor(cx))
+        })
         .child(preview)
         .child(tabs)
         .child(grid)

@@ -21,7 +21,7 @@ use super::super::composer_state::{
 use super::super::icons;
 use super::{Composer, ComposerEvent};
 use crate::a11y::ConnA11yExt as _;
-use crate::panels::chrome::ConnTooltipExt as _;
+use crate::panels::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
 
 /// Refs requested per `vcs.listRefs` page.
 const REF_PAGE_SIZE: i64 = 100;
@@ -480,6 +480,12 @@ impl Composer {
         };
 
         let mut menu = super::footer::popover_surface("composer-workspace-menu", tokens)
+            .dismissed_by_press_on_sheet({
+                let composer = cx.entity();
+                move |window, cx| {
+                    composer.update(cx, |composer, cx| composer.close_branch_popups(window, cx));
+                }
+            })
             .min_w(px(220.0))
             .max_w(px(336.0))
             .flex()

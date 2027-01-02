@@ -26,7 +26,7 @@ pub const PR_EVENTS: &[&str] = &[
     "pull_request_review_thread",
     "issue_comment",
 ];
-/// Every event Orbit handles: deployments, releases, the merge queue and pull request feedback. The App manifest
+/// Every event Orbit handles: deployments, releases, the merge queue, pull request feedback and the visibility of repositories. The App manifest
 /// subscribes to exactly this list, and the readiness view requires all of it.
 pub const APP_EVENTS: &[&str] = &[
     "push",
@@ -40,6 +40,7 @@ pub const APP_EVENTS: &[&str] = &[
     "pull_request_review_comment",
     "pull_request_review_thread",
     "issue_comment",
+    "repository",
 ];
 
 /// Events GitHub has yet to confirm for this worker.

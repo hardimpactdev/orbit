@@ -9,10 +9,25 @@ use serde_json::json;
 use crate::app::ConnMacApp;
 
 use super::{
-    ThreadSeedSpec, center_by_label, click_row, drag_row, focus_sidebar_row, kitchen_sink_shell,
-    kitchen_sink_thread, labelled, make_thread_shell, mount_app, mount_kitchen_sink, open_thread,
-    press, release, render_twice, row_center, search_for, sidebar_rows, two_project_shell,
+    ThreadSeedSpec, center_by_label, click_row, drag_row, focus_sidebar_row, has_label,
+    kitchen_sink_shell, kitchen_sink_thread, labelled, make_thread_shell, mount_app,
+    mount_kitchen_sink, open_thread, press, release, render_twice, row_center, search_for,
+    sidebar_rows, two_project_shell,
 };
+
+/// Whether the last frame painted a row's shape at `bounds` in `fill`.
+fn row_shape(
+    window: &gpui_kit::Window,
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    fill: gpui_kit::Hsla,
+) -> bool {
+    let scale = window.scale_factor();
+    window.painted_quads().into_iter().any(|quad| {
+        quad.bounds == bounds.scale(scale)
+            && quad.background == fill.into()
+            && quad.corner_radii == gpui_kit::Corners::all(px(10.0)).scale(scale)
+    })
+}
 
 #[gpui_kit::test]
 fn search_and_pinned_divider_match_the_sidebar_spacing(cx: &mut TestAppContext) {
@@ -22,50 +37,148 @@ fn search_and_pinned_divider_match_the_sidebar_spacing(cx: &mut TestAppContext) 
     let (window, app) = mount_app(cx);
     let mut shell = agent_sidebar_shell();
     shell.projects = two_project_shell().projects;
-    shell
-        .threads
-        .retain(|t| matches!(t.id.as_str(), "cache" | "schema" | "active-cache"));
-    shell
-        .threads
-        .iter_mut()
-        .find(|t| t.id == "active-cache")
-        .unwrap()
-        .project_id = "proj-other".into();
+    shell.threads.retain(|t| {
+        matches!(
+            t.id.as_str(),
+            "ios-cache" | "cache" | "schema" | "review" | "grandchild" | "active-cache" | "idle"
+        )
+    });
+    for t in &mut shell.threads {
+        if matches!(t.id.as_str(), "active-cache" | "idle") {
+            t.project_id = "proj-other".into();
+        }
+    }
     cx.update(|cx| app.update(cx, |app, cx| app.set_shell(shell, cx)));
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        let search = window.find("sidebar-search").bounds();
-        let first = window
-            .find_by_label("Build Conn Server thread cache")
-            .bounds();
-        assert_eq!(first.top() - search.bottom(), px(16.0));
+    for width in [conn_state::SIDEBAR_MIN_WIDTH, conn_state::SIDEBAR_MAX_WIDTH] {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.select_thread("schema", cx);
+                app.set_sidebar_width_for_test(width, cx);
+            })
+        });
+        render_twice(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            let tokens = app.read(cx).tokens_for_test().clone();
+            let by_label =
+                |window: &gpui_kit::Window, label: &str| window.find_by_label(label).bounds();
+            let search = window.find("sidebar-search").bounds();
+            let tools = window.find("sidebar-tools").bounds();
+            let new_thread = window.find("sidebar-new-thread").bounds();
+            let list = window.find("sidebar-thread-scroll").bounds();
 
-        let last_pinned = window
-            .find_by_label("Write the cache schema migration")
-            .bounds();
-        let first_active = window
-            .find_by_label("GPUI offline cache production pass")
-            .bounds();
-        let scale = window.scale_factor();
-        let color = crate::theme::hsla_alpha(app.read(cx).tokens_for_test().sidebar_border, 0.20);
-        let line_size = size(first.size.width - px(20.0), px(1.0)).scale(scale);
-        let line = window
-            .painted_quads()
-            .into_iter()
-            .find(|q| q.bounds.size == line_size && q.background == color.into())
-            .expect("a solid 1px divider at 20% alpha")
-            .bounds;
-        assert_eq!(line.left(), (first.left() + px(10.0)).scale(scale));
-        assert_eq!(
-            line.top() - last_pinned.bottom().scale(scale),
-            px(16.0).scale(scale)
-        );
-        assert_eq!(
-            first_active.top().scale(scale) - line.bottom(),
-            px(16.0).scale(scale)
-        );
-    })
-    .expect("the window is open");
+            // The bar: 28px containers, 4px from the painted card's edges and from each other.
+            let scale = window.scale_factor();
+            let card = window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| {
+                    quad.background
+                        == crate::theme::hsla(conn_ui::chrome::card_fill(&tokens)).into()
+                        && quad.corner_radii == gpui_kit::Corners::all(px(14.0)).scale(scale)
+                })
+                .map(|quad| quad.bounds)
+                .min_by(|a, b| a.left().partial_cmp(&b.left()).expect("a position"))
+                .expect("the list's card is painted");
+            let inset = px(4.0).scale(scale);
+            assert_eq!(card.right(), px(width).scale(scale), "the list's own card");
+            assert_eq!(search.left().scale(scale) - card.left(), inset);
+            assert_eq!(search.top().scale(scale) - card.top(), inset);
+            assert_eq!(card.right() - tools.right().scale(scale), inset);
+            assert_eq!(card.bottom() - list.bottom().scale(scale), inset);
+            assert_eq!(tools.left() - search.right(), px(4.0));
+            assert_eq!(
+                (search.size.height, tools.size.height),
+                (px(28.0), px(28.0))
+            );
+            assert_eq!(new_thread.size, size(px(24.0), px(24.0)));
+            assert_eq!(new_thread.center().y, tools.center().y);
+            assert_eq!(list.top() - search.bottom(), px(4.0));
+
+            // Every row is 36px and as wide as the containers.
+            let first = by_label(window, "Build Conn Server thread cache");
+            let child = by_label(window, "Write the cache schema migration");
+            let last_child = by_label(window, "Review cache invalidation");
+            let last_pinned = by_label(window, "iOS offline cache, foreground sync");
+            let first_active = by_label(window, "GPUI offline cache production pass");
+            let unpinned = by_label(window, "Idle thread");
+            for row in [
+                first,
+                child,
+                last_child,
+                last_pinned,
+                first_active,
+                unpinned,
+            ] {
+                assert_eq!(row.size.height, px(36.0));
+                assert_eq!((row.left(), row.right()), (search.left(), tools.right()));
+                assert_eq!(row.left().scale(scale) - card.left(), inset);
+                assert_eq!(card.right() - row.right().scale(scale), inset);
+            }
+            assert_eq!(first.top() - search.bottom(), px(16.0));
+            assert_eq!(child.top() - first.bottom(), px(2.0));
+            assert_eq!(last_child.top() - child.bottom(), px(2.0));
+            assert_eq!(last_pinned.top() - last_child.bottom(), px(6.0));
+            assert_eq!(unpinned.top() - first_active.bottom(), px(6.0));
+
+            // Marks under the search's icon, titles under its text, pins under New thread.
+            let (icon_center, text) = (search.left() + px(17.5), search.left() + px(31.0));
+            for id in ["cache", "ios-cache", "active-cache", "idle"] {
+                let mark = by_label(window, &format!("Thread mark: {id}"));
+                let title = by_label(window, &format!("Thread title: {id}"));
+                assert_eq!(mark.center().x, icon_center, "{id}");
+                assert_eq!(title.left(), text, "{id}");
+            }
+            for id in ["schema", "review"] {
+                let mark = by_label(window, &format!("Thread mark: {id}"));
+                assert_eq!(mark.left(), text, "{id} stands under its thread's title");
+            }
+            let pins = window.find_all_by_label("Unpin thread");
+            assert_eq!(pins.len(), 2, "only pinned rows have a pin");
+            for pin in pins {
+                assert_eq!(pin.bounds().center().x, new_thread.center().x);
+            }
+
+            // The selected agent and the hovered thread have the row's shape.
+            window.pointer_move(unpinned.center(), None, cx);
+            window.render_frame(cx);
+            assert_eq!(
+                by_label(window, "Idle thread"),
+                unpinned,
+                "hover moves nothing"
+            );
+            assert!(row_shape(
+                window,
+                child,
+                conn_ui::chrome::selected_fill(&tokens)
+            ));
+            assert!(row_shape(
+                window,
+                unpinned,
+                conn_ui::chrome::hover_fill(&tokens)
+            ));
+
+            let line_size = size(first.size.width - px(19.0), px(1.0)).scale(scale);
+            let line = window
+                .painted_quads()
+                .into_iter()
+                .find(|q| {
+                    q.bounds.size == line_size
+                        && q.background == conn_ui::chrome::bar_line(&tokens).into()
+                })
+                .expect("a solid 1px divider as wide as what is in the rows")
+                .bounds;
+            assert_eq!(line.left(), (first.left() + px(9.5)).scale(scale));
+            assert_eq!(
+                line.top() - last_pinned.bottom().scale(scale),
+                px(16.0).scale(scale)
+            );
+            assert_eq!(
+                first_active.top().scale(scale) - line.bottom(),
+                px(16.0).scale(scale)
+            );
+        })
+        .expect("the window is open");
+    }
 
     for (project, visible_row) in [
         ("proj-parity", "Write the cache schema migration"),
@@ -816,6 +929,535 @@ fn dragging_a_row_over_pinned_pins_it_and_over_another_active_row_reorders(
         ),
         "the drop reorders the active rows"
     );
+}
+
+/// The kitchen-sink shell with an Orbit task on its pinned thread and on two active ones, one of
+/// them at a gate.
+fn mount_task_owners(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnMacApp>) {
+    let (window, app) = mount_kitchen_sink(cx);
+    let mut shell = kitchen_sink_shell();
+    for thread in &mut shell.threads {
+        let task = match thread.id.as_str() {
+            "thread-pinned" => conn_contract::ThreadOrbitTask {
+                pull_request_number: Some(42),
+                ..crate::fixture::orbit_task("reviewing")
+            },
+            "thread-working-bg" => crate::fixture::orbit_task("implementing"),
+            "thread-failed" => conn_contract::ThreadOrbitTask {
+                gate: Some("merge".to_owned()),
+                ..crate::fixture::orbit_task("reviewing")
+            },
+            _ => continue,
+        };
+        thread.orbit_tasks = Some(vec![task]);
+    }
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.allow_gestures_offline_for_test();
+            app.set_shell(shell, cx);
+        });
+    });
+    render_twice(cx, window);
+    (window, app)
+}
+
+#[gpui_kit::test]
+fn threads_that_own_orbit_tasks_stand_between_pinned_and_active_without_a_pill(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestQueryExt as _;
+    let (window, app) = mount_task_owners(cx);
+    let order = cx.read(|cx| app.read(cx).traversal_ids_for_test());
+    let at = |id: &str| order.iter().position(|key| key == id);
+    assert_eq!(at("thread-pinned"), Some(0), "order: {order:?}");
+    assert!(
+        at("thread-working-bg") < Some(3) && at("thread-failed") < Some(3),
+        "the task owners follow the pinned thread (order: {order:?})"
+    );
+    assert!(at("thread-selected") >= Some(3) && at("thread-waiting") >= Some(3));
+    let drawn: Vec<String> = sidebar_rows(cx, &app)
+        .into_iter()
+        .filter(|row| row.starts_with("thread-"))
+        .collect();
+    assert_eq!(drawn, order, "the walk follows what is drawn");
+
+    for label in [
+        // The quiet pinned thread shows its task.
+        "Working: Pinned active thread",
+        // The others keep their own badges, one with a task at a gate.
+        "Working: Unselected background working thread",
+        "Failed: Failed thread card",
+    ] {
+        assert!(labelled(cx, window, label), "missing {label}");
+    }
+    assert!(!labelled(cx, window, "Question: Failed thread card"));
+    for label in [
+        "Orbit task: Reviewing · PR #42",
+        "Orbit task: Implementing",
+        "Orbit task needs you: Gate",
+    ] {
+        assert!(!labelled(cx, window, label), "a pill: {label}");
+    }
+    cx.update_window(window, |_, window, _| {
+        let heading = window.find("sidebar-tasks-heading").bounds();
+        let row = |label: &str| window.find_by_label(label).bounds();
+        assert!(row("Pinned active thread").bottom() <= heading.top());
+        assert!(heading.bottom() <= row("Failed thread card").top());
+        assert!(window.find_all("pinned-divider").is_empty());
+        let line = window.find("tasks-divider").bounds();
+        assert!(row("Unselected background working thread").bottom() <= line.top());
+        assert!(line.bottom() <= row("Thread awaiting approval").top());
+    })
+    .expect("the window is open");
+
+    // The last task goes: so does the section.
+    cx.update(|cx| app.update(cx, |app, cx| app.set_shell(kitchen_sink_shell(), cx)));
+    render_twice(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.find_all("sidebar-tasks-heading").is_empty());
+        assert!(window.find_all("tasks-divider").is_empty());
+        assert!(window.find("pinned-divider").visible());
+    })
+    .expect("the window is open");
+}
+
+/// A quiet thread's Orbit task shows on the top-right corner of the row's icon and nowhere else:
+/// the title runs as far as on a row without a task. A goal keeps its place, and a settled row
+/// draws no badge.
+#[gpui_kit::test]
+fn a_quiet_task_owner_shows_its_task_on_the_icon_and_nothing_at_the_rows_end(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestQueryExt as _;
+    let (window, app) = mount_kitchen_sink(cx);
+    let mut shell = kitchen_sink_shell();
+    let project = shell.projects[0].id.clone();
+    let task = |stage: &str| crate::fixture::orbit_task(stage);
+    let owners = [
+        ("own-none", "No task", None),
+        (
+            "own-gate",
+            "At a gate",
+            Some(conn_contract::ThreadOrbitTask {
+                gate: Some("merge".to_owned()),
+                ..task("reviewing")
+            }),
+        ),
+        (
+            "own-attention",
+            "Needs attention",
+            Some(conn_contract::ThreadOrbitTask {
+                needs_attention: true,
+                ..task("parked")
+            }),
+        ),
+        ("own-failed", "Task failed", Some(task("failed"))),
+        ("own-running", "Task running", Some(task("running"))),
+        (
+            "own-implementing",
+            "Task implementing",
+            Some(task("implementing")),
+        ),
+        ("own-queued", "Task queued", Some(task("queued"))),
+        ("own-merged", "Task merged", Some(task("merged"))),
+        ("own-goal", "Goal and task", Some(task("implementing"))),
+        ("own-settled", "Settled owner", Some(task("implementing"))),
+    ];
+    shell.threads = owners
+        .iter()
+        .map(|(id, title, task)| {
+            let mut thread = make_thread_shell(ThreadSeedSpec {
+                id,
+                project_id: &project,
+                title,
+                status: "completed",
+                activity_run_status: None,
+                pinned_at: None,
+                settled_at: (*id == "own-settled").then_some("2026-11-22T11:00:00.000Z"),
+                pending_kind: None,
+            });
+            thread.orbit_tasks = task.clone().map(|task| vec![task]);
+            if *id == "own-goal" {
+                thread.goal = Some(Some(
+                    serde_json::from_value(json!({"objective": "Ship it", "status": "paused"}))
+                        .expect("goal decodes"),
+                ));
+            }
+            thread
+        })
+        .collect();
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(shell, cx);
+            app.toggle_settled_shelf(cx);
+        });
+    });
+    render_twice(cx, window);
+
+    cx.update_window(window, |_, window, cx| {
+        let title_end = |window: &mut gpui_kit::Window, id: &str| {
+            window
+                .find_by_label(&format!("Thread title: {id}"))
+                .bounds()
+                .right()
+        };
+        let plain = title_end(window, "own-none");
+        for (id, title, badge) in [
+            ("own-gate", "At a gate", Some("Question")),
+            ("own-attention", "Needs attention", Some("Question")),
+            ("own-failed", "Task failed", Some("Failed")),
+            ("own-running", "Task running", Some("Working")),
+            ("own-implementing", "Task implementing", Some("Working")),
+            ("own-queued", "Task queued", Some("Waiting")),
+            ("own-merged", "Task merged", None),
+            ("own-goal", "Goal and task", Some("Goal paused")),
+        ] {
+            for label in ["Question", "Failed", "Working", "Waiting", "Goal paused"] {
+                assert_eq!(
+                    has_label(window, cx, &format!("{label}: {title}")),
+                    badge == Some(label),
+                    "{title}: {label}"
+                );
+            }
+            assert_eq!(title_end(window, id), plain, "{title}: its title is cut");
+            if let Some(badge) = badge {
+                let mark = window
+                    .find_by_label(&format!("Thread mark: {id}"))
+                    .bounds()
+                    .center();
+                let badge = window
+                    .find_by_label(&format!("{badge}: {title}"))
+                    .bounds()
+                    .center();
+                assert!(
+                    badge.x > mark.x && badge.y < mark.y,
+                    "{title}: the badge is at the icon's top right"
+                );
+            }
+        }
+    })
+    .expect("the window is open");
+
+    reveal_row(cx, window, &app, "own-settled");
+    assert!(labelled(cx, window, "Thread mark: own-settled"));
+    assert!(!labelled(cx, window, "Working: Settled owner"));
+}
+
+#[gpui_kit::test]
+fn dragging_a_task_thread_orders_it_among_tasks_and_pins_it(cx: &mut TestAppContext) {
+    use conn_state::sidebar_drag::{DropPlan, Section};
+    let (window, app) = mount_task_owners(cx);
+    let order = cx.read(|cx| app.read(cx).traversal_ids_for_test());
+    let first = if order[1] == "thread-failed" {
+        "Failed thread card"
+    } else {
+        "Unselected background working thread"
+    };
+
+    // Held over the active rows, it stays in Tasks: it goes to the end of them.
+    let from = row_center(cx, window, first);
+    let over_active = row_center(cx, window, "Thread awaiting approval");
+    drag_row(cx, window, from, over_active);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.find("sidebar-drag-boundary-Tasks").visible());
+        assert!(window.find("sidebar-drag-boundary-Active").visible());
+    })
+    .expect("both sections have their labels while a row is held");
+    release(cx, window, over_active);
+    let Some(DropPlan::MoveActive {
+        order: dropped,
+        unpin: false,
+        unsettle: false,
+        ..
+    }) = cx.read(|cx| app.read(cx).last_drop_for_test())
+    else {
+        panic!("the drop reorders the task owners");
+    };
+    assert_eq!(
+        dropped,
+        [order[2].clone(), order[1].clone()],
+        "only the task owners are ordered"
+    );
+
+    let from = row_center(cx, window, first);
+    let pinned = row_center(cx, window, "Pinned active thread");
+    drag_row(cx, window, from, pinned);
+    assert_eq!(
+        cx.read(|cx| app.read(cx).held_row_for_test())
+            .and_then(|(_, target)| target),
+        Some(Section::Pinned)
+    );
+    release(cx, window, pinned);
+    assert!(matches!(
+        cx.read(|cx| app.read(cx).last_drop_for_test()),
+        Some(DropPlan::Pin { .. })
+    ));
+}
+
+/// With nothing pinned, the first task row's slot is in Tasks, and Pinned is above the heading.
+#[gpui_kit::test]
+fn with_nothing_pinned_a_task_reaches_the_first_slot_and_pins_above_the_heading(
+    cx: &mut TestAppContext,
+) {
+    use conn_state::sidebar_drag::{DropPlan, Section};
+    use gpui_kit::test::TestQueryExt as _;
+    let (window, app) = mount_task_owners(cx);
+    let mut shell = cx.read(|cx| app.read(cx).shell().clone());
+    shell.threads.retain(|thread| thread.id != "thread-pinned");
+    cx.update(|cx| app.update(cx, |app, cx| app.set_shell(shell, cx)));
+    render_twice(cx, window);
+    let order = cx.read(|cx| app.read(cx).traversal_ids_for_test());
+    let (first, second) = if order[0] == "thread-failed" {
+        ("Failed thread card", "Unselected background working thread")
+    } else {
+        ("Unselected background working thread", "Failed thread card")
+    };
+    let (heading, row) = cx
+        .update_window(window, |_, window, _| {
+            (
+                window.find("sidebar-tasks-heading").bounds(),
+                window.find_by_label(first).bounds(),
+            )
+        })
+        .expect("the window is open");
+    let from = row_center(cx, window, second);
+    let at = |y| Point { x: from.x, y };
+
+    let above = at(heading.top() - px(2.0));
+    drag_row(cx, window, from, above);
+    assert_eq!(
+        cx.read(|cx| app.read(cx).held_row_for_test())
+            .and_then(|(_, target)| target),
+        Some(Section::Pinned),
+        "above the heading it pins"
+    );
+    press(cx, window, "escape");
+    release(cx, window, above);
+    render_twice(cx, window);
+
+    // The row's top edge, then its centre, whose drop is let through.
+    for to in [at(row.top() + px(1.0)), at(row.center().y)] {
+        drag_row(cx, window, from, to);
+        assert_eq!(
+            cx.read(|cx| app.read(cx).held_row_for_test())
+                .and_then(|(_, target)| target),
+            Some(Section::Active),
+            "over the first task row it stays in Tasks"
+        );
+        if to.y == row.center().y {
+            release(cx, window, to);
+        } else {
+            press(cx, window, "escape");
+            release(cx, window, to);
+            render_twice(cx, window);
+        }
+    }
+    let Some(DropPlan::MoveActive { order: dropped, .. }) =
+        cx.read(|cx| app.read(cx).last_drop_for_test())
+    else {
+        panic!("the drop reorders the task owners");
+    };
+    assert_eq!(dropped, [order[1].clone(), order[0].clone()]);
+}
+
+/// Task rows of two environments in one list: each command goes to the server of its own thread.
+#[gpui_kit::test]
+fn a_task_drop_sends_each_command_to_its_threads_environment(cx: &mut TestAppContext) {
+    use super::composer::pump_until;
+    use super::queue_tray::spawn_dispatch_server;
+    use conn_client::{Credential, ServerConfig};
+
+    cx.executor().allow_parking();
+    let config = |http_base_url| ServerConfig {
+        http_base_url,
+        credential: Credential::Bearer("test-token".to_owned()),
+    };
+    let (primary_url, _primary_tags, primary) = spawn_dispatch_server();
+    let (linked_url, _linked_tags, linked) = spawn_dispatch_server();
+    let (window, app) = super::mount_app_with_server(
+        cx,
+        Some(crate::live::StartupServer {
+            config: config(primary_url),
+            label: Some("primary".to_owned()),
+            orbit_server_id: Some("primary".to_owned()),
+        }),
+    );
+    let shell_with = |id: &str, project: &str, title: &str| {
+        let mut shell = kitchen_sink_shell();
+        shell.projects[0].id = project.to_owned();
+        let mut thread = make_thread_shell(ThreadSeedSpec {
+            id,
+            project_id: project,
+            title,
+            status: "completed",
+            activity_run_status: None,
+            pinned_at: None,
+            settled_at: None,
+            pending_kind: None,
+        });
+        thread.orbit_tasks = Some(vec![crate::fixture::orbit_task("implementing")]);
+        ShellState::from_parts(shell.projects, vec![thread], Vec::new(), Some(100))
+    };
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(shell_with("task-home", "proj-home", "Home task"), cx);
+            app.connect_linked_for_test("mini", config(linked_url), cx);
+            app.add_linked_shell_for_test(
+                "mini",
+                "mini",
+                shell_with("task-mini", "proj-mini", "Mini task"),
+                cx,
+            );
+        })
+    });
+    assert!(pump_until(cx, |cx| {
+        cx.read(|cx| {
+            let app = app.read(cx);
+            app.primary_connected_for_test() && app.linked_connected_for_test("mini")
+        })
+    }));
+    render_twice(cx, window);
+    let sent = |cx: &mut TestAppContext, count: usize| {
+        let (mut home, mut mini) = (Vec::new(), Vec::new());
+        let named = |command: serde_json::Value| {
+            [&command["type"], &command["threadId"]].map(|v| v.as_str().unwrap_or("").to_owned())
+        };
+        let all = pump_until(cx, |_| {
+            home.extend(primary.try_iter().map(named));
+            mini.extend(linked.try_iter().map(named));
+            home.len() + mini.len() >= count
+        });
+        assert!(all, "sent home: {home:?}, to mini: {mini:?}");
+        (home, mini)
+    };
+    let command = |kind: &str, id: &str| [kind.to_owned(), id.to_owned()];
+
+    // Neither row has a key yet, so a reorder writes one for each.
+    let order = cx.read(|cx| app.read(cx).traversal_ids_for_test());
+    let title = |id: &str| {
+        if id == "task-home" {
+            "Home task"
+        } else {
+            "Mini task"
+        }
+    };
+    let from = row_center(cx, window, title(&order[0]));
+    let to = row_center(cx, window, title(&order[1]));
+    drag_row(cx, window, from, to);
+    release(cx, window, to);
+    let (home, mini) = sent(cx, 2);
+    assert_eq!(home, [command("thread.active.reorder", "task-home")]);
+    assert_eq!(mini, [command("thread.active.reorder", "task-mini")]);
+
+    // The servers never show the drop through, so its hold runs out; then the linked row pins.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(11));
+    cx.run_until_parked();
+    render_twice(cx, window);
+    let from = row_center(cx, window, "Mini task");
+    let heading = cx
+        .update_window(window, |_, window, _| {
+            window.find("sidebar-tasks-heading").bounds()
+        })
+        .expect("the window is open");
+    let above = Point {
+        x: from.x,
+        y: heading.top() - px(2.0),
+    };
+    drag_row(cx, window, from, above);
+    release(cx, window, above);
+    let (home, mini) = sent(cx, 1);
+    assert!(home.is_empty(), "the primary server got {home:?}");
+    assert_eq!(mini, [command("thread.pin", "task-mini")]);
+}
+
+/// In a long list, scrolled: the bar stays, a pin lands, and a click then opens the row under the
+/// pointer.
+#[gpui_kit::test]
+fn dragging_a_row_over_pinned_in_a_long_scrolled_list_keeps_the_row_targets(
+    cx: &mut TestAppContext,
+) {
+    use conn_state::sidebar_drag::{DropPlan, Section};
+    use gpui_kit::test::TestQueryExt as _;
+    let (window, app) = mount_app(cx);
+    let title = |n: usize| format!("Background thread number {n}");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(super::render_redraws::busy_shell(120), cx);
+            app.allow_gestures_offline_for_test();
+        })
+    });
+    render_twice(cx, window);
+    let bar = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, _| {
+            ["sidebar-search", "sidebar-tools"].map(|id| window.find(id).bounds())
+        })
+        .expect("the window is open")
+    };
+    let resting = bar(cx);
+    let first = row_center(cx, window, "Pinned active thread");
+    cx.update_window(window, |_, window, cx| {
+        let by = gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(-60.0)));
+        window.scroll("sidebar-thread-scroll", by, cx);
+        window.render_frame(cx);
+    })
+    .expect("the window is open");
+    let pinned = row_center(cx, window, "Pinned active thread");
+    assert_eq!(first.y - pinned.y, px(60.0), "the rows scroll");
+    assert_eq!(bar(cx), resting, "the bar stays");
+
+    // Back up, as the pinned row is partly under the bar now.
+    cx.update_window(window, |_, window, cx| {
+        let by = gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(40.0)));
+        window.scroll("sidebar-thread-scroll", by, cx);
+        window.render_frame(cx);
+    })
+    .expect("the window is open");
+    let pinned = row_center(cx, window, "Pinned active thread");
+    let shown: Vec<usize> = cx
+        .update_window(window, |_, window, _| {
+            let list = window.find("sidebar-thread-scroll").bounds();
+            (0..120)
+                .filter(|n| {
+                    window
+                        .try_find_by_label(&title(*n))
+                        .is_some_and(|row| list.contains(&row.bounds().center()))
+                })
+                .collect()
+        })
+        .expect("the window is open");
+    let (held, next) = (title(shown[2]), title(shown[5]));
+    let from = row_center(cx, window, &held);
+    // To just inside the list, clear of the edge where a held row scrolls it.
+    let to = Point {
+        x: pinned.x,
+        y: pinned.y + px(20.0),
+    };
+    drag_row(cx, window, from, to);
+    assert_eq!(
+        cx.read(|cx| app.read(cx).held_row_for_test())
+            .and_then(|(_, section)| section),
+        Some(Section::Pinned)
+    );
+    release(cx, window, to);
+    assert!(matches!(
+        cx.read(|cx| app.read(cx).last_drop_for_test()),
+        Some(DropPlan::Pin { .. })
+    ));
+    assert_eq!(bar(cx), resting, "a drag does not move the bar either");
+
+    click_row(cx, window, &next, MouseButton::Left);
+    assert_eq!(
+        open_thread(cx, &app),
+        Some(format!("thread-extra-{}", shown[5]))
+    );
+    press(cx, window, "cmd-shift-]");
+    let order = cx.read(|cx| app.read(cx).traversal_ids_for_test());
+    let at = order
+        .iter()
+        .position(|id| *id == format!("thread-extra-{}", shown[5]))
+        .expect("the row is listed");
+    assert_eq!(open_thread(cx, &app).as_ref(), order.get(at + 1));
 }
 
 #[gpui_kit::test]

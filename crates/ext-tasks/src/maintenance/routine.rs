@@ -1,4 +1,8 @@
 //! Admits one round per Project per UTC week and closes it from committed Tasks state.
+//!
+//! A round starts only from findings that the advisory feeds of now prove: the last observation succeeded, and the Metrics node
+//! still has the same copies that it was made with, all of them current. The last read of the source confirmed
+//! the observed commit, and no push left it behind since.
 
 use std::collections::BTreeMap;
 
@@ -9,7 +13,12 @@ use orbit_extension::{
 };
 use orbit_proto::dependencies::{Ecosystem, Package};
 
-use super::{observe::Advisory, settings, updates::Update};
+use super::{
+    advisories::{self, Revisions},
+    observe::Advisory,
+    settings,
+    updates::Update,
+};
 use crate::SLUG;
 
 const ROUTINE: &str = "project.routine";
@@ -25,8 +34,19 @@ pub(crate) async fn tick() -> HostResult<()> {
     let groups = laravel::resolve::<dyn TaskGroups>()
         .await
         .map_err(database_error)?;
+    // The findings of the last observation can be older than an outage, and the node can have gone since.
+    let feeds = match advisories::refresh().await {
+        Ok(feeds) => feeds,
+        Err(error) => {
+            tracing::warn!(
+                code = error.code,
+                "No maintenance starts without the advisory feeds"
+            );
+            return Ok(());
+        }
+    };
     for project in settings::maintained_projects().await? {
-        let run = admit(&*host, &*groups, project);
+        let run = admit(&*host, &*groups, project, &feeds);
         if let Err(error) = host
             .commit_project_operation(ROUTINE, project, Box::pin(run))
             .await
@@ -41,7 +61,12 @@ pub(crate) async fn tick() -> HostResult<()> {
     Ok(())
 }
 
-async fn admit(host: &dyn Host, groups: &dyn TaskGroups, project: i64) -> HostResult<bool> {
+async fn admit(
+    host: &dyn Host,
+    groups: &dyn TaskGroups,
+    project: i64,
+    feeds: &Revisions,
+) -> HostResult<bool> {
     if !host.extension_enabled(SLUG).await? {
         return Ok(false);
     }
@@ -53,10 +78,11 @@ async fn admit(host: &dyn Host, groups: &dyn TaskGroups, project: i64) -> HostRe
     };
     let row = sql(
         "WITH slot(week) AS (SELECT date('now', 'weekday 0', '-6 days'))
-         SELECT slot.week, o.commit_sha, o.pending_updates, o.pending_advisories
+         SELECT slot.week, o.commit_sha, o.pending_updates, o.pending_advisories, o.evidence
          FROM slot, task_project_observations o
          JOIN task_project_settings s ON s.project_id = o.project_id
-         WHERE o.project_id = ?1 AND s.maintenance = 'on'
+         JOIN task_project_sources p ON p.project_id = o.project_id AND p.read_commit = o.commit_sha
+         WHERE o.project_id = ?1 AND o.evidence IS NOT NULL AND s.maintenance = 'on'
            AND o.repository = ?2 COLLATE NOCASE AND (?3 IS NULL OR o.branch = ?3)
            AND NOT EXISTS (
                SELECT 1 FROM task_maintenance_rounds r
@@ -73,8 +99,18 @@ async fn admit(host: &dyn Host, groups: &dyn TaskGroups, project: i64) -> HostRe
 
     let week: String = row.try_get(0).map_err(database_error)?;
     let commit: String = row.try_get(1).map_err(database_error)?;
-    let updates = decode(&row.try_get::<String>(2).map_err(database_error)?)?;
-    let advisories = decode(&row.try_get::<String>(3).map_err(database_error)?)?;
+    let mut updates: Vec<Update> = decode(&row.try_get::<String>(2).map_err(database_error)?)?;
+    let mut advisories: Vec<Advisory> = decode(&row.try_get::<String>(3).map_err(database_error)?)?;
+    // Nobody knows whether these still hold.
+    updates.retain(|update| !update.package.unverified);
+    advisories.retain(|advisory| !advisory.package.unverified);
+    let evidence: Revisions = decode(&row.try_get::<String>(4).map_err(database_error)?)?;
+    if !evidence
+        .iter()
+        .all(|(ecosystem, revision)| feeds.get(ecosystem) == Some(revision))
+    {
+        return Ok(false);
+    }
     let drafts = drafts(&commit, updates, advisories)?;
     if drafts.is_empty() {
         return Ok(false);
@@ -251,6 +287,7 @@ mod tests {
             ecosystem,
             name: name.to_owned(),
             version: "1.0.0".to_owned(),
+            unverified: false,
         }
     }
 

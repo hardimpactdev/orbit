@@ -142,6 +142,8 @@ incus project list --format csv --columns n | sed 's/ (current)//' | grep '^orbi
         await until("the pinned Hub key", 60, () => node(name).hub_public_key === pinned);
         expect(script(w, name, `grep ^ORBIT_HUB_PUBLIC_KEY= ${env}`)).toBe("ORBIT_HUB_PUBLIC_KEY=" + pinned);
         expect(node(name).nats_key).toBe(credentials);
+        // Its enrollment gave the agent the Hub's configured origin.
+        expect(script(w, name, `grep ^ORBIT_HUB_URL= ${env}`)).toMatch(/^ORBIT_HUB_URL=http:\/\/[\d.]+:8080$/);
         // Its enrollment gave the agent the identity it connects as, and no converge changes that.
         expect(script(w, name, `grep ^ORBIT_NODE_ID= ${env}`)).toMatch(/^ORBIT_NODE_ID=[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
         expect(serving()).toBe(steady);
@@ -348,6 +350,7 @@ incus project list --format csv --columns n | sed 's/ (current)//' | grep '^orbi
         expect(closed).toMatchObject({ id: lost, node_id: "node-b", status: "failed" });
         expect(Date.parse(closed.completed_at)).toBeFinite();
         expect(closed.errors).toContainEqual({ phase: "interrupted", code: "operation.interrupted" });
+        expect(closed.changes).toBeNull();
 
         const ran = await settle(
           ["node-a", "node-b"].map(async (name) => {
@@ -357,6 +360,9 @@ incus project list --format csv --columns n | sed 's/ (current)//' | grep '^orbi
             expect(receipt).toMatchObject({ id: op.id, node_id: name, status: "succeeded", os_status: "succeeded", doctor_status: "succeeded", errors: [] });
             expect(Date.parse(receipt.completed_at)).toBeGreaterThanOrEqual(Date.parse(receipt.started_at));
             expect(receipt.reboot_required).toBeBoolean();
+            // Both scans answered, so the receipt names what changed between them, even if that is nothing.
+            expect(receipt.changes).toBeArray();
+            expect(Date.parse(receipt.changes_observed_at)).toBeGreaterThanOrEqual(Date.parse(receipt.started_at));
             expect(receipt.kernel.running_release).toBe(exec(w, name as Guest, ["uname", "-r"]));
             return receipt.id;
           }),

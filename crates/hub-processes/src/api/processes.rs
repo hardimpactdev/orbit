@@ -9,6 +9,7 @@
 //! as `[REDACTED]`, Operation inputs leave them out, and logs have them replaced.
 
 use axum::{
+    Extension,
     body::Bytes,
     extract::{Path, Query, rejection::QueryRejection},
     http::StatusCode,
@@ -31,7 +32,7 @@ use crate::validation::{
     },
 };
 use crate::{
-    AppState,
+    AppState, access,
     db::{
         self,
         processes::{self as pdb, NewProcess, Owner, Process},
@@ -39,6 +40,7 @@ use crate::{
     operations::{self, kind, processes as jobs},
     redact,
 };
+use orbit_hub_core::process_states;
 
 #[path = "processes_docker.rs"]
 pub mod docker;
@@ -82,7 +84,21 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.get("process:logs", "/processes/{process}/logs", logs);
 }
 
-/// The Process as the API shows it, with environment values redacted.
+/// The Processes as the API shows them, with what their nodes see of them now.
+async fn views(state: &AppState, processes: Vec<Process>) -> ApiResult<Vec<Value>> {
+    let ids: Vec<i64> = processes.iter().map(|p| p.id).collect();
+    let asleep = pdb::asleep(&ids).await?;
+    let now = Utc::now();
+    let one = |p: Process| {
+        let observed = process_states::view(state, &p, asleep.contains(&p.id), now);
+        let mut shown = view(p);
+        shown["observed"] = json!(observed);
+        shown
+    };
+    Ok(processes.into_iter().map(one).collect())
+}
+
+/// The Process as recorded, with environment values redacted.
 fn view(p: Process) -> Value {
     let mut config = p.spec;
     config.remove(RETIRED);
@@ -120,16 +136,12 @@ async fn find(id: i64) -> ApiResult<Process> {
         .ok_or_else(|| ApiError::not_found(format!("process {id} not found")))
 }
 
-async fn show(Path(id): Path<String>) -> ApiResult {
-    Ok(data(record(&id).await?))
-}
-
-/// The Process as process:show shows it, also for a record event.
-async fn record(id: &str) -> ApiResult<Value> {
+async fn show(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult {
     let id = id
         .parse::<i64>()
         .map_err(|_| ApiError::not_found(format!("process {id} not found")))?;
-    Ok(view(find(id).await?))
+    let mut shown = views(&state, vec![find(id).await?]).await?;
+    Ok(data(shown.remove(0)))
 }
 
 fn busy() -> ApiError {
@@ -270,47 +282,35 @@ struct ListQuery {
 }
 
 /// One owner's Processes with `target_type` and `target_id`; else every Process, on `node` when given.
-async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
+async fn list(
+    state: Inject<AppState>,
+    Extension(caller): Extension<access::Caller>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> ApiResult {
     let Query(q) = query?;
     let limit = page_limit(q.limit)?;
-    let after = |cursor: Option<&str>| -> ApiResult<Option<i64>> {
-        cursor
-            .map(|c| {
-                decode_cursor(c)?
-                    .parse::<i64>()
-                    .map_err(|_| ApiError::validation("cursor", "invalid cursor"))
-            })
-            .transpose()
+    let owner = if q.target_type.is_none() && q.target_id.is_none() {
+        None
+    } else {
+        if q.node.is_some() {
+            return Err(ApiError::validation(
+                "node",
+                "node filters every Process; leave out target_type and target_id",
+            ));
+        }
+        let mut e = Errors::default();
+        let target_id = q.target_id.map(|t| match t.parse::<i64>() {
+            Ok(n) if q.target_type.as_deref() == Some("instance") => json!(n),
+            _ => json!(t),
+        });
+        let owner = parse_owner(
+            &mut e,
+            q.target_type.map(Value::String).as_ref(),
+            target_id.as_ref(),
+        );
+        e.finish()?;
+        Some(owner.expect("validated"))
     };
-    if q.target_type.is_none() && q.target_id.is_none() {
-        let mut rows =
-            pdb::list_all(q.node.as_deref(), after(q.cursor.as_deref())?, limit + 1).await?;
-        let next = if rows.len() > limit {
-            rows.truncate(limit);
-            rows.last().map(|p| encode_cursor(&p.id.to_string()))
-        } else {
-            None
-        };
-        return Ok(page(rows.into_iter().map(view).collect::<Vec<_>>(), next));
-    }
-    if q.node.is_some() {
-        return Err(ApiError::validation(
-            "node",
-            "node filters every Process; leave out target_type and target_id",
-        ));
-    }
-    let mut e = Errors::default();
-    let target_id = q.target_id.map(|t| match t.parse::<i64>() {
-        Ok(n) if q.target_type.as_deref() == Some("instance") => json!(n),
-        _ => json!(t),
-    });
-    let owner = parse_owner(
-        &mut e,
-        q.target_type.map(Value::String).as_ref(),
-        target_id.as_ref(),
-    );
-    e.finish()?;
-    let owner = owner.expect("validated");
     let after = match q.cursor.as_deref() {
         None => None,
         Some(c) => Some(
@@ -319,15 +319,19 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
                 .map_err(|_| ApiError::validation("cursor", "invalid cursor"))?,
         ),
     };
-    owner_node(&owner).await?;
-    let mut rows = pdb::list_processes(&owner, after, limit + 1).await?;
+    if let Some(owner) = &owner {
+        owner_node(owner).await?;
+    }
+    let reader = access::process_reader(&state, &caller).await?;
+    let (owner, node) = (owner.as_ref(), q.node.as_deref());
+    let mut rows = pdb::list_readable(owner, node, reader, after, limit + 1).await?;
     let next = if rows.len() > limit {
         rows.truncate(limit);
         rows.last().map(|p| encode_cursor(&p.id.to_string()))
     } else {
         None
     };
-    Ok(page(rows.into_iter().map(view).collect::<Vec<_>>(), next))
+    Ok(page(views(&state, rows).await?, next))
 }
 
 // ---- create ----
@@ -562,6 +566,7 @@ fn build_docker_spec(process: &orbit_extension::DockerProcess) -> ApiResult<Map<
     if let Some(startup) = &process.startup
         && (!startup.valid_files()
             || !startup.valid_healthcheck()
+            || !startup.valid_check()
             || (startup.host_network && !ports.is_empty()))
     {
         return Err(ApiError::validation(
@@ -641,7 +646,7 @@ async fn create_operation(
             check_instance_port_conflict(i, None, &body.spec).await?;
         }
         if body.runtime == "docker" {
-            require_docker_command(state, &node, &body.spec)?;
+            require_docker_support(state, &node, &body.spec)?;
         }
         let (target_type, target_id, instance_id) = match &body.owner {
             Owner::Node(n) => ("node", json!(n), None),
@@ -926,6 +931,40 @@ pub async fn update_docker_image(
     update_operation(state, id, body).await
 }
 
+/// The spec that [`reconcile_docker`] gives `held` for `process`. None when the node needs no order for it.
+fn reconciled(
+    held: &Process,
+    process: &orbit_extension::DockerProcess,
+    candidate: Map<String, Value>,
+) -> ApiResult<Option<Map<String, Value>>> {
+    if held.runtime != "docker"
+        || held.instance_id.is_some()
+        || held.node != process.node
+        || held.name != process.name
+    {
+        return Err(ApiError::conflict(
+            "process.invalid",
+            "Expected a matching node-owned Docker Process.",
+        ));
+    }
+    let spec = retire_secrets(&held.spec, candidate);
+    let next = Process {
+        spec: spec.clone(),
+        ..held.clone()
+    };
+    Ok(jobs::contacts_node(held, &next).then_some(spec))
+}
+
+/// Whether [`reconcile_docker`] would start a container now: it replaces one that is to run, or makes that again.
+pub async fn reconcile_starts(
+    id: i64,
+    process: &orbit_extension::DockerProcess,
+) -> ApiResult<bool> {
+    let candidate = build_docker_spec(process)?;
+    let held = find(id).await?;
+    Ok(held.desired_state == jobs::RUNNING && reconciled(&held, process, candidate)?.is_some())
+}
+
 /// Reconciles an existing node-owned Docker Process against the owning extension's typed spec.
 /// Returns `Ok(None)` when the active Process already matches the desired agent spec.
 pub async fn reconcile_docker(
@@ -940,25 +979,12 @@ pub async fn reconcile_docker(
     }
     let next = crate::api::transaction(async move || {
         let p = find(id).await?;
-        if p.runtime != "docker"
-            || p.instance_id.is_some()
-            || p.node != process.node
-            || p.name != process.name
-        {
-            return Err(ApiError::conflict(
-                "process.invalid",
-                "Expected a matching node-owned Docker Process.",
-            ));
-        }
+        let next = reconciled(&p, &process, candidate_spec)?;
         require_linux_node(&p.node).await?;
-        let spec = retire_secrets(&p.spec, candidate_spec);
-        let candidate = Process {
-            spec: spec.clone(),
-            ..p.clone()
-        };
-        if !jobs::contacts_node(&p, &candidate) {
+        let Some(spec) = next else {
             return Ok(None);
-        }
+        };
+        require_docker_support(state, &p.node, &spec)?;
         guard_process(&p, Some(&spec), false).await?;
         if jobs::busy(state, id) {
             return Err(busy());
@@ -988,19 +1014,17 @@ pub async fn reconcile_docker(
     Ok(Some(op))
 }
 
-/// `409 process.docker_command_unsupported` when `spec` has a `command` and `node`'s agent cannot run it: refused before
-/// anything is recorded.
-fn require_docker_command(
+/// `409` when `node`'s agent cannot do all that is in the docker `spec` ([`jobs::docker_refusal`]): refused before anything is
+/// recorded.
+fn require_docker_support(
     state: &AppState,
     node: &str,
     spec: &Map<String, Value>,
 ) -> ApiResult<()> {
-    if spec.contains_key("command")
-        && let Some(reason) = jobs::docker_command_refusal(state, node)
-    {
-        return Err(ApiError::conflict(jobs::DOCKER_COMMAND_UNSUPPORTED, reason));
+    match jobs::docker_refusal(state, node, spec) {
+        Some((code, reason)) => Err(ApiError::conflict(code, reason)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 async fn update_operation(
@@ -1071,7 +1095,7 @@ async fn update_operation(
                 ..p.clone()
             };
             if jobs::contacts_node(&p, &candidate) {
-                require_docker_command(state, &p.node, &spec)?;
+                require_docker_support(state, &p.node, &spec)?;
             }
         }
         if let Some(i) = p.instance_id {

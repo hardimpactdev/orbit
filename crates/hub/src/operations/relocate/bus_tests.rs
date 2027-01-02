@@ -648,6 +648,38 @@ async fn a_source_on_nothing_but_its_own_bus_confirms_it_on_the_targets(app: App
     assert!(self::orders(&s).is_empty(), "nothing went over NATS");
 }
 
+/// The source comes to the target's bus when most of the time for that is over. The Hub asks again soon enough that the source
+/// confirms it there and then, and the role does not go back.
+#[laravel::test(app = app::<WORKS>)]
+async fn a_source_that_comes_late_still_confirms_it_in_the_same_trial(app: Application) {
+    let s = state(&app).await;
+    let mut live = live(&s, true).await;
+    let source = async {
+        live.came.stopping.notified().await;
+        live.source.stop().await;
+        while holders().await != active("dst") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let moved = tokio::time::Instant::now();
+        tokio::time::sleep(super::TRIAL * 3 / 4).await;
+        let agent = serves(&s, &live.target, "src", false, &live.came).await;
+        (agent, moved)
+    };
+    let (done, (_agent, moved)) = tokio::join!(relocates_slowly(&s), within("the source", source));
+    let took = moved.elapsed();
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(took < super::TRIAL, "it took another trial: {took:?}");
+    assert_eq!(holders().await, active("dst"));
+    let orders = live.came.orders.lock().unwrap().clone();
+    let names: Vec<_> = orders.iter().map(|(name, _)| &**name).collect();
+    assert_eq!(
+        names,
+        ["dst role.add", "src role.remove", "src role.remove"]
+    );
+    assert_eq!(orders[1].1, orders[2].1);
+    assert!(self::orders(&s).is_empty(), "nothing went over NATS");
+}
+
 /// [`relocate`] from `src` for a move that takes longer than most.
 async fn relocates_slowly(s: &TestState) -> Value {
     let (status, reply) = request(s, "dst", "src").await;
@@ -657,11 +689,13 @@ async fn relocates_slowly(s: &TestState) -> Value {
     json!(done.unwrap_or_else(|error| panic!("{error:?}")))
 }
 
-/// The agent of `src` comes to the bus on `dst` as soon as the records name that.
+/// The agent of `src` comes to the bus on `dst` as soon as the records name that and the Hub is there. Before that the bus does not
+/// know the agent's new key and refuses it, and the agent would wait longer after each refusal.
 async fn follows(s: &TestState, bus: &LiveBus, came: &Came) -> (Client, Serving) {
     while holders().await != active("dst") {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    usable(s, "10.44.0.5").await;
     serves(s, bus, "src", false, came).await
 }
 
@@ -951,4 +985,34 @@ async fn a_node_on_nothing_but_its_own_bus_keeps_it(app: Application) {
     assert_eq!(holders().await, active("src"));
     assert!(live.came.names().is_empty());
     assert!(orders(&s).is_empty());
+}
+
+/// Somebody asks for strict access to the target after its bus runs and before the source stopped its own. The switch comes once the fleet
+/// is on the target's.
+#[laravel::test(app = app::<WORKS>)]
+async fn a_switch_of_the_target_waits_until_the_source_stopped_its_bus(app: Application) {
+    let s = state(&app).await;
+    holds(&s, "src").await;
+    let agent = s.bus.agent().unwrap();
+    db::set_nats_key("dst", "synthetic-dst").await.unwrap();
+    db::record_seal_key("dst", &agent.seal_key("dst"))
+        .await
+        .unwrap();
+    agent.keep_firewall("dst", fake::Node::default());
+    let known = s.node_states.known_roles("dst");
+    fake::make_switchable(&s, "dst").await;
+    let mut both = s.node_states.known_roles("dst");
+    both.known_roles = known.known_roles;
+    s.node_states.record_known_roles("dst", both);
+    agent.hold_kind(action::ROLE_REMOVE);
+    let (status, reply) = request(&s, "dst", "src").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    agent.wait_for_held_receipt().await;
+    let switch = fake::ask_for_strict(&s, "dst").await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!switch.began());
+    s.bus.release_held();
+    let done = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
 }

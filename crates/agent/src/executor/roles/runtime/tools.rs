@@ -43,6 +43,7 @@ use std::time::Duration;
 use orbit_agent_tools::tarball::{self, Compression, Symlinks};
 use orbit_agent_tools::zip;
 use orbit_command::BoundedCommand;
+use orbit_proto::role_settings::LinuxArchitecture;
 
 use super::stage::{self, Existing, Staged};
 use super::{Download, Inspect};
@@ -71,6 +72,7 @@ pub enum Tool {
     Node {
         root: String,
         version: String,
+        arch: LinuxArchitecture,
         archive: Download,
     },
     /// The Vite+ release `.tar.gz` unpacked at `<root>/vp/<version>`, with an executable `vp`.
@@ -85,14 +87,16 @@ pub enum Tool {
         root: String,
         id: String,
         node_version: String,
+        arch: LinuxArchitecture,
         node_archive: Download,
         vp_version: String,
     },
-    /// The `nats-server` release `.tar.gz` ([`orbit_proto::nats::ServerBinary::pinned`]) unpacked at
+    /// The `nats-server` release `.tar.gz` ([`orbit_proto::nats::ServerBinary::pinned_for`]) unpacked at
     /// `<root>/nats-server/<version>`, with an executable `nats-server` that reports `version`.
     NatsServer {
         root: String,
         version: String,
+        arch: LinuxArchitecture,
         archive: Download,
     },
     /// The `actionlint` release `.tar.gz` ([`super::ACTIONLINT`]) unpacked at `<root>/actionlint/<version>`, with an
@@ -105,6 +109,7 @@ pub enum Tool {
     Mold {
         root: String,
         version: String,
+        arch: LinuxArchitecture,
         archive: Download,
     },
     CargoNextest {
@@ -115,6 +120,7 @@ pub enum Tool {
     Sccache {
         root: String,
         version: String,
+        arch: LinuxArchitecture,
         archive: Download,
     },
     /// The `chrome-headless-shell` release `.zip` ([`super::CHROME_HEADLESS_SHELL`]) unpacked at
@@ -122,6 +128,7 @@ pub enum Tool {
     ChromeHeadlessShell {
         root: String,
         version: String,
+        arch: LinuxArchitecture,
         archive: Download,
     },
 }
@@ -202,8 +209,9 @@ fn install_from(tool: &Tool, inspect: &Inspect, fresh_node: Option<&Tool>) -> Re
         Tool::Node {
             root,
             version,
+            arch,
             archive,
-        } => node(Path::new(root), version, archive),
+        } => node(Path::new(root), version, *arch, archive),
         Tool::Vp {
             root,
             version,
@@ -213,23 +221,27 @@ fn install_from(tool: &Tool, inspect: &Inspect, fresh_node: Option<&Tool>) -> Re
             root,
             id,
             node_version,
+            arch,
             node_archive,
             vp_version,
-        } => vite_home(
-            Path::new(root),
-            id,
-            node_version,
-            node_archive,
-            vp_version,
-            inspect,
-            matches!(fresh_node, Some(Tool::Node { root: dir, version, archive })
-                if dir == root && version == node_version && archive == node_archive),
-        ),
+        } => {
+            let fresh = matches!(fresh_node, Some(Tool::Node { root: dir, version, arch: node_arch, archive })
+                if dir == root && version == node_version && node_arch == arch && archive == node_archive);
+            vite_home(
+                Path::new(root),
+                id,
+                node_version,
+                (!fresh).then_some((node_archive, *arch)),
+                vp_version,
+                inspect,
+            )
+        }
         Tool::NatsServer {
             root,
             version,
+            arch,
             archive,
-        } => nats_server(Path::new(root), version, archive),
+        } => nats_server(Path::new(root), version, *arch, archive),
         Tool::Actionlint {
             root,
             version,
@@ -238,8 +250,9 @@ fn install_from(tool: &Tool, inspect: &Inspect, fresh_node: Option<&Tool>) -> Re
         Tool::Mold {
             root,
             version,
+            arch,
             archive,
-        } => mold(Path::new(root), version, archive),
+        } => mold(Path::new(root), version, *arch, archive),
         Tool::CargoNextest {
             root,
             version,
@@ -248,13 +261,15 @@ fn install_from(tool: &Tool, inspect: &Inspect, fresh_node: Option<&Tool>) -> Re
         Tool::Sccache {
             root,
             version,
+            arch,
             archive,
-        } => sccache(Path::new(root), version, archive),
+        } => sccache(Path::new(root), version, *arch, archive),
         Tool::ChromeHeadlessShell {
             root,
             version,
+            arch,
             archive,
-        } => chrome_headless_shell(Path::new(root), version, archive),
+        } => chrome_headless_shell(Path::new(root), version, *arch, archive),
     }
 }
 
@@ -316,18 +331,27 @@ fn composer(root: &Path, version: &str, phar: &Download) -> Result<bool, String>
     publish(stage, LABEL, version)
 }
 
-/// The top folder of the Node.js release archive, which unpacking leaves out.
-fn node_top(version: &str) -> String {
-    format!("node-v{version}-linux-x64")
+/// The top folder of the Node.js release archive for `arch`, which unpacking leaves out.
+pub(super) fn node_top(version: &str, arch: LinuxArchitecture) -> String {
+    let target = match arch {
+        LinuxArchitecture::X86_64 => "linux-x64",
+        LinuxArchitecture::Aarch64 => "linux-arm64",
+    };
+    format!("node-v{version}-{target}")
 }
 
 /// Unpacks the Node.js release `archive` into the empty folder `into` and checks that it is Node `version`, with an
 /// executable `node`, `npm` and `npx`.
-fn unpack_node(archive: &Path, version: &str, into: &Path) -> Result<(), String> {
+fn unpack_node(
+    archive: &Path,
+    version: &str,
+    arch: LinuxArchitecture,
+    into: &Path,
+) -> Result<(), String> {
     tarball::unpack_tree_under(
         archive,
         Compression::Xz,
-        &node_top(version),
+        &node_top(version, arch),
         into,
         Symlinks::AllowInRoot,
     )
@@ -368,13 +392,18 @@ fn run_node(node: &Path, version: &str) -> Result<String, String> {
     Ok(output.stdout_lossy().trim_end().to_owned())
 }
 
-fn node(root: &Path, version: &str, archive: &Download) -> Result<bool, String> {
+fn node(
+    root: &Path,
+    version: &str,
+    arch: LinuxArchitecture,
+    archive: &Download,
+) -> Result<bool, String> {
     const LABEL: &str = "Node";
     let Some(dir) = version_dir(root, "node", LABEL, version)? else {
         return Ok(false);
     };
     let stage = Staged::new(&dir).map_err(io_error(LABEL, version, "stage"))?;
-    unpack_node(archive.obtain()?, version, stage.path())?;
+    unpack_node(archive.obtain()?, version, arch, stage.path())?;
     publish(stage, LABEL, version)
 }
 
@@ -396,7 +425,12 @@ fn vp(root: &Path, version: &str, archive: &Download) -> Result<bool, String> {
 }
 
 /// Unpacks the `nats-server` release `archive` without its top folder and proves its `--version` is `version`.
-fn nats_server(root: &Path, version: &str, archive: &Download) -> Result<bool, String> {
+fn nats_server(
+    root: &Path,
+    version: &str,
+    arch: LinuxArchitecture,
+    archive: &Download,
+) -> Result<bool, String> {
     const LABEL: &str = "nats-server";
     let Some(dir) = version_dir(root, "nats-server", LABEL, version)? else {
         return Ok(false);
@@ -405,7 +439,7 @@ fn nats_server(root: &Path, version: &str, archive: &Download) -> Result<bool, S
     tarball::unpack_tree_under(
         archive.obtain()?,
         Compression::Gzip,
-        &crate::executor::roles::nats::release_folder(version),
+        &crate::executor::roles::nats::release_folder(version, arch),
         stage.path(),
         Symlinks::Reject,
     )
@@ -436,16 +470,25 @@ fn actionlint(root: &Path, version: &str, archive: &Download) -> Result<bool, St
     publish(stage, LABEL, version)
 }
 
-fn mold(root: &Path, version: &str, archive: &Download) -> Result<bool, String> {
+fn mold(
+    root: &Path,
+    version: &str,
+    arch: LinuxArchitecture,
+    archive: &Download,
+) -> Result<bool, String> {
     const LABEL: &str = "mold";
     let Some(dir) = version_dir(root, LABEL, LABEL, version)? else {
         return Ok(false);
     };
     let stage = Staged::new(&dir).map_err(io_error(LABEL, version, "stage"))?;
+    let folder = match arch {
+        LinuxArchitecture::X86_64 => format!("mold-{version}-x86_64-linux"),
+        LinuxArchitecture::Aarch64 => format!("mold-{version}-aarch64-linux"),
+    };
     tarball::unpack_tree_under(
         archive.obtain()?,
         Compression::Gzip,
-        &format!("mold-{version}-x86_64-linux"),
+        &folder,
         stage.path(),
         Symlinks::AllowInRoot,
     )
@@ -470,16 +513,25 @@ fn cargo_nextest(root: &Path, version: &str, archive: &Download) -> Result<bool,
     publish(stage, LABEL, version)
 }
 
-fn sccache(root: &Path, version: &str, archive: &Download) -> Result<bool, String> {
+fn sccache(
+    root: &Path,
+    version: &str,
+    arch: LinuxArchitecture,
+    archive: &Download,
+) -> Result<bool, String> {
     const LABEL: &str = "sccache";
     let Some(dir) = version_dir(root, LABEL, LABEL, version)? else {
         return Ok(false);
     };
     let stage = Staged::new(&dir).map_err(io_error(LABEL, version, "stage"))?;
+    let folder = match arch {
+        LinuxArchitecture::X86_64 => format!("sccache-v{version}-x86_64-unknown-linux-musl"),
+        LinuxArchitecture::Aarch64 => format!("sccache-v{version}-aarch64-unknown-linux-musl"),
+    };
     tarball::unpack_tree_under(
         archive.obtain()?,
         Compression::Gzip,
-        &format!("sccache-v{version}-x86_64-unknown-linux-musl"),
+        &folder,
         stage.path(),
         Symlinks::Reject,
     )
@@ -501,36 +553,48 @@ fn verify_rust_tool(bin: &Path, label: &str, version: &str) -> Result<(), String
 }
 
 /// Unpacks the `chrome-headless-shell` release `archive` without its top folder and proves it holds an executable
-/// x86-64 ELF `chrome-headless-shell`. It does not run it: the node has none of the graphics and accessibility
+/// ELF `chrome-headless-shell` for `arch`. It does not run it: the node has none of the graphics and accessibility
 /// libraries it loads, which only a development image installs. The fetch already matched the archive to its pinned
 /// digest, which fixes the version.
-fn chrome_headless_shell(root: &Path, version: &str, archive: &Download) -> Result<bool, String> {
+fn chrome_headless_shell(
+    root: &Path,
+    version: &str,
+    arch: LinuxArchitecture,
+    archive: &Download,
+) -> Result<bool, String> {
     const LABEL: &str = "chrome-headless-shell";
     let Some(dir) = version_dir(root, LABEL, LABEL, version)? else {
         return Ok(false);
     };
     let stage = Staged::new(&dir).map_err(io_error(LABEL, version, "stage"))?;
-    zip::extract_tree_under(
-        archive.obtain()?,
-        "chrome-headless-shell-linux64",
-        stage.path(),
-        MAX_CHROME_BYTES,
-    )
-    .map_err(|e| format!("the chrome-headless-shell {version} archive does not unpack: {e}"))?;
+    let folder = match arch {
+        LinuxArchitecture::X86_64 => "chrome-headless-shell-linux64",
+        LinuxArchitecture::Aarch64 => "chrome-headless-shell-linux-arm64",
+    };
+    zip::extract_tree_under(archive.obtain()?, folder, stage.path(), MAX_CHROME_BYTES)
+        .map_err(|e| format!("the chrome-headless-shell {version} archive does not unpack: {e}"))?;
     let binary = stage.path().join(LABEL);
     if !fs::symlink_metadata(&binary)
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        || !elf_x86_64(&binary)
+        || !elf_for(&binary, arch)
     {
+        let arch_label = match arch {
+            LinuxArchitecture::X86_64 => "x86-64",
+            LinuxArchitecture::Aarch64 => "aarch64",
+        };
         return Err(format!(
-            "the chrome-headless-shell {version} archive has no executable x86-64 chrome-headless-shell"
+            "the chrome-headless-shell {version} archive has no executable {arch_label} chrome-headless-shell"
         ));
     }
     publish(stage, LABEL, version)
 }
 
-/// Whether `path` starts with the header of a little-endian 64-bit ELF file for x86-64.
-fn elf_x86_64(path: &Path) -> bool {
+/// Whether `path` starts with the header of a little-endian 64-bit ELF file matching `arch`.
+fn elf_for(path: &Path, arch: LinuxArchitecture) -> bool {
+    let machine: u16 = match arch {
+        LinuxArchitecture::X86_64 => 62,
+        LinuxArchitecture::Aarch64 => 183,
+    };
     let mut header = [0u8; 20];
     fs::File::open(path)
         .and_then(|mut file| file.read_exact(&mut header))
@@ -538,7 +602,7 @@ fn elf_x86_64(path: &Path) -> bool {
             header[..4] == *b"\x7fELF"
                 && header[4] == 2
                 && header[5] == 1
-                && header[18..20] == 62u16.to_le_bytes()
+                && header[18..20] == machine.to_le_bytes()
         })
 }
 
@@ -678,10 +742,9 @@ fn vite_home(
     root: &Path,
     id: &str,
     node_version: &str,
-    node_archive: &Download,
+    node_archive: Option<(&Download, LinuxArchitecture)>,
     vp_version: &str,
     inspect: &Inspect,
-    fresh_node: bool,
 ) -> Result<bool, String> {
     plain_name("Vite+ home", id)?;
     plain_name("Node version", node_version)?;
@@ -742,10 +805,10 @@ fn vite_home(
     // vp's setup takes the pinned Node from the home's bundled runtimes rather than downloading one.
     let bundled = home.join("js_runtime/node").join(node_version);
     fs::create_dir_all(&bundled).map_err(fail("create"))?;
-    if fresh_node {
-        copy_node(&shared_node, &bundled).map_err(fail("copy Node"))?;
+    if let Some((archive, arch)) = node_archive {
+        unpack_node(archive.obtain()?, node_version, arch, &bundled)?;
     } else {
-        unpack_node(node_archive.obtain()?, node_version, &bundled)?;
+        copy_node(&shared_node, &bundled).map_err(fail("copy Node"))?;
     }
     let mut setup = run.command(&vp, SETUP_LIMIT);
     setup

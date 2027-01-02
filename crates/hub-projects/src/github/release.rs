@@ -24,15 +24,16 @@ use std::time::Duration;
 use laravel::http::{StatusCode, client::reqwest::Method};
 
 use super::checks::{RequiredCheckState, check_runs, valid_check_name, valid_sha};
-use super::repository::{CANDIDATES, Commit, repository_installation, repository_read_token};
+use super::read_cache::{self, Permission};
+use super::repository::{CANDIDATES, Commit};
 use super::{
-    Credentials, GitHubError, PAGE_SIZE, PAGES, Repository, Result, ok_json, request,
-    request_with_accept, send,
+    GitHubError, PAGE_SIZE, PAGES, Repository, Result, ok_json, request, request_with_accept, send,
 };
 
 pub const DEFAULT_REPOSITORY: &str = "hardimpactdev/orbit";
 pub const DEFAULT_CHECK: &str = "Required checks";
-/// CI's check that a main commit passed every test and that builds-main holds its Linux Hub and Agent. It decides
+/// CI's check that a main commit passed every test and that builds-main holds its Linux Hub and Agent. It also passes on
+/// a commit that CI did not build because a newer one that passed it covers it: that one has no pair and is never selected. It decides
 /// alone whether a commit releases its Linux builds: [`DEFAULT_CHECK`] waits for the Apple signing inputs and says
 /// nothing about those pairs, so it only stands in on a commit whose workflow is from before this check. The run also
 /// carries the push's release plan ([`plan`]).
@@ -95,24 +96,41 @@ impl Settings {
             .await
     }
 
-    /// The newest first-parent commit on main with a verified check result and an agent build.
+    /// The newest first-parent commit on main with a verified check result and a Linux `x86_64` agent build.
     pub async fn latest_green_agent(&self, api: &str) -> Result<Option<String>> {
-        self.newer_green_agent(api, None).await
+        self.latest_green_agent_for(api, Platform::LinuxX86_64)
+            .await
     }
 
-    /// Finds the newest green agent build that advances the last rolled-out commit.
+    /// The newest first-parent commit on main with a verified check result and an agent build for `platform`.
+    pub async fn latest_green_agent_for(
+        &self,
+        api: &str,
+        platform: Platform,
+    ) -> Result<Option<String>> {
+        self.newer_green_agent_for(api, platform, None).await
+    }
+
+    /// Finds the newest green Linux `x86_64` agent build that advances the last rolled-out commit.
     pub async fn newer_green_agent(
         &self,
         api: &str,
         previous: Option<&str>,
     ) -> Result<Option<String>> {
+        self.newer_green_agent_for(api, Platform::LinuxX86_64, previous)
+            .await
+    }
+
+    /// Finds the newest green agent build for `platform` that advances the last rolled-out commit.
+    pub async fn newer_green_agent_for(
+        &self,
+        api: &str,
+        platform: Platform,
+        previous: Option<&str>,
+    ) -> Result<Option<String>> {
         Ok(Source::open(self, api)
             .await?
-            .inspect(
-                Binary::Agent(Platform::LinuxX86_64),
-                previous,
-                &HashSet::new(),
-            )
+            .inspect(Binary::Agent(platform), previous, &HashSet::new())
             .await?
             .green)
     }
@@ -138,13 +156,19 @@ impl Settings {
         api: &str,
         previous: Option<&str>,
     ) -> Result<Option<String>> {
+        self.newer_green_conn_server_for(api, Platform::LinuxX86_64, previous)
+            .await
+    }
+
+    pub async fn newer_green_conn_server_for(
+        &self,
+        api: &str,
+        platform: Platform,
+        previous: Option<&str>,
+    ) -> Result<Option<String>> {
         Ok(Source::open(self, api)
             .await?
-            .inspect(
-                Binary::ConnServer(Platform::LinuxX86_64),
-                previous,
-                &HashSet::new(),
-            )
+            .inspect(Binary::ConnServer(platform), previous, &HashSet::new())
             .await?
             .green)
     }
@@ -196,35 +220,50 @@ struct Source<'a> {
     token: String,
 }
 
-async fn token(settings: &Settings, api: &str, permissions: &[&str]) -> Result<String> {
-    let credentials = Credentials::stored().await?;
-    let installation = repository_installation(api, &credentials, &settings.repository).await?;
-    repository_read_token(
-        api,
-        &credentials,
-        installation,
-        &settings.repository,
-        permissions,
-    )
-    .await
+async fn token(settings: &Settings, api: &str, permission: Permission) -> Result<String> {
+    read_cache::resolve()
+        .await?
+        .token(api, &settings.repository, permission)
+        .await
+}
+
+/// Whether GitHub turned the token itself down. It also says "too many requests" with 403.
+fn token_rejected(status: StatusCode, rate_limited: bool) -> bool {
+    matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) && !rate_limited
+}
+
+/// Evicts cached read credentials for `repository` when GitHub rejects a cached token
+/// (non-rate-limited 401/403), while keeping rate-limited tokens and backoff state intact.
+async fn evict_if_rejected(repository: &Repository, status: StatusCode, rate_limited: bool) {
+    if token_rejected(status, rate_limited)
+        && let Ok(cache) = read_cache::resolve().await
+    {
+        cache.forget(repository);
+    }
+}
+
+async fn send_cached(
+    repository: &Repository,
+    request: laravel::http::client::PendingRequest,
+) -> Result<super::Answer> {
+    let reply = send(request).await?;
+    evict_if_rejected(repository, reply.status(), reply.rate_limit().is_some()).await;
+    Ok(reply)
 }
 
 impl<'a> Source<'a> {
     async fn open(settings: &'a Settings, api: &'a str) -> Result<Self> {
-        Self::open_with(settings, api, &["contents", "checks"]).await
-    }
-
-    async fn open_with(settings: &'a Settings, api: &'a str, permissions: &[&str]) -> Result<Self> {
         Ok(Self {
             settings,
             api,
-            token: token(settings, api, permissions).await?,
+            token: token(settings, api, Permission::ReleaseRead).await?,
         })
     }
 
     async fn commits(&self, start: &str) -> Result<Vec<Commit>> {
         let path = format!("{}/commits", self.settings.repository.path());
-        let reply = send(
+        let reply = send_cached(
+            &self.settings.repository,
             request(Method::GET, self.api, &path)
                 .token(&self.token)
                 .query([("sha", start)])
@@ -242,7 +281,7 @@ impl<'a> Source<'a> {
     ) -> Result<Inspection> {
         let builds = assets::Builds::open(self.settings, self.api, self.token.clone())
             .await
-            .map_err(assets::lookup_error)?;
+            .map_err(assets::Failure::lookup)?;
         newest_green(
             |start| async move { self.commits(&start).await },
             deployed,
@@ -276,7 +315,8 @@ impl<'a> Source<'a> {
     async fn predates_linux_check(&self, sha: &str) -> Result<bool> {
         let path = format!("{}/contents/{WORKFLOW}", self.settings.repository.path());
         let raw = "application/vnd.github.raw+json";
-        let reply = send(
+        let reply = send_cached(
+            &self.settings.repository,
             request_with_accept(Method::GET, self.api, &path, raw)
                 .token(&self.token)
                 .query([("ref", sha)]),
@@ -325,7 +365,8 @@ impl<'a> Source<'a> {
             "{}/compare/{base}...{head}",
             self.settings.repository.path()
         );
-        let reply = send(
+        let reply = send_cached(
+            &self.settings.repository,
             request(Method::GET, self.api, &path)
                 .token(&self.token)
                 .query([("per_page", 1)]),
@@ -487,6 +528,44 @@ mod tests {
     const GREEN: &str = "4444444444444444444444444444444444444444";
     const DEPLOYED: &str = "5555555555555555555555555555555555555555";
 
+    #[laravel::test(app = crate::app::testing)]
+    async fn release_and_asset_reads_share_one_lookup_and_mint_once_per_grant() {
+        use laravel::http::client;
+        use orbit_hub_test_support::github::{TEST_KEY, store_app};
+        use serde_json::json;
+
+        store_app(TEST_KEY).await;
+        let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
+        let api = "https://api.github.com";
+        let mint = |permissions| {
+            json!({
+                "token": "ghs_release",
+                "expires_at": (chrono::Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339(),
+                "permissions": permissions,
+            })
+        };
+        let http = client::fake()
+            .with("*/installation", json!({"id": 5}))
+            .with(
+                "*/access_tokens",
+                client::sequence()
+                    .push(mint(json!({"contents": "read", "checks": "read"})))
+                    .push(mint(json!({"contents": "read"}))),
+            )
+            .with("*/releases/tags/builds-main", 404)
+            .prevent_stray_requests();
+        for _ in 0..2 {
+            Source::open(&settings, api).await.unwrap();
+            assert!(!settings.hub_published(api, HEAD).await.unwrap());
+            assert_eq!(
+                settings.checksum(api, Binary::Hub, HEAD).await.unwrap(),
+                None
+            );
+        }
+        // One installation, two mints, four live release reads.
+        http.assert_sent_count(7);
+    }
+
     fn commit(sha: &str, parents: &[&str]) -> Commit {
         Commit {
             sha: sha.into(),
@@ -603,6 +682,75 @@ mod tests {
                 "{check} {binary:?} {required:?} {linux:?} {:?}",
                 workflow.map(|(status, _)| status)
             );
+        }
+    }
+
+    /// `FAILED` changed the Hub and orbit-dns. It uploaded the Hub, orbit-dns broke off, and its check is red. `HEAD`
+    /// changed only docs and built both again. Each is released from `HEAD` once that passed, and until then neither
+    /// from `FAILED`, although its Hub pair is whole. The Agent, which nobody changed, stays at `GREEN`.
+    #[laravel::test(app = crate::app::testing)]
+    async fn what_a_red_publication_uploaded_is_released_only_from_the_commit_that_restored_it() {
+        use laravel::http::client;
+        use serde_json::json;
+
+        let hub = Binary::Hub;
+        let dns = Binary::Server(Server::Dns);
+        let agent = Binary::Agent(Platform::LinuxX86_64);
+        let names: Vec<String> = [
+            (hub, GREEN),
+            (dns, GREEN),
+            (agent, GREEN),
+            (hub, FAILED),
+            (hub, HEAD),
+            (dns, HEAD),
+        ]
+        .iter()
+        .flat_map(|(binary, sha)| {
+            let name = binary.asset(sha);
+            [format!("{name}.sha256"), name]
+        })
+        .chain([dns.asset(FAILED)])
+        .collect();
+        let assets = json!(
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| json!({"name": name, "id": i, "size": 1, "state": "uploaded"}))
+                .collect::<Vec<_>>()
+        );
+        for (head, hub_and_dns) in [("success", HEAD), ("failure", GREEN)] {
+            let mut http = client::fake()
+                .with("*/repos/a/shop/releases/tags/builds-main", json!({"id": 7}))
+                .with("*/repos/a/shop/releases/7/assets?*", assets.clone())
+                .with(
+                    "*/repos/a/shop/commits?*",
+                    json!([
+                        {"sha": HEAD, "parents": [{"sha": FAILED}]},
+                        {"sha": FAILED, "parents": [{"sha": GREEN}]},
+                        {"sha": GREEN, "parents": []},
+                    ]),
+                );
+            for (sha, conclusion) in [(HEAD, head), (FAILED, "failure"), (GREEN, "success")] {
+                let run = |name: &str| {
+                    json!({"name": name, "app": {"slug": "github-actions"}, "head_sha": sha,
+                           "status": "completed", "conclusion": conclusion})
+                };
+                http = http.with(
+                    &format!("*/commits/{sha}/check-runs?*"),
+                    json!({"total_count": 2, "check_runs": [run(DEFAULT_CHECK), run(LINUX_CHECK)]}),
+                );
+            }
+            let _http = http.prevent_stray_requests();
+            let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
+            let source = Source {
+                settings: &settings,
+                api: "https://api.github.com",
+                token: "fixture".into(),
+            };
+            for (binary, expected) in [(hub, hub_and_dns), (dns, hub_and_dns), (agent, GREEN)] {
+                let found = source.inspect(binary, None, &HashSet::new()).await.unwrap();
+                assert_eq!(found.green.as_deref(), Some(expected), "{binary:?} {head}");
+            }
         }
     }
 
@@ -1084,6 +1232,40 @@ mod tests {
         }
     }
 
+    /// CI gave `FAILED` no build of its own, because `HEAD` was newer and covers it, and its checks are green all the
+    /// same. It is never selected and costs no check request. The release goes to `HEAD`, once that is green.
+    #[tokio::test]
+    async fn a_superseded_commit_is_released_only_through_the_newer_build_that_covers_it() {
+        let superseded = FAILED;
+        for (head_green, expected) in [(true, Some(HEAD)), (false, None)] {
+            let mut checked = Vec::new();
+            let selection = newest_green(
+                async |_| {
+                    Ok(vec![
+                        commit(HEAD, &[superseded]),
+                        commit(superseded, &[DEPLOYED]),
+                        commit(DEPLOYED, &[]),
+                    ])
+                },
+                Some(DEPLOYED),
+                |sha| sha != superseded,
+                |sha| {
+                    let green = sha == superseded || head_green;
+                    checked.push(sha);
+                    std::future::ready(Ok(green))
+                },
+                async |sha, base| {
+                    assert_eq!((sha.as_str(), base.as_str()), (HEAD, DEPLOYED));
+                    Ok(true)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(selection.green.as_deref(), expected);
+            assert_eq!(checked, [HEAD]);
+        }
+    }
+
     #[tokio::test]
     async fn release_lookups_bound_pages_and_checks_independently() {
         for published in [true, false] {
@@ -1242,5 +1424,122 @@ mod tests {
             parse_compare_descends_from(&diverged, BASE, UnknownBase::NotAncestor),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn linux_aarch64_agent_asset_name_stays_distinct_from_x86_64() {
+        let sha = "a".repeat(40);
+        assert_eq!(
+            Binary::Agent(Platform::LinuxX86_64).asset(&sha),
+            format!("orbit-agent-{sha}-linux-x86_64.tar.gz")
+        );
+        assert_eq!(
+            Binary::Agent(Platform::LinuxAarch64).asset(&sha),
+            format!("orbit-agent-{sha}-linux-aarch64.tar.gz")
+        );
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn rejected_release_token_is_evicted_while_rate_limited_token_is_kept(
+        _app: laravel::Application,
+    ) {
+        use laravel::http::client;
+        use orbit_hub_test_support::github::{TEST_KEY, store_app};
+        use serde_json::json;
+
+        store_app(TEST_KEY).await;
+        let api = "https://api.github.com";
+        let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
+        let expires = (chrono::Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339();
+        let mint_reply = |tok: &str| {
+            json!({
+                "token": tok,
+                "permissions": {"checks": "read", "contents": "read"},
+                "expires_at": expires,
+            })
+        };
+        let commits_reply = json!([{"sha": HEAD, "parents": []}]);
+
+        // 1. Warm the read cache, then hit a rate-limited 403 -> cached token is preserved and
+        //    the secondary backoff stays active in the GitHubApi ledger.
+        let http = client::fake()
+            .with("*/installation", json!({"id": 5}))
+            .with("*/access_tokens", mint_reply("tok-1"))
+            .with(
+                "*/repos/a/shop/commits?*",
+                client::sequence()
+                    .push(commits_reply.clone())
+                    .push(client::response().status(403).header("retry-after", "60")),
+            )
+            .prevent_stray_requests();
+        assert!(
+            settings
+                .is_same_or_descendant_on_main(api, HEAD, HEAD)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            settings
+                .is_same_or_descendant_on_main(api, HEAD, HEAD)
+                .await,
+            Err(GitHubError::Unavailable)
+        );
+        http.assert_sent_count(4);
+        drop(http);
+
+        // Cached token was NOT evicted by the rate-limited 403 (0 network calls).
+        let no_net = client::fake().prevent_stray_requests();
+        assert_eq!(
+            read_cache::resolve()
+                .await
+                .unwrap()
+                .token(api, &settings.repository, Permission::ReleaseRead)
+                .await
+                .unwrap(),
+            "tok-1"
+        );
+        // Backoff is still active on installation:5 -> request is shed pre-flight without network.
+        assert_eq!(
+            settings
+                .is_same_or_descendant_on_main(api, HEAD, HEAD)
+                .await,
+            Err(GitHubError::Unavailable)
+        );
+        no_net.assert_sent_count(0);
+        drop(no_net);
+
+        // 2. Clear rate-limit backoff, then hit non-rate-limited 401 and 403 -> each evicts the
+        //    cached token so the following release call mints a fresh token and recovers.
+        orbit_github_api::GitHubApi::resolve_current()
+            .await
+            .clear_quotas();
+        for (status, next_tok) in [(401, "tok-2"), (403, "tok-3")] {
+            let http = client::fake()
+                .with("*/installation", json!({"id": 5}))
+                .with("*/access_tokens", mint_reply(next_tok))
+                .with(
+                    "*/repos/a/shop/commits?*",
+                    client::sequence()
+                        .push(client::response().status(status).body("{}"))
+                        .push(commits_reply.clone()),
+                )
+                .prevent_stray_requests();
+            assert_eq!(
+                settings
+                    .is_same_or_descendant_on_main(api, HEAD, HEAD)
+                    .await,
+                Err(GitHubError::Unavailable),
+                "HTTP {status}"
+            );
+            assert!(
+                settings
+                    .is_same_or_descendant_on_main(api, HEAD, HEAD)
+                    .await
+                    .unwrap(),
+                "recovery after HTTP {status}"
+            );
+            // 1 rejected commit read + 1 installation + 1 fresh mint + 1 recovered commit read.
+            http.assert_sent_count(4);
+        }
     }
 }

@@ -1,0 +1,116 @@
+sequenceDiagram
+  %% kind: metrics.dashboard
+  autonumber
+  participant C as Hub · Dashboard caller
+  participant H as Hub · Metrics
+  participant A as Metrics node<br/>orbit-agent
+  participant P as Prometheus · 19090
+  C->>H: Ask for one resource or all it has access to, a UTC end and a period
+  %%> - a resource is one Project or one node, by its ID. The periods are `24h` in 24 hours, `7d` in 56 parts of three hours and `30d` in 30 UTC days
+  %%> - a question holds nothing else: no URL, no label and no query. It is internal to the Hub, and no browser asks it. The Dashboard read (`insights/dashboard`) asks it about all that its caller has access to
+  alt No resource, an unknown period or an end in the future
+    H-->>C: 422 validation.failed
+  else The caller has no access to the resource, or it does not exist
+    H-->>C: 403 metrics.scope_required
+    %%> The caller counts by its node's ID, also when that node was renamed since and another one has its name
+  else Metrics is not placed
+    H-->>C: 409 metrics.assignment_missing
+  else The node of the placement is gone, or has no active role that serves Routes
+    H-->>C: 409 metrics.node_unavailable
+    %%> The placement holds the node's ID. Another node that takes its name is not asked
+  else Admitted
+    H->>H: Resolve what the question reaches
+    %%> - one resource reaches itself. All of a caller with Hub access is the whole fleet. All of any other caller is its own node, the nodes it has a grant to and the Projects on them
+    %%> - the whole fleet goes along with the Projects that the Hub has. They limit no total, and only they are named in the list of Projects
+    %%> - a machine goes along with its ID, name, WireGuard address and the time it was added, because exporters label their series with the name and address
+    H->>A: metrics.dashboard with the resource, its reach, the epoch of the counters, the end and the period
+    %%> The question changes nothing on the node. While no agent takes calls it is sent again
+    par What the Hub counted, in whole hours
+      A->>P: Read deploys, delivered merges and task results by Project, and Operations by node
+      %%> - every selector names what the question reaches before anything is grouped. A node's Operations are found by its ID, which no other node gets. A Project is found by its ID within the current epoch, because a database restore can give the ID to another Project. What a Project counted before a restore is a gap
+      %%> - succeeded, failed and cancelled are series of their own, and so are completed and cancelled tasks
+      %%> - the merges that reached production are one histogram of the time they took. Its last bucket is how many there are. That is no number of deploys
+      %%> - each counter goes through `increase` before `sum`, over its hour and the scrape before it, so that an event between two hours belongs to one
+      opt The question reaches a Project
+        A->>P: Read completed tasks and succeeded deploys by Project
+        %%> - each takes one query for each window, which has all that is asked about its hours. It names the Projects that the question reaches, so no other one is read, ranked or counted
+        %%> - these are series that the totals read too, and their number is checked once for both. When this fails the totals stay
+      end
+      opt The question reaches a node or the whole fleet
+        A->>P: Read finished Operations by kind and status
+        %%> - one query for each window has all that is asked about its hours. It has the nodes that the question reaches, so no kind that ran only elsewhere is read, ranked or counted
+        %%> - a whole hour in which nothing of a kind finished is left out of what Prometheus sends. The scrapes of the kind say that it was zero. The numbers of 60 kinds for each hour of a month would not fit otherwise
+        %%> - their series are checked with those of the totals, and the totals stay when this fails
+      end
+      opt The question reaches the whole fleet
+        A->>P: Read the times of Operations by kind
+        %%> One query for each window reads the histogram of every kind over the whole window at once, with the sum and the count for the mean of all
+        A->>P: Read Operations on several nodes, the times of Operations and tokens by type and by model too
+        %%> Their series name no single node or Project. For any other question the answer leaves them out and lists them as omitted, and nothing is read
+      end
+    and How busy the machines are, in the buckets of the period
+      A->>P: Read CPU time, memory, the samples of each and the scrapes of all machines at once
+      %%> - no query is made for each machine. A series counts for a machine when it has both its name and its address, and only from when the machine was added
+      %%> - busy CPU is the share of CPU time that is neither `idle` nor `iowait`
+      %%> - an exporter that moved to another port in a bucket counts at each: the memory of each port counts by its samples, and the CPU time of each is read again for these machines and buckets alone, from one scrape to the next. So a port that is used again later has nothing of the time in between, and a restart takes away no more than itself. The bucket has the reason `moved`, because what passed between two ports is not known
+      %%> - memory in use is what is not available on Linux, and app, wired and compressed memory on macOS
+    and Their volumes, at the end of the period
+      A->>P: Read size, free and available space, and a week of both
+      %%> - every file system on a disk of the machine counts, with its boot partition. One in memory, on the network, over others or mounted read-only does not
+      %%> - what Incus mounts under a storage pool does not count either: containers, virtual machines, custom volumes and their snapshots in `/var/lib/incus/storage-pools/<pool>/`. They share the space of the pool, and come and go with the Instances. A pool that is mounted itself counts
+      %%> - at one end every period has the same volumes
+    end
+    %%> - 10 seconds and 2 MiB for an answer are the most. A counter can have 1000 series for one resource and 3000 for all, CPU time 4000 and volumes 1000. They are counted over the time that is read: both windows, and for volumes the week before the end
+    %%> - a part that fails or takes too long is a gap with its reason, and the others stay. The tokens by model say by themselves whether there are none or they could not be read. One of the four queries at a time is always kept for the smaller parts
+    P-->>A: Increases, resets, first values and scrapes of each hour, and how many scrapes had the counter
+    A->>A: Add the hours up to buckets, the current window and the previous one
+    %%> - buckets start at multiples of their length in UTC. The last one is the one that the end is in. It ends there and is marked `partial`. An end on a boundary ends the bucket before it
+    %%> - the previous window is the current one a period earlier, so as much time has passed in both. It has the same buckets, each a period earlier
+    %%> - estimates keep their fractions. An hour without an observation has no value and is never zero
+    %%> - scrapes are counted up to the very end. When the last minute before it has none, the one that was due is missing
+    %%> - times are the median and the 95th percentile, estimated within the buckets of the histogram. Without a finished Operation or a matched merge there is none, and never a time of zero
+    %%> - CPU and memory of a window are the mean of its buckets, by their length
+    A->>A: List the Projects with a completed task or a succeeded deploy in either window
+    %%> - at most 20, those with most of both together in the current window first. Then the previous window decides, and then the ID. `more` says that the question reaches others
+    %%> - each has both windows as a whole and their change, by the rules of the totals below. No buckets go along
+    %%> - when only the tasks or only the deploys could be read, the list has the Projects that these know, and says why the others are missing
+    A->>A: List the kinds of Operations that finished in either window
+    %%> - at most 20, those with most failures in the current window first, by whole failures. Then the highest 95th percentile decides, then the number that finished, and then the name. `other`, which has the kinds after the first 128, is last. `more` says that the question reaches others
+    %%> - each has the finished and the failed ones by the rules of the totals below, and the median and the 95th percentile of its time
+    %%> - a window that misses anything, that the kind is newer than, or whose last hour has only begun and has no scrape yet, has no median and no 95th percentile, and says why. The mean of all kinds has none either, but stays incomplete when it only misses what a new kind had finished before its first scrape
+    %%> - a question that does not reach the whole fleet gets `fleet_access_required` in place of each time, and no time is read
+    %%> - when only the numbers or only the times could be read, the list has the kinds that these know, and says why the others are missing
+    alt Every scrape is there and has the counter
+      Note over A: complete
+    else A scrape is missed or lacks the counter, or a counter goes back, starts above zero or continues in another epoch
+      Note over A: incomplete with its reasons<br/>A balance that was there before counts in no value
+    else More than five minutes without a scrape, no counter, or no scrape yet since the bucket began
+      Note over A: gap without a value
+      %%> A machine's CPU and memory are observed by their own samples, as an exporter can answer without one of them. Less than half of the samples of a bucket are a gap
+    end
+    opt At least 95% of the hours of each window are complete, and all hours of both have one epoch
+      A->>A: Compare the average per complete hour, times the length of the window
+      %%> - an hour that misses anything is left out as a whole. The hour in progress counts by its length
+      %%> - CPU and memory compare the mean of their complete buckets, by the same limit
+      %%> - a restore can hide from every hour, during an outage or between the windows. So the epochs of all hours count together
+      %%> - the times compare only between two complete windows
+    end
+    A->>A: Forecast when the fullest volume of each machine is full
+    alt Its size changed within the week
+      Note over A: no forecast: resized
+    else An hour of the week has no scrape of it, or the machine is newer
+      Note over A: no forecast: missing_history
+    else It does not grow, or takes more than a year to fill at its pace
+      Note over A: no forecast: not_growing
+    else It grows
+      Note over A: When the available space ends at the pace of the week
+    end
+    alt The node answers the question
+      A-->>H: Buckets and total of both windows, their coverage, the newest scrapes and what is omitted
+      %%> The Hub checks that the answer fits the question, compares complete windows and compares no incomplete times, nothing without a value and nothing in an hour with a restore, names only Projects that the question reaches, and gives times by kind to the whole fleet only. It calculates nothing
+      H-->>C: The answer as it is
+      %%> The Hub is updated before the agents. An answer without the list of Projects or of kinds comes from an older one: it stands, and only that list could not be read
+    else Too late, too large or unreadable
+      H-->>C: Every bucket as a gap with timed_out, too_large or unavailable
+    end
+  end

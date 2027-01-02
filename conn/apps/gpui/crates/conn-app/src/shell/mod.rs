@@ -11,8 +11,10 @@
 //! - Below [`NARROW_WINDOW_PX`] the thread list and the right panel lie over the thread
 //!   ([`narrow_overlay`]).
 
-use conn_theme::{Appearance, Rgba, ShellGeometry, Tokens, color_mix_oklab};
-pub(crate) use conn_ui::chrome::{CardClip, card_corners, card_fill};
+use conn_theme::{ShellGeometry, Tokens};
+pub(crate) use conn_ui::chrome::{
+    CardClip, card_corners, card_fill, muted_on_outer_shell, outer_shell_fill,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Bounds, Corners, Div, InteractiveElement as _, MouseButton, ParentElement as _, Pixels, Size,
@@ -21,6 +23,8 @@ use gpui_kit::{
 
 use crate::theme::hsla;
 
+/// The app's own font. What is not set in another stands in this one.
+pub(crate) const UI_FONT: &str = ".SystemUIFont";
 /// Left inset reserving space for macOS traffic lights (`x = 90px`).
 pub(crate) const MACOS_TRAFFIC_LIGHTS_INSET_PX: f32 = 90.0;
 /// The space of a card's fill around its content, on every side.
@@ -74,33 +78,23 @@ pub(crate) fn narrow_panel_width(viewport_w: f32) -> f32 {
     NARROW_PANEL_MAX_WIDTH_PX.min(viewport_w * NARROW_PANEL_WINDOW_FRACTION)
 }
 
-/// The outer shell's fill. The shared `shell_fill` also reaches Conn for iPhone, so the Mac's
-/// darker light shell is mixed here: opaque, as a tint over the window's material would take its
-/// colour from the wallpaper and lose the gaps between the light cards.
-#[must_use]
-pub(crate) fn outer_shell_fill(tokens: &Tokens) -> Rgba {
-    match tokens.appearance {
-        Appearance::Light => color_mix_oklab(tokens.sidebar, 0.95, tokens.foreground),
-        Appearance::Dark => tokens.shell_fill,
-    }
-}
-
-/// `muted` text or an icon as it stands on the outer shell (the headers): darker in light, to
-/// keep a contrast of 4.5:1.
-#[must_use]
-pub(crate) fn muted_on_outer_shell(tokens: &Tokens, muted: Rgba) -> Rgba {
-    match tokens.appearance {
-        Appearance::Light => color_mix_oklab(muted, 0.92, Rgba::new(0.0, 0.0, 0.0, 1.0)),
-        Appearance::Dark => muted,
-    }
-}
-
 /// Which sides of a card have a gap and another card. The gap is a column of its own, so only the
 /// other sides keep the inset to the window's edge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Beside {
     pub(crate) left: bool,
     pub(crate) right: bool,
+}
+
+impl Beside {
+    /// The card's left and right margin in the shell.
+    #[must_use]
+    pub(crate) fn margins_px(self, geometry: &ShellGeometry) -> (f32, f32) {
+        let margin = |beside: bool| {
+            if beside { 0.0 } else { geometry.shell_inset_px }
+        };
+        (margin(self.left), margin(self.right))
+    }
 }
 
 /// The corners of a card's content, inside its [`CARD_EDGE_PX`].
@@ -117,17 +111,16 @@ pub(crate) fn inset_card(
     beside: Beside,
     content: Div,
 ) -> Div {
-    let inset = px(geometry.shell_inset_px);
-    let margin = |beside: bool| if beside { px(0.0) } else { inset };
+    let (left, right) = beside.margins_px(geometry);
     div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .ml(margin(beside.left))
-        .mr(margin(beside.right))
-        .mb(inset)
+        .ml(px(left))
+        .mr(px(right))
+        .mb(px(geometry.shell_inset_px))
         .p(px(CARD_EDGE_PX))
         .rounded(px(geometry.shell_corner_px))
         .bg(hsla(card_fill(tokens)))

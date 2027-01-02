@@ -6,14 +6,16 @@ use crate::store::{Draft, StoreResult, Tx};
 
 use super::message::{as_notice, queued_provider_thread};
 use super::organize::is_delegated_completion;
-use super::queue::{hold_queue, is_buffered_provider_notification, message_turn_item};
+use super::queue::{
+    hold_queue, is_buffered_provider_notification, message_turn_item, queued_voice_run,
+};
 use super::stop::write_interrupt_result;
 use super::{Effect, active_run, is_live, is_null, queued_runs_in_delivery_order};
 
 /// Starts the next queued run when nothing is active (`startNextQueuedRun`). `only` picks one
 /// queued run, as `queued-run.start` does. Returns the effect that starts it.
 /// Whether the next queued run the queue would start runs on the failed run's provider.
-/// Stale pull request wakes at the head of the queue are dropped first, as upstream's
+/// Stale Orbit and pull request wakes at the head of the queue are dropped first, as upstream's
 /// `startNextQueuedRun` drops them before it compares providers.
 pub(crate) fn next_runs_on_failed_provider(
     tx: &mut Tx<'_>,
@@ -33,20 +35,21 @@ pub(crate) fn next_runs_on_failed_provider(
         else {
             return Ok(false);
         };
-        let message = match next["userMessageId"].as_str() {
-            Some(id) => tx.entity(thread_id, "messages", id)?,
-            None => None,
-        };
+        let message_id = next["userMessageId"].as_str().unwrap_or_default();
+        let message = tx.entity(thread_id, "messages", message_id)?;
         // Only a pull request wake needs the thread's history.
-        let stale = match message.filter(crate::pull_requests::is_watch_wake) {
-            Some(message) => crate::pull_requests::stale_wake(
-                &thread,
-                &tx.entities(thread_id, "messages")?,
-                &message,
-            ),
-            None => false,
-        };
-        if !stale {
+        let stale = message
+            .as_ref()
+            .is_some_and(|m| super::queue::stale_continuation(m, &thread))
+            || match message.filter(crate::pull_requests::is_watch_wake) {
+                Some(message) => crate::pull_requests::stale_wake(
+                    &thread,
+                    &tx.entities(thread_id, "messages")?,
+                    &message,
+                ),
+                None => false,
+            };
+        if !stale && !crate::orbit_tasks::stale_wake(tx, thread_id, message_id)? {
             break next;
         }
         let id = next["id"].as_str().unwrap_or_default().to_owned();
@@ -97,6 +100,35 @@ pub(crate) fn worktree_setup_pending(tx: &Tx<'_>, thread_id: &str) -> StoreResul
             .entities(thread_id, "runs")?
             .iter()
             .any(failed_worktree_setup))
+}
+
+/// Usage limits are checked at turn start, so they do not hold other providers.
+pub(crate) fn failure_holds_queue(failure: &Value) -> bool {
+    !matches!(
+        failure["class"].as_str(),
+        Some("validation_error" | "usage_limit")
+    )
+}
+
+/// A declined steer or a wake can arrive after the queue was held. Only the last
+/// executed run can still impose its failure hold on work returning to its provider.
+pub(super) fn failed_run_holds_follow_up(
+    tx: &Tx<'_>,
+    thread_id: &str,
+    source: Option<&str>,
+    instance: &str,
+) -> StoreResult<bool> {
+    if active_run(tx, thread_id)?.is_some() {
+        return Ok(false);
+    }
+    let Some(run) = latest_executed_run(tx, thread_id)? else {
+        return Ok(false);
+    };
+    Ok(source.is_none_or(|id| run["id"] == id)
+        && run["providerInstanceId"] == instance
+        && crate::shell::latest_root_failure(tx, thread_id, Some(&run))?
+            .as_ref()
+            .is_some_and(failure_holds_queue))
 }
 
 /// `usageLimitHoldsQueue`: the provider instance's last run failed on its usage limit, and
@@ -227,13 +259,19 @@ pub(super) fn start_next_queued_as(
     if active_run(tx, thread_id)?.is_some() {
         return Ok(None);
     }
+    // Its turn works already, also during the call, so nothing else can go first.
+    let voice = queued_voice_run(tx, thread_id)?;
+    if voice.is_none() && tx.voice_call_withholds(thread_id) {
+        return Ok(None);
+    }
+    let voice = voice.and_then(|run| run["id"].as_str().map(str::to_owned));
     let Some(thread) = tx.thread(thread_id)? else {
         return Ok(None);
     };
     if !thread["archivedAt"].is_null() {
         return Ok(None);
     }
-    let mut only = only;
+    let mut only = voice.as_deref().or(only);
     let mut run = loop {
         let next = queued_runs_in_delivery_order(tx, thread_id)?
             .into_iter()
@@ -252,7 +290,11 @@ pub(super) fn start_next_queued_as(
         // So is a question wake whose question or task moved on (`cancelStaleQuestionWakes`),
         // and an annotation run queued before annotations became claims: its saved prompt may
         // name pins that are gone or claimed since.
-        let stale = is_legacy_annotation_run(&run)
+        let stale = message
+            .as_ref()
+            .is_some_and(|m| super::queue::stale_continuation(m, &thread))
+            || is_legacy_annotation_run(&run)
+            || crate::orbit_tasks::stale_wake(tx, thread_id, message_id)?
             || match &message {
                 Some(message) => crate::families::stale_question_wake(tx, thread_id, message)?,
                 None => false,
@@ -264,24 +306,12 @@ pub(super) fn start_next_queued_as(
             }
             continue;
         }
-        let Some(message) = message.filter(|m| m["notification"]["source"]["kind"] == "monitor")
-        else {
-            break run;
-        };
-        let messages = tx.entities(thread_id, "messages")?;
-        if crate::pull_requests::stale_wake(&thread, &messages, &message) {
+        if let Some(message) = message
+            && crate::pull_requests::for_delivery(tx, thread_id, message)?.is_none()
+        {
             finish_run(tx, thread_id, &run_id, "cancelled", None)?;
             only = None;
             continue;
-        }
-        if let Some(mut current) = crate::pull_requests::current_wake(&thread, &messages, &message)
-        {
-            current["updatedAt"] = json!(tx.now());
-            let mut write = Draft::new(thread_id, "message.updated", current).run(Some(&run_id));
-            if let Some(root) = run["rootNodeId"].as_str() {
-                write = write.node(Some(root));
-            }
-            tx.append(write)?;
         }
         break run;
     };
@@ -293,14 +323,14 @@ pub(super) fn start_next_queued_as(
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    if usage_limit_holds(tx, thread_id, &instance, now.as_deref())? {
+    if voice.is_none() && usage_limit_holds(tx, thread_id, &instance, now.as_deref())? {
         return Ok(None);
     }
     run["modelSelection"] = selection;
     run["providerInstanceId"] = json!(instance);
     // A provider turned off for the project holds the queue for the user instead of starting
     // it (`startNextQueuedRun`).
-    if !tx.queue_enabled(thread["projectId"].as_str(), &instance) {
+    if voice.is_none() && !tx.queue_enabled(thread["projectId"].as_str(), &instance) {
         hold_queue(tx, thread_id)?;
         return Ok(None);
     }
@@ -329,7 +359,7 @@ pub(super) fn start_next_queued_as(
     };
     let message = tx.entity(thread_id, "messages", &message_id)?;
     // A run queued for another instance than the last run carries the history there.
-    let switch = if run["freshContext"] == true {
+    let switch = if run["freshContext"] == true || voice.is_some() {
         None
     } else {
         crate::provider_handoff::prepare(

@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 
+use conn_contract::ThreadOrbitTask;
 use conn_engine::BoxFuture;
 use serde_json::{Value, json};
 
@@ -52,8 +53,41 @@ pub enum FilingError {
     Rejected,
 }
 
-/// The Hub's thread filings, for this server's environment. `conn-server` sends them over
-/// HTTP; tests use a fake.
+/// The Conn thread that owns an Orbit task, as the Hub names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskOwner {
+    pub environment_id: String,
+    pub thread_id: String,
+}
+
+/// An Orbit task as the Hub answers it: its owner and what the owner's `orbitTasks` shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnedTask {
+    pub owner: Option<TaskOwner>,
+    pub task: ThreadOrbitTask,
+}
+
+/// Why a Hub task call gave no answer to use. It holds no text from the Hub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskOwnerError {
+    /// The Hub did not answer, answered too much, or failed on its side.
+    Unavailable,
+    /// The Hub answered 2xx with a body this version cannot read.
+    Invalid,
+    /// `401` or `403`: this Node lacks access to the task's Project.
+    Denied,
+    /// `404`: the Hub knows no such task.
+    UnknownTask,
+    /// `409 tasks.owner_locked`: the task ended and keeps its owner.
+    Ended,
+    /// `409 tasks.owner_busy`: the new owner already runs another task.
+    OwnerBusy,
+    /// Another `409`, or `422`: the Hub refused the change.
+    Rejected,
+}
+
+/// The Hub's records about this environment's threads: their filings and the Orbit tasks they
+/// own. `conn-server` sends them over HTTP; tests use a fake.
 pub trait ThreadFilings: Send + Sync {
     /// `GET .../thread-filings`: every filing in `environment_id`, in one call.
     fn list(&self, environment_id: String)
@@ -71,6 +105,12 @@ pub trait ThreadFilings: Send + Sync {
         environment_id: String,
         thread_id: String,
     ) -> BoxFuture<'_, Result<bool, FilingError>>;
+    /// `PATCH /api/v1/tasks/{task}` with `owner`.
+    fn set_task_owner(
+        &self,
+        task_id: i64,
+        owner: TaskOwner,
+    ) -> BoxFuture<'_, Result<OwnedTask, TaskOwnerError>>;
 }
 
 /// The filings of one environment, by thread id, read once per tool call.
@@ -129,6 +169,10 @@ pub(crate) mod fake {
         /// Projects the Hub knows: id to current slug.
         pub(crate) projects: HashMap<i64, String>,
         pub(crate) calls: Vec<Call>,
+        /// Tasks the Hub knows, by id.
+        pub(crate) tasks: HashMap<i64, OwnedTask>,
+        /// When set, every owner change fails with it.
+        pub(crate) owner_failure: Option<TaskOwnerError>,
         /// When set, every call fails with it.
         pub(crate) failure: Option<FilingError>,
     }
@@ -228,6 +272,23 @@ pub(crate) mod fake {
                 }
                 Ok(state.filings.remove(&(environment_id, thread_id)).is_some())
             })
+        }
+
+        fn set_task_owner(
+            &self,
+            task_id: i64,
+            owner: TaskOwner,
+        ) -> BoxFuture<'_, Result<OwnedTask, TaskOwnerError>> {
+            let mut state = self.state.lock().unwrap();
+            let answer = match (state.owner_failure, state.tasks.get_mut(&task_id)) {
+                (Some(failure), _) => Err(failure),
+                (None, None) => Err(TaskOwnerError::UnknownTask),
+                (None, Some(task)) => {
+                    task.owner = Some(owner);
+                    Ok(task.clone())
+                }
+            };
+            Box::pin(std::future::ready(answer))
         }
     }
 }

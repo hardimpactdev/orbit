@@ -43,6 +43,30 @@ const SMOKE_CHECK_LIMIT: Duration = Duration::from_secs(30);
 const CHECK_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// Maximum entries inspected while detecting the single top-level folder.
 const MAX_INSPECT_ENTRIES: usize = 100_000;
+/// Maximum ELF program header table bytes read during static binary verification.
+const MAX_ELF_PHDR_BYTES: u64 = 1024 * 1024;
+const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
+const ELF_CLASS_64: u8 = 2;
+const ELF_DATA_LSB: u8 = 1;
+const ELF_TYPE_EXEC: u16 = 2;
+const ELF_TYPE_DYN: u16 = 3;
+#[cfg(any(test, target_arch = "x86_64"))]
+const ELF_MACHINE_X86_64: u16 = 62;
+#[cfg(any(test, target_arch = "aarch64"))]
+const ELF_MACHINE_AARCH64: u16 = 183;
+const ELF_PT_INTERP: u32 = 3;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const HOST_ELF_TARGET: Option<(u16, &str)> = Some((ELF_MACHINE_X86_64, "x86_64"));
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const HOST_ELF_TARGET: Option<(u16, &str)> = Some((ELF_MACHINE_AARCH64, "aarch64"));
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+compile_error!("unsupported Linux architecture for Conn Server ELF verification");
+#[cfg(not(target_os = "linux"))]
+const HOST_ELF_TARGET: Option<(u16, &str)> = None;
 
 /// Files required in every unpacked Conn Server release: `(relative_path, must_be_executable)`.
 const REQUIRED_FILES: &[(&str, bool)] = &[
@@ -57,7 +81,7 @@ const REQUIRED_FILES: &[(&str, bool)] = &[
 ];
 
 /// Whether `name` is a semver release folder name (`0.7.3`, `1.0.0-rc.1`).
-pub(crate) fn is_semver_release(name: &str) -> bool {
+fn is_semver_release(name: &str) -> bool {
     let (core, pre) = match name.split_once('-') {
         Some((core, pre)) => (core, Some(pre)),
         None => (name, None),
@@ -287,6 +311,20 @@ fn install_release(
     archive: &Path,
     standalone: bool,
 ) -> Result<bool, String> {
+    // Enforce static ELF architecture matching in production Linux builds before executing the
+    // staged binary; unit tests exercise `verify_staged_binary_elf` directly alongside shell-stub
+    // smoke tests.
+    let verify_elf = cfg!(all(target_os = "linux", not(test)));
+    install_release_with_elf_check(root, id, archive, standalone, verify_elf)
+}
+
+fn install_release_with_elf_check(
+    root: &Path,
+    id: &str,
+    archive: &Path,
+    standalone: bool,
+    verify_elf: bool,
+) -> Result<bool, String> {
     if !stage::plain_name(id) || !is_conn_server_id(id) {
         return Err(format!(
             "Conn Server id {id:?} is not a valid SHA-256 digest, commit SHA or semver"
@@ -327,6 +365,9 @@ fn install_release(
     .map_err(|e| format!("the Conn Server {id} archive does not unpack: {e}"))?;
 
     verify_required_files(stage.path(), id)?;
+    if verify_elf && let Some((expected_machine, expected_arch)) = HOST_ELF_TARGET {
+        verify_staged_binary_elf(stage.path(), id, expected_machine, expected_arch)?;
+    }
     smoke_test(root, stage.path(), id)?;
 
     if standalone {
@@ -413,6 +454,101 @@ fn verify_required_files(staged: &Path, id: &str) -> Result<(), String> {
         if !ok {
             let kind = if must_exec { "executable " } else { "" };
             return Err(format!("the Conn Server {id} archive has no {kind}{rel}"));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies the staged `conn-server` binary is a static 64-bit little-endian ELF for the expected
+/// Linux host architecture (`x86_64` or `aarch64`) with no `PT_INTERP` program interpreter.
+/// Runs before `smoke_test` so cross-arch or dynamically linked binaries are never executed.
+fn verify_staged_binary_elf(
+    staged: &Path,
+    id: &str,
+    expected_machine: u16,
+    expected_arch: &str,
+) -> Result<(), String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let path = staged.join(BINARY_NAME);
+    let mut file =
+        fs::File::open(&path).map_err(|e| format!("Conn Server {id}: read binary header: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Conn Server {id}: stat binary: {e}"))?
+        .len();
+    if file_len < 64 {
+        return Err(format!(
+            "Conn Server {id}: conn-server is not an ELF executable"
+        ));
+    }
+    let mut header = [0u8; 64];
+    file.read_exact(&mut header)
+        .map_err(|e| format!("Conn Server {id}: read ELF header: {e}"))?;
+    let (e_phoff, e_phentsize, e_phnum) =
+        parse_and_check_elf_header(&header, file_len, expected_machine, expected_arch)
+            .map_err(|e| format!("Conn Server {id}: {e}"))?;
+    let table_len = usize::from(e_phentsize).saturating_mul(usize::from(e_phnum));
+    file.seek(SeekFrom::Start(e_phoff))
+        .map_err(|e| format!("Conn Server {id}: seek ELF program headers: {e}"))?;
+    let mut phdrs = vec![0u8; table_len];
+    file.read_exact(&mut phdrs)
+        .map_err(|e| format!("Conn Server {id}: read ELF program headers: {e}"))?;
+    check_elf_program_headers(&phdrs, e_phentsize, e_phnum)
+        .map_err(|e| format!("Conn Server {id}: {e}"))
+}
+
+fn parse_and_check_elf_header(
+    header: &[u8; 64],
+    file_len: u64,
+    expected_machine: u16,
+    expected_arch: &str,
+) -> Result<(u64, u16, u16), String> {
+    if header[0..4] != ELF_MAGIC {
+        return Err("conn-server is not an ELF executable".into());
+    }
+    if header[4] != ELF_CLASS_64 || header[5] != ELF_DATA_LSB {
+        return Err("conn-server is not a 64-bit little-endian ELF".into());
+    }
+    let e_type = u16::from_le_bytes([header[16], header[17]]);
+    if e_type != ELF_TYPE_EXEC && e_type != ELF_TYPE_DYN {
+        return Err(format!(
+            "conn-server ELF type {e_type} is not an executable"
+        ));
+    }
+    let e_machine = u16::from_le_bytes([header[18], header[19]]);
+    if e_machine != expected_machine {
+        return Err(format!(
+            "conn-server ELF machine {e_machine} does not match host architecture {expected_arch}"
+        ));
+    }
+    let e_phoff = u64::from_le_bytes([
+        header[32], header[33], header[34], header[35], header[36], header[37], header[38],
+        header[39],
+    ]);
+    let e_phentsize = u16::from_le_bytes([header[54], header[55]]);
+    let e_phnum = u16::from_le_bytes([header[56], header[57]]);
+    let table_len = u64::from(e_phentsize).checked_mul(u64::from(e_phnum));
+    let table_end = table_len.and_then(|len| e_phoff.checked_add(len));
+    if e_phnum == 0
+        || e_phentsize < 56
+        || e_phoff < 64
+        || table_len.is_none_or(|len| len > MAX_ELF_PHDR_BYTES)
+        || table_end.is_none_or(|end| end > file_len)
+    {
+        return Err("conn-server ELF program headers are missing or invalid".into());
+    }
+    Ok((e_phoff, e_phentsize, e_phnum))
+}
+
+fn check_elf_program_headers(phdrs: &[u8], e_phentsize: u16, e_phnum: u16) -> Result<(), String> {
+    let stride = usize::from(e_phentsize);
+    for i in 0..usize::from(e_phnum) {
+        let off = i * stride;
+        let p_type =
+            u32::from_le_bytes([phdrs[off], phdrs[off + 1], phdrs[off + 2], phdrs[off + 3]]);
+        if p_type == ELF_PT_INTERP {
+            return Err("conn-server is dynamically linked (names a program interpreter)".into());
         }
     }
     Ok(())
@@ -846,5 +982,74 @@ mod tests {
 
         let good = valid_conn_server_tarball(tmp.path(), "conn-server-0.7.7-linux-x64");
         assert_eq!(install(&root, "0.7.7", &good), Ok(true));
+    }
+
+    fn minimal_static_elf(machine: u16, dynamic: bool) -> Vec<u8> {
+        let phnum: u16 = if dynamic { 2 } else { 1 };
+        let mut buf = vec![0u8; 64 + usize::from(phnum) * 56];
+        buf[0..4].copy_from_slice(&ELF_MAGIC);
+        buf[4] = ELF_CLASS_64;
+        buf[5] = ELF_DATA_LSB;
+        buf[6] = 1;
+        buf[16..18].copy_from_slice(&ELF_TYPE_DYN.to_le_bytes());
+        buf[18..20].copy_from_slice(&machine.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&phnum.to_le_bytes());
+        // PT_LOAD = 1
+        buf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        if dynamic {
+            buf[120..124].copy_from_slice(&ELF_PT_INTERP.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn verify_staged_binary_elf_enforces_matching_static_arch_and_refuses_cross_arch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write_bin = |bytes: &[u8]| {
+            let p = tmp.path().join(BINARY_NAME);
+            fs::write(&p, bytes).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // Static x86_64 passes x86_64, fails aarch64.
+        write_bin(&minimal_static_elf(ELF_MACHINE_X86_64, false));
+        assert_eq!(
+            verify_staged_binary_elf(tmp.path(), "0.7.7", ELF_MACHINE_X86_64, "x86_64"),
+            Ok(())
+        );
+        let err = verify_staged_binary_elf(tmp.path(), "0.7.7", ELF_MACHINE_AARCH64, "aarch64")
+            .unwrap_err();
+        assert!(
+            err.contains("does not match host architecture aarch64"),
+            "{err}"
+        );
+
+        // Static aarch64 passes aarch64, fails x86_64.
+        write_bin(&minimal_static_elf(ELF_MACHINE_AARCH64, false));
+        assert_eq!(
+            verify_staged_binary_elf(tmp.path(), "0.7.7", ELF_MACHINE_AARCH64, "aarch64"),
+            Ok(())
+        );
+        let err = verify_staged_binary_elf(tmp.path(), "0.7.7", ELF_MACHINE_X86_64, "x86_64")
+            .unwrap_err();
+        assert!(
+            err.contains("does not match host architecture x86_64"),
+            "{err}"
+        );
+
+        // Dynamic binaries (PT_INTERP) are rejected for both arches.
+        write_bin(&minimal_static_elf(ELF_MACHINE_AARCH64, true));
+        let err = verify_staged_binary_elf(tmp.path(), "0.7.7", ELF_MACHINE_AARCH64, "aarch64")
+            .unwrap_err();
+        assert!(err.contains("dynamically linked"), "{err}");
+
+        // Non-ELF (shell script / Mach-O) is rejected.
+        write_bin(b"#!/bin/sh\necho conn-server 0.7.7\n");
+        let err = verify_staged_binary_elf(tmp.path(), "0.7.7", ELF_MACHINE_AARCH64, "aarch64")
+            .unwrap_err();
+        assert!(err.contains("not an ELF"), "{err}");
     }
 }

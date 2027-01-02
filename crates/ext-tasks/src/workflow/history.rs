@@ -6,12 +6,13 @@
 
 use orbit_proto::instance_check::Commit;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use crate::receipt::{Finding, FindingId, Inventory, Review};
 
-/// The completed reviews of one delivery loop. Approval still wins on the last one. A loop that is one known blocker
-/// away from approval has one more ([`History::earns_final_review`]).
-const REVIEW_LIMIT: usize = 4;
+/// The most completed reviews of one delivery loop. Approval still wins on the last one. Blockers left after it stop the
+/// loop, however few they are.
+const REVIEW_LIMIT: usize = 3;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct History {
@@ -31,6 +32,8 @@ struct Round {
     commit: Option<Commit>,
     /// Every finding unresolved after the round. `None` when it is not known, which is never the same as none.
     blockers: Option<Vec<Finding>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    still_blocking: BTreeMap<FindingId, String>,
 }
 
 /// What a review did to the findings of the review before it, by finding ID.
@@ -114,6 +117,7 @@ impl History {
                 handoff: None,
                 commit: None,
                 blockers: None,
+                still_blocking: BTreeMap::new(),
             });
         }
     }
@@ -124,6 +128,7 @@ impl History {
             handoff: Some(handoff),
             commit,
             blockers: None,
+            still_blocking: BTreeMap::new(),
         });
     }
 
@@ -154,6 +159,14 @@ impl History {
             Some(round) => round.blockers.as_deref(),
             None => Some(&[]),
         }
+    }
+
+    pub(super) fn still_blocking_evidence(&self, id: FindingId) -> Option<&str> {
+        self.rounds
+            .last()?
+            .still_blocking
+            .get(&id)
+            .map(String::as_str)
     }
 
     /// What the implementer must address after `review`: every open finding, or the review's own when they are not known.
@@ -209,26 +222,13 @@ impl History {
             handoff: Some(handoff),
             commit: Some(review.commit().clone()),
             blockers: Some(review.findings().to_vec()),
+            still_blocking: review.still_blocking(),
         });
     }
 
     /// Whether the loop had its last review.
     pub(super) fn spent(&self) -> bool {
-        let completed = self.completed();
-        completed > REVIEW_LIMIT || (completed == REVIEW_LIMIT && !self.earns_final_review())
-    }
-
-    /// Whether the last review at the limit left one blocker, fewer than the review before it, on another commit. One
-    /// final review may then follow. A loop with a review whose findings are unknown never earns it.
-    fn earns_final_review(&self) -> bool {
-        let rounds = self.current();
-        let [.., before, last] = rounds else {
-            return false;
-        };
-        rounds.iter().all(|round| round.blockers.is_some())
-            && last.blocking() == Some(1)
-            && last.leaves_fewer_than(before)
-            && matches!((&before.commit, &last.commit), (Some(before), Some(last)) if before != last)
+        self.completed() >= REVIEW_LIMIT
     }
 
     /// Whether the last review ends the automatic repairs. From the second one it must leave fewer blockers than the

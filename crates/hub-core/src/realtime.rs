@@ -751,6 +751,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 wireguard_ip: n.wireguard_ip.clone(),
                 lan_ip: n.lan_ip.clone(),
                 dns_server_override: None,
+                login_user: None,
                 agent: n.agent != 0,
                 settings: orbit_proto::RoleSettings {
                     devices: n.devices.map(|on| on != 0),
@@ -775,11 +776,13 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                     recorded: None,
                     ahead: None,
                     sources: None,
+                    switch: None,
+                    highest: 0,
                 },
             };
             let newest = state.node_states.newest(&n.name);
             let items = converge::items(
-                &converge::desired(&db_node, &[], None, n.approval.of(&n.name)),
+                &converge::desired(&db_node, &[], None, n.approval.of(&db_node).as_ref()),
                 newest.as_ref().map(|(s, _)| s),
                 None,
             );
@@ -1451,13 +1454,23 @@ mod tests {
             let back = tokio::time::timeout(LIMIT, client.connected()).await;
             back.unwrap_or_else(|_| panic!("{name} is not back"));
         }
-        // A subscription opens again a moment after its connection.
+        // A subscription opens again a moment after its connection. The node that came back is news as well.
+        let mut deleted = async || {
+            loop {
+                let (_, notice) = heard(&mut changes).await;
+                match notice["type"].as_str() {
+                    Some("instance.deleted") => return notice["id"].as_i64().unwrap(),
+                    Some("node.updated") if notice["id"] == "nick" => {}
+                    _ => panic!("unexpected: {notice}"),
+                }
+            }
+        };
         let again = async {
             for id in 31.. {
                 state.events.send(instance_deleted(id));
                 let soon = Duration::from_millis(200);
-                if let Ok((_, notice)) = tokio::time::timeout(soon, heard(&mut changes)).await {
-                    return notice["id"].as_i64().unwrap();
+                if let Ok(id) = tokio::time::timeout(soon, deleted()).await {
+                    return id;
                 }
             }
             unreachable!()

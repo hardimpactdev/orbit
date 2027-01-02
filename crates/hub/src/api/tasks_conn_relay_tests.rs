@@ -266,7 +266,9 @@ async fn task_instance(state: &crate::api::tests::TestState, project: i64, name:
     db::instances::set_status(instance.id, "active", now)
         .await
         .unwrap();
-    db::instances::restrict_guest(instance.id).await.unwrap();
+    db::instances::restrict_guest(instance.id, db::instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     db::conn::reserve(instance.id, NODE, "127.0.0.1", (11000, 11001), now)
         .await
         .unwrap()
@@ -517,7 +519,7 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
         }))).await;
         assert_eq!(status, StatusCode::CREATED, "{price}");
 
-        // Reads never reach Conn: the agent list and the task answer what the last workflow checkpoint stored (nothing
+        // Reads never reach Conn: the agent list and the task answer what the last pull stored (nothing
         // yet), however often, over HTTP and MCP, with no metrics read on the sidecar.
         let agents_path = format!("{T}/{task}/agents");
         for _ in 0..2 {

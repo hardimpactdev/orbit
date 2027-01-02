@@ -10,17 +10,23 @@ mod eviction;
 
 const REFUSED: &str = "tasks.pr_merge.direct_merge_refused";
 
-fn enqueues(github: &MockGitHub) -> Vec<u64> {
+pub(super) fn enqueues(github: &MockGitHub) -> Vec<u64> {
     github.lock().unwrap().enqueues.clone()
 }
 
-fn merges(github: &MockGitHub) -> Vec<(u64, String)> {
+pub(super) fn merges(github: &MockGitHub) -> Vec<(u64, String)> {
     github.lock().unwrap().merges.clone()
 }
 
-async fn published(s: &TestState, github: &MockGitHub) -> i64 {
+pub(super) async fn published(s: &TestState, github: &MockGitHub) -> i64 {
     let project = auto_merge_project(s).await;
-    let (task, _) = task(project, BRANCH, SERVING_NODE).await;
+    if db::get_node(BUILD_NODE).await.unwrap().is_none() {
+        db::insert_node(BUILD_NODE, "10.44.0.42", &["app-dev".into()], Utc::now())
+            .await
+            .unwrap();
+    }
+    super::webhook::build_node_online(s).await;
+    let (task, _) = task(project, BRANCH, BUILD_NODE).await;
     publication(task, 61, HEAD).await;
     let mut pull = pull_json(61, BRANCH);
     pull["mergeable"] = json!(true);
@@ -30,7 +36,7 @@ async fn published(s: &TestState, github: &MockGitHub) -> i64 {
     task
 }
 
-async fn tick_operation(app: &Application, task: i64) -> db::Operation {
+pub(super) async fn tick_operation(app: &Application, task: i64) -> db::Operation {
     let before = operations("tasks.pr_merge").await;
     tick().await;
     let after = operations("tasks.pr_merge").await;
@@ -560,7 +566,7 @@ async fn a_manual_405_holds_the_head_on_the_next_manual_attempt() {
     .await;
 }
 
-fn no_writes(github: &MockGitHub) {
+pub(super) fn no_writes(github: &MockGitHub) {
     let calls = github.lock().unwrap();
     assert!(calls.enqueues.is_empty(), "{:?}", calls.enqueues);
     assert!(calls.merges.is_empty(), "{:?}", calls.merges);
@@ -794,6 +800,8 @@ async fn a_reviewed_fix_updates_the_same_pr_despite_the_prior_ci_hold_and_never_
                 let pull = gh.pulls.get_mut(&61).unwrap();
                 pull["head"]["sha"] = json!(MOVED);
                 pull["draft"] = json!(draft);
+                pull["title"] = json!("Edited on GitHub");
+                pull["body"] = json!("Previous review");
                 gh.ci_reads
             };
             let updated = host
@@ -801,6 +809,7 @@ async fn a_reviewed_fix_updates_the_same_pr_despite_the_prior_ci_hold_and_never_
                     instance,
                     orbit_extension::ReviewedPullRequest {
                         draft: false,
+                        preserve_body: false,
                         commit: orbit_proto::instance_check::Commit::parse(MOVED).unwrap(),
                         title: "Ready".into(),
                         body: "Reviewed".into(),
@@ -816,7 +825,7 @@ async fn a_reviewed_fix_updates_the_same_pr_despite_the_prior_ci_hold_and_never_
                 let gh = github.lock().unwrap();
                 assert_eq!(
                     (&gh.pulls[&61]["title"], &gh.pulls[&61]["body"]),
-                    (&json!("Ready"), &json!("Reviewed"))
+                    (&json!("Edited on GitHub"), &json!("Reviewed"))
                 );
             }
             assert_eq!(github.lock().unwrap().ci_reads, reads);
@@ -862,6 +871,10 @@ async fn managed_draft_requires_all_objectives_and_the_live_head_even_with_auto_
     app.scope(async || {
         let s = state(&app).await;
         let task = webhook::red_ci_task(&s, &github).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "off"})).await.0,
+            StatusCode::OK
+        );
         managed_draft(task, HEAD, DraftReview::Received).await;
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
@@ -895,14 +908,23 @@ async fn managed_draft_requires_all_objectives_and_the_live_head_even_with_auto_
         assert_eq!(github.lock().unwrap().ready_calls, 0);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(HEAD);
         tick().await;
-        tick().await;
-        assert_eq!(github.lock().unwrap().pulls[&61]["draft"], false);
-        // Keep a human's explicit conversion back to draft.
-        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
-        tick().await;
+        crate::extensions::settle_background().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (_, body) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            if body["data"]["status"] == "completed" {
+                assert_eq!(body["data"]["merged_at"], Value::Null, "{body}");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "auto_merge: off task never completed after draft promotion: {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let gh = github.lock().unwrap();
         assert_eq!(gh.ready_calls, 1);
-        assert_eq!(gh.pulls[&61]["draft"], true);
+        assert_eq!(gh.pulls[&61]["draft"], false);
         assert!(gh.enqueues.is_empty() && gh.merges.is_empty());
     })
     .await;
@@ -1331,6 +1353,137 @@ async fn permanent_enqueue_refusal_records_refusal_flags_needs_attention_and_sto
         let (_, recovered) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(recovered["data"]["needs_attention"], false, "{recovered}");
         assert_eq!(recovered["data"]["attention"], Value::Null, "{recovered}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn queue_reentry_clears_a_permanent_enqueue_refusal_and_its_attention() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = published(&s, &github).await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.no_merge_queue = false;
+            gh.enqueue_error = Some(json!({"type":"FORBIDDEN", "message":"Denied"}));
+        }
+        let op = tick_operation(&app, task).await;
+        assert_eq!(
+            op.error_code.as_deref(),
+            Some("tasks.pr_merge.enqueue_refused")
+        );
+        let event = json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
+        accepted(&s, "pull_request", &event, "ignored").await;
+        assert_eq!(
+            admission_refusal(&s, task).await,
+            "tasks.pr_merge.enqueue_refused"
+        );
+        github.lock().unwrap().queued.push(61);
+        accepted(&s, "pull_request", &event, "ignored").await;
+        assert_eq!(admission_refusal(&s, task).await, Value::Null);
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["needs_attention"], false, "{shown}");
+        assert_eq!(enqueues(&github), [61]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn delayed_enqueued_event_does_not_auto_enqueue_before_dequeue_arrives() {
+    // Task PR: green and currently out of queue with no hold recorded yet (human dequeued,
+    // `dequeued` webhook delayed). A delayed `enqueued` event must never auto-re-enqueue it.
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let _task = published(&s, &github).await;
+        github.lock().unwrap().no_merge_queue = false;
+        let event = json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
+        accepted(&s, "pull_request", &event, "ignored").await;
+        assert!(enqueues(&github).is_empty(), "{:?}", enqueues(&github));
+    })
+    .await;
+
+    // Standalone PR: same invariant on a non-Orbit repository.
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        standalone_without_a_queue(&s, &github, owner()).await;
+        github.lock().unwrap().no_merge_queue = false;
+        let event = json!({"action":"enqueued","pull_request":{"number":70,"head":{"sha":HEAD}}});
+        accepted(&s, "pull_request", &event, "ignored").await;
+        assert!(enqueues(&github).is_empty(), "{:?}", enqueues(&github));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn standalone_reconcile_records_concurrent_dequeue_during_ci_read_without_reenqueue() {
+    use tokio::sync::Notify;
+
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        standalone_without_a_queue(&s, &github, owner()).await;
+        let (started, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        {
+            let mut gh = github.lock().unwrap();
+            gh.no_merge_queue = false;
+            gh.pause_checks = Some((started.clone(), resume.clone()));
+        }
+        let opened = json!({"action":"opened","pull_request":{"number":70,"head":{"sha":HEAD}}});
+        let dequeued = json!({
+            "action": "dequeued",
+            "reason": "MANUAL",
+            "pull_request": {"number": 70, "head": {"sha": HEAD}}
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dequeue_go = Arc::new(Notify::new());
+            let dq_go = dequeue_go.clone();
+            tokio::join!(
+                super::webhook::deliver_signed(&s, "pull_request", &opened),
+                async {
+                    dq_go.notified().await;
+                    super::webhook::deliver_signed(&s, "pull_request", &dequeued).await;
+                },
+                async {
+                    started.notified().await;
+                    dequeue_go.notify_one();
+                    // Wait until `record(Dequeued)` commits MANUAL while the slow CI read is still paused.
+                    loop {
+                        let reason = db::sql(
+                            "SELECT dequeued_reason FROM task_pull_state WHERE pull_request = 70",
+                        )
+                        .unwrap()
+                        .scalar::<String>()
+                        .await
+                        .unwrap();
+                        if reason.as_deref() == Some("MANUAL") {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    resume.notify_one();
+                }
+            );
+        })
+        .await
+        .unwrap();
+        assert!(
+            enqueues(&github).is_empty(),
+            "concurrent manual dequeue during standalone CI read must prevent re-enqueue: {:?}",
+            enqueues(&github)
+        );
+        let reason = db::sql("SELECT dequeued_reason FROM task_pull_state WHERE pull_request = 70")
+            .unwrap()
+            .scalar::<String>()
+            .await
+            .unwrap();
+        assert_eq!(reason.as_deref(), Some("MANUAL"));
     })
     .await;
 }
@@ -1843,6 +1996,16 @@ async fn orbit_queue_only_across_paths() {
         app.scope(async || {
             let orbit = Orbit::new(&app, &github, entry).await;
             for (name, change, code) in standing {
+                // Reactive entries complete ready `auto_merge: off` PRs immediately instead of parking with
+                // `tasks.pr_merge.auto_merge_off`.
+                if name == "auto_merge off"
+                    && matches!(
+                        entry,
+                        Entry::Published | Entry::Event | Entry::Sweep | Entry::Dependency
+                    )
+                {
+                    continue;
+                }
                 // A delivery for a repository no Project uses reaches nothing that could record a reason.
                 let unknown = entry == Entry::Event && name == "another repository in the Project";
                 orbit.apply(change).await;
@@ -2188,7 +2351,6 @@ async fn orbit_unread_policy_keeps_every_other_reason() {
         for (change, code) in [
             (NO_APPROVAL, "tasks.pr_merge.review_required"),
             (HELD, "tasks.pr_merge.manually_dequeued"),
-            (AUTO_MERGE_OFF, "tasks.pr_merge.auto_merge_off"),
             (NO_DEFAULT, "tasks.pr_merge.orbit_project"),
         ] {
             orbit.apply(change).await;
@@ -2363,6 +2525,46 @@ async fn orbit_shows_an_unread_policy_from_every_read_and_beside_every_wait() {
     }
 }
 
+/// Orbit's own repository waits for `Required checks` however little GitHub shows, and never looks for workflow files.
+#[tokio::test]
+async fn orbit_never_admits_a_head_without_ci() {
+    for entry in [
+        Entry::Manual,
+        Entry::Sweep,
+        Entry::Dependency,
+        Entry::Trusted,
+    ] {
+        for (rules, code) in [
+            (None, CI),
+            (
+                Some((StatusCode::OK, "[]".to_owned())),
+                "tasks.pr_merge.orbit_policy",
+            ),
+        ] {
+            let github = MockGitHub::default();
+            let app = merge_app(Arc::clone(&github));
+            app.scope(async || {
+                let orbit = Orbit::new(&app, &github, entry).await;
+                {
+                    let mut github = github.lock().unwrap();
+                    github.silent = true;
+                    github.rules = rules;
+                }
+                requests(&github);
+                orbit.admit().await;
+                no_writes(&github);
+                let reads = requests(&github);
+                assert!(reads.iter().any(|line| line.ends_with("/check-runs")));
+                assert!(!reads.iter().any(|line| line.contains("/git/trees/")));
+                if orbit.task.is_some() {
+                    assert_eq!(orbit.reason().await, Some(json!(code)));
+                }
+            })
+            .await;
+        }
+    }
+}
+
 /// An approved draft only waits for its CI before Orbit marks it ready, so an unread policy is what a person sees there
 /// too. A draft still in review waits for that, and one a person made waits for them.
 #[tokio::test]
@@ -2406,6 +2608,7 @@ async fn orbit_shows_an_unread_policy_on_its_approved_draft() {
 
             github.lock().unwrap().rules = None;
             orbit.admit().await;
+            crate::extensions::settle_background().await;
             assert_eq!(cause(&orbit.s, task).await, Value::Null);
             let gh = github.lock().unwrap();
             assert_eq!(gh.ready_calls, 1);
@@ -2574,6 +2777,218 @@ async fn orbit_a_manual_attempt_ends_the_unread_policy_while_checks_run() {
                 assert_eq!(cause(&orbit.s, task).await, Value::Null);
                 assert_eq!(admission_refusal(&orbit.s, task).await, json!(waits));
                 no_writes(&github);
+            }
+        })
+        .await;
+    }
+}
+
+/// An unmanaged App-authored draft whose latest GitHub draft transition came from Orbit's own App bot
+/// (for example a pre-existing manual task whose draft marker was stripped, even with a stale `redrafted` hold
+/// already recorded) self-heals to Ready on periodic reconciliation and enters the merge queue.
+/// With `auto_merge: off`, a self-healed bot draft immediately completes and destroys its task instance.
+#[tokio::test]
+async fn bot_owned_unmanaged_draft_self_heals_on_reconcile_and_admits_or_completes() {
+    for (auto_merge, opened_directly) in [(true, false), (false, true)] {
+        let github = MockGitHub::default();
+        let app = merge_app(Arc::clone(&github));
+        app.scope(async || {
+            let s = state(&app).await;
+            let task = published(&s, &github).await;
+            if !auto_merge {
+                assert_eq!(
+                    patch_project(&s, json!({"auto_merge": "off"})).await.0,
+                    StatusCode::OK
+                );
+            }
+            // Simulate a stranded task with no managed draft row, stale `redrafted` hold, and `not_ready` refusal.
+            db::sql(
+                "UPDATE tasks
+                 SET merge_hold = 'redrafted',
+                     merge_hold_head = ?2,
+                     merge_hold_at = strftime('%Y-%m-%dT%H:%M:%fZ'),
+                     admission_refusal = 'tasks.pr_merge.not_ready'
+                 WHERE id = ?1",
+            )
+            .unwrap()
+            .bind(task)
+            .bind(HEAD)
+            .statement()
+            .await
+            .unwrap();
+            {
+                let mut gh = github.lock().unwrap();
+                gh.no_merge_queue = false;
+                let pull = gh.pulls.get_mut(&61).unwrap();
+                pull["draft"] = json!(true);
+                pull["mergeable"] = json!(true);
+                if opened_directly {
+                    gh.opened_as_draft.insert(61);
+                } else {
+                    gh.draft_events.insert(
+                        61,
+                        vec![json!({
+                            "__typename": "ConvertToDraftEvent",
+                            "actor": {"__typename": "Bot", "databaseId": 18}
+                        })],
+                    );
+                }
+            }
+
+            if auto_merge {
+                assert_eq!(
+                    tick_operation(&app, task).await.status,
+                    db::Status::Succeeded
+                );
+            } else {
+                tick().await;
+            }
+            crate::extensions::settle_background().await;
+
+            assert_eq!(github.lock().unwrap().ready_calls, 1);
+            assert_eq!(github.lock().unwrap().pulls[&61]["draft"], json!(false));
+            let hold: Option<String> = db::sql("SELECT merge_hold FROM tasks WHERE id = ?1")
+                .unwrap()
+                .bind(task)
+                .scalar()
+                .await
+                .unwrap()
+                .flatten();
+            assert_eq!(hold, None);
+            let pr_ready: Option<String> =
+                db::sql("SELECT pr_ready_at FROM task_publications WHERE task_id = ?1")
+                    .unwrap()
+                    .bind(task)
+                    .scalar()
+                    .await
+                    .unwrap()
+                    .flatten();
+            assert!(pr_ready.is_some());
+
+            if auto_merge {
+                assert_eq!(enqueues(&github), [61]);
+                assert_eq!(admission_refusal(&s, task).await, Value::Null);
+            } else {
+                assert!(enqueues(&github).is_empty());
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let (_, shown) =
+                        call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+                    if shown["data"]["status"] == "completed"
+                        && shown["data"]["instance_id"].is_null()
+                    {
+                        assert_eq!(shown["data"]["merged_at"], Value::Null, "{shown}");
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "auto_merge: off self-healed bot draft never completed: {shown}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        })
+        .await;
+    }
+}
+
+/// Self-heal never overrides a human or other-bot redraft, and never promotes a bot draft whose head is unapproved,
+/// has red CI, is unmergeable/unknown, or has an active dequeue hold.
+#[tokio::test]
+async fn bot_owned_draft_self_heal_respects_human_redrafts_and_all_gates() {
+    #[derive(Clone, Copy, Debug)]
+    enum Guard {
+        HumanRedraft,
+        OtherBotRedraft,
+        UnapprovedHead,
+        RedCi,
+        Conflicted,
+        UnknownMergeable,
+        ManualDequeueHold,
+    }
+    for guard in [
+        Guard::HumanRedraft,
+        Guard::OtherBotRedraft,
+        Guard::UnapprovedHead,
+        Guard::RedCi,
+        Guard::Conflicted,
+        Guard::UnknownMergeable,
+        Guard::ManualDequeueHold,
+    ] {
+        let github = MockGitHub::default();
+        let app = merge_app(Arc::clone(&github));
+        app.scope(async || {
+            let s = state(&app).await;
+            let task = published(&s, &github).await;
+            {
+                let mut gh = github.lock().unwrap();
+                gh.no_merge_queue = false;
+                let pull = gh.pulls.get_mut(&61).unwrap();
+                pull["draft"] = json!(true);
+                pull["mergeable"] = match guard {
+                    Guard::Conflicted => json!(false),
+                    Guard::UnknownMergeable => Value::Null,
+                    _ => json!(true),
+                };
+                if matches!(guard, Guard::RedCi) {
+                    gh.failing_ci = true;
+                }
+                let actor = match guard {
+                    Guard::HumanRedraft => json!({"__typename": "User"}),
+                    Guard::OtherBotRedraft => json!({"__typename": "Bot", "databaseId": 999}),
+                    _ => json!({"__typename": "Bot", "databaseId": 18}),
+                };
+                gh.draft_events.insert(
+                    61,
+                    vec![json!({"__typename": "ConvertToDraftEvent", "actor": actor})],
+                );
+            }
+            if matches!(guard, Guard::UnapprovedHead) {
+                db::sql("DELETE FROM task_handoffs WHERE task_id = ?1")
+                    .unwrap()
+                    .bind(task)
+                    .statement()
+                    .await
+                    .unwrap();
+            }
+            if matches!(guard, Guard::ManualDequeueHold) {
+                db::sql(
+                    "INSERT INTO task_pull_state (project_id, pull_request, dequeued_sha, dequeued_reason)
+                     SELECT project_id, 61, ?2, 'MANUAL' FROM tasks WHERE id = ?1",
+                )
+                .unwrap()
+                .bind(task)
+                .bind(HEAD)
+                .statement()
+                .await
+                .unwrap();
+            }
+
+            tick().await;
+            crate::extensions::settle_background().await;
+
+            no_writes(&github);
+            assert_eq!(
+                github.lock().unwrap().pulls[&61]["draft"],
+                json!(true),
+                "{guard:?}"
+            );
+            let hold: Option<String> = db::sql("SELECT merge_hold FROM tasks WHERE id = ?1")
+                .unwrap()
+                .bind(task)
+                .scalar()
+                .await
+                .unwrap()
+                .flatten();
+            if matches!(guard, Guard::HumanRedraft | Guard::OtherBotRedraft) {
+                assert_eq!(hold.as_deref(), Some("redrafted"), "{guard:?}");
+                assert_eq!(
+                    admission_refusal(&s, task).await,
+                    json!("tasks.pr_merge.not_ready"),
+                    "{guard:?}"
+                );
+            } else {
+                assert_ne!(hold.as_deref(), Some("redrafted"), "{guard:?}");
             }
         })
         .await;

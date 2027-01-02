@@ -32,6 +32,9 @@ pub struct Config {
     /// `ORBIT_REALTIME_URL`: the NATS URL API clients subscribe to record events on, such as
     /// `wss://gateway.orbit:4223`. None when unset.
     pub realtime_url: Option<String>,
+    /// `ORBIT_HUB_URL`: the HTTP origin nodes reach this Hub at, such as `https://hub.example.com:8443`. None when unset:
+    /// nodes are then told none, and nothing else stands in for it.
+    pub hub_url: Option<String>,
     /// `ORBIT_BUS_ENDPOINT`: the message bus of a fleet where no node holds the `bus` role.
     pub bus_endpoint: Option<orbit_bus_proto::Endpoint>,
     /// The idle sleep of development containers (`ORBIT_HIBERNATION_*`).
@@ -92,6 +95,20 @@ pub(crate) fn nats_seed() -> anyhow::Result<String> {
     Ok(seed)
 }
 
+/// `ORBIT_HUB_URL` as [`orbit_proto::hub_url::parse`] writes it. Unset or empty is none. An error never repeats the value,
+/// which may hold credentials.
+fn hub_url() -> anyhow::Result<Option<String>> {
+    use orbit_proto::hub_url::{VAR, parse};
+    match std::env::var(VAR) {
+        Ok(text) if text.is_empty() => Ok(None),
+        Ok(text) => parse(&text)
+            .map(Some)
+            .map_err(|error| anyhow::anyhow!("{VAR} {error}")),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("{VAR} must be UTF-8"),
+    }
+}
+
 /// `first-last`, two ports from 1024 up with `first <= last` (Orbit's upstream ports are 3800-3999).
 fn conn_ports(value: &str) -> anyhow::Result<(u16, u16)> {
     let parsed = value
@@ -105,67 +122,55 @@ fn conn_ports(value: &str) -> anyhow::Result<(u16, u16)> {
     }
 }
 
-/// Reads the Hub setting `ORBIT_HUB_<name>`, else `ORBIT_GATEWAY_<name>`, which a Hub installed before the rename still sets.
-///
-/// # Errors
-/// As [`std::env::var`]. A set `ORBIT_HUB_<name>` always wins, also when it is not UTF-8.
-pub fn hub_var(name: &str) -> Result<String, std::env::VarError> {
-    hub_var_from(name, |name| std::env::var(name))
+/// The one name of the Hub's database. `ORBIT_DB` says in which folder it is.
+pub const DATABASE: &str = "hub.db";
+
+/// `ORBIT_DB` as it is set, else [`DATABASE`] in the working folder. For what lies beside the database of a Hub that
+/// already serves; anything that opens the database takes [`database_path`].
+pub fn database_setting() -> std::path::PathBuf {
+    std::env::var_os("ORBIT_DB").map_or_else(|| DATABASE.into(), Into::into)
 }
 
-pub(crate) fn hub_var_from(
-    name: &str,
-    read: impl Fn(&str) -> Result<String, std::env::VarError>,
-) -> Result<String, std::env::VarError> {
-    match read(name) {
-        Err(std::env::VarError::NotPresent) => {
-            read(&name.replacen("ORBIT_HUB_", "ORBIT_GATEWAY_", 1))
-        }
-        found => found,
-    }
-}
-
-/// The names the Hub's database file may have: `hub.db`, and `gateway.db` on a host that has not moved to it.
-pub const DATABASE_NAMES: [&str; 2] = ["gateway.db", "hub.db"];
-
-/// Refuses `db_path` when its folder would then hold the Hub's database under both
-/// [`DATABASE_NAMES`]. That covers a configured name that does not exist yet beside the other one:
-/// opening it would silently start a blank Hub, as would opening a link whose target is gone. One
-/// name that links to the other is one database.
+/// The path of the Hub's database, whether or not it exists.
 ///
 /// # Errors
-/// When two databases compete, or the folder cannot be read.
-pub fn refuse_competing_database(db_path: &std::path::Path) -> anyhow::Result<()> {
-    let folder = db_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
-    let [former, hub] = DATABASE_NAMES.map(|name| folder.join(name));
+/// As [`check_database`].
+pub fn database_path() -> anyhow::Result<std::path::PathBuf> {
+    let path = database_setting();
+    check_database(&path)?;
+    Ok(path)
+}
+
+/// Refuses a path that does not end in [`DATABASE`], and a link, which would give another file that name.
+///
+/// # Errors
+/// When it names another file or a link.
+pub fn check_database(path: &std::path::Path) -> anyhow::Result<()> {
     anyhow::ensure!(
-        !db_path.is_symlink() || db_path.try_exists()?,
-        "refusing {}: it links to a file that does not exist. Point it at the Hub's database",
+        path.file_name() == Some(DATABASE.as_ref()),
+        "the Hub's database must be named {DATABASE}, and ORBIT_DB must name it: {} is another file",
+        path.display()
+    );
+    anyhow::ensure!(
+        !path.is_symlink(),
+        "the Hub's database must be a file: {} is a link",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Refuses `db_path` when the Hub's database is not there, also when the file is empty. Opening it would silently start a
+/// blank Hub.
+///
+/// # Errors
+/// When there is no database, and as [`check_database`].
+pub fn require_database(db_path: &std::path::Path) -> anyhow::Result<()> {
+    check_database(db_path)?;
+    anyhow::ensure!(
+        std::fs::metadata(db_path).is_ok_and(|file| file.is_file() && file.len() > 0),
+        "no Hub database at {}: check ORBIT_DB. `orbit-hub hub-restore` restores one, and `orbit-hub fleet-ca generate` \
+         makes the one of a new Hub",
         db_path.display()
-    );
-    for path in [&former, &hub] {
-        if path.file_name() == db_path.file_name() {
-            continue;
-        }
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(err).context(format!("check {}", path.display())),
-        }
-    }
-    let one_file = matches!(
-        (former.canonicalize(), hub.canonicalize()),
-        (Ok(former), Ok(hub)) if former == hub
-    );
-    anyhow::ensure!(
-        one_file,
-        "refusing {}: {} and {} compete as the Hub's database. Keep the one that holds the Hub's data and move the other away",
-        db_path.display(),
-        former.display(),
-        hub.display()
     );
     Ok(())
 }
@@ -185,14 +190,19 @@ impl Config {
             .ok()
             .filter(|v| !v.is_empty());
         let listen = var("ORBIT_LISTEN", "127.0.0.1:8080");
-        let db_path = var("ORBIT_DB", "orbit.db");
-        refuse_competing_database(std::path::Path::new(&db_path))?;
+        let db_path = database_path()?;
+        require_database(&db_path)?;
+        let db_path = db_path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("ORBIT_DB must be UTF-8"))?;
         let broker = EffectiveBroker::resolve(
             std::path::Path::new(&db_path),
             std::env::var("ORBIT_NATS_URL").ok(),
             std::env::var("ORBIT_AGENT_NATS_URL").ok(),
         )?;
         let realtime_url = nats_config::realtime_url()?.map(String::from);
+        let hub_url = hub_url()?;
         let bus_endpoint = bus_link::configured(wireguard_network)?;
         let wireguard_port = match std::env::var("ORBIT_WIREGUARD_PORT") {
             Ok(port) => port
@@ -209,17 +219,16 @@ impl Config {
             wireguard_port,
         )?
         .with_bulk(bulk.listen.port());
-        let release_keep = hub_var("ORBIT_HUB_RELEASE_KEEP")
+        let release_keep = std::env::var("ORBIT_HUB_RELEASE_KEEP")
             .unwrap_or_else(|_| "3".into())
             .parse::<usize>()
             .ok()
             .filter(|&keep| keep >= 2)
-            .context(
-                "ORBIT_HUB_RELEASE_KEEP (or ORBIT_GATEWAY_RELEASE_KEEP) must be an integer of at least 2",
-            )?;
+            .context("ORBIT_HUB_RELEASE_KEEP must be an integer of at least 2")?;
         Ok(Self {
             bootstrap: bootstrap::Settings {
                 agent_nats_url: broker.agent_url().to_owned(),
+                hub_url: hub_url.clone(),
                 firewall_ports: firewall_ports.transport(),
                 subject_prefix: subject_prefix.clone(),
                 key_dir: var("ORBIT_SSH_KEY_DIR", &format!("/etc/{prefix}/ssh")).into(),
@@ -243,6 +252,7 @@ impl Config {
             conn_ports: conn_ports(&var("ORBIT_CONN_PORTS", "3800-3999"))?,
             nats_seed: nats_seed()?,
             realtime_url,
+            hub_url,
             bus_endpoint,
             github_api: var("ORBIT_GITHUB_API_URL", DEFAULT_GITHUB_API),
             release_keep,
@@ -438,7 +448,8 @@ const PROCESS_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_se
 #[derive(Clone)]
 pub struct AppState {
     pub nats: async_nats::Client,
-    pub hooks: Hooks,
+    /// Boxed: each future that holds the state carries it by value, and would grow with every hook.
+    pub hooks: Box<Hooks>,
     pub replica_cleanup: Arc<tokio::sync::Notify>,
     /// Accepted GitHub redeliveries awaiting a new attempt in GitHub's history.
     pub github_webhook_replays:
@@ -491,6 +502,8 @@ pub struct AppState {
     pub nats_keys: Arc<nats_auth::Keys>,
     /// Each node's live presence (from NATS connection advisories and the message bus) and admitted agent facts (from `NodeState.agent`).
     pub presence: presence::Presence,
+    /// What each node saw of its Processes.
+    pub process_states: crate::process_states::ProcessStates,
     /// Who each node is on NATS, as far as the Hub holds it in memory.
     pub wires: Arc<crate::node_wire::Wires>,
     pub catalog_ready: crate::conn_relay::catalog::Readiness,
@@ -500,11 +513,15 @@ pub struct AppState {
     pub egress_changed: Arc<tokio::sync::Notify>,
     /// Where API clients subscribe to record events (`ORBIT_REALTIME_URL`).
     pub realtime_url: Option<Arc<str>>,
+    /// The HTTP origin nodes are told to reach this Hub at (`ORBIT_HUB_URL`).
+    pub hub_url: Option<Arc<str>>,
     /// The idle sleep of development containers.
     /// Every node's open live log streams.
     pub log_streams: logs::Streams,
     /// GitHub's REST API (`ORBIT_GITHUB_API_URL`).
     pub github_api: Arc<str>,
+    /// Where the Hub orders public certificates for private Routes.
+    pub acme: Arc<crate::acme::Endpoints>,
     #[cfg(any(test, feature = "test-fixtures"))]
     pub task_git_remote: Option<std::path::PathBuf>,
     pub release_alert_webhook: Option<release_alerts::WebhookConfig>,
@@ -546,6 +563,13 @@ impl AppState {
     #[must_use]
     pub fn is_serving_node(&self, node: &str) -> bool {
         self.serving_node.as_deref() == Some(node)
+    }
+
+    /// Checks the Terminal order of `node`, or of every node, against what it reported ([`Hooks::reconcile_terminals`]).
+    pub fn reconcile_terminals(&self, node: Option<&str>) {
+        if let Some(reconcile) = self.hooks.reconcile_terminals {
+            reconcile(self.clone(), node.map(str::to_owned));
+        }
     }
 
     /// Wakes background macOS app delivery reconciliation when wired by the Hub binary.
@@ -601,11 +625,9 @@ impl AppState {
         let ssh = bootstrap::SshBootstrap::new(config.bootstrap.clone())
             .await
             .map_err(anyhow::Error::msg)
-            .context(
-                "load the Hub's SSH key (<ORBIT_SSH_KEY_DIR>/hub or <ORBIT_SSH_KEY_DIR>/gateway)",
-            )?;
+            .context("load the Hub's SSH key (<ORBIT_SSH_KEY_DIR>/hub)")?;
         Ok(Self {
-            hooks: Hooks::default(),
+            hooks: Box::default(),
             replica_cleanup: Arc::default(),
             github_webhook_replays: Arc::default(),
             nats_keys: Arc::new(nats_keys),
@@ -640,13 +662,16 @@ impl AppState {
             operation_runs: Arc::default(),
             bootstrap: Arc::new(ssh),
             presence: presence::Presence::default(),
+            process_states: Default::default(),
             catalog_ready: Default::default(),
             wires: Default::default(),
             nats_connection,
             egress_changed: Arc::default(),
             realtime_url: config.realtime_url.as_deref().map(Into::into),
+            hub_url: config.hub_url.as_deref().map(Into::into),
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
+            acme: Arc::default(),
             #[cfg(any(test, feature = "test-fixtures"))]
             task_git_remote: None,
             release_alert_webhook: config.release_alert_webhook.clone(),
@@ -682,7 +707,7 @@ impl AppState {
             .await
             .expect("a retrying client connects lazily");
         Self {
-            hooks: Hooks::default(),
+            hooks: Box::default(),
             replica_cleanup: Arc::default(),
             github_webhook_replays: Arc::default(),
             bus: Arc::new(bus::Bus::new(
@@ -719,13 +744,21 @@ impl AppState {
                     .expect("a valid test seed"),
             ),
             presence: presence::Presence::default(),
+            process_states: Default::default(),
             catalog_ready: Default::default(),
             wires: Default::default(),
             nats_connection: Arc::new(tokio::sync::watch::Sender::new((0_u64, false))),
             egress_changed: Arc::default(),
             realtime_url: None,
+            hub_url: None,
             log_streams: logs::Streams::default(),
             github_api: DEFAULT_GITHUB_API.into(),
+            acme: Arc::new(crate::acme::Endpoints {
+                directory: "http://127.0.0.1:1/directory".into(),
+                cloudflare: "http://127.0.0.1:1".into(),
+                propagation: std::time::Duration::ZERO,
+                poll: std::time::Duration::from_millis(20),
+            }),
             task_git_remote: None,
             release_alert_webhook: None,
             events: realtime::Outbox::default(),
@@ -759,9 +792,10 @@ pub struct Hooks {
     pub resolve_bootstrap_agent: Option<ResolveBootstrapAgent>,
     pub verify_darwin_agent_pin: Option<VerifyDarwinAgentPin>,
     pub verify_darwin_app_bundle_capable: Option<VerifyDarwinAppBundleCapable>,
-    pub refresh_cluster_routes: Option<RefreshClusterRoutes>,
-    /// Has a node drop the configuration of a Cluster it left, if an earlier attempt failed. Leaves a membership change
-    /// that still runs alone.
+    /// Has the Cluster Routers, the private DNS and the changed members follow a change of private Routes.
+    pub cluster_routes: Option<ClusterRoutes>,
+    /// Has a node drop or take the Cluster configuration it missed, unless a change of that Cluster still runs. The caller
+    /// holds the node's Route sends. A former Router whose sites or names need what it holds keeps it.
     pub clear_departed_clusters: Option<ClearDepartedClusters>,
     /// Whether the `dns` holder has yet to apply the private DNS zone as the records give it now.
     pub dns_outstanding: Option<DnsOutstanding>,
@@ -771,6 +805,9 @@ pub struct Hooks {
     /// Converges a managed Mac whose host settings or device Tools are not in place, after a settings change commits
     /// and when the Mac returns. Runs in the background.
     pub reconcile_mac: Option<fn(AppState, String)>,
+    /// Sends the named node, or every node, its Remote Control Terminal order when the node has not applied it. Runs in
+    /// the background, after a change that the order depends on commits.
+    pub reconcile_terminals: Option<fn(AppState, Option<String>)>,
     pub settle_release: Option<SettleRelease>,
     pub apply_websocket: Option<fn(AppState, String) -> operations::Job>,
     pub rebind_bridge: Option<RebindBridge>,
@@ -811,8 +848,20 @@ pub struct Hooks {
 use futures::future::BoxFuture;
 use operations::{JobError, JobResult};
 
-pub type RefreshClusterRoutes = for<'a> fn(
+/// What a change of private Routes asks of the Clusters it holds ([`operations::cluster_routes::RouteChanges`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClusterRoutesStep {
+    /// Before it publishes or commits anything: the Routers and the changed members take the configuration or rule they missed.
+    /// Fails while that would cut a site or a name off.
+    Settle,
+    /// After it: they take what the committed Routes give them.
+    Refresh,
+}
+
+/// One hook for both steps: every clone of the state carries the hooks, and so does each future that holds one.
+pub type ClusterRoutes = for<'a> fn(
     &'a AppState,
+    ClusterRoutesStep,
     &'a std::collections::BTreeMap<i64, Vec<&'a str>>,
 ) -> BoxFuture<'a, Result<(), JobError>>;
 pub type ClearDepartedClusters =
@@ -844,7 +893,10 @@ pub type ServerPin = for<'a> fn(
     &'a str,
 ) -> BoxFuture<'a, Option<orbit_proto::server_binary::BinaryPin>>;
 pub type ResolveBootstrapAgent =
-    fn(&AppState) -> BoxFuture<'_, Result<Option<bootstrap::ResolvedAgent>, String>>;
+    fn(
+        &AppState,
+        orbit_proto::role_settings::LinuxArchitecture,
+    ) -> BoxFuture<'_, Result<Option<bootstrap::ResolvedAgent>, String>>;
 pub type VerifyDarwinAgentPin =
     for<'a> fn(
         &'a AppState,
@@ -976,58 +1028,126 @@ pub async fn refresh_vpn_after_commit() -> db::Result<()> {
 }
 
 #[cfg(test)]
-mod hub_rename_tests {
+mod settings_tests {
     use super::*;
-    use std::env::VarError;
 
+    /// `Config::from_env` reads the process's own environment, so each case runs this test again as a child with exactly
+    /// the settings it names.
     #[test]
-    fn a_hub_setting_wins_over_its_hub_name() {
-        let read = |set: &[(&str, &str)]| {
-            hub_var_from("ORBIT_HUB_RELEASE_KEEP", |name| {
-                set.iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| (*value).to_owned())
-                    .ok_or(VarError::NotPresent)
-            })
+    fn a_hub_reads_only_its_current_settings() {
+        const CHILD: &str = "ORBIT_TEST_SETTINGS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let config = Config::from_env().unwrap();
+            println!(
+                "read: keep={} hosts={} label={:?} prefix={} keys={} url={:?}",
+                config.release_keep,
+                config.hub_hosts.allows("fleet.example.com"),
+                crate::operations::conn::hub_label(),
+                config.bootstrap.prefix,
+                config.bootstrap.key_dir.display(),
+                config.hub_url,
+            );
+            assert_eq!(config.bootstrap.hub_url, config.hub_url);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("CREATE TABLE sample (n INTEGER)")
+            .unwrap();
+        let start = |settings: &[(&str, &str)]| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "--nocapture",
+                    "state::settings_tests::a_hub_reads_only_its_current_settings",
+                ])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("ORBIT_DB", &db)
+                .env("ORBIT_WIREGUARD_CIDR", "10.44.0.0/24")
+                .env("ORBIT_NATS_SEED", format!("base64:{}=", "A".repeat(43)))
+                .envs(settings.iter().copied())
+                .output()
+                .unwrap()
         };
-        let former = ("ORBIT_GATEWAY_RELEASE_KEEP", "4");
-        let hub = ("ORBIT_HUB_RELEASE_KEEP", "5");
-        assert_eq!(read(&[]), Err(VarError::NotPresent));
-        assert_eq!(read(&[former]).as_deref(), Ok("4"));
-        assert_eq!(read(&[former, hub]).as_deref(), Ok("5"));
-        let unreadable = hub_var_from("ORBIT_HUB_HOSTS", |name| match name {
-            "ORBIT_HUB_HOSTS" => Err(VarError::NotUnicode("x".into())),
-            _ => Ok("gw.example.com".into()),
-        });
-        assert!(matches!(unreadable, Err(VarError::NotUnicode(_))));
+        let read = |settings: &[(&str, &str)]| {
+            let child = start(settings);
+            let output = String::from_utf8(child.stdout).unwrap();
+            assert!(child.status.success(), "{output}");
+            let (_, line) = output.split_once("read: ").unwrap();
+            line.lines().next().unwrap().to_owned()
+        };
+        let unset = "keep=3 hosts=false label=None prefix=orbit keys=/etc/orbit/ssh url=None";
+        assert_eq!(read(&[]), unset);
+        // Settings the Hub does not know change nothing, whatever they hold.
+        assert_eq!(
+            read(&[
+                ("ORBIT_UNKNOWN_RELEASE_KEEP", "not a number"),
+                ("ORBIT_UNKNOWN_HOSTS", "fleet.example.com"),
+                ("ORBIT_UNKNOWN_LABEL", "Fleet Hub"),
+            ]),
+            unset
+        );
+        assert_eq!(
+            read(&[
+                ("ORBIT_HUB_RELEASE_KEEP", "5"),
+                ("ORBIT_HUB_HOSTS", "fleet.example.com"),
+                ("ORBIT_HUB_LABEL", "Fleet Hub"),
+                ("ORBIT_NAME_PREFIX", "orbit-alt"),
+                ("ORBIT_HUB_URL", "https://fleet.example.com:8443/"),
+            ]),
+            r#"keep=5 hosts=true label=Some("Fleet Hub") prefix=orbit-alt keys=/etc/orbit-alt/ssh url=Some("https://fleet.example.com:8443")"#
+        );
+        assert_eq!(read(&[("ORBIT_HUB_URL", "")]), unset);
+
+        // A damaged origin stops the Hub, and what it says holds no part of the value.
+        for url in [
+            "fleet.example.com:8443",
+            "https://synthetic-user:synthetic-secret@fleet.example.com",
+            "https://fleet.example.com/?token=synthetic-secret",
+        ] {
+            let refused = start(&[("ORBIT_HUB_URL", url)]);
+            assert!(!refused.status.success(), "{url}");
+            let said = [refused.stdout, refused.stderr].concat();
+            let said = String::from_utf8(said).unwrap();
+            assert!(
+                said.contains("ORBIT_HUB_URL must be an http or https origin"),
+                "{said}"
+            );
+            assert!(!said.contains("synthetic-"), "{said}");
+            assert!(!said.contains("fleet.example.com"), "{said}");
+        }
     }
 
     #[test]
-    fn competing_hub_databases_are_refused_before_one_is_created() {
-        for [configured, other] in [["gateway.db", "hub.db"], ["hub.db", "gateway.db"]] {
-            let dir = tempfile::tempdir().unwrap();
-            let [db, other] = [configured, other].map(|name| dir.path().join(name));
-            refuse_competing_database(&db).unwrap();
-            std::fs::write(&db, "live").unwrap();
-            refuse_competing_database(&db).unwrap();
-            std::fs::write(&other, "live").unwrap();
-            let both = refuse_competing_database(&db).unwrap_err().to_string();
-            assert!(both.contains("compete"), "{both}");
-            assert!(refuse_competing_database(&dir.path().join("orbit.db")).is_err());
+    fn only_an_existing_hub_db_is_the_hubs_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let other = dir.path().join("other.db");
+        let refused = |path: &std::path::Path, reason: &str| {
+            let error = require_database(path).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+        };
+        // A database under another name is neither served nor taken for the missing one.
+        std::fs::write(&other, "live").unwrap();
+        refused(&other, "must be named hub.db");
+        refused(&db, "no Hub database at");
+        assert!(!db.exists());
 
-            // The configured name does not exist: a start would create a blank database.
-            std::fs::remove_file(&db).unwrap();
-            refuse_competing_database(&db).unwrap_err();
-            assert!(!db.exists());
-            refuse_competing_database(&dir.path().join("orbit.db")).unwrap();
+        // Nor does a link give it the name.
+        std::os::unix::fs::symlink(&other, &db).unwrap();
+        refused(&db, "is a link");
+        std::fs::remove_file(&other).unwrap();
+        refused(&db, "is a link");
+        assert!(!other.exists());
 
-            std::os::unix::fs::symlink(&other, &db).unwrap();
-            refuse_competing_database(&db).unwrap();
-            // `scripts/migrate-hub-host.py` leaves `gateway.db` as a link to `hub.db`, and either name may be configured.
-            refuse_competing_database(&other).unwrap();
-            std::fs::remove_file(&other).unwrap();
-            refuse_competing_database(&db).unwrap_err();
-        }
+        std::fs::remove_file(&db).unwrap();
+        std::fs::write(&db, "").unwrap();
+        refused(&db, "no Hub database at");
+        std::fs::write(&db, "live").unwrap();
+        require_database(&db).unwrap();
     }
 }
 

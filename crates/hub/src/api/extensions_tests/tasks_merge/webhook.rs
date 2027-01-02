@@ -4,6 +4,7 @@ use orbit_hub_test_support::github::{TEST_KEY, store_app_with_secret};
 use sha2::Sha256;
 
 use super::*;
+use crate::api::metrics_node_tests::{self, MetricsNode};
 
 pub(super) const SECRET: &str = "whsec-factory-0123456789abcdef";
 const REPO: &str = "Acme/Probe-Project";
@@ -106,31 +107,33 @@ async fn tasks_insights_records_a_signed_merge_with_project_auto_merge_off() {
         let project = create_project(&s).await;
         record_serving().await;
         enable_tasks(&s).await;
+        let _metrics = MetricsNode::start(&app, &s).await;
         store_app_with_secret(TEST_KEY, Some(SECRET)).await;
         let (task, _) = task(project, BRANCH, SERVING_NODE).await;
         publication(task, 61, HEAD).await;
 
         let merged = Utc::now() - TimeDelta::minutes(10);
-        db::sql("UPDATE tasks SET started_at = ?2 WHERE id = ?1")
+        // Keep the task actively running so the held merge at another head stays open when insights reads it.
+        db::sql("UPDATE tasks SET status = 'running', started_at = ?2 WHERE id = ?1")
             .unwrap()
             .bind(task)
             .bind(db::ts(merged - TimeDelta::seconds(42)))
             .statement()
             .await
             .unwrap();
-        let mut event = pull_event("closed", 61, HEAD, true);
+        let mut event = pull_event("closed", 61, MOVED, true);
         event["pull_request"]["merged_at"] = json!(merged);
         assert_eq!(
             deliver(&s, "pull_request", &event, false).await.0,
             StatusCode::UNAUTHORIZED
         );
-        let (_, before) = call(&s, Method::GET, "/api/v1/task-insights", None).await;
+        let (_, before) = metrics_node_tests::read(&s, "/api/v1/task-insights").await;
         assert_eq!(before["data"]["projects"], json!([]));
         assert_eq!(before["data"]["current"]["merged"], 0);
 
         accepted(&s, "pull_request", &event, "ignored").await;
         accepted(&s, "pull_request", &event, "ignored").await;
-        let (status, after) = call(&s, Method::GET, "/api/v1/task-insights", None).await;
+        let (status, after) = metrics_node_tests::read(&s, "/api/v1/task-insights").await;
         assert_eq!(status, StatusCode::OK, "{after}");
         // The merged task is still open, so it counts at its merge.
         assert_eq!(after["data"]["current"]["merged"], 1);
@@ -143,6 +146,20 @@ async fn tasks_insights_records_a_signed_merge_with_project_auto_merge_off() {
             after["data"]["projects"][0]["cycle_time_seconds"],
             json!({"samples": 1, "p50": 42.0, "p90": 42.0, "p95": 42.0})
         );
+        // Delivered twice, it is one merge.
+        let counters = db::counters::read().await.unwrap();
+        let project = project.to_string();
+        let merges = counters
+            .merges
+            .iter()
+            .find(|one| one.labels == [project.as_str()]);
+        assert_eq!(merges.unwrap().value, 1);
+        let cycles = counters
+            .cycles
+            .iter()
+            .find(|one| one.labels == [project.as_str(), "merge"]);
+        let cycles = cycles.unwrap();
+        assert_eq!((cycles.cumulative, cycles.sum_ms), ([1; 13], 42_000));
     })
     .await;
 }
@@ -161,7 +178,8 @@ async fn external_touch(task: i64) -> bool {
 /// own change, a bot's, or a delivery with no sender records nothing, and the merge queue reads them as before.
 #[tokio::test]
 async fn tasks_insights_records_a_person_touching_a_task_pull_request() {
-    let app = app();
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
         let project = create_project(&s).await;
@@ -170,6 +188,11 @@ async fn tasks_insights_records_a_person_touching_a_task_pull_request() {
         store_app_with_secret(TEST_KEY, Some(SECRET)).await;
         let (task, _) = task(project, BRANCH, SERVING_NODE).await;
         publication(task, 61, HEAD).await;
+        github
+            .lock()
+            .unwrap()
+            .pulls
+            .insert(61, pull_json(61, BRANCH));
         let event = |action: &str, sender: Option<&str>| {
             let mut event = pull_event(action, 61, HEAD, false);
             if let Some(kind) = sender {
@@ -232,25 +255,58 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
         let s = state(&app).await;
         let project = create_project(&s).await;
         record_serving().await;
+        db::insert_node(BUILD_NODE, "10.44.0.42", &["app-dev".into()], Utc::now())
+            .await
+            .unwrap();
+        build_node_online(&s).await;
         enable_tasks(&s).await;
         store_app_with_secret(TEST_KEY, Some(SECRET)).await;
+        let (task_off, _) = task(project, &format!("{BRANCH}-off"), BUILD_NODE).await;
+        publication(task_off, 62, HEAD).await;
+        github
+            .lock()
+            .unwrap()
+            .pulls
+            .insert(62, pull_json(62, &format!("{BRANCH}-off")));
+
+        // With `auto_merge` off, a ready pull request completes immediately without reading CI or queuing.
+        accepted(
+            &s,
+            "check_suite",
+            &completed_check("check_suite", 62, HEAD),
+            "scheduled",
+        )
+        .await;
+        crate::extensions::settle_background().await;
+        assert_eq!(github.lock().unwrap().ci_reads, 0);
+        assert_eq!(admission_refusal(&s, task_off).await, Value::Null);
+        assert!(operations("tasks.pr_merge").await.is_empty());
+        assert!(github.lock().unwrap().queued.is_empty());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (_, shown) =
+                call(&s, Method::GET, &format!("/api/v1/tasks/{task_off}"), None).await;
+            if shown["data"]["status"] == "completed" && shown["data"]["instance_id"].is_null() {
+                assert_eq!(shown["data"]["merged_at"], Value::Null, "{shown}");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "auto_merge: off task never completed: {shown}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "on"})).await.0,
+            StatusCode::OK
+        );
         let (task, _) = task(project, BRANCH, SERVING_NODE).await;
         publication(task, 61, HEAD).await;
         let pull = pull_json(61, BRANCH);
         github.lock().unwrap().pulls.insert(61, pull.clone());
 
         let ready = completed_check("check_suite", 61, HEAD);
-        accepted(&s, "check_suite", &ready, "ignored").await; // auto_merge is off
-        // Every check event on the published head reads its runs and statuses once; nothing more here.
-        assert_eq!(github.lock().unwrap().ci_reads, 2);
-        assert_eq!(
-            admission_refusal(&s, task).await,
-            "tasks.pr_merge.auto_merge_off"
-        );
-        assert_eq!(
-            patch_project(&s, json!({"auto_merge": "on"})).await.0,
-            StatusCode::OK
-        );
         assert_eq!(
             deliver(&s, "check_suite", &ready, false).await.0,
             StatusCode::UNAUTHORIZED
@@ -271,7 +327,7 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
             "ignored",
         )
         .await;
-        assert_eq!(github.lock().unwrap().ci_reads, 2);
+        assert_eq!(github.lock().unwrap().ci_reads, 0);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["user"] =
             json!({"id": 19, "login": "alice", "type": "User"});
         accepted(&s, "check_suite", &ready, "ignored").await;
@@ -702,10 +758,15 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
     app.scope(async || {
         let s = state(&app).await;
         let (task, instance) = conflict_task(&s, &github, Some(SECRET)).await;
-        assert_eq!(
-            patch_project(&s, json!({"auto_merge": "off"})).await.0,
-            StatusCode::OK
-        );
+        // `conflict_task` sets up a three-task `group()`, leaving PRs 62 and 63 open and ready.
+        // Remove those unrelated publications so switching this project to `auto_merge: off` and
+        // delivering a project-wide `push` exercises only `task`'s conflict round.
+        db::sql("DELETE FROM task_publications WHERE task_id != ?1")
+            .unwrap()
+            .bind(task)
+            .statement()
+            .await
+            .unwrap();
         db::sql("UPDATE tasks SET objectives=json_set(objectives,'$[0].requires_hosted_ci',json('true')) WHERE id=?1")
             .unwrap().bind(task).statement().await.unwrap();
         let instances_before = db::sql("SELECT COUNT(*) FROM instances")
@@ -784,6 +845,10 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
         assert_eq!(implementer_turns(&s), 1);
         let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(shown["data"]["status"], "running");
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "off"})).await.0,
+            StatusCode::OK
+        );
 
         s.bus
             .agent()
@@ -893,16 +958,30 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
         assert_eq!(github.lock().unwrap().ready_calls,0);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
         queue.task_published(task).await.unwrap();
+        crate::extensions::settle_background().await;
         assert_eq!(github.lock().unwrap().ready_calls,1);
         assert!(github.lock().unwrap().queued.is_empty());
         assert!(operations("tasks.pr_merge").await.is_empty());
+        // With `auto_merge` off, promoting the draft to Ready completes the task and destroys its Instance.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (_, body) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            if body["data"]["status"] == "completed" && body["data"]["instance_id"].is_null() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "task never completed after draft promotion: {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert_eq!(
             db::sql("SELECT COUNT(*) FROM instances")
                 .unwrap()
                 .scalar::<i64>()
                 .await
                 .unwrap(),
-            instances_before
+            instances_before.map(|n| n - 1)
         );
         assert_eq!(implementer_turns(&s), 1);
         assert_eq!(runs(&s, action::INSTANCE_TASK_MERGE_BASE).len(), 1);
@@ -942,6 +1021,7 @@ fn feedback_node_order(kind: &str, params: &Value) -> Result<Value, ActionError>
             Ok(json!({"exit_code": 0, "output": ""}))
         }
         rpc::kind::TASK_METRICS => Ok(json!({"usage":{"Err":""}, "line_diff":{"Err":""}})),
+        action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
         _ => panic!("unexpected order {kind}"),
     }
 }
@@ -968,6 +1048,7 @@ async fn task_review_boundary_agent_restart_retries_readiness_before_one_prompt(
                 round: Commit::parse(HEAD),
                 repair: Commit::parse(PENDING),
                 target_branch: Some("main".into()),
+                evidence: None,
                 supersedes: None,
             },
             prompt: format!("Independently review {MOVED}"),
@@ -1022,24 +1103,67 @@ async fn a_new_agent_waits_until_a_returning_node_holds_the_approved_clis() {
             };
             crate::conn_relay::turn(&s, &call).await.map(|_| ()).map_err(|e| e.message)
         };
-        let model = || rpc::TaskTurnModel { instance_id: "codex".into(), model: "gpt-9-sol".into(), effort: None };
-        let new = || rpc::TaskTurnTarget::New { title: "Implementer agent".into(), model: model() };
-        let configure = || rpc::TaskTurnTarget::Configure { thread_id: "implementer".into(), model: model() };
+        let model = |provider: &str| rpc::TaskTurnModel {
+            instance_id: provider.into(),
+            model: "gpt-9-sol".into(),
+            effort: None,
+        };
+        let new = |provider: &str| rpc::TaskTurnTarget::New {
+            title: "Implementer agent".into(),
+            model: model(provider),
+        };
+        let configure = |provider: &str| rpc::TaskTurnTarget::Configure {
+            thread_id: "implementer".into(),
+            model: model(provider),
+        };
         let agent = s.bus.agent().unwrap();
         let before = agent.runs().len();
 
-        let mut withdrawn = ApprovedSet::core();
+        let mut withdrawn = ApprovedSet::core().without_linux_arm64();
         withdrawn.claude.version = "0.0.1".into();
         holds(&withdrawn);
-        for target in [new(), configure()] {
+        // Changed CLI (`claude`) and custom provider instances wait; unchanged CLI (`codex`) proceeds.
+        for target in [
+            new("claudeAgent"),
+            configure("claudeAgent"),
+            new("codex-work"),
+            configure("codex-work"),
+        ] {
             let error = turn(target).await.unwrap_err();
             assert!(error.starts_with("conn.provider_cli_missing:"), "{error}");
         }
         assert_eq!(agent.runs().len(), before, "nothing reached the node");
-        turn(rpc::TaskTurnTarget::Existing { thread_id: "implementer".into() }).await.unwrap();
+        turn(rpc::TaskTurnTarget::Existing {
+            thread_id: "implementer".into(),
+        })
+        .await
+        .unwrap();
+        for target in [new("codex"), configure("codex")] {
+            turn(target).await.unwrap();
+        }
 
-        holds(&ApprovedSet::core());
-        for target in [new(), configure()] {
+        // Changing `codex` itself blocks `codex` until the node holds the approved release.
+        let mut withdrawn_codex = ApprovedSet::core().without_linux_arm64();
+        withdrawn_codex.codex.version = "0.0.1".into();
+        holds(&withdrawn_codex);
+        let before_codex = agent.runs().len();
+        for target in [new("codex"), configure("codex")] {
+            let error = turn(target).await.unwrap_err();
+            assert!(error.starts_with("conn.provider_cli_missing:"), "{error}");
+        }
+        assert_eq!(
+            agent.runs().len(),
+            before_codex,
+            "withdrawn codex turn must not reach the node"
+        );
+
+        holds(&ApprovedSet::core().without_linux_arm64());
+        for target in [
+            new("claudeAgent"),
+            configure("claudeAgent"),
+            new("codex"),
+            configure("codex"),
+        ] {
             turn(target).await.unwrap();
         }
     })
@@ -1200,7 +1324,7 @@ async fn tasks_webhook_accepts_only_actionable_feedback_from_trusted_accounts_on
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = feedback_task(&s, &github).await;
-        assert_eq!(patch_project(&s, json!({"auto_merge": "off"})).await.0, StatusCode::OK);
+        github.lock().unwrap().known.insert(HEAD, "pending");
         let command = format!("/fix {REQUEST}");
         let trusted = conversation(61, 91, &command);
         assert_eq!(deliver(&s, "issue_comment", &trusted, false).await.0, StatusCode::UNAUTHORIZED);
@@ -1298,19 +1422,59 @@ async fn task_webhook_reactions_run_once_with_auto_merge_off() {
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = feedback_task(&s, &github).await;
+        github.lock().unwrap().known.insert(HEAD, "pending");
+        // One schedule for the pull request reconciliation, observation, maintenance and idle gates alike.
+        let tasks = crate::extensions::registry().find("tasks").unwrap();
+        assert_eq!(tasks.scheduled_work().len(), 8);
+        task_reactions_run_once(&app, &s, &github, task).await;
+        // The `/fix` turn clears transient `tasks.pr_merge.ci_not_green` on the task.
+        assert_eq!(admission_refusal(&s, task).await, Value::Null);
+        assert!(operations("tasks.pr_merge").await.is_empty());
+        assert!(github.lock().unwrap().queued.is_empty());
+
+        // With `auto_merge` off, a ready pull request completes immediately without CI reads or queuing.
         assert_eq!(
             patch_project(&s, json!({"auto_merge": "off"})).await.0,
             StatusCode::OK
         );
-        // One schedule for the pull request reconciliation, observation and maintenance alike.
-        let tasks = crate::extensions::registry().find("tasks").unwrap();
-        assert_eq!(tasks.scheduled_work().len(), 5);
-        task_reactions_run_once(&app, &s, &github, task).await;
-        // The Project admits no pull request to the merge queue.
-        assert_eq!(
-            admission_refusal(&s, task).await,
-            "tasks.pr_merge.auto_merge_off"
-        );
+        let reads = github.lock().unwrap().ci_reads;
+        let ready_task: i64 = db::sql(
+            "SELECT task_id FROM task_publications WHERE json_extract(pull_request, '$.number') = 62",
+        )
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+        accepted(
+            &s,
+            "check_suite",
+            &completed_check("check_suite", 62, HEAD),
+            "scheduled",
+        )
+        .await;
+        crate::extensions::settle_background().await;
+        assert_eq!(github.lock().unwrap().ci_reads, reads);
+        assert_eq!(admission_refusal(&s, ready_task).await, Value::Null);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (_, shown) = call(
+                &s,
+                Method::GET,
+                &format!("/api/v1/tasks/{ready_task}"),
+                None,
+            )
+            .await;
+            if shown["data"]["status"] == "completed" && shown["data"]["instance_id"].is_null() {
+                assert_eq!(shown["data"]["merged_at"], Value::Null, "{shown}");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "auto_merge: off task never completed: {shown}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert!(operations("tasks.pr_merge").await.is_empty());
         assert!(github.lock().unwrap().queued.is_empty());
     })
@@ -1338,6 +1502,80 @@ async fn request_changes_with(
         Some(body),
     )
     .await
+}
+
+#[tokio::test]
+async fn push_sync_precedes_conflict_and_request_changes_turns() {
+    fn orders(kind: &str, params: &Value) -> Result<Value, ActionError> {
+        match kind {
+            action::INSTANCE_TASK_SYNC | action::INSTANCE_TASK_MERGE_BASE => {
+                assert_eq!(params["source_token"], READ_TOKEN);
+                Ok(Value::Null)
+            }
+            rpc::kind::TASK_TURN => {
+                Ok(json!({"thread_id":"implementer","run_id":params["request_id"]}))
+            }
+            _ => conflict_node_order(kind, params),
+        }
+    }
+    for conflict in [true, false] {
+        let remote = base_updates::Remote::new();
+        let github = MockGitHub::default();
+        let app = merge_app_on(
+            Arc::clone(&github),
+            orders,
+            Some(TRUSTED),
+            Some(remote.path().to_owned()),
+        );
+        app.scope(async || {
+            let s = state(&app).await;
+            let (task, instance) = conflict_task(&s, &github, Some(SECRET)).await;
+            let branch = format!("{BRANCH}-61");
+            instances::set_container(instance, "instance-fixture", "10.44.0.42", &branch, remote.base, Utc::now()).await.unwrap();
+            publication(task, 61, remote.approved).await;
+            approve(task, remote.approved).await;
+            base_updates::assessed(task, remote.base).await;
+            db::sql("UPDATE task_workflows SET state = json_set(state, '$.step.Approved', ?2, '$.review_approval_id', 'a1') WHERE task_id = ?1")
+                .unwrap().bind(task).bind(remote.approved).statement().await.unwrap();
+            db::sql("UPDATE task_handoffs SET commit_sha = ?2 WHERE task_id = ?1 AND kind = 'delivery'")
+                .unwrap().bind(task).bind(remote.approved).statement().await.unwrap();
+            let head = remote.merge();
+            remote.git(&["branch", &branch, head]);
+            base_updates::show(&github, head, "pending");
+            github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
+            let queue = app.resolve::<dyn TaskMergeQueue>().await;
+            queue.task_published(task).await.unwrap();
+            assert_eq!(base_updates::standing(task).await, (head.to_owned(), head.to_owned()));
+            assert!(runs(&s, action::INSTANCE_TASK_SYNC).is_empty());
+            let kind = if conflict {
+                github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+                let (status, body) = call(&s, Method::POST, &format!("/api/v1/tasks/{task}/resolve-conflicts"), None).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+                "tasks.resolve_conflicts"
+            } else {
+                let (status, body) = request_changes_with(&s, task, "0195e6a0-0000-7000-8000-0000000000a1", head, REQUEST).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+                "tasks.request_changes"
+            };
+            let op = settled(&app, operations(kind).await[0].id, task).await;
+            assert_eq!(op.status, db::Status::Succeeded, "{:?}", op.error);
+            crate::extensions::settle_background().await;
+            let syncs = runs(&s, action::INSTANCE_TASK_SYNC);
+            assert_eq!(syncs.len(), 1);
+            assert_eq!(syncs[0]["commit"], remote.approved);
+            assert_eq!(syncs[0]["published"], head);
+            assert_eq!(syncs[0]["branch"], branch);
+            let mut expected = vec![action::INSTANCE_TASK_SYNC];
+            if conflict {
+                expected.push(action::INSTANCE_TASK_MERGE_BASE);
+                assert_eq!(runs(&s, action::INSTANCE_TASK_MERGE_BASE)[0]["commit"], head);
+                assert_eq!(implementer_turns(&s), 1);
+            }
+            expected.push(rpc::kind::TASK_TURN);
+            let orders = s.bus.agent().unwrap().runs();
+            assert_eq!(orders.iter().map(|r| r.kind.as_str()).filter(|k| expected.contains(k)).collect::<Vec<_>>(), expected);
+        }).await;
+    }
 }
 
 async fn corrections(s: &TestState, task: i64) -> Value {
@@ -1474,7 +1712,10 @@ pub(super) fn red_ci_node_order(kind: &str, params: &Value) -> Result<Value, Act
             );
             Ok(json!({"thread_id": "implementer", "run_id": params["request_id"]}))
         }
+        rpc::kind::TASK_WORK => Ok(json!({})),
+        rpc::kind::TASK_HISTORY => Ok(crate::api::tests::history_answer(params)),
         rpc::kind::TASK_METRICS => Ok(json!({"usage":{"Err":""}, "line_diff":{"Err":""}})),
+        action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
         _ => panic!("unexpected order {kind}"),
     }
 }
@@ -1486,14 +1727,9 @@ pub(super) fn check_run(head: &str, conclusion: &str) -> Value {
     })
 }
 
-/// A published task with `auto_merge` off, so a green check admits nothing to the queue.
+/// A published task on an `auto_merge: on` Project, ready for red-CI webhook and reconciliation tests.
 pub(super) async fn red_ci_task(s: &TestState, github: &MockGitHub) -> i64 {
-    let (task, _) = feedback_task(s, github).await;
-    assert_eq!(
-        patch_project(s, json!({"auto_merge": "off"})).await.0,
-        StatusCode::OK
-    );
-    task
+    feedback_task(s, github).await.0
 }
 
 #[tokio::test]
@@ -1504,7 +1740,11 @@ async fn red_ci_on_a_published_head_starts_one_round_once_every_check_settled() 
         let s = state(&app).await;
         let task = red_ci_task(&s, &github).await;
 
-        // All green, then a failure while another run still works: nothing starts.
+        // Still running, then a failure while another run still works: nothing starts.
+        github.lock().unwrap().actions = vec![
+            ("lint", "completed", Some("success")),
+            ("test", "in_progress", None),
+        ];
         accepted(
             &s,
             "check_suite",
@@ -1593,11 +1833,10 @@ async fn red_ci_starts_nothing_on_a_held_task_and_flags_review_limit_after_two_r
         assert!(repairs(&s, task).await.is_empty());
         assert!(operations("tasks.feedback_dispatch").await.is_empty());
 
-        // An interactive task still being edited before `task:finish`, or with no interactive state yet, takes no
-        // automatic red CI round, and its queued pull request stays queued.
+        // A task still in its edit loop before `task:finish` takes no automatic red CI round, and its queued pull
+        // request stays queued.
         github.lock().unwrap().queued = vec![61];
         set("UPDATE tasks SET mode = 'interactive' WHERE id = ?1").await;
-        accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
         set("UPDATE task_workflows SET state = json_set(state, '$.interactive', json('{\"turns\": 1}')) WHERE task_id = ?1").await;
         accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
         set("UPDATE task_workflows SET state = json_remove(state, '$.interactive') WHERE task_id = ?1").await;
@@ -1683,7 +1922,7 @@ async fn red_ci_on_a_finished_interactive_task_runs_its_round_on_the_task_and_fl
         assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 1);
         let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(shown["data"]["status"], "running", "{shown}");
-        assert_eq!(shown["data"]["mode"], "interactive", "{shown}");
+        assert_eq!(shown["data"]["mode"], "manual", "{shown}");
         // The round keeps the finished interactive state, so its later rounds are not mistaken for editing.
         let finished = db::sql("SELECT json_extract(state, '$.interactive.finished_commit') FROM task_workflows WHERE task_id = ?1")
             .unwrap().bind(task).scalar::<String>().await.unwrap();

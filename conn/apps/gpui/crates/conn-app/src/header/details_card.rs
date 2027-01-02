@@ -24,9 +24,9 @@ use conn_state::{
 use conn_theme::Tokens;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, BoxShadow, Context, FocusHandle, Hsla, InteractiveElement as _, IntoElement as _,
-    MouseButton, ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, anchored, div, point, px,
+    AnyElement, Context, FocusHandle, Hsla, InteractiveElement as _, IntoElement as _, MouseButton,
+    ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, anchored, div, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
@@ -403,17 +403,6 @@ fn menu_row(
         .child(div().flex_1().min_w_0().truncate().child(text))
 }
 
-/// The lab's `0 8px 24px #0003`, in light and dark.
-fn card_shadow() -> BoxShadow {
-    BoxShadow {
-        color: gpui_kit::hsla(0.0, 0.0, 0.0, 0.20),
-        offset: point(px(0.0), px(8.0)),
-        blur_radius: px(24.0),
-        spread_radius: px(0.0),
-        inset: false,
-    }
-}
-
 /// Renders the anchored Thread Details card.
 #[must_use]
 pub(crate) fn render_thread_details_card(
@@ -533,7 +522,6 @@ pub(crate) fn render_thread_details_card(
         .w(px(props.width))
         .max_h(px(props.max_height))
         .overflow_hidden()
-        .shadow(vec![card_shadow()])
         .floating_surface()
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(body);
@@ -561,7 +549,11 @@ pub(crate) fn render_thread_details_card(
                 app.copy_to_clipboard(text.clone(), cx);
                 app.close_details_copy_menu(cx);
             })),
-        );
+        )
+        .dismissed_by_press_on_sheet({
+            let app = cx.entity();
+            move |_, cx| app.update(cx, |app, cx| app.close_details_copy_menu(cx))
+        });
         card = card.child(
             conn_ui::overlay::deferred(anchored().position(*position).child(menu)).with_priority(7),
         );
@@ -857,6 +849,7 @@ fn render_version_control_section(
             let pr_url = pr.url.clone();
             rows = rows.child(
                 row_base(("thread-details-pr", idx), tokens)
+                    .test_support()
                     .a11y_button(
                         format!("thread-details.pr.{idx}"),
                         format!("Pull request {line}"),
@@ -865,11 +858,12 @@ fn render_version_control_section(
                     .hover(move |s| s.bg(highlight))
                     .on_click(cx.listener(move |app, _, window, cx| {
                         app.toggle_thread_details(window, cx);
-                        app.open_pull_request_detail(
-                            pr_host.clone(),
-                            pr_repo.clone(),
+                        app.open_pull_request_link(
+                            pr_host.as_deref(),
+                            &pr_repo,
                             pr_number,
-                            pr_url.clone(),
+                            &pr_url,
+                            window,
                             cx,
                         );
                     }))
@@ -882,6 +876,7 @@ fn render_version_control_section(
         if rest > 0 {
             rows = rows.child(
                 row_base("thread-details-pr-toggle", tokens)
+                    .test_support()
                     .a11y_button(
                         "thread-details.pr.toggle",
                         if expanded {

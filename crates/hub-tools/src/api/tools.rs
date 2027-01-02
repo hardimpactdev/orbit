@@ -10,6 +10,7 @@
 //! Operation.
 
 use axum::{
+    Extension,
     body::Bytes,
     extract::{Path, Query, rejection::QueryRejection},
     http::StatusCode,
@@ -19,7 +20,7 @@ use chrono::{DateTime, Utc};
 use laravel::container::Inject;
 use orbit_proto::{
     action,
-    state::{NodeState, PROTECTED, ROLE_OWNED},
+    state::{NodeState, PROTECTED, ROLE_OWNED, covers},
     tool_pins,
     version::{Constraint, normalize_debian},
 };
@@ -29,6 +30,7 @@ use serde_json::{Value, json};
 use super::{ApiError, ApiResult, accepted, data};
 use crate::{
     AppState,
+    access::{self, Caller, Scope},
     db::{
         self,
         tools::{self as tdb, AptRepository, NewTool, Release, Tool},
@@ -108,6 +110,8 @@ fn view(t: &Tool) -> Value {
         "owned": t.owned,
         "core": t.is_core(),
         "pinned": t.pinned,
+        "managed": t.managed,
+        "observation": t.observation,
         "created_at": t.created_at,
         "updated_at": t.updated_at,
     })
@@ -426,9 +430,12 @@ fn check_pin(
     }
 }
 
-/// Enforces that a macOS core `orbit-agent` Tool pin passes verified retained signed Darwin
-/// Orbit Agent validation ([`jobs::verify_darwin_pin`]).
-async fn check_darwin_agent_pin(
+/// Enforces platform and architecture rules for core `orbit-agent` Tool pins:
+/// - on Linux, Hub agent-asset pins and manifest platforms must match the node's architecture
+///   ([`jobs::verify_linux_agent_pin`]);
+/// - on macOS, pins must pass verified retained signed Darwin Agent validation
+///   ([`jobs::verify_darwin_pin`]).
+async fn check_agent_pin(
     state: &AppState,
     node: &db::Node,
     manager: &str,
@@ -436,11 +443,17 @@ async fn check_darwin_agent_pin(
     desired_version: Option<&str>,
     release: Option<&Release>,
 ) -> ApiResult<()> {
-    if node.platform != "macos" || !tdb::is_core_tool(manager, package) {
+    if !tdb::is_core_tool(manager, package) {
         return Ok(());
     }
-    jobs::verify_darwin_pin(state, desired_version, release).await?;
-    Ok(())
+    match node.platform.as_str() {
+        "linux" => jobs::verify_linux_agent_pin(node, release),
+        "macos" => {
+            jobs::verify_darwin_pin(state, desired_version, release).await?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Checks a Tool's constraint (Orbit's `ToolDefinitionResolver::validate`): apt only, a valid range, and an exact version
@@ -577,9 +590,22 @@ fn id(raw: &str, what: &str) -> ApiResult<i64> {
         .ok_or_else(|| ApiError::validation(what, "must be a positive integer"))
 }
 
+/// The Tool a write names. A package that was only observed is none: install or adopt it first.
 async fn find_tool(raw: &str) -> ApiResult<Tool> {
+    let tool = find_record(raw).await?;
+    if !tool.managed {
+        return Err(ApiError::not_found(format!(
+            "{} {} on node {} is only observed; install or adopt it first",
+            tool.manager, tool.package, tool.node
+        )));
+    }
+    Ok(tool)
+}
+
+/// The Tool or the observed package a read names.
+async fn find_record(raw: &str) -> ApiResult<Tool> {
     let id = id(raw, "tool")?;
-    tdb::get(id)
+    tdb::get_any(id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("tool {id} not found")))
 }
@@ -630,15 +656,44 @@ struct NodeQuery {
 
 // ---- tools ----
 
-async fn list(query: Result<Query<NodeQuery>, QueryRejection>) -> ApiResult {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListQuery {
+    node: String,
+    /// Also the packages that were only observed.
+    #[serde(default)]
+    observed: bool,
+}
+
+/// The node's Tools, for any caller that lists collections. What was observed of the node's packages needs the authority
+/// that [`scan`] needs, whoever reads it: without that, the evidence is left out and `observed` is refused.
+async fn list(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> ApiResult {
     let Query(q) = query?;
+    if q.observed {
+        crate::api::require_access(&state, &caller, &Scope::Hub).await?;
+        require_node(&q.node).await?;
+        let all = tdb::list_all(&q.node).await?;
+        return Ok(data(all.iter().map(view).collect::<Vec<_>>()));
+    }
     require_node(&q.node).await?;
-    let tools: Vec<Value> = tdb::list(&q.node).await?.iter().map(view).collect();
+    let mut tools: Vec<Value> = tdb::list(&q.node).await?.iter().map(view).collect();
+    let inventory = access::admit(&state, &caller, &Scope::Hub).await?;
+    if inventory.is_err() {
+        for tool in &mut tools {
+            if let Some(tool) = tool.as_object_mut() {
+                tool.remove("observation");
+            }
+        }
+    }
     Ok(data(tools))
 }
 
 async fn show(Path(raw): Path<String>) -> ApiResult {
-    let tool = find_tool(&raw).await?;
+    let tool = find_record(&raw).await?;
     let mut out = view(&tool);
     out["processes"] = json!(tdb::dependents(tool.id).await?);
     Ok(data(out))
@@ -1110,7 +1165,7 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
         b.desired_version.as_deref(),
         b.release.as_ref(),
     )?;
-    check_darwin_agent_pin(
+    check_agent_pin(
         &state,
         &node,
         &manager,
@@ -1341,7 +1396,7 @@ async fn start_update(
         desired.as_deref(),
         release.as_ref(),
     )?;
-    check_darwin_agent_pin(
+    check_agent_pin(
         state,
         node,
         &tool.manager,
@@ -1574,7 +1629,7 @@ async fn converge(
     };
     for tool in &chosen {
         check_manager(&record, &tool.manager)?;
-        check_darwin_agent_pin(
+        check_agent_pin(
             &state,
             &record,
             &tool.manager,
@@ -1787,7 +1842,11 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
         {
             tdb::set_display_name(id, Some(display_name)).await?;
         }
-        if let Some(mgr_updates) = node_state.tool_updates.get(&b.manager) {
+        if let Some(mgr_updates) = node_state
+            .tool_updates
+            .get(&b.manager)
+            .filter(|updates| covers(updates, &b.package, &version))
+        {
             let update = mgr_updates.get(&b.package);
             tdb::set_update_availability(
                 id,
@@ -1831,7 +1890,7 @@ async fn ask(state: &AppState, node: &str, kind: &str, failed: &'static str) -> 
     Ok(data(out))
 }
 
-/// tool:scan: each Tool Manager's installed packages on the node. Registers nothing.
+/// tool:scan: each Tool Manager's installed packages on the node. The Hub keeps the evidence; it makes nothing a Tool.
 async fn scan(
     state: Inject<AppState>,
     query: Result<Query<NodeQuery>, QueryRejection>,
@@ -1839,11 +1898,15 @@ async fn scan(
     let Query(q) = query?;
     check_node_eligible(&require_node(&q.node).await?)?;
     super::require_named_node_online(&state, &q.node, "node.unavailable").await?;
-    let scan = operations::call(&state, &q.node, &orbit_proto::rpc::ToolScan {})
+    // Before the node is asked, so a read that overlaps a later one never replaces it.
+    let observed_at = Utc::now();
+    let mut scan = operations::call(&state, &q.node, &orbit_proto::rpc::ToolScan {})
         .await
         .map_err(|m| ApiError::new(StatusCode::BAD_GATEWAY, "tool.scan_failed", m))?;
+    tdb::record_scan(&q.node, &mut scan.managers, observed_at).await?;
     let mut out = json!(scan);
     out["node"] = json!(q.node);
+    out["observed_at"] = json!(observed_at);
     Ok(data(out))
 }
 

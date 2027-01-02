@@ -196,7 +196,8 @@ async fn top_level_round(task: i64, source: &str, base: &str) -> Workflow {
     workflow
 }
 
-/// Publishes the approval as automatic scheduling does and waits until pull request 7 carries `head`.
+/// Publishes the approval as automatic scheduling does and waits until pull request 7 carries `head` and the task,
+/// which then only waits, has parked. The next round's turn goes out at the end of a wake ([`woken`]).
 async fn republished(fake: &Arc<Fake>, task: i64, head: &str) {
     live(head).await;
     publish::schedule(fake.host(), task);
@@ -205,6 +206,7 @@ async fn republished(fake: &Arc<Fake>, task: i64, head: &str) {
             .await
             .unwrap()
             .is_some_and(|pull| pull.commit == commit(head))
+            && fake.power() == "asleep"
         {
             break;
         }
@@ -212,6 +214,7 @@ async fn republished(fake: &Arc<Fake>, task: i64, head: &str) {
     }
     let pull = publish::pull_request(task).await.unwrap().unwrap();
     assert_eq!((pull.number, pull.commit), (7, commit(head)));
+    assert_eq!(fake.power(), "asleep", "the published task did not park");
 }
 
 fn request(head: &str, feedback: &str) -> correction::Input {
@@ -248,6 +251,9 @@ async fn interactive_request_changes_is_refused_while_the_task_is_edited(_app: A
 #[laravel::test(app = app)]
 async fn task_review_boundary_interactive_correction_republishes_it(_app: Application) {
     let group = interactive_published().await;
+    let mut prior = store::workflow(group.id).await.unwrap().unwrap();
+    prior.preserve_pr_body = true;
+    store::save(group.id, &prior).await.unwrap();
     let reviewer = store::agent_for(group.id, Role::Reviewer).await.unwrap();
     let bind = |id: &str| AcceptedTaskTurn {
         environment_id: "env".into(),
@@ -280,6 +286,7 @@ async fn task_review_boundary_interactive_correction_republishes_it(_app: Applic
     // No subtask: the round's implementer turn went on the task itself, with the requested change.
     no_subtasks(group.id).await;
     let workflow = top_level_round(group.id, "correction:1", HEAD).await;
+    assert!(!workflow.preserve_pr_body);
     assert!(turn_accepted(&workflow), "{:?}", workflow.step);
     assert_eq!(turns(&fake), 1);
     let prompt = fake.prompts.lock().unwrap().last().cloned().unwrap();
@@ -501,7 +508,7 @@ async fn interactive_github_feedback_and_red_ci_run_on_the_task_without_subtasks
         "4444444444444444444444444444444444444444",
         "5555555555555555555555555555555555555555",
     ];
-    for pair in heads.windows(2) {
+    for (round, pair) in (1..).zip(heads.windows(2)) {
         assert_eq!(
             record_feedback(group.id, red_ci(pair[0])).await.unwrap(),
             FeedbackAdmission::Recorded
@@ -512,8 +519,13 @@ async fn interactive_github_feedback_and_red_ci_run_on_the_task_without_subtasks
             FeedbackAdmission::Ignored
         );
         dispatch_feedback(&*host, group.id).await.unwrap();
+        // The parked task wakes first; the end of its wake sends the turn, which charges the round.
+        woken(&fake).await;
         let source = FeedbackSource::Checks(commit(pair[0])).key();
-        top_level_round(group.id, &source, pair[0]).await;
+        assert!(turn_accepted(
+            &top_level_round(group.id, &source, pair[0]).await
+        ));
+        assert_eq!(feedback::red_rounds(group.id).await.unwrap(), round);
         reviewed(group.id, "approved", pair[1]).await;
         republished(&fake, group.id, pair[1]).await;
         // The same red CI again, once its round is done, is ignored.
@@ -632,7 +644,7 @@ async fn interactive_annotator_batch_held_mid_finish_waits_through_a_rejection_t
     );
     republished(&fake, group.id, NEW).await;
     crate::retries::scheduled().await.unwrap();
-    settle(&fake).await;
+    woken(&fake).await;
     assert_eq!(
         annotation::held(group.id).await.unwrap(),
         Vec::<String>::new()
@@ -699,7 +711,7 @@ fn serve_preview(fake: &Fake) -> String {
 async fn linux_interactive(fake: &Fake, group: &Row) -> tasks_store::TaskInstance {
     let binding = tasks_store::task_instance(group.id).await.unwrap().unwrap();
     assert!(binding.host.is_none());
-    assert!(group.mode.is_interactive());
+    assert!(group.mode.is_manual());
     let url = serve_preview(fake);
     reserve(group.id).await;
     let preview = lifecycle::preview(fake, group, &binding)
@@ -755,13 +767,18 @@ async fn interactive_linux_merge_removes_the_copy_releases_the_annotator_and_end
             Some("main".into()),
             Some(commit(HEAD)),
             None,
-            Utc::now(),
+            Some(Utc::now()),
         )
         .await
         .unwrap();
     assert_eq!(owner().await, None);
     for _ in 0..600 {
-        if tasks::find(group.id).await.unwrap().ended_at.is_some() {
+        if tasks::find(group.id).await.unwrap().ended_at.is_some()
+            && tasks_store::task_instance(group.id)
+                .await
+                .unwrap()
+                .is_none()
+        {
             break;
         }
         settle(&fake).await;
@@ -1397,6 +1414,7 @@ async fn task_objective_upgrade_rechecks_a_rejected_repair_and_preserves_its_fin
     .unwrap();
     let run = task_checks::Run {
         kind: task_checks::Kind::Command,
+        project: true,
         refusal: None,
     };
     let result = tasks::transaction(settle_and_record(
@@ -1425,6 +1443,7 @@ async fn legacy_approval() -> i64 {
     let group = task_with_instance().await;
     super::park_tests::approved(&group).await;
     legacy_repair(group.id, "completed", review_only()).await;
+    super::conflict_tests::assessed_before_digests(group.id).await;
     group.id
 }
 
@@ -1643,6 +1662,7 @@ async fn task_objective_upgrade_rebuilds_the_migrated_delivery_check(_app: Appli
     .unwrap();
     let run = task_checks::Run {
         kind: task_checks::Kind::Command,
+        project: true,
         refusal: None,
     };
     let (failure, _) = tasks::transaction(settle_and_record(

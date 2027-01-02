@@ -2170,14 +2170,12 @@ async fn a_copy_keeps_a_process_stopped_that_its_default_stopped(app: Applicatio
 }
 
 /// Fails the first `instance.create` as a Process that did not start; answers every later one.
-static CREATE_FAILED_ONCE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 fn failing_once_agent() -> Application {
     crate::app::testing_with(|s| {
-        let agent = crate::bus::fake::Agent::new(|kind, _| {
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let agent = crate::bus::fake::Agent::new(move |kind, _| {
             if kind == orbit_proto::action::INSTANCE_CREATE
-                && !CREATE_FAILED_ONCE.swap(true, std::sync::atomic::Ordering::SeqCst)
+                && !failed.swap(true, std::sync::atomic::Ordering::SeqCst)
             {
                 return Err(orbit_proto::ActionError::coded(
                     "process.start_failed",
@@ -2198,6 +2196,78 @@ fn failing_once_agent() -> Application {
             crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
         );
     })
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn conn_rejects_an_invalid_linux_peer_and_keeps_the_mac_host(_app: Application) {
+    nodes().await;
+    let mut node = db::get_node("dev").await.unwrap().unwrap();
+    node.wireguard_ip = None;
+    assert_eq!(super::conn_address(&node).unwrap().to_string(), node.host);
+    for address in ["203.0.113.1", "127.0.0.1", "invalid"] {
+        node.wireguard_ip = Some(address.into());
+        assert!(super::conn_address(&node).is_err());
+    }
+    node.platform = "macos".into();
+    node.wireguard_ip = Some("10.44.0.17".into());
+    assert_eq!(super::conn_address(&node).unwrap().to_string(), node.host);
+}
+
+#[laravel::test(app = failing_once_agent)]
+async fn conn_uses_the_linux_peer_address_even_on_retry_after_relay_bootstrap(app: Application) {
+    retry_linux_conn(app, false).await;
+}
+
+#[laravel::test(app = failing_once_agent)]
+async fn conn_retry_repairs_the_url_even_after_the_environment_was_saved(app: Application) {
+    retry_linux_conn(app, true).await;
+}
+
+async fn retry_linux_conn(app: Application, saved_environment: bool) {
+    let s = state(&app).await;
+    online_dev(&s).await;
+    project(&s, "shop", "laravel-app").await;
+    db::sql("UPDATE nodes SET wireguard_ip = '10.44.0.17' WHERE name = 'dev'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let req = json!({"project":"shop", "node":"dev", "name":"default"});
+    let (st, body) = create(&s, req.clone()).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
+    let op = crate::api::tests::finished(&s, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "failed", "{op}");
+    let first = db::conn::get(id).await.unwrap().unwrap();
+    assert_eq!(first.url, format!("http://10.44.0.17:{}", first.port));
+
+    // A previous Hub reserved the bootstrap address. Route setup can fail even
+    // after the Hub recorded a successful Conn startup on another interface.
+    if saved_environment {
+        db::conn::set_environment_id(id, "env-1", Utc::now())
+            .await
+            .unwrap();
+    }
+    db::conn::relocate(id, "dev", "10.44.0.5", first.port, Utc::now())
+        .await
+        .unwrap();
+    let (st, body) = create(&s, req).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let op = crate::api::tests::finished(&s, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let live = db::conn::get(id).await.unwrap().unwrap();
+    assert_eq!(live.url, first.url);
+    assert_eq!(live.environment_id.as_deref(), Some("env-1"));
+    let runs = s.bus.agent().unwrap().runs();
+    let creates: Vec<_> = runs
+        .iter()
+        .filter(|r| r.kind == orbit_proto::action::INSTANCE_CREATE)
+        .collect();
+    assert_eq!(creates.len(), 2);
+    for order in creates {
+        assert_eq!(order.params["conn"]["listen"], "10.44.0.17");
+        assert_eq!(order.params["conn"]["port"], first.port);
+    }
 }
 
 /// A create retry takes each Process's desired state from the default again (Orbit's `forCreateRetry`): the failed
@@ -2337,7 +2407,10 @@ fn applied_report(
         vm_observations: Default::default(),
         devices: None,
         device_settings: None,
+        remote_control_terminal: None,
+        remote_control_terminal_digest: None,
         vm_templates: Vec::new(),
+        database_sizes: None,
         running_vm_templates: Vec::new(),
         vm_template_clis: None,
         lan_addresses: Vec::new(),
@@ -2374,6 +2447,7 @@ fn applied_report(
         firewall: None,
         tool_updates: Default::default(),
         tool_updates_checked_at: None,
+        packages: Default::default(),
     }
 }
 
@@ -3202,9 +3276,13 @@ async fn restricted_clone_replays_after_default_promotion(app: Application) {
     let s = state(&app).await;
     let (project, old, staged) = default_and_staged(&s, "shop-base", "dev").await;
 
-    let (id, created) = super::clone_restricted(&s, restricted(project, TASK_COPY))
-        .await
-        .unwrap();
+    let (id, created) = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(project, TASK_COPY),
+    )
+    .await
+    .unwrap();
     settle(&s, &json!({"id": created.id.to_string()})).await;
     let created = db::get_operation(created.id).await.unwrap().unwrap();
     assert_eq!(created.status, db::Status::Succeeded, "{created:?}");
@@ -3226,9 +3304,13 @@ async fn restricted_clone_replays_after_default_promotion(app: Application) {
         "the promotion changed the default's root"
     );
 
-    let (again, replayed) = super::clone_restricted(&s, restricted(project, TASK_COPY))
-        .await
-        .unwrap_or_else(|e| panic!("the retry was refused: {}: {}", e.code, e.message));
+    let (again, replayed) = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(project, TASK_COPY),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the retry was refused: {}: {}", e.code, e.message));
     assert_eq!(again, id);
     assert_eq!(replayed.id, created.id, "the succeeded create replays");
     assert_eq!(replayed.status, db::Status::Succeeded);
@@ -3317,9 +3399,10 @@ async fn a_restricted_retry_after_promotion_matches_only_its_own_record(app: App
                 op_id(&body),
             )
         } else {
-            let (id, op) = super::clone_restricted(&s, restricted(pid, name))
-                .await
-                .unwrap();
+            let (id, op) =
+                super::clone_restricted(&s, idb::RestrictedGuestOwner::Task, restricted(pid, name))
+                    .await
+                    .unwrap();
             (id, op.id)
         };
         settle(&s, &json!({"id": op.to_string()})).await;
@@ -3355,9 +3438,13 @@ async fn a_restricted_retry_after_promotion_matches_only_its_own_record(app: App
     assert!(st.is_success(), "{body}");
     assert_eq!(body["data"]["input"]["instance_id"], public);
     // A restricted clone never takes an unrestricted Instance over, and never moves to the new default.
-    let refused = super::clone_restricted(&s, restricted(pid, "task-1-public"))
-        .await
-        .unwrap_err();
+    let refused = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(pid, "task-1-public"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.code, "instance.placement_conflict");
 
     // A copy whose recorded branch is not its name keeps its refusal.
@@ -3367,17 +3454,25 @@ async fn a_restricted_retry_after_promotion_matches_only_its_own_record(app: App
         .statement()
         .await
         .unwrap();
-    let refused = super::clone_restricted(&s, restricted(pid, "task-2-branch"))
-        .await
-        .unwrap_err();
+    let refused = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(pid, "task-2-branch"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.code, "instance.placement_conflict");
 
     idb::set_status(gone, status::DESTROYING, Utc::now())
         .await
         .unwrap();
-    let refused = super::clone_restricted(&s, restricted(pid, "task-3-gone"))
-        .await
-        .unwrap_err();
+    let refused = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(pid, "task-3-gone"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.code, "instance.removal_conflict");
 
     // Another Project's start under the same name finds nothing of this Project.
@@ -3386,9 +3481,13 @@ async fn a_restricted_retry_after_promotion_matches_only_its_own_record(app: App
         .await
         .unwrap()
         .unwrap();
-    let refused = super::clone_restricted(&s, restricted(other.id, "task-4-running"))
-        .await
-        .unwrap_err();
+    let refused = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(other.id, "task-4-running"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.code, "instance.default_missing");
     assert!(
         !refused.message.contains("task-4-running"),
@@ -3402,17 +3501,25 @@ async fn a_restricted_retry_after_promotion_matches_only_its_own_record(app: App
         .await
         .unwrap();
     let in_flight = running_copy(old, running).await;
-    let (id, op) = super::clone_restricted(&s, restricted(pid, "task-4-running"))
-        .await
-        .unwrap();
+    let (id, op) = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(pid, "task-4-running"),
+    )
+    .await
+    .unwrap();
     assert_eq!((id, op.id), (running, in_flight.id));
     finish(&in_flight).await;
     idb::set_status(failed, status::FAILED, Utc::now())
         .await
         .unwrap();
-    let (id, op) = super::clone_restricted(&s, restricted(pid, "task-5-failed"))
-        .await
-        .unwrap();
+    let (id, op) = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(pid, "task-5-failed"),
+    )
+    .await
+    .unwrap();
     assert_eq!(id, failed);
     assert_eq!(
         (op.node.as_str(), &op.input["seed_instance_id"]),
@@ -3424,9 +3531,13 @@ async fn a_restricted_retry_after_promotion_matches_only_its_own_record(app: App
     assert_eq!(instances().await, before);
 
     // A start first requested after the promotion copies the new default.
-    let (id, op) = super::clone_restricted(&s, restricted(pid, "task-6-fresh"))
-        .await
-        .unwrap();
+    let (id, op) = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(pid, "task-6-fresh"),
+    )
+    .await
+    .unwrap();
     let fresh = idb::get(id).await.unwrap().unwrap();
     assert_eq!(
         (
@@ -3485,7 +3596,18 @@ async fn instance_list_and_show_expose_is_task_and_purpose(app: Application) {
     db::nested_fleets::mark(staged_id, true).await.unwrap();
     let feature_id = make("feat-ui", Some(default_id)).await;
     let task_id = make("task-42-fix", Some(default_id)).await;
-    idb::restrict_guest(task_id).await.unwrap();
+    idb::restrict_guest(task_id, idb::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
+    let run_id = make("sched-42", Some(default_id)).await;
+    idb::restrict_guest(run_id, idb::RestrictedGuestOwner::ScheduleRun)
+        .await
+        .unwrap();
+    // The name says nothing: a caller's restricted Instance is a feature Instance.
+    let caller_id = make("task-demo", Some(default_id)).await;
+    idb::restrict_guest(caller_id, idb::RestrictedGuestOwner::Caller)
+        .await
+        .unwrap();
     let prod_id = make("production", None).await;
     idb::set_production(prod_id, default_id, "main", &"a".repeat(40), now)
         .await
@@ -3499,11 +3621,13 @@ async fn instance_list_and_show_expose_is_task_and_purpose(app: Application) {
     // Clean up unused prev_id to keep exact expected set.
     idb::delete(prev_id).await.unwrap();
 
-    let expected: [(i64, bool, &str); 5] = [
+    let expected: [(i64, bool, &str); 7] = [
         (staged_id, false, "default"),
         (default_id, false, "default"),
         (feature_id, false, "feature"),
         (task_id, true, "task"),
+        (run_id, true, "task"),
+        (caller_id, false, "feature"),
         (prod_id, false, "production"),
     ];
 

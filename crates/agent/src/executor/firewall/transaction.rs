@@ -24,14 +24,23 @@
 //! Each order changes its own part ([`Part`]). Facts of the node that were put back stay on record, each for itself, so no
 //! other order, no other change of the node and no repair brings them in by the way.
 //!
-//! Every writer takes its turn through one lock file, the console's emergency commands included. Reading takes no lock.
+//! Every writer takes its turn through one lock file, the console's emergency commands included. Reading waits for no turn.
+//!
+//! An order that switches the node's access keeps what became of it beside the candidate
+//! ([`orbit_proto::firewall::switch::Progress`]), until the next switch. It is written before anything else of the order, so
+//! an order that left nothing there changed nothing.
+//!
+//! The order that retires `ufw` ([`super::retire`]) marks its attempt there too. While it is marked, the policy from before is
+//! the confirmed one for every reader, and the next turn undoes the attempt before anything else.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::facts::{Moved, Part};
+use super::retire::Attempt;
 use super::revoke::loaded;
 use orbit_firewall::store::Live;
+use orbit_proto::firewall::switch::{Failure, NOT_STARTED, Phase, Progress, Retirement};
 
 use super::*;
 
@@ -52,6 +61,15 @@ pub(super) struct Candidates {
     /// The confirmed policy is being saved, in more than one file. `rules.json` comes last and alone counts until then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) keeping: bool,
+    /// The last switch of the node's access that an order began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) switch: Option<Progress>,
+    /// The attempt to retire `ufw` that has neither been kept nor undone. Taking it away is what ends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) attempt: Option<Box<Attempt>>,
+    /// The last retirement of `ufw` that an order began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) retirement: Option<Retirement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +89,44 @@ struct Cleaning {
 }
 
 impl Candidates {
+    /// Whether a table waits for its end, or `ufw` for that of the former one or for its own.
+    pub(super) const fn is_pending(&self) -> bool {
+        self.waiting.is_some() || self.cleaning.is_some() || self.attempt.is_some()
+    }
+
+    /// Whether a change of the node's roles is half way.
+    pub(super) const fn is_ordering(&self) -> bool {
+        self.ordering.is_some()
+    }
+
+    /// Says that what the node tries now is confirmed, with the `facts` it was rendered on.
+    pub(super) fn confirm_facts(&mut self, facts: Facts) {
+        self.reverted = Some(facts);
+    }
+
+    /// Settles the switch that began by what the node `held` in the end: its snapshot, or another one because it `failed`. A
+    /// candidate that could not be put back yet leaves it open.
+    fn end_switch(&mut self, held: Option<Applied>, failed: Option<Failure>) {
+        let Some(switch) = self.switch.as_mut() else {
+            return;
+        };
+        if switch.phase != Phase::Pending {
+            return;
+        }
+        let kept = held == Some(switch.candidate);
+        // What failed first is the reason, not that a later start had to put the table back.
+        if !kept {
+            switch.failure = switch.failure.take().or(failed);
+        }
+        if self.waiting.is_none() {
+            switch.phase = if kept {
+                Phase::Confirmed
+            } else {
+                Phase::Reverted
+            };
+        }
+    }
+
     /// What of the `node` was put back and is still so, in place of the `confirmed` facts.
     fn put_back(&self, node: &Facts, confirmed: &Facts) -> Facts {
         match &self.reverted {
@@ -93,6 +149,26 @@ pub(super) fn unconfirmed(why: impl std::fmt::Display) -> String {
     format!("firewall.unconfirmed: the last confirmed firewall stays loaded: {why}")
 }
 
+/// The failure that `error` says, without any secret in it.
+pub(super) fn failure_of(error: &ActionError) -> Failure {
+    Failure {
+        code: error.code().to_owned(),
+        reason: redacted(error.message()),
+    }
+}
+
+/// `error` without any secret: what the Hub's address or a program says of a failure can hold one.
+pub(super) fn redacted(error: &str) -> String {
+    orbit_redact::redact_credentials(error)
+}
+
+/// The refusal of a switch before it began.
+fn not_started(error: ActionError) -> ActionError {
+    error
+        .map_message(|text| redacted(&text))
+        .with_details(json!({ NOT_STARTED: true }))
+}
+
 /// `content` rendered on `facts`.
 pub(super) fn render(mut content: Stored, facts: Facts, moved: Option<Moved>) -> Stored {
     let mut policy = content.policy(&facts, moved);
@@ -105,6 +181,13 @@ pub(super) fn render(mut content: Stored, facts: Facts, moved: Option<Moved>) ->
         moved,
     });
     content
+}
+
+/// The turn of an order, with what the node held at its start.
+pub(super) struct Turn {
+    pub mode: PolicyMode,
+    pub confirmed: Stored,
+    _lock: orbit_host::FileLock,
 }
 
 /// A change that is confirmed and saved.
@@ -158,7 +241,7 @@ impl<N: Copy> HostFirewall<'_, N> {
             tracing::warn!(%error, "cannot read the firewall candidates");
             Candidates::default()
         });
-        if candidates.waiting.is_some() || candidates.cleaning.is_some() {
+        if candidates.is_pending() {
             return Some(Unconfirmed::Waiting);
         }
         let node = self.facts(mode);
@@ -197,6 +280,14 @@ impl<N: Copy> HostFirewall<'_, N> {
             && candidates.put_back(&node, &confirmed.facts) != *reverted)
     }
 
+    /// Whether the node still says something that was put back, so that its facts are not those of the `held` policy.
+    pub(super) fn has_put_back(&self, candidates: &Candidates, held: &Stored) -> bool {
+        held.rendered.as_ref().is_some_and(|rendered| {
+            let node = self.facts(rendered.facts.mode());
+            candidates.put_back(&node, &rendered.facts) != rendered.facts
+        })
+    }
+
     /// This change's turn: no other one runs, in this process or another, until the answer is dropped.
     pub(super) fn turn(&self, wait: Duration) -> Result<orbit_host::FileLock, String> {
         let folder = Path::new(&self.roles.state).join("firewall");
@@ -222,6 +313,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
     /// What the node confirmed last. A candidate that a crash or a restart cut off is put back first. A node without a
     /// confirmed policy takes the one its facts give once its mode is known: there is nothing to go back to yet.
     pub(super) fn settled(&self, probed: Option<PolicyMode>) -> Result<Stored, String> {
+        self.settle_retirement()?;
         let mut held = self.load()?;
         if held.rendered.is_none() {
             let Some(mode) = held.mode.or(probed) else {
@@ -241,7 +333,66 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
                 candidates.reverted = Some(waiting.tried);
             })?;
         }
+        // Whoever began it had its turn before this one, and is gone.
+        self.record(|candidates| {
+            candidates.end_switch(
+                held.applied(),
+                Some(Failure {
+                    code: "firewall.unconfirmed".into(),
+                    reason: unconfirmed("the switch was cut off before the Hub confirmed it"),
+                }),
+            );
+        })?;
         Ok(held)
+    }
+
+    /// Runs the order of a switch, which has its turn and found the node as `confirmed`, and keeps what became of it.
+    pub(super) fn switch(
+        &self,
+        order: &str,
+        snapshot: &Snapshot,
+        run: impl FnOnce() -> Result<Value, ActionError>,
+    ) -> Result<Value, ActionError> {
+        self.record(|candidates| {
+            candidates.switch = Some(Progress {
+                order: order.to_owned(),
+                candidate: snapshot.applied(),
+                access: snapshot.access.unwrap_or_default(),
+                phase: Phase::Pending,
+                failure: None,
+            });
+        })
+        .map_err(store_failure)
+        .map_err(not_started)?;
+        let ended = run().map_err(|error| error.map_message(|text| redacted(&text)));
+        let failed = ended.as_ref().err().map(failure_of);
+        let recorded = self.held().and_then(|held| {
+            self.record(|candidates| candidates.end_switch(held.applied(), failed))
+        });
+        // The next turn finds the switch still open, and settles it by the same record.
+        if let Err(error) = recorded {
+            tracing::warn!(%error, "cannot record how the switch of the firewall's access ended");
+        }
+        ended
+    }
+
+    /// The turn of a change that may be the switch `order`. One that gets none did not begin.
+    pub(super) fn turn_of(&self, order: Option<&str>) -> Result<Turn, ActionError> {
+        let turn = self
+            .turn(confirm::TURN)
+            .and_then(|turn| Ok((turn, self.configured()?)));
+        let (lock, (mode, confirmed)) = turn.map_err(store_failure).map_err(|error| {
+            if order.is_some() {
+                not_started(error)
+            } else {
+                error
+            }
+        })?;
+        Ok(Turn {
+            mode,
+            confirmed,
+            _lock: lock,
+        })
     }
 
     /// Loads the confirmed table, and saves it.
@@ -390,8 +541,19 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         part: Part<'_>,
     ) -> Result<Changed, String> {
         let confirmed = self.settled(mode)?;
+        self.change_from(&confirmed, sent, mode, part)
+    }
+
+    /// [`Self::change`] of a node that this turn already found as `confirmed`.
+    pub(super) fn change_from(
+        &self,
+        confirmed: &Stored,
+        sent: &Sent,
+        mode: Option<PolicyMode>,
+        part: Part<'_>,
+    ) -> Result<Changed, String> {
         let mut next = self
-            .content(&confirmed, sent)
+            .content(confirmed, sent)
             .map_err(|error| error.to_string())?;
         // An operator's converge also follows an address or a default route that moved to another interface.
         if part == Part::All
@@ -420,14 +582,14 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             return Err("firewall.lan_databases_active: remove managed database LAN binds before switching to coexistence".into());
         }
         // Newer content names the transport ports itself.
-        let moved = held.moved.filter(|_| !newer(&next, &confirmed));
+        let moved = held.moved.filter(|_| !newer(&next, confirmed));
         let tried = part.tried(&node, &reverted);
         let next = render(next, facts, moved);
         if let Some(rendered) = &next.rendered {
             let checked = rendered.policy.check_strict();
             checked.map_err(|error| error.to_string())?;
         }
-        self.transact(&confirmed, &next, tried)
+        self.transact(confirmed, &next, tried)
     }
 
     /// Without a mode, a node with no table gets the coexistence one, and one with a table keeps it.
@@ -441,6 +603,15 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         let changed = !present && firewall.sync().map_err(|error| error.to_string())?;
         self.keep(held)?;
         Ok(changed)
+    }
+
+    /// Has the Hub confirm `applied`, whose table is loaded, by `until`.
+    pub(super) fn ask(&self, applied: Applied, until: Instant) -> Result<(), String> {
+        (self.confirm)(applied, until).map_err(unconfirmed)?;
+        if Instant::now() >= until {
+            return Err(unconfirmed("the Hub's answer came too late"));
+        }
+        Ok(())
     }
 
     /// Loads the table of `next` and keeps it once the Hub confirmed it. Before that it is kept whole or not at all: when
@@ -476,10 +647,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         })?;
         let until = Instant::now() + self.limit;
         let tried_out = self.load_kernel(next).and_then(|changed| {
-            (self.confirm)(applied, until).map_err(unconfirmed)?;
-            if Instant::now() >= until {
-                return Err(unconfirmed("the Hub's answer came too late"));
-            }
+            self.ask(applied, until)?;
             Ok(changed)
         });
         // Nothing but the kernel changed so far.
@@ -504,9 +672,11 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         if let Err(error) = recorded {
             tracing::warn!(%error, "cannot record how the firewall change ended");
         }
-        ended.map_err(|(error, restored)| match restored {
-            Ok(()) => error,
-            Err(restore) => format!("{error}; restore: {restore}"),
+        ended.map_err(|(error, restored)| {
+            redacted(&match restored {
+                Ok(()) => error,
+                Err(restore) => format!("{error}; restore: {restore}"),
+            })
         })
     }
 
@@ -544,10 +714,12 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
 
     /// Puts `confirmed` back after `next` failed with `error`, and answers the whole error.
     fn failed(&self, confirmed: &Stored, next: &Stored, error: String) -> String {
-        match self.put_back(confirmed, next.mode.unwrap_or_default(), None) {
-            Ok(()) => error,
-            Err(restore) => format!("{error}; restore: {restore}"),
-        }
+        redacted(
+            &match self.put_back(confirmed, next.mode.unwrap_or_default(), None) {
+                Ok(()) => error,
+                Err(restore) => format!("{error}; restore: {restore}"),
+            },
+        )
     }
 
     /// Marks the start of an order that changes the node's roles, under the role lock. One that was cut off runs again

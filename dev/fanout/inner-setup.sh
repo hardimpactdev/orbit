@@ -128,7 +128,7 @@ CI
     incus storage volume create inner "$n-$pool" </dev/null 2>/dev/null || true
     incus config device add "$n" "$pool" disk pool=inner "source=$n-$pool" "path=/var/lib/orbit/$pool" </dev/null
   fi
-  # Every guest runs the agent from the base's folder. Only the gateway also mounts the runtime (Hub and NATS): app nodes
+  # Every guest runs the agent from the base's folder. Only the gateway also mounts the runtime (Hub, NATS and bus): app nodes
   # fill their own /opt/orbit-runtime, as real nodes do.
   incus config device add "$n" agent disk source=/srv/orbit-agent path=/opt/orbit-agent readonly=true shift=false </dev/null
   if [ "$6" != app ]; then
@@ -149,7 +149,8 @@ CI
 }
 
 bootstrap_hub() {
-  # Idempotent setup of system users, SSH key, NATS config, hub.env and systemd units in gateway.
+  # Idempotent setup of system users, SSH key, NATS config, hub.env and systemd units in gateway. orbit-bus.service is not
+  # among them: orbit-runtime-refresh installs it with each build that has an orbit-bus, and takes it away with one that has not.
   incus exec gateway -- sh -s <<'GW'
 set -eu
 id -u nats >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin nats
@@ -176,6 +177,7 @@ ORBIT_LISTEN=0.0.0.0:8080
 ORBIT_NATS_URL=nats://127.0.0.1:4222
 ORBIT_SUBJECT_PREFIX=orbit
 ORBIT_AGENT_NATS_URL=nats://10.232.2.11:4222
+ORBIT_HUB_URL=http://10.232.2.11:8080
 ORBIT_DOMAIN_SUFFIX=test
 ORBIT_SERVING_NODE=gateway
 ORBIT_SERVING_ADDRESS=10.232.2.11

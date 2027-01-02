@@ -1,25 +1,20 @@
-# Shared by contracts/check-hub-api.sh and contracts/check-hub-negative.sh. Source it, do
-# not run it. It sets `repo` and the cargo command, and defines the helpers both scripts use.
+# Shared by Hub API verification, negative proofs and pin regeneration. Source it, do not run it.
 #
-# Cargo: with CI=true (hosted CI) plain `cargo`, jobs left to cargo. Otherwise (Beast, Shark)
-# dev/cargo.sh at -j2, which queues on the host's build slots. CHECK_HUB_API_CARGO=<command>
-# overrides either.
+# Hosted CI uses plain cargo. Locally dev/cargo.sh manages build slots and CARGO_BUILD_JOBS.
+# CHECK_HUB_API_CARGO=<command> overrides either.
 # shellcheck shell=bash
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 crate_rel=conn/apps/server/crates/conn-hub-api
-# shellcheck disable=SC2034 # used by check-hub-api.sh, which sources this file
 crate="$repo/$crate_rel"
+target="${CONN_HUB_API_TARGET:-}"
 
 if [ -n "${CHECK_HUB_API_CARGO:-}" ]; then
   cargo_cmd=("$CHECK_HUB_API_CARGO")
-  jobs=()
 elif [ "${CI:-}" = "true" ]; then
   cargo_cmd=(cargo)
-  jobs=()
 else
   cargo_cmd=("$repo/dev/cargo.sh")
-  jobs=(-j2)
 fi
 export CARGO_INCREMENTAL=0
 
@@ -38,16 +33,17 @@ negative_targets() {
 say() { printf '== %s\n' "$*"; }
 fail() { printf '%s: %s\n' "${0##*/}" "$*" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
-# run_in <dir> <cargo args...>: cargo from <dir>, so <dir>'s rust-toolchain.toml and Cargo.lock apply.
-run_in() {
-  local dir=$1
-  shift
-  (cd "$dir" && "${cargo_cmd[@]}" "$@")
-}
-crate_tests() { # crate_tests <crate dir> <target> [cargo test args...]
-  local dir=$1 tgt=$2
+# run_in <dir> <target override> <cargo args...>. An empty override leaves the caller's
+# CARGO_TARGET_DIR, dev/cargo.sh's task mapping and Cargo's workspace defaults intact.
+run_in() (
+  cd "$1" || exit 1
+  [ -z "$2" ] || export CARGO_TARGET_DIR="$2"
   shift 2
-  CARGO_TARGET_DIR="$tgt" run_in "$dir" test --locked "${jobs[@]}" "$@"
+  "${cargo_cmd[@]}" "$@"
+)
+# Use the same workspace, wrapper and profile to regenerate and check the client.
+gen() {
+  run_in "$crate" "$target" run --locked -q --features gen -- "$@"
 }
 # expect_ran <log> <test names...>: each named test ran and passed, so a renamed test cannot
 # silently match nothing.
@@ -59,37 +55,31 @@ expect_ran() {
     echo "   ok  $name"
   done
 }
-# run_lanes <0|1> <folder> <function...>: each function in its own shell and process group, side by side with 1,
-# one after another with 0. A lane's output goes to <folder>/<function>.out and is printed whole, in the given
-# order. Every lane runs to its end; then any that failed fails the script. A lane is always a background job:
-# called in a condition, it would run without `set -e`.
+# run_lanes <folder> <function...>: each function in its own shell and process group, one after another. A
+# lane's output goes to <folder>/<function>.out and is printed whole when it ends. Every lane runs to its end;
+# then any that failed fails the script. A lane is a background job that is waited for: called in a condition, it
+# would run without `set -e`.
 run_lanes() {
-  local side_by_side=$1 folder=$2 lane i
-  shift 2
-  local names=("$@")
-  lane_pids=() lanes_failed=()
-  for i in "${!names[@]}"; do
-    lane=${names[$i]}
+  local folder=$1 lane status started lanes_failed=()
+  shift
+  for lane in "$@"; do
     set -m
-    (set +m; SECONDS=0; "$lane"; echo "   ($lane: ${SECONDS}s)") >"$folder/$lane.out" 2>&1 </dev/null &
-    lane_pids[i]=$!
+    started=$SECONDS
+    (set +m; "$lane") >"$folder/$lane.out" 2>&1 </dev/null &
+    lane_pid=$!
     set +m
-    [ "$side_by_side" = 1 ] || end_lane "$i" "$folder/$lane.out" "$lane"
+    status=0
+    wait "$lane_pid" || status=$?
+    lane_pid=
+    cat "$folder/$lane.out"
+    echo "   ($lane: $((SECONDS - started))s)"
+    [ "$status" = 0 ] || { lanes_failed+=("$lane"); echo "== FAILED $lane (exit $status)"; }
   done
-  for i in "${!lane_pids[@]}"; do end_lane "$i" "$folder/${names[$i]}.out" "${names[$i]}"; done
   [ "${#lanes_failed[@]}" = 0 ] || fail "failed: ${lanes_failed[*]}"
 }
-end_lane() { # end_lane <index> <output> <function>
-  local status=0
-  wait "${lane_pids[$1]}" || status=$?
-  unset "lane_pids[$1]"
-  cat "$2"
-  [ "$status" = 0 ] || { lanes_failed+=("$3"); echo "== FAILED $3 (exit $status)"; }
-}
-# stop_lanes: for the EXIT trap. An interrupted script leaves no lane's cargo behind.
-stop_lanes() {
-  local pid
-  for pid in "${lane_pids[@]:-}"; do [ -z "$pid" ] || kill -- "-$pid" 2>/dev/null || true; done
+# stop_lane: for the EXIT trap. An interrupted script leaves no lane's cargo behind.
+stop_lane() {
+  [ -z "${lane_pid:-}" ] || kill -- "-$lane_pid" 2>/dev/null || true
 }
 # exactly_failed <step> <log> <expected failing tests, sorted, space-separated> <diagnostics...>:
 # the tests failed on exactly those tests, each binary that failed failed only on them, nothing

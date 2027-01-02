@@ -412,7 +412,8 @@ impl PasskeyAnchor {
 }
 
 /// A passkey request carries exactly these fields: Vault refuses any other. `anchor` is optional
-/// and left out when Conn cannot say where its browser is.
+/// and left out when Conn cannot say where its browser is. `conditional` is sent, as `true`, only
+/// for a conditional `passkey-get`: an explicit request has no such field.
 #[derive(Serialize)]
 struct PasskeyBridgeRequest<'a> {
     version: u8,
@@ -423,6 +424,8 @@ struct PasskeyBridgeRequest<'a> {
     options: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     anchor: Option<PasskeyAnchor>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    conditional: bool,
 }
 
 #[derive(Deserialize)]
@@ -813,6 +816,12 @@ impl VaultClient {
     /// `anchor` is where the browser's page area is on screen; Vault places its panel there.
     /// Pass `None` when it is unknown: Vault then opens the panel where it always did.
     ///
+    /// `conditional` makes a `get` a passive offer: Vault answers `NotAllowedError` at once when it
+    /// is locked or has no match, and else shows a panel that does not take the keyboard. The wait
+    /// is as long as for an explicit ceremony, since a person may use that panel, but the offer
+    /// does not count in [`interactive_in_flight`]: a login page left open must not hold up Conn's
+    /// idle work. A conditional `create` is refused with `NotSupportedError`.
+    ///
     /// # Errors
     ///
     /// Returns the [`PasskeyError`] the page's promise rejects with.
@@ -822,6 +831,7 @@ impl VaultClient {
         url: &str,
         options: &str,
         anchor: Option<PasskeyAnchor>,
+        conditional: bool,
     ) -> Result<String, PasskeyError> {
         if https_origin(url).is_none() || url.len() > PASSKEY_URL_MAX_BYTES {
             return Err(PasskeyError::Security);
@@ -829,7 +839,10 @@ impl VaultClient {
         if options.is_empty() || options.len() > PASSKEY_OPTIONS_MAX_BYTES {
             return Err(PasskeyError::NotSupported);
         }
-        let _ceremony = InteractiveGuard::begin();
+        if conditional && mode == PasskeyMode::Create {
+            return Err(PasskeyError::NotSupported);
+        }
+        let _ceremony = (!conditional).then(InteractiveGuard::begin);
         let request_id = next_request_id();
         let body = serde_json::to_vec(&PasskeyBridgeRequest {
             version: 1,
@@ -840,6 +853,7 @@ impl VaultClient {
             options,
             // Re-checked here, so a caller that built the struct by hand cannot send a bad rect.
             anchor: anchor.and_then(|a| PasskeyAnchor::new(a.x, a.y, a.width, a.height)),
+            conditional,
         })
         .map_err(|_| PasskeyError::NotSupported)?;
         let payload = self

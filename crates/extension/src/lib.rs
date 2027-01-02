@@ -10,9 +10,12 @@
 //! the switch, and turning an extension off keeps its data.
 
 pub mod ci;
+pub mod counters;
 mod host;
+pub mod insights;
 /// What the Hub tells a node about over the message bus ([`Host::notify`]).
 pub use orbit_bus_proto::fleet::Notice;
+pub use orbit_proto::dashboard;
 pub use orbit_proto::docker::{DockerStartup, HOST_ROOT, HostInspection};
 pub use orbit_proto::health_check::HealthCheck;
 pub use orbit_proto::ingress::{FORWARDED_PEER_HEADER, RestrictedProxy};
@@ -20,18 +23,23 @@ pub use orbit_proto::instance::{
     AgentHomeFile, INSTANCE_NO_ELIGIBLE_TASK_NODE, INSTANCE_TASK_CAPACITY_REACHED,
 };
 pub use orbit_proto::metrics::{
-    CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge,
-    ExporterConverged, NODE_EXPORTER_PORT, page_key,
+    BUS_JOB, CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, CadvisorConverge,
+    CadvisorReads, EVENT_COUNTERS_JOB, ExporterConverge, ExporterConverged, NATIVE_CADVISOR_PORT,
+    NODE_EXPORTER_JOB, NODE_EXPORTER_PORT, PROCESS_CPU, PROCESS_MEMORY, PROCESS_UNIT,
+    PROMETHEUS_PORT, SCRAPE_SECONDS, cadvisor_arguments, node_exporter_arguments, page_key,
+    reads_instances,
 };
 pub mod live;
 mod rotation;
 mod transaction;
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{ffi::OsString, fmt};
 
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use laravel::{
     container::Registrar,
@@ -103,7 +111,18 @@ pub struct AnnotationRootThread {
     pub attempt_id: i64,
 }
 
-pub use api::{Api, Operation, ToolInput};
+/// What people call a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskName {
+    /// Its Project's code and its own number, such as `ABC-12`.
+    pub identifier: String,
+    /// Its title.
+    pub title: String,
+    /// When it was created. A record from before then is about another task, which had the same ID and is gone.
+    pub created_at: DateTime<Utc>,
+}
+
+pub use api::{Api, Operation, Recorded, ToolInput};
 pub mod ci_places;
 pub mod deployment;
 pub mod task_groups;
@@ -113,13 +132,17 @@ pub mod task_publication;
 pub mod task_pull_requests;
 use serde_json::{Map, Value, json};
 
-pub use deployment::{DeploymentOutcome, DeploymentSettled, DeploymentSource, HubReleaseRollout};
+pub use deployment::{
+    DeploymentOutcome, DeploymentSettled, DeploymentSource, HubReleaseRollout, InstanceDeployed,
+    ProductionRelease, ProductionReleases,
+};
 pub use host::{
-    AcceptedTaskTurn, ActionCheck, AdmitCopy, AdmitOperation, CheckCommands, ConnEnvironmentAccess,
+    AcceptedTaskTurn, ActionCheck, AdmitCopy, AdmitOperation, BUS_CALL_BOUNDS, BusCallCounts,
+    BusCallDurationHistogram, BusHubMetrics, BusMetrics, CheckCommands, ConnEnvironmentAccess,
     CreateFailure, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
     DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart, DockerVolume, Elsewhere,
     ExporterUnit, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner, Host, HostLock,
-    HostResult, InstanceFacts, LinuxTaskNode, MacRunner, NodeFacts, OperationFacts,
+    HostResult, InstanceFacts, LinuxTaskNode, MacRunner, NodeFacts, OpenPorts, OperationFacts,
     OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts,
     PublishedPullRequest, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts,
     RoutePublication, RouteTarget, Secret, StartProcess, TaskBranchBundle, TaskPageAsk,
@@ -380,6 +403,23 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// Checks, before anything changes, that what an enabled extension keeps for the firewall of `node` is sound now and stays so once
+    /// Orbit's own table decides there in place of `ufw`, with the waiting operator rules `allows` in it. It may ask others and take
+    /// its time. A refusal keeps the node as it is.
+    fn ufw_retirement_ready<'a>(
+        &'a self,
+        _node: &'a str,
+        _allows: &'a [i64],
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Records that Orbit's own table decides on `node` now, in the transaction that records the same of the node and its rules. It
+    /// only writes its own records, also while the extension is disabled. A retirement that was undone calls nothing.
+    fn ufw_retired<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Notifies an enabled extension after a node successfully joins or converges.
     fn node_converged<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async { Ok(()) })
@@ -391,7 +431,7 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
-    /// The typed signal that a task node's agent is back: the node came online, or a new agent process
+    /// The typed signal that the agent of a node with Instances is back, also of one that only serves production: the node came online, or a new agent process
     /// took over while the node stayed online (an update, a crash or a manual restart). Sent once per such change, never on a timer. An order the agent refused
     /// or missed while it was offline, old or restarting may now succeed. The Hub waits for the hook in a background
     /// task, so it may wait for the extension's own locks.
@@ -406,6 +446,17 @@ pub trait Extension: Send + Sync + 'static {
     fn deployment_settled<'a>(
         &'a self,
         _event: &'a DeploymentSettled,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The typed signal that a deploy or rollback of a production Instance or of a Project's default succeeded. Unlike
+    /// [`Self::deployment_settled`] it also tells of the default of a Project that has a production Instance, and never of
+    /// a failure. Sent after the record commits; a failure or a Hub restart may lose it, so an extension that needs the last
+    /// one of each Instance also compares them with its own records ([`Host::deployed_instances`]). The Hub waits for the hook in a background task.
+    fn instance_deployed<'a>(
+        &'a self,
+        _event: &'a InstanceDeployed,
     ) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
@@ -495,6 +546,14 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Vec::new() })
     }
 
+    /// The Linux nodes that a sleeping task Instance's wake waits for: it was refused its task slots, its node is online
+    /// and the node's whole `task_slots` can hold it. Core places no new task copy on them, so a start cannot keep taking
+    /// the slots the wake needs. The waiting wake takes no slot: core never counts it as usage. Called inside core's
+    /// admission transaction, so it only reads and must not wait.
+    fn deferred_linux_wake_nodes(&self) -> BoxFuture<'_, HostResult<Vec<String>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// A Mac's capacity, eligibility or template inventory may have changed.
     /// The extension rechecks admission after commit without waiting for provisioning.
     fn vm_capacity_raised<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
@@ -503,7 +562,7 @@ pub trait Extension: Send + Sync + 'static {
 
     /// The typed signal that Linux task Instance capacity or eligible node readiness may have changed, sent after the
     /// change commits (an Instance destroyed, slept, or failed creation; a replica verified; a Linux `app-dev` node
-    /// came online; or node task settings enabled/raised). It is only an invalidation: core clone admission still
+    /// came online; a sleeping task Instance awake again; or node task settings enabled/raised). It is only an invalidation: core clone admission still
     /// decides. The hook must not wait for the work it starts.
     fn linux_task_capacity_changed(&self) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
@@ -538,6 +597,24 @@ pub trait Extension: Send + Sync + 'static {
         _instance_id: i64,
     ) -> BoxFuture<'_, HostResult<Option<AnnotationRootThread>>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// What the tasks `ids` are called, by ID, in one query. A task that is gone or has no number of its own has no entry.
+    /// It never grants access: the caller checks that its reader may read tasks.
+    fn task_names<'a>(
+        &'a self,
+        _ids: &'a [i64],
+    ) -> BoxFuture<'a, HostResult<HashMap<i64, TaskName>>> {
+        Box::pin(async { Ok(HashMap::new()) })
+    }
+
+    /// The Conn Servers with these environment IDs may answer again: their node connected, or their Instance woke. Sent
+    /// once per such change, never on a timer, in a background task. What could not be delivered to them may go now.
+    fn conn_servers_returned<'a>(
+        &'a self,
+        _environments: &'a [String],
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
     }
 
     /// Receives a Conn observation from a node that serves the Instance.

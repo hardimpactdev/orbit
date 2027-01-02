@@ -39,6 +39,21 @@ pub trait FloatingSurfaceExt: InteractiveElement + Sized {
         self.occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     }
+
+    /// For a menu that can reach over a sheet ([`SHEET_LAYER_PRIORITY`]): a left press on the sheet
+    /// beside it only calls `dismiss`, and the sheet does not act on it. Presses elsewhere go
+    /// where they always went.
+    fn dismissed_by_press_on_sheet(
+        self,
+        dismiss: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        let dismiss = std::rc::Rc::new(dismiss);
+        self.on_mouse_down_out(move |event, _, cx| {
+            if event.button == MouseButton::Left {
+                crate::overlay::pressed_outside(dismiss.clone(), cx);
+            }
+        })
+    }
 }
 
 impl<T: InteractiveElement + Sized> FloatingSurfaceExt for T {}
@@ -558,9 +573,17 @@ fn bar_surface(tokens: &Tokens, element: Div) -> Div {
 
 /// The lab's `.thread-card`: a card that floats over the thread (the thread details, a row's hover
 /// card), with the corners, fill and line of a docked bar's containers. The fill is opaque, as it
-/// lies over messages. The caller adds the card's own shadow.
+/// lies over messages. Its shadow is the lab's `0 8px 24px #0003`, in light and dark.
 pub fn thread_card(tokens: &Tokens) -> Div {
-    bar_surface(tokens, v_flex()).bg(bar_fill(tokens))
+    bar_surface(tokens, v_flex())
+        .bg(bar_fill(tokens))
+        .shadow(vec![BoxShadow {
+            color: gpui_kit::hsla(0.0, 0.0, 0.0, 0.20),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(24.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }])
 }
 
 /// A docked bar's container for text of more than one line (the lab's `TextBox`). The caller sets
@@ -1124,8 +1147,21 @@ pub fn alpha(color: conn_theme::Rgba, a: f32) -> Hsla {
     to_hsla(color.with_alpha(a))
 }
 
+/// Paint order of a sheet that stays open over a panel's content, such as the Orbit toolbar's: the
+/// lowest overlay, so every menu, popover and card of the window lies above it, in the order they
+/// have among themselves. What the sheet itself puts over the window (its resize drag) is one
+/// above it.
+pub const SHEET_LAYER_PRIORITY: usize = 0;
+
+/// Paint order of what stays open in a panel until the user closes it, such as the Browser's Vault
+/// logins: above a sheet, below every menu, which is opened after it.
+pub const PANEL_POPOVER_LAYER_PRIORITY: usize = 1;
+
+/// Paint order of the menus of the right panel's tab bar, which hang over the panel.
+pub const PANEL_MENU_LAYER_PRIORITY: usize = 2;
+
 /// Paint order of full-window modals (Settings, the command palette). Popovers, menus and cards
-/// use deferred priorities 1 to 7; a modal must draw above all of them (Nick, #321).
+/// use deferred priorities 0 to 7; a modal must draw above all of them (Nick, #321).
 pub const MODAL_LAYER_PRIORITY: usize = 9;
 
 #[cfg(test)]
@@ -1435,14 +1471,53 @@ pub fn card_corners(geometry: &conn_theme::ShellGeometry) -> gpui_kit::Corners<g
     gpui_kit::Corners::all(px(geometry.shell_corner_px))
 }
 
-/// The surface of every shell card: the thread list, the thread and the right panel. In dark it
-/// is translucent over the outer shell. In light it keeps the colour it has over the sidebar
-/// colour, whatever the outer shell behind it.
+/// The surface of every shell card: the thread list, the thread, the right panel and, made opaque
+/// ([`card_solid_fill`]), the two of Settings. In dark it is translucent over the outer shell. In
+/// light it keeps the colour it has over the sidebar colour, whatever the outer shell behind it.
 #[must_use]
 pub fn card_fill(tokens: &Tokens) -> conn_theme::Rgba {
     match tokens.appearance {
         Appearance::Light => composite_over(tokens.shell_inner_fill, tokens.sidebar),
         Appearance::Dark => tokens.shell_inner_fill,
+    }
+}
+
+/// The outer shell's fill. The shared `shell_fill` also reaches Conn for iPhone, so the Mac's
+/// darker light shell is mixed here: opaque, as a tint over the window's material would take its
+/// colour from the wallpaper and lose the gaps between the light cards.
+#[must_use]
+pub fn outer_shell_fill(tokens: &Tokens) -> conn_theme::Rgba {
+    match tokens.appearance {
+        Appearance::Light => conn_theme::color_mix_oklab(tokens.sidebar, 0.95, tokens.foreground),
+        Appearance::Dark => tokens.shell_fill,
+    }
+}
+
+/// [`outer_shell_fill`] as an opaque colour, for a frame that lies over the window's content.
+#[must_use]
+pub fn outer_shell_solid_fill(tokens: &Tokens) -> conn_theme::Rgba {
+    composite_over(outer_shell_fill(tokens), SHELL_BACKDROP)
+}
+
+/// `muted` text or an icon as it stands on the outer shell (the headers): darker in light, to
+/// keep a contrast of 4.5:1.
+#[must_use]
+pub fn muted_on_outer_shell(tokens: &Tokens, muted: conn_theme::Rgba) -> conn_theme::Rgba {
+    match tokens.appearance {
+        Appearance::Light => {
+            conn_theme::color_mix_oklab(muted, 0.92, conn_theme::Rgba::new(0.0, 0.0, 0.0, 1.0))
+        }
+        Appearance::Dark => muted,
+    }
+}
+
+/// Muted names and icons in the bar of a panel group's window. In dark they are lighter than
+/// elsewhere: the bar is glass, often over a bright desktop, where the usual grey is too weak.
+#[must_use]
+pub fn muted_on_window_bar(tokens: &Tokens) -> conn_theme::Rgba {
+    match tokens.appearance {
+        Appearance::Light => muted_on_outer_shell(tokens, tokens.muted_foreground),
+        Appearance::Dark => conn_theme::Rgba::hex(0x00bc_bec0),
     }
 }
 
@@ -1634,9 +1709,14 @@ fn rounded_strips(
 
 /// The padding between a timeline card's edge and its body.
 pub const CARD_INSET_PX: f32 = 3.0;
-/// A timeline card's corner radius; its body's is this less the inset.
-pub const CARD_RADIUS_PX: f32 = 14.0;
+/// The corners of a thread's cards and of the user's own messages: the composer's. A card's body is
+/// concentric with them.
+pub const CARD_RADIUS_PX: f32 = BAR_CONTROL_RADIUS_PX;
 pub const CARD_BODY_RADIUS_PX: f32 = CARD_RADIUS_PX - CARD_INSET_PX;
+/// The corners of the same cards where a panel or a viewer draws them (a code block in the Files
+/// preview, the diagram viewer's page).
+pub const PANEL_CARD_RADIUS_PX: f32 = 14.0;
+pub const PANEL_CARD_BODY_RADIUS_PX: f32 = PANEL_CARD_RADIUS_PX - CARD_INSET_PX;
 
 /// `menu.tsx` popup geometry (`rounded-xl`, `p-1`, `min-w-[10rem]`), rows
 /// `min-h-7 rounded-lg px-2 py-1 gap-2 text-sm`.

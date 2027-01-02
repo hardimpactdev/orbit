@@ -241,11 +241,13 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
         orbit_proto::kv::node_state_subject(prefix, node),
         subject::progress(prefix, node),
         subject::schedule_runs(prefix, node),
+        orbit_proto::process_states::subject(prefix, node),
         subject::power(prefix, node),
         orbit_proto::conn::observation_subject(prefix, node),
         orbit_proto::conn::inventory_subject(prefix, node),
         orbit_proto::instance_inventory::subject(prefix, node),
         orbit_proto::firewall::confirm::subject(prefix, node),
+        orbit_proto::database_servers::subject(prefix, node),
         orbit_proto::managed::subject(prefix, node),
         subject::log_stream(prefix, node, ">"),
     ];
@@ -1097,6 +1099,7 @@ async fn answer(state: &AppState, msg: async_nats::Message) {
         None
     };
     let mut admission = None;
+    let mut came = None;
     let answer = authorize(
         &state.nats_keys,
         &state.subject_prefix,
@@ -1106,6 +1109,10 @@ async fn answer(state: &AppState, msg: async_nats::Message) {
         async |key: String, name: &str| {
             let (agent, held) = admit(state, &key, name).await?;
             admission = Some(held);
+            // The agent's own connection, as its node's identity: it leaves NATS later, and a name has no time left.
+            if !agent.named && comes_as(&agent.token, name) == Some(true) {
+                came = agent.token.parse::<NodeId>().ok();
+            }
             Ok(agent)
         },
         async |grant| {
@@ -1120,6 +1127,47 @@ async fn answer(state: &AppState, msg: async_nats::Message) {
         tracing::warn!(%err, "answer an authorization request");
     }
     drop(admission);
+    if let Some(node) = came {
+        provide_orders(state, node);
+    }
+}
+
+/// The first and the longest pause before a consumer is tried again.
+const PROVIDE_AGAIN: std::time::Duration = std::time::Duration::from_millis(500);
+const PROVIDE_AGAIN_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Makes the consumer of `node`'s orders, in a task of its own: no admission waits for JetStream. An agent leaves NATS only on the
+/// word of that consumer that nothing is left, also one that never got an order here. It goes on until it is there or the node is
+/// gone. A Hub that ends before that leaves it to the next connection of the agent, which comes at the latest when its JWT ends.
+fn provide_orders(state: &AppState, node: NodeId) {
+    let Some(providing) = state.wires.provides(node) else {
+        return;
+    };
+    let state = state.clone();
+    laravel::task::spawn(async move {
+        let _providing = providing;
+        let token = node.to_string();
+        let mut pause = PROVIDE_AGAIN;
+        loop {
+            let made = state.bus.provide_node(&token).await;
+            match db::node_wire::of_id(node).await {
+                // It was removed meanwhile, with everything it had.
+                Ok(None) => {
+                    if let Err(error) = state.bus.forget_node(&state.nats, &token).await {
+                        tracing::warn!(%node, %error, "a removed node's orders are still on NATS");
+                    }
+                    return;
+                }
+                Ok(Some(_)) if made.is_ok() => return,
+                _ => {}
+            }
+            if let Err(error) = made {
+                tracing::warn!(%node, %error, again_in = ?pause, "the node has no order consumer yet");
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(PROVIDE_AGAIN_MAX);
+        }
+    });
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -2388,7 +2436,7 @@ mod unit_tests {
     fn a_node_asks_for_its_inventory_and_firewall_only_on_its_own_subjects() {
         for websocket in [false, true] {
             let (publish, subscribe) = node_permissions("alt", "mac", websocket);
-            for endpoint in ["instance_inventory", "firewall_confirm"] {
+            for endpoint in ["instance_inventory", "firewall_confirm", "database_servers"] {
                 let asks = |s: &&String| s.ends_with(&format!(".{endpoint}"));
                 assert_eq!(
                     publish.iter().filter(asks).collect::<Vec<_>>(),

@@ -206,7 +206,7 @@ fn query(path: &Path, sql: &str) -> Vec<String> {
 async fn restores_latest_into_an_empty_directory_through_a_mock_bucket() {
     let (bucket, generations) = bucket_with(2, Some(identity(OLD_NODE, OLD_ADDRESS))).await;
     let dir = tempfile::tempdir().unwrap();
-    let database = dir.path().join("orbit.db");
+    let database = dir.path().join("hub.db");
     let report = restore(
         &bucket,
         &args("latest", &database, None),
@@ -220,17 +220,15 @@ async fn restores_latest_into_an_empty_directory_through_a_mock_bucket() {
         report.contains("serving host unchanged: node hub-1 at 10.44.0.1"),
         "{report}"
     );
-    assert_eq!(
-        entries(dir.path()),
-        ["orbit.db"],
-        "only the database is left"
-    );
+    assert_eq!(entries(dir.path()), ["hub.db"], "only the database is left");
     assert_eq!(
         fs::metadata(&database).unwrap().permissions().mode() & 0o777,
         0o600
     );
     assert_eq!(query(&database, "SELECT v FROM restore_marker"), [MARKER]);
     assert_eq!(query(&database, "PRAGMA integrity_check"), ["ok"]);
+    let epoch = |path: &Path| query(path, "SELECT epoch FROM counter_epoch");
+    let first = epoch(&database);
     // Only the selected pointer and the generation's own objects were read.
     let reads = bucket.reads();
     assert_eq!(reads[0], LATEST_KEY);
@@ -245,7 +243,7 @@ async fn restores_latest_into_an_empty_directory_through_a_mock_bucket() {
     // `previous` and a backup ID name the older generation.
     for selection in ["previous", generations[0].as_str()] {
         let other = tempfile::tempdir().unwrap();
-        let database = other.path().join("orbit.db");
+        let database = other.path().join("hub.db");
         let report = restore(
             &bucket,
             &args(selection, &database, None),
@@ -255,15 +253,17 @@ async fn restores_latest_into_an_empty_directory_through_a_mock_bucket() {
         .unwrap();
         assert!(report.contains(&generations[0]), "{report}");
         assert_eq!(query(&database, "SELECT v FROM restore_marker"), [MARKER]);
+        // Both generations hold the same database. Each restore starts an epoch of its own for the event counters.
+        assert_ne!(epoch(&database), first);
     }
 }
 
 #[tokio::test]
 async fn never_overwrites_a_database_or_its_wal_or_shm() {
     let (bucket, _) = bucket_with(1, None).await;
-    for existing in ["orbit.db", "orbit.db-wal", "orbit.db-shm"] {
+    for existing in ["hub.db", "hub.db-wal", "hub.db-shm"] {
         let dir = tempfile::tempdir().unwrap();
-        let database = dir.path().join("orbit.db");
+        let database = dir.path().join("hub.db");
         fs::write(dir.path().join(existing), b"keep me").unwrap();
         let err = restore(
             &bucket,
@@ -281,34 +281,42 @@ async fn never_overwrites_a_database_or_its_wal_or_shm() {
 
     // A dangling link counts as existing too.
     let dir = tempfile::tempdir().unwrap();
-    let database = dir.path().join("orbit.db");
+    let database = dir.path().join("hub.db");
     std::os::unix::fs::symlink(dir.path().join("nowhere"), &database).unwrap();
     assert!(Target::new(&database).is_err());
 }
 
+/// The Hub serves only `hub.db`, so that is what a restore makes, and the start then takes it.
 #[tokio::test]
-async fn restores_under_either_database_name_but_never_beside_the_other() {
-    let [former, hub] = orbit_hub_core::state::DATABASE_NAMES;
-    for (name, other) in [(former, hub), (hub, former)] {
-        let (bucket, _) = bucket_with(1, None).await;
-        let dir = tempfile::tempdir().unwrap();
-        let database = dir.path().join(name);
-        let args = args("latest", &database, None);
-        fs::write(dir.path().join(other), b"keep me").unwrap();
-        let err = restore(&bucket, &args, &HostIdentity::default())
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("compete"), "{err}");
-        assert_eq!(entries(dir.path()), [other]);
-        assert!(bucket.reads().is_empty(), "refused before reading anything");
+async fn restores_only_the_database_the_hub_starts_on() {
+    use orbit_hub_core::state::require_database;
 
-        fs::remove_file(dir.path().join(other)).unwrap();
-        restore(&bucket, &args, &HostIdentity::default())
-            .await
-            .unwrap();
-        assert_eq!(entries(dir.path()), [name]);
-    }
+    let (bucket, _) = bucket_with(1, None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let hub = dir.path().join("hub.db");
+    let other = dir.path().join("other.db");
+    let refused = restore(
+        &bucket,
+        &args("latest", &other, None),
+        &HostIdentity::default(),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(refused.contains("must be named hub.db"), "{refused}");
+    assert!(bucket.reads().is_empty(), "refused before reading anything");
+    assert!(entries(dir.path()).is_empty());
+
+    require_database(&hub).unwrap_err();
+    restore(
+        &bucket,
+        &args("latest", &hub, None),
+        &HostIdentity::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(entries(dir.path()), ["hub.db"]);
+    require_database(&hub).unwrap();
 }
 
 #[tokio::test]
@@ -316,7 +324,7 @@ async fn never_falls_back_from_latest_to_previous() {
     let (bucket, _) = bucket_with(2, None).await;
     bucket.remove(LATEST_KEY);
     let dir = tempfile::tempdir().unwrap();
-    let database = dir.path().join("orbit.db");
+    let database = dir.path().join("hub.db");
     let err = restore(
         &bucket,
         &args("latest", &database, None),
@@ -356,7 +364,7 @@ async fn never_falls_back_from_latest_to_previous() {
 async fn refuses_unknown_pointer_versions_and_objects_outside_the_generation_prefix() {
     let (bucket, _) = bucket_with(1, None).await;
     let dir = tempfile::tempdir().unwrap();
-    let database = dir.path().join("orbit.db");
+    let database = dir.path().join("hub.db");
     let mut pointer: serde_json::Value =
         serde_json::from_slice(&bucket.get_raw(LATEST_KEY)).unwrap();
 
@@ -417,7 +425,7 @@ async fn refuses_unknown_pointer_versions_and_objects_outside_the_generation_pre
 async fn a_wrong_key_restores_nothing() {
     let (bucket, _) = bucket_with(1, None).await;
     let dir = tempfile::tempdir().unwrap();
-    let database = dir.path().join("orbit.db");
+    let database = dir.path().join("hub.db");
     let target = Target::new(&database).unwrap();
     let err = restore_with(
         &bucket,
@@ -440,7 +448,7 @@ async fn rewrites_the_serving_identity_only_when_named() {
 
     // The host's Hub is set up as hub-2, the backup's serving host is hub-1: refuse.
     let dir = tempfile::tempdir().unwrap();
-    let database = dir.path().join("orbit.db");
+    let database = dir.path().join("hub.db");
     let err = restore(&bucket, &args("latest", &database, None), &new_host)
         .await
         .unwrap_err()
@@ -478,7 +486,7 @@ async fn rewrites_the_serving_identity_only_when_named() {
         report.contains("serving host new: node hub-2 at 10.44.0.20"),
         "{report}"
     );
-    assert_eq!(entries(dir.path()), ["orbit.db"]);
+    assert_eq!(entries(dir.path()), ["hub.db"]);
     assert_eq!(query(&database, "PRAGMA integrity_check"), ["ok"]);
     assert_eq!(
         query(
@@ -530,7 +538,7 @@ async fn rewrites_the_serving_identity_of_a_backup_that_holds_node_names() {
     let serving = Some(identity(OLD_NODE, OLD_ADDRESS));
     let (bucket, _) = bucket_of(&hub_database(true).await, 1, serving).await;
     let dir = tempfile::tempdir().unwrap();
-    let database = dir.path().join("orbit.db");
+    let database = dir.path().join("hub.db");
     let named = args("latest", &database, Some((NEW_NODE, NEW_ADDRESS)));
     let host = HostIdentity(Some(identity(NEW_NODE, NEW_ADDRESS)));
 
@@ -583,7 +591,7 @@ async fn rewrites_a_backup_with_identities_without_a_network_and_refuses_a_held_
         let (bucket, _) = bucket_of(&fs::read(&path).unwrap(), 1, serving.clone()).await;
         for network in [None, Some(WireGuardNetwork::testing())] {
             let dir = tempfile::tempdir().unwrap();
-            let database = dir.path().join("orbit.db");
+            let database = dir.path().join("hub.db");
             let to = async |address: &str| {
                 let args = Args {
                     network,
@@ -620,7 +628,7 @@ async fn access_ok(serving: &orbit_hub_core::Serving) {
 async fn refuses_a_serving_identity_another_node_holds() {
     let (bucket, _) = bucket_with(1, Some(identity(OLD_NODE, OLD_ADDRESS))).await;
     let dir = tempfile::tempdir().unwrap();
-    let database = dir.path().join("orbit.db");
+    let database = dir.path().join("hub.db");
     for (node, address, expected) in [
         ("nick", NEW_ADDRESS, "node nick already exists"),
         (NEW_NODE, "10.44.0.5", "belongs to node nick"),
@@ -841,4 +849,98 @@ async fn an_earlier_manifest_is_refused() {
     .unwrap_err();
     assert!(format!("{err:#}").contains("manifest"), "{err:#}");
     assert!(entries(dir.path()).is_empty());
+}
+
+/// Nothing is left of the Hub but the backup, and the node put a switch back since. It says so, and that number is never given
+/// out again.
+#[tokio::test]
+async fn a_restored_backup_reuses_no_number_that_a_node_put_back() {
+    use orbit_hub_core::firewall::{fake, snapshot};
+    use orbit_proto::firewall::exposure::Access;
+
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live.db");
+    let copy = dir.path().join("copy.db");
+    let sealed = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+    let agent = crate::bus::fake::Agent::new(|_, _| Ok(serde_json::json!({})));
+    let comes = async |state: &crate::AppState| {
+        fake::announce_access(state, "data");
+        let online = crate::presence::test_come_online(state, "data", Utc::now()).await;
+        online.unwrap();
+    };
+    let ends = async |state: &crate::AppState| {
+        let begun = fake::switch(state, "data", Access::Strict).await;
+        let begun = begun.unwrap().unwrap();
+        let limit = std::time::Duration::from_secs(10);
+        let ended = crate::operations::wait_settled(state, begun.id, limit).await;
+        let Ok(ended) = ended else {
+            panic!("the switch is still open");
+        };
+        ended.status
+    };
+    let app = app::testing_on(&live, &sealed, std::sync::Arc::clone(&agent));
+    app.scope(async || {
+        let state = app.resolve::<crate::AppState>().await;
+        let settings = orbit_proto::RoleSettings::default();
+        let at = Some("10.44.0.10");
+        db::insert_node_with_settings("data", "10.44.0.10", &[], &settings, at, Utc::now()).await?;
+        db::set_nats_key("data", "synthetic-data").await?;
+        db::record_seal_key("data", &agent.seal_key("data")).await?;
+        let node = fake::Node {
+            tells_access: true,
+            reverts: Some(("firewall.unconfirmed", "no answer")),
+            ..fake::Node::default()
+        };
+        agent.keep_firewall("data", node);
+        comes(&state).await;
+        snapshot::deliver(&state, "data").await.unwrap();
+        let backup = Connection::open(&live).unwrap();
+        backup
+            .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+            .unwrap();
+        assert_eq!(ends(&state).await, db::Status::Failed);
+        laravel::db::default_connection()?.close().await;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+    drop(app);
+    let retired = agent.firewall("data", |f| {
+        f.reverts = None;
+        f.switch.clone().unwrap().candidate
+    });
+    assert_eq!(retired.revision, 2);
+
+    let serving = Some(identity(OLD_NODE, OLD_ADDRESS));
+    let (bucket, _) = bucket_of(&fs::read(&copy).unwrap(), 1, serving.clone()).await;
+    let recovered = tempfile::tempdir().unwrap();
+    let database = recovered.path().join("hub.db");
+    let host = HostIdentity(serving);
+    restore(&bucket, &args("latest", &database, None), &host)
+        .await
+        .unwrap();
+    for start in 1..=2 {
+        let app = app::testing_on(&database, &sealed, std::sync::Arc::clone(&agent));
+        app.scope(async || {
+            let state = app.resolve::<crate::AppState>().await;
+            comes(&state).await;
+            if start == 1 {
+                snapshot::deliver(&state, "data").await.unwrap();
+            } else {
+                assert_eq!(ends(&state).await, db::Status::Succeeded);
+                let held = agent.firewall("data", |f| f.applied()).unwrap();
+                assert_eq!(held.digest, retired.digest, "the same switch");
+                assert_eq!(held.revision, retired.revision + 1);
+            }
+            let highest = db::get_node("data").await?.unwrap().firewall.highest;
+            assert!(highest >= retired.revision, "{start}");
+            assert!(!db::firewall::issued("data", retired).await?, "{start}");
+            laravel::db::default_connection()?.close().await;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
+        // The next start has only the records to tell.
+        agent.firewall("data", |f| f.switch = None);
+    }
 }

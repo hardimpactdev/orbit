@@ -6,12 +6,14 @@ use crate::BrowserProfile;
 use crate::ipc::{Connection, IpcServer, PeerRequirement};
 use crate::proxy::HostProxy;
 use conn_web_proto::{
-    ClientToHost, CloseReason, ControllerEpoch, DocumentCommitted, DocumentId, Hello, HostToClient,
-    JsOutcome, LoadEvent, LoadingState, PageId, PageSnapshot, RequestId, Role,
+    ClientToHost, CloseReason, ConsoleLevel, ControllerEpoch, DocumentCommitted, DocumentId, Hello,
+    HostToClient, JsOutcome, LoadEvent, LoadingState, PageId, PageSnapshot, RequestId, Role,
+    ToolbarResponse,
 };
 use std::fmt::Display;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 const ARCHIVE: &str = "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5af2d39f6";
@@ -104,6 +106,7 @@ pub(super) fn snapshot(
     }
 }
 
+#[cfg(test)]
 pub(super) fn recv(host: &mut Connection) -> ClientToHost {
     must(host.recv_message::<ClientToHost>(), "host recv").0
 }
@@ -113,7 +116,17 @@ pub(super) fn push(host: &mut Connection, message: &HostToClient) {
 }
 
 /// Makes a view of page `page` while the host answers as controller with epoch 1.
+#[cfg(test)]
 pub(super) fn create(fx: &mut Fixture, page: PageId) -> HostView {
+    create_from(fx, page, recv)
+}
+
+/// [`create`], taking what the view sends from `next`.
+fn create_from(
+    fx: &mut Fixture,
+    page: PageId,
+    next: impl Fn(&mut Connection) -> ClientToHost,
+) -> HostView {
     std::thread::scope(|scope| {
         let live = &fx.live;
         let pending = scope.spawn(move || {
@@ -134,7 +147,7 @@ pub(super) fn create(fx: &mut Fixture, page: PageId) -> HostView {
         });
         // A view made before this one may still be sending.
         let request = loop {
-            if let ClientToHost::CreatePage { request, .. } = recv(&mut fx.host) {
+            if let ClientToHost::CreatePage { request, .. } = next(&mut fx.host) {
                 break request;
             }
         };
@@ -159,6 +172,8 @@ pub(super) fn create(fx: &mut Fixture, page: PageId) -> HostView {
 #[derive(Debug)]
 pub struct SentScript {
     request: RequestId,
+    /// The document it may run in.
+    pub document: DocumentId,
     /// Its source.
     pub source: String,
     /// The origin it may run in.
@@ -169,8 +184,12 @@ pub struct SentScript {
 /// routed to its view before the call returns.
 pub struct ScriptedHost {
     fx: Fixture,
+    /// What the views sent, read on a thread of its own as the real host does: a view's thread
+    /// holds the connection until a large script is read.
+    sent: Receiver<ClientToHost>,
     page: PageId,
     document: u64,
+    revision: u64,
 }
 
 impl std::fmt::Debug for ScriptedHost {
@@ -183,10 +202,24 @@ impl std::fmt::Debug for ScriptedHost {
 
 impl Default for ScriptedHost {
     fn default() -> Self {
+        let fx = fixture(1);
+        must(fx.host.set_read_timeout(None), "timeout");
+        let mut host = must(fx.host.try_clone(), "clone");
+        let (tx, sent) = std::sync::mpsc::channel();
+        // Ends when the views' side of the connection closes.
+        std::thread::spawn(move || {
+            while let Ok((message, _)) = host.recv_message::<ClientToHost>() {
+                if tx.send(message).is_err() {
+                    break;
+                }
+            }
+        });
         Self {
-            fx: fixture(1),
+            fx,
+            sent,
             page: PageId(0),
             document: 1,
+            revision: 1,
         }
     }
 }
@@ -195,13 +228,22 @@ impl ScriptedHost {
     /// Opens the next page, on a document of another origin than any test page's.
     pub fn open(&mut self) -> HostView {
         self.page = PageId(self.page.0 + 1);
-        create(&mut self.fx, self.page)
+        let sent = &self.sent;
+        create_from(&mut self.fx, self.page, |_| {
+            must(sent.recv_timeout(STEP), "host recv")
+        })
     }
 
     fn event(&mut self, event: &HostToClient) {
         push(&mut self.fx.host, event);
         let event = must(self.fx.live.proxy.next_event(STEP), "route");
         self.fx.live.router.route(event);
+    }
+
+    /// The document committed last.
+    #[must_use]
+    pub fn document(&self) -> DocumentId {
+        DocumentId(self.document)
     }
 
     /// The document at `url`, of `origin`, commits.
@@ -218,12 +260,47 @@ impl ScriptedHost {
 
     /// The main frame's load of `url` starts and ends with HTTP `status`.
     pub fn load(&mut self, url: &str, status: i32) {
-        let (page, url) = (self.page, url.to_owned());
+        self.start_load(url);
+        self.end_load(url, status);
+    }
+
+    /// The main frame starts on `url`.
+    pub fn start_load(&mut self, url: &str) {
         self.event(&HostToClient::Load(LoadEvent::Start {
-            page,
-            url: url.clone(),
+            page: self.page,
+            url: url.to_owned(),
         }));
-        self.event(&HostToClient::Load(LoadEvent::End { page, url, status }));
+    }
+
+    /// The main frame's load of `url` ends with HTTP `status`.
+    pub fn end_load(&mut self, url: &str, status: i32) {
+        self.event(&HostToClient::Load(LoadEvent::End {
+            page: self.page,
+            url: url.to_owned(),
+            status,
+        }));
+    }
+
+    /// The main frame's document at `url` answers, with this `x-toolbar` header or none.
+    pub fn respond(&mut self, url: &str, toolbar: Option<&str>) {
+        self.event(&HostToClient::ToolbarResponse(ToolbarResponse {
+            page: self.page,
+            document: true,
+            method: "GET".to_owned(),
+            url: url.to_owned(),
+            full: toolbar.map(ToOwned::to_owned),
+            summary: None,
+        }));
+    }
+
+    /// The page writes `message` to its console.
+    pub fn console(&mut self, message: &str) {
+        self.event(&HostToClient::Console {
+            page: self.page,
+            document: self.document(),
+            level: ConsoleLevel::Debug,
+            message: Some(message.to_owned()),
+        });
     }
 
     /// The load of `url` in the main frame, or in a frame inside it, is refused.
@@ -245,12 +322,44 @@ impl ScriptedHost {
         });
     }
 
+    /// The page's snapshot says from now on that it is at `url`.
+    pub fn show(&mut self, url: &str) {
+        self.revision += 1;
+        let shown = snapshot(self.page, self.revision, url, "one", false);
+        push(&mut self.fx.host, &HostToClient::Snapshot(shown));
+        // A snapshot is no event. The next event comes after it.
+        self.console("");
+    }
+
+    /// The next load a view asks for.
+    pub fn next_navigation(&mut self) -> SentNavigation {
+        loop {
+            match must(self.sent.recv_timeout(STEP), "host recv") {
+                ClientToHost::Navigate { url, .. } => return SentNavigation::To(url),
+                ClientToHost::History { delta: 0, .. } => return SentNavigation::Reload,
+                _ => {}
+            }
+        }
+    }
+
+    /// Everything the views sent up to their next script, which is left out.
+    pub fn sent_before_next_script(&mut self) -> Vec<ClientToHost> {
+        let mut sent = Vec::new();
+        loop {
+            match must(self.sent.recv_timeout(STEP), "host recv") {
+                ClientToHost::ExecuteJs(_) => return sent,
+                message => sent.push(message),
+            }
+        }
+    }
+
     /// The next script a view sends.
     pub fn next_script(&mut self) -> SentScript {
         loop {
-            if let ClientToHost::ExecuteJs(js) = recv(&mut self.fx.host) {
+            if let ClientToHost::ExecuteJs(js) = must(self.sent.recv_timeout(STEP), "host recv") {
                 return SentScript {
                     request: js.request,
+                    document: js.document,
                     source: js.source,
                     origin: js.expected_origin,
                 };
@@ -259,6 +368,8 @@ impl ScriptedHost {
     }
 
     /// `script` ran to its end, or threw `exception`.
+    ///
+    /// A script for another document than the one committed last does not run, as in Chromium.
     pub fn answer(&mut self, script: &SentScript, exception: Option<&str>) {
         let outcome = exception.map_or_else(
             || JsOutcome::Value {
@@ -268,6 +379,13 @@ impl ScriptedHost {
                 message: message.to_owned(),
             },
         );
+        let outcome = if script.document == self.document() {
+            outcome
+        } else {
+            JsOutcome::DocumentChanged {
+                current: Some(self.document()),
+            }
+        };
         push(
             &mut self.fx.host,
             &HostToClient::JsResult {
@@ -276,6 +394,15 @@ impl ScriptedHost {
             },
         );
     }
+}
+
+/// A load a view asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SentNavigation {
+    /// Going to an address, which starts no document when only its `#` part is new.
+    To(String),
+    /// Loading the shown document again.
+    Reload,
 }
 
 /// Which frame of a page a load belongs to.

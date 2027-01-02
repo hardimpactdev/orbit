@@ -9,6 +9,7 @@ use orbit_extension::{
     task_merge::{ConflictCheck, FailedCheck, MergeEvent, TaskPublicationMatch, is_orbit},
     task_pull_requests::TaskPullRequests,
 };
+use orbit_hub_operations::task::TaskObjective;
 use orbit_proto::instance_check::Commit;
 
 use super::{
@@ -24,6 +25,7 @@ use super::{
 };
 use crate::{
     github::{Review, workflow_run},
+    maintenance::observe::{self, Push},
     model::HoldReason,
     problem::{self, Decision},
     workflow::CiOutcome,
@@ -98,16 +100,48 @@ pub(super) async fn github_event(project: i64, event: MergeEvent) -> HostResult<
     if !conflicts_enabled(&*host).await? {
         return Ok(0);
     }
+    if let MergeEvent::Push {
+        branch,
+        default_branch,
+        before,
+        head,
+        pushed_at,
+    } = &event
+    {
+        let push = Push {
+            branch,
+            default_branch: default_branch.as_deref(),
+            before: before.as_ref(),
+            head,
+            pushed_at: *pushed_at,
+        };
+        observe::pushed(project, &push).await?;
+    }
     let auto_merge = auto_merge(&*host, project).await?;
     // Tasks already read the merge from the delivery itself: without `auto_merge` there is no group to advance.
     if !auto_merge && matches!(event, MergeEvent::Merged { .. }) {
         return Ok(0);
     }
     let (published, mut standalone) = concerned(&*host, &*reviews, project, &event).await?;
+    if matches!(event, MergeEvent::ChecksRunning { .. }) {
+        let mut acted = 0;
+        for &(task, number) in &published {
+            acted +=
+                usize::from(refresh_running_checks(&host, &reviews, project, task, number).await?);
+        }
+        return Ok(acted);
+    }
     if !auto_merge {
         standalone.clear();
     }
-    record(&*host, &*reviews, project, &event, &published, &standalone).await?;
+    if matches!(event, MergeEvent::Enqueued { .. }) {
+        observe_enqueued(&host, &reviews, project, &published, &standalone).await?;
+        return Ok(0);
+    }
+    let recorded = record(&*host, &*reviews, project, &event, &published, &standalone).await?;
+    if recorded == RecordOutcome::GroupRejected {
+        return Ok(0);
+    }
     let named = match &event {
         MergeEvent::Checks {
             head,
@@ -116,7 +150,7 @@ pub(super) async fn github_event(project: i64, event: MergeEvent) -> HostResult<
         } => Some((head, failed)),
         _ => None,
     };
-    let veto = if matches!(event, MergeEvent::MergeGroupDestroyed { .. }) {
+    let veto = if recorded == RecordOutcome::GroupAccepted {
         Veto::Now
     } else {
         Veto::Later
@@ -166,6 +200,169 @@ async fn dequeued(host: &dyn Host, project: i64, task: i64, number: u64) -> Host
     Ok(())
 }
 
+/// Refreshes live CI for `task` on a check-start or rerun delivery, only when SQLite shows hosted-CI
+/// `check_failed` attention or an unconfirmed `claimed` retry. Takes a per-task lock and re-checks
+/// before contacting GitHub so bursts of `check_run` `created` deliveries cost at most one read.
+async fn refresh_running_checks(
+    host: &Arc<dyn Host>,
+    reviews: &Arc<dyn TaskReviews>,
+    project: i64,
+    task: i64,
+    number: u64,
+) -> HostResult<bool> {
+    let Some(published) = publication(&**reviews, project, task)
+        .await?
+        .filter(|pr| pr.number == number)
+    else {
+        return Ok(false);
+    };
+    if !super::route::wants_running_refresh(project, task, number, &published.commit).await? {
+        return Ok(false);
+    }
+    let _lock = host
+        .lock(TASKS, &format!("pulls:checks-running:{task}"))
+        .await?;
+    let Some(published) = publication(&**reviews, project, task)
+        .await?
+        .filter(|pr| pr.number == number)
+    else {
+        return Ok(false);
+    };
+    if !super::route::wants_running_refresh(project, task, number, &published.commit).await? {
+        return Ok(false);
+    }
+    let repository = match connected_repository(&**host, project).await {
+        Err(refusal) if IDLE.contains(&refusal.code) => return Ok(false),
+        repository => repository?,
+    };
+    let (pull, head, recorded) = {
+        let _lock = host.lock(TASKS, &state_lock(project, number)).await?;
+        let pull = match repository.pull_any(number).await {
+            Err(refusal) if refusal.code == outside_task().code => return Ok(false),
+            pull => pull?,
+        };
+        if pull.merged || pull.state != "open" {
+            return Ok(false);
+        }
+        let head = commit(&pull.head.sha)?;
+        if head != published.commit {
+            return Ok(false);
+        }
+        let recorded = observe(&repository, &pull, &head).await?;
+        (pull, head, recorded)
+    };
+    let eviction = recorded
+        .evicted_group(&head)
+        .map(commit)
+        .transpose()?
+        .map(|group| EvictionCycle {
+            cycle: recorded.queue_cycle,
+            group: Some(group),
+        });
+    let target = super::route::Target {
+        eviction: false,
+        task,
+        number,
+        head: &head,
+        repository: &repository,
+    };
+    let refreshed = match Box::pin(super::route::refresh(
+        &**host,
+        target,
+        &pull.base.name,
+        eviction.as_ref(),
+        super::route::RefreshTrigger::ChecksRunning,
+    ))
+    .await
+    {
+        Err(unread) if unread.code == orbit::UNREAD => {
+            return Box::pin(policy_unread(
+                host,
+                reviews,
+                &repository,
+                task,
+                &pull,
+                unread,
+            ))
+            .await;
+        }
+        refreshed => refreshed?,
+    };
+    orbit::policy_read(&**reviews, &repository, task).await?;
+    if refreshed || eviction.is_none() || pull.draft {
+        return Ok(refreshed);
+    }
+    // On an evicted merge group with a still-failing check and an unconfirmed `claimed` retry,
+    // let `red_ci` inspect workflow attempts so a confirmed newer attempt promotes `claimed` to
+    // `pending` and clears `check_failed` on the rerun webhook without waiting for a tick.
+    let retry_pull = super::retry::Pull { project, number };
+    let was_claimed = super::retry::read(retry_pull, &head)
+        .await?
+        .is_some_and(|row| row.state == super::retry::State::Claimed);
+    if !was_claimed {
+        return Ok(false);
+    }
+    let was_asked = super::route::asked(&crate::tasks::find(task).await?);
+    let ci = match Ci::read(&repository, &pull.base.name, head.clone()).await {
+        Err(unread) if unread.code == orbit::UNREAD => {
+            return Box::pin(policy_unread(
+                host,
+                reviews,
+                &repository,
+                task,
+                &pull,
+                unread,
+            ))
+            .await;
+        }
+        ci => ci?,
+    };
+    let _ = Box::pin(red_ci(
+        &repository,
+        &pull,
+        task,
+        &recorded,
+        &ci,
+        Veto::Later,
+    ))
+    .await?;
+    let still_claimed = super::retry::read(retry_pull, &head)
+        .await?
+        .is_some_and(|row| row.state == super::retry::State::Claimed);
+    let still_asked = super::route::asked(&crate::tasks::find(task).await?);
+    Ok(!still_claimed || (was_asked && !still_asked))
+}
+
+/// Published tasks in `project` whose published head or open evicted merge group matches `head`,
+/// filtered to `pulls` when the delivery names pull requests.
+async fn concerned_for_checks(
+    reviews: &dyn TaskReviews,
+    project: i64,
+    head: &Commit,
+    pulls: &[u64],
+) -> HostResult<Vec<(i64, u64)>> {
+    let mut published: Vec<(i64, u64)> = reviews
+        .published_tasks(project, TaskPublicationMatch::Commit(head.clone()))
+        .await?
+        .into_iter()
+        .filter(|(_, number)| pulls.is_empty() || pulls.contains(number))
+        .collect();
+    for number in state::pulls_for_evicted_group(project, head).await? {
+        if !pulls.is_empty() && !pulls.contains(&number) {
+            continue;
+        }
+        for pair in reviews
+            .published_tasks(project, TaskPublicationMatch::Number(number))
+            .await?
+        {
+            if !published.contains(&pair) {
+                published.push(pair);
+            }
+        }
+    }
+    Ok(published)
+}
+
 /// The task publications a delivery concerns, and the pull requests it names that no task published.
 async fn concerned(
     host: &dyn Host,
@@ -180,12 +377,7 @@ async fn concerned(
             failed,
             ..
         } => {
-            let published: Vec<_> = reviews
-                .published_tasks(project, TaskPublicationMatch::Commit(head.clone()))
-                .await?
-                .into_iter()
-                .filter(|(_, number)| pulls.is_empty() || pulls.contains(number))
-                .collect();
+            let published = concerned_for_checks(reviews, project, head, pulls).await?;
             let mut numbers = pulls.clone();
             // A commit status names no pull request: a red one concerns every open pull request at its head, so its
             // failure is kept however quickly a rerun turns it green.
@@ -202,9 +394,14 @@ async fn concerned(
             }
             (published, standalone)
         }
+        MergeEvent::ChecksRunning { head, pulls } => (
+            concerned_for_checks(reviews, project, head, pulls).await?,
+            Vec::new(),
+        ),
         MergeEvent::PullRequest { number, .. }
+        | MergeEvent::Enqueued { number }
         | MergeEvent::Merged { number, .. }
-        | MergeEvent::MergeGroup { number }
+        | MergeEvent::MergeGroup { number, .. }
         | MergeEvent::Dequeued { number, .. }
         | MergeEvent::MergeGroupDestroyed { number, .. } => {
             let published = reviews
@@ -260,8 +457,122 @@ async fn open_at(host: &dyn Host, project: i64, head: &Commit) -> HostResult<Vec
         .collect())
 }
 
-/// Records what the delivery itself says and GitHub shows nowhere else, before anything reads GitHub: a dequeue, a
-/// destroyed merge group, and a reopening, which ends a manual dequeue's hold.
+/// Short leaf lock serializing `task_pull_state` writes with live PR/queue-membership reads.
+/// Never held across slow CI, log or attribution reads, and always acquired inside any task or
+/// standalone PR lock.
+pub(super) fn state_lock(project: i64, number: u64) -> String {
+    format!("pr-state:{project}:{number}")
+}
+
+/// Identifies the exact queue cycle and optional destroyed merge group an eviction pass is acting on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct EvictionCycle {
+    pub cycle: i64,
+    pub group: Option<Commit>,
+}
+
+/// Handles a `pull_request.enqueued` webhook by checking live exact-head queue membership for
+/// held pull requests only. Never triggers admission, so a delayed `enqueued` delivery arriving
+/// after a manual dequeue before its `dequeued` webhook cannot auto-re-enqueue the pull request.
+async fn observe_enqueued(
+    host: &Arc<dyn Host>,
+    reviews: &Arc<dyn TaskReviews>,
+    project: i64,
+    published: &[(i64, u64)],
+    standalone: &[u64],
+) -> HostResult<()> {
+    if published.is_empty() && standalone.is_empty() {
+        return Ok(());
+    }
+    let repository = match connected_repository(&**host, project).await {
+        Err(refusal) if IDLE.contains(&refusal.code) => return Ok(()),
+        repository => repository?,
+    };
+    let mut numbers: BTreeSet<u64> = published.iter().map(|&(_, number)| number).collect();
+    numbers.extend(standalone.iter().copied());
+    for number in numbers {
+        let observed = {
+            let _lock = host.lock(TASKS, &state_lock(project, number)).await?;
+            let pull = match repository.pull_any(number).await {
+                Err(refusal)
+                    if refusal.code == outside_task().code || RECORDED.contains(&refusal.code) =>
+                {
+                    continue;
+                }
+                pull => pull?,
+            };
+            if pull.merged || pull.state != "open" || pull.draft {
+                continue;
+            }
+            let head = commit(&pull.head.sha)?;
+            let recorded = state::observe(project, number, &head).await?;
+            if recorded.hold(&head).is_none() {
+                continue;
+            }
+            match reentered(&repository, &pull, &head).await {
+                Ok(true) => (pull, head),
+                Ok(false) => continue,
+                Err(refusal) if RECORDED.contains(&refusal.code) => continue,
+                Err(refusal) => return Err(refusal),
+            }
+        };
+        let (pull, head) = observed;
+        for &(task, pr) in published {
+            if pr != number {
+                continue;
+            }
+            clear_merge_refusal_state(&**reviews, task).await?;
+            if reviews
+                .admission_refusal(task)
+                .await?
+                .as_deref()
+                .is_some_and(|code| {
+                    matches!(
+                        code,
+                        "tasks.pr_merge.manually_dequeued"
+                            | "tasks.pr_merge.failed_check"
+                            | "tasks.pr_merge.dequeue_pending"
+                            | super::repairs::MAIN_RED
+                    )
+                })
+            {
+                reviews.set_admission_refusal(task, None).await?;
+            }
+            let target = super::route::Target {
+                eviction: false,
+                task,
+                number,
+                head: &head,
+                repository: &repository,
+            };
+            match Box::pin(super::route::refresh(
+                &**host,
+                target,
+                &pull.base.name,
+                None,
+                super::route::RefreshTrigger::Reconcile,
+            ))
+            .await
+            {
+                Err(unread) if unread.code == orbit::UNREAD => {}
+                refreshed => {
+                    refreshed?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordOutcome {
+    Continue,
+    GroupAccepted,
+    GroupRejected,
+}
+
+/// Records what the delivery itself says and GitHub shows nowhere else, before anything reads GitHub: an active merge
+/// group, a dequeue, a destroyed merge group, and a reopening, which ends a manual dequeue's hold.
 async fn record(
     host: &dyn Host,
     reviews: &dyn TaskReviews,
@@ -269,7 +580,19 @@ async fn record(
     event: &MergeEvent,
     published: &[(i64, u64)],
     standalone: &[u64],
-) -> HostResult<()> {
+) -> HostResult<RecordOutcome> {
+    // Serialize state writes with the live membership read, never with slow CI or attribution.
+    let lock = match event {
+        MergeEvent::MergeGroup { number, .. }
+        | MergeEvent::Dequeued { number, .. }
+        | MergeEvent::MergeGroupDestroyed { number, .. }
+        | MergeEvent::PullRequest {
+            number,
+            reopened: true,
+            ..
+        } => Some(host.lock(TASKS, &state_lock(project, *number)).await?),
+        _ => None,
+    };
     let numbers = || {
         published
             .iter()
@@ -283,11 +606,19 @@ async fn record(
             ..
         } if numbers().next().is_some() => {
             state::release_dequeue(project, *number).await?;
+            drop(lock);
             for &(task, pr) in published {
                 if pr == *number {
                     clear_merge_refusal_state(reviews, task).await?;
                 }
             }
+        }
+        MergeEvent::MergeGroup {
+            number,
+            group: Some(group),
+            group_at,
+        } if numbers().next().is_some() => {
+            state::record_active_group(project, *number, group, *group_at).await?;
         }
         MergeEvent::Dequeued {
             number,
@@ -302,6 +633,7 @@ async fn record(
         MergeEvent::MergeGroupDestroyed {
             number,
             group,
+            group_at,
             reason,
         } if numbers().next().is_some() && reason.as_deref() != Some("merged") => {
             if let Some(group) = group
@@ -311,22 +643,36 @@ async fn record(
             }
             // The group's head is synthetic: the pull request's own head is read live.
             let repository = match connected_repository(host, project).await {
-                Err(refusal) if IDLE.contains(&refusal.code) => return Ok(()),
+                Err(refusal) if IDLE.contains(&refusal.code) => return Ok(RecordOutcome::Continue),
                 repository => repository?,
             };
             let pull = match repository.pull_any(*number).await {
-                Err(refusal) if refusal.code == outside_task().code => return Ok(()),
+                Err(refusal) if refusal.code == outside_task().code => {
+                    return Ok(RecordOutcome::Continue);
+                }
                 pull => pull?,
             };
             if pull.state == "open" && !pull.merged {
                 let head = commit(&pull.head.sha)?;
-                state::record_group(project, *number, &head, group.as_ref(), reason.as_deref())
-                    .await?;
+                let accepted = state::record_group(
+                    project,
+                    *number,
+                    &head,
+                    group.as_ref(),
+                    *group_at,
+                    reason.as_deref(),
+                )
+                .await?;
+                return Ok(if accepted {
+                    RecordOutcome::GroupAccepted
+                } else {
+                    RecordOutcome::GroupRejected
+                });
             }
         }
         _ => {}
     }
-    Ok(())
+    Ok(RecordOutcome::Continue)
 }
 
 pub(super) async fn task_published(task: i64) -> HostResult<()> {
@@ -356,6 +702,7 @@ pub(crate) async fn reconcile_tick() -> HostResult<()> {
     };
     let mut projects: BTreeSet<i64> = auto_merge_projects(&*host).await?.into_iter().collect();
     projects.extend(reviews.published_projects().await?);
+    projects.extend(crate::merged::completed_unmerged_blocker_projects().await?);
     for project in projects {
         if let Err(error) = reconcile_project(&host, &reviews, project).await {
             tracing::warn!(
@@ -417,8 +764,9 @@ async fn reconcile_project_after(
     let published = reviews
         .published_tasks(project, TaskPublicationMatch::Any)
         .await?;
+    let blocked_merges = crate::merged::completed_unmerged_blockers(project).await?;
     let auto_merge_on = auto_merge(&**host, project).await?;
-    if published.is_empty() && !auto_merge_on {
+    if published.is_empty() && blocked_merges.is_empty() && !auto_merge_on {
         return Ok(());
     }
     let repository = match connected_repository(&**host, project).await {
@@ -444,6 +792,31 @@ async fn reconcile_project_after(
                 code = error.code,
                 "Could not reconcile the task's pull request"
             );
+        }
+    }
+    for &(task, number) in &blocked_merges {
+        match repository.pull_any(number).await {
+            Ok(pull) if pull.merged => {
+                if let Err(error) = merged(&**host, project, &pull).await {
+                    tracing::warn!(
+                        project,
+                        task,
+                        pr = number,
+                        code = error.code,
+                        "Could not record merge of completed blocker pull request"
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    project,
+                    task,
+                    pr = number,
+                    code = error.code,
+                    "Could not read completed blocker pull request"
+                );
+            }
         }
     }
     if !auto_merge_on {
@@ -555,27 +928,68 @@ async fn record_named(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MergePolicy {
-    Auto,
-    Manual,
-}
-
-impl MergePolicy {
-    async fn of(host: &dyn Host, project: i64) -> HostResult<Self> {
-        Ok(if auto_merge(host, project).await? {
-            Self::Auto
-        } else {
-            Self::Manual
-        })
+/// Records what a live read of `head`'s own checks shows: its first failure, or that a recorded one recovered. Checks
+/// that still run decide nothing.
+async fn record_ci(project: i64, number: u64, head: &Commit, ci: &Ci) -> HostResult<()> {
+    if let Some(failed) = ci.failure() {
+        state::record_failure(project, number, head, &failed).await
+    } else if ci.green {
+        state::record_recovery(project, number, head).await
+    } else {
+        Ok(())
     }
 }
 
-/// A reviewed draft on a manual-merge repository with no CI checks (`CiScope::All`, zero runs
-/// and statuses, and no `requires_hosted_ci` objectives) can promote straight to Ready instead of
-/// waiting forever for a GitHub check webhook that will never arrive.
-fn draft_no_checks_ready(draft: &crate::workflow::Draft, ci: &Ci, policy: MergePolicy) -> bool {
-    policy == MergePolicy::Manual && !draft.needs_evidence && draft.reviewed && ci.no_checks()
+/// Brings the failure recorded on `head`, if any, up to date with a live read of its checks: green recovers it and red
+/// ends that recovery. A read that decides something else never records a first failure here.
+async fn settle_recorded(project: i64, number: u64, head: &Commit, ci: &Ci) -> HostResult<()> {
+    if ci.failure().is_some() {
+        state::end_recovery(project, number, head).await
+    } else if ci.green {
+        state::record_recovery(project, number, head).await
+    } else {
+        Ok(())
+    }
+}
+
+/// Reads the checks of a head that no decision of this pass waits for, such as a draft under repair, while a failure is
+/// recorded on it: a rerun can recover it, and another can fail again. A failed read changes nothing, and the next pass
+/// reads them again.
+async fn undecided_ci(
+    repository: &Repository,
+    number: u64,
+    base: &str,
+    head: &Commit,
+) -> HostResult<()> {
+    let project = repository.project;
+    if !state::failure_recorded(project, number, head).await? {
+        return Ok(());
+    }
+    match Ci::read(repository, base, head.clone()).await {
+        Ok(ci) => settle_recorded(project, number, head, &ci).await,
+        Err(error) => {
+            tracing::warn!(
+                number,
+                code = error.code,
+                "Could not read the checks of a head with a recorded failure"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Whether a reviewed draft becomes Ready without CI, with `auto_merge` on or off: its head never gets a check
+/// ([`Ci::no_checks`]), so no delivery would ever end the wait. The task's `objectives` say whether it needs hosted CI,
+/// which `needs_evidence` no longer tells once it was spent.
+fn draft_no_checks_ready(
+    draft: &crate::workflow::Draft,
+    ci: &Ci,
+    objectives: Option<&[TaskObjective]>,
+) -> bool {
+    !objectives.is_some_and(crate::objective::needs_hosted_ci)
+        && !draft.needs_evidence
+        && draft.reviewed
+        && ci.no_checks()
 }
 
 /// Whether a managed draft is still the task's own publication.
@@ -648,6 +1062,7 @@ fn draft_red<'a>(
         repository,
         repository_id: pull.base.repo.as_ref().map(|r| r.id),
         checked: Checked::Head,
+        eviction: None,
         ci,
     }
 }
@@ -660,7 +1075,7 @@ async fn waits_for_settled_ci(
     pull: super::retry::Pull,
     head: &Commit,
 ) -> HostResult<bool> {
-    Ok(crate::tasks::find(task).await?.attention.is_some()
+    Ok(crate::tasks::find(task).await?.hold().is_some()
         || matches!(
             reviews.admission_refusal(task).await?.as_deref(),
             Some(
@@ -715,8 +1130,12 @@ async fn candidate(
             if let Some(hold) = hold {
                 problem::settle(task, hold.decision(), Some(hold)).await?;
             }
+            undecided_ci(repository, pull.number, &pull.base.name, head).await?;
             return Ok(None);
         }
+    }
+    if pull.mergeable == Some(true) {
+        crate::merge::clear_successor_conflict(task, head).await?;
     }
     // The review runs alongside CI. A reviewer may already be in Conn after an interrupted
     // dispatch. Reconcile that request ID so its receipt can settle.
@@ -740,8 +1159,9 @@ async fn candidate(
         number: pull.number,
     };
     let live_ci = Ci::read(repository, &pull.base.name, head.clone()).await;
-    if live_ci.is_ok() {
+    if let Ok(ci) = &live_ci {
         orbit::policy_read(reviews, repository, task).await?;
+        settle_recorded(project, pull.number, head, ci).await?;
     }
     let repository_id = pull.base.repo.as_ref().map(|repo| repo.id);
     // Whether GitHub's own checks are green on a rejected head. The findings go back whatever this says.
@@ -770,8 +1190,8 @@ async fn candidate(
         }
     } else {
         let ci = live_ci?;
-        let no_checks =
-            !hosted && draft_no_checks_ready(draft, &ci, MergePolicy::of(&**host, project).await?);
+        let objectives = crate::tasks::find(task).await?.objectives;
+        let no_checks = !hosted && draft_no_checks_ready(draft, &ci, objectives.as_deref());
         if ci.settled() || no_checks {
             (Some(ci), Early::default())
         } else {
@@ -804,7 +1224,7 @@ async fn candidate(
     let lock = host.lock(TASKS, &task.to_string()).await?;
     let Some(draft) = crate::workflow::draft(task)
         .await?
-        .filter(|d| d.head == *head && !d.ready)
+        .filter(|d| d.head == *head && !d.ready && !d.update_body)
     else {
         return Ok(None);
     };
@@ -889,7 +1309,8 @@ async fn candidate(
         }
         return Ok(None);
     };
-    let no_checks = draft_no_checks_ready(&draft, &ci, MergePolicy::of(&**host, project).await?);
+    // `group` was read under the lock, and so was that no carried approval waits for hosted results.
+    let no_checks = draft_no_checks_ready(&draft, &ci, group.objectives.as_deref());
     if !ci.green && !no_checks {
         if let Some(failed) = ci.failure() {
             state::record_failure(project, pull.number, head, &failed).await?;
@@ -914,7 +1335,7 @@ async fn candidate(
     if !crate::workflow::draft(task)
         .await?
         .is_some_and(|d| d.head == *head && !d.ready)
-        || crate::tasks::find(task).await?.attention.is_some()
+        || crate::tasks::find(task).await?.hold().is_some()
         || !reviews.approved(task, head).await?
     {
         return Ok(None);
@@ -922,11 +1343,12 @@ async fn candidate(
     if live.mergeable != Some(true) {
         return Ok(None);
     }
-    let eligible = if no_checks {
-        super::eligible_no_checks(reviews, task, repository, &live, Some(&ci)).await
+    let gate = if no_checks {
+        CiGate::AllowNoChecks
     } else {
-        super::eligible(reviews, task, repository, &live, Some(&ci)).await
+        CiGate::Required
     };
+    let eligible = eligible_with(reviews, task, repository, &live, Ok(Some(&ci)), gate).await;
     if let Err(refusal) = eligible {
         if RECORDED.contains(&refusal.code) {
             refuse(reviews, task, refusal.code).await?;
@@ -938,6 +1360,129 @@ async fn candidate(
     crate::workflow::ready(task, head).await?;
     crate::publish::record_ready(task, chrono::Utc::now()).await?;
     Ok(Some(ready))
+}
+
+enum BotDraft {
+    /// Promoted to Ready on GitHub with the verified CI already read for this head.
+    Promoted(Box<(PullRequest, Ci)>),
+    /// A recorded refusal kept the draft out; preserve it instead of overwriting with `not_ready`.
+    Refused,
+    /// Waiting on mergeability, approval, non-redraft hold, or unsettled checks.
+    Pending,
+}
+
+/// Self-heals an unmanaged, App-authored draft pull request whose latest GitHub draft transition belongs to Orbit's
+/// App bot (or was opened as a draft and never converted to draft by a person). Re-verifies approval, holds,
+/// mergeability, CI eligibility, and bot draft origin under the task lock before marking Ready on GitHub.
+async fn promote_bot_draft(
+    host: &Arc<dyn Host>,
+    reviews: &dyn TaskReviews,
+    repository: &Repository,
+    task: i64,
+    pull: &PullRequest,
+    head: &Commit,
+) -> HostResult<BotDraft> {
+    if pull.mergeable != Some(true) {
+        return Ok(BotDraft::Pending);
+    }
+    let group = crate::tasks::find(task).await?;
+    if group.ended_at.is_some()
+        || group.merged_at.is_some()
+        || super::blocked(&group)
+        || crate::tasks::status_of(&group)? != crate::model::TaskStatus::WaitingForReview
+        || crate::workflow::interactive_editing(task).await?
+        || group.hold().is_some()
+        || !reviews.approved(task, head).await?
+        || !matches!(
+            ownership(host, reviews, repository, task, pull, head).await?,
+            Owned::Yes
+        )
+    {
+        return Ok(BotDraft::Pending);
+    }
+    let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
+    orbit::policy_read(reviews, repository, task).await?;
+    if ci.failure().is_none()
+        && reviews.admission_refusal(task).await?.as_deref() == Some(super::repairs::MAIN_RED)
+        && super::repairs::waiting(task, repository, &pull.base.name).await?
+    {
+        return Ok(BotDraft::Refused);
+    }
+    let hosted = super::needs_hosted_ci(task).await?;
+    let repository_id = pull.base.repo.as_ref().map(|repo| repo.id);
+    if hosted
+        && ci.green
+        && let Err(refusal) = super::verify_hosted(task, repository, repository_id, &ci).await
+    {
+        if RECORDED.contains(&refusal.code) {
+            refuse(reviews, task, refusal.code).await?;
+            return Ok(BotDraft::Refused);
+        }
+        return Err(refusal);
+    }
+    if !ci.settled() && (hosted || !ci.no_checks()) {
+        return Ok(BotDraft::Pending);
+    }
+    let _lock = host.lock(TASKS, &task.to_string()).await?;
+    if crate::workflow::draft(task)
+        .await?
+        .is_some_and(|d| !d.ready)
+    {
+        return Ok(BotDraft::Pending);
+    }
+    let group = crate::tasks::find(task).await?;
+    if group.ended_at.is_some()
+        || group.merged_at.is_some()
+        || super::blocked(&group)
+        || crate::tasks::status_of(&group)? != crate::model::TaskStatus::WaitingForReview
+        || crate::workflow::interactive_editing(task).await?
+        || group.hold().is_some()
+        || !reviews.approved(task, head).await?
+    {
+        return Ok(BotDraft::Pending);
+    }
+    let live = repository.pull(pull.number).await?;
+    if live.state != "open"
+        || live.merged
+        || !live.draft
+        || live.head != pull.head
+        || live.base.name != pull.base.name
+        || live.node_id != pull.node_id
+        || live.mergeable != Some(true)
+        || !matches!(
+            ownership(host, reviews, repository, task, &live, head).await?,
+            Owned::Yes
+        )
+        || !repository.bot_owned_draft(&live).await?
+    {
+        return Ok(BotDraft::Pending);
+    }
+    let gate = if orbit::protects(&**host, repository).await? {
+        match orbit::target(&**host, repository, &live).await {
+            Ok(()) => CiGate::Orbit,
+            Err(refusal) if RECORDED.contains(&refusal.code) => {
+                refuse(reviews, task, refusal.code).await?;
+                return Ok(BotDraft::Refused);
+            }
+            Err(refusal) => return Err(refusal),
+        }
+    } else if hosted {
+        CiGate::Required
+    } else {
+        CiGate::AllowNoChecks
+    };
+    if let Err(refusal) = eligible_with(reviews, task, repository, &live, Ok(Some(&ci)), gate).await
+    {
+        if RECORDED.contains(&refusal.code) {
+            refuse(reviews, task, refusal.code).await?;
+            return Ok(BotDraft::Refused);
+        }
+        return Err(refusal);
+    }
+    let ready = super::change_draft(repository, &live, super::DraftState::Ready).await?;
+    crate::workflow::mark_ready_if_present(task, head).await?;
+    crate::publish::record_ready(task, chrono::Utc::now()).await?;
+    Ok(BotDraft::Promoted(Box::new((ready, ci))))
 }
 
 /// Carries the task's approval and publication to `head`, which someone pushed to the task's own pull request, once the
@@ -998,7 +1543,7 @@ async fn carry_approval(
 }
 
 /// Ends the count of each merge queue repair whose red checks have a newer green attempt on the same merge group. The
-/// head's hold from the eviction stays: queuing it again still needs a new commit. A repair whose group cannot be read
+/// head's dequeue hold is independent of this accounting. A repair whose group cannot be read
 /// counts on, and the next pass reads it again.
 async fn evictions_recovered(repository: &Repository, task: i64, base: &str) -> HostResult<()> {
     for (source, eviction) in crate::feedback::counted_evictions(task).await? {
@@ -1021,6 +1566,71 @@ async fn evictions_recovered(repository: &Repository, task: i64, base: &str) -> 
     Ok(())
 }
 
+/// A delivery can be older than the last dequeue. Only GitHub's live membership at
+/// this exact head can start a new queue cycle. Called under the pull request lock.
+async fn reentered(repository: &Repository, pull: &PullRequest, head: &Commit) -> HostResult<bool> {
+    let project = repository.project;
+    if is_orbit(&repository.name) {
+        let live = orbit::main_queue(repository, pull, head).await?;
+        if !live.queued {
+            // Record removals seen while this held head is live so a later head never inherits them.
+            eviction::observe(project, pull.number, head, &live).await?;
+            return Ok(false);
+        }
+        // Advance the queue timeline mark before forgetting the old removal.
+        eviction::read(project, pull.number, head, &live).await?;
+    } else if queue_state(repository, pull, head).await? != QueueState::Queued {
+        return Ok(false);
+    }
+    state::release_dequeue(project, pull.number).await?;
+    Ok(true)
+}
+
+async fn observe(
+    repository: &Repository,
+    pull: &PullRequest,
+    head: &Commit,
+) -> HostResult<state::PullState> {
+    let recorded = state::observe(repository.project, pull.number, head).await?;
+    if !pull.draft && recorded.hold(head).is_some() && reentered(repository, pull, head).await? {
+        return Ok(state::PullState::default());
+    }
+    Ok(recorded)
+}
+
+/// Revalidate after reading group checks, logs or attribution, under the task lock.
+/// Returns the held PR-state leaf lock when `eviction` is still active so the caller can complete
+/// its local state writes atomically against concurrent re-entry or dequeue events.
+/// Eviction handling never withdraws a queue entry, even if it appears just after this read.
+pub(super) async fn lock_current_eviction(
+    host: &dyn Host,
+    repository: &Repository,
+    number: u64,
+    head: &Commit,
+    eviction: &EvictionCycle,
+) -> HostResult<Option<HostLock>> {
+    let project = repository.project;
+    let lock = host.lock(TASKS, &state_lock(project, number)).await?;
+    let recorded = state::read(project, number).await?;
+    if recorded.queue_cycle != eviction.cycle
+        || !recorded.evicted_for_ci(head)
+        || recorded.evicted_group(head) != eviction.group.as_ref().map(Commit::as_str)
+    {
+        return Ok(None);
+    }
+    let pull = repository.pull(number).await?;
+    if pull.state == "open"
+        && !pull.merged
+        && !pull.draft
+        && pull.head.sha == head.as_str()
+        && !reentered(repository, &pull, head).await?
+    {
+        Ok(Some(lock))
+    } else {
+        Ok(None)
+    }
+}
+
 async fn reconcile_task(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
@@ -1039,28 +1649,47 @@ async fn reconcile_task(
     {
         return Ok(false);
     }
-    let pull = match repository.pull_any(number).await {
-        Err(refusal) if RECORDED.contains(&refusal.code) => {
-            refuse(&**reviews, task, refusal.code).await?;
+    let (pull, head, recorded) = {
+        let state_guard = host.lock(TASKS, &state_lock(project, number)).await?;
+        let pull = match repository.pull_any(number).await {
+            Err(refusal) if RECORDED.contains(&refusal.code) => {
+                drop(state_guard);
+                refuse(&**reviews, task, refusal.code).await?;
+                return Ok(false);
+            }
+            pull => pull?,
+        };
+        if pull.merged {
+            drop(state_guard);
+            merged(&**host, project, &pull).await?;
+            // A merge may let the next task of a dependency group into the queue.
+            return admit_task(host, reviews, repository, task, pull, Ok(None)).await;
+        }
+        // A pull request closed unmerged keeps what was recorded for its head; only reopening it ends a dequeue's hold.
+        if pull.state != "open" {
+            state::closed(project, number).await?;
+            drop(state_guard);
+            // Closed without a merge, whatever closed it: the task that published it is cancelled unless it reopens first.
+            crate::merged::closed_unmerged(project, number).await?;
             return Ok(false);
         }
-        pull => pull?,
+        let head = commit(&pull.head.sha)?;
+        let recorded = observe(repository, &pull, &head).await?;
+        (pull, head, recorded)
     };
-    if pull.merged {
-        merged(&**host, project, &pull).await?;
-        // A merge may let the next task of a dependency group into the queue.
-        return admit_task(host, reviews, repository, task, pull, Ok(None)).await;
-    }
-    // A pull request closed unmerged keeps what was recorded for its head; only reopening it ends a dequeue's hold.
-    if pull.state != "open" {
-        state::closed(project, number).await?;
-        // Closed without a merge, whatever closed it: the task that published it is cancelled unless it reopens first.
-        crate::merged::closed_unmerged(project, number).await?;
-        return Ok(false);
-    }
-    let head = commit(&pull.head.sha)?;
-    let recorded = state::observe(project, number, &head).await?;
     problem::observe_head(task, &head).await?;
+    let auto_merge_on = auto_merge(&**host, project).await?;
+    if !auto_merge_on
+        && !pull.draft
+        && crate::workflow::draft(task)
+            .await?
+            .is_none_or(|draft| draft.ready)
+        && crate::merged::can_auto_complete_ready(task).await?
+    {
+        crate::publish::record_ready_if_missing(task, chrono::Utc::now()).await?;
+        reviews.set_admission_refusal(task, None).await?;
+        return crate::merged::schedule_ready_if_open(task).await;
+    }
     if !recorded.holds_merge_refusal(&head) {
         clear_merge_refusal_state(&**reviews, task).await?;
     }
@@ -1084,6 +1713,7 @@ async fn reconcile_task(
     .await?;
 
     let target = super::route::Target {
+        eviction: false,
         task,
         number,
         head: &head,
@@ -1094,13 +1724,21 @@ async fn reconcile_task(
     let rejected = crate::workflow::draft(task)
         .await?
         .is_some_and(|draft| !draft.ready && draft.rejected());
-    let evicted_group = recorded.evicted_group(&head).map(commit).transpose()?;
+    let eviction = recorded
+        .evicted_group(&head)
+        .map(commit)
+        .transpose()?
+        .map(|group| EvictionCycle {
+            cycle: recorded.queue_cycle,
+            group: Some(group),
+        });
     if !rejected {
         let refreshed = Box::pin(super::route::refresh(
             &**host,
             target,
             &pull.base.name,
-            evicted_group.as_ref(),
+            eviction.as_ref(),
+            super::route::RefreshTrigger::Reconcile,
         ))
         .await;
         match refreshed {
@@ -1110,12 +1748,15 @@ async fn reconcile_task(
                 ))
                 .await;
             }
-            refreshed => refreshed?,
+            refreshed => {
+                refreshed?;
+            }
         }
     }
 
     let mut pull = pull;
     let mut red_ci_recovery = crate::workflow::red_ci_recovery(task).await?;
+    let mut ci_read = false;
     if let Some(recovery) = red_ci_recovery.as_ref().filter(|r| {
         r.head == head
             && r.recoverable
@@ -1132,12 +1773,10 @@ async fn reconcile_task(
             }
             ci => ci?,
         };
+        settle_recorded(project, number, &head, &ci).await?;
+        ci_read = true;
         // No reviewer saw the results of a head that needs hosted CI, so its rerun must be verified first.
-        let hosted = crate::tasks::find(task)
-            .await?
-            .objectives
-            .as_deref()
-            .is_some_and(crate::objective::needs_hosted_ci);
+        let hosted = super::needs_hosted_ci(task).await?;
         let verified = ci.settled()
             && ci.green
             && (!hosted
@@ -1176,9 +1815,8 @@ async fn reconcile_task(
             {
                 problem::settle(task, Decision::BaseRepair, None).await?;
                 problem::settle(task, Decision::Redraft, None).await?;
-                if crate::workflow::dispatch_pending(task).await? {
-                    crate::workflow::dispatch_with_host(host, task).await?;
-                }
+                // Feedback that waited meanwhile: its turn goes out, or the gate a manual task pauses at wakes it.
+                crate::workflow::dispatch_with_host(host, task).await?;
                 pull = live;
                 red_ci_recovery = None;
             }
@@ -1208,7 +1846,8 @@ async fn reconcile_task(
                     &**host,
                     target,
                     &pull.base.name,
-                    evicted_group.as_ref(),
+                    eviction.as_ref(),
+                    super::route::RefreshTrigger::Reconcile,
                 ))
                 .await?;
             }
@@ -1218,6 +1857,10 @@ async fn reconcile_task(
     } else {
         pull
     };
+    if !auto_merge_on && !pull.draft && crate::merged::can_auto_complete_ready(task).await? {
+        reviews.set_admission_refusal(task, None).await?;
+        return crate::merged::schedule_ready_if_open(task).await;
+    }
     // A confirmed conflict comes first, with or without `auto_merge`, and needs no CI read: a task under repair is
     // never admitted, and its repaired head clears what was recorded for this one. Tasks reads GitHub again only for the
     // conflict this read shows.
@@ -1226,21 +1869,29 @@ async fn reconcile_task(
         && red_ci_recovery
             .as_ref()
             .is_some_and(|r| r.head == head && r.allows_draft);
-    let redrafted = managed.is_none() && pull.draft && !red_ci_draft;
+    let bot_draft = if managed.is_none() && pull.draft && !red_ci_draft {
+        repository.bot_owned_draft(&pull).await?
+    } else {
+        false
+    };
+    let redrafted = managed.is_none() && pull.draft && !red_ci_draft && !bot_draft;
     let mergeable = pull.mergeable.filter(|_| !redrafted);
-    match reviews
+    let conflict = reviews
         .conflict_event(Arc::clone(host), task, number, mergeable)
-        .await?
+        .await;
+    // Neither a draft nor a head in a conflict round gets as far as the CI read below, whether or not it conflicts again.
+    // A managed draft either had its checks read as a candidate or hands its confirmed conflict off without CI.
+    if !ci_read
+        && managed.is_none()
+        && ((pull.draft && !bot_draft) || !matches!(conflict, Ok(ConflictCheck::None)))
     {
-        ConflictCheck::Started => {
-            refuse(&**reviews, task, conflicted(number).code).await?;
-            return Ok(true);
+        undecided_ci(repository, number, &pull.base.name, &head).await?;
+    }
+    if let check @ (ConflictCheck::Started | ConflictCheck::Repairing) = conflict? {
+        if mergeable == Some(false) {
+            crate::merge::record_conflict(task, &head).await?;
         }
-        ConflictCheck::Repairing => {
-            refuse(&**reviews, task, conflicted(number).code).await?;
-            return Ok(false);
-        }
-        _ => {}
+        return Ok(check == ConflictCheck::Started);
     }
 
     // Their choice replaces every hold and says that nothing the pull request waits for is a problem.
@@ -1256,7 +1907,43 @@ async fn reconcile_task(
         return Ok(false);
     }
 
-    let ci = if pull.draft {
+    let (pull, promoted_ci) = if bot_draft {
+        match Box::pin(promote_bot_draft(
+            host, &**reviews, repository, task, &pull, &head,
+        ))
+        .await
+        {
+            Err(unread) if unread.code == orbit::UNREAD => {
+                return Box::pin(policy_unread(
+                    host, reviews, repository, task, &pull, unread,
+                ))
+                .await;
+            }
+            Ok(BotDraft::Promoted(promoted)) => {
+                let (ready, ci) = *promoted;
+                (ready, Some(ci))
+            }
+            Ok(BotDraft::Refused) => return Ok(false),
+            Ok(BotDraft::Pending) => (pull, None),
+            Err(error) => return Err(error),
+        }
+    } else {
+        (pull, None)
+    };
+    if !auto_merge_on && !pull.draft && crate::merged::can_auto_complete_ready(task).await? {
+        reviews.set_admission_refusal(task, None).await?;
+        return crate::merged::schedule_ready_if_open(task).await;
+    }
+
+    let ci = if let Some(ci) = promoted_ci {
+        record_ci(project, number, &head, &ci).await?;
+        if let Some(failed) = ci.failure() {
+            state::record_first_ci(task, project, number, &head, FirstCi::Failed(&failed)).await?;
+        } else if ci.green {
+            state::record_first_ci(task, project, number, &head, FirstCi::Passed).await?;
+        }
+        Some(ci)
+    } else if pull.draft {
         None
     } else {
         let ci = match Ci::read(repository, &pull.base.name, head.clone()).await {
@@ -1269,8 +1956,8 @@ async fn reconcile_task(
             ci => ci?,
         };
         orbit::policy_read(&**reviews, repository, task).await?;
+        record_ci(project, number, &head, &ci).await?;
         if let Some(failed) = ci.failure() {
-            state::record_failure(project, number, &head, &failed).await?;
             state::record_first_ci(task, project, number, &head, FirstCi::Failed(&failed)).await?;
         } else if ci.green {
             state::record_first_ci(task, project, number, &head, FirstCi::Passed).await?;
@@ -1294,14 +1981,16 @@ async fn reconcile_task(
         }
         // A task waiting for shared repairs keeps that refusal through a read that settles nothing. One waiting for CI
         // infrastructure to run its checks again keeps it only while they still run or the read failed: settled red CI
-        // the task does not act on, ignored or past its rounds, is refused as admission says.
+        // the task does not act on, ignored or past its rounds, is refused as admission says. A head that never gets a
+        // check has none to wait for.
         if !acted {
-            let unsettled = matches!(red, Err(_) | Ok(Red::Not)) && !ci.green;
+            let awaited = !ci.green && !ci.no_checks();
+            let unsettled = matches!(red, Err(_) | Ok(Red::Not)) && awaited;
             let refusal = reviews.admission_refusal(task).await?;
             let keeps = match refusal.as_deref() {
                 Some(super::repairs::MAIN_RED) => {
                     red.is_err()
-                        || !ci.green
+                        || awaited
                         || recorded.evicted_for_ci(&head)
                         || super::repairs::waiting(task, repository, &pull.base.name).await?
                 }
@@ -1316,8 +2005,7 @@ async fn reconcile_task(
         }
     }
 
-    if !auto_merge(&**host, project).await? {
-        refuse(&**reviews, task, "tasks.pr_merge.auto_merge_off").await?;
+    if !auto_merge_on {
         return Ok(acted);
     }
     Ok(admit_task(host, reviews, repository, task, pull, Ok(ci)).await? || acted)
@@ -1390,6 +2078,13 @@ async fn red_ci(
         _ if ci.failure().is_some() => (Checked::Head, ci),
         _ => return Ok(Red::Not),
     };
+    let eviction = match checked {
+        Checked::Head => None,
+        Checked::Group(_) | Checked::Evicted(_) => Some(EvictionCycle {
+            cycle: recorded.queue_cycle,
+            group: group.as_ref().map(|group| group.head.clone()),
+        }),
+    };
     super::red_ci::checks(RedCi {
         task,
         number: pull.number,
@@ -1399,6 +2094,7 @@ async fn red_ci(
         repository,
         repository_id: pull.base.repo.as_ref().map(|repo| repo.id),
         checked,
+        eviction,
         ci: read,
     })
     .await
@@ -1422,7 +2118,7 @@ async fn merged(host: &dyn Host, project: i64, pull: &PullRequest) -> HostResult
             Some(default),
             Commit::parse(&pull.head.sha),
             pull.merge_commit_sha.clone(),
-            merged_at,
+            Some(merged_at),
         )
         .await?;
     Ok(())
@@ -1717,44 +2413,48 @@ async fn reconcile_standalone(
     }
     // Duplicate deliveries and the tick act on one pull request one at a time.
     let _lock = host.lock(TASKS, &format!("pr:{project}:{number}")).await?;
-    let pull = match repository.pull_any(number).await {
-        Err(refusal) if refusal.code == outside_task().code => return Ok(false),
-        pull => pull?,
+    let (pull, author, head) = {
+        let _state = host.lock(TASKS, &state_lock(project, number)).await?;
+        let pull = match repository.pull_any(number).await {
+            Err(refusal) if refusal.code == outside_task().code => return Ok(false),
+            pull => pull?,
+        };
+        if pull.merged {
+            state::remove(project, number).await?;
+            return Ok(false);
+        }
+        // A pull request closed unmerged keeps what was recorded for its head; only reopening it ends a dequeue's hold.
+        if pull.state != "open" {
+            state::closed(project, number).await?;
+            return Ok(false);
+        }
+        if pull.draft {
+            return Ok(false);
+        }
+        // Orbit's own repository says why it admits nothing, also when its Project has no default branch.
+        let orbit = orbit::protects(&**host, repository).await?;
+        if !orbit && default_branch(&**host, project).await?.as_ref() != Some(&pull.base.name) {
+            return Ok(false);
+        }
+        let author = repository.author(&pull).await?;
+        if author == Author::Other {
+            return Ok(false);
+        }
+        if orbit && let Err(refusal) = orbit::target(&**host, repository, &pull).await {
+            return standalone_refused(repository, number, refusal);
+        }
+        let head = commit(&pull.head.sha)?;
+        if let Err(refusal) = observe(repository, &pull, &head).await {
+            return standalone_refused(repository, number, refusal);
+        }
+        (pull, author, head)
     };
-    if pull.merged {
-        state::remove(project, number).await?;
-        return Ok(false);
-    }
-    // A pull request closed unmerged keeps what was recorded for its head; only reopening it ends a dequeue's hold.
-    if pull.state != "open" {
-        state::closed(project, number).await?;
-        return Ok(false);
-    }
-    if pull.draft {
-        return Ok(false);
-    }
-    // Orbit's own repository says why it admits nothing, also when its Project has no default branch.
-    let orbit = orbit::protects(&**host, repository).await?;
-    if !orbit && default_branch(&**host, project).await?.as_ref() != Some(&pull.base.name) {
-        return Ok(false);
-    }
-    let author = repository.author(&pull).await?;
-    if author == Author::Other {
-        return Ok(false);
-    }
-    if orbit && let Err(refusal) = orbit::target(&**host, repository, &pull).await {
-        return standalone_refused(repository, number, refusal);
-    }
-    let head = commit(&pull.head.sha)?;
-    state::observe(project, number, &head).await?;
     record_named(project, number, &head, named).await?;
     let ci = match Ci::read(repository, &pull.base.name, head.clone()).await {
         Err(refusal) => return standalone_refused(repository, number, refusal),
         Ok(ci) => ci,
     };
-    if let Some(failed) = ci.failure() {
-        state::record_failure(project, number, &head, &failed).await?;
-    }
+    record_ci(project, number, &head, &ci).await?;
     if let Err(refusal) = standalone_admissible(&**host, repository, &pull, author, &ci).await {
         return standalone_refused(repository, number, refusal);
     }
@@ -2127,75 +2827,95 @@ mod tests {
     }
 
     #[test]
-    fn zero_ci_draft_promotes_only_when_reviewed_without_auto_merge_or_checks() {
+    fn a_draft_without_ci_promotes_only_when_reviewed_and_nothing_needs_a_check() {
         let head = Commit::parse(HEAD).unwrap();
-        let reviewed: crate::workflow::Draft = serde_json::from_value(json!({
-            "head": HEAD,
-            "needs_evidence": false,
-            "reviewed": true,
-            "ci": null,
-            "ready": false,
-        }))
-        .unwrap();
-        let empty = Ci::from_checks(
-            "hardimpactdev/orbit-panel",
-            "main",
-            head.clone(),
-            vec![],
-            vec![],
-            &[],
-        );
+        let draft = |reviewed: bool, needs_evidence: bool| -> crate::workflow::Draft {
+            serde_json::from_value(json!({
+                "head": HEAD, "needs_evidence": needs_evidence, "reviewed": reviewed, "ci": null, "ready": false,
+            }))
+            .unwrap()
+        };
+        // Every read here claims the proof, so only the checks and the scope decide.
+        let ci = |repository: &str, runs, statuses, required: &[_]| {
+            let mut ci =
+                Ci::from_checks(repository, "main", head.clone(), runs, statuses, required);
+            assert!(!ci.nothing_reports, "the checks alone prove nothing");
+            ci.nothing_reports = true;
+            ci
+        };
+        let plain = crate::objective::review("tests", "Verify");
+        let hosted = TaskObjective {
+            requires_hosted_ci: true,
+            ..plain.clone()
+        };
+        let (none, needed) = ([plain.clone()], [plain, hosted]);
+        let empty = ci("acme/panel", vec![], vec![], &[]);
         assert!(draft_no_checks_ready(
-            &reviewed,
+            &draft(true, false),
             &empty,
-            MergePolicy::Manual
+            Some(&none)
         ));
-        // Auto-merge repositories, Orbit's aggregate-gated repo, required checks, unreviewed drafts,
-        // and objectives requiring hosted CI never bypass CI settlement.
-        assert!(!draft_no_checks_ready(&reviewed, &empty, MergePolicy::Auto));
-        let orbit_empty = Ci::from_checks(
-            "hardimpactdev/orbit",
-            "main",
-            head.clone(),
-            vec![],
-            vec![],
-            &[],
-        );
+        // The task's objectives decide, also once the draft's own flag was spent.
         assert!(!draft_no_checks_ready(
-            &reviewed,
-            &orbit_empty,
-            MergePolicy::Manual
-        ));
-        let mut needs_ci = reviewed.clone();
-        needs_ci.needs_evidence = true;
-        assert!(!draft_no_checks_ready(
-            &needs_ci,
+            &draft(true, false),
             &empty,
-            MergePolicy::Manual
+            Some(&needed)
         ));
-        let mut unreviewed = reviewed.clone();
-        unreviewed.reviewed = false;
         assert!(!draft_no_checks_ready(
-            &unreviewed,
+            &draft(true, true),
             &empty,
-            MergePolicy::Manual
+            Some(&none)
         ));
-        let run: orbit_github_repository::CheckRun = serde_json::from_value(json!({
-            "id": 1, "name": "ci", "status": "in_progress", "conclusion": null, "head_sha": HEAD
-        }))
-        .unwrap();
-        let pending = Ci::from_checks(
-            "hardimpactdev/orbit-panel",
-            "main",
-            head,
-            vec![run],
-            vec![],
-            &[],
-        );
         assert!(!draft_no_checks_ready(
-            &reviewed,
-            &pending,
-            MergePolicy::Manual
+            &draft(false, false),
+            &empty,
+            Some(&none)
         ));
+
+        let mut unproven = ci("acme/panel", vec![], vec![], &[]);
+        unproven.nothing_reports = false;
+        let run = |status: &str, conclusion: Option<&str>| -> orbit_github_repository::CheckRun {
+            serde_json::from_value(json!({
+                "id": 1, "name": "ci", "status": status, "conclusion": conclusion, "head_sha": HEAD
+            }))
+            .unwrap()
+        };
+        let status = |state: &str| -> orbit_github_repository::CommitStatus {
+            serde_json::from_value(json!({"context": "ci", "state": state, "target_url": null}))
+                .unwrap()
+        };
+        let required: orbit_github_repository::RequiredCheck =
+            serde_json::from_value(json!({"context": "ci", "app_id": null})).unwrap();
+        for (name, ci) in [
+            ("unproven", unproven),
+            ("orbit", ci("hardimpactdev/orbit", vec![], vec![], &[])),
+            ("required", ci("acme/panel", vec![], vec![], &[required])),
+            (
+                "pending run",
+                ci("acme/panel", vec![run("in_progress", None)], vec![], &[]),
+            ),
+            (
+                "failed run",
+                ci(
+                    "acme/panel",
+                    vec![run("completed", Some("failure"))],
+                    vec![],
+                    &[],
+                ),
+            ),
+            (
+                "pending status",
+                ci("acme/panel", vec![], vec![status("pending")], &[]),
+            ),
+            (
+                "failed status",
+                ci("acme/panel", vec![], vec![status("failure")], &[]),
+            ),
+        ] {
+            assert!(
+                !draft_no_checks_ready(&draft(true, false), &ci, Some(&none)),
+                "{name}"
+            );
+        }
     }
 }

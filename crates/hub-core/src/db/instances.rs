@@ -14,6 +14,9 @@ use serde_json::{Map, Value};
 
 /// The name of a Project's default Instance, its seed.
 pub const DEFAULT: &str = "default";
+/// An opt-in native build of a web project's default. It has its own Linux container
+/// and seed, but follows the primary's deployment decision.
+pub const ARM_DEFAULT: &str = "default-aarch64";
 
 /// What an Instance is for: a development container (`development`, the default), or a production Instance served by
 /// release containers.
@@ -141,6 +144,14 @@ impl Instance {
         }
     }
 
+    pub fn is_arm_default(&self) -> bool {
+        self.name == ARM_DEFAULT && !self.is_production() && self.source_instance_id.is_none()
+    }
+
+    pub fn has_own_seed(&self) -> bool {
+        self.is_default() || self.is_arm_default()
+    }
+
     pub fn is_default(&self) -> bool {
         self.name == DEFAULT && !self.is_production()
     }
@@ -160,6 +171,19 @@ impl Instance {
     }
 }
 
+/// Whether Instance `$id` of a query is restricted for an owner whose Instance is a task Instance
+/// ([`RestrictedGuestOwner::is_task`]).
+macro_rules! task_guest {
+    ($id:literal) => {
+        concat!(
+            "EXISTS (
+             SELECT 1 FROM instance_restricted_guests AS r
+             WHERE r.owner IN ('task', 'schedule_run') AND r.instance_id = ",
+            $id,
+            ")"
+        )
+    };
+}
 macro_rules! never_sleep {
     () => {
         "COALESCE(never_sleep, EXISTS (
@@ -378,9 +402,9 @@ pub(crate) async fn metrics_web_instances(node: &str) -> Result<Vec<i64>> {
 }
 
 /// Reads the current idle sleep policy for an active Instance on its own node.
-/// Restricted task Instances (`instance_restricted_guests`) are never eligible for HTTP-idle
-/// sleep: task execution runs over Conn RPC without generating Caddy HTTP traffic, and task
-/// parking is managed exclusively by the tasks extension.
+/// The restricted Instance of a task or a schedule run is never eligible for HTTP-idle sleep: its work runs over Conn
+/// RPC without generating Caddy HTTP traffic, and task parking is managed exclusively by the tasks extension. One that a
+/// caller created sleeps as any feature Instance.
 pub async fn allows_idle_sleep(id: i64, node: &str) -> Result<bool> {
     Ok(sql(concat!(
         "SELECT NOT ",
@@ -389,10 +413,8 @@ pub async fn allows_idle_sleep(id: i64, node: &str) -> Result<bool> {
          WHERE id = ?1
            AND node = (SELECT id FROM nodes WHERE name = ?2)
            AND status = 'active'
-           AND NOT EXISTS (
-               SELECT 1 FROM instance_restricted_guests AS r
-               WHERE r.instance_id = instances.id
-           )"
+           AND NOT ",
+        task_guest!("instances.id")
     ))?
     .bind(id)
     .bind(node)
@@ -427,7 +449,7 @@ pub async fn default_auto_sleep_policy(
            AND node = (SELECT id FROM nodes WHERE name = ?2)
            AND status = 'active'
            AND kind = 'development'
-           AND name = 'default'
+           AND (name = 'default' OR (name = 'default-aarch64' AND source_instance_id IS NULL))
            AND NOT EXISTS (SELECT 1 FROM instance_vm_templates WHERE instance_id = instances.id)"
     ))?
     .bind(id)
@@ -648,6 +670,22 @@ pub async fn default_branch(project: &super::projects::Project) -> Result<Option
     Ok(by_name(project.id, DEFAULT).await?.and_then(|i| i.branch))
 }
 
+/// Native development builds that may have missed a deployment during a restart or outage.
+pub async fn arm_builds(node: Option<&str>) -> Result<Vec<i64>> {
+    sql(
+        "SELECT id FROM instances WHERE name = ?1 AND status = 'active'
+         AND kind = 'development' AND source_instance_id IS NULL
+         AND (?2 IS NULL OR node = (SELECT id FROM nodes WHERE name = ?2))",
+    )?
+    .bind(ARM_DEFAULT)
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(|row| row.try_get(0))
+    .collect()
+}
+
 pub async fn by_name(project_id: i64, name: &str) -> Result<Option<Instance>> {
     match sql(concat!(
         "SELECT ",
@@ -684,15 +722,61 @@ pub async fn list(f: &Filter<'_>, limit: usize) -> Result<Vec<Instance>> {
     Ok(out)
 }
 
-/// Disables guest credentials as part of the Instance's admission transaction.
-pub async fn restrict_guest(id: i64) -> Result<()> {
-    sql("INSERT INTO instance_restricted_guests (instance_id) VALUES (?1)")?
+/// Who a restricted Instance is for. It never changes, and the guest credential restrictions are the same for all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestrictedGuestOwner {
+    /// A task: the copy or macOS VM that the tasks extension cloned.
+    Task,
+    /// The run of a `workflow` Project schedule.
+    ScheduleRun,
+    /// The caller of `instance:create`, who named it: a feature Instance without guest credentials.
+    Caller,
+}
+
+impl RestrictedGuestOwner {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::ScheduleRun => "schedule_run",
+            Self::Caller => "caller",
+        }
+    }
+
+    /// Whether its Instance is a task Instance: on Linux it takes `task_slots`. [`task_guest!`] says the same in SQL.
+    pub fn is_task(self) -> bool {
+        match self {
+            Self::Task | Self::ScheduleRun => true,
+            Self::Caller => false,
+        }
+    }
+}
+
+/// Disables guest credentials as part of the Instance's admission transaction, for `owner`.
+pub async fn restrict_guest(id: i64, owner: RestrictedGuestOwner) -> Result<()> {
+    sql("INSERT INTO instance_restricted_guests (instance_id, owner) VALUES (?1, ?2)")?
         .bind(id)
+        .bind(owner.as_str())
         .statement()
         .await?;
     Ok(())
 }
 
+/// Who restricted Instance `id` is for; none for an unrestricted one.
+pub async fn guest_owner(id: i64) -> Result<Option<RestrictedGuestOwner>> {
+    sql("SELECT owner FROM instance_restricted_guests WHERE instance_id = ?1")?
+        .bind(id)
+        .scalar::<String>()
+        .await?
+        .map(|owner| match owner.as_str() {
+            "task" => Ok(RestrictedGuestOwner::Task),
+            "schedule_run" => Ok(RestrictedGuestOwner::ScheduleRun),
+            "caller" => Ok(RestrictedGuestOwner::Caller),
+            _ => Err(laravel::Error::msg("unknown restricted guest owner")),
+        })
+        .transpose()
+}
+
+/// Whether Instance `id` has guest credential restrictions, whoever it is for.
 pub async fn restricted_guest(id: i64) -> Result<bool> {
     Ok(
         sql("SELECT 1 FROM instance_restricted_guests WHERE instance_id = ?1")?
@@ -786,12 +870,13 @@ pub async fn task_vm_counts() -> Result<HashMap<String, usize>> {
 }
 
 /// The `instances AS i` identity filter for a Linux task Instance eligible to hold a `task_slots`
-/// slot. The restricted marker (`instance_restricted_guests`) is what makes it a task Instance:
-/// core writes it in the create transaction only for the tasks extension's restricted clone, so a
-/// feature Instance never matches. Binds `?2` production kind and `?3` default name.
+/// slot. The owner of its restriction ([`task_guest!`]) is what makes it a task Instance: core
+/// writes it in the create transaction, so a feature Instance never matches, also not a restricted
+/// one that a caller created. Binds `?2` production kind and `?3` default name.
 macro_rules! linux_task_copy_identity {
     () => {
-        "i.kind != ?2
+        concat!(
+            "i.kind != ?2
          AND i.name != ?3
          AND NOT EXISTS (
              SELECT 1 FROM instance_nested AS n
@@ -805,10 +890,9 @@ macro_rules! linux_task_copy_identity {
              SELECT 1 FROM instance_vm_templates AS v
              WHERE v.instance_id = i.id
          )
-         AND EXISTS (
-             SELECT 1 FROM instance_restricted_guests AS r
-             WHERE r.instance_id = i.id
-         )"
+         AND ",
+            task_guest!("i.id")
+        )
     };
 }
 
@@ -837,7 +921,7 @@ async fn is_counted_linux_task_copy(id: i64) -> Result<bool> {
 
 /// Whether Instance `id` is a sleeping Linux task Instance, whose open wake holds one of its node's `task_slots`
 /// ([`waking_linux_task_slots`]). A feature Instance's wake holds none.
-pub(super) async fn is_sleeping_linux_task_copy(id: i64) -> Result<bool> {
+pub(crate) async fn is_sleeping_linux_task_copy(id: i64) -> Result<bool> {
     is_linux_task_copy(id, power::ASLEEP).await
 }
 
@@ -1095,10 +1179,11 @@ pub async fn set_environment(
 
 pub async fn set_power(id: i64, next_power: &str, now: DateTime<Utc>) -> Result<()> {
     crate::db::transaction(async |_| {
-        let freed_linux_slot = if next_power != power::AWAKE {
-            is_counted_linux_task_copy(id).await?
+        // A task copy that someone else woke needs no wake of its own any more: a deferred one is looked at again.
+        let changed_linux_slots = if next_power == power::AWAKE {
+            is_sleeping_linux_task_copy(id).await?
         } else {
-            false
+            is_counted_linux_task_copy(id).await?
         };
         sql("UPDATE instances SET power = ?2, updated_at = ?3 WHERE id = ?1")?
             .bind(id)
@@ -1106,7 +1191,7 @@ pub async fn set_power(id: i64, next_power: &str, now: DateTime<Utc>) -> Result<
             .bind(ts(now))
             .update()
             .await?;
-        if freed_linux_slot {
+        if changed_linux_slots {
             crate::extensions::linux_task_capacity_changed().await?;
         }
         realtime::updated(Record::Instance(id)).await
@@ -1313,9 +1398,9 @@ pub async fn delete(id: i64) -> Result<()> {
 }
 
 /// The `task_slots` the awake Linux task Instances on `node` take across all Projects, each by its Project's
-/// [weight](super::nested_fleets::slot_weight): the restricted copies the tasks extension clones (marked in `instance_restricted_guests` in their create transaction), in
+/// [weight](super::nested_fleets::slot_weight): the restricted copies of tasks and schedule runs ([`RestrictedGuestOwner::is_task`]), in
 /// `creating`, `active`, or `destroying` until deletion commits or the status turns uncounted such as
-/// `failed`. Feature Instances, defaults, staged and previous defaults, production Instances, macOS
+/// `failed`. Feature Instances, also the restricted ones that a caller created, defaults, staged and previous defaults, production Instances, macOS
 /// VMs and sleeping task Instances never count.
 pub async fn awake_linux_task_slots(node: &str) -> Result<usize> {
     let slots: i64 = sql(concat!(
@@ -1364,6 +1449,69 @@ pub async fn awake_linux_task_slots_by_node() -> Result<std::collections::HashMa
     Ok(by_node)
 }
 
+/// Node views report awake usage only. Linux task instances take their Project's weight.
+/// A macOS task instance occupies one VM regardless of the Project's Linux configuration.
+macro_rules! awake_task_usage {
+    () => {
+        concat!(
+            "SELECT i.node, ",
+            task_slot_weight!(),
+            " AS slots FROM instances AS i WHERE ",
+            counted_linux_task_copy!(),
+            " UNION ALL
+             SELECT i.node, 1 FROM instances AS i
+             WHERE i.kind != ?2 AND i.name != ?3 AND i.status IN (?4, ?5, ?6) AND i.power = ?7
+             AND EXISTS (SELECT 1 FROM instance_vm_templates AS v WHERE v.instance_id = i.id)
+             AND ",
+            task_guest!("i.id")
+        )
+    };
+}
+
+/// Slots used by awake task instances on one node, excluding reservations.
+pub async fn awake_task_slots(node: &str) -> Result<usize> {
+    let slots: i64 = sql(concat!(
+        "SELECT COALESCE(SUM(slots), 0) FROM (",
+        awake_task_usage!(),
+        ") WHERE node = (SELECT id FROM nodes WHERE name = ?1)"
+    ))?
+    .bind(node)
+    .bind(kind::PRODUCTION)
+    .bind(DEFAULT)
+    .bind(status::CREATING)
+    .bind(status::ACTIVE)
+    .bind(status::DESTROYING)
+    .bind(power::AWAKE)
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    Ok(usize::try_from(slots).unwrap_or(0))
+}
+
+/// [`awake_task_slots`] for all nodes with at least one awake task instance.
+pub async fn awake_task_slots_by_node() -> Result<HashMap<String, usize>> {
+    sql(concat!(
+        "SELECT n.name, SUM(u.slots) FROM (",
+        awake_task_usage!(),
+        ") AS u JOIN nodes AS n ON n.id = u.node WHERE ?1 = 1 GROUP BY u.node"
+    ))?
+    .bind(1_i64)
+    .bind(kind::PRODUCTION)
+    .bind(DEFAULT)
+    .bind(status::CREATING)
+    .bind(status::ACTIVE)
+    .bind(status::DESTROYING)
+    .bind(power::AWAKE)
+    .select()
+    .await?
+    .iter()
+    .map(|row| {
+        let slots: i64 = row.try_get(1)?;
+        Ok((row.try_get(0)?, usize::try_from(slots).unwrap_or(0)))
+    })
+    .collect()
+}
+
 /// The `task_slots` on `node` that running `instance.transfer` Operations hold for the restricted Linux task Instances
 /// they move there, until their records cut over to `node`, so concurrent transfers or creates into the same
 /// destination cannot race past `task_slots`.
@@ -1380,24 +1528,8 @@ pub async fn incoming_linux_task_slots(node: &str) -> Result<usize> {
                  AND json_extract(o.params, '$.destination') = (SELECT id FROM nodes WHERE name = ?1)
            )
            AND i.node IS NOT (SELECT id FROM nodes WHERE name = ?1)
-           AND i.kind != ?2
-           AND i.name != ?3
-           AND NOT EXISTS (
-               SELECT 1 FROM instance_nested AS n
-               WHERE n.instance_id = i.id AND n.candidate = 1
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM project_previous_defaults AS pd
-               WHERE pd.instance_id = i.id
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM instance_vm_templates AS v
-               WHERE v.instance_id = i.id
-           )
-           AND EXISTS (
-               SELECT 1 FROM instance_restricted_guests AS r
-               WHERE r.instance_id = i.id
-           )"
+           AND ",
+        linux_task_copy_identity!()
     ))?
     .bind(node)
     .bind(kind::PRODUCTION)
@@ -1552,36 +1684,19 @@ pub async fn waking_linux_task_slots(
     Ok(usize::try_from(slots).unwrap_or(0))
 }
 
-/// Whether Instance `instance_id` is a restricted Linux task copy still residing off
+/// Whether Instance `instance_id` is a Linux task Instance still residing off
 /// `destination` (so an ended pre-cutover `instance.transfer` targeting `destination` just
 /// released its reserved slot there).
 pub(crate) async fn holds_incoming_task_slot(instance_id: i64, destination: &str) -> Result<bool> {
-    Ok(sql("SELECT 1
-         FROM instances AS i
-         WHERE i.id = ?1
-           AND i.node IS NOT (SELECT id FROM nodes WHERE name = ?2)
-           AND i.kind != ?3
-           AND i.name != ?4
-           AND NOT EXISTS (
-               SELECT 1 FROM instance_nested AS n
-               WHERE n.instance_id = i.id AND n.candidate = 1
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM project_previous_defaults AS pd
-               WHERE pd.instance_id = i.id
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM instance_vm_templates AS v
-               WHERE v.instance_id = i.id
-           )
-           AND EXISTS (
-               SELECT 1 FROM instance_restricted_guests AS r
-               WHERE r.instance_id = i.id
-           )")?
+    Ok(sql(concat!(
+        "SELECT 1 FROM instances AS i
+         WHERE i.id = ?1 AND i.node IS NOT (SELECT id FROM nodes WHERE name = ?4) AND ",
+        linux_task_copy_identity!()
+    ))?
     .bind(instance_id)
-    .bind(destination)
     .bind(kind::PRODUCTION)
     .bind(DEFAULT)
+    .bind(destination)
     .select_one()
     .await?
     .is_some())
@@ -1901,12 +2016,16 @@ mod unit_tests {
         let creating_task = insert(&new(p1, "task-1-creating", Some(def.id)), now)
             .await
             .unwrap();
-        restrict_guest(creating_task.id).await.unwrap();
+        restrict_guest(creating_task.id, RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         // Counted (#2): active task Instance in project 2.
         let active_task = insert(&new(p2, "task-2-abc", Some(def.id)), now)
             .await
             .unwrap();
-        restrict_guest(active_task.id).await.unwrap();
+        restrict_guest(active_task.id, RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         set_status(active_task.id, status::ACTIVE, now)
             .await
             .unwrap();
@@ -1914,7 +2033,9 @@ mod unit_tests {
         let nested_task = insert(&new(p1, "task-3-nested", Some(def.id)), now)
             .await
             .unwrap();
-        restrict_guest(nested_task.id).await.unwrap();
+        restrict_guest(nested_task.id, RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         db::nested_fleets::mark(nested_task.id, false)
             .await
             .unwrap();
@@ -1926,7 +2047,9 @@ mod unit_tests {
         let asleep = insert(&new(p1, "task-4-asleep", Some(def.id)), now)
             .await
             .unwrap();
-        restrict_guest(asleep.id).await.unwrap();
+        restrict_guest(asleep.id, RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         set_status(asleep.id, status::ACTIVE, now).await.unwrap();
         set_power(asleep.id, power::ASLEEP, now).await.unwrap();
 
@@ -1934,14 +2057,18 @@ mod unit_tests {
         let failed = insert(&new(p1, "task-5-failed", Some(def.id)), now)
             .await
             .unwrap();
-        restrict_guest(failed.id).await.unwrap();
+        restrict_guest(failed.id, RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         set_status(failed.id, status::FAILED, now).await.unwrap();
 
         // Counted on n2 only: an active task Instance and a feature Instance there.
         let mut on_n2 = new(p1, "task-6-n2", Some(def.id));
         on_n2.node = "n2".into();
         let other = insert(&on_n2, now).await.unwrap();
-        restrict_guest(other.id).await.unwrap();
+        restrict_guest(other.id, RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         set_status(other.id, status::ACTIVE, now).await.unwrap();
         let mut feat_n2 = new(p1, "feat-n2", Some(def.id));
         feat_n2.node = "n2".into();
@@ -2011,7 +2138,54 @@ mod unit_tests {
         assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 1);
     }
 
-    /// Every count weighs a task Instance by its Project: two slots with a `nested_fleet`, one without. A wake counts
+    #[laravel::test(app = crate::testing::testing)]
+    async fn awake_task_slots_count_each_mac_task_vm_once() {
+        let now = Utc::now();
+        db::access::insert_operator_node("n1", "10.44.0.5", "macos", now)
+            .await
+            .unwrap();
+        let project = project("fleet").await;
+        let fleet = serde_json::from_value(
+            serde_json::json!({"api": "http://10.0.0.1:8080", "nodes": ["n"]}),
+        )
+        .unwrap();
+        db::nested_fleets::set(project, Some(&fleet)).await.unwrap();
+        let ids = restricted_copies(project, now).await;
+        for &id in &ids {
+            set_vm_template(id, "template").await.unwrap();
+        }
+        let feature = insert(&new(project, "feature", None), now).await.unwrap();
+        set_vm_template(feature.id, "template").await.unwrap();
+        for name in [DEFAULT, "production"] {
+            let vm = insert(&new(project, name, None), now).await.unwrap();
+            if name == "production" {
+                set_production(vm.id, feature.id, "main", &"a".repeat(40), now)
+                    .await
+                    .unwrap();
+            }
+            restrict_guest(vm.id, RestrictedGuestOwner::Task)
+                .await
+                .unwrap();
+            set_vm_template(vm.id, "template").await.unwrap();
+        }
+        let used = async |expected: usize| {
+            assert_eq!(awake_task_slots("n1").await.unwrap(), expected);
+            let all = awake_task_slots_by_node().await.unwrap();
+            assert_eq!(all.get("n1").copied(), (expected > 0).then_some(expected));
+            assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 0);
+            assert!(awake_linux_task_slots_by_node().await.unwrap().is_empty());
+        };
+        for status in [status::CREATING, status::ACTIVE, status::DESTROYING] {
+            set_status(ids[0], status, now).await.unwrap();
+            used(2).await;
+        }
+        set_power(ids[1], power::ASLEEP, now).await.unwrap();
+        used(1).await;
+        set_status(ids[0], status::FAILED, now).await.unwrap();
+        used(0).await;
+    }
+
+    /// Every Linux count weighs a task instance by its Project: two slots with a `nested_fleet`, one without. A wake counts
     /// once, claimed, recorded or both, and stops counting as a wake once its Instance is awake.
     #[laravel::test(app = crate::testing::testing)]
     async fn every_slot_count_weighs_a_nested_fleet_project_twice() {
@@ -2031,11 +2205,18 @@ mod unit_tests {
         let mut ids = Vec::new();
         for (project, name) in [(plain, "task-1"), (orbit, "task-2")] {
             let copy = insert(&new(project, name, None), now).await.unwrap();
-            restrict_guest(copy.id).await.unwrap();
+            restrict_guest(copy.id, RestrictedGuestOwner::Task)
+                .await
+                .unwrap();
             set_status(copy.id, status::ACTIVE, now).await.unwrap();
             ids.push(copy.id);
         }
         let nested = ids[1];
+        assert_eq!(awake_task_slots("n1").await.unwrap(), 3);
+        assert_eq!(
+            awake_task_slots_by_node().await.unwrap(),
+            HashMap::from([("n1".to_owned(), 3)])
+        );
         assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 3);
         assert_eq!(
             awake_linux_task_slots_by_node().await.unwrap(),
@@ -2133,7 +2314,9 @@ mod unit_tests {
         let task = insert(&new(pid, "task-1-work", Some(def.id)), now)
             .await
             .unwrap();
-        restrict_guest(task.id).await.unwrap();
+        restrict_guest(task.id, RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         set_status(task.id, status::ACTIVE, now).await.unwrap();
 
         assert!(allows_idle_sleep(feature.id, "n1").await.unwrap());
@@ -2174,6 +2357,282 @@ mod unit_tests {
             .await
             .eligible
         );
+    }
+
+    const OWNERS: [RestrictedGuestOwner; 3] = [
+        RestrictedGuestOwner::Task,
+        RestrictedGuestOwner::ScheduleRun,
+        RestrictedGuestOwner::Caller,
+    ];
+
+    /// An active restricted copy of `project` on `n1` for each owner, in the order of [`OWNERS`].
+    async fn restricted_copies(project: i64, now: DateTime<Utc>) -> Vec<i64> {
+        let mut ids = Vec::new();
+        for owner in OWNERS {
+            let name = format!("copy-{}", owner.as_str().replace('_', "-"));
+            let copy = insert(&new(project, &name, None), now).await.unwrap();
+            restrict_guest(copy.id, owner).await.unwrap();
+            set_status(copy.id, status::ACTIVE, now).await.unwrap();
+            assert_eq!(guest_owner(copy.id).await.unwrap(), Some(owner));
+            ids.push(copy.id);
+        }
+        ids
+    }
+
+    fn running(kind: &str, input: Value, now: DateTime<Utc>) -> db::Operation {
+        db::Operation {
+            id: uuid::Uuid::new_v4(),
+            node: "n1".into(),
+            kind: kind.into(),
+            input,
+            status: db::Status::Running,
+            result: None,
+            error: None,
+            error_code: None,
+            created_at: now,
+            finished_at: None,
+        }
+    }
+
+    /// The upgrade tells the restricted Instances from before apart by what made them, never by a loose name prefix.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn the_owner_migration_names_who_each_restricted_instance_is_for() {
+        let now = Utc::now();
+        db::insert_node("n1", "10.44.0.5", &[], now).await.unwrap();
+        let shop = project("shop").await;
+        let blog = project("blog").await;
+        let exec = async |statement: &'static str| {
+            sql(statement).unwrap().statement().await.unwrap();
+        };
+        exec("ALTER TABLE instance_restricted_guests DROP COLUMN owner").await;
+        exec("DELETE FROM migrations WHERE migration = '2026_12_30_140000_restricted_guest_owner'")
+            .await;
+
+        let hex = "0123456789abcdef0123456789abcdef";
+        let run = uuid::Uuid::new_v4();
+        let cases = [
+            // A run names its Instance by id, whatever the name.
+            (shop, "bound".to_owned(), "schedule_run"),
+            // A claimed run reserved the name and has no id yet, in this Project only.
+            (shop, "claimed".into(), "schedule_run"),
+            (blog, "claimed".into(), "caller"),
+            // A bound run no longer speaks for the name.
+            (shop, "renamed".into(), "caller"),
+            (shop, format!("sched-{run}-0123abcd"), "schedule_run"),
+            (shop, format!("task-7-{hex}"), "task"),
+            (shop, format!("task-1234567-{hex}"), "task"),
+            // A caller's names may collide with the prefixes.
+            (shop, "task-demo".into(), "caller"),
+            (shop, "run-demo".into(), "caller"),
+            (shop, "probe".into(), "caller"),
+            (shop, "task-7".into(), "caller"),
+            (shop, format!("task-{hex}"), "caller"),
+            (shop, format!("task--{hex}"), "caller"),
+            (shop, format!("task-x7-{hex}"), "caller"),
+            (shop, format!("task-7-8-{hex}"), "caller"),
+            (shop, format!("task-7-{}", &hex[1..]), "caller"),
+            (shop, format!("task-7-0{hex}"), "caller"),
+            (shop, format!("task-7-{}g", &hex[1..]), "caller"),
+            (shop, format!("my-task-7-{hex}"), "caller"),
+        ];
+        let mut ids = Vec::new();
+        for (project, name, _) in &cases {
+            let id = insert(&new(*project, name, None), now).await.unwrap().id;
+            sql("INSERT INTO instance_restricted_guests (instance_id) VALUES (?1)")
+                .unwrap()
+                .bind(id)
+                .statement()
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let unrestricted = insert(&new(blog, "sched-plain", None), now).await.unwrap();
+        sql("INSERT INTO project_schedules (id, project_id, name, environments, spec, target_kind, created_at, updated_at)
+             VALUES ('nightly', ?1, 'nightly', '[]', 'synthetic', 'workflow', 't', 't')")
+        .unwrap()
+        .bind(shop)
+        .statement()
+        .await
+        .unwrap();
+        for (id, instance, name) in [
+            ("bound", Some(ids[0]), "sched-other"),
+            ("claimed", None, "claimed"),
+            ("renamed", Some(9999), "renamed"),
+        ] {
+            sql("INSERT INTO project_schedule_runs
+                     (id, project_schedule_id, trigger, status, created_at, lifecycle_phase, instance_id, instance_name)
+                 VALUES (?1, 'nightly', 'manual', 'running', 't', 'running', ?2, ?3)")
+            .unwrap()
+            .bind(id)
+            .bind(instance)
+            .bind(name)
+            .statement()
+            .await
+            .unwrap();
+        }
+
+        crate::app::migrate().await.unwrap();
+
+        for ((project, name, expected), id) in cases.iter().zip(&ids) {
+            let owner = guest_owner(*id).await.unwrap().unwrap();
+            assert_eq!(owner.as_str(), *expected, "{name} of Project {project}");
+        }
+        assert_eq!(guest_owner(unrestricted.id).await.unwrap(), None);
+
+        // The previous release names no owner after a rollback, and counts every restricted Instance as a task's.
+        let restrict = async |values: &str| {
+            sql("DELETE FROM instance_restricted_guests WHERE instance_id = ?1")
+                .unwrap()
+                .bind(ids[0])
+                .delete()
+                .await
+                .unwrap();
+            let statement = format!("INSERT INTO instance_restricted_guests {values}");
+            laravel::db::default_connection()
+                .unwrap()
+                .query(laravel::db::AssertSqlSafe(statement))
+                .bind(ids[0])
+                .statement()
+                .await
+        };
+        restrict("(instance_id) VALUES (?1)").await.unwrap();
+        let owner = guest_owner(ids[0]).await.unwrap();
+        assert_eq!(owner, Some(RestrictedGuestOwner::Task));
+        let unknown = restrict("(instance_id, owner) VALUES (?1, 'run')").await;
+        assert!(unknown.is_err(), "an owner nobody knows is no owner");
+    }
+
+    /// The restricted Instance of a task or a schedule run takes a slot wherever a slot counts, and gives it back with a
+    /// signal. One that a caller created never does either.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn only_task_and_schedule_run_copies_take_task_slots() {
+        use crate::extensions::count_linux_task_capacity_signals as count;
+
+        let now = Utc::now();
+        db::insert_node("n1", "10.44.0.5", &[], now).await.unwrap();
+        db::insert_node("n2", "10.44.0.6", &[], now).await.unwrap();
+        let ids = restricted_copies(project("alpha").await, now).await;
+        assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 2);
+        assert_eq!(
+            awake_linux_task_slots_by_node().await.unwrap(),
+            HashMap::from([("n1".to_owned(), 2)])
+        );
+        assert_eq!(reserved_linux_task_slots("n1").await.unwrap(), 2);
+        assert_eq!(taken_linux_task_slots("n1", &[], None).await.unwrap(), 2);
+
+        for (owner, id) in OWNERS.into_iter().zip(ids) {
+            let slots = usize::from(owner != RestrictedGuestOwner::Caller);
+            assert!(restricted_guest(id).await.unwrap(), "{owner:?}");
+            assert_eq!(
+                is_counted_linux_task_copy(id).await.unwrap(),
+                slots == 1,
+                "{owner:?}"
+            );
+            let end = async |mut op: db::Operation| {
+                op.status = db::Status::Failed;
+                op.finished_at = Some(now);
+                let (ended, signals) = count(db::finish_operation(&op)).await;
+                ended.unwrap();
+                signals
+            };
+
+            // A transfer on its way to n2, then its failure before the cutover.
+            let transfer = running(
+                crate::operations::kinds::INSTANCE_TRANSFER,
+                serde_json::json!({"instance_id": id, "source": "n1", "destination": "n2"}),
+                now,
+            );
+            db::insert_operation(&transfer).await.unwrap();
+            let incoming = [
+                incoming_linux_task_slots("n2").await.unwrap(),
+                reserved_linux_task_slots("n2").await.unwrap(),
+                taken_linux_task_slots("n2", &[], None).await.unwrap(),
+                usize::from(holds_incoming_task_slot(id, "n2").await.unwrap()),
+            ];
+            assert_eq!(incoming, [slots; 4], "{owner:?}");
+            assert_eq!(end(transfer).await, slots, "{owner:?}: failed transfer");
+
+            // Asleep, then with a wake on its way that fails.
+            let (slept, signals) = count(set_power(id, power::ASLEEP, now)).await;
+            slept.unwrap();
+            assert_eq!(signals, slots, "{owner:?}: sleep");
+            let taken = taken_linux_task_slots("n1", &[], None).await.unwrap();
+            let wake = running(
+                crate::operations::kinds::INSTANCE_WAKE,
+                serde_json::json!({"instance_id": id}),
+                now,
+            );
+            db::insert_operation(&wake).await.unwrap();
+            let waking = waking_linux_task_slots("n1", &[id], None).await.unwrap();
+            assert_eq!(waking, slots, "{owner:?}");
+            let with_wake = taken_linux_task_slots("n1", &[id], None).await.unwrap();
+            assert_eq!(with_wake, taken + slots, "{owner:?}");
+            assert_eq!(end(wake).await, slots, "{owner:?}: failed wake");
+
+            // Awake again, it fails, recovers, moves and goes.
+            set_power(id, power::AWAKE, now).await.unwrap();
+            let (failed, signals) = count(set_status(id, status::FAILED, now)).await;
+            failed.unwrap();
+            assert_eq!(signals, slots, "{owner:?}: failure");
+            set_status(id, status::ACTIVE, now).await.unwrap();
+            let (moved, signals) = count(move_to(id, "n2", "c", "10.253.1.2", now)).await;
+            moved.unwrap();
+            assert_eq!(signals, slots, "{owner:?}: move");
+            let (deleted, signals) = count(delete(id)).await;
+            deleted.unwrap();
+            assert_eq!(signals, slots, "{owner:?}: delete");
+        }
+    }
+
+    /// The restricted Instance that a caller created sleeps when idle as any feature Instance, unless it is told not to.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn only_a_callers_restricted_copy_sleeps_when_idle() {
+        let now = Utc::now();
+        db::insert_node("n1", "10.44.0.5", &[], now).await.unwrap();
+        let ids = restricted_copies(project("alpha").await, now).await;
+        for (owner, id) in OWNERS.into_iter().zip(ids) {
+            for (never_sleep, sleeps) in [(None, true), (Some(true), false), (Some(false), true)] {
+                set_never_sleep(id, never_sleep, now).await.unwrap();
+                let expected = sleeps && owner == RestrictedGuestOwner::Caller;
+                let request = orbit_proto::IdleSleepRequest {
+                    idle_instance_id: id.unsigned_abs(),
+                };
+                assert_eq!(
+                    allows_idle_sleep(id, "n1").await.unwrap(),
+                    expected,
+                    "{owner:?} {never_sleep:?}"
+                );
+                assert_eq!(
+                    crate::power_notices::idle_eligibility("n1", request)
+                        .await
+                        .eligible,
+                    expected,
+                    "{owner:?} {never_sleep:?}"
+                );
+            }
+        }
+    }
+
+    /// No restricted Instance gets a GitHub App token, whoever it is for. An unrestricted one beside it does.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn no_owner_of_a_restricted_instance_gets_its_repository() {
+        let now = Utc::now();
+        db::insert_node("n1", "10.44.0.5", &[], now).await.unwrap();
+        let project = project("alpha").await;
+        let ids = restricted_copies(project, now).await;
+        let control = insert(&new(project, "control", None), now).await.unwrap();
+        set_status(control.id, status::ACTIVE, now).await.unwrap();
+        assert_eq!(
+            db::github::instance_repository("n1", control.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("github.com/a/alpha")
+        );
+        for (owner, id) in OWNERS.into_iter().zip(ids) {
+            let repository = db::github::instance_repository("n1", id).await.unwrap();
+            assert_eq!(repository, None, "{owner:?}");
+        }
     }
 
     /// A split production Instance's transfer moves only its web half: the web Processes and Routes go to the
@@ -2345,7 +2804,9 @@ mod unit_tests {
         let sleeping_task = insert(&new(pid, "task-sleep", Some(def.id)), now)
             .await
             .unwrap();
-        restrict_guest(sleeping_task.id).await.unwrap();
+        restrict_guest(sleeping_task.id, RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         set_status(sleeping_task.id, status::ACTIVE, now)
             .await
             .unwrap();
@@ -2363,7 +2824,9 @@ mod unit_tests {
         let sleeping_move = insert(&new(pid, "task-sleep-move", Some(def.id)), now)
             .await
             .unwrap();
-        restrict_guest(sleeping_move.id).await.unwrap();
+        restrict_guest(sleeping_move.id, RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         set_status(sleeping_move.id, status::ACTIVE, now)
             .await
             .unwrap();
@@ -2386,7 +2849,9 @@ mod unit_tests {
         let failed_task = insert(&new(pid, "task-failed", Some(def.id)), now)
             .await
             .unwrap();
-        restrict_guest(failed_task.id).await.unwrap();
+        restrict_guest(failed_task.id, RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         set_status(failed_task.id, status::FAILED, now)
             .await
             .unwrap();
@@ -2401,7 +2866,9 @@ mod unit_tests {
         let awake_task = insert(&new(pid, "task-awake", Some(def.id)), now)
             .await
             .unwrap();
-        restrict_guest(awake_task.id).await.unwrap();
+        restrict_guest(awake_task.id, RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         set_status(awake_task.id, status::ACTIVE, now)
             .await
             .unwrap();
@@ -2441,7 +2908,9 @@ mod unit_tests {
         let task = insert(&new(pid, "task-transfer", Some(def.id)), now)
             .await
             .unwrap();
-        restrict_guest(task.id).await.unwrap();
+        restrict_guest(task.id, RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         set_status(task.id, status::ACTIVE, now).await.unwrap();
 
         let feature = insert(&new(pid, "feat-transfer", Some(def.id)), now)
@@ -2586,7 +3055,9 @@ mod unit_tests {
         for (name, slots) in [("task-asleep", 1), ("feat-asleep", 0)] {
             let copy = insert(&new(pid, name, Some(def.id)), now).await.unwrap();
             if slots == 1 {
-                restrict_guest(copy.id).await.unwrap();
+                restrict_guest(copy.id, RestrictedGuestOwner::Task)
+                    .await
+                    .unwrap();
             }
             set_status(copy.id, status::ACTIVE, now).await.unwrap();
             set_power(copy.id, power::ASLEEP, now).await.unwrap();

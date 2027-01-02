@@ -531,6 +531,32 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
         )
         .map_err(err)?;
     }
+    // Pre-upgrade deliveries still deduplicate retries. Their task versions were never
+    // stored, so leave the new columns NULL and index them only after the upgrade.
+    if !has_column(conn, "orbit_task_wake_deliveries", "wake_id")? {
+        let tx = write_tx(conn)?;
+        tx.execute_batch(
+            "ALTER TABLE orbit_task_wake_deliveries ADD COLUMN wake_id TEXT;
+             ALTER TABLE orbit_task_wake_deliveries ADD COLUMN task_id INTEGER;
+             ALTER TABLE orbit_task_wake_deliveries ADD COLUMN sequence INTEGER;
+             ALTER TABLE orbit_task_wake_deliveries ADD COLUMN updated_at TEXT;
+             ALTER TABLE orbit_task_wake_deliveries ADD COLUMN is_terminal INTEGER;
+             ALTER TABLE orbit_task_wake_deliveries ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0;",
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
+    }
+    if !has_column(conn, "orbit_task_wake_deliveries", "lasting")? {
+        conn.execute_batch("ALTER TABLE orbit_task_wake_deliveries ADD COLUMN lasting TEXT;")
+            .map_err(err)?;
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS orbit_wakes_by_message
+           ON orbit_task_wake_deliveries(thread_id, wake_id);
+         CREATE INDEX IF NOT EXISTS orbit_wakes_by_version
+           ON orbit_task_wake_deliveries(thread_id, task_id, sequence, updated_at, is_terminal);",
+    )
+    .map_err(err)?;
     // A receipt's own time, which its expiry reads (`maintenance.rs`): its sequence is the
     // answer, often an older event of a quiet thread. Receipts from before count from the
     // upgrade: the column's default is the time it was added, so adding it rewrites no row.

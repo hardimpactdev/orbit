@@ -4,10 +4,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The public advisory feeds as a server in a test's own process.
+test-fixtures = ["dep:axum"]
+
 [dependencies]
+axum = { workspace = true, optional = true }
 orbit-proto = { path = "../proto", features = ["egress", "macos-signing-plist"] }
 orbit-atomic-file = { path = "../atomic-file" }
 orbit-bulk = { path = "../bulk" }
+# The message bus's client, and the check of the orders that the Hub signed.
+orbit-bus-client.workspace = true
+orbit-bus-proto = { workspace = true, features = ["authority"] }
 orbit-command = { path = "../command" }
 orbit-git = { path = "../git" }
 orbit-redact = { path = "../redact" }
@@ -41,7 +49,9 @@ orbit-proxy = { path = "../proxy" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "json"] }
 tokio = { workspace = true, features = ["io-util", "sync", "net", "signal", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-tokio-util = { version = "0.7", features = ["codec", "io"] }
+tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
+# The key of the node's certificate for the message bus, and on Linux the certificates of private sites.
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 # The agent's wake.sock on Linux and its device relay on macOS.
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
@@ -68,11 +78,12 @@ ring = "0.17"
 regex.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 tokio-websockets = { version = "0.13.3", features = ["client", "rand", "sha1_smol"] }
 # When the message bus's certificate ends.
 x509-parser = "0.18"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# The authorities a public certificate has to chain to. The node's trust store also holds the Fleet Root CA.
+webpki-roots = "1"
 
 # The in-process WireGuard data plane of the macOS agent: no wg-quick and no Homebrew.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -84,7 +95,8 @@ orbit-agent-tools = { path = "../agent-tools" }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
-rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
+# A real message bus in the tests' own process.
+orbit-bus = { path = "../orbit-bus" }
 ed25519-dalek = { version = "2", default-features = false }
 orbit-core-yaml = { path = "../core-yaml" }
 axum.workspace = true

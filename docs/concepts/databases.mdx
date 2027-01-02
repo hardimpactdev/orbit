@@ -6,7 +6,7 @@ description: "How Orbit runs managed database servers on database nodes, creates
 Orbit manages your application databases on your own hardware without putting admin credentials into scripts, chat logs, or repositories. It splits database management into four parts: the **`database` role**, **database servers**, **databases**, and **Instance attachments**.
 
 <Note>
-  **What is built vs. being built:** `database:server:create/list/show/update/destroy`, `database:create/register/list/show/update/destroy`, `database:test-pool:show/lease/release/cleanup`, `database:user:create/list`, `database:tables`, `database:query`, `database:import`, `instance:database:add/remove`, and attaching databases during `instance:create` are built for PostgreSQL (`pgsql`, the default), MySQL (`mysql`), and Valkey (`redis`), each from a pinned image. SQL reads, writes, imports, registration, and parallel test database pools work on PostgreSQL and MySQL; Valkey answers `database.driver_unsupported` for SQL-only actions and `database.import_unsupported` for imports. SQLite and `shared`/`lan` attachment options are being built.
+  **What is built vs. being built:** `database:server:create/list/show/update/restart/destroy`, `database:create/register/list/show/update/destroy`, `database:test-pool:show/lease/release/cleanup`, `database:user:create/list`, `database:tables`, `database:query`, `database:import`, `instance:database:add/remove`, and attaching databases during `instance:create` are built for PostgreSQL (`pgsql`, the default), MySQL (`mysql`), and Valkey (`redis`), each from a pinned image. SQL reads, writes, imports, registration, and parallel test database pools work on PostgreSQL and MySQL; Valkey answers `database.driver_unsupported` for SQL-only actions and `database.import_unsupported` for imports. SQLite and `shared`/`lan` attachment options are being built.
 </Note>
 
 ## The database role
@@ -39,6 +39,16 @@ Managed database servers never bind `0.0.0.0`, an IPv6 wildcard, or a node's pub
 
 On PostgreSQL servers, local sockets use `peer` authentication and every TCP connection requires SCRAM password authentication. Every SQL action (`database.create`, `database.destroy`, `database_user.create`, the database reads, `database.write`, `database.import`, and the server TCP check) runs directly through `sqlx` over the server's published private address using credentials sealed in the action order; only `database_server.create`'s admin password reset uses peer auth on the container's local socket.
 
+### Measuring
+
+Once a minute the `orbit-agent` of each node measures the managed servers that run there, with the admin login that the Hub sends it sealed. It reads how many connections a server has and takes, how many queries took a second or longer, and once an hour the size of each database. It never starts, restarts or changes a server for this. [`insights:databases`](/api/insights/databases) shows the numbers over time and explains [how each server is measured](/api/insights/databases#how-it-is-measured), and [`database:list`](/api/database/list) has the sizes.
+
+### Slow queries of an older server
+
+PostgreSQL counts slow queries only when it loads `pg_stat_statements` at its start. Every server that Orbit creates does. One that was created before this release keeps running as it is, and its slow queries are `not_told`.
+
+Restart it when that suits you, with [`database:server:restart`](/api/database/server-restart). That gives it the library and its extension, and needs no SQL. Orbit never restarts a server by itself. A `docker restart` on the node is not enough: it keeps the command that the container was made with.
+
 ### Safe removal
 
 [`database:server:destroy`](/api/database/server-destroy) refuses removal while any managed database still points to the server (`409 database.server_in_use`), removes the container once unused, and leaves the data volume on disk so data survives. Remove the volume manually only when you want to discard its data.
@@ -49,6 +59,7 @@ On PostgreSQL servers, local sockets use `peer` authentication and every TCP con
 | [`database:server:list`](/api/database/server-list) | — | List registered database servers and their status (no passwords). |
 | [`database:server:show`](/api/database/server-show) | — | Show one database server, its node, port, and hosted databases (no passwords). |
 | [`database:server:update`](/api/database/server-update) | `database_server.close` | Enforce password authentication for the Valkey default user. |
+| [`database:server:restart`](/api/database/server-restart) | `database_server.restart` | Restart a server with the settings that servers have now. Orbit does so only when you ask. |
 | [`database:server:destroy`](/api/database/server-destroy) | `database_server.destroy` | Remove an unused database server container while keeping its data volume. |
 
 PostgreSQL (`pgsql`, port 5432), MySQL (`mysql`, port 3306, TLS required) and Valkey (`redis`, port 6379) run in Docker on database Nodes. Each gets its own named data volume. A temporary container sets the admin credentials before the server starts. The permanent SQL containers start again using the credentials stored in their volume. Valkey loads its saved ACL from the volume on every start.

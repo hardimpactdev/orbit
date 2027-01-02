@@ -1,16 +1,20 @@
 //! Tasks' upkeep of its Projects and their CI capacity:
 //!
 //! - CI runners: `GET /ci/runners` (`ci:runners`) and `PUT /ci/runners/{node}` (`ci:runners:reconcile`); see [`runners`].
-//! - Delivery insights: `GET /task-insights` (`task:insights`), which Metrics also scrapes; see [`insights`].
+//! - Delivery insights: `GET /task-insights` (`task:insights`), whose summary Metrics also scrapes; see [`insights`]. The
+//!   Metrics node computes the report from the facts that [`facts`] keeps it on.
 //! - Dependencies: `GET /projects/{project}/dependencies` (`project:dependencies:show`) and
 //!   `GET /instances/{instance}/dependencies` (`instance:dependencies:show`); see [`dependencies`].
-//! - The hourly observation of every Project with `maintenance` on ([`observe`]) and its weekly maintenance round
-//!   ([`routine`]).
+//! - Public advisories: the Metrics node downloads them whole and matches locked packages in its copy; see [`advisories`].
+//! - The inventory of every Project and what the feeds say about it ([`observe`]), that of every deployed production or default Instance
+//!   ([`observe::deployed`]), and the weekly maintenance round of each one with
+//!   `maintenance` on ([`routine`]).
 //! - Project settings: `auto_merge` and `maintenance`; see [`settings`].
 
-mod advisories;
+pub(crate) mod advisories;
 mod dependencies;
 mod dependency;
+pub(crate) mod facts;
 pub(crate) mod insights;
 pub(super) mod observe;
 pub(super) mod routine;
@@ -47,23 +51,21 @@ pub(super) fn routes(route: &mut Api<'_>) {
     );
 }
 
-pub(super) fn configure(config: &mut laravel::config::Config, env: &laravel::config::Env) {
-    config.set(advisories::AdvisoryUrl::from_env(env));
-    config.set(updates::Registries::from_env(env));
-}
-
 pub(super) fn services(services: &mut Registrar) {
+    services.instance(facts::Follower::default());
+    services.instance(observe::Refreshes::default());
     services.instance_as::<dyn CiPlaces>(Arc::new(runners::Pool));
-    services.instance_as::<dyn TaskInsights>(Arc::new(insights::Summarizer));
+    services.instance_as::<dyn TaskInsights>(Arc::new(insights::Rolling));
     services.instance_as::<dyn TaskMergePolicy>(Arc::new(settings::Policy));
     services.instance_as::<dyn TaskGroupFinished>(Arc::new(GroupFinished));
 }
 
-/// Restarts the CI runners in the background and closes the maintenance rounds whose tasks ended while no Hub
-/// listened. Does nothing while Tasks is disabled.
+/// Restarts the CI runners in the background, closes the maintenance rounds whose tasks ended while no Hub
+/// listened, and takes in the deployments from then. Does nothing while Tasks is disabled.
 pub(super) async fn reconcile() -> HostResult<()> {
     runners::schedule_reconcile();
-    routine::reconcile().await
+    let rounds = routine::reconcile().await;
+    rounds.and(observe::deployed::reconcile().await)
 }
 
 /// Refuses while Project `project` still has CI runners assigned.

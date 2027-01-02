@@ -30,6 +30,7 @@ use gpui_kit::{Context, Task};
 
 use super::ConnMacApp;
 use super::thread_panels::UNKNOWN_PRIMARY;
+use crate::handover::BoundProfile;
 use crate::panels::terminal_target::{DEFAULT_TERMINAL_ID, TerminalStart};
 
 /// How long after a change it is shared, so a burst goes out once.
@@ -143,7 +144,7 @@ fn may_sync() -> bool {
 }
 
 /// Whether the same push could succeed later without a change here or a newer profile read.
-fn worth_retrying(error: &ProfileError) -> bool {
+pub(super) fn worth_retrying(error: &ProfileError) -> bool {
     match error {
         ProfileError::Unreachable(_) | ProfileError::VersionConflict => true,
         ProfileError::Hub { status, .. } => *status >= 500,
@@ -215,37 +216,6 @@ impl ConnMacApp {
         }
         if newly_used {
             self.sync_preview_host(cx);
-        }
-    }
-
-    /// The Pull requests tab of thread `owner` went to `shown` here, or to its inbox. An agent that
-    /// opens a pull request in a thread without that tab opens it, as in the thread that shows.
-    pub(super) fn note_pull_request(
-        &mut self,
-        owner: &PanelOwner,
-        shown: Option<Destination>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let surface = PanelSurface::Kind(RightPanelTab::PullRequests);
-        let is_shown = self.thread_panels.owner() == Some(owner);
-        let tabs = self.thread_panels.tabs(owner, &self.right_panel_tabs);
-        if !is_shown && shown.is_some() && tabs.is_none_or(|tabs| tabs.id_of(&surface).is_none()) {
-            self.thread_panels.prepare(
-                owner,
-                RightPanelTab::PullRequests,
-                &mut self.right_panel_tabs,
-            );
-        }
-        self.right_panel
-            .update(cx, |panel, _| panel.forget_waiting(owner, &surface));
-        let tabs = self
-            .thread_panels
-            .tabs_mut(owner, &mut self.right_panel_tabs);
-        if let Some(tabs) = tabs
-            && let Some(id) = tabs.id_of(&surface).cloned()
-        {
-            tabs.navigate(&id, shown);
-            self.save_thread_panels(cx);
         }
     }
 
@@ -521,64 +491,6 @@ impl ConnMacApp {
         cx.notify();
     }
 
-    /// Closes the Pull requests tab of thread `owner` when it is closed everywhere else and stayed only
-    /// because its page may hold a comment. The page decides, on its document as it is then: nothing
-    /// it reported before counts. Without its answer the tab stays.
-    pub(super) fn close_kept_pull_request(
-        &mut self,
-        owner: &PanelOwner,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let surface = PanelSurface::Kind(RightPanelTab::PullRequests);
-        let tabs = self.thread_panels.tabs(owner, &self.right_panel_tabs);
-        if !tabs.is_some_and(|tabs| tabs.id_of(&surface).is_some_and(|id| tabs.kept(id))) {
-            return;
-        }
-        let asked = self
-            .right_panel
-            .update(cx, |panel, cx| panel.ask_to_close(owner, cx));
-        let Some((page, inputs, answer)) = asked else {
-            return;
-        };
-        let (owner, profile) = (owner.clone(), self.tab_sync.profile);
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(answer)) = answer.await else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| {
-                if answer["followed"] != true || app.tab_sync.profile != profile {
-                    return;
-                }
-                let panel = app.right_panel.read(cx);
-                if panel.is_untouched(&owner, page, inputs, cx) {
-                    app.release_kept_tab(&owner, &surface, cx);
-                } else {
-                    app.close_kept_pull_request(&owner, cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn release_kept_tab(
-        &mut self,
-        owner: &PanelOwner,
-        surface: &PanelSurface,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let next = self
-            .tab_sync
-            .sync
-            .selected(&owner.environment, &owner.thread);
-        let shown = &mut self.right_panel_tabs;
-        if !self.thread_panels.release(owner, surface, next, shown) {
-            return;
-        }
-        let shown = self.thread_panels.owner() == Some(owner);
-        self.close_adopted_tabs(owner, std::slice::from_ref(surface), cx);
-        self.show_adopted_tabs(shown, cx);
-    }
-
     /// Closes the pages of tabs that are gone from thread `owner`.
     fn close_adopted_tabs(
         &mut self,
@@ -611,16 +523,30 @@ impl ConnMacApp {
     ) -> bool {
         let owner = PanelOwner::new(thread.environment_id.as_str(), thread.thread_id.as_str());
         let shown = self.thread_panels.owner() == Some(&owner);
-        // A comment may wait in a page that an earlier Conn left and that is not mounted yet.
-        let left = crate::panels::pull_request_page_key(&owner, self.tab_sync.page_scope());
-        let left = conn_panel_browser::panel_session::PanelSessions::recorded(&left, cx).is_some();
+        // Text may wait in a page that an earlier Conn left and that is not mounted yet.
+        let scope = self.tab_sync.page_scope();
+        let open = self.thread_panels.tabs(&owner, &self.right_panel_tabs);
+        let ids = open.into_iter().flat_map(|tabs| tabs.tabs());
+        let ids: Vec<String> = ids
+            .filter_map(|surface| surface.kind().addon_id().map(str::to_owned))
+            .collect();
+        let left: HashSet<String> = ids
+            .into_iter()
+            .filter(|id| {
+                let key = crate::panels::addon_page_key(&owner, scope, id);
+                conn_panel_browser::panel_session::PanelSessions::holds_text(&key, cx)
+            })
+            .collect();
         let panel = self.right_panel.clone();
         let adopted = {
             let panel = panel.read(cx);
             self.thread_panels
                 .adopt(mine, thread, &mut self.right_panel_tabs, |surface| {
-                    (left && *surface == PanelSurface::Kind(RightPanelTab::PullRequests))
-                        || panel.has_unsaved_work(&owner, surface, cx)
+                    let held = surface
+                        .kind()
+                        .addon_id()
+                        .is_some_and(|id| left.contains(id));
+                    held || panel.has_unsaved_work(&owner, surface, cx)
                 })
         };
         let tabs = self.thread_panels.tabs(&owner, &self.right_panel_tabs);
@@ -644,29 +570,25 @@ impl ConnMacApp {
                 panel.follow(&owner, surface, destination.as_ref(), cx);
             }
         });
-        self.close_kept_pull_request(&owner, cx);
         shown
     }
 
-    /// Hands every tab without an address of its own the place it was left at, after a restore. The
-    /// Pull requests tab is at its inbox when it names no place, and a page that an earlier Conn left
-    /// may still show a pull request.
+    /// Hands every tab without an address of its own the place it was left at, after a restore.
     pub(super) fn follow_restored_tabs(&mut self, cx: &mut Context<'_, Self>) {
         let panels = &self.thread_panels;
         let shown = &self.right_panel_tabs;
-        let inbox = PanelSurface::Kind(RightPanelTab::PullRequests);
-        let left: Vec<(PanelOwner, PanelSurface, Option<Destination>)> = panels
+        let left: Vec<(PanelOwner, PanelSurface, Destination)> = panels
             .all_tabs(shown)
             .into_iter()
             .filter(|(_, surface, _)| surface.kind() != RightPanelTab::Browser)
             .filter_map(|(owner, surface, id)| {
-                let destination = panels.destination(&owner, &id, shown).cloned();
-                (destination.is_some() || surface == inbox).then_some((owner, surface, destination))
+                let destination = panels.destination(&owner, &id, shown)?.clone();
+                Some((owner, surface, destination))
             })
             .collect();
         self.right_panel.update(cx, |panel, cx| {
             for (owner, surface, destination) in &left {
-                panel.follow(owner, surface, destination.as_ref(), cx);
+                panel.follow(owner, surface, Some(destination), cx);
             }
         });
     }
@@ -703,6 +625,7 @@ impl ConnMacApp {
         let known = self
             .right_panel
             .update(cx, |panel, cx| panel.show_profile(old, profile, scope, cx));
+        self.update_panel_windows(cx, |view, cx| view.show_profile(scope, cx));
         if !known {
             // This profile's tabs come from the saved file, or are none.
             self.follow_restored_tabs(cx);
@@ -712,6 +635,37 @@ impl ConnMacApp {
         self.save_adopted_panels(cx);
         cx.notify();
         true
+    }
+
+    /// The profile the outgoing app of an update has bound, before anything here derives a page's
+    /// key: this copy may have started under another one long ago. `None` changes nothing.
+    pub(super) fn adopt_bound_profile(
+        &mut self,
+        bound: Option<BoundProfile>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(bound) = bound else {
+            return;
+        };
+        self.tab_sync.profile = Some(bound.id);
+        self.tab_sync.first_profile = bound.first;
+        let scope = self.tab_sync.page_scope();
+        self.right_panel
+            .update(cx, |panel, _| panel.set_page_scope(scope));
+        if self.orbit.follow_profile(bound.id) {
+            self.reload_panel_addons(cx);
+            if self.orbit.reads_hub() {
+                self.sync_orbit_profile(false, crate::orbit_sync::ProfileTrigger::Renewal, cx);
+            }
+        }
+    }
+
+    /// The bound profile, for the new copy of an update.
+    pub(super) fn bound_profile(&self) -> Option<BoundProfile> {
+        self.tab_sync.profile.map(|id| BoundProfile {
+            id,
+            first: self.tab_sync.first_profile,
+        })
     }
 
     /// The update handover ended.

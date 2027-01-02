@@ -311,10 +311,10 @@ async fn eventually(mut done: impl FnMut() -> bool) {
     .expect("it never came to that");
 }
 
-struct Rig {
+pub(in crate::macos) struct Rig {
     mac: Arc<Mac>,
     tools: Arc<Tools>,
-    ctx: nats::MacContext,
+    ctx: context::MacContext,
     key: SigningKey,
     relay: SocketAddrV4,
 }
@@ -339,6 +339,14 @@ fn claims(scope: DeviceScope) -> DeviceClaims {
 impl Rig {
     /// A Mac with ready tools behind a listening relay.
     async fn start(allow_agents: bool) -> Self {
+        Self::start_behind(allow_agents, |_| Ok(())).await
+    }
+
+    /// As [`Self::start`], on a tunnel that `admits` speaks for.
+    pub(in crate::macos) async fn start_behind(
+        allow_agents: bool,
+        admits: impl Fn(Ipv4Addr) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
         let mac = Mac::new();
         let devices = mac.supervisor();
         let mut ctx = agent(&devices);
@@ -349,7 +357,7 @@ impl Rig {
         ));
         let relay = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_port().unwrap());
         let served = Relay::at(devices, Arc::clone(&ctx.remote_control), relay.port());
-        tokio::spawn(served.run(|_| Ok(())));
+        tokio::spawn(served.run(admits));
         let rig = Self {
             mac,
             tools: Arc::default(),
@@ -386,7 +394,7 @@ impl Rig {
             identity.target.wireguard_ip = Ipv4Addr::LOCALHOST;
             identity.hub_key = self.key.verifying_key().to_bytes();
         }
-        let done = nats::dispatch_order(&self.ctx, action::DEVICES_CONVERGE, &json!(order));
+        let done = orders::dispatch_order(&self.ctx, action::DEVICES_CONVERGE, &json!(order));
         assert!(done.ok, "{:?}", done.error);
     }
 
@@ -409,6 +417,28 @@ impl Rig {
 
     fn token(&self, scope: DeviceScope) -> String {
         self.sign(&claims(scope))
+    }
+
+    /// A token to look with, for one use.
+    pub(in crate::macos) fn pass(&self) -> String {
+        self.token(DeviceScope::Read)
+    }
+
+    /// The status that a viewer with `pass` gets, and how many requests reached the tools by then.
+    pub(in crate::macos) async fn looks(&self, pass: &str) -> (u16, usize) {
+        let (status, _) = self.send("GET", &health(SIM), pass).await;
+        (status, self.tools.reached())
+    }
+
+    /// Opens the typed connection, as people and agents do. Answers whether the relay let it in.
+    pub(in crate::macos) async fn opens_typed(&self) -> bool {
+        self.socket("/v1/devices", &self.pass()).await.is_ok()
+    }
+
+    /// A video that somebody watches.
+    pub(in crate::macos) async fn watches(&self) -> Socket {
+        let path = format!("{HUB}/serve-sim/helper/{SIM}/stream.avcc");
+        self.stream(&path, DeviceScope::Read).await
     }
 
     async fn request(&self, method: &str, path: &str, token: &str) -> Socket {
@@ -482,7 +512,7 @@ impl Rig {
 
     fn drop_peer(&self) {
         let params = json!({"peer_ip": "127.0.0.1"});
-        let done = nats::dispatch_order(&self.ctx, action::REMOTE_CONTROL_DROP_PEER, &params);
+        let done = orders::dispatch_order(&self.ctx, action::REMOTE_CONTROL_DROP_PEER, &params);
         assert!(done.ok, "{:?}", done.error);
     }
 }

@@ -37,6 +37,7 @@ sequenceDiagram
       G->>H: Look up both uploads for this SHA on builds-main
       %%> Requirements:
       %%> - the binary and its checksum share one name: `orbit-hub-<sha>-linux-x86_64.tar.gz`, else `orbit-hub-<sha>-linux-x86_64`
+      %%> - a pair missing from a listing of several pages counts as missing only when its full pages read the same again. Otherwise publication cannot be checked
       alt Binary or checksum missing
         %% outcome: not-ready | G | 409 | hub.release_not_ready | A published artifact is missing.
         G--xC: 409 hub.release_not_ready
@@ -59,7 +60,8 @@ sequenceDiagram
       G->>H: Check the exact SHA of each published candidate, newest first
       Note over G: Skip unsuccessful checks and require strict descent from the previous SHA
       %%> Checks:
-      %%> - `Linux deploy ready` decides for a Linux Hub, Agent, `orbit-dns` or `orbit-bus` build: it proves every selected check and the Linux pairs without waiting for the Apple signing inputs. While it is pending or failed, `Required checks` never stands in for it
+      %%> - `Linux deploy ready` decides for a Linux Hub, Agent (`linux-x86_64` and `linux-aarch64`), `orbit-dns` or `orbit-bus` build: it proves every selected check and the Linux pairs without waiting for the Apple signing inputs. While it is pending or failed, `Required checks` never stands in for it
+      %%> - CI builds one main commit at a time and only the newest that waits, with every change the skipped ones left. A skipped commit passes `Linux deploy ready` once a newer one that covers it did, and has no pair, so it is never a candidate. The newer commit releases its changes. A pair on a commit whose check failed counts as missing, and the next build replaces it
       %%> - a missing `Linux deploy ready` is pending. `Required checks` decides only on a commit whose own `.github/workflows/ci.yml` has it and does not have `Linux deploy ready`; when that file is missing or names neither, nothing is proven and the commit waits
       %%> - `Required checks` also decides for the Conn Server
       %%> - a check set with `ORBIT_HUB_RELEASE_CHECK` stands alone
@@ -79,11 +81,12 @@ sequenceDiagram
       %%> - the newer Hub then brings its own hand-over to every Node, canary first
     else No Hub change or verified handover
       G->>G: Select the Agent by the same history and check rules
-      G->>D: Verify Linux Agent pin and commit pins with fleet converge when needed
+      G->>D: Verify per-architecture Linux Agent pins and commit pins with fleet converge when needed
       %%> When:
-      %%> - a new Hub or Agent target, an Agent behind or to repin, or an online Node the last successful converge for this target did not reach
+      %%> - a new Hub or Agent target, an Agent behind or to repin (including a stored Hub pin for another architecture), or an online Node the last successful converge for this target did not reach
       %%> - a Node that was offline during the rollout, or joined since, is converged on its next presence, planned from its own report; a fleet that stays the same admits nothing
       %%> What it does:
+      %%> - resolves and applies `linux-x86_64` and `linux-aarch64` Agent pins separately by each Linux Node's architecture, never delivering an `x86_64` build to an ARM64 Node or vice versa
       %%> - the automatic fleet converge is never `full`, also for a new Hub: each Node reconciles only its drifted roles and Tools, and an in-sync role gets no order
       alt A target Node is held by another Operation
         Note over G,D: Admission deferral · status busy · no Operation, no attempt used
@@ -149,12 +152,15 @@ sequenceDiagram
   opt Admitted Hub release
     G->>G: Verify SHA-256 and back up SQLite
     %%> Requirements:
-    %%> - a release lives in `/opt/<prefix>-hub` as `bin/orbit-hub` with `<prefix>-hub.service`, or in `/opt/<prefix>-gateway` as `bin/orbit-gateway` with `<prefix>-gateway.service`; `<prefix>` is `ORBIT_NAME_PREFIX`, `orbit` by default
-    %%> - the running binary's path selects the serving layout; a staged pair or retained version selects its own, and a download installs into the serving one
-    %%> - a backup holds the database as `hub.db` under the names the Hub's records have now (`hub_*`, `task_*`, the kind `hub.release`). The live release history, automation settings and fleet rollout are copied into a restored one
+    %%> - a release lives in `/opt/<prefix>-hub` as `bin/orbit-hub` and runs as `<prefix>-hub.service`; `<prefix>` is `ORBIT_NAME_PREFIX`, `orbit` by default, so a second Hub on the host has its own releases and unit
+    %%> - a staged pair or a retained version is used as it is; anything else is downloaded. A finished release stays in the history whatever became of its files, also one from another folder
+    %%> - a backup holds the database as `hub.db` under the names the Hub's records have now (`hub_*`, `task_*`, the kind `hub.release`). The live release history, automation settings and fleet rollout are copied into a restored one, and its event counters start another epoch at zero (`metrics/counters`)
     %%> - a release or a backup from before the last migration that renamed what the Hub reads is never used, with or without `restore_database`: a rollback answers `hub.release_not_prepared`. Preparation reads from the target's binary whether it knows that migration and from the backup whether it ran there, and fails before switching when either does not
-    %%> - one download attempt, from the token to the last byte, may take 10 minutes; each request is dropped after 30 s without data. After a connection error, a timeout, a rate limit, 408, 429 or 5xx it starts over after 2, 5 and 10 s
-    %%> - any other 4xx, a malformed answer or an invalid redirect fails preparation at once
+    %%> - one download attempt, from the token to the last byte, may take 10 minutes; each request is dropped after 30 s without data. After a connection error, a timeout, a rate limit, 408, 429 or 5xx it starts over after 2, 5 and 10 s. The file storage GitHub redirects to counts the same way, and its 403 with `Retry-After` or no requests left is a rate limit
+    %%> - `builds-main` changes while it is read, so each attempt reads every listing page fresh. A name that shows up on two pages, or a missing pair whose full pages differ when read again, starts the download over as well
+    %%> - a 401 or 403 that is no rate limit drops the installation token. When that token came from the cache, the attempt runs once more with a fresh one. A download does this at most once, and never for a token it minted itself
+    %%> - any other 4xx, a malformed answer, a listing past its page limit or an invalid redirect fails preparation at once
+    %%> - the Hub logs the stage that failed with its HTTP status or reason, never a token, a storage URL or a body
     %%> - a `.tar.gz` is verified against its checksum, then unpacked to the end of its gzip stream; it holds `orbit-hub` alone
     alt Download broken off four times
       %% outcome: download-unavailable | G | failed | hub.release_download_unavailable | GitHub or the network did not deliver the binary; nothing was switched.
@@ -167,21 +173,19 @@ sequenceDiagram
     else Prepared
       G->>U: Switch atomically, restart and probe health
       %%> Requirements:
-      %%> - the updater runs the launching release's binary, or the target's when a target of the other layout asks for the recovery, in the unit `<prefix>-hub-release-<operation>` or `<prefix>-gateway-release-<operation>`, after its layout, with `-recover` appended for its one recovery attempt
-      %%> - a deploy first renders, validates and reloads the Hub's own local NATS broker config: only when the Hub's broker is not external and the live config already admits this Hub's keys. Another fleet's broker on the host is never written or reloaded
-      %%> - either service resumes an interrupted switch from the launching layout's journal
+      %%> - the updater runs the launching release's binary in the unit `<prefix>-hub-release-<operation>`, with `-recover` appended for its one recovery attempt
+      %%> - a deploy, a rollback and a switch back leave the NATS broker alone: none renders, writes or reloads its config
+      %%> - the Hub that starts resumes an interrupted switch from its journal. The plan there names the folder, binary and unit of both releases; one that names none, or others than this Hub's own, is refused before anything changes
       %%> - an earlier release that launches a manual deploy or a rollback leaves the receipts on its own durable consumer, and the work queue takes one. The started Hub deletes that consumer and reads on from `hub-receipts`, which delivers every receipt the launching Hub did not acknowledge. A Hub of that release starts on `hub-receipts` too when the release switches back
       %%> - the Hub that serves is stopped before the target starts. While it stops it answers the credential requests it has, takes no other, and marks each stored AI router credential as the previous release checks it before a task turn. So after a rollback or a switch back the previous Hub sends the next turn of a task this Hub started, with the same credential. No agent hears of the mark
       %%> - the previous Hub does not tell a node that it accepted the destroy of an Instance, only that an Instance changed. An agent newer than that Hub then asks for its list of credentials again, so model access still ends when the destroy is accepted, and comes back when the destroy is cancelled or fails
-      %%> - when the switch changes layout, the unit of the layout that ends up serving also replaces the other as the one that starts at boot: the target's once it is healthy, the previous one's after a switch back. A target that cannot take that place is switched back
-      %%> - a retained launching release may verify the target without handing that place over. The target then takes it before the release settles as verified; when it cannot, it withdraws the result and recovers the previous Hub
+      %%> - the unit starts the selected release at boot, so a reboot keeps the one that serves: the target once it is healthy, the previous one after a switch back
       %%> - after a database restore, the target holds the exact database the previous Hub stopped on before it answers `/health`, and refuses to start when it cannot. It drops that database only once the release settles, so every switch back keeps the writes from after the backup
-      %%> - a Hub refuses to start when `gateway.db` and `hub.db` compete in the folder of `ORBIT_DB`, also when the configured one does not exist yet
+      %%> - a Hub refuses to start without its database, the file `hub.db` that `ORBIT_DB` names, or its SSH key `hub` in `ORBIT_SSH_KEY_DIR`, and makes neither. Every command refuses an `ORBIT_DB` with another file name or that is a link. `orbit-hub fleet-ca generate` makes a new Hub's database, as `orbit-hub nats-config` does when WSS needs a root and there is none, and `orbit-hub hub-restore` one from a backup
       %%> - a target that changes how what its predecessor reads is recorded, such as the names or identities in its records, leaves the live database alone while the updater decides. It stands by: it does the whole upgrade on a copy beside the database and undoes it there, reaches NATS JetStream, answers `/health` and refuses every other request with `503 hub.starting`. It ends without having answered when the rehearsal or the broker fails: a record in use that names no single node of today fails the rehearsal and is named
       %%> - the installed binary tells such a target that the open release is its own. One whose build stamp is not the release's commit, or any other binary, ends before it changes the database
       %%> - for such a target the updater's verdict is provisional. It then upgrades the database and starts in full, and the release settles as verified only once it serves `/health` for 3 s. When the start fails or takes longer than 90 s, `/health` does not follow within 30 s, or it stops before that, it puts the former records back, withdraws the verdict and recovers the previous Hub, also when it only finds this out on its next start
       %%> - every switch back therefore leaves the previous Hub a database it reads, with every write since. It settles the release as switched back and pauses
-      %%> - rendering the broker config makes a missing Fleet Root CA without upgrading the database
       alt Healthy
         %% outcome: manual-deploy | U | succeeded | verified | The requested commit serves after restart.
         %% outcome: explicit-rollback | U | succeeded | verified | The retained Hub serves after rollback.

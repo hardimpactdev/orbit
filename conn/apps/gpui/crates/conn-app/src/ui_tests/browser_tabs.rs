@@ -342,26 +342,71 @@ fn cmd_t_does_nothing_while_settings_is_open(cx: &mut TestAppContext) {
     let _ = open_thread_browser(cx, window, &app, "thread-selected");
     let menu_open =
         |cx: &mut TestAppContext| cx.update(|cx| app.read(cx).right_panel_add_menu_open_for_test());
+    let focused = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| window.focused(cx))
+            .ok()
+            .flatten()
+    };
+    let _ = cx.update_window(window, |_, window, cx| {
+        let shell = app.read(cx).focus_handle(cx);
+        window.focus(&shell, cx);
+        window.render_frame(cx);
+    });
+    let focused_outside = focused(cx);
+    assert!(focused_outside.is_some());
     let _ = cx.update_window(window, |_, window, cx| {
         app.update(cx, |app, cx| app.open_settings(window, cx));
         window.render_frame(cx);
     });
-    let focused_before = cx
-        .update_window(window, |_, window, cx| window.focused(cx))
-        .ok()
-        .flatten();
+    let focused_before = focused(cx);
     press(cx, window, "cmd-t");
     assert!(!menu_open(cx), "the + menu stays shut behind Settings");
-    let focused_after = cx
-        .update_window(window, |_, window, cx| window.focused(cx))
-        .ok()
-        .flatten();
-    assert_eq!(focused_after, focused_before, "Settings keeps the keyboard");
+    assert_eq!(focused(cx), focused_before, "Settings keeps the keyboard");
 
+    // A choice made once is there after a filter and when Settings opens again.
+    let switch = "conn-settings-auto-reload-when-idle";
+    let checked = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.click(("conn-settings-nav", 0_usize), cx);
+            window.find(switch).checked()
+        })
+        .expect("the window is open")
+    };
+    assert_eq!(checked(cx), Some(false));
     let _ = cx.update_window(window, |_, window, cx| {
-        app.update(cx, |app, cx| app.open_settings(window, cx));
+        window.click(switch, cx);
+        window.click("conn-settings-search", cx);
+        window.input("zzzz", cx);
         window.render_frame(cx);
+        assert!(window.try_find(switch).is_none(), "filtered out");
     });
+    // The search has the keyboard now.
+    let in_search = focused(cx);
+    assert_ne!(in_search, focused_before);
+    press(cx, window, "cmd-t");
+    assert!(!menu_open(cx), "nor from the search");
+    assert_eq!(focused(cx), in_search);
+    assert_eq!(checked(cx), Some(true), "the choice outlives the filter");
+    press(cx, window, "escape");
+    let shown = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, _| {
+            window.try_find("conn-settings-modal").is_some()
+        })
+        .expect("the window is open")
+    };
+    assert!(!shown(cx), "Escape closes Settings");
+    assert_eq!(focused(cx), focused_outside, "the keyboard is back");
+
+    press(cx, window, "cmd-,");
+    assert!(shown(cx), "Cmd+, opens Settings");
+    assert_eq!(checked(cx), Some(true), "the choice is saved");
+    let _ = cx.update_window(window, |_, window, cx| {
+        window.click("conn-settings-search", cx);
+        window.input("theme", cx);
+    });
+    press(cx, window, "cmd-,");
+    assert!(!shown(cx), "and closes it, also from the search");
+    assert_eq!(focused(cx), focused_outside, "the keyboard is back again");
     press(cx, window, "cmd-t");
     assert!(
         menu_open(cx),

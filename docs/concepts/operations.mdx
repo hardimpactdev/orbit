@@ -12,7 +12,7 @@ Operations start **only** through the HTTP API, the MCP server, or the Hub itsel
 Not every API call starts a background job:
 
 - **Synchronous (`200 OK` or `201 Created`).** Reads (`node:list`, `project:show`, `operation:show`, `process:logs`), Hub-only record mutations (`project:*`, `project:process:*`, `project:schedule:*` (enabling, disabling and running one also starts an Operation per Schedule), `instance:setup-step:*`, `instance:teardown-step:*`, `instance:deploy-step:*`, `github:*`, `extension:*`), and unchanged attachment repeats finish inside the HTTP request.
-- **Recorded synchronously (`202 Accepted`).** [Add a firewall rule](/api/firewall-rule/create) records `outcome: "rule_exists"` when the request repeats an Orbit-protected port.
+- **Recorded synchronously (`202 Accepted`).** [Add a firewall rule](/api/firewall-rule/create) records `outcome: "rule_exists"` when the request repeats an Orbit-protected port, and `outcome: "waiting"` for an allow on a shared host where `ufw` decides.
 - **Asynchronous (`202 Accepted`).** A request that starts an Operation records it as `running` (or `queued` when waiting in Hub FIFO order behind earlier work on a target node), spawns its background job, and returns immediately with the Operation record. Cancellation returns the record of the existing Operation.
 
 ## Admission with `202 Accepted`
@@ -42,7 +42,7 @@ Node-level Operations share one FIFO shared/exclusive queue per node, ordered by
 - **Exclusive node ownership** covers `node.converge` (single-node and fleet batches), `node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, `node.pool_expand`, and Tool writes (`tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove`). Valid independent exclusive writers (such as `node.converge` followed by a manual agent `tool.update`, or independent Tool updates) queue behind earlier work in Hub FIFO with `status: "queued"`, deferring rollout pins, Tool status changes, expiring orders, and confirmation timers until exclusive ownership is acquired and state is revalidated. Incompatible or duplicate mutations (such as two writes to the same Tool, overlapping node lifecycle/role changes, or an active synchronous node claim) still refuse with `409 operation.target_busy` or `409 node.busy`.
 - **Strict FIFO and multi-target liveness.** Later shared readers arriving behind a waiting exclusive Operation queue behind it and never overtake it. A multi-target Operation acquires all its target nodes atomically or none, retains its queue position on each target node so it cannot starve, and leaves unrelated nodes free to proceed. Cancelling a queued Operation releases its queue slot immediately without mutating deferred pins or status and wakes later waiters.
 
-A running or queued Operation also holds the per-resource keys it works on: the Instance in its input, a production Instance's candidate during `instance.clone`, and the Instance a `route:target:set` moves away from. A Route Operation (`route.create`, `route.update`, `route.target_set` or `route.destroy`) also holds its Route, so another Operation on that Route answers `409 operation.target_busy`. Recording the Operation registers its holds and FIFO position inside the same admission transaction before commit, so the next admission sees them immediately. The Operation's end releases them after commit. A rejected admission whose transaction rolls back takes no hold.
+A running or queued Operation also holds the per-resource keys it works on: the Instance in its input, a production Instance's candidate during `instance.clone`, and the Instance a `route:target:set` moves away from. A Route Operation (`route.create`, `route.update`, `route.target_set`, `route.certificate_set`, `route.certificate_renew` or `route.destroy`) also holds its Route, so another Operation on that Route answers `409 operation.target_busy`. Recording the Operation registers its holds and FIFO position inside the same admission transaction before commit, so the next admission sees them immediately. The Operation's end releases them after commit. A rejected admission whose transaction rolls back takes no hold.
 
 Some admissions wait for a hold to end, such as a change of an Instance's Processes or Schedules (up to 30 seconds, then `409 process.operation_busy`). Such a wait wakes as soon as a hold is released; it does not poll. After the Hub stops and starts again, startup recovery reloads every open (`queued` and `running`) Operation in persisted `rowid` order so FIFO queue order, deferred fleet pins, queued relocation continuations, and queued never-dispatched manual agent `tool.update` Operations survive restarts before any job resumes (an already-`running` `tool.update` is interrupted and never blindly replayed).
 
@@ -76,7 +76,7 @@ For each step of an Operation, the Hub sends one whole-action order to the targe
 | 6 minutes | `instance.sleep`, `instance.wake` |
 | 62 minutes | `database.import` (the load's 60-minute hard limit and 2 minutes to pull the order and send the receipt) |
 | 10 minutes | `database_user.create` |
-| 15 minutes | `database_server.create` |
+| 15 minutes | `database_server.create`, also for `database_server.restart` |
 | 16 minutes 30 seconds | `macos.app_sign` (600-second signing budget, two 180-second transfers, and 30-second delivery margin; see [macOS release signing](/concepts/macos-release-signing)) |
 | 13 minutes 30 seconds (`prepare`) or 18 minutes 30 seconds (`deliver`) | `macos.ios_delivery` (10 minutes to prepare or 15 minutes to deliver, plus 3 minutes for cleanup and 30 seconds for delivery of the order) |
 | 15 minutes plus 5 per database and login | `database.create`, `database.register`, `database.test_clean`, `database.destroy` |
@@ -158,6 +158,8 @@ At startup the Hub restores locks and queue order for open Operations (`queued` 
 | `instance.transfer` | The transfer plan in `input` and each recorded forward or rollback step. |
 | `node.converge` | Its nodes and roles in `input`, its recorded `plan` step and the nodes' live state. |
 | `firewall.allow`, `firewall.deny`, `firewall.remove` | The change saved on the node's record. Its order is not sent again: the revision and digest the node reports decide whether it took effect. While the node is away, the Operation waits for its first report. |
+| `firewall.access` | A queued one has sent nothing, so it waits for its turn again and judges the node again. A running one has the switch saved on the node's record. Its order is not sent again: what the node reports about that order decides. Until the node can say so, the Operation waits. |
+| `firewall.ufw_retire` | A queued one waits for its turn again with all of its checks. A running one has the candidate saved on the node's record, and the node may still have it confirmed. Its order is not sent again: what the node reports about that order, with its mode and revision, ends the Operation. Until then it stays `running`. |
 | `provider.rollout` | Its target versions in `input`, the recorded approved versions, what the machines report, and its recorded messages, release, stop reason and alerts. |
 | `database_server.transfer` | Continues the move or an existing rollback from recorded steps. After ownership switches, it only continues forward on the destination. |
 | `node.role_relocate` | Rebuilds the relocation from its saved input and progress. |
@@ -178,7 +180,7 @@ For jobs that resume and send orders to a node, the Hub follows these rules.
    - `node.converge` records each node's plan as its `plan` step before it sends orders, and assigns step-keyed order IDs (`<operation>.node.converge.node-<i>` and `<operation>.tool.converge.node-<i>`) up front in node order. A plan holds role names and Tool IDs, never a secret. If interrupted before the plan was recorded, the resumed job plans from the node states the Hub read from the node state bucket at start.
    - `instance.create` sends its database attachments in its order, read again from the database records, so a resumed create resends the same order and the node continues it.
    - `provider.rollout` holds no node. Its changes are Operations of their own (`tool.update`, `node.converge`), and its only orders are the real messages (`<operation>.conn.message.<cli>-<n>-<attempt>`), which the journal answers after a restart. If the new Hub approves other versions, the Operation ends `cancelled` and a new one takes over. See [Provider rollout](/concepts/node-maintenance#provider-rollout).
-   - `macos.ios_delivery` reuses the same order ID when a restart leaves the outcome uncertain. A confirmed transient failure can advance to a new numbered attempt.
+   - `macos.ios_delivery` reuses the same order ID when a restart leaves the outcome uncertain. A confirmed transient failure can advance to a new numbered attempt. The Hub records what carries the unsigned app before it stores the app for the delivery node, so a replay and a new attempt both use the same [carrier](/concepts/nodes-and-roles#bulk-lane).
 6. **A rollback finishes as a rollback.** `instance.create` and `instance.transfer` record each forward step and each rollback step. If the Hub stops during a rollback, the resumed Operation finishes the rollback and ends `failed`; it never runs the forward steps again.
 
 ### Short Operations
@@ -202,13 +204,17 @@ Startup recovery also puts the records an interrupted Operation held into the st
 | `conn.session_hold` | An `issuing` held session turns `revoking`. |
 | `database_server.create`, `database.create` | A `pending` server or database is `failed`. |
 | `database_server.destroy`, `database.destroy` | A `removing` server or database gets back its previous status. |
-| `route.create` | A `pending` Route is `failed`. |
+| `route.create` | A `pending` Route is `failed`. The Hub converges its node, which takes the site off. |
+| `route.update`, `route.target_set`, `route.cache_token_rotate` | The Route is as it was before. The Hub converges its node, which serves that again. |
+| `route.certificate_set`, `route.certificate_renew` | The Route keeps the issuer that was recorded last, and every issued certificate is kept. The Hub converges its node, and sends and proves what no node proved yet. |
 | `route.destroy` | A `removing` Route gets back its previous status. |
 | `tool.install`, `tool.update`, `tool.remove`, `tool.converge` | The Tool is `failed`, with `error_code` `operation.interrupted`. |
 | `tool.apt_repository_add`, `tool.apt_repository_remove` | The repository is `failed`. |
 | `schedule.create`, `schedule.destroy` | A `provisioning` or `removing` Schedule is `failed`. |
 | `schedule.run` | The Project schedule's `manual` run is `failed`, with `error_code` `operation.interrupted`. |
 | `firewall.allow`, `firewall.deny`, `firewall.remove` | The rule is `failed` when the node does not hold the change, or when it was never sent. |
+| `firewall.access` | Only a restored database backup ends one. The switch is forgotten, and the node says which access it confirmed. |
+| `firewall.ufw_retire` | Only a restored database backup ends one. The candidate is forgotten, so the node brings `ufw` back unless it kept the retirement already. A node that did holds a newer revision than the backup and waits for an operator's converge. |
 | `provider.check` | Nothing changes. Its task and the items it remembers are one write, so both exist or neither does. |
 | any | The [firewall paths](/architecture/firewall-access#what-the-hub-declares) it opened close, except those of [an attachment that may have written](/architecture/firewall-access#an-unfinished-attachment) an Instance's `.env`. This also holds for an Operation that a restored database backup held running. |
 | any | A Process still `creating` without a resumed `instance.create` or `instance.deploy` is `failed`. |
@@ -261,11 +267,15 @@ UI clients such as Conn's Orbit Panel can subscribe to `orbit.events.>` over NAT
 
 ### Listing and filtering history
 
-Use [`operation:list`](/api/operation/list) (`GET /api/v1/operations`) to inspect fleet history newest first. Each row is a compact summary (`id`, `node`, `kind`, `status`, `error`, `created_at`, `finished_at`, and `poll_after_seconds`) that leaves out `input`, `result`, and `progress` so a page stays within client reply limits; call [`operation:show`](/api/operation/show) for the Operation's compact public `input`, `progress`, and `result`. You can filter by:
+Use [`operation:list`](/api/operation/list) (`GET /api/v1/operations`) to inspect fleet history newest first. It holds the Operations on the nodes that you reach. Each row is a compact summary (`id`, `node`, `kind`, `status`, `target`, `step`, `error`, `error_code`, `created_at`, `finished_at`, and `poll_after_seconds`) that leaves out `input`, `result`, and `progress` so a page stays within client reply limits; call [`operation:show`](/api/operation/show) for the Operation's compact public `input`, `progress`, and `result`. You can filter by:
 
 - `node` — show Operations targeting a specific node (or `*` for a multi-node `node.converge`).
 - `kind` — filter to one Operation kind (for example `node.add`).
-- `status` — filter to `running`, `succeeded`, `failed`, or `cancelled`.
+- `status` — filter to `queued`, `running`, `succeeded`, `failed`, or `cancelled`.
+- `target_type` and `target_id` — show what was done to one record, such as an Instance.
+- `error_code` — show what failed with one code.
+- `finished_from` and `finished_before` — show what finished in a span.
+- `sort=-duration` — put the longest first, after those that still run.
 - `limit` (`1` to `200`, default `50`) and `cursor` — walk through pages using `meta.next_cursor`.
 
 ## Next steps

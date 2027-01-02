@@ -52,6 +52,38 @@ async fn put_provider_thread(engine: &SqliteEngine, thread: &str, provider_threa
         .unwrap();
 }
 
+/// A turn ends with work in the background, whose notice starts the next run. Both are the first
+/// run's work, over a restart too, and a message of somebody is work of its own.
+#[tokio::test(flavor = "current_thread")]
+async fn a_runs_state_says_where_its_work_stands() {
+    let db = TempDb::new("run-work");
+    {
+        let (engine, _provider) = open(&db);
+        dispatch(&engine, create("t1", "c1")).await;
+        dispatch(&engine, message("t1", "c2", "background")).await;
+        run_to_end(&engine, "t1", "run:t1:2").await;
+        let state = engine.thread_run("t1", "run:t1:1").await.unwrap().unwrap();
+        assert_eq!(state["status"], "completed");
+        let work =
+            json!({"firstRunId": "run:t1:1", "lastRunId": "run:t1:2", "status": "completed"});
+        assert_eq!(state["work"], work);
+        engine.shutdown().await;
+    }
+    die_during_a_turn(&db, "c3").await;
+    let (engine, _provider) = open(&db);
+    run_to_end(&engine, "t1", "run:t1:4").await;
+    for (run, first, last) in [(1, 1, 2), (2, 1, 2), (3, 3, 4), (4, 3, 4)] {
+        let state = engine.thread_run("t1", &format!("run:t1:{run}"));
+        let work = state.await.unwrap().unwrap()["work"].clone();
+        let name = |n: u32| format!("run:t1:{n}");
+        assert_eq!(
+            work,
+            json!({"firstRunId": name(first), "lastRunId": name(last), "status": "completed"})
+        );
+    }
+    assert!(engine.thread_run("t1", "run:t1:9").await.unwrap().is_none());
+}
+
 /// Sets or removes the stopped process's start mark, as an older server would have left it.
 fn set_server_start(db: &TempDb, at: Option<i64>) {
     let conn = rusqlite::Connection::open(db.path()).unwrap();

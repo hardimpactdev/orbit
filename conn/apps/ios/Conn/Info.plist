@@ -42,7 +42,7 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Conn connects to your Orbit devices on the local network.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Conn records your voice to dictate messages.</string>
+	<string>Conn uses the microphone to dictate messages and for voice calls with Codex.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Conn uses speech recognition on this device to turn your dictation into text.</string>
 	<key>UIApplicationSceneManifest</key>

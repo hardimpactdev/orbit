@@ -60,6 +60,7 @@ mod link_requests;
 mod live_preview;
 mod maintenance;
 mod membership;
+mod orbit_tasks;
 mod outbox;
 mod outline;
 mod output;
@@ -71,6 +72,7 @@ mod reads;
 mod restart;
 pub mod retention;
 mod rollback;
+mod run_work;
 mod runner;
 mod secret_requests;
 mod settlement;
@@ -108,11 +110,17 @@ pub use fold::{SearchField, field_holds_words, fold, fold_field, fold_search_que
 pub use guard::{
     CommitDecision, CommitGate, DispatchGuard, GuardRule, OwnedMessage, is_frozen_message,
 };
+pub use orbit_tasks::{
+    OrbitAgentTurn, OrbitChainEnd, OrbitCompletion, OrbitResult, OrbitSettleTarget,
+    OrbitTaskChange, OrbitTaskSync, OrbitTasksSynced, OrbitWakeOutcome, is_orbit_run,
+    orbit_wake_id, scoped_id,
+};
 pub use restart::RestartPolicy;
 pub use retention::{
     CompactionReport, DEFAULT_RETENTION_DAYS, RETENTION_DAYS_ENV, RetentionReport,
     compact_v2_storage, configured_retention_days, retention_evidence, run_retention_sweep,
 };
+pub use runner::voice_call::{StartVoiceCall, VoiceCallEvent, VoiceCallRefusal};
 pub use store::MaintenanceReport;
 pub use streaming::ResponseStreamingMode;
 pub use thread_actor::{
@@ -509,6 +517,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// send was admitted: upstream's `ThreadManagementThreadArchivedError`.
 pub const THREAD_ARCHIVED_ERROR: &str = "ThreadManagementThreadArchivedError";
 
+/// A thread launch named a folder that belongs to another registered project.
+pub const FOLDER_OWNED_BY_OTHER_PROJECT: &str = "folder_owned_by_other_project";
+
 /// The `_tag` a refused dispatch's or launch's `cause` carries when the provider admission hook
 /// refused its model selection. `cause.refusal` names the refused part
 /// ([`SelectionRefusalKind::tag`]): `model`, `effort` or `option`.
@@ -564,6 +575,10 @@ pub fn send_refusal(thread: &Value) -> Option<String> {
         )
     })
 }
+
+/// The `cause._tag` of a dispatch refused because the thread is in a voice call. The refusal is
+/// not recorded: the same command goes through once the call ended.
+pub const IN_VOICE_CALL_ERROR: &str = "OrchestrationThreadInVoiceCallError";
 
 /// Settled: the user is done with the thread, so only the user starts work in it, and no
 /// scheduled task bound to it is enabled. `thread` is a thread row or a projection's `thread`.
@@ -690,7 +705,8 @@ pub trait Engine: Send + Sync {
     }
 
     /// The state of exactly one run (`turn_failure.rs`): its status and, once it failed, the
-    /// error class, code and typed reason. `None` for an unknown or deleted thread or run.
+    /// error class, code and typed reason. `work` says where the run's work stands
+    /// (`run_work.rs`): another run goes on with it after a restart or a notice. `None` for an unknown or deleted thread or run.
     fn thread_run(
         &self,
         _thread_id: &str,
@@ -963,6 +979,30 @@ pub trait Engine: Send + Sync {
         })
     }
 
+    /// Starts a voice call on an idle Codex thread. Its answer, then its one end, arrive on the
+    /// subscription; dropping it ends the call.
+    fn start_voice_call(
+        &self,
+        _input: StartVoiceCall,
+    ) -> Subscription<VoiceCallEvent, VoiceCallRefusal> {
+        let (events, received) = mpsc::channel(1);
+        let _ = events.try_send(Err(VoiceCallRefusal::Unsupported(
+            "This engine has no voice calls.",
+        )));
+        received
+    }
+
+    /// Asks `owner`'s call to end; its subscription reports the end. Repeats, and a stop for a
+    /// call that ended, change nothing.
+    fn stop_voice_call(
+        &self,
+        _owner: u64,
+        _thread_id: &str,
+        _call_id: &str,
+    ) -> Result<(), VoiceCallRefusal> {
+        Ok(())
+    }
+
     /// Records a link card (`link_request.record`) without exposing an internal command
     /// through client dispatch.
     fn record_link_request(&self, _input: Value) -> BoxFuture<'_, Result<(), String>> {
@@ -976,6 +1016,128 @@ pub trait Engine: Send + Sync {
     fn sync_pull_request_watch(&self, _command: Value) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(std::future::ready(Err(
             "Pull request watches are not supported.".into(),
+        )))
+    }
+
+    /// Applies one change to the Orbit tasks a thread owns, and answers how the thread stands to
+    /// it. `None` means no live thread. Not a client command: the Hub is the source.
+    fn sync_orbit_task(
+        &self,
+        _thread_id: &str,
+        _sync: OrbitTaskSync,
+    ) -> BoxFuture<'_, Result<Option<OrbitTasksSynced>, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
+    }
+
+    /// Links an Orbit task's pull request to the thread, once ever per thread and pull request: a
+    /// link the user removed stays removed. `false`: `sync`, the delivery that names it, is
+    /// superseded, which the write that links checks.
+    fn link_orbit_pull_request(
+        &self,
+        _thread_id: &str,
+        _key: &conn_source_control_core::registry::thread_keys::ThreadPullRequestKey,
+        _url: &str,
+        _sync: &OrbitTaskSync,
+    ) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
+    }
+
+    /// Dispatches the message event `event_key` of delivery `sync` wakes its thread with. The
+    /// write that admits it also records the event, once ever per thread, and refuses it when
+    /// the delivery is superseded or the thread archived. `lasting`: the kind of a wake that no
+    /// later wake of another kind replaces while it waits.
+    fn post_orbit_wake(
+        &self,
+        _command: Command,
+        _sync: &OrbitTaskSync,
+        _event_key: &str,
+        _lasting: Option<&str>,
+    ) -> BoxFuture<'_, Result<OrbitWakeOutcome, EngineError<DispatchCommandError>>> {
+        unsupported("Orbit task wakes")
+    }
+
+    /// Attaches the agent turn that delivery `sync` names as a remote task of the thread, once per
+    /// thread and turn. Answers the task that follows the turn, for the caller to follow, or
+    /// `None` when the turn's end wakes nobody here. `label` names the turn's environment.
+    /// `result` ends the turn in the same write, unless it has a result.
+    fn attach_orbit_agent(
+        &self,
+        _thread_id: &str,
+        _sync: &OrbitTaskSync,
+        _turn: &OrbitAgentTurn,
+        _label: &str,
+        _result: Option<&OrbitResult>,
+    ) -> BoxFuture<'_, Result<Option<String>, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
+    }
+
+    /// Bound completions whose after-run watchers must be restored on restart.
+    fn pending_orbit_settlements(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<(OrbitCompletion, String)>, String>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// What a finished task chain waits for before it settles its thread. `None`: nothing more.
+    fn orbit_settle_target(
+        &self,
+        _completion: &OrbitCompletion,
+    ) -> BoxFuture<'_, Result<Option<OrbitSettleTarget>, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
+    }
+
+    /// Waits while the wake of `completion` still has an unsettled steer outbox row, then returns
+    /// its current settle target. Returns `Ok(None)` if the completion is over or the engine is
+    /// shutting down.
+    fn await_orbit_settle_target(
+        &self,
+        _completion: &OrbitCompletion,
+    ) -> BoxFuture<'_, Result<Option<OrbitSettleTarget>, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
+    }
+
+    /// The run the wake of `completion` first started or steered into, before any rebind.
+    fn orbit_wake_origin_run(
+        &self,
+        _completion: &OrbitCompletion,
+    ) -> BoxFuture<'_, Result<Option<String>, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
+    }
+
+    /// Ends a declined settlement without settling. False means the watcher must
+    /// recheck the target because a steer or rebind may have moved the wake.
+    fn keep_orbit_completion(
+        &self,
+        _completion: &OrbitCompletion,
+        _run_id: &str,
+    ) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
+    }
+
+    /// Settles the thread of a finished task chain, unless it may not settle by itself any more:
+    /// the completion then ends without a settle. An error leaves the completion waiting, as when
+    /// a run after `latest_run_id` started.
+    fn settle_orbit_completion(
+        &self,
+        _completion: &OrbitCompletion,
+        _latest_run_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
         )))
     }
 

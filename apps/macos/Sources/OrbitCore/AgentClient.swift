@@ -244,14 +244,20 @@ public struct AgentClient: Sendable {
         }
     }
 
-    public func selfEnroll() async throws -> SelfEnrollEnvelope {
+    /// Asks the Hub once for this Mac's identity. `primaryUser` is the account the Hub may store as the Mac's login user.
+    /// One it can't store stays out of the request, and the Mac still enrolls.
+    public func selfEnroll(primaryUser: String) async throws -> SelfEnrollEnvelope {
         let url = hubBaseURL.appendingPathComponent("api/v1/nodes/whoami/enroll")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 10
+        if Self.isLoginUser(primaryUser) {
+            req.httpBody = try JSONEncoder().encode(["primary_user": primaryUser])
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         let (data, resp): (Data, URLResponse)
         do {
-            (data, resp) = try await URLSession.shared.data(for: req)
+            (data, resp) = try await session.data(for: req)
         } catch {
             throw AgentClientError.hubUnreachable(error.localizedDescription)
         }
@@ -260,18 +266,34 @@ public struct AgentClient: Sendable {
                 .flatMap { ($0["error"] as? [String: Any])?["message"] as? String }
             throw AgentClientError.daemonError(msg ?? "Self-enrollment failed")
         }
-        return try JSONDecoder().decode(SelfEnrollEnvelope.self, from: data)
+        do {
+            return try JSONDecoder().decode(SelfEnrollEnvelope.self, from: data)
+        } catch let error as AgentClientError {
+            throw error
+        } catch {
+            throw AgentClientError.hubRequest("The Hub returned an unexpected response.")
+        }
     }
 
-    public func enroll(who: WhoAmIData, natsSeed: String, primaryUser: String) throws {
+    /// The Hub's rule for a node's login user (`is_login_user` in `crates/proto`).
+    static func isLoginUser(_ user: String) -> Bool {
+        user != "root" && user.range(of: #"\A[a-z_][a-z0-9_-]{0,31}\z"#, options: .regularExpression) != nil
+    }
+
+    /// Hands the agent what the Hub answered, as the Hub wrote it. A field the Hub left out stays out.
+    public func enroll(_ enrollment: SelfEnrollEnvelope, primaryUser: String) throws {
+        let (who, credentials) = (enrollment.data, enrollment.credentials)
         var params: [String: Any] = [
             "node": who.node,
-            "nats_url": who.natsUrl,
             "subject_prefix": who.subjectPrefix,
-            "nats_seed": natsSeed,
             "primary_user": primaryUser,
         ]
+        params["node_id"] = who.id
+        params["nats_url"] = who.natsUrl
+        params["nats_seed"] = credentials.natsSeed
+        params["hub_url"] = who.hubUrl
         params["hub_public_key"] = who.hubPublicKey
+        params["node_seed"] = credentials.nodeSeed
         let _: [String: AnyCodableStub] = try callRaw(method: "enroll", params: params)
     }
 

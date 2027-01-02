@@ -25,6 +25,7 @@ pub(crate) mod devices;
 mod html;
 mod issues;
 mod manage;
+pub(crate) use manage::settle_after_run;
 mod message;
 mod panels;
 mod preview;
@@ -159,6 +160,7 @@ pub(crate) const HANDLED: &[&str] = &[
     "files_selection",
     "files_reveal",
     "panel_open",
+    "panel_close",
     "panel_list_tools",
     "panel_call_tool",
     "panel_set_route",
@@ -429,6 +431,7 @@ async fn call_in(cx: &Cx<'_>, name: &str, args: Args) -> ToolResult {
         "files_definition" => panels::definition(cx, &args).await,
         "files_selection" | "files_reveal" => panels::files(cx, name, &args).await,
         "panel_open" => panels::open(cx, &args).await,
+        "panel_close" => panels::close(cx, &args).await,
         "panel_list_tools" => panels::list_tools(cx, &args).await,
         "panel_call_tool" => panels::call_tool(cx, &args).await,
         "panel_set_route" => panels::set_route(cx, &args).await,

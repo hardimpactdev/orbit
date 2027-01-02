@@ -90,6 +90,35 @@ pub struct Status {
     pub last_error: Option<Error>,
 }
 
+/// Where and with what the next connection begins.
+#[derive(Clone)]
+struct Target {
+    endpoints: Vec<Endpoint>,
+    tls: Arc<rustls::ClientConfig>,
+    tuning: Tuning,
+}
+
+impl Target {
+    /// The target in `config`, and the ticket when that is what proves the client.
+    fn of(config: Config) -> Result<(Self, Option<Vec<u8>>), String> {
+        if config.endpoints.is_empty() {
+            return Err("the bus client has no endpoint".into());
+        }
+        let (identity, ticket) = match config.credentials {
+            Credentials::Certificate { certificate, key } => {
+                (Some(tls::Identity::from_pem(&certificate, &key)?), None)
+            }
+            Credentials::Ticket(ticket) => (None, Some(ticket)),
+        };
+        let target = Self {
+            endpoints: config.endpoints,
+            tls: tls::client(&config.root, identity.as_ref())?,
+            tuning: config.tuning,
+        };
+        Ok((target, ticket))
+    }
+}
+
 /// One connection that was let in.
 #[derive(Debug, Clone)]
 struct Session {
@@ -110,6 +139,7 @@ enum Handler {
 
 struct Shared {
     session_id: Id,
+    target: watch::Sender<Target>,
     ticket: Mutex<Option<Vec<u8>>>,
     session: watch::Sender<Option<Session>>,
     status: watch::Sender<Status>,
@@ -366,19 +396,11 @@ impl Client {
     /// # Errors
     /// The certificate, the key or the root is malformed, or no endpoint is given.
     pub fn start(config: Config) -> Result<Self, String> {
-        if config.endpoints.is_empty() {
-            return Err("the bus client has no endpoint".into());
-        }
-        let (identity, ticket) = match &config.credentials {
-            Credentials::Certificate { certificate, key } => {
-                (Some(tls::Identity::from_pem(certificate, key)?), None)
-            }
-            Credentials::Ticket(ticket) => (None, Some(ticket.clone())),
-        };
-        let tls = tls::client(&config.root, identity.as_ref())?;
+        let (target, ticket) = Target::of(config)?;
         let stop = CancellationToken::new();
         let shared = Arc::new(Shared {
             session_id: new_id().map_err(|e| e.to_string())?,
+            target: watch::Sender::new(target),
             ticket: Mutex::new(ticket),
             session: watch::Sender::default(),
             status: watch::Sender::default(),
@@ -388,7 +410,7 @@ impl Client {
         });
         let driven = Arc::clone(&shared);
         tokio::spawn(async move {
-            let driver = Arc::clone(&driven).drive(config.endpoints, tls, config.tuning);
+            let driver = Arc::clone(&driven).drive();
             driven.stop.run_until_cancelled(driver).await;
             driven.end();
         });
@@ -396,6 +418,19 @@ impl Client {
             shared,
             _stop: Arc::new(stop.drop_guard()),
         })
+    }
+
+    /// Goes on with `config`: a certificate that lasts longer, another root, or another place of the bus. The next connection
+    /// begins with it, at once while there is none. The one there is stays, with all that is open on it, unless `config` no
+    /// longer names the endpoint it goes to: then the client moves, as after a lost connection.
+    ///
+    /// # Errors
+    /// As [`Self::start`]. The client goes on as before then.
+    pub fn renew(&self, config: Config) -> Result<(), String> {
+        let (target, ticket) = Target::of(config)?;
+        *lock(&self.shared.ticket) = ticket;
+        self.shared.target.send_replace(target);
+        Ok(())
     }
 
     /// Leaves the bus, which learns of it now and not only when it misses the client.
@@ -711,24 +746,30 @@ impl Shared {
     }
 
     /// Connects, stays connected, and connects again. It ends only when another Hub took this one's place.
-    async fn drive(
-        self: Arc<Self>,
-        endpoints: Vec<Endpoint>,
-        tls: Arc<rustls::ClientConfig>,
-        tuning: Tuning,
-    ) {
+    async fn drive(self: Arc<Self>) {
+        let mut targets = self.target.subscribe();
         let mut before = false;
         let mut pause = FIRST_PAUSE;
         loop {
+            let target = targets.borrow_and_update().clone();
             let attempt = async {
-                let dialed = endpoints
-                    .iter()
-                    .map(|endpoint| dial(endpoint, &tls, tuning));
-                let link = first(dialed).await?;
-                self.join(link).await
+                let dialed = target.endpoints.iter().map(async |endpoint| {
+                    let link = dial(endpoint, &target.tls, target.tuning).await?;
+                    Ok((link, endpoint))
+                });
+                let (link, endpoint) = first(dialed).await?;
+                Ok::<_, Error>((self.join(link).await?, endpoint))
             };
-            let ended = match timeout(CONNECT, attempt).await {
-                Ok(Ok((session, welcome, control))) => {
+            let attempt = tokio::select! {
+                attempt = timeout(CONNECT, attempt) => attempt,
+                // `self` holds the sender. What this attempt began with counts no more.
+                _ = targets.changed() => {
+                    pause = FIRST_PAUSE;
+                    continue;
+                }
+            };
+            let ended = match attempt {
+                Ok(Ok(((session, welcome, control), endpoint))) => {
                     pause = FIRST_PAUSE;
                     let server_certificate = session.link.peer_certificate().unwrap_or_default();
                     self.hub.send_replace(welcome.hub);
@@ -743,7 +784,15 @@ impl Shared {
                         });
                     });
                     before = true;
-                    let ended = self.stay(&session, control).await;
+                    let ended = tokio::select! {
+                        ended = self.stay(&session, control) => ended,
+                        () = moved(&mut targets, endpoint) => {
+                            let elsewhere = "the client goes to another address of the bus";
+                            let reason = Refusal::new(code::SHUTDOWN, elsewhere);
+                            session.link.close(&reason);
+                            reason.into()
+                        }
+                    };
                     self.session.send_replace(None);
                     self.hub.send_replace(HubPresence::Offline);
                     ended
@@ -761,8 +810,10 @@ impl Shared {
                 self.stop.cancel();
                 return;
             }
-            sleep(jittered(pause)).await;
-            pause = (pause * 2).min(LONGEST_PAUSE);
+            pause = tokio::select! {
+                () = sleep(jittered(pause)) => (pause * 2).min(LONGEST_PAUSE),
+                _ = targets.changed() => FIRST_PAUSE,
+            };
         }
     }
 
@@ -969,6 +1020,15 @@ impl Shared {
                 }
             }
         }
+    }
+}
+
+/// Waits until the client is to go on without `endpoint`.
+async fn moved(targets: &mut watch::Receiver<Target>, endpoint: &Endpoint) {
+    let elsewhere = |target: &Target| !target.endpoints.contains(endpoint);
+    if targets.wait_for(elsewhere).await.is_err() {
+        // The client that holds the sender ended, and with it all that waits here.
+        std::future::pending::<()>().await;
     }
 }
 

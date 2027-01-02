@@ -7,7 +7,7 @@ use chrono::Utc;
 use laravel::Application;
 use orbit_extension::{OperationStatus, Refusal};
 use orbit_proto::{
-    conn::{Event, Observation, ReceiptFile},
+    conn::{Event, Observation, OpenRequest, ReceiptFile, RequestKind, Standing},
     instance_check::{Checked, Commit},
 };
 use serde_json::json;
@@ -858,7 +858,9 @@ async fn refuses_recovery_when_late_acceptance_or_settlement_races_instance_chec
         last_progress_at: Some(Utc::now()),
         baseline_progress: None,
         progress: None,
+        checkpoint: None,
         ended_at: None,
+        unreachable: false,
     };
     store::save(task.id, &wf).await.unwrap();
     tasks_store::sql(
@@ -969,6 +971,8 @@ async fn handles_recovery_retries_interrupted_check_and_mismatched_replays(_app:
         .unwrap_err();
     assert_eq!(err.code, "tasks.already_finishing");
 
+    // The failed task parks while nobody is there; the retry finds its task instance awake again.
+    super::wake_tests::rested(&fake).await;
     // Gate the retried `tasks.check` so we can verify in-flight idempotent retries.
     let check_entered = Arc::new(Notify::new());
     let check_gate = Arc::new(Notify::new());
@@ -1216,4 +1220,65 @@ async fn objective_check_task_objective_recovery_requires_and_records_the_exact_
         .unwrap();
     assert!(replay.already_finishing);
     assert_eq!(fake.check_calls.lock().unwrap().len(), 2);
+}
+
+/// The thread of an unacknowledged dispatch was stopped. That answers no request and settles nothing: its subagents may still
+/// work. Only the settle after it lets the recovery go on, however the node's statement is told again.
+#[laravel::test(app = app)]
+async fn a_stopped_run_does_not_let_a_recovery_finish_before_its_work_settles(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (task, pending_request_id) = dispatch_failed_task(&fake).await;
+    let input = recovery_input(HEAD, pending_request_id);
+    fake.receipts
+        .lock()
+        .unwrap()
+        .insert(pending_request_id.to_string(), delivery_receipt_file(HEAD));
+    let states = |standing, open: &[&str]| Event::Current {
+        run_id: "run-late".into(),
+        standing,
+        requests: open
+            .iter()
+            .map(|id| OpenRequest {
+                request_id: (*id).into(),
+                kind: RequestKind::Input,
+                run_id: Some("run-late".into()),
+            })
+            .collect(),
+    };
+    let run_id = || "run-late".to_owned();
+    let asks = Event::Input {
+        request_id: "req-1".into(),
+        run_id: Some(run_id()),
+    };
+    let waits = Some("tasks.awaiting_input");
+    let works = Some("tasks.turn_in_progress");
+    for (n, (event, refusal)) in [
+        (states(Standing::Running, &[]), works),
+        (asks, waits),
+        (states(Standing::Stopped, &["req-1"]), waits),
+        (states(Standing::Stopped, &[]), works),
+        (states(Standing::Unreachable, &[]), works),
+        (states(Standing::Stopped, &[]), works),
+        (Event::WorkSettled { run_id: run_id() }, None),
+        (states(Standing::Settled, &[]), None),
+        // Another run began meanwhile.
+        (states(Standing::Running, &[]), works),
+        (states(Standing::Settled, &[]), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        observe(
+            Arc::clone(&host),
+            &obs(&format!("ev-{n}"), "thread-late", event),
+        )
+        .await
+        .unwrap();
+        let fresh = tasks::find(task.id).await.unwrap();
+        let checked = check_interactive_finish(&*host, &fresh, &input).await;
+        assert_eq!(checked.err().map(|error| error.code), refusal, "{n}");
+    }
+    let outcome = interactive_finish(&host, task.id, input).await.unwrap();
+    assert!(!outcome.already_finishing);
 }

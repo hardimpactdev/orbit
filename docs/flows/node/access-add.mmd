@@ -22,7 +22,12 @@ sequenceDiagram
     %%> What it does:
     %%> - verifies both nodes exist (`404 not_found`) and inserts the `node_access` grant if missing in one transaction
     %%> Not included:
-    %%> - no node contact, no Operation, no NATS action
+    %%> - no Operation, and no node contact that the request waits for
+    opt the serving node is online and can run Terminal
+      G-)G: Check its Terminal order<br/>remote_control_terminal.converge
+      %%> What it does:
+      %%> - after the commit, sends the serving node its Terminal order in the background when the grant changed it: with Terminal on, `allowed_peers` now has the consumer's WireGuard address (see `node/converge`)
+    end
     %% deviation: uses node names and returns data without meta wrapper — standard single-record API envelope
     G-->>C: 200 Grant<br/>data
     %%> Result:

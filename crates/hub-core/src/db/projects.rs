@@ -214,6 +214,21 @@ pub async fn get_project(slug: &str) -> Result<Option<Project>> {
         .transpose()
 }
 
+/// The one of the Projects `among` that `name` is the slug of, or else the ID. One that is not among them takes no part in it.
+pub async fn named(name: &str, among: &[i64]) -> Result<Option<i64>> {
+    let among = serde_json::to_string(among)
+        .map_err(|error| laravel::Error::msg(format!("encode the Projects: {error}")))?;
+    sql(
+        "SELECT id FROM projects
+         WHERE id IN (SELECT value FROM json_each(?2)) AND (slug = ?1 COLLATE NOCASE OR CAST(id AS TEXT) = ?1)
+         ORDER BY slug = ?1 COLLATE NOCASE DESC LIMIT 1",
+    )?
+    .bind(name)
+    .bind(among)
+    .scalar()
+    .await
+}
+
 pub async fn github_app_projects(repository: &str) -> Result<Vec<i64>> {
     sql("SELECT id FROM projects
          WHERE source_access = 'github_app' AND repository_identity = ?1 COLLATE NOCASE
@@ -325,12 +340,16 @@ pub async fn project_codes() -> Result<Vec<String>> {
         .collect()
 }
 
+/// Records a Project under an ID that none had before: the event counters keep the series of a destroyed one, and SQLite
+/// alone would give the ID of the newest again.
 pub async fn insert_project(f: &ProjectFields, now: DateTime<Utc>) -> Result<Project> {
+    let counted = super::counters::newest_project().await?;
     sql(
-        "INSERT INTO projects (name, slug, code, type, repository_url, repository_identity,
+        "INSERT INTO projects (id, name, slug, code, type, repository_url, repository_identity,
              source_access, default_branch, root, node, created_at, updated_at, instructions, mail,
              php_version, bun_version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE((SELECT id FROM nodes WHERE name = ?10), ?10), ?11, ?11, ?12, ?13, ?14, ?15)",
+         VALUES (1 + max(?16, (SELECT COALESCE(max(id), 0) FROM projects)),
+             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE((SELECT id FROM nodes WHERE name = ?10), ?10), ?11, ?11, ?12, ?13, ?14, ?15)",
     )?
     .bind(&f.name)
     .bind(&f.slug)
@@ -347,12 +366,26 @@ pub async fn insert_project(f: &ProjectFields, now: DateTime<Utc>) -> Result<Pro
     .bind(f.mail.as_str())
     .bind(&f.php_version)
     .bind(&f.bun_version)
+    .bind(counted)
     .update()
     .await?;
-    Ok(get_project(&f.slug).await?.expect("inserted project"))
+    let project = get_project(&f.slug).await?.expect("inserted project");
+    super::counters::expect_project(project.id).await?;
+    Ok(project)
 }
 
+/// Writes the fields of a Project. What was read of a repository that it has no longer goes at once
+/// ([`super::pull_requests::project_changes`]).
 pub async fn update_project(id: i64, f: &ProjectFields, now: DateTime<Utc>) -> Result<Project> {
+    super::transaction(async |_| {
+        let identity = f.repository_identity.as_deref();
+        super::pull_requests::project_changes(id, identity, &f.source_access).await?;
+        write_project(id, f, now).await
+    })
+    .await
+}
+
+async fn write_project(id: i64, f: &ProjectFields, now: DateTime<Utc>) -> Result<Project> {
     sql(
         "UPDATE projects SET name = ?2, slug = ?3, code = ?4, type = ?5, repository_url = ?6,
              repository_identity = ?7, source_access = ?8, default_branch = ?9, root = ?10,

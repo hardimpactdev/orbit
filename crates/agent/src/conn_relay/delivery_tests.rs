@@ -485,3 +485,425 @@ async fn a_rollout_message_tells_a_failed_reply_from_one_never_sent() {
         .unwrap_err();
     assert_eq!(error.code(), MESSAGE_UNAVAILABLE);
 }
+
+fn task_event() -> orbit_proto::rpc::TaskDeliver {
+    let event = json!({
+        "environmentId": "env-1", "threadId": "t1", "eventKey": "task:41:seq:9:review_finished", "sequence": 9,
+        "eventKind": "review_finished", "wake": true,
+        "task": {"taskId": 41, "taskKey": "ACME-3", "projectSlug": "acme", "title": "Fix the menu",
+            "mode": "manual", "status": "reviewing", "stage": "reviewing", "gate": "review_finished",
+            "queuePosition": null, "chainIndex": null, "chainTotal": null, "chainComplete": false,
+            "needsAttention": false, "attentionReason": null, "taskInstanceEnvironmentId": null,
+            "taskInstanceProjectId": null, "branch": null, "commit": null, "pullRequest": null,
+            "nextTaskKey": null, "summary": "ACME-3 was reviewed.",
+            "activeAgent": {"environmentId": "env-7", "threadId": "t7", "runId": "run:t7:1", "role": "implementer",
+                "title": "Implementer agent · Fix the menu"}, "updatedAt": "2026-01-01T00:00:00.000000001Z"}
+    });
+    orbit_proto::rpc::TaskDeliver {
+        instance_id: Some(7),
+        event: serde_json::from_value(event).unwrap(),
+    }
+}
+
+/// A Conn Server that answers each task event with `status` and `body`, and how many it got.
+async fn task_server(status: StatusCode, body: String) -> ConnServer {
+    task_endpoint(
+        "/api/orbit/tasks/deliver",
+        serde_json::to_value(task_event().event).unwrap(),
+        status,
+        body,
+    )
+    .await
+}
+
+async fn task_endpoint(
+    path: &str,
+    expected: Value,
+    status: StatusCode,
+    body: String,
+) -> ConnServer {
+    let posts = Arc::new(AtomicUsize::new(0));
+    let count = posts.clone();
+    let verified = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let checked = verified.clone();
+    let respond = move |headers: HeaderMap, Json(request): Json<Value>| async move {
+        count.fetch_add(1, Ordering::SeqCst);
+        assert!(checked.load(Ordering::SeqCst));
+        assert!(headers["authorization"] == format!("Bearer {TOKEN}"));
+        assert_eq!(request, expected);
+        (status, [("content-type", "application/json")], body)
+    };
+    let router = Router::new()
+        .route(
+            "/.well-known/conn/environment",
+            get(move |headers: HeaderMap| async move {
+                assert!(!headers.contains_key("authorization"));
+                verified.store(true, Ordering::SeqCst);
+                Json(json!({"environmentId":"env-1"}))
+            }),
+        )
+        .route(path, post(respond));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    ConnServer { origin, posts }
+}
+
+#[tokio::test]
+async fn task_deliver_tells_a_refusal_for_good_from_one_to_try_again() {
+    use orbit_proto::rpc::TaskDeliverReply as Reply;
+    for (status, body, expected) in [
+        (
+            200,
+            r#"{"posted":false,"synced":true,"attached":true}"#,
+            "delivered false true true",
+        ),
+        // A Conn Server that attaches no subagents never says so.
+        (
+            200,
+            r#"{"posted":true,"synced":true}"#,
+            "delivered true true false",
+        ),
+        (
+            200,
+            r#"{"posted":false,"synced":false}"#,
+            "delivered false false false",
+        ),
+        (200, r#"{"posted":true}"#, "retryable conn.unavailable"),
+        (
+            400,
+            r#"{"reason":"invalid_event"}"#,
+            "permanent conn.invalid_event",
+        ),
+        (422, "missing field `task`", "permanent conn.invalid_event"),
+        (
+            404,
+            r#"{"reason":"thread_not_found"}"#,
+            "permanent conn.thread_missing",
+        ),
+        // A Conn Server without the route.
+        (
+            404,
+            r#"{"error":"not found"}"#,
+            "retryable conn.unavailable",
+        ),
+        (
+            409,
+            r#"{"reason":"thread_archived"}"#,
+            "permanent conn.thread_archived",
+        ),
+        (
+            409,
+            r#"{"reason":"environment_mismatch"}"#,
+            "permanent conn.environment_mismatch",
+        ),
+        (
+            401,
+            r#"{"reason":"unauthorized"}"#,
+            "retryable conn.unavailable",
+        ),
+        (
+            500,
+            r#"{"reason":"task_delivery_failed"}"#,
+            "retryable conn.unavailable",
+        ),
+        (502, "fake-prompt-secret", "retryable conn.unavailable"),
+    ] {
+        let server = task_server(StatusCode::from_u16(status).unwrap(), body.into()).await;
+        let posts = server.posts.clone();
+        let relay = Relay::new(server, "/srv/workspace").unwrap();
+        let reply = relay.task_deliver(task_event(), no_host).await;
+        assert!(!format!("{reply:?}").contains(TOKEN));
+        let told = match reply {
+            Reply::Delivered {
+                posted,
+                synced,
+                attached,
+            } => format!("delivered {posted} {synced} {attached}"),
+            Reply::Permanent { code, .. } => format!("permanent {code}"),
+            Reply::Retryable { code, .. } => format!("retryable {code}"),
+        };
+        assert_eq!(told, expected, "{status} {body}");
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn host_delivery_classifies_discovery_errors_without_exposing_session_output() {
+    use orbit_proto::rpc::TaskDeliverReply as Reply;
+    let relay = Relay::new(Absent, "/srv/workspace").unwrap();
+    for error in [
+        "Operation not permitted (os error 1)",
+        "EACCES",
+        "EPERM",
+        "PermissionDenied",
+        "Permission denied (os error 13)",
+    ] {
+        let mut call = task_event();
+        call.instance_id = None;
+        let reply = relay
+            .task_deliver(call, move |_| {
+                Err(format!("conn.host_conn_server_missing: {TOKEN} {error}"))
+            })
+            .await;
+        let Reply::Retryable { code, message } = reply else {
+            panic!("permission errors must retry")
+        };
+        assert_eq!(code, "conn.unavailable");
+        assert!(message.contains("permission_denied") && message.contains("Full Disk Access"));
+        assert!(!message.contains(TOKEN));
+    }
+    let mut call = task_event();
+    call.instance_id = None;
+    let reply = relay
+        .task_deliver(call, |_| Err(format!("conn.environment_mismatch: {TOKEN}")))
+        .await;
+    assert!(
+        matches!(reply, Reply::Permanent { code, message } if code == "conn.environment_mismatch" && !message.contains(TOKEN))
+    );
+}
+
+#[tokio::test]
+async fn task_deliver_reaches_the_nodes_own_conn_server_and_no_other_environment() {
+    use orbit_proto::rpc::TaskDeliverReply as Reply;
+    let relay = Relay::new(Absent, "/srv/workspace").unwrap();
+    let ok = || task_server(StatusCode::OK, r#"{"posted":true,"synced":true}"#.into());
+    let host = ok().await;
+    let mut call = task_event();
+    call.instance_id = None;
+    let reply = relay
+        .task_deliver(call, move |environment| {
+            assert_eq!(environment, "env-1");
+            host.prompt()
+        })
+        .await;
+    let delivered = Reply::Delivered {
+        posted: true,
+        synced: true,
+        attached: false,
+    };
+    assert_eq!(reply, delivered);
+
+    let server = ok().await;
+    let posts = server.posts.clone();
+    let mut call = task_event();
+    call.event.environment_id = "env-2".into();
+    let relay = Relay::new(server, "/srv/workspace").unwrap();
+    let reply = relay.task_deliver(call, no_host).await;
+    assert!(
+        matches!(&reply, Reply::Permanent { code, .. } if code == "conn.environment_mismatch"),
+        "{reply:?}"
+    );
+    assert_eq!(posts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn task_deliver_to_an_asleep_or_silent_instance_can_be_sent_again() {
+    use orbit_proto::rpc::TaskDeliverReply as Reply;
+    for instance in [7, 8] {
+        let relay = Relay::new(Absent, "/srv/workspace").unwrap();
+        let mut call = task_event();
+        call.instance_id = Some(instance);
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            relay.task_deliver(call, no_host),
+        )
+        .await
+        .expect("reply within Hub's deadline");
+        assert!(
+            matches!(&reply, Reply::Retryable { code, .. } if code == "conn.unavailable"),
+            "{reply:?}"
+        );
+    }
+}
+
+mod owner_thread {
+    use super::*;
+    use orbit_proto::rpc::{TaskOwnerThread, TaskOwnerThreadReply as Reply, TaskTurnModel};
+
+    fn owner() -> TaskOwnerThread {
+        TaskOwnerThread {
+            instance_id: Some(7),
+            environment_id: "env-1".into(),
+            request_id: "550e8400-e29b-41d4-a716-446655440000".parse().unwrap(),
+            title: "ACME-3: Fix the menu".into(),
+            model: TaskTurnModel {
+                instance_id: "codex".into(),
+                model: "gpt-5.4".into(),
+                effort: Some("high".into()),
+            },
+        }
+    }
+
+    async fn server(status: u16, body: String) -> ConnServer {
+        task_endpoint("/api/orbit/tasks/owner-thread", json!({
+            "environmentId":"env-1", "requestId":"550e8400-e29b-41d4-a716-446655440000",
+            "title":"ACME-3: Fix the menu","model":{"instanceId":"codex","model":"gpt-5.4","effort":"high"}
+        }), StatusCode::from_u16(status).unwrap(), body).await
+    }
+
+    async fn send(status: u16, body: String) -> Reply {
+        let server = server(status, body).await;
+        let posts = server.posts.clone();
+        let reply = Relay::new(server, "/srv/workspace")
+            .unwrap()
+            .task_owner_thread(owner(), no_host)
+            .await;
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        assert!(!format!("{reply:?}").contains(TOKEN));
+        reply
+    }
+
+    const OWNER_THREAD_ID: &str = "orbit-task-owner:550e8400-e29b-41d4-a716-446655440000";
+
+    #[tokio::test]
+    async fn routes_creation_and_replay_only_to_the_verified_environment() {
+        let result = |created| json!({"threadId":OWNER_THREAD_ID,"created":created}).to_string();
+        assert_eq!(
+            send(200, result(true)).await,
+            Reply::Created {
+                thread_id: OWNER_THREAD_ID.into(),
+                created: true
+            }
+        );
+        let host = server(200, result(false)).await;
+        let mut call = owner();
+        call.instance_id = None;
+        let relay = Relay::new(Absent, "/srv/workspace").unwrap();
+        let reply = relay
+            .task_owner_thread(call, move |environment| {
+                assert_eq!(environment, "env-1");
+                host.prompt()
+            })
+            .await;
+        assert_eq!(
+            reply,
+            Reply::Created {
+                thread_id: OWNER_THREAD_ID.into(),
+                created: false
+            }
+        );
+
+        let server = server(200, result(true)).await;
+        let posts = server.posts.clone();
+        let relay = Relay::new(server, "/srv/workspace").unwrap();
+        let mut call = owner();
+        call.environment_id = "env-2".into();
+        let reply = relay.task_owner_thread(call, no_host).await;
+        assert!(matches!(reply,Reply::Permanent{code,..} if code == "conn.environment_mismatch"));
+        assert_eq!(posts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn classifies_permanent_refusals_with_fixed_agent_text() {
+        for (status, reason, expected, expected_message) in [
+            (
+                400,
+                "model_refused",
+                "tasks.model_refused",
+                "Conn refused the task owner model",
+            ),
+            (
+                400,
+                "effort_refused",
+                "tasks.effort_refused",
+                "Conn refused the task owner effort",
+            ),
+            (
+                400,
+                "invalid_request",
+                "conn.invalid_request",
+                "Conn refused the task owner request",
+            ),
+            (
+                400,
+                "other",
+                "conn.invalid_request",
+                "Conn refused the task owner request",
+            ),
+            (
+                422,
+                "model_refused",
+                "conn.invalid_request",
+                "Conn refused the task owner request",
+            ),
+            (
+                409,
+                "environment_mismatch",
+                "conn.environment_mismatch",
+                "Conn serves another environment",
+            ),
+            (
+                409,
+                "thread_archived",
+                "conn.thread_archived",
+                "The task owner thread is archived",
+            ),
+        ] {
+            for untrusted in [
+                format!("Bearer {TOKEN}"),
+                "bare-secret-api-key-123456".to_owned(),
+                "Unknown model".to_owned(),
+            ] {
+                let body = json!({"reason":reason,"message":untrusted});
+                let reply = send(status, body.to_string()).await;
+                assert_eq!(
+                    reply,
+                    Reply::Permanent {
+                        code: expected.into(),
+                        message: expected_message.into(),
+                    }
+                );
+            }
+        }
+        for status in [400, 422] {
+            let reply = send(status, format!("bad input {TOKEN}")).await;
+            assert_eq!(
+                reply,
+                Reply::Permanent {
+                    code: "conn.invalid_request".into(),
+                    message: "Conn refused the task owner request".into(),
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_unavailable_servers_and_malformed_success_without_leaking_bodies() {
+        for status in [401, 403, 404, 405, 409, 500, 503] {
+            let reply = send(
+                status,
+                json!({"reason":"model_refused","message":TOKEN}).to_string(),
+            )
+            .await;
+            assert!(matches!(reply, Reply::Retryable{code,..} if code == "conn.unavailable"));
+        }
+        for body in [
+            TOKEN.to_owned(),
+            json!({"threadId":" ","created":true}).to_string(),
+            json!({"threadId":"t1","created":true}).to_string(),
+            json!({"threadId":TOKEN,"created":true}).to_string(),
+            json!({"threadId":"orbit-task-owner:550e8400-e29b-41d4-a716-446655440001","created":true}).to_string(),
+            json!({"threadId":OWNER_THREAD_ID,"created":1}).to_string(),
+            json!({"created":false}).to_string(),
+            "x".repeat(65537),
+        ] {
+            assert!(
+                matches!(send(200,body).await,Reply::Retryable{code,..} if code == "conn.unavailable")
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_unreachable_and_timed_out_sessions() {
+        let relay = Relay::new(Absent, "/srv/workspace").unwrap();
+        for id in [7, 8] {
+            let mut call = owner();
+            call.instance_id = Some(id);
+            let reply = relay.task_owner_thread(call, no_host).await;
+            assert!(
+                matches!(reply,Reply::Retryable{code,message} if code == "conn.unavailable" && !message.contains(TOKEN))
+            );
+        }
+    }
+}

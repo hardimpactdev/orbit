@@ -211,7 +211,7 @@ impl ActionsClient {
                 source.repository_id,
                 permission,
                 |grant| async move {
-                    let jwt = credentials.jwt()?;
+                    let jwt = credentials.jwt().await?;
                     mint(api, &jwt, source, grant).await
                 },
             )
@@ -974,8 +974,10 @@ async fn repository_client(
         full_name: String,
     }
 
-    let jwt = Credentials::stored().await?.jwt()?;
-    let (installation_id, _) = super::token::installation(api, repository, &jwt).await?;
+    let installation_id = super::read_cache::resolve()
+        .await?
+        .installation_id(api, repository)
+        .await?;
     let client = ActionsClient::connect(
         api,
         Source {

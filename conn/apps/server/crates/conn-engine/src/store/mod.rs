@@ -38,7 +38,7 @@ mod write;
 mod tests;
 
 pub(crate) use changes::SUPERSEDED_EVENTS_KEEP;
-pub(crate) use lease::{Lease, NOT_OWNER, lease_guard, owns};
+pub(crate) use lease::{Lease, NOT_OWNER, Owner, lease_guard, owns};
 pub use maintenance::MaintenanceReport;
 pub(crate) use maintenance::{
     CLEANUP_EVENT_BATCH, INCREMENTAL_VACUUM_PAGES, RECEIPT_PRUNE_BATCH, Reclaim, SupersededPass,
@@ -50,7 +50,10 @@ pub(crate) use read_pool::ReadPool;
 #[cfg(test)]
 pub(crate) use receipts::RECEIPT_SQL;
 pub(crate) use receipts::{Receipt, ReceiptKey, ReceiptOwner, StoredOwner};
+pub(crate) use schema::LEGACY_CLEANUP_SCHEMA;
+use schema::{ROW_EVENT_TYPES, SCHEMA, migrate};
 pub(crate) use search::readable_search_text;
+use starts::StartLedger;
 #[cfg(test)]
 pub(crate) use task_history::{TASK_CHILDREN_SQL, TASK_EXPORT_SQL};
 #[cfg(test)]
@@ -61,11 +64,6 @@ pub(crate) use wakes::ThreadWakes;
 pub(crate) use write::{
     Draft, Instance, cap_inline_tool_output, cap_inline_tool_output_without_cold,
 };
-
-use lease::Owner;
-pub(crate) use schema::LEGACY_CLEANUP_SCHEMA;
-use schema::{ROW_EVENT_TYPES, SCHEMA, migrate};
-use starts::StartLedger;
 
 pub(crate) type StoreResult<T> = Result<T, String>;
 
@@ -157,6 +155,8 @@ pub(crate) struct Store {
     pub(crate) shell_published: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     /// One wake per subscribed thread, raised by a commit that appended to that thread.
     pub(crate) thread_wakes: std::sync::Arc<ThreadWakes>,
+    /// The threads in a voice call, for the commands that must not run beside one.
+    pub(crate) voice_calls: std::sync::Arc<crate::runner::voice_call::VoiceCalls>,
     pub(crate) limit_recovery_wake: std::sync::Arc<tokio::sync::Notify>,
     /// The engine that may write here ([`Store::take_ownership`]); `None` for a store opened
     /// without an engine.
@@ -252,6 +252,8 @@ pub(crate) struct Tx<'a> {
     now: String,
     /// Threads whose shell row may have changed, with the last sequence that touched them.
     touched: Vec<(String, u64)>,
+    /// A failed, interrupted or cancelled run may end a waiting Orbit completion.
+    unsuccessful_run: bool,
     pub(crate) generates_titles: bool,
     providers: &'a conn_provider::ProviderSet,
     starts: &'a mut StartLedger,
@@ -263,6 +265,7 @@ pub(crate) struct Tx<'a> {
     shell_published: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     shell_written: bool,
     thread_wakes: std::sync::Arc<ThreadWakes>,
+    voice_calls: std::sync::Arc<crate::runner::voice_call::VoiceCalls>,
     /// Threads this write appended an event to, for their wakes.
     appended: Vec<String>,
     limit_recovery_wake: std::sync::Arc<tokio::sync::Notify>,
@@ -292,6 +295,8 @@ impl Store {
         conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
         conn.execute_batch(SCHEMA).map_err(err)?;
         conn.execute_batch(LEGACY_CLEANUP_SCHEMA).map_err(err)?;
+        conn.execute_batch(crate::orbit_tasks::SCHEMA)
+            .map_err(err)?;
         // A thread's events that write no row (`thread_changes_after`).
         conn.execute_batch(&format!(
             "CREATE INDEX IF NOT EXISTS rowless_events_by_thread ON events(thread_id, seq)
@@ -326,6 +331,7 @@ impl Store {
             published: std::sync::Arc::new(tokio::sync::watch::Sender::new(high)),
             shell_published: std::sync::Arc::new(tokio::sync::watch::Sender::new(high)),
             thread_wakes: std::sync::Arc::default(),
+            voice_calls: std::sync::Arc::default(),
             limit_recovery_wake: Default::default(),
             owner: None,
             #[cfg(test)]
@@ -394,6 +400,7 @@ impl Store {
             shell_published: self.shell_published.clone(),
             shell_written: false,
             thread_wakes: self.thread_wakes.clone(),
+            voice_calls: self.voice_calls.clone(),
             appended: Vec::new(),
             limit_recovery_wake: self.limit_recovery_wake.clone(),
             owner: self.owner.clone(),
@@ -413,6 +420,7 @@ impl Store {
             start,
             now: conn_support::time::iso_from_ms(now_ms),
             touched: Vec::new(),
+            unsuccessful_run: false,
         })
     }
 

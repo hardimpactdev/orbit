@@ -45,6 +45,9 @@ pub struct Route {
     /// Per-Route purge token (encrypted with `APP_KEY`); never shown in Route views.
     #[serde(skip)]
     pub edge_cache_purge_token: Option<Encrypted<String>>,
+    /// The publicly trusted certificate that clients of this private Route get, also until a node proved the way back from one.
+    /// None: one from the node's authority, or ACME on the node for a public Route. Boxed: Routes lie on the stack of deeply nested jobs, and few have one.
+    pub certificate: Option<Box<super::certificates::Shown>>,
 }
 
 fn row(r: &Row) -> Result<Route> {
@@ -70,7 +73,16 @@ fn row(r: &Row) -> Result<Route> {
         edge_cache_purge_on_deploy: r.try_get::<i64>(14)? != 0,
         edge_cache_purge_token: r.try_get::<Option<Encrypted<String>>>(15)?,
         fleet_mailpit: r.try_get::<i64>(16)? != 0,
+        certificate: super::certificates::shown(r, 17)?.map(Box::new),
     })
+}
+
+impl Route {
+    /// Whether clients of this private Route are to get a publicly trusted certificate.
+    pub fn has_public_certificate(&self) -> bool {
+        let shown = self.certificate.as_ref();
+        shown.is_some_and(|shown| shown.issuer == super::certificates::LETS_ENCRYPT)
+    }
 }
 
 /// What a create stores. The Route starts `pending`.
@@ -122,8 +134,9 @@ async fn insert_route(
     fleet: bool,
 ) -> Result<Option<i64>> {
     let id = sql(concat!(
-        "INSERT INTO routes (domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at, mailpit, fleet_mailpit)
-         SELECT ?1, ?2, (SELECT id FROM nodes WHERE name = ?3), ?4, ?5, ?6, 'pending', ?7, ?7, ?9, ?10 WHERE NOT ",
+        // After every ID that a Route ever had: what the machines counted for one is never another's.
+        "INSERT INTO routes (id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at, mailpit, fleet_mailpit)
+         SELECT 1 + MAX((SELECT COALESCE(MAX(id), 0) FROM routes), (SELECT deleted FROM route_ids)), ?1, ?2, (SELECT id FROM nodes WHERE name = ?3), ?4, ?5, ?6, 'pending', ?7, ?7, ?9, ?10 WHERE NOT ",
         reserved_by_update!("8"),
         " ON CONFLICT (domain) DO NOTHING RETURNING id"
     ))?.bind(&r.domain).bind(&r.publication).bind(&r.node).bind(r.instance_id).bind(&r.web_root).bind(&r.upstream).bind(ts(now)).bind(None::<i64>).bind(i64::from(mailpit)).bind(i64::from(fleet)).insert_returning_id().await?;
@@ -217,7 +230,7 @@ pub async fn set_edge_cache_token(
 macro_rules! select_routes {
     ($($tail:tt)+) => {
         concat!(
-            "SELECT routes.id, routes.domain, routes.publication, (SELECT name FROM nodes WHERE id = routes.node), routes.instance_id, routes.web_root, routes.upstream, routes.status, routes.created_at, routes.updated_at, routes.mailpit, routes.restricted_proxy, routes.github_webhook, ec.route_id IS NOT NULL, COALESCE(ec.purge_on_deploy, 0), ec.purge_token, routes.fleet_mailpit FROM routes LEFT JOIN route_edge_caches ec ON ec.route_id = routes.id ",
+            "SELECT routes.id, routes.domain, routes.publication, (SELECT name FROM nodes WHERE id = routes.node), routes.instance_id, routes.web_root, routes.upstream, routes.status, routes.created_at, routes.updated_at, routes.mailpit, routes.restricted_proxy, routes.github_webhook, ec.route_id IS NOT NULL, COALESCE(ec.purge_on_deploy, 0), ec.purge_token, routes.fleet_mailpit, rc.route_id, ci.not_before, ci.not_after, (SELECT name FROM nodes WHERE id = rc.served_by), rc.error_code, rc.retry_at FROM routes LEFT JOIN route_edge_caches ec ON ec.route_id = routes.id LEFT JOIN route_certificates rc ON rc.route_id = routes.id AND (rc.leaf_sha256 IS NOT NULL OR rc.served_by IS NULL) LEFT JOIN issued_certificates ci ON ci.leaf_sha256 = rc.leaf_sha256 ",
             $($tail)+
         )
     };

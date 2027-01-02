@@ -48,7 +48,7 @@ impl Host<'_> {
     }
 
     fn standalone(&self) -> Result<Option<ConnServer>, &'static str> {
-        if Target::native() != Some(Target::LinuxX64) {
+        if !Target::native().is_some_and(Target::is_linux) {
             return Ok(None);
         }
         let expected = self.opt.join("conn-server/current/conn-server");
@@ -64,15 +64,7 @@ impl Host<'_> {
             return None;
         }
         let id = dir.file_name()?.to_str()?;
-        // The second form is a folder on disk from before releases were named by digest. A host may still run
-        // one: it must be recognized to be replaced. Nothing installs one now.
-        let valid = runtime::conn_server::is_conn_server_id(id)
-            || id.split_once("-station-").is_some_and(|(version, sha)| {
-                runtime::conn_server::is_semver_release(version)
-                    && (12..=40).contains(&sha.len())
-                    && sha.bytes().all(|c| c.is_ascii_hexdigit())
-            });
-        valid.then(|| id.to_owned())
+        runtime::conn_server::is_conn_server_id(id).then(|| id.to_owned())
     }
 
     fn outcome_path(&self) -> PathBuf {

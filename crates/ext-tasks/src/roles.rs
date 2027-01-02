@@ -72,7 +72,7 @@ impl Selection {
     }
 
     /// Reads `provider_instance_id`, `model` and `effort` from `map`, adding field errors under `at`.
-    fn read(map: &Map<String, Value>, at: &str, errors: &mut Errors) -> Option<Self> {
+    pub(crate) fn read(map: &Map<String, Value>, at: &str, errors: &mut Errors) -> Option<Self> {
         let field = |key: &str| {
             if at.is_empty() {
                 key.to_owned()
@@ -142,7 +142,7 @@ impl Selection {
         }
     }
 
-    fn from_row(row: &laravel::db::Row, at: usize) -> HostResult<Self> {
+    pub(crate) fn from_row(row: &laravel::db::Row, at: usize) -> HostResult<Self> {
         use crate::database_error as db;
         Ok(Self {
             provider: row.try_get(at).map_err(db)?,

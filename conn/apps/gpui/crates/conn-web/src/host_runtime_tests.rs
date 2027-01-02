@@ -465,13 +465,13 @@ fn the_lock_and_document_come_from_the_snapshot() {
 }
 
 #[test]
-fn a_new_document_commit_is_reported_with_a_rising_serial() {
+fn a_new_document_commit_is_reported_with_its_id() {
     let mut fx = fixture(1);
     let page = PageId(3);
     let view = create(&mut fx, page);
     let (tx, rx) = mpsc::channel();
-    view.on_document_commit(move |serial, url| {
-        let _ = tx.send((serial, url.to_owned()));
+    view.on_document_commit(move |document, url| {
+        let _ = tx.send((document, url.to_owned()));
     });
     view.resume_events();
     for (doc, url) in [(2, "https://a.test/"), (3, "http://b.test/")] {
@@ -485,11 +485,15 @@ fn a_new_document_commit_is_reported_with_a_rising_serial() {
             }),
         );
     }
-    pump_until(&fx, || {
-        view.sink.document_serial.load(Ordering::Acquire) == 2
-    });
-    assert_eq!(rx.recv().expect("one"), (1, "https://a.test/".to_owned()));
-    assert_eq!(rx.recv().expect("two"), (2, "http://b.test/".to_owned()));
+    pump_until(&fx, || lock(&view.sink.document).id == Some(DocumentId(3)));
+    let next = || rx.recv().expect("a commit");
+    assert_eq!(next(), (DocumentId(2), "https://a.test/".to_owned()));
+    assert_eq!(next(), (DocumentId(3), "http://b.test/".to_owned()));
+    // The snapshot that shows the commit comes after it.
+    assert_eq!(
+        view.document(),
+        Some((DocumentId(3), "http://b.test".to_owned()))
+    );
 }
 
 #[test]
@@ -1045,9 +1049,17 @@ fn read_only_connect_never_spawns_replaces_or_shuts_down() {
     // No compatible host: nothing happens and the runtime stays idle.
     assert_eq!(
         runtime
-            .try_connect_existing_read_only(Box::new(|| Ok(None)))
+            .try_connect_existing_read_only(Box::new(|| Ok(ExistingHost::Absent)))
             .expect("no host"),
-        None
+        ExistingHost::Absent
+    );
+    // A host that did not answer is not an absent one, and leaves the runtime as it was too.
+    let busy = || Ok(ExistingHost::Busy("no HELLO".to_owned()));
+    assert_eq!(
+        runtime
+            .try_connect_existing_read_only(Box::new(busy))
+            .expect("a busy host"),
+        ExistingHost::Busy("no HELLO".to_owned())
     );
     assert!(!runtime.is_running());
     assert!(
@@ -1062,11 +1074,10 @@ fn read_only_connect_never_spawns_replaces_or_shuts_down() {
     let missing = root.path().join("never-created");
     let command = HostCommand::development(root.path().join("no-such-conn-cef-host"));
     let options = HostOptions::new(missing.clone(), root.path().join("profile"));
-    assert!(
-        HostSession::connect_existing(&command, &options)
-            .expect("probe")
-            .is_none()
-    );
+    assert!(matches!(
+        HostSession::connect_existing(&command, &options).expect("probe"),
+        ExistingHost::Absent
+    ));
     assert!(!missing.exists(), "the socket directory is left alone");
 
     // A running host: the connection turns read-only first, and quitting only lets go.
@@ -1091,14 +1102,16 @@ fn read_only_connect_never_spawns_replaces_or_shuts_down() {
         let _ = seen_tx.send(record_until_eof(conn));
     });
     let generation = runtime
-        .try_connect_existing_read_only(Box::new(move || Ok(Some(session))))
-        .expect("connect")
-        .expect("a session");
+        .try_connect_existing_read_only(Box::new(move || Ok(ExistingHost::Attached(session))))
+        .expect("connect");
+    let ExistingHost::Attached(generation) = generation else {
+        panic!("a session: {generation:?}");
+    };
     assert_eq!(runtime.generation(), Some(generation));
     assert!(runtime.is_read_only());
     assert!(!runtime.is_idle(), "a running session is never idle");
     assert!(matches!(
-        runtime.try_connect_existing_read_only(Box::new(|| Ok(None))),
+        runtime.try_connect_existing_read_only(Box::new(|| Ok(ExistingHost::Absent))),
         Err(WebError::InvalidArgument(_))
     ));
     // Even an explicit quit never asks a read-only session's host to exit.
@@ -1137,7 +1150,8 @@ fn exclusive_takeover_rejects_an_observer_that_finishes_after_the_writable_start
         assert!(record_until_eof(conn).is_empty());
     });
     let connecting = std::thread::spawn(move || {
-        runtime.try_connect_existing_read_only(Box::new(move || Ok(Some(observer))))
+        runtime
+            .try_connect_existing_read_only(Box::new(move || Ok(ExistingHost::Attached(observer))))
     });
     ready
         .recv_timeout(Duration::from_secs(10))
@@ -1377,9 +1391,7 @@ fn a_script_for_an_origin_waits_for_its_document_and_failures_hide_its_text() {
     run("early()");
     push(&mut fx.host, &commit(page, 2, "https://other.test"));
     push(&mut fx.host, &commit(page, 3, ORIGIN));
-    pump_until(&fx, || {
-        view.sink.document_serial.load(Ordering::Acquire) == 2
-    });
+    pump_until(&fx, || lock(&view.sink.document).id == Some(DocumentId(3)));
     let value = || JsOutcome::Value {
         json: "null".into(),
     };
@@ -1412,9 +1424,7 @@ fn a_script_for_an_origin_waits_for_its_document_and_failures_hide_its_text() {
 
     // A page that closes answers a script it still holds.
     push(&mut fx.host, &commit(page, 4, "https://other.test"));
-    pump_until(&fx, || {
-        view.sink.document_serial.load(Ordering::Acquire) == 3
-    });
+    pump_until(&fx, || lock(&view.sink.document).id == Some(DocumentId(4)));
     run("never()");
     push(
         &mut fx.host,

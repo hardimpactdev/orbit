@@ -35,6 +35,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use anyhow::Context as _;
+#[cfg(target_os = "macos")]
+use orbit_agent::Uplink;
 use orbit_ai_forwarder::codex_config as codex_config_for;
 use orbit_ai_forwarder::{
     Access, BridgeState, CredentialClient, CredentialDecision, CredentialVerifier, Forwarder,
@@ -42,7 +44,7 @@ use orbit_ai_forwarder::{
     is_placeholder_for, placeholder,
 };
 #[cfg(target_os = "macos")]
-use orbit_ai_forwarder::{PermissionRefresh, connection_options, follow_access, node_proof};
+use orbit_ai_forwarder::{Connection, follow_access_over, node_proof};
 #[cfg(target_os = "macos")]
 use orbit_proto::seal::SealKey;
 use orbit_proto::{ActionError, action};
@@ -578,9 +580,13 @@ pub(crate) struct Settings {
     /// Wakes the state report when [`direct_ready`] changed.
     #[cfg(target_os = "macos")]
     pub(crate) changed: Arc<tokio::sync::Notify>,
-    /// Who the agent is on NATS.
+    /// The agent's own way to its Hub, and the connection there. Both go along when the agent moves to the message bus.
+    #[cfg(target_os = "macos")]
+    pub(crate) hub: Uplink,
+    #[cfg(target_os = "macos")]
+    pub(crate) connection: Connection,
+    /// Who the agent is to its Hub.
     pub(crate) node: String,
-    pub(crate) nats_url: String,
     pub(crate) subject_prefix: String,
 }
 
@@ -608,50 +614,29 @@ fn in_process(
 
 /// Follows the node's access to the AI router and serves the bridge for as long as the agent runs.
 ///
-/// Only the agent holds the NATS credentials used to follow it and to verify requests.
+/// Only the agent holds the credentials used to follow it and to verify requests.
 #[cfg(target_os = "macos")]
 pub(crate) async fn run(settings: Settings) {
-    if let Err(error) = supervise(settings, &CLONES).await {
+    if let Err(error) = serve(settings, &CLONES).await {
         tracing::error!(%error, "model forwarder stopped");
     }
 }
 
+/// Serves the bridge with what the Hub says.
 #[cfg(target_os = "macos")]
-async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::Result<()> {
+async fn serve(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::Result<()> {
+    let (hub, connection) = (settings.hub.clone(), settings.connection.clone());
     let seed = settings.seed.as_str();
     let proof = node_proof(
         &nkeys::KeyPair::from_seed(seed)?,
         &settings.subject_prefix,
         &settings.node,
     )?;
-    let refresh = Arc::<PermissionRefresh>::default();
-    let (options, connection) =
-        connection_options(seed.to_owned(), &settings.node, Arc::clone(&refresh));
-    let client = options
-        .connect(&settings.nats_url)
-        .await
-        .context("connect the model forwarder to NATS")?;
-    refresh.attach(&client);
-
     let policy_connection = connection.clone();
-    let policy = |directory| {
-        crate::egress_policy::follow(
-            client.clone(),
-            settings.subject_prefix.clone(),
-            settings.node.clone(),
-            policy_connection,
-            directory,
-        )
-    };
+    let policy =
+        |directory| crate::egress_policy::follow(hub.clone(), policy_connection, directory);
     let open = |sealed: &str| crate::credentials::open_text(&settings.seal, sealed);
-    let access = follow_access(
-        &client,
-        &settings.subject_prefix,
-        &settings.node,
-        connection.clone(),
-        &ACCESS,
-        &open,
-    );
+    let access = follow_access_over(&hub, connection, &ACCESS, &open);
     let ready = async {
         let mut ready = ACCESS.ready();
         while ready.changed().await.is_ok() {
@@ -663,7 +648,7 @@ async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::
         clones: Arc::clone(clones),
     };
     let credentials = || MacCredentials {
-        hub: CredentialClient::new(client.clone(), &settings.subject_prefix, &settings.node),
+        hub: CredentialClient::over(hub.clone()),
         clones: Arc::clone(clones),
     };
     let fallback = |policies: &Path| {
@@ -1077,6 +1062,61 @@ mod tests {
         // The Hub issued a credential since.
         node.access.replace(access_state(2), &open);
         assert_eq!(node.upstream(&legacy).await, unknown);
+    }
+
+    /// Over the message bus a clone's key counts for as long as the Hub has it: the Mac reads the access again after a notice, and
+    /// after one that it missed while its connection was away. It admits nobody meanwhile.
+    #[tokio::test]
+    async fn mac_model_access_over_the_bus_follows_notices_and_missed_ones() {
+        use crate::test_bus::{Line, eventually, logs};
+        use orbit_ai_forwarder::{Notice, follow_access_over};
+        use orbit_proto::ask;
+
+        let (log, _logging) = logs();
+        let mut line = Line::start().await;
+        let current = Arc::new(Mutex::new(access_state(1)));
+        let hub = Arc::clone(&current);
+        let answer = move |_: &[u8]| Ok(serde_json::to_vec(&*hub.lock().unwrap()).unwrap());
+        line.answer(ask::MODEL_ACCESS, answer).await;
+        let node = MacUpstreams {
+            access: Arc::default(),
+            clones: Arc::new(Clones::new()),
+        };
+        let (access, uplink, connection) =
+            (Arc::clone(&node.access), line.uplink(), line.connection());
+        tokio::spawn(async move { follow_access_over(&uplink, connection, &access, &open).await });
+        let key = InstanceCredential::new(KEY.into());
+        let admits = || {
+            let answer = futures::FutureExt::now_or_never(node.upstream(&key)).unwrap();
+            matches!(answer, Upstream::Direct(_))
+        };
+        let revoked = |revision| {
+            let mut state = access_state(revision);
+            state.credentials.clear();
+            state
+        };
+        eventually("the first access", admits).await;
+        *current.lock().unwrap() = revoked(2);
+        line.notify(Notice::ModelAccess).await;
+        eventually("the noticed revocation", || !admits()).await;
+        *current.lock().unwrap() = access_state(3);
+        line.notify(Notice::ModelAccess).await;
+        eventually("the noticed reissue", admits).await;
+
+        line.cut().await;
+        eventually("nobody while away", || !admits()).await;
+        *current.lock().unwrap() = access_state(4);
+        line.mend().await;
+        eventually("the Hub's access again", admits).await;
+        line.cut().await;
+        eventually("nobody while away", || !admits()).await;
+        *current.lock().unwrap() = revoked(5);
+        let ready = node.access.ready();
+        line.mend().await;
+        eventually("the missed revocation", || *ready.borrow()).await;
+        assert!(!admits());
+        let logged = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+        assert!(!logged.is_empty() && !logged.contains(KEY));
     }
 
     async fn serve(door: Forwarder, clones: &Arc<Clones>) -> std::net::SocketAddr {

@@ -56,7 +56,10 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             vm_observations: Default::default(),
             devices: None,
             device_settings: None,
+            remote_control_terminal: None,
+            remote_control_terminal_digest: None,
             vm_templates: Vec::new(),
+            database_sizes: None,
             running_vm_templates: Vec::new(),
             vm_template_clis: None,
             lan_addresses: Vec::new(),
@@ -75,6 +78,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             tool_names: BTreeMap::new(),
             tool_updates: BTreeMap::new(),
             tool_updates_checked_at: None,
+            packages: Default::default(),
             settings: "s".into(),
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,
@@ -95,6 +99,9 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
                 revoking: false,
                 ssh_ports: None,
                 boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
+                access: None,
+                switch: None,
+                retirement: None,
                 wireguard_listen_port: None,
                 applied: None,
             }),
@@ -206,6 +213,7 @@ async fn put_heartbeat(state: &TestState, heartbeat: &Heartbeat) {
         seal_key: heartbeat.seal_key.clone(),
         ai_router_direct_ready: false,
         hub_public_key: heartbeat.hub_public_key.clone(),
+        hub_url: None,
     });
     assert!(crate::presence::test_node_state_put(state, observed, now, true).await);
 }
@@ -224,7 +232,12 @@ async fn release_node(state: &TestState, name: &str, version: &str) -> Heartbeat
     hb.hub_public_key = Some(db::hub_key::public_key().await.unwrap());
     // They announce `firewall.snapshot` too: the node holds the one the Hub wants.
     let agent = state.bus.agent().unwrap();
-    agent.keep_firewall(name, Default::default());
+    // As every agent that announces all of these, it says which access it confirmed.
+    let firewall = orbit_hub_core::firewall::fake::Node {
+        tells_access: true,
+        ..Default::default()
+    };
+    agent.keep_firewall(name, firewall);
     put_heartbeat(state, &hb).await;
     orbit_hub_core::firewall::snapshot::deliver(state, name)
         .await

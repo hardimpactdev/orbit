@@ -29,6 +29,6 @@ This is for `orbit-agent`; you never need to call it. It is how a node proves it
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden` | Unknown WireGuard peer or forbidden cross-origin browser request. |
-| `403` | `node.certificate_refused` | The request is not one this node signed just now from its own address. The answer does not say which check failed. |
+| `403` | `node.certificate_refused` | The request is not one this node signed just now from its own address, or the node's agent has yet to move from the node's name to its identity on NATS. The answer does not say which check failed. |
 | `422` | `validation.failed` | Malformed body, or a public key that cannot be certified. |
 | `503` | `bus.unavailable` | The Hub cannot make the certificate, or the fleet runs no message bus: no node holds the `bus` role and `ORBIT_BUS_ENDPOINT` is unset. |

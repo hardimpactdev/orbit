@@ -20,6 +20,7 @@ use crate::sidebar::tree::SidebarTree;
 
 mod agent_panels;
 mod agent_sender;
+mod agent_windows;
 mod annotations;
 mod appearance;
 #[cfg(test)]
@@ -53,9 +54,11 @@ mod offline;
 mod orbit;
 mod orchestrator_thread;
 pub(crate) mod panel_route;
+pub(crate) mod panel_windows;
 mod popovers;
 mod preview;
 mod project_icon;
+mod pull_requests;
 mod question_recovery;
 #[cfg(test)]
 mod question_recovery_tests;
@@ -65,6 +68,8 @@ mod reconnect_tests;
 mod regions;
 mod render;
 mod right_panel;
+#[cfg(test)]
+mod two_copies_tests;
 #[cfg(test)]
 pub(crate) use self::orbit::project_sync_tests;
 #[cfg(test)]
@@ -96,6 +101,7 @@ mod threads;
 pub(crate) use self::handover_flow::{DeferredControl, HandoverUiState};
 #[cfg(test)]
 pub(crate) use self::preview::PreviewQuit;
+pub(crate) use self::render::input_activity_probe;
 pub(crate) use self::sidebar_more::PressMode;
 
 actions!(
@@ -274,16 +280,18 @@ pub(super) enum PanelReply {
     Server(Connection),
     #[cfg(test)]
     Test(tokio::sync::oneshot::Sender<conn_contract::source::DesktopPanelResponse>),
+    #[cfg(test)]
+    TestFrame(tokio::sync::oneshot::Sender<conn_contract::source::PanelResponseFrame>),
 }
 
 impl PanelReply {
-    async fn send(self, response: conn_contract::source::DesktopPanelResponse) {
+    async fn send(self, response: conn_contract::source::PanelResponseFrame) {
         match self {
             Self::Server(connection) => {
                 let _ = crate::live::RT
                     .spawn(async move {
                         let _ = connection
-                            .call::<conn_contract::source::DesktopPanelResponse, ()>(
+                            .call::<conn_contract::source::PanelResponseFrame, ()>(
                                 "panels.respond",
                                 &response,
                             )
@@ -293,6 +301,10 @@ impl PanelReply {
             }
             #[cfg(test)]
             Self::Test(tx) => {
+                let _ = tx.send(response.response);
+            }
+            #[cfg(test)]
+            Self::TestFrame(tx) => {
                 let _ = tx.send(response);
             }
         }
@@ -442,6 +454,8 @@ pub(crate) struct ConnMacApp {
     pending_recovered_panel_owners: std::collections::BTreeSet<String>,
     /// Where every thread's panel is saved, and its pending and last writes.
     panel_saves: thread_panels::PanelSaves,
+    /// Panel groups in windows of their own.
+    panel_windows: panel_windows::PanelWindows,
     /// What the panels' tabs last shared with the user's other Macs.
     tab_sync: tab_sync::TabSync,
     /// Hosts the browser tabs for agents, as upstream's desktop does (`hostDesktopTab`).
@@ -465,8 +479,7 @@ pub(crate) struct ConnMacApp {
     /// terminal run a local shell; any launch Orbit may still connect waits for the Hub-confirmed
     /// server's `terminal.attach` instead.
     offline_demo: bool,
-    /// App-owned Orbit Tasks client & shared NATS follower (`EVENTS` + `PROFILE_NOTICES`),
-    /// independent of whether the Tasks panel is mounted.
+    /// App-owned Orbit Tasks client & shared realtime follower, independent of whether the Tasks panel is mounted.
     orbit_tasks: std::sync::Arc<crate::orbit_tasks::OrbitTasksRuntime>,
     /// Orbit task previews being opened in a Browser tab.
     task_previews: preview::TaskPreviews,
@@ -475,6 +488,8 @@ pub(crate) struct ConnMacApp {
     /// Task previews offered to hosted web panels, and the panel routes tasks claimed.
     panel_routes: panel_route::HostedPanelRoutes,
     right_panel_add_menu_open: bool,
+    /// Where that menu and its "+" are.
+    right_panel_add_menu_place: crate::panels::tab_menu::MenuPlace,
     right_panel_maximized: bool,
     /// The terminal drawer under the chat is open, and its height.
     terminal_drawer_open: bool,
@@ -752,6 +767,7 @@ impl ConnMacApp {
             }
             initial_right_panel_tabs = restored_panel.tabs;
         }
+        let panel_windows = panel_windows::PanelWindows::new(session_path.as_ref(), cx);
         let session_saves =
             session::SessionSaves::new(session_path, &session_state, Some(window.window_handle()));
         // The widths the user dragged the panels to last time (`useResizableWidth`).
@@ -946,11 +962,12 @@ impl ConnMacApp {
                     app.open_chat_deep_link(url, cx);
                 }
                 crate::chat::ChatEvent::OpenPullRequestLink(pr) => {
-                    app.open_pull_request_detail(
-                        Some(pr.host.clone()),
-                        pr.repository.clone(),
+                    app.open_pull_request_link(
+                        Some(&pr.host),
+                        &pr.repository,
                         pr.number,
-                        pr.url.clone(),
+                        &pr.url,
+                        window,
                         cx,
                     );
                 }
@@ -1098,7 +1115,7 @@ impl ConnMacApp {
                     app.start_orchestrator_thread(prompt.clone(), Some(window), cx);
                 }
                 crate::panels::RightPanelEvent::RefreshVirtualMachines => {
-                    app.refresh_orbit_fleet(cx)
+                    app.refresh_devices(cx);
                 }
                 crate::panels::RightPanelEvent::Annotation { browser, action } => {
                     // The pin belongs to the thread that owns the tab it was made in, named now:
@@ -1141,11 +1158,21 @@ impl ConnMacApp {
                     app.share_title_soon(cx);
                     cx.notify();
                 }
-                crate::panels::RightPanelEvent::PullRequestMayClose { owner } => {
-                    app.close_kept_pull_request(owner, cx);
+                crate::panels::RightPanelEvent::OpenPullRequest {
+                    owner,
+                    call,
+                    answer,
+                } => {
+                    app.answer_pull_request(
+                        owner.clone(),
+                        call.clone(),
+                        answer.clone(),
+                        window,
+                        cx,
+                    );
                 }
-                crate::panels::RightPanelEvent::PullRequestShown { owner, shown } => {
-                    app.note_pull_request(owner, shown.clone(), cx);
+                crate::panels::RightPanelEvent::OpenPullRequestsOverview => {
+                    app.open_pull_requests_overview(window, cx);
                 }
                 // A page navigates rarely; the save writes only when the layout changed.
                 crate::panels::RightPanelEvent::BrowserAddressChanged => {
@@ -1209,7 +1236,14 @@ impl ConnMacApp {
             ..Default::default()
         };
         let this = cx.entity().downgrade();
+        let main_window = window.window_handle();
         let keystroke_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
+            // Before anything takes the key: a page, an editor or a binding, in any window.
+            conn_ui::activity::note_user_input();
+            // Another window's keys are not for the thread that shows here.
+            if window.window_handle() != main_window {
+                return;
+            }
             let _ = this.update(cx, |app, cx| app.intercept_keystroke(event, window, cx));
         });
         let threads = threads::Threads::new(device_db.clone());
@@ -1294,6 +1328,7 @@ impl ConnMacApp {
             thread_panels: ThreadPanels::default(),
             pending_recovered_panel_owners: std::collections::BTreeSet::new(),
             panel_saves: thread_panels::PanelSaves::new(thread_panels::thread_panels_file_path()),
+            panel_windows,
             tab_sync: tab_sync::TabSync::default(),
             preview_host: crate::preview_host::PreviewHost::new(
                 crate::live::RT.handle().clone(),
@@ -1312,6 +1347,7 @@ impl ConnMacApp {
             brief_submissions: brief_submit::BriefSubmissions::default(),
             panel_routes: panel_route::HostedPanelRoutes::default(),
             right_panel_add_menu_open: false,
+            right_panel_add_menu_place: crate::panels::tab_menu::MenuPlace::default(),
             right_panel_maximized: false,
             terminal_drawer_open: false,
             terminal_drawer_height: TERMINAL_DRAWER_DEFAULT_PX,
@@ -1424,11 +1460,8 @@ impl ConnMacApp {
         app.start_update_check_poll(window, cx);
         // The catalogue depends on the cached profile, or its absence.
         app.reload_panel_addons(cx);
+        app.restore_panel_windows(cx);
         if crate::orbit_sync::orbit_sync_enabled_by_env() {
-            // The realtime follower starts bound to the profile this device was bound to last
-            // time, so the launch read's bind changes nothing and opens no second connection.
-            app.orbit_tasks
-                .set_orbit_profile_id(app.orbit.snapshot.profile_id);
             app.sync_orbit_profile(
                 crate::orbit_sync::allow_startup_theme_adopt(),
                 crate::orbit_sync::ProfileTrigger::Startup,
@@ -1440,7 +1473,8 @@ impl ConnMacApp {
             if let Some(rx) = app.orbit_tasks.subscribe_task_invalidations() {
                 Self::pump_panel_route_invalidations(rx, cx);
             }
-            Self::start_orbit_profile_channel_renewal(cx);
+            Self::pump_orbit_access(&app.orbit_tasks, cx);
+            Self::start_orbit_profile_renewal(cx);
             Self::start_project_sync_refresh(cx);
         }
         app
@@ -1651,14 +1685,18 @@ fn agent_panel_tab(
         AgentPanelKind::Diff => RightPanelTab::Diff,
         AgentPanelKind::Files => RightPanelTab::Files,
         AgentPanelKind::Terminal => RightPanelTab::Terminal,
+        AgentPanelKind::Devices => RightPanelTab::Device,
         AgentPanelKind::Addon => match addon_id {
             Some(id) if !id.is_empty() => {
                 let resolved = crate::panels::addons::resolve_addon_id(id, addons);
-                if resolved == conn_state::RETIRED_TASKS_ADDON_ID {
-                    // Tasks moved into Mission Control.
+                if [
+                    conn_state::RETIRED_TASKS_ADDON_ID,
+                    conn_state::RETIRED_PULL_REQUEST_ADDON_ID,
+                ]
+                .contains(&resolved)
+                {
+                    // Tasks and pull requests moved into Mission Control.
                     RightPanelTab::Addon(crate::panels::addons::MISSION_CONTROL_ADDON_ID.to_owned())
-                } else if resolved == crate::panels::addons::PULL_REQUEST_ADDON_ID {
-                    RightPanelTab::PullRequests
                 } else {
                     RightPanelTab::Addon(resolved.to_owned())
                 }

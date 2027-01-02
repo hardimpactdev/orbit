@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     net::Ipv4Addr,
     sync::{
         Arc, Mutex,
@@ -16,8 +17,9 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use laravel::{Application, crypt::Encrypted, testing::TestResponse};
-use orbit_extension::{Host, OperationStatus};
-use orbit_proto::{action, rpc};
+use orbit_ext_metrics::dashboard::{Ask, query};
+use orbit_extension::{Caller, Host, OperationStatus};
+use orbit_proto::{action, dashboard, rpc};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
 use tokio_rustls::{
@@ -33,11 +35,21 @@ use crate::{
     private_https::serve_https_with_certificate_pending,
 };
 
+#[path = "metrics_databases.rs"]
+mod databases;
+#[path = "metrics_processes.rs"]
+mod processes;
+#[path = "metrics_routes.rs"]
+mod routes;
+#[path = "metrics_runs.rs"]
+mod runs;
+
 const NODE: &str = "services";
 const NODE_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 9);
 const METRICS: &str = "/api/v1/metrics";
 const DISCOVERY: &str = "/api/v1/metrics/discovery";
 const TASK_INSIGHTS: &str = "/api/v1/metrics/task-insights";
+const COUNTERS: &str = "/api/v1/metrics/counters";
 const CREDENTIALS: &str = "/api/v1/metrics/credentials";
 const RESET: &str = "/api/v1/metrics/credentials/reset";
 const AUTHORIZE: &str = "/api/v1/metrics/grafana/authorize";
@@ -138,15 +150,19 @@ impl Drop for Grafana {
 }
 
 fn testing() -> Application {
-    crate::app::testing_mcp_with(|state| {
+    let builder = crate::app::testing_builder(|state| {
         state.node_http_address = Some((SERVING_IP, 8080).into());
-        let agent = Agent::new(|kind, _| match kind {
+        let agent = Agent::new(|kind, params| match kind {
             action::PROCESS_CREATE => Ok(json!({"state": "running"})),
             action::PROCESS_STOP => Ok(json!({"state": "exited"})),
+            rpc::kind::METRICS_DASHBOARD => counted(params),
             _ => Ok(json!({})),
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
-    })
+    });
+    crate::app::testing_mcp_from(builder.with_services(|services| {
+        services.instance(orbit_hub_core::testing::SnapshotFixture::default());
+    }))
 }
 
 async fn tool(app: &Application, name: &str, arguments: Value) -> Value {
@@ -160,6 +176,1527 @@ async fn tool(app: &Application, name: &str, arguments: Value) -> Value {
     response.assert_ok();
     let result = response.json();
     serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+/// How much the stub agent counts for a resource in each hour: another number for each.
+fn pace(scope: dashboard::Scope) -> f64 {
+    match scope {
+        dashboard::Scope::Project { id } => id as f64 + 0.25,
+        dashboard::Scope::Node { id } => f64::from(id.as_fields().0) + 0.5,
+        dashboard::Scope::Granted => 0.75,
+    }
+}
+
+/// The stub agent's answer to a Dashboard question. Over a week it has more to say than was asked, and over a month it fails.
+fn counted(params: &Value) -> Result<Value, orbit_proto::ActionError> {
+    let query: dashboard::Query = serde_json::from_value(params.clone()).unwrap();
+    let mut reply = dashboard::Reply::build(&query, None, |_, _, _| {
+        dashboard::Count::new(Some(pace(query.scope)), BTreeSet::new())
+    });
+    match query.period {
+        dashboard::Period::Day => {}
+        dashboard::Period::Week => {
+            let buckets = reply.series[0].buckets.clone();
+            reply.series[0].buckets.extend(buckets);
+        }
+        dashboard::Period::Month => {
+            return Err(orbit_proto::ActionError::coded(
+                "rpc.unknown",
+                "synthetic-hunter2",
+            ));
+        }
+    }
+    Ok(serde_json::to_value(reply).unwrap())
+}
+
+async fn identity(node: &str) -> uuid::Uuid {
+    let id = db::node_ids::require(node).await.unwrap();
+    id.to_string().parse().unwrap()
+}
+
+async fn node_caller(node: &str) -> Caller {
+    Caller::Node {
+        id: identity(node).await.to_string(),
+        name: node.into(),
+    }
+}
+
+fn ask(scope: Option<dashboard::Scope>, period: &str) -> Ask {
+    Ask {
+        scope,
+        end: Utc::now(),
+        period: period.into(),
+    }
+}
+
+/// A Dashboard question reaches only the node Metrics is placed on, only about one resource its caller has access to, and
+/// brings back only what that resource counted.
+async fn assert_dashboard_stays_in_scope(app: &Application) {
+    use dashboard::{Metric, Omission, Reach, Reason, Reply, Scope};
+
+    let state = state(app).await;
+    let agent = state.bus.agent().unwrap();
+    let host = app.resolve::<dyn Host>().await;
+    for (id, node) in [(42, EXPORTER), (43, NODE)] {
+        db::sql(
+            "INSERT INTO projects (id, name, slug, code, type, source_access, node, created_at, updated_at)
+                 VALUES (?1, 'P' || ?1, 'p' || ?1, 'p' || ?1, 'laravel', 'public', (SELECT id FROM nodes WHERE name = ?2), ?3, ?3)",
+        )
+        .unwrap()
+        .bind(id)
+        .bind(node)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+    }
+    let hub = node_caller(SERVING_NODE).await;
+    let exporter = node_caller(EXPORTER).await;
+    let (own, other) = (
+        Scope::Node {
+            id: identity(EXPORTER).await,
+        },
+        Scope::Node {
+            id: identity(NODE).await,
+        },
+    );
+    let (project, foreign) = (Scope::Project { id: 42 }, Scope::Project { id: 43 });
+    let asked = || {
+        let runs = agent.runs().into_iter();
+        let runs = runs.filter(|run| run.kind == rpc::kind::METRICS_DASHBOARD);
+        runs.collect::<Vec<_>>()
+    };
+    let refused = async |caller: &Caller, ask: Ask| {
+        let error = query(&*host, caller, ask).await.unwrap_err();
+        (error.status, error.code)
+    };
+
+    // Nothing of these reaches the agent.
+    let invalid = (422, "validation.failed");
+    assert_eq!(refused(&hub, ask(None, "24h")).await, invalid);
+    for period in ["", "1h", "24H", "24h]) or vector(1"] {
+        assert_eq!(refused(&hub, ask(Some(project), period)).await, invalid);
+    }
+    let future = Ask {
+        end: Utc::now() + chrono::Duration::minutes(5),
+        ..ask(Some(project), "24h")
+    };
+    assert_eq!(refused(&hub, future).await, invalid);
+    let denied = (403, "metrics.scope_required");
+    for (caller, scope) in [
+        (&exporter, foreign),
+        (&exporter, other),
+        (&Caller::Unidentified, project),
+        (&hub, Scope::Project { id: 44 }),
+        (
+            &hub,
+            Scope::Node {
+                id: uuid::Uuid::from_u128(7),
+            },
+        ),
+    ] {
+        assert_eq!(refused(caller, ask(Some(scope), "24h")).await, denied);
+    }
+    let role = async |status: &str| {
+        db::set_role(NODE, "app-prod", status, Utc::now())
+            .await
+            .unwrap()
+    };
+    role("failed").await;
+    let unfit = (409, "metrics.node_unavailable");
+    assert_eq!(refused(&hub, ask(Some(project), "24h")).await, unfit);
+    role("active").await;
+    assert_eq!(asked().len(), 0);
+
+    let epoch = db::counters::epoch().await.unwrap();
+    // Each resource gets its own numbers, as the agent computed them, and the question names nothing else.
+    let mut replies = Vec::new();
+    for (caller, scope) in [
+        (&exporter, project),
+        (&exporter, own),
+        (&hub, project),
+        (&hub, foreign),
+        (&hub, other),
+    ] {
+        let reply = query(&*host, caller, ask(Some(scope), "24h"))
+            .await
+            .unwrap();
+        assert_eq!((reply.scope, reply.series[0].buckets.len()), (scope, 24));
+        let numbers = reply.series.iter().flat_map(|one| &one.buckets);
+        for bucket in numbers.filter(|bucket| !bucket.partial) {
+            assert_eq!(bucket.count.value, Some(pace(scope)), "{scope:?}");
+        }
+        assert!(reply.series.iter().all(|one| one.change.is_some()));
+        replies.push(reply);
+    }
+    let sent = asked();
+    assert!(sent.iter().all(|run| run.node == NODE), "{sent:?}");
+    let scopes: Vec<_> = sent.iter().map(|run| run.params["scope"].clone()).collect();
+    let expected = [project, own, project, foreign, other];
+    assert_eq!(json!(scopes), json!(expected));
+    for run in &sent {
+        let mut keys: Vec<_> = run.params.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["end", "epoch", "period", "reach", "scope"]);
+        assert_eq!(run.params["epoch"], json!(epoch));
+    }
+
+    // One resource reaches itself only, also for a caller with access to the whole fleet.
+    let reach =
+        |params: &Value| -> Reach { serde_json::from_value(params["reach"].clone()).unwrap() };
+    for (run, scope) in sent.iter().zip(expected) {
+        let reach = reach(&run.params);
+        let machines: Vec<_> = reach.machines.iter().map(|one| one.id).collect();
+        let (projects, nodes) = match scope {
+            Scope::Project { id } => (vec![id], vec![]),
+            Scope::Node { id } => (vec![], vec![id]),
+            Scope::Granted => unreachable!(),
+        };
+        assert_eq!(
+            (reach.fleet, reach.projects, machines),
+            (false, projects, nodes)
+        );
+    }
+
+    // All that a caller has access to is the fleet with Hub access. Otherwise it is its own node, those it has a grant to and
+    // the Projects on them, without any total that others are in.
+    let granted = async |caller: &Caller| {
+        let ask = ask(Some(Scope::Granted), "24h");
+        let reply = query(&*host, caller, ask).await.unwrap();
+        (reply, reach(&asked().pop().unwrap().params))
+    };
+    let (reply, all) = granted(&hub).await;
+    assert!(all.fleet);
+    let ids: Vec<_> = all.machines.iter().map(|one| one.id).collect();
+    for node in [SERVING_NODE, EXPORTER, NODE] {
+        assert!(ids.contains(&identity(node).await), "{node}");
+    }
+    let shown = |reply: &Reply, metric| reply.series.iter().any(|one| one.metric == metric);
+    let fleet_only = [
+        Metric::OperationSeconds,
+        Metric::Tokens,
+        Metric::UnattributedTokens,
+    ];
+    assert!(fleet_only.iter().all(|&metric| shown(&reply, metric)));
+    assert_eq!(reply.omitted, []);
+    let limited = async |projects: &[i64], nodes: &[&str]| {
+        let (reply, reach) = granted(&exporter).await;
+        let mut expected = Vec::new();
+        for node in nodes {
+            expected.push(identity(node).await);
+        }
+        let mut machines: Vec<_> = reach.machines.iter().map(|one| one.id).collect();
+        expected.sort();
+        machines.sort();
+        assert_eq!((reach.fleet, &*reach.projects), (false, projects));
+        assert_eq!(machines, expected);
+        assert_eq!(reply.machines.len(), nodes.len());
+        assert!(!fleet_only.iter().any(|&metric| shown(&reply, metric)));
+        assert_eq!(
+            reply.omitted,
+            [
+                Omission::MultiNodeOperations,
+                Omission::OperationSeconds,
+                Omission::Tokens
+            ]
+        );
+    };
+    limited(&[42], &[EXPORTER]).await;
+    db::access::add_grant(EXPORTER, NODE, Utc::now())
+        .await
+        .unwrap();
+    limited(&[42, 43], &[EXPORTER, NODE]).await;
+    db::access::remove_grant(EXPORTER, NODE).await.unwrap();
+    limited(&[42], &[EXPORTER]).await;
+    let nobody = ask(Some(Scope::Granted), "24h");
+    assert_eq!(refused(&Caller::Unidentified, nobody).await, denied);
+    let sent = asked();
+
+    // Asking again, also when the agent was away for a moment, only reads.
+    let before = (agent.runs().len(), operation_count().await);
+    agent.fail_next_calls_with_no_responders(1);
+    let again = Ask {
+        scope: Some(project),
+        end: replies[0].current.end,
+        period: "24h".into(),
+    };
+    for _ in 0..2 {
+        let reply = query(&*host, &exporter, again.clone()).await.unwrap();
+        assert_eq!(reply, replies[0]);
+    }
+    assert_eq!(
+        (agent.runs().len(), asked().len()),
+        (before.0 + 2, sent.len() + 2)
+    );
+    assert_eq!(operation_count().await, before.1);
+
+    // Too long, failed or late: every bucket is there, and says that nothing is known.
+    let late = AppState {
+        bus: Arc::new(
+            Bus::new(state.nats.clone(), &state.subject_prefix)
+                .with_agent(Arc::clone(agent))
+                .with_call_delay(Duration::from_mins(1)),
+        ),
+        ..(*state).clone()
+    };
+    let github = (*app.resolve::<orbit_github_api::GitHubApi>().await).clone();
+    let late = crate::extension_host::host(Arc::new(late), github);
+    let late: &dyn Host = &late;
+    for (host, period, reason) in [
+        (&*host, "7d", Reason::TooLarge),
+        (&*host, "30d", Reason::Unavailable),
+        (late, "24h", Reason::TimedOut),
+    ] {
+        let reply = query(host, &hub, ask(Some(project), period)).await.unwrap();
+        let asked = dashboard::Query {
+            scope: project,
+            epoch,
+            reach: Reach {
+                projects: vec![42],
+                ..Reach::default()
+            },
+            end: reply.current.end,
+            period: reply.period,
+        };
+        assert_eq!(reply, Reply::gap(&asked, reason));
+        assert!(reply.series.iter().all(|one| one.current.value.is_none()));
+    }
+
+    // Another node takes the name. It is another resource, and has no access to the one that had the name before.
+    db::sql("UPDATE nodes SET name = 'moved' WHERE name = ?1")
+        .unwrap()
+        .bind(EXPORTER)
+        .statement()
+        .await
+        .unwrap();
+    seed_node(app, EXPORTER, Ipv4Addr::new(10, 44, 0, 12)).await;
+    let successor = node_caller(EXPORTER).await;
+    assert_eq!(refused(&successor, ask(Some(own), "24h")).await, denied);
+    let moved = node_caller("moved").await;
+    let successor_scope = Scope::Node {
+        id: identity(EXPORTER).await,
+    };
+    // Who asked before the rename is still the node that moved, whatever its name says by now.
+    db::sql("UPDATE projects SET node = ?1 WHERE id = 43")
+        .unwrap()
+        .bind(identity(EXPORTER).await.to_string())
+        .statement()
+        .await
+        .unwrap();
+    let count = asked().len();
+    for scope in [successor_scope, foreign] {
+        assert_eq!(refused(&exporter, ask(Some(scope), "24h")).await, denied);
+        query(&*host, &successor, ask(Some(scope), "24h"))
+            .await
+            .unwrap();
+    }
+    for scope in [own, project] {
+        query(&*host, &exporter, ask(Some(scope), "24h"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(asked().len(), count + 4);
+    // A caller whose node is gone is nobody.
+    let gone = Caller::Node {
+        id: uuid::Uuid::from_u128(4).to_string(),
+        name: SERVING_NODE.into(),
+    };
+    assert_eq!(refused(&gone, ask(Some(project), "24h")).await, denied);
+
+    // A restore starts another epoch and turns the Project numbers back. The agent hears of the new one only, and finds nothing
+    // that an earlier Project with the number counted.
+    let (rotate, _) = db::counters::ROTATE.split_once(';').unwrap();
+    let rotated = db::sql(rotate).unwrap().update().await.unwrap();
+    assert_eq!(rotated, 1);
+    query(&*host, &hub, ask(Some(project), "24h"))
+        .await
+        .unwrap();
+    let restored = db::counters::epoch().await.unwrap();
+    assert_ne!(restored, epoch);
+    assert_eq!(asked().pop().unwrap().params["epoch"], json!(restored));
+    // The exporters name a machine by its name and address, and each of the two goes with its own.
+    let address = db::get_node("moved").await.unwrap().unwrap().wireguard_ip;
+    for (caller, scope, name, address) in [
+        (
+            &successor,
+            successor_scope,
+            EXPORTER,
+            Some("10.44.0.12".to_owned()),
+        ),
+        (&moved, own, "moved", address),
+    ] {
+        query(&*host, caller, ask(Some(scope), "24h"))
+            .await
+            .unwrap();
+        let last = asked().pop().unwrap();
+        assert_eq!(last.params["scope"], json!(scope));
+        let Scope::Node { id } = scope else {
+            unreachable!()
+        };
+        let [machine] = &*reach(&last.params).machines else {
+            panic!("{last:?}")
+        };
+        assert_eq!((machine.id, &*machine.name), (id, name));
+        assert_eq!(machine.address.map(|ip| ip.to_string()), address);
+    }
+}
+
+/// The Dashboard read has one time and one scope for all of its sources, and one that is late takes nothing from the others. What
+/// it asks for stays the same however much there is.
+async fn assert_dashboard_keeps_what_a_late_source_leaves(app: &Application) {
+    use orbit_hub_core::testing::SnapshotFixture;
+
+    const EMAIL: &str = "synthetic-owner@example.test";
+    let state = state(app).await;
+    let agent = state.bus.agent().unwrap();
+    let host = app.resolve::<dyn Host>().await;
+    let caller = async |node: &str| {
+        let ip = db::get_node(node).await.unwrap().unwrap().wireguard_ip;
+        let ip = ip.unwrap().parse().unwrap();
+        crate::access::caller(ip).await.unwrap().unwrap()
+    };
+    let hub = caller(SERVING_NODE).await;
+    let now: chrono::DateTime<Utc> = "2026-12-30T10:42:05.250Z".parse().unwrap();
+    let show = async |state: &AppState, host: &dyn Host, caller: &crate::access::Caller| {
+        let period = dashboard::Period::Day;
+        let read = crate::api::insights::read(state, host, caller, period, now);
+        let shown = serde_json::to_value(read.await.unwrap()).unwrap();
+        crate::api::insights::tests::assert_documented(&shown);
+        shown
+    };
+
+    // What is off is a gap of its own, and its numbers are not zero.
+    let off = show(&state, &*host, &hub).await;
+    let gap =
+        |reason: &str| json!({"status": "unavailable", "reason": reason, "observed_at": null});
+    for source in ["visitors", "ai_limits", "blockers", "cancelled_tasks"] {
+        assert_eq!(off["sources"][source], gap("disabled"), "{source}");
+    }
+    assert_eq!(off["sites"], Value::Null);
+    assert_eq!(off["now"]["blockers"], Value::Null);
+    assert_eq!(off["now"]["ai_limits"], Value::Null);
+    assert_eq!(off["items"]["cancelled_tasks"], Value::Null);
+    assert_eq!(off["sources"]["metrics"]["status"], "partial");
+
+    for slug in ["ai-router", "tasks"] {
+        let path = format!("/api/v1/extensions/{slug}/enable");
+        app.post(&path).await.assert_ok();
+    }
+    let unset = show(&state, &*host, &hub).await;
+    assert_eq!(unset["sources"]["ai_limits"], gap("not_configured"));
+    db::sql(
+        "INSERT INTO ai_router_setups (id, router_url, management_key, created_at, updated_at)
+         VALUES (1, 'http://127.0.0.1:1', ?1, '', '')",
+    )
+    .unwrap()
+    .bind(db::encrypt("synthetic-hunter2".to_owned()).await.unwrap())
+    .statement()
+    .await
+    .unwrap();
+    let windows = |used: f64, resets: &str| {
+        json!([
+            {"label": "5h", "used_percent": used, "remaining_percent": 100.0 - used, "resets_at": resets},
+            {"label": "7d", "used_percent": 99.0, "remaining_percent": 1.0, "resets_at": "2026-12-30T10:00:00Z"},
+        ])
+    };
+    let account = |id: &str, windows: Value| {
+        json!({"id": id, "auth_file": "synthetic.json", "provider": "claude", "label": EMAIL, "disabled": false,
+            "status": "enabled", "windows": windows, "success": 1, "failed": 0})
+    };
+    let accounts = json!([
+        account("a", windows(20.0, "2026-12-30T12:00:00Z")),
+        account("b", windows(40.0, "2026-12-30T11:00:00Z")),
+        account("c", json!([])),
+    ]);
+    let fixture = app.resolve::<SnapshotFixture>().await;
+    *fixture.0.lock().unwrap() = Some(
+        serde_json::to_vec(&json!({
+            "collected_at": "2026-12-30T10:40:00Z", "accounts": accounts, "models": [], "offered": {},
+            "providers": [{"provider": "claude", "accounts": accounts, "windows": []}],
+        }))
+        .unwrap(),
+    );
+    let mut report =
+        json!({"node": NODE, "observed_at": now, "roles": {}, "tools": {}, "settings": ""});
+    report["reboot_required"] = json!(true);
+    let reported = serde_json::from_value(report).unwrap();
+    assert!(state.node_states.record(reported, now));
+
+    let full = show(&state, &*host, &hub).await;
+    assert_eq!(full["scope"], "fleet");
+    // One time for everything, in whole seconds.
+    assert_eq!(full["end"], "2026-12-30T10:42:05Z");
+    assert_eq!(full["start"], "2026-12-29T11:00:00Z");
+    assert_eq!(
+        full["previous"],
+        json!({"start": "2026-12-28T11:00:00Z", "end": "2026-12-29T10:42:05Z"})
+    );
+    assert_eq!(
+        json!([full["step_seconds"], full["buckets"], full["last_partial"]]),
+        json!([3600, 24, true])
+    );
+    let runs = agent.runs();
+    let asked = runs
+        .iter()
+        .rev()
+        .find(|run| run.kind == rpc::kind::METRICS_DASHBOARD);
+    assert_eq!(asked.unwrap().params["end"], full["end"]);
+    let series = |body: &Value, metric: &str, group: &str| {
+        let all = body["series"].as_array().unwrap().iter();
+        let mut own = all.filter(|one| one["metric"] == metric && one["group"] == group);
+        own.next().unwrap_or(&Value::Null).clone()
+    };
+    let failed = series(&full, "operations", "failed");
+    for (window, total) in [("current", 18.0), ("previous", 18.0)] {
+        let window = &failed[window];
+        assert_eq!(window["values"], json!(vec![0.75; 24]));
+        assert_eq!(window["value"], total);
+        assert_eq!(window["coverage"], "complete");
+        assert_eq!(window["incomplete"], json!([]));
+    }
+    assert_eq!(failed["estimated"], true);
+
+    // The limits that still hold, with how many accounts report them, and no account.
+    let limits = json!([{
+        "ref": {"type": "ai_provider", "id": "claude"}, "name": "Claude", "active_accounts": 3, "disabled_accounts": 0,
+        "windows": [{"id": "5h", "used_percent": 30.0, "resets_at": "2026-12-30T11:00:00Z", "covered_accounts": 2, "total_accounts": 3}],
+        "path": "/api/v1/ai-router/providers/claude",
+    }]);
+    assert_eq!(full["now"]["ai_limits"], limits);
+    assert_eq!(
+        full["sources"]["ai_limits"],
+        json!({"status": "partial", "reason": null, "observed_at": "2026-12-30T10:40:00Z"})
+    );
+    let restarts = full["now"]["restarts"].as_array().unwrap();
+    let restart = |name: &str| restarts.iter().find(|one| one["name"] == name).unwrap();
+    assert_eq!(restart(NODE)["required"], true);
+    assert_eq!(
+        restart(EXPORTER)["required"],
+        Value::Null,
+        "no report is no answer"
+    );
+    assert_eq!(full["sources"]["restarts"]["status"], "partial");
+    assert_eq!(full["sources"]["blockers"]["status"], "available");
+    assert_eq!(full["now"]["blockers"]["count"], 0);
+
+    // Metrics answers too late. Its series are there as gaps, and all else is as before.
+    let slow = Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(Arc::clone(agent));
+    let late = AppState {
+        bus: Arc::new(slow.with_call_delay(Duration::from_mins(1))),
+        ..(*state).clone()
+    };
+    let github = (*app.resolve::<orbit_github_api::GitHubApi>().await).clone();
+    let late_host = crate::extension_host::host(Arc::new(late), github);
+    let left = show(&state, &late_host, &hub).await;
+    assert_eq!(left["sources"]["metrics"], gap("timed_out"));
+    let failed = series(&left, "operations", "failed");
+    assert_eq!(failed["current"]["values"], json!(vec![Value::Null; 24]));
+    assert_eq!(failed["current"]["value"], Value::Null);
+    assert_eq!(
+        failed["current"]["incomplete"],
+        json!([{"first": 0, "last": 23, "coverage": "gap", "reasons": ["timed_out"]}])
+    );
+    assert_eq!(left["now"]["ai_limits"], limits);
+    for part in ["ai_limits", "restarts", "blockers", "failed_operations"] {
+        assert_eq!(left["sources"][part], full["sources"][part], "{part}");
+    }
+    assert_eq!(left["now"]["restarts"], full["now"]["restarts"]);
+
+    // However many tasks and Operations there are, the node is asked once, and the database as often as before.
+    let statements = Arc::new(AtomicUsize::new(0));
+    let counting = Arc::clone(&statements);
+    laravel::db::listen(move |_| {
+        counting.fetch_add(1, Ordering::Relaxed);
+    });
+    let cost = async || {
+        let (before, asked) = (statements.load(Ordering::Relaxed), agent.runs().len());
+        let shown = show(&state, &*host, &hub).await;
+        let cost = statements.load(Ordering::Relaxed) - before;
+        ((cost, agent.runs().len() - asked), shown)
+    };
+    let (few, _) = cost().await;
+    assert_eq!(few.1, 1);
+    for statement in [
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+         INSERT INTO operations (id, node, kind, params, status, result, error, error_code, created_at, finished_at)
+         SELECT printf('00000000-0000-4000-8000-%012d', i), (SELECT id FROM nodes WHERE name = 'services'), 'node.action',
+             '{\"secret\": \"synthetic-hunter2\"}', 'failed', '\"synthetic-hunter2\"', 'synthetic-hunter2', 'synthetic.failed',
+             '2026-12-30 09:00:00+00:00', '2026-12-30 09:30:00+00:00' FROM n",
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+         INSERT INTO tasks (project_id, number, title, brief, status, created_at, updated_at, ended_at, attention_reason, attention_message, attention_since)
+         SELECT 42, i, 'Task ' || i, 'synthetic-hunter2', CASE WHEN i % 2 THEN 'cancelled' ELSE 'reviewing' END, 't', 't',
+             CASE WHEN i % 2 THEN '2026-12-30 08:00:00+00:00' END, CASE WHEN i % 2 THEN NULL ELSE 'check_failed' END,
+             'synthetic-hunter2', CASE WHEN i % 2 THEN NULL ELSE '2026-12-30 08:00:00+00:00' END FROM n",
+    ] {
+        db::sql(statement).unwrap().statement().await.unwrap();
+    }
+    let (many, shown) = cost().await;
+    assert_eq!(many, few);
+    let names = |list: &Value| -> Vec<_> {
+        let found = list["found"].as_array().unwrap().iter();
+        found
+            .map(|one| {
+                (
+                    one["name"].clone(),
+                    one["ref"]["id"].clone(),
+                    one["code"].clone(),
+                )
+            })
+            .collect()
+    };
+    let blockers = names(&shown["now"]["blockers"]);
+    assert_eq!(shown["now"]["blockers"]["count"], 150);
+    assert_eq!(blockers.len(), 5);
+    assert_eq!(
+        (&blockers[0].0, &blockers[0].2),
+        (&json!("Task 2"), &json!("check_failed"))
+    );
+    let cancelled = names(&shown["items"]["cancelled_tasks"]);
+    assert_eq!((cancelled.len(), &cancelled[0].0), (5, &json!("Task 299")));
+    assert_eq!(shown["items"]["failed_operations"]["more"], true);
+    // No key, account, brief, message or result comes along.
+    for secret in ["hunter2", EMAIL, "synthetic.json"] {
+        assert!(!shown.to_string().contains(secret), "{secret}");
+    }
+
+    // A caller without Hub access is told nothing about the fleet, and these sources are not asked for it.
+    let limited = show(&state, &*host, &caller(EXPORTER).await).await;
+    assert_eq!(limited["scope"], "granted");
+    for source in ["ai_limits", "blockers", "cancelled_tasks"] {
+        assert_eq!(limited["sources"][source], gap("fleet_access_required"));
+    }
+    assert_eq!(limited["now"]["ai_limits"], Value::Null);
+    assert_eq!(series(&limited, "tokens", "input"), Value::Null);
+    assert_eq!(limited["models"], Value::Null);
+    assert_eq!(
+        limited["omitted"],
+        json!(["multi_node_operations", "operation_seconds", "tokens"])
+    );
+    assert_eq!(limited["items"]["failed_operations"]["found"], json!([]));
+
+    for (path, code) in [
+        ("", 422),
+        ("?period=1h", 422),
+        ("?period=24h&scope=fleet", 422),
+        ("?period=24h", 200),
+    ] {
+        let response = app.get(format!("/api/v1/insights/dashboard{path}")).await;
+        response.assert_status(code);
+    }
+    let over_mcp = tool(app, "insights-dashboard", json!({"period": "7d"})).await;
+    // The agent says too much about a week, so nothing of that is shown.
+    assert_eq!(over_mcp["data"]["sources"]["metrics"], gap("unavailable"));
+    assert_eq!(over_mcp["data"]["buckets"], 56);
+}
+
+type Change = fn(&dashboard::Query, &mut dashboard::Reply);
+
+/// What the agent of [`testing_known`] leaves out of an answer that has everything.
+struct Left(Arc<Mutex<Change>>);
+
+/// An agent that knows everything about both windows, but for what [`Left`] takes away.
+fn testing_known() -> Application {
+    let left: Arc<Mutex<Change>> = Arc::new(Mutex::new(|_, _| {}));
+    let change = Arc::clone(&left);
+    let builder = crate::app::testing_builder(move |state| {
+        let change = Arc::clone(&change);
+        let agent = Agent::new(move |kind, params| {
+            if kind != rpc::kind::METRICS_DASHBOARD {
+                return Ok(json!({}));
+            }
+            let query: dashboard::Query = serde_json::from_value(params.clone()).unwrap();
+            let mut reply = known(&query);
+            (*change.lock().unwrap())(&query, &mut reply);
+            Ok(serde_json::to_value(reply).unwrap())
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    });
+    crate::app::testing_mcp_from(builder.with_services(move |services| {
+        services.instance(Left(Arc::clone(&left)));
+    }))
+}
+
+fn whole(value: f64) -> dashboard::Count {
+    dashboard::Count::new(Some(value), BTreeSet::new())
+}
+
+fn missing(reason: dashboard::Reason) -> dashboard::Count {
+    dashboard::Count::new(None, BTreeSet::from([reason]))
+}
+
+/// What got done in Project `id`: as many tasks as its number, after half of them, and one deploy after none.
+fn project(id: i64) -> dashboard::ProjectResults {
+    let both = |previous: f64, current: f64| dashboard::Compared {
+        current: whole(current),
+        previous: whole(previous),
+        change: dashboard::Change::between(&whole(previous), &whole(current)),
+    };
+    dashboard::ProjectResults {
+        id,
+        completed_tasks: both(id as f64 / 2.0, id as f64),
+        succeeded_deploys: both(0.0, 1.0),
+    }
+}
+
+/// How the Operations of `kind` went. Only the whole fleet has the times.
+fn kind(query: &dashboard::Query, kind: &str) -> dashboard::KindResults {
+    let both = |previous: f64, current: f64| dashboard::Compared {
+        current: whole(current),
+        previous: whole(previous),
+        change: dashboard::Change::between(&whole(previous), &whole(current)),
+    };
+    let time = |previous, current| {
+        if query.reach.fleet {
+            both(previous, current)
+        } else {
+            dashboard::Compared::gap(dashboard::Reason::FleetAccessRequired)
+        }
+    };
+    dashboard::KindResults {
+        kind: kind.into(),
+        finished: both(8.0, 12.0),
+        failed: both(0.0, 3.0),
+        p50: time(4.0, 6.0),
+        p95: time(40.0, 60.0),
+    }
+}
+
+/// An answer without any gap: every series, one model, each Project, one kind of Operations, and each machine with its volume.
+fn known(query: &dashboard::Query) -> dashboard::Reply {
+    use dashboard::{
+        Change, Disk, Forecast, MAX_PROJECTS, Metric, ModelTokens, Models, NoForecast,
+        OperationKinds, Projects, Reply, Series, Volume,
+    };
+
+    let scraped = "2026-12-30T10:41:31Z".parse().unwrap();
+    let mut reply = Reply::assemble(query, Some(scraped), |_, _, _| whole(0.5));
+    reply.models = query.reach.fleet.then(|| Models {
+        found: vec![ModelTokens {
+            provider: "synthetic".into(),
+            model: "old".into(),
+            current: whole(4.0),
+            previous: whole(2.0),
+            change: Change::between(&whole(2.0), &whole(4.0)),
+        }],
+        reasons: BTreeSet::new(),
+    });
+    let reached = &query.reach.projects;
+    reply.projects = Some(Projects {
+        found: reached
+            .iter()
+            .take(MAX_PROJECTS)
+            .map(|id| project(*id))
+            .collect(),
+        more: reached.len() > MAX_PROJECTS,
+        reasons: BTreeSet::new(),
+    });
+    let mut kinds = OperationKinds::gap(query, dashboard::Reason::Unavailable);
+    if OperationKinds::reached(query) {
+        let one = kind(query, "node.converge");
+        kinds.mean = one.p50.clone();
+        kinds.found.push(one);
+        kinds.reasons.clear();
+    }
+    reply.operation_kinds = Some(kinds);
+    for machine in &mut reply.machines {
+        machine.newest_scrape = Some(scraped);
+        machine.cpu = Series::build(query, Metric::Cpu, "busy", |_| whole(0.5));
+        machine.memory = Series::build(query, Metric::Memory, "used", |_| whole(0.5));
+        machine.disk = Disk {
+            fullest: Some(Volume {
+                mountpoint: "/".into(),
+                size_bytes: 100.0,
+                available_bytes: 50.0,
+                used: 0.5,
+                // That there is no forecast yet is no gap: the volume itself is known.
+                forecast: Forecast::None {
+                    reason: NoForecast::MissingHistory,
+                },
+            }),
+            reasons: BTreeSet::new(),
+        };
+    }
+    reply
+}
+
+/// Takes one window of every series, of the machines too.
+fn one_window(reply: &mut dashboard::Reply, current: bool) {
+    let gap = || missing(dashboard::Reason::MissedScrapes);
+    let machines = reply.machines.iter_mut();
+    let machines = machines.flat_map(|one| [&mut one.cpu, &mut one.memory]);
+    for series in reply.series.iter_mut().chain(machines) {
+        series.change = None;
+        if current {
+            series.current = gap();
+            series.buckets.iter_mut().for_each(|one| one.count = gap());
+        } else {
+            series.previous = gap();
+            series.earlier.iter_mut().for_each(|one| *one = gap());
+        }
+    }
+}
+
+/// Takes all that was read, for `reason`.
+fn nothing(query: &dashboard::Query, reply: &mut dashboard::Reply, reason: dashboard::Reason) {
+    let scraped = reply.newest_scrape;
+    *reply = dashboard::Reply::gap(query, reason);
+    reply.newest_scrape = scraped;
+}
+
+/// A model that was first used after the previous window ended, or not since.
+fn model(reply: &mut dashboard::Reply, current: dashboard::Count, previous: dashboard::Count) {
+    reply
+        .models
+        .as_mut()
+        .unwrap()
+        .found
+        .push(dashboard::ModelTokens {
+            provider: "synthetic".into(),
+            model: "other".into(),
+            change: dashboard::Change::between(&previous, &current),
+            current,
+            previous,
+        });
+}
+
+/// Metrics is available only when every number it can have is there in both windows, of every series, model and machine. What it
+/// does know stays, with its gaps and the time of the last scrape.
+#[laravel::test(app = testing_known)]
+async fn dashboard_metrics_are_partial_while_any_number_of_either_window_is_missing(
+    app: Application,
+) {
+    use dashboard::{Period, Reason};
+
+    seed_metrics_node(&app).await;
+    db::sql(
+        "INSERT INTO metrics_stack (id, node, domain, deployment, readiness)
+         VALUES (1, (SELECT id FROM nodes WHERE name = ?1), 'metrics.orbit', 'synthetic', 'ready')",
+    )
+    .unwrap()
+    .bind(NODE)
+    .statement()
+    .await
+    .unwrap();
+    add_project(42, "Shop", NODE).await;
+    let state = state(&app).await;
+    let host = app.resolve::<dyn Host>().await;
+    let left = app.resolve::<Left>().await;
+    let caller = crate::access::caller(SERVING_IP.into())
+        .await
+        .unwrap()
+        .unwrap();
+    let now = "2026-12-30T10:42:05Z".parse().unwrap();
+    let show = async |period: Period, change: Change| {
+        *left.0.lock().unwrap() = change;
+        let read = crate::api::insights::read(&state, &*host, &caller, period, now).await;
+        let shown = serde_json::to_value(read.unwrap()).unwrap();
+        crate::api::insights::tests::assert_documented(&shown);
+        shown
+    };
+    let scraped = "2026-12-30T10:41:31Z";
+    let is = |status: &str, reason: Value| json!({"status": status, "reason": reason, "observed_at": scraped});
+    let (available, partial) = (is("available", json!(null)), is("partial", json!(null)));
+
+    let mut wrong = Vec::new();
+    let mut check = |name: &str, shown: &Value, expected: &Value| {
+        let found = &shown["sources"]["metrics"];
+        if found != expected {
+            wrong.push(format!("{name}: {found}, not {expected}"));
+        }
+    };
+    for period in [Period::Day, Period::Week, Period::Month] {
+        let shown = show(period, |_, _| {}).await;
+        check("everything", &shown, &available);
+    }
+
+    // The case of a fleet that starts to use another model: its tokens by type are complete, and the model has no past.
+    let shown = show(Period::Day, |_, reply| {
+        model(reply, whole(7.0), missing(Reason::Absent));
+    })
+    .await;
+    check("a new model", &shown, &partial);
+    let new = &shown["models"]["found"][1];
+    assert_eq!(
+        new["current"],
+        json!({"value": 7.0, "coverage": "complete", "reasons": []})
+    );
+    assert_eq!(
+        new["previous"],
+        json!({"value": null, "coverage": "gap", "reasons": ["absent"]})
+    );
+    assert_eq!(new["change"], Value::Null);
+    assert_eq!(shown["models"]["reasons"], json!([]));
+    let tokens = shown["series"].as_array().unwrap().iter();
+    let mut tokens = tokens.filter(|one| one["metric"] == "tokens");
+    assert!(tokens.all(|one| one["previous"]["coverage"] == "complete"));
+
+    let partly: [(&str, Change); 17] = [
+        ("a kind that is new", |_, reply| {
+            let kind = &mut reply.operation_kinds.as_mut().unwrap().found[0];
+            (kind.failed.previous, kind.failed.change) = (missing(Reason::Absent), None);
+        }),
+        ("a time that is not known", |_, reply| {
+            let kind = &mut reply.operation_kinds.as_mut().unwrap().found[0];
+            (kind.p95.previous, kind.p95.change) = (missing(Reason::MissedScrapes), None);
+        }),
+        ("a time of a part of the window", |_, reply| {
+            let kind = &mut reply.operation_kinds.as_mut().unwrap().found[0];
+            let short = dashboard::Count::new(Some(3.0), BTreeSet::from([Reason::MissedScrapes]));
+            (kind.p95.current, kind.p95.change) = (short, None);
+        }),
+        ("no mean", |_, reply| {
+            let kinds = reply.operation_kinds.as_mut().unwrap();
+            kinds.mean = dashboard::Compared::gap(Reason::MissedScrapes);
+        }),
+        ("no kind could be read", |query, reply| {
+            let gap = dashboard::OperationKinds::gap(query, Reason::TimedOut);
+            reply.operation_kinds = Some(gap);
+        }),
+        ("a project that is new", |_, reply| {
+            let tasks = &mut reply.projects.as_mut().unwrap().found[0].completed_tasks;
+            (tasks.previous, tasks.change) = (missing(Reason::Absent), None);
+        }),
+        ("no project could be read", |query, reply| {
+            reply.projects = Some(dashboard::Projects::gap(query, Reason::TimedOut));
+        }),
+        ("a model that is used no more", |_, reply| {
+            model(reply, missing(Reason::Absent), whole(7.0));
+        }),
+        ("a model that is partly observed", |_, reply| {
+            let short = dashboard::Count::new(Some(3.0), BTreeSet::from([Reason::UnknownStart]));
+            model(reply, whole(7.0), short);
+        }),
+        ("no model could be read", |_, reply| {
+            reply.models = Some(dashboard::Models::gap(Reason::TimedOut));
+        }),
+        ("one bucket of the current window", |_, reply| {
+            reply.series[0].buckets[3].count = missing(Reason::MissedScrapes);
+        }),
+        ("one bucket of the previous window", |_, reply| {
+            reply.machines[0].cpu.earlier[3] = missing(Reason::MissedScrapes);
+        }),
+        ("no volume of a machine", |_, reply| {
+            reply.machines[0].disk = dashboard::Disk::gap(Reason::Absent);
+        }),
+        ("only the current window", |_, reply| {
+            one_window(reply, false)
+        }),
+        ("only the previous window", |_, reply| {
+            one_window(reply, true)
+        }),
+        ("only a volume", |query, reply| {
+            let disk = reply.machines[0].disk.clone();
+            nothing(query, reply, Reason::TimedOut);
+            reply.machines[0].disk = disk;
+        }),
+        ("only the past of a model", |query, reply| {
+            nothing(query, reply, Reason::TimedOut);
+            reply.models.as_mut().unwrap().reasons.clear();
+            model(reply, missing(Reason::Absent), whole(7.0));
+        }),
+    ];
+    for (name, change) in partly {
+        let shown = show(Period::Day, change).await;
+        check(name, &shown, &partial);
+        let machine = &shown["machines"][0];
+        for series in [&shown["series"][0], &machine["cpu"], &machine["memory"]] {
+            let (current, previous) = (&series["current"], &series["previous"]);
+            match name {
+                "only the current window" => {
+                    assert_eq!(
+                        json!([current["value"], current["values"][0]]),
+                        json!([0.5, 0.5])
+                    );
+                    assert_eq!(previous["value"], Value::Null);
+                    assert_eq!(previous["reasons"], json!(["missed_scrapes"]));
+                }
+                "only the previous window" => {
+                    assert_eq!(
+                        json!([previous["value"], previous["values"][0]]),
+                        json!([0.5, 0.5])
+                    );
+                    assert_eq!(current["value"], Value::Null);
+                    assert_eq!(current["reasons"], json!(["missed_scrapes"]));
+                }
+                _ => {}
+            }
+        }
+        if name == "a time of a part of the window" {
+            let expected =
+                json!({"value": 3.0, "coverage": "incomplete", "reasons": ["missed_scrapes"]});
+            let kind = &shown["operation_kinds"]["found"][0];
+            assert_eq!(kind["p95"]["current"], expected);
+        }
+    }
+
+    // That nothing finished is all there is to know about how long it took.
+    let shown = show(Period::Day, |_, reply| {
+        for series in &mut reply.series {
+            if series.metric == dashboard::Metric::OperationSeconds {
+                series.change = None;
+                series.previous = missing(Reason::NoEvents);
+                series.earlier.fill(missing(Reason::NoEvents));
+            }
+        }
+    })
+    .await;
+    check("nothing finished", &shown, &available);
+
+    // Deploys succeeded and no merge is known to have come with them: there are none, and no time that they took.
+    let shown = show(Period::Day, |query, reply| {
+        use dashboard::{Metric, Series};
+        for series in &mut reply.series {
+            let count = match series.metric {
+                Metric::DeliveredMerges => whole(0.0),
+                Metric::MergeToProductionSeconds => missing(Reason::NoEvents),
+                _ => continue,
+            };
+            *series = Series::build(query, series.metric, &series.group, |_| count.clone());
+        }
+    })
+    .await;
+    check("no merge was matched", &shown, &available);
+    let one = |metric: &str, group: &str| {
+        let mut all = shown["series"].as_array().unwrap().iter();
+        let own = all.find(|one| one["metric"] == metric && one["group"] == group);
+        own.unwrap().clone()
+    };
+    assert_eq!(
+        one("production_deploys", "succeeded")["current"]["value"],
+        0.5
+    );
+    assert_eq!(one("delivered_merges", "matched")["current"]["value"], 0.0);
+    for quantile in ["p50", "p95"] {
+        let time = one("merge_to_production_seconds", quantile);
+        for window in ["current", "previous"] {
+            assert_eq!(time[window]["value"], Value::Null);
+            assert_eq!(time[window]["values"], json!(vec![Value::Null; 24]));
+            assert_eq!(time[window]["coverage"], "gap");
+            assert_eq!(time[window]["reasons"], json!(["no_events"]));
+        }
+        assert_eq!(time["change"], Value::Null);
+    }
+
+    // Without any number the reason says why, and the last scrape is still known.
+    let shown = show(Period::Day, |query, reply| {
+        nothing(query, reply, Reason::TimedOut)
+    })
+    .await;
+    check(
+        "all of it is late",
+        &shown,
+        &is("unavailable", json!("timed_out")),
+    );
+    let shown = show(Period::Day, |query, reply| {
+        nothing(query, reply, Reason::MissedScrapes)
+    })
+    .await;
+    check(
+        "nothing was scraped long enough",
+        &shown,
+        &is("unavailable", json!("unavailable")),
+    );
+
+    // The machines have exporters of their own. When only the counters were not scraped of late, the newest scrape is one of those.
+    let shown = show(Period::Day, |_, reply| {
+        reply.newest_scrape = None;
+        one_window(reply, true);
+        let first = &mut reply.machines[0];
+        first.cpu = dashboard::Series {
+            change: None,
+            ..first.memory.clone()
+        };
+        first.cpu.metric = dashboard::Metric::Cpu;
+        first.cpu.group = "busy".into();
+    })
+    .await;
+    check("only a machine was scraped", &shown, &partial);
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+async fn add_project(id: i64, name: &str, node: &str) {
+    db::sql(
+        "INSERT INTO projects (id, name, slug, code, type, source_access, node, created_at, updated_at)
+             VALUES (?1, ?2, 'p' || ?1, 'p' || ?1, 'laravel', 'public', (SELECT id FROM nodes WHERE name = ?3), ?4, ?4)",
+    )
+    .unwrap()
+    .bind(id)
+    .bind(name)
+    .bind(node)
+    .bind(db::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// The Hub asks about the Projects that a reader reaches and names those in the answer. What the reader does not reach is not
+/// there, in no list, count or reason, also when the node says something about it.
+#[laravel::test(app = testing_known)]
+async fn the_dashboard_names_the_projects_that_its_reader_reaches(app: Application) {
+    const IDLE: &str = "idle";
+    let idle_ip = Ipv4Addr::new(10, 44, 0, 12);
+
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, EXPORTER_IP).await;
+    seed_node(&app, IDLE, idle_ip).await;
+    db::sql(
+        "INSERT INTO metrics_stack (id, node, domain, deployment, readiness)
+         VALUES (1, (SELECT id FROM nodes WHERE name = ?1), 'metrics.orbit', 'synthetic', 'ready')",
+    )
+    .unwrap()
+    .bind(NODE)
+    .statement()
+    .await
+    .unwrap();
+    add_project(42, "Shop", EXPORTER).await;
+    add_project(43, "Newsletter", NODE).await;
+    // It is on no node, so only the fleet has it.
+    add_project(44, "Handbook", "none").await;
+    let state = state(&app).await;
+    let host = app.resolve::<dyn Host>().await;
+    let left = app.resolve::<Left>().await;
+    let agent = state.bus.agent().unwrap();
+    let now = "2026-12-30T10:42:05Z".parse().unwrap();
+    let show = async |ip: Ipv4Addr, change: Change| {
+        *left.0.lock().unwrap() = change;
+        let caller = crate::access::caller(ip.into()).await.unwrap().unwrap();
+        let period = dashboard::Period::Day;
+        let read = crate::api::insights::read(&state, &*host, &caller, period, now).await;
+        let shown = serde_json::to_value(read.unwrap()).unwrap();
+        crate::api::insights::tests::assert_documented(&shown);
+        let asked = agent.runs().pop().unwrap();
+        (shown, asked.params["reach"]["projects"].clone())
+    };
+    let names = |shown: &Value| -> Vec<(Value, Value)> {
+        let found = shown["projects"]["found"].as_array().unwrap().iter();
+        found
+            .map(|one| (one["ref"].clone(), one["name"].clone()))
+            .collect()
+    };
+    let named = |id: i64, name: &str| (json!({"type": "project", "id": id}), json!(name));
+    let (shop, newsletter, handbook) = (
+        named(42, "Shop"),
+        named(43, "Newsletter"),
+        named(44, "Handbook"),
+    );
+
+    let (all, asked) = show(SERVING_IP, |_, _| {}).await;
+    assert_eq!(asked, json!([42, 43, 44]));
+    assert_eq!(names(&all), [shop.clone(), newsletter, handbook.clone()]);
+    assert_eq!(all["projects"]["more"], false);
+    assert_eq!(
+        all["projects"]["found"][0]["completed_tasks"],
+        json!({
+            "current": {"value": 42.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 21.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 21.0, "ratio": 1.0},
+        })
+    );
+    assert_eq!(
+        all["projects"]["found"][0]["succeeded_deploys"]["change"],
+        json!({"difference": 1.0, "ratio": null})
+    );
+
+    // One of three, and nothing about the others.
+    let (own, asked) = show(EXPORTER_IP, |_, _| {}).await;
+    assert_eq!((asked, names(&own)), (json!([42]), vec![shop.clone()]));
+    assert_eq!(own["projects"]["more"], false);
+    assert_eq!(own["projects"]["reasons"], json!([]));
+    assert_eq!(own["sources"]["metrics"]["status"], "available");
+    for other in ["Newsletter", "Handbook"] {
+        assert!(!own.to_string().contains(other), "{own}");
+    }
+    let nothing = json!({"found": [], "more": false, "reasons": []});
+    let (none, asked) = show(idle_ip, |_, _| {}).await;
+    assert_eq!((asked, &none["projects"]), (json!([]), &nothing));
+
+    // A reader without any misses nothing either in the answer of an agent that does not know the list yet. Another one is told.
+    let (none, _) = show(idle_ip, |_, reply| reply.projects = None).await;
+    assert_eq!(none["projects"], nothing);
+    assert_eq!(none["sources"], own["sources"]);
+    let (unread, _) = show(EXPORTER_IP, |_, reply| reply.projects = None).await;
+    assert_eq!(unread["projects"]["reasons"], json!(["unavailable"]));
+    assert_eq!(unread["series"], own["series"]);
+
+    // A node that names another Project has not answered the question.
+    let (wrong, _) = show(EXPORTER_IP, |_, reply| {
+        reply.projects.as_mut().unwrap().found.push(project(43));
+    })
+    .await;
+    assert_eq!(names(&wrong), []);
+    assert_eq!(wrong["projects"]["reasons"], json!(["unavailable"]));
+    assert!(!wrong.to_string().contains("Newsletter"));
+    // A gap is shown with its reason, and never as zero.
+    let (short, _) = show(EXPORTER_IP, |_, reply| {
+        let tasks = &mut reply.projects.as_mut().unwrap().found[0].completed_tasks;
+        (tasks.previous, tasks.change) = (missing(dashboard::Reason::Absent), None);
+    })
+    .await;
+    let tasks = &short["projects"]["found"][0]["completed_tasks"];
+    assert_eq!(
+        (&tasks["previous"], &tasks["change"]),
+        (
+            &json!({"value": null, "coverage": "gap", "reasons": ["absent"]}),
+            &Value::Null
+        )
+    );
+
+    // A deleted Project is asked about no more.
+    let delete = async |id: i64| {
+        let delete = db::sql("DELETE FROM projects WHERE id = ?1").unwrap();
+        delete.bind(id).statement().await.unwrap();
+    };
+    delete(43).await;
+    let (left_over, asked) = show(SERVING_IP, |_, _| {}).await;
+    assert_eq!(asked, json!([42, 44]));
+    assert_eq!(names(&left_over), [shop, handbook]);
+    assert_eq!(left_over["series"], all["series"]);
+}
+
+/// The kinds of Operations are shown as the node says them. The whole fleet has their times, and a reader of a part is told why it
+/// has none, which is no gap in its answer. An agent that does not know the list yet did not say that there are none.
+#[laravel::test(app = testing_known)]
+async fn the_dashboard_gives_the_times_of_each_kind_to_the_whole_fleet_only(app: Application) {
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, EXPORTER_IP).await;
+    db::sql(
+        "INSERT INTO metrics_stack (id, node, domain, deployment, readiness)
+         VALUES (1, (SELECT id FROM nodes WHERE name = ?1), 'metrics.orbit', 'synthetic', 'ready')",
+    )
+    .unwrap()
+    .bind(NODE)
+    .statement()
+    .await
+    .unwrap();
+    let state = state(&app).await;
+    let host = app.resolve::<dyn Host>().await;
+    let left = app.resolve::<Left>().await;
+    let now = "2026-12-30T10:42:05Z".parse().unwrap();
+    let show = async |ip: Ipv4Addr, change: Change| {
+        *left.0.lock().unwrap() = change;
+        let caller = crate::access::caller(ip.into()).await.unwrap().unwrap();
+        let period = dashboard::Period::Day;
+        let read = crate::api::insights::read(&state, &*host, &caller, period, now).await;
+        let shown = serde_json::to_value(read.unwrap()).unwrap();
+        crate::api::insights::tests::assert_documented(&shown);
+        shown
+    };
+    let count = |value: f64| json!({"value": value, "coverage": "complete", "reasons": []});
+    let both = |previous: f64, current: f64, ratio: Value| {
+        json!({
+            "current": count(current),
+            "previous": count(previous),
+            "change": {"difference": current - previous, "ratio": ratio},
+        })
+    };
+    let refused = json!({"value": null, "coverage": "gap", "reasons": ["fleet_access_required"]});
+    let refused = json!({"current": refused, "previous": refused, "change": null});
+    let (finished, failed) = (both(8.0, 12.0, json!(0.5)), both(0.0, 3.0, json!(null)));
+
+    let all = show(SERVING_IP, |_, _| {}).await;
+    let (median, slow) = (both(4.0, 6.0, json!(0.5)), both(40.0, 60.0, json!(0.5)));
+    assert_eq!(
+        all["operation_kinds"],
+        json!({
+            "found": [{"kind": "node.converge", "finished": finished, "failed": failed, "p50": median, "p95": slow}],
+            "more": false,
+            "mean": median,
+            "reasons": [],
+        })
+    );
+    let own = show(EXPORTER_IP, |_, _| {}).await;
+    assert_eq!(
+        own["operation_kinds"],
+        json!({
+            "found": [{"kind": "node.converge", "finished": finished, "failed": failed, "p50": refused, "p95": refused}],
+            "more": false,
+            "mean": refused,
+            "reasons": [],
+        })
+    );
+    assert_eq!(own["sources"]["metrics"]["status"], "available");
+
+    let unread = show(EXPORTER_IP, |_, reply| reply.operation_kinds = None).await;
+    let expected = json!({"found": [], "more": false, "mean": refused, "reasons": ["unavailable"]});
+    assert_eq!(unread["operation_kinds"], expected);
+    assert_eq!(unread["sources"]["metrics"]["status"], "partial");
+    for kept in ["series", "projects", "machines", "now"] {
+        assert_eq!(unread[kept], own[kept], "{kept}");
+    }
+    // A node that gives this reader a time has not answered its question.
+    let wrong = show(EXPORTER_IP, |_, reply| {
+        let kinds = reply.operation_kinds.as_mut().unwrap();
+        kinds.mean = kinds.found[0].finished.clone();
+    })
+    .await;
+    assert_eq!(wrong["operation_kinds"], expected);
+}
+
+/// The node's answer as it really travels: as JSON over the message bus. The Hub shows its numbers as they are, and checks only
+/// that they answer the question and compare nothing across a restore.
+#[laravel::test(app = testing)]
+async fn a_dashboard_answer_keeps_its_change_over_the_message_bus(app: Application) {
+    use dashboard::{Count, Period, Query, Reach, Reason, Reply, Scope};
+    use orbit_bus_proto::fleet;
+
+    seed_metrics_node(&app).await;
+    let state = (*state(&app).await).clone();
+    let bus = crate::live_bus::LiveBus::serving(&state).await;
+    let agent = bus.join(&state, NODE).await;
+    let node = crate::live_bus::identity(NODE).await;
+    // The previous window counted 11 and the current one 1. A question about Project 2 gets that change
+    // across a restore, and one about Project 3 across a gap that the node found short enough.
+    let subject = fleet::to_node(&node, fleet::RPC);
+    let serving = agent.serve_calls(&subject, |request| async move {
+        let request: rpc::Request = serde_json::from_slice(&request.payload).unwrap();
+        let asked: Query = serde_json::from_value(request.params.clone()).unwrap();
+        let (now, before) = (asked.current().start, asked.previous().start);
+        let mut reply = Reply::build(&asked, None, |_, _, hour| {
+            let count = [(now, 1.0), (before, 11.0)];
+            let count = count.iter().find(|(start, _)| *start == hour.start);
+            Count::new(Some(count.map_or(0.0, |(_, n)| *n)), BTreeSet::new())
+        });
+        for (id, reason) in [(2, Reason::Restored), (3, Reason::MissedScrapes)] {
+            if asked.scope == (Scope::Project { id }) {
+                reply.series[0].previous = Count::new(Some(11.0), BTreeSet::from([reason]));
+            }
+        }
+        Ok(serde_json::to_vec(&rpc::Answer::Ok(reply)).unwrap().into())
+    });
+    let _serving = serving.await.unwrap();
+
+    let host = app.resolve::<dyn Host>().await;
+    let ask = async |id| {
+        let query = Query {
+            scope: Scope::Project { id },
+            epoch: uuid::Uuid::from_u128(1),
+            reach: Reach {
+                projects: vec![id],
+                ..Reach::default()
+            },
+            end: "2026-12-30T10:42:05Z".parse().unwrap(),
+            period: Period::Day,
+        };
+        let reply = host.metrics_dashboard(&node, &query).await.unwrap();
+        (query, reply)
+    };
+    let (_, reply) = ask(1).await;
+    for series in &reply.series {
+        assert_eq!(
+            (series.previous.value, series.current.value),
+            (Some(11.0), Some(1.0))
+        );
+        let change = series.change.unwrap();
+        assert_eq!(change.difference, -10.0);
+        assert!((change.ratio.unwrap() + 10.0 / 11.0).abs() < 1e-12);
+    }
+    let (query, reply) = ask(2).await;
+    assert_eq!(reply, Reply::gap(&query, Reason::Unavailable));
+    let (_, reply) = ask(3).await;
+    let change = reply.series[0].change.unwrap();
+    assert_eq!(change.difference, -10.0);
+    agent.close().await;
+}
+
+/// The Hub is updated before the agents. The answer of one that does not know the list of Projects yet, as it sent it, keeps all
+/// that is in it, and the list alone could not be read. A list that is there is checked all the same.
+#[laravel::test(app = testing)]
+async fn the_dashboard_keeps_the_answer_of_an_agent_without_the_list_of_projects(app: Application) {
+    // With a list the same answer is whole. A list with a Project that the reader does not reach makes it none.
+    let [shown, named, refused] = older_answers(
+        &app,
+        include_str!("../../../proto/tests/fixtures/dashboard-reply-before-projects.json"),
+        [7, 8].map(|id| added_kinds(1) + &added_project(id)),
+    )
+    .await;
+    let unread = json!({"found": [], "more": false, "reasons": ["unavailable"]});
+    assert_eq!(shown["projects"], unread);
+    assert_eq!(shown["sources"]["metrics"]["status"], "partial");
+    assert_eq!(named["projects"]["found"][0]["name"], "Shop");
+    assert_eq!(named["sources"]["metrics"]["status"], "available");
+    assert_eq!(refused["projects"], unread);
+    assert_eq!(refused["sources"]["metrics"]["status"], "unavailable");
+    assert_eq!(refused["series"][0]["current"]["value"], Value::Null);
+}
+
+/// The same for an agent that knows the Projects, and not the kinds of Operations.
+#[laravel::test(app = testing)]
+async fn the_dashboard_keeps_the_answer_of_an_agent_without_the_list_of_kinds(app: Application) {
+    const SENT: &str =
+        include_str!("../../../proto/tests/fixtures/dashboard-reply-before-operation-kinds.json");
+
+    // It is on no node, so only the fleet has it.
+    add_project(8, "Newsletter", "none").await;
+    // More kinds than fit make the answer none.
+    let lists = [1, 21].map(added_kinds);
+    let [shown, named, refused] = older_answers(&app, SENT, lists).await;
+    let unread = |reason: &str| {
+        let gap = json!({"value": null, "coverage": "gap", "reasons": [reason]});
+        let mean = json!({"current": gap, "previous": gap, "change": null});
+        json!({"found": [], "more": false, "mean": mean, "reasons": [reason]})
+    };
+    assert_eq!(shown["operation_kinds"], unread("unavailable"));
+    assert_eq!(shown["sources"]["metrics"]["status"], "partial");
+    let sent: Value = serde_json::from_str(SENT).unwrap();
+    let mut projects = sent["projects"].clone();
+    for (project, name) in Iterator::zip(
+        projects["found"].as_array_mut().unwrap().iter_mut(),
+        ["Newsletter", "Shop"],
+    ) {
+        let project = project.as_object_mut().unwrap();
+        let id = project.remove("id").unwrap();
+        project.insert("ref".into(), json!({"type": "project", "id": id}));
+        project.insert("name".into(), name.into());
+    }
+    assert_eq!(shown["projects"], projects);
+
+    assert_eq!(named["projects"], projects);
+    assert_eq!(named["operation_kinds"]["found"][0]["kind"], "synthetic.0");
+    assert_eq!(named["sources"]["metrics"]["status"], "available");
+    assert_eq!(refused["operation_kinds"], unread("too_large"));
+    assert_eq!(
+        refused["projects"],
+        json!({"found": [], "more": false, "reasons": ["too_large"]})
+    );
+    assert_eq!(refused["sources"]["metrics"]["status"], "unavailable");
+    assert_eq!(refused["series"][0]["current"]["value"], Value::Null);
+}
+
+/// What a newer agent adds to its answer: one Project, or some kinds of Operations.
+fn added_project(id: i64) -> String {
+    let both = one_in_both();
+    let project = json!({"id": id, "completed_tasks": both, "succeeded_deploys": both});
+    let projects = json!({"found": [project], "more": false, "reasons": []});
+    format!("\"projects\":{projects},")
+}
+
+fn added_kinds(count: usize) -> String {
+    let both = one_in_both();
+    let found = (0..count).map(|at| {
+        json!({"kind": format!("synthetic.{at}"), "finished": both, "failed": both, "p50": both, "p95": both})
+    });
+    let found: Vec<_> = found.collect();
+    let kinds = json!({"found": found, "more": false, "mean": both, "reasons": []});
+    format!("\"operation_kinds\":{kinds},")
+}
+
+fn one_in_both() -> Value {
+    let count = json!({"value": 1.0, "coverage": "complete", "reasons": []});
+    json!({"current": count, "previous": count, "change": {"difference": 0.0, "ratio": 0.0}})
+}
+
+/// What the Hub shows of `recorded`, the literal answer of an older agent about a fleet with three machines, and then of the same
+/// answer with each of `lists` in it. All that the agent sent has to be in the first one.
+async fn older_answers(
+    app: &Application,
+    recorded: &'static str,
+    lists: [String; 2],
+) -> [Value; 3] {
+    use orbit_bus_proto::fleet;
+
+    seed_metrics_node(app).await;
+    db::sql(
+        "INSERT INTO metrics_stack (id, node, domain, deployment, readiness)
+         VALUES (1, (SELECT id FROM nodes WHERE name = ?1), 'metrics.orbit', 'synthetic', 'ready')",
+    )
+    .unwrap()
+    .bind(NODE)
+    .statement()
+    .await
+    .unwrap();
+    add_project(7, "Shop", NODE).await;
+    let state = (*state(app).await).clone();
+    let bus = crate::live_bus::LiveBus::serving(&state).await;
+    let agent = bus.join(&state, NODE).await;
+    let subject = fleet::to_node(&crate::live_bus::identity(NODE).await, fleet::RPC);
+    let list = Arc::new(Mutex::new(String::new()));
+    let added = Arc::clone(&list);
+    let serving = agent.serve_calls(&subject, move |request| {
+        let added = added.lock().unwrap().clone();
+        async move {
+            let request: rpc::Request = serde_json::from_slice(&request.payload).unwrap();
+            // The machines of the recorded answer are those of this fleet. Nothing else is changed.
+            let machines = request.params["reach"]["machines"].as_array().unwrap();
+            let mut sent = recorded.to_owned();
+            for (at, machine) in machines.iter().enumerate() {
+                let recorded = uuid::Uuid::from_u128(at as u128 + 1).to_string();
+                assert!(sent.contains(&recorded));
+                sent = sent.replace(&recorded, machine["id"].as_str().unwrap());
+            }
+            sent = sent.replacen('{', &format!("{{{added}"), 1);
+            Ok(format!("{{\"ok\":{sent}}}").into_bytes().into())
+        }
+    });
+    let _serving = serving.await.unwrap();
+
+    let host = app.resolve::<dyn Host>().await;
+    let caller = crate::access::caller(SERVING_IP.into())
+        .await
+        .unwrap()
+        .unwrap();
+    let show = async || {
+        let now = "2026-12-30T10:00:00Z".parse().unwrap();
+        let period = dashboard::Period::Day;
+        let read = crate::api::insights::read(&state, &*host, &caller, period, now).await;
+        let shown = serde_json::to_value(read.unwrap()).unwrap();
+        crate::api::insights::tests::assert_documented(&shown);
+        shown
+    };
+    let shown = show().await;
+    let sent: Value = serde_json::from_str(recorded).unwrap();
+    let values = |buckets: &Value, field: &str| -> Vec<Value> {
+        let buckets = buckets[field].as_array().unwrap().iter();
+        buckets.map(|one| one["value"].clone()).collect()
+    };
+    let assert_kept = |shown: &Value, sent: &Value| {
+        for field in ["metric", "group", "change"] {
+            assert_eq!(shown[field], sent[field]);
+        }
+        for (window, buckets) in [("current", "buckets"), ("previous", "earlier")] {
+            for field in ["value", "coverage", "reasons"] {
+                assert_eq!(
+                    shown[window][field], sent[window][field],
+                    "{}",
+                    sent["metric"]
+                );
+            }
+            assert!(shown[window]["value"].is_number());
+            assert_eq!(shown[window]["values"], json!(values(sent, buckets)));
+        }
+    };
+    let pairs = |field: &str| {
+        let (shown, sent) = (&shown[field], &sent[field]);
+        let (shown, sent) = (shown.as_array().unwrap(), sent.as_array().unwrap());
+        assert_eq!(shown.len(), sent.len(), "{field}");
+        Iterator::zip(shown.clone().into_iter(), sent.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(pairs("series").len(), 20);
+    for (shown, sent) in pairs("series") {
+        assert_kept(&shown, &sent);
+    }
+    assert_eq!(shown["models"], sent["models"]);
+    assert_eq!(pairs("machines").len(), 3);
+    for (at, (machine, sent)) in pairs("machines").iter().enumerate() {
+        assert_eq!(machine["observed_at"], sent["newest_scrape"]);
+        for series in ["cpu", "memory"] {
+            assert_kept(&machine[series], &sent[series]);
+        }
+        let disk = &shown["now"]["disks"][at];
+        assert_eq!(disk["fullest"], sent["disk"]["fullest"]);
+    }
+    let mut with = Vec::new();
+    for added in lists {
+        *list.lock().unwrap() = added;
+        with.push(show().await);
+    }
+    agent.close().await;
+    let [first, second] = with.try_into().unwrap();
+    [shown, first, second]
+}
+
+async fn operation_count() -> i64 {
+    let count = db::sql("SELECT count(*) FROM operations").unwrap();
+    count.scalar::<i64>().await.unwrap().unwrap()
 }
 
 /// The Operation `response` accepted. Any other answer panics at the caller with its status and body.
@@ -226,6 +1763,16 @@ async fn seed_node(app: &Application, node: &str, ip: Ipv4Addr) {
     let seal_key = agent.seal_key(node);
     db::record_seal_key(node, &seal_key).await.unwrap();
     crate::presence::test_heartbeat(node, now).await.unwrap();
+    reports(&state, node, orbit_proto::CAPABILITIES);
+}
+
+/// The agent of `node` says what it can do.
+fn reports(state: &AppState, node: &str, capabilities: &[&str]) {
+    let known = orbit_proto::state::KnownRoles {
+        capabilities: capabilities.iter().map(ToString::to_string).collect(),
+        ..Default::default()
+    };
+    state.node_states.record_known_roles(node, known);
 }
 
 #[laravel::test(app = testing)]
@@ -235,6 +1782,7 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         (Method::POST, METRICS),
         (Method::DELETE, METRICS),
         (Method::GET, DISCOVERY),
+        (Method::GET, COUNTERS),
         (Method::GET, CREDENTIALS),
         (Method::POST, RESET),
         (Method::GET, AUTHORIZE),
@@ -340,8 +1888,41 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         .assert_exact_json(json!([
             {"targets": ["127.0.0.1:19090"], "labels": {"job": "prometheus", "node": NODE}},
             {"targets": ["127.0.0.1:13000"], "labels": {"job": "grafana", "node": NODE}},
-            {"targets": ["10.44.0.7:8080"], "labels": {"job": "task-insights", "__metrics_path__": TASK_INSIGHTS}}
+            {"targets": ["10.44.0.7:8080"], "labels": {"job": "task-insights", "__metrics_path__": TASK_INSIGHTS}},
+            {"targets": ["10.44.0.7:8080"], "labels": {"job": "event-counters", "__metrics_path__": COUNTERS}}
         ]));
+
+    // The node Metrics runs on reads the discovered counters, and no other node without Hub access does.
+    seed_node(&app, EXPORTER, EXPORTER_IP).await;
+    app.get(COUNTERS)
+        .with_ip(EXPORTER_IP)
+        .await
+        .assert_forbidden()
+        .assert_json_path("error.code", "metrics.scraper_required");
+    // The same holds for the rolling task metrics, which are empty while Tasks is off.
+    app.get(TASK_INSIGHTS)
+        .with_ip(EXPORTER_IP)
+        .await
+        .assert_forbidden()
+        .assert_json_path("error.code", "metrics.scraper_required");
+    let rolling = app.get(TASK_INSIGHTS).with_ip(NODE_IP).await;
+    assert_eq!(rolling.assert_ok().text(), "");
+    let scraped = app.get(COUNTERS).with_ip(NODE_IP).await;
+    scraped
+        .assert_ok()
+        .assert_header("content-type", "text/plain; version=0.0.4; charset=utf-8");
+    let scraped = scraped.text();
+    let enabled = r#"kind="metrics.enable",node=""#;
+    assert!(
+        scraped
+            .lines()
+            .any(|line| line.starts_with("orbit_operations_total{epoch=")
+                && line.contains(enabled)
+                && line.ends_with(r#",status="succeeded"} 1"#)),
+        "{scraped}"
+    );
+    assert_dashboard_stays_in_scope(&app).await;
+    assert_dashboard_keeps_what_a_late_source_leaves(&app).await;
 
     let id = runs[1].params["process_id"].as_i64().unwrap();
     db::processes::set_state(id, "active", Some("stopped"), Some("exited"), Utc::now())
@@ -352,22 +1933,27 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         .await
         .assert_exact_json(json!([
             {"targets": ["127.0.0.1:19090"], "labels": {"job": "prometheus", "node": NODE}},
-            {"targets": ["10.44.0.7:8080"], "labels": {"job": "task-insights", "__metrics_path__": TASK_INSIGHTS}}
+            {"targets": ["10.44.0.7:8080"], "labels": {"job": "task-insights", "__metrics_path__": TASK_INSIGHTS}},
+            {"targets": ["10.44.0.7:8080"], "labels": {"job": "event-counters", "__metrics_path__": COUNTERS}}
         ]));
 
     let started = tool(&app, "metrics-disable", json!({})).await;
     settled(&app, &started["operation"], "metrics.disable").await;
-    let runs = agent.runs();
+    let mut runs = agent.runs();
+    runs.retain(|run| run.kind != rpc::kind::METRICS_DASHBOARD);
     let kinds: Vec<_> = runs[3..].iter().map(|run| run.kind.as_str()).collect();
     assert_eq!(
         kinds,
         [
             action::ROUTE_CADDY_CONVERGE,
             action::PROCESS_DESTROY,
-            action::PROCESS_DESTROY
+            action::PROCESS_DESTROY,
+            rpc::kind::METRICS_TASK_FACTS
         ]
     );
     assert_eq!(runs[3].params["sites"], json!([]));
+    // Last, the node deletes its copy of the task facts. One that does not answer that keeps nobody from leaving.
+    assert_eq!(runs[6].params, json!("forget"));
     app.get(DISCOVERY)
         .with_ip(NODE_IP)
         .await
@@ -477,7 +2063,7 @@ async fn metrics_exporters_reconcile_discovery_and_report_live_docker_state(app:
         .unwrap().bind(EXPORTER).bind(db::ts(Utc::now())).statement().await.unwrap();
     let discover = || app.get(DISCOVERY).with_ip(NODE_IP);
     let before = discover().await.json();
-    assert_eq!(before.as_array().unwrap().len(), 3);
+    assert_eq!(before.as_array().unwrap().len(), 4);
     app.get(TASK_INSIGHTS)
         .with_ip(EXPORTER_IP)
         .await
@@ -570,7 +2156,7 @@ async fn metrics_exporters_reconcile_discovery_and_report_live_docker_state(app:
     let mut groups = before.as_array().unwrap().clone();
     groups.extend([
         json!({"targets": ["10.44.0.11:19100"], "labels": {"job": "node_exporter", "node": EXPORTER}}),
-        json!({"targets": ["10.44.0.11:19102"], "labels": {"job": "cadvisor", "node": EXPORTER}}),
+        json!({"targets": ["10.44.0.11:19102"], "labels": {"job": "cadvisor", "node": EXPORTER, "__orbit_reads_instances": "true"}}),
     ]);
     discover().await.assert_exact_json(json!(groups));
     let delete = || {
@@ -861,6 +2447,18 @@ async fn metrics_exporter_enrolls_and_answers_on_a_strict_node(app: Application)
     // The exporter's own record keeps it open once the Operation ended.
     refresh(&state).await;
     assert_eq!(metrics_exposures(agent), open);
+    let preview = format!("/api/v1/nodes/{EXPORTER}/firewall-access");
+    let shown = app.get(preview).await.json();
+    let mut exposures = shown["data"]["exposures"].as_array().unwrap().iter();
+    let exporter = exposures.find(|e| e["name"] == open[0].0).unwrap();
+    let reasons = json!([{"kind": "record", "name": "extension metrics"}]);
+    assert_eq!(exporter["reasons"], reasons);
+    let consumers = exporter["consumers"].as_array().unwrap().iter();
+    let mut consumers: Vec<_> = consumers.map(|c| c["node"].as_str().unwrap()).collect();
+    consumers.sort_unstable();
+    let mut both = [NODE, SERVING_NODE];
+    both.sort_unstable();
+    assert_eq!(consumers, both);
 
     db::extensions::set("metrics", false).await.unwrap();
     refresh(&state).await;
@@ -2984,9 +4582,11 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
     let state = state(&app).await;
     let agent = state.bus.agent().unwrap();
 
+    // A Node that converges keeps its Docker exporter. Orbit asks whether it runs, and changes nothing.
     let before_hook = agent.runs().len();
     orbit_hub_core::extensions::node_converged(EXPORTER).await;
-    assert_eq!(agent.runs().len(), before_hook);
+    let asked: Vec<_> = agent.runs().drain(before_hook..).map(|r| r.kind).collect();
+    assert_eq!(asked, [rpc::kind::DOCKER_PROCESS_STATE]);
     app.get(METRICS_STATUS)
         .await
         .assert_json_path("data.exporters.0.enabled", true)
@@ -3039,7 +4639,7 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
     };
     let mut expected = vec![
         json!({"targets": [format!("127.0.0.1:{port}")], "labels": {"job": "node_exporter", "node": EXPORTER}}),
-        json!({"targets": ["127.0.0.1:19102"], "labels": {"job": "cadvisor", "node": EXPORTER}}),
+        json!({"targets": ["127.0.0.1:19102"], "labels": {"job": "cadvisor", "node": EXPORTER, "__orbit_reads_instances": "true"}}),
         json!({"targets": ["127.0.0.1:19101"], "labels": {"job": "caddy", "node": EXPORTER, "__metrics_path__": "/metrics"}}),
     ];
     assert_eq!(exporter_groups(&discover().await.json()), expected);
@@ -3239,7 +4839,8 @@ async fn metrics_probes_native_exporter_and_removes_stale_docker_processes(app: 
         .await
         .assert_json_path("data.exporters.0.mode", "host")
         .assert_json_path("data.exporters.0.node_exporter", "running")
-        .assert_json_path("data.exporters.0.cadvisor", "missing");
+        // A native cAdvisor took over from the one in Docker. Nothing listens on its port here.
+        .assert_json_path("data.exporters.0.cadvisor", "stopped");
     assert!(
         db::processes::list_processes(&processes, None, 10)
             .await
@@ -3505,6 +5106,8 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
         "--enable_metrics=cpu,memory",
         "--store_container_labels=false",
         "--docker_only=true",
+        // The node has the app-dev role.
+        "--raw_cgroup_prefix_whitelist=/lxc.payload.",
     ]);
     assert_eq!(cadvisor.spec["startup"]["command"], expected_command);
     let mut all_cgroups_spec = cadvisor.spec.clone();
@@ -3791,6 +5394,18 @@ async fn a_placement_whose_node_is_gone_gives_its_name_no_privilege(app: Applica
     );
     server.abort();
     seed_node(&app, NODE, REPLACEMENT_IP).await;
+    let scope = dashboard::Scope::Node {
+        id: identity(NODE).await,
+    };
+    let host = app.resolve::<dyn Host>().await;
+    let hub_caller = node_caller(SERVING_NODE).await;
+    let asked = query(&*host, &hub_caller, ask(Some(scope), "24h")).await;
+    assert_eq!(asked.unwrap_err().code, "metrics.node_unavailable");
+    let kinds = agent.runs().into_iter().map(|run| run.kind);
+    assert_eq!(
+        kinds.filter(|k| k == rpc::kind::METRICS_DASHBOARD).count(),
+        0
+    );
     for path in [DISCOVERY, TASK_INSIGHTS] {
         app.get(path)
             .with_ip(REPLACEMENT_IP)
@@ -3822,6 +5437,1558 @@ fn testing_interrupted() -> Application {
                 "process.failed",
                 "the container did not start",
             )),
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// What a test on [`instance_host`] says about it.
+struct InstanceHost {
+    /// Whether Docker answers.
+    docker: AtomicBool,
+    /// The kind of the next order that fails, with the code of the failure. Each fails once.
+    failures: Mutex<Vec<(&'static str, &'static str)>>,
+}
+
+impl InstanceHost {
+    const fn new(docker: bool) -> Self {
+        Self {
+            docker: AtomicBool::new(docker),
+            failures: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn fail(&self, kind: &'static str, code: &'static str) {
+        self.failures.lock().unwrap().push((kind, code));
+    }
+}
+
+/// A fleet whose nodes host Instances, where Docker comes and goes and orders fail as `node` says.
+fn instance_host(node: &'static InstanceHost) -> Application {
+    crate::app::testing_mcp_with(move |state| {
+        state.node_http_address = Some((SERVING_IP, 8080).into());
+        let agent = Agent::new(move |kind, params| {
+            let mut failures = node.failures.lock().unwrap();
+            if let Some(at) = failures.iter().position(|(failing, _)| *failing == kind) {
+                let (_, code) = failures.remove(at);
+                return Err(orbit_proto::ActionError::coded(code, "synthetic failure"));
+            }
+            let docker = node.docker.load(Ordering::Relaxed);
+            match kind {
+                action::PROCESS_CREATE | action::PROCESS_START => Ok(json!({"state": "running"})),
+                action::PROCESS_STOP => Ok(json!({"state": "exited"})),
+                action::PROCESS_UPDATE => {
+                    let state = if params["start"] == true {
+                        "running"
+                    } else {
+                        "exited"
+                    };
+                    Ok(json!({"outcome": "applied", "state": state}))
+                }
+                rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
+                rpc::kind::DOCKER_AVAILABLE => Ok(json!(docker)),
+                action::METRICS_EXPORTER_CONVERGE => Ok(json!({
+                    "docker_available": docker,
+                    "caddy_metrics_configured": !params["caddy_metrics"].is_null(),
+                })),
+                action::METRICS_CADDY_CONFIGURE => Ok(json!({
+                    "caddy_metrics_configured": !params["caddy_metrics"].is_null(),
+                })),
+                _ => Ok(json!({})),
+            }
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// What cAdvisor says of itself before anything else.
+const CADVISOR_TEXT: &str =
+    "# TYPE cadvisor_version_info gauge\ncadvisor_version_info{cadvisorVersion=\"v0.60.5\"} 1\n";
+
+/// Serves the metrics of a node_exporter on `port` of `ip`, or on a free one.
+async fn listen(ip: Ipv4Addr, port: u16) -> (u16, JoinHandle<()>) {
+    listen_with(ip, port, METRICS_TEXT).await
+}
+
+/// Serves the metrics of a cAdvisor on `port` of `ip`.
+async fn listen_cadvisor(ip: Ipv4Addr, port: u16) -> JoinHandle<()> {
+    listen_with(ip, port, CADVISOR_TEXT).await.1
+}
+
+async fn listen_with(ip: Ipv4Addr, port: u16, text: &'static str) -> (u16, JoinHandle<()>) {
+    let listener = TcpListener::bind((ip, port)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let answer = move || async move { ([(header::CONTENT_TYPE, "text/plain")], text) };
+    let router = Router::new().route("/metrics", get(answer));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (port, server)
+}
+
+/// The orders `node` got since `from`, as kinds, without the calls that only read.
+async fn kinds_since(app: &Application, node: &str, from: usize) -> Vec<String> {
+    let reads = [
+        rpc::kind::DOCKER_PROCESS_STATE,
+        rpc::kind::DOCKER_AVAILABLE,
+        rpc::kind::CADDY_METRICS_DISCOVERY,
+    ];
+    let runs = state(app).await.bus.agent().unwrap().runs();
+    let runs = runs[from..]
+        .iter()
+        .filter(|run| run.node == node && !reads.contains(&run.kind.as_str()));
+    runs.map(|run| run.kind.clone()).collect()
+}
+
+async fn all_orders(app: &Application) -> usize {
+    state(app).await.bus.agent().unwrap().runs().len()
+}
+
+/// The groups of job `cadvisor` that Prometheus finds on `EXPORTER`.
+async fn cadvisor_targets(app: &Application) -> Vec<Value> {
+    let groups = app.get(DISCOVERY).with_ip(NODE_IP).await.json();
+    let groups = groups.as_array().unwrap().iter();
+    let ours = groups.filter(|group| {
+        group["labels"]["node"] == EXPORTER && group["labels"]["job"] == "cadvisor"
+    });
+    ours.cloned().collect()
+}
+
+/// The target of the native cAdvisor on `ip`: its series carry the port of the one in Docker.
+fn native_target(ip: Ipv4Addr) -> Value {
+    json!({
+        "targets": [format!("{ip}:19104")],
+        "labels": {"job": "cadvisor", "node": EXPORTER, "instance": format!("{ip}:19102"), "__orbit_reads_instances": "true"},
+    })
+}
+
+/// The target of the cAdvisor in Docker on `ip`, which reads Instances.
+fn docker_target(ip: Ipv4Addr) -> Value {
+    let mut target = plain_docker_target(ip);
+    target["labels"]["__orbit_reads_instances"] = json!("true");
+    target
+}
+
+/// The same on a node that hosts none.
+fn plain_docker_target(ip: Ipv4Addr) -> Value {
+    json!({"targets": [format!("{ip}:19102")], "labels": {"job": "cadvisor", "node": EXPORTER}})
+}
+
+/// The Process on `node` whose name starts with `name`.
+async fn metrics_process(node: &str, name: &str) -> Option<db::processes::Process> {
+    let owner = db::processes::Owner::Node(node.into());
+    let processes = db::processes::list_processes(&owner, None, 10)
+        .await
+        .unwrap();
+    processes.into_iter().find(|p| p.name.starts_with(name))
+}
+
+static WITHOUT_DOCKER: InstanceHost = InstanceHost::new(false);
+
+fn without_docker() -> Application {
+    instance_host(&WITHOUT_DOCKER)
+}
+
+/// An Incus host without Docker is measured too. Instances that come, change and go are none of the exporter's business.
+#[laravel::test(app = without_docker)]
+async fn an_instance_host_without_docker_gets_a_native_cadvisor(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 31);
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    strict_node(&*state(&app).await, EXPORTER).await;
+    let (port, _unit) = listen(IP, 0).await;
+    let enable = json!({"port": port});
+
+    // It does not come up: the Operation says so, and Prometheus shows the target as down.
+    WITHOUT_DOCKER.fail(
+        action::METRICS_CADVISOR_CONVERGE,
+        "metrics.cadvisor_not_ready",
+    );
+    let failed = refused_exporter(&app, enable.clone()).await;
+    assert_eq!(
+        failed.error_code.as_deref(),
+        Some("metrics.exporter_action_failed")
+    );
+    assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.mode", "host")
+        .assert_json_path("data.exporters.0.node_exporter", "running")
+        .assert_json_path("data.exporters.0.cadvisor", "stopped");
+
+    let native = listen_cadvisor(IP, 19104).await;
+    enrolled_exporter(&app, enable.clone()).await;
+    let runs = state(&app).await.bus.agent().unwrap().runs();
+    let order = runs
+        .iter()
+        .rfind(|run| run.kind == action::METRICS_CADVISOR_CONVERGE)
+        .unwrap();
+    assert_eq!(order.node, EXPORTER);
+    assert_eq!(order.params, json!({"wireguard_ip": IP, "port": 19104}));
+    assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.cadvisor", "running");
+    assert!(metrics_process(EXPORTER, "metrics-").await.is_none());
+    // The same readers as any other exporter has.
+    orbit_hub_core::firewall::exposures::refresh(&*state(&app).await).await;
+    let readers = vec![SERVING_IP.to_string(), NODE_IP.to_string()];
+    let open = metrics_exposures(state(&app).await.bus.agent().unwrap());
+    assert!(
+        open.contains(&("cadvisor-19104-tcp-wireguard".to_owned(), readers)),
+        "{open:?}"
+    );
+    assert!(!open.iter().any(|(name, _)| name.contains("19102")));
+
+    // Nobody can register what listens there as an external exporter.
+    let taken = refused_exporter(&app, json!({"mode": "external", "port": 19104})).await;
+    assert_eq!(
+        taken.error_code.as_deref(),
+        Some("metrics.exporter_port_managed")
+    );
+
+    db::sql(
+        "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+        VALUES (42, 'Site', 'site', 'site', 'laravel', 'public', ?1, ?1)",
+    )
+    .unwrap()
+    .bind(db::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    let before = all_orders(&app).await;
+    for change in [
+        "INSERT INTO instances (id, project_id, node, name, status, address, power, created_at, updated_at)
+            SELECT 57, 42, id, 'one', 'active', '10.253.0.8', 'awake', '2026-01-01', '2026-01-01' FROM nodes WHERE name = 'app-dev'",
+        "UPDATE instances SET name = 'two' WHERE id = 57",
+        "UPDATE instances SET power = 'asleep' WHERE id = 57",
+        "UPDATE instances SET node = (SELECT id FROM nodes WHERE name = 'services') WHERE id = 57",
+        "DELETE FROM instances WHERE id = 57",
+    ] {
+        db::sql(change).unwrap().statement().await.unwrap();
+        assert_eq!(cadvisor_targets(&app).await, [native_target(IP)], "{change}");
+    }
+    assert_eq!(
+        kinds_since(&app, EXPORTER, before).await,
+        Vec::<String>::new()
+    );
+
+    // A converged node stays enrolled, and a disabled one gets nothing back by itself.
+    orbit_hub_core::extensions::node_converged(EXPORTER).await;
+    assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+    let disable = app.request(Method::DELETE, EXPORTERS).await;
+    settled(&app, &accepted(&disable), "metrics.exporter_disable").await;
+    assert_eq!(orders(&app, action::METRICS_CADVISOR_REMOVE).await, 1);
+    assert_eq!(cadvisor_targets(&app).await, Vec::<Value>::new());
+    let before = all_orders(&app).await;
+    orbit_hub_core::extensions::node_converged(EXPORTER).await;
+    assert_eq!(all_orders(&app).await, before);
+    native.abort();
+}
+
+static DOCKER_LATER: InstanceHost = InstanceHost::new(false);
+
+fn docker_later() -> Application {
+    instance_host(&DOCKER_LATER)
+}
+
+/// Docker comes to a node with a native cAdvisor. Until the one in Docker answers, the native one serves.
+#[laravel::test(app = docker_later)]
+async fn a_native_cadvisor_serves_until_the_one_in_docker_answers(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 32);
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    let (port, _unit) = listen(IP, 0).await;
+    let _native = listen_cadvisor(IP, 19104).await;
+    let host = json!({"port": port});
+    enrolled_exporter(&app, host.clone()).await;
+    DOCKER_LATER.docker.store(true, Ordering::Relaxed);
+
+    let still_native = async || {
+        assert_eq!(orders(&app, action::METRICS_CADVISOR_REMOVE).await, 0);
+        assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+        app.get(METRICS_STATUS)
+            .await
+            .assert_json_path("data.exporters.0.mode", "host")
+            .assert_json_path("data.exporters.0.cadvisor", "running");
+    };
+    // The image does not come, for host mode, for Docker mode and for a node that converges by itself.
+    for body in [host.clone(), json!({"mode": "docker"})] {
+        DOCKER_LATER.fail(action::PROCESS_CREATE, "process.converge_failed");
+        refused_exporter(&app, body).await;
+        still_native().await;
+    }
+    DOCKER_LATER.fail(action::PROCESS_CREATE, "process.converge_failed");
+    orbit_hub_core::extensions::node_converged(EXPORTER).await;
+    still_native().await;
+
+    // Its container runs, and nothing answers yet.
+    let creates = orders(&app, action::PROCESS_CREATE).await;
+    let put = app.request(Method::PUT, EXPORTERS).json(host.clone()).await;
+    let switch = accepted(&put);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while metrics_process(EXPORTER, "metrics-cadvisor-")
+            .await
+            .is_none_or(|process| process.status != "active")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(orders(&app, action::PROCESS_CREATE).await, creates + 1);
+    still_native().await;
+    let _docker = listen_cadvisor(IP, 19102).await;
+    settled(&app, &switch, "metrics.exporter_enable").await;
+    assert_eq!(orders(&app, action::METRICS_CADVISOR_REMOVE).await, 1);
+    assert_eq!(cadvisor_targets(&app).await, [docker_target(IP)]);
+
+    // A repeat changes no cAdvisor.
+    let before = all_orders(&app).await;
+    enrolled_exporter(&app, host.clone()).await;
+    assert_eq!(
+        kinds_since(&app, EXPORTER, before).await,
+        [action::METRICS_EXPORTER_CONVERGE]
+    );
+
+    // A container of an earlier release that comes back with Docker reads no Instances. It has to before the native one goes, also
+    // when the node converges by itself.
+    let cadvisor = metrics_process(EXPORTER, "metrics-cadvisor-")
+        .await
+        .unwrap();
+    let mut earlier = cadvisor.spec.clone();
+    let arguments = earlier["startup"]["command"].as_array_mut().unwrap();
+    assert_eq!(
+        arguments.pop().unwrap(),
+        "--raw_cgroup_prefix_whitelist=/lxc.payload."
+    );
+    db::processes::set_spec(cadvisor.id, &earlier, Utc::now())
+        .await
+        .unwrap();
+    db::sql("UPDATE metrics_exporters SET native_cadvisor_port = 19104")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let before = all_orders(&app).await;
+    orbit_hub_core::extensions::node_converged(EXPORTER).await;
+    assert_eq!(
+        kinds_since(&app, EXPORTER, before).await,
+        [
+            action::METRICS_EXPORTER_CONVERGE,
+            action::PROCESS_UPDATE,
+            action::METRICS_CADVISOR_REMOVE
+        ]
+    );
+    let removed = orders(&app, action::METRICS_CADVISOR_REMOVE).await;
+
+    // Docker goes, and comes back while the node changes to Docker mode. The native one makes way there as well.
+    DOCKER_LATER.docker.store(false, Ordering::Relaxed);
+    enrolled_exporter(&app, host).await;
+    assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+    DOCKER_LATER.docker.store(true, Ordering::Relaxed);
+    enrolled_exporter(&app, json!({"mode": "docker"})).await;
+    assert_eq!(
+        orders(&app, action::METRICS_CADVISOR_REMOVE).await,
+        removed + 1
+    );
+    assert_eq!(cadvisor_targets(&app).await, [docker_target(IP)]);
+}
+
+static WITHOUT_INSTANCES: InstanceHost = InstanceHost::new(false);
+
+fn without_instances() -> Application {
+    instance_host(&WITHOUT_INSTANCES)
+}
+
+/// A node that hosts no Instances has what it had: node_exporter alone without Docker, and with it cAdvisor for its containers.
+#[laravel::test(app = without_instances)]
+async fn a_node_without_instances_keeps_its_exporters(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 33);
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    let (port, _unit) = listen(IP, 0).await;
+    let enable = json!({"port": port});
+    let role = |status| db::set_role(EXPORTER, "app-dev", status, Utc::now());
+
+    role("failed").await.unwrap();
+    let before = all_orders(&app).await;
+    enrolled_exporter(&app, enable.clone()).await;
+    assert_eq!(
+        kinds_since(&app, EXPORTER, before).await,
+        [action::METRICS_EXPORTER_CONVERGE]
+    );
+    assert_eq!(cadvisor_targets(&app).await, Vec::<Value>::new());
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.node_exporter", "running")
+        .assert_json_path("data.exporters.0.cadvisor", "missing");
+
+    // Once it hosts Instances the next convergence measures them, and it stops when the node no longer does.
+    role("active").await.unwrap();
+    orbit_hub_core::extensions::node_converged(EXPORTER).await;
+    assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+    role("failed").await.unwrap();
+    orbit_hub_core::extensions::node_converged(EXPORTER).await;
+    assert_eq!(orders(&app, action::METRICS_CADVISOR_REMOVE).await, 1);
+    assert_eq!(cadvisor_targets(&app).await, Vec::<Value>::new());
+
+    WITHOUT_INSTANCES.docker.store(true, Ordering::Relaxed);
+    enrolled_exporter(&app, enable).await;
+    let cadvisor = metrics_process(EXPORTER, "metrics-cadvisor-")
+        .await
+        .unwrap();
+    let arguments = cadvisor.spec["startup"]["command"].as_array().unwrap();
+    assert_eq!(arguments.last().unwrap(), "--docker_only=true");
+    assert_eq!(cadvisor_targets(&app).await, [plain_docker_target(IP)]);
+}
+
+type Spec = serde_json::Map<String, Value>;
+
+const PROMETHEUS_YML: &str = "/etc/prometheus/prometheus.yml";
+
+/// The stored spec of `prometheus` as a release without the scrape rule wrote it.
+fn earlier_prometheus(prometheus: &db::processes::Process) -> Spec {
+    let mut spec = prometheus.spec.clone();
+    let startup = spec["startup"].as_object_mut().unwrap();
+    startup.remove("check_command");
+    startup["files"][PROMETHEUS_YML] = json!(format!(
+        "scrape_configs:\n  - job_name: orbit\n    http_sd_configs:\n      - url: http://{SERVING_IP}:8080{DISCOVERY}\n        refresh_interval: 30s\n"
+    ));
+    spec
+}
+
+/// The stored spec of `cadvisor` as a release that read every cgroup wrote it.
+fn earlier_cadvisor(cadvisor: &db::processes::Process) -> Spec {
+    let mut spec = cadvisor.spec.clone();
+    let startup = spec["startup"].as_object_mut().unwrap();
+    startup.remove("healthcheck_command").unwrap();
+    startup["command"].as_array_mut().unwrap().truncate(4);
+    spec
+}
+
+static LEGACY: InstanceHost = InstanceHost::new(true);
+
+fn legacy_fleet() -> Application {
+    instance_host(&LEGACY)
+}
+
+/// The Prometheus and the cAdvisor of an earlier release go one after the other, and each stays when its successor cannot come.
+#[laravel::test(app = legacy_fleet)]
+async fn an_earlier_release_converges_in_steps_that_keep_what_works(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 34);
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let deploy = async || {
+        let stack = app.post(METRICS).json(json!({"node": NODE})).await;
+        accepted(&stack)
+    };
+    settled(&app, &deploy().await, "metrics.enable").await;
+    let (port, _unit) = listen(IP, 0).await;
+    let enable = json!({"port": port});
+    enrolled_exporter(&app, enable.clone()).await;
+
+    let prometheus = metrics_process(NODE, "metrics-prometheus-").await.unwrap();
+    let cadvisor = metrics_process(EXPORTER, "metrics-cadvisor-")
+        .await
+        .unwrap();
+    let old_prometheus = earlier_prometheus(&prometheus);
+    let old_cadvisor = earlier_cadvisor(&cadvisor);
+    for (process, spec) in [(&prometheus, &old_prometheus), (&cadvisor, &old_cadvisor)] {
+        db::processes::set_spec(process.id, spec, Utc::now())
+            .await
+            .unwrap();
+    }
+    // Both run and serve, each with the given spec.
+    let runs = async |prometheus_spec, cadvisor_spec| {
+        for (id, spec) in [
+            (prometheus.id, prometheus_spec),
+            (cadvisor.id, cadvisor_spec),
+        ] {
+            let process = db::processes::get_process(id).await.unwrap().unwrap();
+            assert_eq!(process.status, "active");
+            assert_eq!(&process.spec, spec);
+        }
+        assert_eq!(cadvisor_targets(&app).await, [docker_target(IP)]);
+        app.get(CREDENTIALS).await.assert_ok();
+    };
+    let changes = async |from: usize| {
+        let all = state(&app).await.bus.agent().unwrap().runs();
+        let changes = all[from..].iter().filter(|run| {
+            [
+                action::PROCESS_UPDATE,
+                action::PROCESS_CREATE,
+                action::PROCESS_DESTROY,
+            ]
+            .contains(&run.kind.as_str())
+        });
+        changes
+            .map(|run| (run.kind.clone(), run.params["process_id"].as_i64().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let update = |process: &db::processes::Process| (action::PROCESS_UPDATE.to_owned(), process.id);
+
+    // Prometheus refuses the configuration, so the exporter that would need it does not change.
+    let before = all_orders(&app).await;
+    LEGACY.fail(action::PROCESS_UPDATE, "process.invalid");
+    let failed = refused_exporter(&app, enable.clone()).await;
+    assert_eq!(failed.error_code.as_deref(), Some("metrics.child_failed"));
+    assert_eq!(changes(before).await, [update(&prometheus)]);
+    let all = state(&app).await.bus.agent().unwrap().runs();
+    let order = all.iter().rfind(|run| run.kind == action::PROCESS_UPDATE);
+    assert_eq!(
+        order.unwrap().params["startup"]["check_command"],
+        json!([
+            "/bin/promtool",
+            "check",
+            "config",
+            "/etc/prometheus/prometheus.yml"
+        ])
+    );
+    runs(&old_prometheus, &old_cadvisor).await;
+
+    // The same through `metrics.enable`, which leaves Grafana open.
+    LEGACY.fail(action::PROCESS_UPDATE, "process.invalid");
+    let failed = deploy().await;
+    assert_eq!(
+        outcome(&app, &failed, "metrics.enable").await,
+        OperationStatus::Failed
+    );
+    runs(&old_prometheus, &old_cadvisor).await;
+    settled(&app, &deploy().await, "metrics.enable").await;
+    runs(&prometheus.spec, &old_cadvisor).await;
+
+    // Then the image of cAdvisor does not come.
+    let before = all_orders(&app).await;
+    LEGACY.fail(action::PROCESS_UPDATE, "process.invalid");
+    refused_exporter(&app, enable.clone()).await;
+    assert_eq!(changes(before).await, [update(&cadvisor)]);
+    runs(&prometheus.spec, &old_cadvisor).await;
+
+    enrolled_exporter(&app, enable.clone()).await;
+    runs(&prometheus.spec, &cadvisor.spec).await;
+    let before = all_orders(&app).await;
+    enrolled_exporter(&app, enable.clone()).await;
+    settled(&app, &deploy().await, "metrics.enable").await;
+    assert_eq!(changes(before).await, []);
+
+    // One enable takes a node from an earlier release the whole way, Prometheus first.
+    for (process, spec) in [(&prometheus, &old_prometheus), (&cadvisor, &old_cadvisor)] {
+        db::processes::set_spec(process.id, spec, Utc::now())
+            .await
+            .unwrap();
+    }
+    enrolled_exporter(&app, enable).await;
+    assert_eq!(
+        changes(before).await,
+        [update(&prometheus), update(&cadvisor)]
+    );
+    runs(&prometheus.spec, &cadvisor.spec).await;
+}
+
+/// A fleet with Metrics on `NODE` and a host exporter with cAdvisor on `EXPORTER` at `ip`, both as an earlier release left them.
+/// Answers the two Processes with the specs they had before that, and the body that enables the exporter.
+async fn earlier_fleet(
+    app: &Application,
+    ip: Ipv4Addr,
+) -> (db::processes::Process, db::processes::Process, Value) {
+    seed_metrics_node(app).await;
+    seed_node(app, EXPORTER, ip).await;
+    let stack = app.post(METRICS).json(json!({"node": NODE})).await;
+    settled(app, &accepted(&stack), "metrics.enable").await;
+    let (port, _unit) = listen(ip, 0).await;
+    let enable = json!({"port": port});
+    enrolled_exporter(app, enable.clone()).await;
+    let prometheus = metrics_process(NODE, "metrics-prometheus-").await.unwrap();
+    let cadvisor = metrics_process(EXPORTER, "metrics-cadvisor-")
+        .await
+        .unwrap();
+    for (process, spec) in [
+        (&prometheus, earlier_prometheus(&prometheus)),
+        (&cadvisor, earlier_cadvisor(&cadvisor)),
+    ] {
+        db::processes::set_spec(process.id, &spec, Utc::now())
+            .await
+            .unwrap();
+    }
+    (prometheus, cadvisor, enable)
+}
+
+async fn spec_of(process: &db::processes::Process) -> Spec {
+    let process = db::processes::get_process(process.id).await.unwrap();
+    process.unwrap().spec
+}
+
+/// The orders since `from` that change a container, in order.
+async fn container_orders(app: &Application, from: usize) -> Vec<(String, i64)> {
+    let runs = state(app).await.bus.agent().unwrap().runs();
+    let changes = [
+        action::PROCESS_UPDATE,
+        action::PROCESS_CREATE,
+        action::PROCESS_DESTROY,
+        action::PROCESS_START,
+        action::PROCESS_STOP,
+    ];
+    let runs = runs[from..]
+        .iter()
+        .filter(|run| changes.contains(&run.kind.as_str()));
+    runs.map(|run| (run.kind.clone(), run.params["process_id"].as_i64().unwrap()))
+        .collect()
+}
+
+static HUB_FIRST: InstanceHost = InstanceHost::new(true);
+
+fn hub_first() -> Application {
+    instance_host(&HUB_FIRST)
+}
+
+/// The Hub is updated before the agents. An agent that would drop the check of the configuration gets no configuration.
+#[laravel::test(app = hub_first)]
+async fn an_agent_that_cannot_check_a_configuration_replaces_no_prometheus(app: Application) {
+    let _grafana = Grafana::start(&app, false).await;
+    let (prometheus, cadvisor, enable) = earlier_fleet(&app, Ipv4Addr::new(127, 0, 0, 35)).await;
+    let state = state(&app).await;
+    let before: Vec<_> = orbit_proto::CAPABILITIES
+        .iter()
+        .copied()
+        .filter(|capability| !capability.contains("check"))
+        .collect();
+    let deploy = async || accepted(&app.post(METRICS).json(json!({"node": NODE})).await);
+
+    // It says what it can do, or has not reported since the Hub started.
+    for capabilities in [before.as_slice(), &[]] {
+        reports(&state, NODE, capabilities);
+        let from = all_orders(&app).await;
+        let refused = refused_exporter(&app, enable.clone()).await;
+        assert_eq!(
+            refused.error_code.as_deref(),
+            Some("process.startup_check_unsupported")
+        );
+        assert!(refused.error.unwrap().contains(NODE));
+        let deployed = deploy().await;
+        assert_eq!(
+            outcome(&app, &deployed, "metrics.enable").await,
+            OperationStatus::Failed
+        );
+        assert_eq!(container_orders(&app, from).await, []);
+        assert_eq!(spec_of(&prometheus).await, earlier_prometheus(&prometheus));
+        assert_eq!(spec_of(&cadvisor).await, earlier_cadvisor(&cadvisor));
+        app.get(CREDENTIALS).await.assert_ok();
+    }
+
+    reports(&state, NODE, orbit_proto::CAPABILITIES);
+    let from = all_orders(&app).await;
+    enrolled_exporter(&app, enable).await;
+    let update = |process: &db::processes::Process| (action::PROCESS_UPDATE.to_owned(), process.id);
+    assert_eq!(
+        container_orders(&app, from).await,
+        [update(&prometheus), update(&cadvisor)]
+    );
+    assert_eq!(spec_of(&prometheus).await, prometheus.spec);
+    assert_eq!(spec_of(&cadvisor).await, cadvisor.spec);
+}
+
+static AT_REST: InstanceHost = InstanceHost::new(true);
+
+fn at_rest() -> Application {
+    instance_host(&AT_REST)
+}
+
+/// Somebody stopped Prometheus. It stays so, and has the rule by the time that they start it again.
+#[laravel::test(app = at_rest)]
+async fn a_stopped_prometheus_gets_the_rule_before_an_exporter_needs_it(app: Application) {
+    let _grafana = Grafana::start(&app, false).await;
+    let (prometheus, cadvisor, enable) = earlier_fleet(&app, Ipv4Addr::new(127, 0, 0, 36)).await;
+    let control = async |verb: &str| {
+        let path = format!("/api/v1/processes/{}/{verb}", prometheus.id);
+        let kind = format!("process.{verb}");
+        settled(&app, &accepted(&app.post(&path).await), &kind).await;
+    };
+    let at_rest = async || {
+        let process = db::processes::get_process(prometheus.id).await.unwrap();
+        let process = process.unwrap();
+        assert_eq!(
+            (
+                process.status.as_str(),
+                process.desired_state.as_str(),
+                process.runtime_status.as_deref()
+            ),
+            ("active", "stopped", Some("exited"))
+        );
+    };
+    control("stop").await;
+    at_rest().await;
+
+    // Where the rule cannot come, the exporter does not change either.
+    let from = all_orders(&app).await;
+    AT_REST.fail(action::PROCESS_UPDATE, "process.invalid");
+    refused_exporter(&app, enable.clone()).await;
+    let update = |process: &db::processes::Process| (action::PROCESS_UPDATE.to_owned(), process.id);
+    assert_eq!(container_orders(&app, from).await, [update(&prometheus)]);
+    assert_eq!(spec_of(&cadvisor).await, earlier_cadvisor(&cadvisor));
+    at_rest().await;
+
+    let from = all_orders(&app).await;
+    enrolled_exporter(&app, enable.clone()).await;
+    assert_eq!(
+        container_orders(&app, from).await,
+        [update(&prometheus), update(&cadvisor)]
+    );
+    let runs = state(&app).await.bus.agent().unwrap().runs();
+    let staged = runs[from..]
+        .iter()
+        .find(|run| run.kind == action::PROCESS_UPDATE)
+        .unwrap();
+    assert_eq!(staged.params["start"], false);
+    assert_eq!(spec_of(&prometheus).await, prometheus.spec);
+    at_rest().await;
+
+    let from = all_orders(&app).await;
+    enrolled_exporter(&app, enable).await;
+    assert_eq!(container_orders(&app, from).await, []);
+    control("start").await;
+    assert_eq!(
+        container_orders(&app, from).await,
+        [(action::PROCESS_START.to_owned(), prometheus.id)]
+    );
+    assert_eq!(spec_of(&prometheus).await, prometheus.spec);
+}
+
+/// A rule of `relabel_configs` or `metric_relabel_configs`.
+struct Rule {
+    labels: Vec<String>,
+    whole: regex::Regex,
+    /// `keep`, `drop`, or the default `replace` with the label it sets and the value.
+    action: String,
+    sets: (String, String),
+}
+
+/// The jobs of `prometheus.yml` as Orbit writes it: what each does to a target, and to a sample.
+fn scrape_jobs(config: &str) -> Vec<(Vec<Rule>, Vec<Rule>)> {
+    let rules = |job: &str, list: &str| -> Vec<Rule> {
+        let Some((_, rest)) = job.split_once(&format!("\n    {list}:\n")) else {
+            return Vec::new();
+        };
+        let own = rest.lines().take_while(|line| line.starts_with("      "));
+        let own = own.collect::<Vec<_>>().join("\n");
+        let field = |rule: &str, name: &str| {
+            let line = rule.lines().find_map(|line| line.trim().strip_prefix(name));
+            line.map(|value| value.trim().trim_matches('\'').to_owned())
+        };
+        let rule = |rule: &str| {
+            let labels = field(rule, "source_labels:").unwrap();
+            let labels = labels.trim_matches(['[', ']']).split(", ");
+            Rule {
+                labels: labels.map(str::to_owned).collect(),
+                whole: regex::Regex::new(&format!("^(?s:{})$", field(rule, "regex:").unwrap()))
+                    .unwrap(),
+                action: field(rule, "action:").unwrap_or_else(|| "replace".into()),
+                sets: (
+                    field(rule, "target_label:").unwrap_or_default(),
+                    field(rule, "replacement:").unwrap_or_default(),
+                ),
+            }
+        };
+        let own = own.split("      - ").filter(|rule| !rule.is_empty());
+        own.map(rule).collect()
+    };
+    let jobs = config.split("  - job_name: ").skip(1);
+    jobs.map(|job| {
+        (
+            rules(job, "relabel_configs"),
+            rules(job, "metric_relabel_configs"),
+        )
+    })
+    .collect()
+}
+
+type Labels = std::collections::BTreeMap<String, String>;
+
+/// `labels` after `rules`, unless one of them drops it.
+fn relabel(rules: &[Rule], mut labels: Labels) -> Option<Labels> {
+    for rule in rules {
+        let value = |name: &String| labels.get(name).cloned().unwrap_or_default();
+        let joined = rule.labels.iter().map(value).collect::<Vec<_>>().join(";");
+        let matches = rule.whole.is_match(&joined);
+        match rule.action.as_str() {
+            "keep" if !matches => return None,
+            "drop" if matches => return None,
+            "keep" | "drop" => {}
+            "replace" if matches => {
+                let (name, value) = rule.sets.clone();
+                labels.insert(name, value);
+                labels.retain(|_, value| !value.is_empty());
+            }
+            "replace" => {}
+            other => panic!("unknown action {other}"),
+        }
+    }
+    Some(labels)
+}
+
+/// What the Prometheus on record stores when every target of `job` that it discovers on `EXPORTER` answers `text`.
+async fn stores(app: &Application, job: &str, text: &str) -> Vec<Labels> {
+    let prometheus = metrics_process(NODE, "metrics-prometheus-").await.unwrap();
+    let config = prometheus.spec["startup"]["files"][PROMETHEUS_YML]
+        .as_str()
+        .unwrap();
+    let label = regex::Regex::new(r#"([a-z_]+)="([^"]*)""#).unwrap();
+    let mut stored = Vec::new();
+    for group in app
+        .get(DISCOVERY)
+        .with_ip(NODE_IP)
+        .await
+        .json()
+        .as_array()
+        .unwrap()
+    {
+        let target: Labels = serde_json::from_value(group["labels"].clone()).unwrap();
+        if target["job"] != job || target.get("node").is_none_or(|node| node != EXPORTER) {
+            continue;
+        }
+        for (targets, samples) in scrape_jobs(config) {
+            let Some(target) = relabel(&targets, target.clone()) else {
+                continue;
+            };
+            for line in text.lines().filter(|line| !line.starts_with('#')) {
+                let end = line.find(['{', ' ']).unwrap();
+                // Labels of a target that start with two underscores are gone by the time of the scrape.
+                let lasting = target.clone().into_iter();
+                let mut sample: Labels = lasting
+                    .filter(|(name, _)| !name.starts_with("__"))
+                    .collect();
+                sample.insert("__name__".into(), line[..end].into());
+                let read = label.captures_iter(&line[end..]);
+                sample.extend(read.map(|found| (found[1].to_owned(), found[2].to_owned())));
+                stored.extend(relabel(&samples, sample));
+            }
+        }
+    }
+    stored
+}
+
+static MIXED: InstanceHost = InstanceHost::new(true);
+
+fn mixed_fleet() -> Application {
+    instance_host(&MIXED)
+}
+
+/// The rule is for nodes that host Instances. Any other node with Docker keeps every sample that it had, as it was.
+#[laravel::test(app = mixed_fleet)]
+async fn only_nodes_with_instances_lose_samples_to_the_rule(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 37);
+    const SAMPLE: &str = include_str!("../../../ext-metrics/src/scrape/cadvisor.prom");
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let stack = app.post(METRICS).json(json!({"node": NODE})).await;
+    settled(&app, &accepted(&stack), "metrics.enable").await;
+    let (port, _unit) = listen(IP, 0).await;
+    let role = |status| db::set_role(EXPORTER, "app-dev", status, Utc::now());
+    let prometheus = metrics_process(NODE, "metrics-prometheus-").await.unwrap();
+    let use_config = async |spec: Spec| {
+        db::processes::set_spec(prometheus.id, &spec, Utc::now())
+            .await
+            .unwrap();
+    };
+
+    for body in [json!({"port": port}), json!({"mode": "docker"})] {
+        role("failed").await.unwrap();
+        enrolled_exporter(&app, body.clone()).await;
+        use_config(earlier_prometheus(&prometheus)).await;
+        let before = stores(&app, "cadvisor", SAMPLE).await;
+        assert_eq!(
+            before.len(),
+            SAMPLE.lines().filter(|line| !line.starts_with('#')).count()
+        );
+        use_config(prometheus.spec.clone()).await;
+        assert_eq!(stores(&app, "cadvisor", SAMPLE).await, before, "{body}");
+
+        role("active").await.unwrap();
+        enrolled_exporter(&app, body.clone()).await;
+        let kept = stores(&app, "cadvisor", SAMPLE).await;
+        assert_eq!(kept.len(), 26, "{body}");
+        // Each is one from before, without a label more.
+        assert!(kept.iter().all(|sample| before.contains(sample)), "{body}");
+        assert!(kept.iter().all(|sample| {
+            sample
+                .get("id")
+                .is_none_or(|id| id.matches('/').count() == 1 || id.contains("docker"))
+        }));
+        // The other exporter of the same node keeps everything.
+        let node = stores(&app, "node_exporter", SAMPLE).await;
+        assert_eq!(node.len(), before.len(), "{body}");
+
+        // What cAdvisor reads counts, and that outlasts a role that fails for a while.
+        role("failed").await.unwrap();
+        assert_eq!(stores(&app, "cadvisor", SAMPLE).await, kept, "{body}");
+    }
+}
+
+static CUSTOM_PORT: InstanceHost = InstanceHost::new(false);
+
+fn custom_port() -> Application {
+    instance_host(&CUSTOM_PORT)
+}
+
+/// A node_exporter can have been on any port before a native cAdvisor needed one.
+#[laravel::test(app = custom_port)]
+async fn a_native_cadvisor_leaves_node_exporter_its_port(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 38);
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let stack = app.post(METRICS).json(json!({"node": NODE})).await;
+    settled(&app, &accepted(&stack), "metrics.enable").await;
+    let role = |status| db::set_role(EXPORTER, "app-dev", status, Utc::now());
+    let targets = async || {
+        let groups = app.get(DISCOVERY).with_ip(NODE_IP).await.json();
+        let groups = groups.as_array().unwrap().iter();
+        let ours = groups.filter(|group| group["labels"]["node"] == EXPORTER);
+        let ours = ours.filter(|group| group["labels"]["job"] != "caddy");
+        ours.map(|group| {
+            let job = group["labels"]["job"].as_str().unwrap();
+            format!("{job} {}", group["targets"][0].as_str().unwrap())
+        })
+        .collect::<Vec<_>>()
+    };
+    let cadvisor = async |expected: &str| {
+        app.get(METRICS_STATUS)
+            .await
+            .assert_json_path("data.exporters.0.node_exporter", "running")
+            .assert_json_path("data.exporters.0.cadvisor", expected);
+    };
+
+    // The selection of an earlier release, on a node that hosts no Instances: it stays as it is, however often it is asked for.
+    role("failed").await.unwrap();
+    let (other, _other) = listen(IP, 0).await;
+    enrolled_exporter(&app, json!({"port": other})).await;
+    db::sql("UPDATE metrics_exporters SET port = 19104")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let (_, _unit) = listen(IP, 19104).await;
+    let custom = json!({"port": 19104});
+    for _ in 0..2 {
+        enrolled_exporter(&app, custom.clone()).await;
+        orbit_hub_core::extensions::node_converged(EXPORTER).await;
+        assert_eq!(targets().await, [format!("node_exporter {IP}:19104")]);
+        cadvisor("missing").await;
+    }
+
+    // With Instances, cAdvisor gets a port of its own, by itself and when asked.
+    role("active").await.unwrap();
+    let both = [
+        format!("node_exporter {IP}:19104"),
+        format!("cadvisor {IP}:19105"),
+    ];
+    orbit_hub_core::extensions::node_converged(EXPORTER).await;
+    assert_eq!(targets().await, both);
+    cadvisor("stopped").await;
+    enrolled_exporter(&app, custom.clone()).await;
+    assert_eq!(targets().await, both);
+    let runs = state(&app).await.bus.agent().unwrap().runs();
+    let native = runs
+        .iter()
+        .rfind(|run| run.kind == action::METRICS_CADVISOR_CONVERGE)
+        .unwrap();
+    assert_eq!(native.params, json!({"wireguard_ip": IP, "port": 19105}));
+
+    // Something that is no cAdvisor does not pass for one.
+    let (_, impostor) = listen(IP, 19105).await;
+    cadvisor("stopped").await;
+    impostor.abort();
+    assert!(impostor.await.unwrap_err().is_cancelled());
+    let native = listen_cadvisor(IP, 19105).await;
+    cadvisor("running").await;
+
+    // cAdvisor stays where it is when node_exporter leaves for another port, and makes way when node_exporter comes to its own.
+    enrolled_exporter(&app, json!({"port": other})).await;
+    assert_eq!(
+        targets().await,
+        [
+            format!("node_exporter {IP}:{other}"),
+            format!("cadvisor {IP}:19105")
+        ]
+    );
+    native.abort();
+    assert!(native.await.unwrap_err().is_cancelled());
+    let (_, _unit) = listen(IP, 19105).await;
+    let from = all_orders(&app).await;
+    enrolled_exporter(&app, json!({"port": 19105})).await;
+    assert_eq!(
+        kinds_since(&app, EXPORTER, from).await,
+        [
+            action::METRICS_CADVISOR_CONVERGE,
+            action::METRICS_EXPORTER_CONVERGE
+        ]
+    );
+    assert_eq!(
+        targets().await,
+        [
+            format!("node_exporter {IP}:19105"),
+            format!("cadvisor {IP}:19104")
+        ]
+    );
+}
+
+/// Sends `body` to the exporter of `EXPORTER` and loses the agent's answer to its next order of `kind`. Meanwhile `node` does on
+/// the node what the test says the agent did with the order. Answers the failed Operation.
+async fn enable_unheard<T>(
+    app: &Application,
+    body: Value,
+    kind: &'static str,
+    node: impl AsyncFnOnce() -> T,
+) -> (db::Operation, T) {
+    let state = state(app).await;
+    let agent = state.bus.agent().unwrap();
+    let nth = agent.runs().iter().filter(|run| run.kind == kind).count() + 1;
+    agent.hold_nth_kind(kind, nth);
+    let put = app.request(Method::PUT, EXPORTERS).json(body).await;
+    let operation = accepted(&put);
+    agent.wait_for_held_receipt().await;
+    let done = node().await;
+    let order = agent
+        .runs()
+        .iter()
+        .rfind(|run| run.kind == kind)
+        .unwrap()
+        .order
+        .clone();
+    assert!(state.bus.lose_order_reply(&order));
+    agent.hold(false);
+    let status = outcome(app, &operation, "metrics.exporter_enable").await;
+    assert_eq!(status, OperationStatus::Failed);
+    let id = operation["id"].as_str().unwrap().parse().unwrap();
+    (db::get_operation(id).await.unwrap().unwrap(), done)
+}
+
+async fn gone(server: JoinHandle<()>) {
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
+
+/// The ports of cAdvisor that `EXPORTER` opens to its readers.
+async fn open_cadvisor_ports(app: &Application) -> Vec<u16> {
+    let state = state(app).await;
+    orbit_hub_core::firewall::exposures::refresh(&state).await;
+    let readers = vec![SERVING_IP.to_string(), NODE_IP.to_string()];
+    let open = metrics_exposures(state.bus.agent().unwrap()).into_iter();
+    open.filter_map(|(name, admits)| {
+        let port = name.strip_prefix("cadvisor-")?.split('-').next()?;
+        assert_eq!(admits, readers, "{name}");
+        port.parse().ok()
+    })
+    .collect()
+}
+
+static UNHEARD_MOVE: InstanceHost = InstanceHost::new(false);
+
+fn unheard_move() -> Application {
+    instance_host(&UNHEARD_MOVE)
+}
+
+/// node_exporter goes to the port of the native cAdvisor, which moves first. The Hub never hears whether it did. Prometheus, the
+/// readers' access and the status follow the cAdvisor that serves, wherever that is, and nobody has to ask again.
+#[laravel::test(app = unheard_move)]
+async fn a_native_cadvisor_is_found_after_a_move_that_nobody_heard_of(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 39);
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let stack = app.post(METRICS).json(json!({"node": NODE})).await;
+    settled(&app, &accepted(&stack), "metrics.enable").await;
+    strict_node(&*state(&app).await, EXPORTER).await;
+    let (port, _unit) = listen(IP, 0).await;
+    let first = listen_cadvisor(IP, 19104).await;
+    enrolled_exporter(&app, json!({"port": port})).await;
+    assert_eq!(open_cadvisor_ports(&app).await, [19104]);
+    let serves_at = async |cadvisor: u16| {
+        let mut target = native_target(IP);
+        target["targets"] = json!([format!("{IP}:{cadvisor}")]);
+        assert_eq!(cadvisor_targets(&app).await, [target]);
+        assert!(open_cadvisor_ports(&app).await.contains(&cadvisor));
+        app.get(METRICS_STATUS)
+            .await
+            .assert_json_path("data.exporters.0.mode", "host")
+            .assert_json_path("data.exporters.0.port", port)
+            .assert_json_path("data.exporters.0.node_exporter", "running")
+            .assert_json_path("data.exporters.0.cadvisor", "running");
+    };
+    let onto_its_port = json!({"port": 19104});
+
+    // The agent said no, and has the one from before running. The record is as it was.
+    UNHEARD_MOVE.fail(
+        action::METRICS_CADVISOR_CONVERGE,
+        "metrics.cadvisor_not_ready",
+    );
+    refused_exporter(&app, onto_its_port.clone()).await;
+    serves_at(19104).await;
+    assert_eq!(open_cadvisor_ports(&app).await, [19104]);
+
+    // The order never got there, or gets there only after the Hub gave up on it.
+    let converge = action::METRICS_CADVISOR_CONVERGE;
+    enable_unheard(&app, onto_its_port.clone(), converge, async || ()).await;
+    serves_at(19104).await;
+    gone(first).await;
+    let second = listen_cadvisor(IP, 19105).await;
+    serves_at(19105).await;
+    // A Hub that restarts knows no less.
+    let hub = state(&app).await;
+    orbit_hub_core::operations::resume(&hub, |_, _| None)
+        .await
+        .unwrap();
+    serves_at(19105).await;
+
+    // Back at 19104 before the next try, whose order does get there.
+    gone(second).await;
+    let first = listen_cadvisor(IP, 19104).await;
+    serves_at(19104).await;
+    let (_, second) = enable_unheard(&app, onto_its_port.clone(), converge, async || {
+        gone(first).await;
+        Some(listen_cadvisor(IP, 19105).await)
+    })
+    .await;
+    serves_at(19105).await;
+
+    // Asked again, both have an endpoint of their own, and only cAdvisor's is open for it.
+    let (_, _moved) = listen(IP, 19104).await;
+    enrolled_exporter(&app, onto_its_port).await;
+    let mut target = native_target(IP);
+    target["targets"] = json!([format!("{IP}:19105")]);
+    assert_eq!(cadvisor_targets(&app).await, [target]);
+    assert_eq!(open_cadvisor_ports(&app).await, [19105]);
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.port", 19104)
+        .assert_json_path("data.exporters.0.node_exporter", "running")
+        .assert_json_path("data.exporters.0.cadvisor", "running");
+    drop(second);
+}
+
+static UNHEARD_REMOVAL: InstanceHost = InstanceHost::new(false);
+
+fn unheard_removal() -> Application {
+    instance_host(&UNHEARD_REMOVAL)
+}
+
+/// The one in Docker answers, and the native one goes. When the Hub never hears of that, Prometheus still reads the one that is left.
+#[laravel::test(app = unheard_removal)]
+async fn a_removed_native_cadvisor_that_nobody_heard_of_hides_no_other(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 40);
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let stack = app.post(METRICS).json(json!({"node": NODE})).await;
+    settled(&app, &accepted(&stack), "metrics.enable").await;
+    strict_node(&*state(&app).await, EXPORTER).await;
+    let (port, _unit) = listen(IP, 0).await;
+    let native = listen_cadvisor(IP, 19104).await;
+    let _docker = listen_cadvisor(IP, 19102).await;
+    enrolled_exporter(&app, json!({"port": port})).await;
+    assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+
+    UNHEARD_REMOVAL.docker.store(true, Ordering::Relaxed);
+    let removal = action::METRICS_CADVISOR_REMOVE;
+    // It did not get there: the native one goes on.
+    enable_unheard(&app, json!({"port": port}), removal, async || ()).await;
+    assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+    enable_unheard(&app, json!({"port": port}), removal, async || {
+        gone(native).await
+    })
+    .await;
+    assert_eq!(cadvisor_targets(&app).await, [docker_target(IP)]);
+    assert!(open_cadvisor_ports(&app).await.contains(&19102));
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.cadvisor", "running");
+
+    enrolled_exporter(&app, json!({"port": port})).await;
+    assert_eq!(cadvisor_targets(&app).await, [docker_target(IP)]);
+    assert_eq!(open_cadvisor_ports(&app).await, [19102]);
+}
+
+/// Metrics on `NODE` with a Prometheus that somebody stopped, and Docker exporters on `EXPORTER`, which can be switched to strict access.
+async fn stopped_prometheus(app: &Application) -> Grafana {
+    use orbit_hub_core::firewall::{exposures::refresh, fake};
+
+    let grafana = Grafana::start(app, false).await;
+    seed_metrics_node(app).await;
+    seed_node(app, EXPORTER, EXPORTER_IP).await;
+    let stack = tool(app, "metrics-enable", json!({"node": NODE})).await;
+    settled(app, &stack["operation"], "metrics.enable").await;
+    let state = state(app).await;
+    let agent = state.bus.agent().unwrap();
+    db::set_nats_key(EXPORTER, "synthetic-exporter")
+        .await
+        .unwrap();
+    db::record_seal_key(EXPORTER, &agent.seal_key(EXPORTER))
+        .await
+        .unwrap();
+    agent.keep_firewall(EXPORTER, fake::Node::default());
+    fake::make_switchable(&state, EXPORTER).await;
+    enrolled_exporter(app, json!({"mode": "docker"})).await;
+    db::sql("UPDATE processes SET desired_state = 'stopped', runtime_status = 'exited' WHERE name LIKE 'metrics-prometheus%'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    refresh(&state).await;
+    grafana
+}
+
+/// Where the orders of `kind` for the Processes whose name begins with `name` stand among all that ran.
+fn process_orders(agent: &Agent, kind: &str, name: &str) -> Vec<usize> {
+    let runs = agent.runs().into_iter().enumerate();
+    let own = runs.filter(|(_, run)| {
+        run.kind == kind
+            && run.params["name"]
+                .as_str()
+                .is_some_and(|own| own.starts_with(name))
+    });
+    own.map(|(at, _)| at).collect()
+}
+
+fn switched_at(agent: &Agent) -> usize {
+    let runs = agent.runs();
+    let switch = runs
+        .iter()
+        .rposition(|run| run.params["switch"].is_string());
+    switch.expect("a switch")
+}
+
+async fn enable_again(app: &Application) -> Value {
+    tool(app, "metrics-enable", json!({"node": NODE})).await["operation"].clone()
+}
+
+const PROMETHEUS: &str = "metrics-prometheus";
+
+/// The former Prometheus is on its way out when somebody asks for strict access to the node of an exporter, whose operator denies the
+/// scraper. The replacement was first: the switch waits until it started, and has nothing to do with the Processes and the Route after it.
+#[laravel::test(app = working_node)]
+async fn a_switch_waits_until_the_replaced_prometheus_started(app: Application) {
+    use orbit_hub_core::firewall::fake::ask_for_strict;
+
+    let _grafana = stopped_prometheus(&app).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    let before = process_orders(agent, action::PROCESS_CREATE, PROMETHEUS).len();
+    deny_scraper("19100").await;
+    orbit_hub_core::firewall::exposures::refresh(&state).await;
+    agent.hold_kind(action::PROCESS_DESTROY);
+    agent.hold_kind(action::PROCESS_CREATE);
+    let enable = enable_again(&app).await;
+    agent.wait_for_held_receipt().await;
+    let switch = ask_for_strict(&state, EXPORTER).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!switch.began(), "the replacement has its turn");
+    // The next one to hold is the start itself.
+    for (node, receipt) in agent.drain_pending() {
+        assert!(state.bus.deliver_receipt(&node, receipt));
+    }
+    agent.wait_for_held_receipt().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!switch.began(), "it has yet to start");
+    agent.hold(false);
+    state.bus.release_held();
+    settled(&app, &enable, "metrics.enable").await;
+    assert_eq!(switch.ends(&state).await.status, db::Status::Succeeded);
+    let created = process_orders(agent, action::PROCESS_CREATE, PROMETHEUS);
+    assert_eq!(created.len(), before + 1);
+    assert!(created.last().unwrap() < &switched_at(agent));
+}
+
+/// The switch is first and has yet to be confirmed. Nothing of the former Prometheus goes and no other one starts before that. Then an
+/// operator's deny for the scraper refuses it, and without one it starts.
+#[laravel::test(app = working_node)]
+async fn a_replaced_prometheus_starts_only_where_the_switch_lets_it_in(app: Application) {
+    use orbit_hub_core::firewall::{fake::ask_for_strict, fake::until_waiting, paths};
+
+    let _grafana = stopped_prometheus(&app).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    deny_scraper("19100").await;
+    orbit_hub_core::firewall::exposures::refresh(&state).await;
+    let touched = || {
+        [action::PROCESS_DESTROY, action::PROCESS_CREATE]
+            .map(|kind| process_orders(agent, kind, PROMETHEUS).len())
+    };
+    let before = touched();
+    agent.hold_kind(action::FIREWALL_APPLY);
+    let switch = ask_for_strict(&state, EXPORTER).await;
+    agent.wait_for_held_receipt().await;
+    let enable = enable_again(&app).await;
+    until_waiting(1).await;
+    assert_eq!(touched(), before, "nothing before the switch is over");
+    agent.hold(false);
+    state.bus.release_held();
+    assert_eq!(switch.ends(&state).await.status, db::Status::Succeeded);
+    let failed = outcome(&app, &enable, "metrics.enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    let id = enable["id"].as_str().unwrap().parse().unwrap();
+    let operation = db::get_operation(id).await.unwrap().unwrap();
+    assert_eq!(operation.error_code.as_deref(), Some(paths::NOT_OPEN));
+    assert_eq!(touched(), before);
+
+    let rules = db::sql("DELETE FROM firewall_rules").unwrap();
+    rules.statement().await.unwrap();
+    settled(&app, &enable_again(&app).await, "metrics.enable").await;
+    assert_eq!(touched(), before.map(|orders| orders + 1));
+}
+
+/// The first Prometheus on a node with enrolled exporters elsewhere, and its private Route after it. Somebody asks for the switch of an
+/// exporter's node while Prometheus starts. That waits for the start alone: the Operation goes on to the Route without a turn there.
+#[laravel::test(app = working_node)]
+async fn a_switch_during_the_first_start_holds_up_no_later_route(app: Application) {
+    use orbit_hub_core::firewall::fake::ask_for_strict;
+
+    let _grafana = stopped_prometheus(&app).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    let disable = tool(&app, "metrics-disable", json!({})).await;
+    settled(&app, &disable["operation"], "metrics.disable").await;
+    agent.hold_kind(action::PROCESS_CREATE);
+    let enable = enable_again(&app).await;
+    agent.wait_for_held_receipt().await;
+    let switch = ask_for_strict(&state, EXPORTER).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!switch.began());
+    agent.hold(false);
+    state.bus.release_held();
+    settled(&app, &enable, "metrics.enable").await;
+    assert_eq!(switch.ends(&state).await.status, db::Status::Succeeded);
+    let sites = orders(&app, action::ROUTE_CADDY_CONVERGE).await;
+    assert!(sites > 0, "the Route is published");
+}
+
+/// An exporter's own container starts while somebody asks for strict access to its node. It is ordered already, so the switch comes after it,
+/// and has its port.
+#[laravel::test(app = working_node)]
+async fn a_switch_waits_until_an_exporter_started(app: Application) {
+    use orbit_hub_core::firewall::fake::ask_for_strict;
+
+    let _grafana = stopped_prometheus(&app).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    let disable = app.request(Method::DELETE, EXPORTERS).await;
+    settled(&app, &accepted(&disable), "metrics.exporter_disable").await;
+    agent.hold_kind(action::PROCESS_CREATE);
+    let put = app.request(Method::PUT, EXPORTERS);
+    let enroll = accepted(&put.json(json!({"mode": "docker"})).await);
+    agent.wait_for_held_receipt().await;
+    let switch = ask_for_strict(&state, EXPORTER).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!switch.began());
+    agent.hold(false);
+    state.bus.release_held();
+    settled(&app, &enroll, "metrics.exporter_enable").await;
+    assert_eq!(switch.ends(&state).await.status, db::Status::Succeeded);
+    let first = process_orders(agent, action::PROCESS_CREATE, "metrics-node-exporter");
+    assert!(first.last().unwrap() < &switched_at(agent));
+    orbit_hub_core::firewall::exposures::refresh(&state).await;
+    let names = metrics_exposures(agent).into_iter().map(|(name, _)| name);
+    let both = [
+        "cadvisor-19102-tcp-wireguard",
+        "node-exporter-19100-tcp-wireguard",
+    ];
+    assert_eq!(names.collect::<Vec<_>>(), both);
+}
+
+/// A node with Instances that enrolls beside `EXPORTER`.
+const SECOND: &str = "second";
+const SECOND_EXPORTERS: &str = "/api/v1/metrics/exporters/second";
+
+/// What has the Hub give Prometheus the configuration of this release.
+#[derive(Clone, Copy)]
+enum Upgraded {
+    ByEnable,
+    /// The setup of an exporter on another node, whose cAdvisor needs it.
+    ByExporter,
+}
+
+/// A Prometheus of an earlier release scrapes `EXPORTER`, which is about to get strict access. With `failed` its last update failed, and
+/// the next one makes its container again. It is neither replaced nor made before the switch is over, nor when an operator denies it the
+/// exporter then. Without that it is, and a switch that somebody asks for meanwhile waits until it runs.
+async fn an_upgrade_of_prometheus_waits_for_a_switch(app: Application, by: Upgraded, failed: bool) {
+    use orbit_hub_core::firewall::fake::{self, ask_for_strict, queue_strict, until_waiting};
+    use orbit_hub_core::firewall::{exposures::refresh, paths, snapshot};
+    use orbit_proto::firewall::exposure::Access;
+
+    let _grafana = stopped_prometheus(&app).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    seed_node(&app, SECOND, Ipv4Addr::new(10, 44, 0, 12)).await;
+    let prometheus = metrics_process(NODE, "metrics-prometheus-").await.unwrap();
+    let outdated = async || {
+        db::processes::set_spec(prometheus.id, &earlier_prometheus(&prometheus), Utc::now())
+            .await
+            .unwrap();
+        let status = if failed { "failed" } else { "active" };
+        let runs = "UPDATE processes SET desired_state = 'running', runtime_status = 'running', status = ?2 WHERE id = ?1";
+        let query = db::sql(runs).unwrap().bind(prometheus.id).bind(status);
+        query.statement().await.unwrap();
+        refresh(&state).await;
+    };
+    let ask = async || match by {
+        Upgraded::ByEnable => (enable_again(&app).await, "metrics.enable"),
+        Upgraded::ByExporter => {
+            let put = app.request(Method::PUT, SECOND_EXPORTERS);
+            let put = put.json(json!({"mode": "docker"})).await;
+            (accepted(&put), "metrics.exporter_enable")
+        }
+    };
+    let started = || {
+        [action::PROCESS_UPDATE, action::PROCESS_CREATE]
+            .map(|kind| process_orders(agent, kind, PROMETHEUS).len())
+    };
+    let once = |before: [usize; 2]| match failed {
+        true => [before[0], before[1] + 1],
+        false => [before[0] + 1, before[1]],
+    };
+    let back = async || {
+        let back = fake::switch(&state, EXPORTER, Access::Legacy).await;
+        let back = back.unwrap().expect("it was strict");
+        let wait = Duration::from_secs(5);
+        let done = orbit_hub_core::operations::wait_settled(&state, back.id, wait).await;
+        assert_eq!(done.unwrap().status, db::Status::Succeeded);
+    };
+
+    outdated().await;
+    let rule = deny_scraper("19100").await;
+    refresh(&state).await;
+    for denies in [true, false] {
+        if !denies {
+            back().await;
+            db::firewall::delete(rule).await.unwrap();
+            snapshot::deliver(&state, EXPORTER).await.unwrap();
+        }
+        let before = started();
+        let switch = queue_strict(&state, EXPORTER).await;
+        let (asked, kind) = ask().await;
+        until_waiting(1).await;
+        assert_eq!(started(), before, "nothing before the switch is over");
+        assert_eq!(switch.ends(&state).await.status, db::Status::Succeeded);
+        if denies {
+            let status = outcome(&app, &asked, kind).await;
+            assert_eq!(status, OperationStatus::Failed);
+            let id = asked["id"].as_str().unwrap().parse().unwrap();
+            let operation = db::get_operation(id).await.unwrap().unwrap();
+            assert_eq!(operation.error_code.as_deref(), Some(paths::NOT_OPEN));
+            assert_eq!(started(), before);
+        } else {
+            settled(&app, &asked, kind).await;
+            assert_eq!(started(), once(before));
+        }
+    }
+
+    // The other way round.
+    back().await;
+    outdated().await;
+    let before = started();
+    agent.hold_kind(match failed {
+        true => action::PROCESS_CREATE,
+        false => action::PROCESS_UPDATE,
+    });
+    let (asked, kind) = ask().await;
+    agent.wait_for_held_receipt().await;
+    assert_eq!(started(), once(before));
+    let switch = ask_for_strict(&state, EXPORTER).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!switch.began(), "it has yet to start");
+    agent.hold(false);
+    state.bus.release_held();
+    settled(&app, &asked, kind).await;
+    assert_eq!(switch.ends(&state).await.status, db::Status::Succeeded);
+}
+
+#[laravel::test(app = working_node)]
+async fn an_older_prometheus_is_replaced_after_the_switch_of_an_exporter(app: Application) {
+    an_upgrade_of_prometheus_waits_for_a_switch(app, Upgraded::ByEnable, false).await;
+}
+
+#[laravel::test(app = working_node)]
+async fn a_failed_prometheus_is_made_again_after_the_switch_of_an_exporter(app: Application) {
+    an_upgrade_of_prometheus_waits_for_a_switch(app, Upgraded::ByEnable, true).await;
+}
+
+#[laravel::test(app = working_node)]
+async fn an_exporter_replaces_an_older_prometheus_after_the_switch_of_another(app: Application) {
+    an_upgrade_of_prometheus_waits_for_a_switch(app, Upgraded::ByExporter, false).await;
+}
+
+#[laravel::test(app = working_node)]
+async fn an_exporter_makes_a_failed_prometheus_again_after_the_switch_of_another(app: Application) {
+    an_upgrade_of_prometheus_waits_for_a_switch(app, Upgraded::ByExporter, true).await;
+}
+
+/// The `node_exporter` that Orbit runs in Docker shows what the agent of its node measures. One from before that is brought up to date when
+/// its node converges or somebody asks for it again, and one that is up to date is left alone.
+#[laravel::test(app = testing_docker_exporter_update)]
+async fn a_docker_exporter_reads_what_the_agent_measures(app: Application) {
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, EXPORTER_IP).await;
+    let put = || {
+        app.request(Method::PUT, EXPORTERS)
+            .json(json!({"mode": "docker"}))
+    };
+    settled(&app, &accepted(&put().await), "metrics.exporter_enable").await;
+    let owner = db::processes::Owner::Node(EXPORTER.into());
+    let all = db::processes::list_processes(&owner, None, 10)
+        .await
+        .unwrap();
+    let exporter = all
+        .into_iter()
+        .find(|p| p.name.starts_with("metrics-node-exporter-"));
+    let exporter = exporter.unwrap();
+    let folder = "--collector.textfile.directory=/rootfs/var/lib/prometheus/node-exporter";
+    let command = exporter.spec["startup"]["command"].as_array().unwrap();
+    assert!(command.iter().any(|argument| argument == folder));
+    let mut former = exporter.spec.clone();
+    let command = former["startup"]["command"].as_array_mut().unwrap();
+    command.retain(|argument| argument != folder);
+    let agent = state(&app).await.bus.agent().unwrap().clone();
+    let updates = || {
+        let runs = agent.runs().into_iter();
+        runs.filter(|run| run.kind == action::PROCESS_UPDATE)
+            .count()
+    };
+    for (at, converges) in [true, false].into_iter().enumerate() {
+        db::processes::set_spec(exporter.id, &former, Utc::now())
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            if converges {
+                orbit_hub_core::extensions::node_converged(EXPORTER).await;
+            } else {
+                settled(&app, &accepted(&put().await), "metrics.exporter_enable").await;
+            }
+            let now = db::processes::get_process(exporter.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(now.spec, exporter.spec, "converges: {converges}");
+            assert_eq!(updates(), at + 1, "converges: {converges}");
+        }
+    }
+}
+
+fn testing_docker_exporter_update() -> Application {
+    crate::app::testing_mcp_with(|state| {
+        let agent = Agent::new(move |kind, _| match kind {
+            action::PROCESS_CREATE => Ok(json!({"state": "running"})),
+            action::PROCESS_UPDATE => Ok(json!({"outcome": "applied", "state": "running"})),
+            rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
+            rpc::kind::DOCKER_AVAILABLE => Ok(json!(true)),
             _ => Ok(json!({})),
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));

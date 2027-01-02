@@ -72,6 +72,26 @@ pub fn is_varnish_cookie_pattern(pattern: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// CPU type of a managed Linux node. Enrollment checks it before installing the agent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinuxArchitecture {
+    #[default]
+    #[serde(rename = "x86_64")]
+    X86_64,
+    Aarch64,
+}
+
+impl LinuxArchitecture {
+    #[must_use]
+    pub const fn machine(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+}
+
 /// Per-node role settings stored by the Hub and delivered to the agent on `role.add` and
 /// `node.converge`. Every field is optional; omitted fields keep the node's defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +172,11 @@ pub struct RoleSettings {
     /// nothing while [`RoleSettings::devices`] is off. The Mac ends agent sessions alone when it goes off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devices_allow_agents: Option<bool>,
+    /// Serve Remote Control Terminal on a Linux or macOS node. Only an explicit true enables it. The node applies it from
+    /// its own order ([`crate::remote_control::RemoteControlTerminalOrder`]), so it is not part of
+    /// [`RoleSettings::digest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_control_terminal: Option<bool>,
     /// The most task VMs the Hub runs at once on a macOS node (`1` or `2`, default `2`). The Hub reads it when it
     /// admits a task's VM, so it takes effect without `node:converge` and is not part of [`RoleSettings::digest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,9 +194,17 @@ pub struct RoleSettings {
     /// admission, so it takes effect without `node:converge` and is not part of [`RoleSettings::digest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_slots: Option<u16>,
+    /// Set only at enrollment. Older Linux nodes all run x86_64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_architecture: Option<LinuxArchitecture>,
 }
 
 impl RoleSettings {
+    #[must_use]
+    pub fn linux_arch(&self) -> LinuxArchitecture {
+        self.linux_architecture.unwrap_or_default()
+    }
+
     /// The cap on concurrent task VMs in force: the stored value, else [`MAX_CONCURRENT_VMS_LIMIT`].
     #[must_use]
     pub fn concurrent_vms(&self) -> u8 {
@@ -188,6 +221,12 @@ impl RoleSettings {
     #[must_use]
     pub fn offers_devices_to_agents(&self) -> bool {
         self.offers_devices() && self.devices_allow_agents == Some(true)
+    }
+
+    /// Whether the node serves Remote Control Terminal.
+    #[must_use]
+    pub fn serves_terminal(&self) -> bool {
+        self.remote_control_terminal == Some(true)
     }
 
     /// What a Mac's device relay should do, once either device switch was ever set.
@@ -445,7 +484,8 @@ impl RoleSettings {
     pub fn digest(&self) -> String {
         // The Hub alone reads `task_priority`, `max_concurrent_vms`, `task_instances`, and `task_slots`, and
         // nothing reads the retired Mailpit ports: changing them is never converge drift. A Mac applies the device
-        // switches from their own order ([`RoleSettings::device_settings`]): in here they would set its screen up again.
+        // switches from their own order ([`RoleSettings::device_settings`]), and every node the Terminal switch from
+        // its own: in here they would set a Mac's screen up again and end its viewer.
         let held = Self {
             mailpit_smtp_port: None,
             mailpit_ui_port: None,
@@ -455,6 +495,7 @@ impl RoleSettings {
             task_slots: None,
             devices: None,
             devices_allow_agents: None,
+            remote_control_terminal: None,
             ..self.clone()
         };
         let bytes = serde_json::to_vec(&held).expect("RoleSettings serializes");
@@ -527,6 +568,34 @@ mod tests {
         }
     }
 
+    /// A node applies the Terminal switch from its own order, so a converge never sets a Mac's screen up again for it.
+    #[test]
+    fn terminal_switch_is_off_by_default_and_never_changes_the_digest() {
+        assert!(!RoleSettings::default().serves_terminal());
+        for remote_control in [None, Some(false), Some(true)] {
+            let screen = RoleSettings {
+                remote_control,
+                ..Default::default()
+            };
+            for terminal in [Some(false), Some(true)] {
+                let settings = RoleSettings {
+                    remote_control_terminal: terminal,
+                    ..screen.clone()
+                };
+                assert_eq!(settings.validate(), Ok(()));
+                assert_eq!(settings.serves_terminal(), terminal == Some(true));
+                assert_eq!(settings.digest(), screen.digest());
+                assert_eq!(settings.device_settings(), None);
+                let json = serde_json::to_value(&settings).unwrap();
+                assert_eq!(json["remote_control_terminal"], terminal.unwrap());
+                assert_eq!(
+                    serde_json::from_value::<RoleSettings>(json).unwrap(),
+                    settings
+                );
+            }
+        }
+    }
+
     #[test]
     fn max_concurrent_vms_is_one_or_two_and_never_converge_drift() {
         assert_eq!(RoleSettings::default().concurrent_vms(), 2);
@@ -548,6 +617,22 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.field, "max_concurrent_vms");
         }
+    }
+
+    #[test]
+    fn architecture_is_explicit_for_arm_and_omitted_on_existing_nodes() {
+        let existing = RoleSettings::default();
+        assert_eq!(existing.linux_arch(), LinuxArchitecture::X86_64);
+        assert_eq!(serde_json::to_string(&existing).unwrap(), "{}");
+        for cpu in [LinuxArchitecture::X86_64, LinuxArchitecture::Aarch64] {
+            let input = serde_json::json!({"linux_architecture":cpu.machine()});
+            let settings: RoleSettings = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(settings.linux_arch(), cpu);
+            assert_eq!(serde_json::to_value(settings).unwrap(), input);
+        }
+        assert!(
+            serde_json::from_str::<RoleSettings>(r#"{"linux_architecture":"unknown"}"#).is_err()
+        );
     }
 
     #[test]
@@ -605,6 +690,18 @@ mod tests {
                 format!("must be an integer from 1 to {MAX_TASK_SLOTS}")
             );
         }
+    }
+
+    /// Stored settings and orders may come from a newer release. Requests are checked where the Hub takes them.
+    #[test]
+    fn a_setting_of_another_release_is_skipped() {
+        let newer = serde_json::json!({"caddy_http_port": 8480, "a_later_setting": true});
+        let read: RoleSettings = serde_json::from_value(newer).unwrap();
+        let known = RoleSettings {
+            caddy_http_port: Some(8480),
+            ..RoleSettings::default()
+        };
+        assert_eq!(read, known);
     }
 
     #[test]

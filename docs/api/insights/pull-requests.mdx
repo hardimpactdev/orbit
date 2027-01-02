@@ -1,0 +1,287 @@
+---
+title: "insights:pull-requests"
+sidebarTitle: "insights:pull-requests"
+openapi: "/openapi.json GET /api/v1/insights/pull-requests"
+description: "Read how many pull requests are open, opened and merged over time, how long merging takes and where that time goes."
+---
+
+Reads how the pull requests of the connected repositories get through in a period, next to the period before: how many were open, how many were opened and merged, and how long it took from the opening to the merge. Below that it has the same numbers by Project, and where the time of the merged pull requests of tasks went.
+
+```bash
+curl -s "$HUB/api/v1/insights/pull-requests?period=7d"
+curl -s "$HUB/api/v1/insights/pull-requests?period=30d&project=shop"
+```
+
+On this day `blog` was connected at 08:30, so the sums lack what happened there before.
+
+```json
+{
+  "data": {
+    "period": "24h",
+    "scope": "fleet",
+    "start": "2026-12-29T11:00:00Z",
+    "end": "2026-12-30T10:42:05Z",
+    "step_seconds": 3600,
+    "buckets": 24,
+    "last_partial": true,
+    "previous": {"start": "2026-12-28T11:00:00Z", "end": "2026-12-29T10:42:05Z"},
+    "project": null,
+    "sources": {
+      "github": {"status": "available", "reason": null, "observed_at": "2026-12-30T10:38:20Z"},
+      "tasks": {"status": "available", "reason": null, "observed_at": "2026-12-30T10:42:05Z"}
+    },
+    "series": [
+      {
+        "metric": "open_pull_requests",
+        "group": "open",
+        "estimated": false,
+        "current": {
+          "values": [2.0, 1.0, 1.0, 0.0, 1.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 3.0],
+          "value": 3.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": [{"first": 0, "last": 20, "coverage": "incomplete", "reasons": ["not_connected"]}]
+        },
+        "previous": {
+          "values": [0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0],
+          "value": 1.0,
+          "coverage": "incomplete",
+          "reasons": ["not_connected"],
+          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["not_connected"]}]
+        },
+        "change": null
+      },
+      {
+        "metric": "pull_requests",
+        "group": "opened",
+        "estimated": false,
+        "current": {
+          "values": [1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0],
+          "value": 6.0,
+          "coverage": "incomplete",
+          "reasons": ["not_connected"],
+          "incomplete": [{"first": 0, "last": 21, "coverage": "incomplete", "reasons": ["not_connected"]}]
+        },
+        "previous": {
+          "values": [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+          "value": 3.0,
+          "coverage": "incomplete",
+          "reasons": ["not_connected"],
+          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["not_connected"]}]
+        },
+        "change": null
+      },
+      {
+        "metric": "pull_requests",
+        "group": "merged",
+        "estimated": false,
+        "current": {
+          "values": [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+          "value": 4.0,
+          "coverage": "incomplete",
+          "reasons": ["not_connected"],
+          "incomplete": [{"first": 0, "last": 21, "coverage": "incomplete", "reasons": ["not_connected"]}]
+        },
+        "previous": {
+          "values": [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+          "value": 2.0,
+          "coverage": "incomplete",
+          "reasons": ["not_connected"],
+          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["not_connected"]}]
+        },
+        "change": null
+      },
+      {
+        "metric": "open_to_merge_seconds",
+        "group": "p50",
+        "estimated": false,
+        "current": {
+          "values": [null, 2400.0, null, 23400.0, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, 57600.0, null, 3000.0, null],
+          "value": 3000.0,
+          "coverage": "incomplete",
+          "reasons": ["not_connected"],
+          "incomplete": [
+            {"first": 0, "last": 0, "coverage": "gap", "reasons": ["no_events", "not_connected"]},
+            {"first": 1, "last": 1, "coverage": "incomplete", "reasons": ["not_connected"]},
+            {"first": 2, "last": 2, "coverage": "gap", "reasons": ["no_events", "not_connected"]},
+            {"first": 3, "last": 3, "coverage": "incomplete", "reasons": ["not_connected"]},
+            {"first": 4, "last": 19, "coverage": "gap", "reasons": ["no_events", "not_connected"]},
+            {"first": 20, "last": 20, "coverage": "incomplete", "reasons": ["not_connected"]},
+            {"first": 21, "last": 21, "coverage": "gap", "reasons": ["no_events", "not_connected"]},
+            {"first": 23, "last": 23, "coverage": "gap", "reasons": ["no_events"]}
+          ]
+        },
+        "previous": {
+          "values": [null, null, 3600.0, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, 68400.0, null],
+          "value": 3600.0,
+          "coverage": "incomplete",
+          "reasons": ["not_connected"],
+          "incomplete": [
+            {"first": 0, "last": 1, "coverage": "gap", "reasons": ["no_events", "not_connected"]},
+            {"first": 2, "last": 2, "coverage": "incomplete", "reasons": ["not_connected"]},
+            {"first": 3, "last": 21, "coverage": "gap", "reasons": ["no_events", "not_connected"]},
+            {"first": 22, "last": 22, "coverage": "incomplete", "reasons": ["not_connected"]},
+            {"first": 23, "last": 23, "coverage": "gap", "reasons": ["no_events", "not_connected"]}
+          ]
+        },
+        "change": null
+      },
+      {
+        "metric": "open_to_merge_seconds",
+        "group": "p95",
+        "estimated": false,
+        "current": {
+          "values": [null, 2400.0, null, 23400.0, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, 57600.0, null, 3000.0, null],
+          "value": 57600.0,
+          "coverage": "incomplete",
+          "reasons": ["not_connected"],
+          "incomplete": [
+            {"first": 0, "last": 0, "coverage": "gap", "reasons": ["no_events", "not_connected"]},
+            {"first": 1, "last": 1, "coverage": "incomplete", "reasons": ["not_connected"]},
+            {"first": 2, "last": 2, "coverage": "gap", "reasons": ["no_events", "not_connected"]},
+            {"first": 3, "last": 3, "coverage": "incomplete", "reasons": ["not_connected"]},
+            {"first": 4, "last": 19, "coverage": "gap", "reasons": ["no_events", "not_connected"]},
+            {"first": 20, "last": 20, "coverage": "incomplete", "reasons": ["not_connected"]},
+            {"first": 21, "last": 21, "coverage": "gap", "reasons": ["no_events", "not_connected"]},
+            {"first": 23, "last": 23, "coverage": "gap", "reasons": ["no_events"]}
+          ]
+        },
+        "previous": {
+          "values": [null, null, 3600.0, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, 68400.0, null],
+          "value": 68400.0,
+          "coverage": "incomplete",
+          "reasons": ["not_connected"],
+          "incomplete": [
+            {"first": 0, "last": 1, "coverage": "gap", "reasons": ["no_events", "not_connected"]},
+            {"first": 2, "last": 2, "coverage": "incomplete", "reasons": ["not_connected"]},
+            {"first": 3, "last": 21, "coverage": "gap", "reasons": ["no_events", "not_connected"]},
+            {"first": 22, "last": 22, "coverage": "incomplete", "reasons": ["not_connected"]},
+            {"first": 23, "last": 23, "coverage": "gap", "reasons": ["no_events", "not_connected"]}
+          ]
+        },
+        "change": null
+      }
+    ],
+    "projects": {
+      "found": [
+        {
+          "ref": {"type": "project", "id": 1},
+          "name": "SHOP",
+          "slug": "shop",
+          "repository": "acme/shop",
+          "path": "/api/v1/pull-requests?project=shop&state=all",
+          "github": {"status": "available", "reason": null, "observed_at": "2026-12-30T10:38:20Z"},
+          "merged": {
+            "current": {"value": 3.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 2.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 1.0, "ratio": 0.5}
+          },
+          "opened": {
+            "current": {"value": 5.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 3.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 2.0, "ratio": 0.6666666666666666}
+          },
+          "open": {
+            "current": {"value": 2.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 1.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 1.0, "ratio": 1.0}
+          }
+        },
+        {
+          "ref": {"type": "project", "id": 2},
+          "name": "BLOG",
+          "slug": "blog",
+          "repository": "acme/blog",
+          "path": "/api/v1/pull-requests?project=blog&state=all",
+          "github": {"status": "available", "reason": null, "observed_at": "2026-12-30T10:38:20Z"},
+          "merged": {
+            "current": {"value": 1.0, "coverage": "incomplete", "reasons": ["not_connected"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["not_connected"]},
+            "change": null
+          },
+          "opened": {
+            "current": {"value": 1.0, "coverage": "incomplete", "reasons": ["not_connected"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["not_connected"]},
+            "change": null
+          },
+          "open": {
+            "current": {"value": 1.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["not_connected"]},
+            "change": null
+          }
+        }
+      ],
+      "more": false
+    },
+    "task_medians": {
+      "pr_review_wait_ms": {
+        "current": {"value": 21000000.0, "coverage": "incomplete", "reasons": ["not_connected"]},
+        "previous": {"value": 2400000.0, "coverage": "incomplete", "reasons": ["not_connected"]},
+        "change": null
+      },
+      "pr_ready_to_enqueue_ms": {
+        "current": {"value": 300000.0, "coverage": "incomplete", "reasons": ["not_connected"]},
+        "previous": {"value": 120000.0, "coverage": "incomplete", "reasons": ["not_connected"]},
+        "change": null
+      },
+      "pr_queue_wait_ms": {
+        "current": {"value": 2100000.0, "coverage": "incomplete", "reasons": ["not_connected"]},
+        "previous": {"value": 1080000.0, "coverage": "incomplete", "reasons": ["not_connected"]},
+        "change": null
+      }
+    }
+  }
+}
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)). A caller without access to any node gets `403`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `insights-pull-requests`.
+- **Scope**: With Hub access it is the `fleet`. For any other caller it is `granted`: the Projects on its own node and on the nodes it has a grant to, by their Instances or their own node. The Hub decides this before anything is counted, so no sum, median, reason or `more` speaks of another repository.
+- **Project**: `project` takes a slug or an ID and narrows everything in the answer to that Project. It is looked for only among the Projects that the caller reaches, a slug before an ID. Any other gets the same `404` as one that does not exist.
+- **Time**: `start`, `end`, `previous` and the buckets are those of [`insights:dashboard`](/api/insights/dashboard#behavior).
+- **Execution**: Reads only. The Hub counts its own records and never asks GitHub or a node. The numbers are exact, so `estimated` is `false`.
+
+## Numbers
+
+| Field | Meaning |
+| --- | --- |
+| `open_pull_requests` | How many were open where each bucket ends. `value` is the number where the window ends. The last one of `current` is how many `GET /api/v1/pull-requests?state=open` lists. |
+| `pull_requests` | How many were `opened` and how many `merged` in each bucket. One that was closed without merging is in neither number of its end, and is no longer open. |
+| `open_to_merge_seconds` | The median (`p50`) and the 95th percentile (`p95`) of the seconds from the opening to the merge, of those merged in the bucket or window. Each is the time of one of them, by nearest rank. |
+| `projects.found` | At most 50 Projects with a connected repository: those with most `merged` in the current window first, then with most `opened`, then with most `open`. Projects without any are listed too. `path` is the list of its pull requests, which needs Hub access and is `null` without it. |
+| `task_medians` | Where the time goes, only for pull requests that [tasks](/concepts/tasks) published: waiting for review, from ready to the merge queue, and in the queue. They have the definitions of [`task-insights`](/api/task/task-insights#numbers) and count in the window of their merge. |
+| `change` | Compares only two windows that are both completely known. |
+
+Drafts and the pull requests of bots count, as they are in the list. GitHub does not say that a pull request was closed once it is opened again, so that one counts as open the whole time. Why a pull request waited earlier, and since when, is not recorded.
+
+Only the repository that a Project has now counts. When a Project gets another one, the pull requests of the first are in no number, and neither are the waits of tasks that published there. A repository that was renamed on GitHub is still the same one, with all of its tasks.
+
+## What is not known
+
+What nobody can know is `null`, never `0`. `coverage` says how much of a span a number covers, `reasons` why it is not all, and `incomplete` in which buckets.
+
+| Reason | Meaning |
+| --- | --- |
+| `not_connected` | The repository was connected later. Orbit then reads every open pull request and only the last ones that ended, so nothing is counted from before. How many are open is known from that moment on. Where the time of the connection is not recorded, it is the oldest read that Orbit still has on record. |
+| `no_events` | Nothing was merged, so nothing took any time. |
+| `rate_limited`, `refused` | GitHub keeps from the Hub what happened since the last complete read: its rate limit pauses the reads, or it left pull requests out of a list. What a webhook still brought is counted. While a limit holds back the first read of a repository, or when GitHub ended the access to one, Orbit has none of its pull requests, and all its numbers are `null`. |
+| `unavailable` | The Hub has not read the repository completely for more than 30 minutes, or never. In `task_medians` it says that Tasks is off or could not be read. |
+
+A sum holds the repositories that are known and has the reasons of the others. To see the difference, compare the Projects, or ask for one alone.
+
+`sources.github` tells whether GitHub lets the Hub read the repositories now, and each Project has the same under `github`. `observed_at` is the last complete read, also while GitHub refuses: in `sources`, the oldest one of the repositories that something is kept from, or else of all. `sources.tasks` is `unavailable` with `disabled` while Tasks is off.
+
+## Flow
+
+<div className="flow-at" data-chart="insights/pull-requests"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or no access to any node. |
+| `404` | `not_found` | `project` does not exist, or the caller does not reach it. |
+| `422` | `validation.failed` | `period` is missing or is not `24h`, `7d` or `30d`, or there is another parameter. |
+| `500` | `internal` | Internal database error. |

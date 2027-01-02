@@ -49,14 +49,36 @@ fn recorded_order(fake: &Fake, id: Uuid) -> Option<Value> {
         .and_then(|(_, _, input)| input.get("order_operation").cloned())
 }
 
-/// Holds the next check in flight until the returned gate is notified.
-fn gate_next_check(fake: &Fake) -> Arc<tokio::sync::Notify> {
-    let gate = Arc::new(tokio::sync::Notify::new());
+/// A check held inside `instance_check` until released, so tests wait for it to enter before interrupting or inspecting.
+struct GatedCheck {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl GatedCheck {
+    /// Waits until the gated check has entered `instance_check` and recorded its call.
+    async fn wait_entered(&self, fake: &Fake) {
+        tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
+            .await
+            .expect("the gated check enters instance_check");
+        *fake.check_entered.lock().unwrap() = None;
+    }
+
+    fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+/// Holds the next check in flight until released, notifying once it has entered `instance_check`.
+fn gate_next_check(fake: &Fake) -> GatedCheck {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *fake.check_entered.lock().unwrap() = Some(Arc::clone(&entered));
     fake.check_gates
         .lock()
         .unwrap()
-        .push_back(Some(Arc::clone(&gate)));
-    gate
+        .push_back(Some(Arc::clone(&release)));
+    GatedCheck { entered, release }
 }
 
 async fn attention(task: i64) -> Option<AttentionReason> {
@@ -79,13 +101,10 @@ async fn an_interrupted_check_restarts_on_reconcile_without_flagging(_app: Appli
     );
     checking(&group, interrupted).await;
     // The restarted check stays in flight while the test looks.
-    let gate = Arc::new(tokio::sync::Notify::new());
-    fake.check_gates
-        .lock()
-        .unwrap()
-        .push_back(Some(Arc::clone(&gate)));
+    let gate = gate_next_check(&fake);
 
     reconcile(&host).await.unwrap();
+    gate.wait_entered(&fake).await;
 
     let operations = fake.check_operations();
     assert_eq!(operations.len(), 2, "{operations:?}");
@@ -104,7 +123,7 @@ async fn an_interrupted_check_restarts_on_reconcile_without_flagging(_app: Appli
     );
 
     // The restarted check ends as any check does.
-    gate.notify_one();
+    gate.release();
     let facts = fake.settle(restarted).await.unwrap();
     assert_eq!(facts.status, OperationStatus::Succeeded);
     assert_eq!(fake.check_operations().len(), 2);
@@ -162,17 +181,22 @@ async fn consecutive_restarts_keep_sending_the_first_checks_order(_app: Applicat
     crate::workflow::review_guard_tests::deliver(group.id, "delivery", &commit(HEAD)).await;
 
     // A new check sends its own Operation's next order.
-    let _first_gate = gate_next_check(&fake);
+    let first_gate = gate_next_check(&fake);
     let pending = pending_check(group.id).await.unwrap().unwrap();
-    crate::check::start(&host, group.id, pending).await.unwrap();
+    {
+        let _lock = host.lock(SLUG, &group.id.to_string()).await.unwrap();
+        crate::check::start(&host, group.id, pending).await.unwrap();
+    }
+    first_gate.wait_entered(&fake).await;
     let [first] = <[Uuid; 1]>::try_from(fake.check_operations()).unwrap();
     assert_eq!(order_operations(&fake), [None]);
     assert_eq!(recorded_order(&fake, first), None);
 
     // A restart cuts it off while the node runs it: the recovered check sends its order again.
     fake.interrupt(first).await;
-    let _second_gate = gate_next_check(&fake);
+    let second_gate = gate_next_check(&fake);
     reconcile(&host).await.unwrap();
+    second_gate.wait_entered(&fake).await;
     let second = *fake.check_operations().last().unwrap();
     assert_ne!(second, first);
     assert_eq!(order_operations(&fake), [None, Some(first)]);
@@ -186,12 +210,12 @@ async fn consecutive_restarts_keep_sending_the_first_checks_order(_app: Applicat
     reconcile(&host).await.unwrap();
     let third = *fake.check_operations().last().unwrap();
     assert_eq!(fake.check_operations(), [first, second, third]);
-    assert_eq!(order_operations(&fake), [None, Some(first), Some(first)]);
     assert_eq!(recorded_order(&fake, third), Some(json!(first.to_string())));
     assert_eq!(attention(group.id).await, None);
 
     // Only the last check settles: one kept result, and the reviewer is asked once.
     let facts = fake.settle(third).await.unwrap();
+    assert_eq!(order_operations(&fake), [None, Some(first), Some(first)]);
     assert_eq!(
         facts.status,
         OperationStatus::Succeeded,
@@ -219,6 +243,198 @@ async fn consecutive_restarts_keep_sending_the_first_checks_order(_app: Applicat
             .count(),
         1
     );
+}
+
+const COMMAND: &str = "make private-check TOKEN=synthetic-private-value";
+
+/// The node's clean answer to a check of the objective commands `b` and `a`.
+fn clean_answer() -> Checked {
+    serde_json::from_value(json!({
+        "exit_code": 0, "output": "",
+        "objective_results": [
+            {"id": "b", "status": "passed", "exit_code": 0, "output": "ok", "seconds": 0.5},
+            {"id": "a", "status": "passed", "exit_code": 0, "output": "ok", "seconds": 0.5},
+        ],
+    }))
+    .unwrap()
+}
+
+/// A task with two objective commands whose delivery is checked while the Project's check command is `before`. The Hub
+/// restarts twice during the check, and the setting is `after` before the first recovery. `answer` settles the last
+/// recovery. Returns the task and that recovery's Operation, once nothing of it runs any more.
+async fn recovered_after_an_edit(
+    fake: &Arc<Fake>,
+    before: Option<&str>,
+    after: Option<&str>,
+    answer: Checked,
+) -> (Row, OperationFacts) {
+    let host = fake.host();
+    let mut group = task_with_instance().await;
+    group.objectives = Some(
+        serde_json::from_value(json!([
+            {"id": "b", "position": 1, "title": "B", "verify_command": "true"},
+            {"id": "a", "position": 2, "title": "A", "verify_command": "true"},
+        ]))
+        .unwrap(),
+    );
+    tasks_store::save(&group, Utc::now()).await.unwrap();
+    crate::check::set_command(group.project_id, &json!(before))
+        .await
+        .unwrap();
+    let workflow = queue(&group, Role::Implementer, None, "Fix it.")
+        .await
+        .unwrap();
+    store::save(group.id, &workflow).await.unwrap();
+    let mut receipt = crate::workflow::review_guard_tests::delivery_of(&commit(HEAD));
+    receipt["objective_evidence"] =
+        json!([{"id": "b", "evidence": "Ran it."}, {"id": "a", "evidence": "Ran it."}]);
+    crate::workflow::review_guard_tests::deliver_receipt(group.id, "delivery", &receipt).await;
+
+    let first_gate = gate_next_check(fake);
+    let pending = pending_check(group.id).await.unwrap().unwrap();
+    {
+        let _lock = host.lock(SLUG, &group.id.to_string()).await.unwrap();
+        crate::check::start(&host, group.id, pending).await.unwrap();
+    }
+    first_gate.wait_entered(fake).await;
+    let first = *fake.check_operations().last().unwrap();
+    crate::check::set_command(group.project_id, &json!(after))
+        .await
+        .unwrap();
+    fake.interrupt(first).await;
+    let second_gate = gate_next_check(fake);
+    reconcile(&host).await.unwrap();
+    second_gate.wait_entered(fake).await;
+    let second = *fake.check_operations().last().unwrap();
+    fake.interrupt(second).await;
+    // Only the last recovery lives long enough to get the node's answer.
+    fake.check_results.lock().unwrap().push_back(Ok(answer));
+    reconcile(&host).await.unwrap();
+    let third = *fake.check_operations().last().unwrap();
+    assert_eq!(fake.check_operations(), [first, second, third]);
+    let facts = fake.settle(third).await.unwrap();
+    assert_eq!(order_operations(fake), [None, Some(first), Some(first)]);
+    for (_, kind, input) in fake.operation_inputs() {
+        assert!(
+            !input.to_string().contains("private"),
+            "{kind} names no command: {input}"
+        );
+    }
+    (group, facts)
+}
+
+/// The recovered check of [`recovered_after_an_edit`] keeps what the first order had, in its Operation, the one kept
+/// row, the review and the pull request.
+async fn assert_recovered(fake: &Fake, group: &Row, facts: &OperationFacts, status: &str) {
+    let configured = status == "passed";
+    assert_eq!(facts.status, OperationStatus::Succeeded, "{facts:?}");
+    wait_for_publication().await;
+    let rows = task_checks::list(group.id, None).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let exit_code = if configured { json!(0) } else { Value::Null };
+    assert_eq!(
+        (&rows[0]["status"], &rows[0]["exit_code"]),
+        (&json!(status), &exit_code)
+    );
+    assert_eq!(rows[0]["operation_id"], facts.id.to_string());
+    let results = rows[0]["objective_results"].as_array().unwrap();
+    let ids: Vec<_> = results.iter().map(|result| &result["id"]).collect();
+    assert_eq!(ids, ["b", "a"]);
+    let warning = "Warning — No Project check configured. Verified the clean checkout of the candidate commit and 2 passing objective commands.";
+    let prompt = fake.prompts.lock().unwrap().last().unwrap().clone();
+    let text = fake.pull_text.lock().unwrap().clone();
+    assert!(prompt.contains("Independently review checked commit"));
+    assert!(
+        prompt.contains(&format!("  - Status: {status}")),
+        "{prompt}"
+    );
+    for shown in [rows[0]["summary"].as_str().unwrap(), &prompt, &text] {
+        assert_eq!(shown.contains(warning), !configured, "{shown}");
+        assert!(!shown.contains("private"), "{shown}");
+    }
+    assert_eq!(
+        text.contains("Local checks passed on"),
+        configured,
+        "{text}"
+    );
+}
+
+#[laravel::test(app = app)]
+async fn a_recovered_check_stays_unconfigured_when_a_command_was_added_meanwhile(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let (group, facts) = recovered_after_an_edit(&fake, None, Some(COMMAND), clean_answer()).await;
+    assert_recovered(&fake, &group, &facts, "unconfigured").await;
+    // A node that lost the first order runs what that order had, never the command added since.
+    for call in &*fake.check_calls.lock().unwrap() {
+        assert_eq!(call.command, None);
+    }
+}
+
+#[laravel::test(app = app)]
+async fn a_recovered_check_keeps_its_pass_when_the_command_was_removed_meanwhile(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let (group, facts) = recovered_after_an_edit(&fake, Some(COMMAND), None, clean_answer()).await;
+    assert_recovered(&fake, &group, &facts, "passed").await;
+}
+
+/// The node lost the first order's result and the command it ran is gone: the check cannot be repeated. That is an
+/// error a start checks again under today's setting, never a pass of the removed command or a failure of the commit.
+#[laravel::test(app = app)]
+async fn a_recovered_check_that_cannot_repeat_its_removed_command_is_an_error(_app: Application) {
+    let fake = fake("awake").await;
+    // The node runs whatever the order now names, as an agent without a result of the first one does.
+    let ran = Checked {
+        objective_results: vec![],
+        exit_code: 1,
+        output: format!("{}\n", crate::check::COMMAND_REMOVED),
+        ..clean_answer()
+    };
+    let (group, facts) = recovered_after_an_edit(&fake, Some(COMMAND), None, ran).await;
+    let resent = fake.check_calls.lock().unwrap()[2].command.clone().unwrap();
+    let shell = std::process::Command::new("/bin/bash")
+        .args(["-ec", &resent])
+        .output()
+        .unwrap();
+    assert_eq!(shell.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(shell.stdout).unwrap().trim(),
+        crate::check::COMMAND_REMOVED
+    );
+    assert_eq!(facts.status, OperationStatus::Failed);
+    let rows = task_checks::list(group.id, None).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (&rows[0]["status"], &rows[0]["exit_code"]),
+        (&json!("error"), &Value::Null)
+    );
+    assert_eq!(
+        attention(group.id).await,
+        Some(AttentionReason::CheckFailed)
+    );
+
+    // The failed check schedules a background park; wait for it to finish and wake back up before retrying.
+    rested(&fake).await;
+    fake.check_results
+        .lock()
+        .unwrap()
+        .push_back(Ok(clean_answer()));
+    assert!(!prepare_start(group.id).await.unwrap());
+    let pending = pending_check(group.id).await.unwrap().unwrap();
+    let host = fake.host();
+    {
+        let _lock = host.lock(SLUG, &group.id.to_string()).await.unwrap();
+        crate::check::start(&host, group.id, pending).await.unwrap();
+    }
+    let again = *fake.check_operations().last().unwrap();
+    assert_ne!(again, facts.id);
+    fake.settle(again).await.unwrap();
+    assert_eq!(order_operations(&fake).last(), Some(&None), "a new order");
+    let rows = task_checks::list(group.id, None).await.unwrap();
+    assert_eq!(rows[1]["status"], "unconfigured");
 }
 
 #[laravel::test(app = app)]
@@ -299,8 +515,9 @@ async fn a_restart_during_a_setup_recovery_backoff_runs_the_pending_check_withou
     assert!(check_start_pending(group.id).await.unwrap());
 
     // The check stays in flight, so its own result does not move the task on.
-    let _gate = gate_next_check(&fake);
+    let gate = gate_next_check(&fake);
     reconcile(&host).await.unwrap();
+    gate.wait_entered(&fake).await;
     assert_eq!(fake.check_operations().len(), 1, "the pending check runs");
     assert_eq!(attention(group.id).await, None, "no check_failed flag");
     let workflow = store::workflow(group.id).await.unwrap().unwrap();

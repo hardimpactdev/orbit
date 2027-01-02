@@ -46,6 +46,7 @@ pub(super) fn spec(node: &str, runner: &Runner, token: Secret) -> DockerProcess 
             host_network: false,
             host_inspection: None,
             healthcheck_command: None,
+            check_command: None,
         }),
         start: StartProcess::Running,
     }

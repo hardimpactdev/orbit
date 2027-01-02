@@ -18,9 +18,10 @@ sequenceDiagram
   C->>GW: instance:logs<br/>GET /api/v1/instances/{instance}/logs?lines&follow
   %%> Request:
   %%> - `lines` 1 to 1000 (default 100), `follow` true or false (default false)
-  Note over GW: Check lines · container · node online
+  Note over GW: Check lines · platform · container · node online
   %%> Guards:
-  %%> - WireGuard peer identity and node access (`403`), valid `lines` and `follow` (`422 validation.failed`), Instance exists (`404 not_found`) with a container (`409 instance.lifecycle_conflict`)
+  %%> - WireGuard peer identity and node access (`403`), valid `lines` and `follow` (`422 validation.failed`), Instance exists (`404 not_found`)
+  %%> - macOS VMs refuse snapshots and streams (`409 instance.logs_unsupported`). A Linux Instance needs a container (`409 instance.lifecycle_conflict`)
   %%> - node is online (`503 node.unavailable`)
   alt refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 503

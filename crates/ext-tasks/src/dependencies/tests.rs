@@ -31,7 +31,8 @@ async fn backlog(project_id: i64) -> i64 {
     project(project_id).await;
     let created = tasks::create(
         None,
-        &json!({"project_id": project_id, "title": "Work", "brief": READY, "objectives": command()}),
+        &json!({"project_id": project_id, "title": "Work", "brief": READY, "objectives": command(),
+                "owner": {"environment_id": "env", "thread_id": uuid::Uuid::new_v4().to_string()}}),
     )
     .await
     .unwrap();
@@ -203,6 +204,51 @@ async fn a_blocked_todo_task_waits_with_no_instance_slot_or_queue_place(_app: Ap
 }
 
 #[laravel::test(app = app)]
+async fn blocker_edits_return_the_new_wait_before_any_background_work(_app: Application) {
+    let fake = fake("awake").await;
+    let (first, second) = (backlog(2).await, backlog(2).await);
+    let id = backlog(1).await;
+    // A ready todo whose start has not been picked up yet.
+    sql("UPDATE tasks SET status = 'todo' WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
+    for (body, blocker) in [
+        (json!({"blocked_by": [first]}), first),
+        (
+            json!({"blocked_by": [second], "title": "New title"}),
+            second,
+        ),
+        (json!({"blocked_by": [first]}), first),
+    ] {
+        let updated = tasks::update(id, &body).await.unwrap();
+        let wait = &updated["start_waiting"];
+        assert_eq!(wait["code"], BLOCKED);
+        assert_eq!(wait["blocker_ids"], json!([blocker]));
+        assert!(
+            wait["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("#{blocker}"))
+        );
+        assert_eq!(&tasks::show(id).await.unwrap()["start_waiting"], wait);
+    }
+    assert_eq!(fake.clone_calls(), 0);
+    fake.clone_succeeds.store(true, Ordering::SeqCst);
+    let released = tasks::update(id, &json!({"blocked_by": [], "status": "todo"}))
+        .await
+        .unwrap();
+    assert_eq!(released["start_waiting"], Value::Null);
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 1);
+    let started = tasks::show(id).await.unwrap();
+    assert_eq!(started["status"], "running", "{started}");
+    assert_eq!(started["start_waiting"], Value::Null);
+}
+
+#[laravel::test(app = app)]
 async fn queued_task_edit_reserved_blocker_wait_allows_only_blocked_by(_app: Application) {
     let fake = fake("awake").await;
     let first = backlog(2).await;
@@ -257,7 +303,8 @@ async fn queued_task_edit_reserved_blocker_wait_allows_only_blocked_by(_app: App
         .unwrap_err();
     assert_eq!(code(&refused), "tasks.blocked_by_locked");
     // Clearing the list releases the start at once, through the normal start path, once.
-    tasks::update(id, &json!({"blocked_by": []})).await.unwrap();
+    let released = tasks::update(id, &json!({"blocked_by": []})).await.unwrap();
+    assert_eq!(released["start_waiting"], Value::Null);
     settled(&fake).await;
     assert_eq!(fake.clone_calls(), 1);
 }
@@ -629,7 +676,15 @@ async fn a_blocker_deleted_with_its_project_stays_gone_when_a_new_task_takes_its
 async fn queued_task_edit_deletion_keeps_edges_unresolved_after_id_reuse(_app: Application) {
     let fake = fake("awake").await;
     project(1).await;
-    let draft = |title| json!({"project_id":1,"title":title,"brief":READY,"objectives":command()});
+    let draft = |title| {
+        json!({
+            "project_id": 1,
+            "title": title,
+            "brief": READY,
+            "objectives": command(),
+            "owner": {"environment_id": "env", "thread_id": uuid::Uuid::new_v4().to_string()},
+        })
+    };
     let first = tasks::create(None, &draft("First")).await.unwrap()["id"]
         .as_i64()
         .unwrap();
@@ -662,7 +717,7 @@ async fn queued_task_edit_deletion_keeps_edges_unresolved_after_id_reuse(_app: A
         .await
         .unwrap()
         .iter()
-        .filter(|b| !b.done())
+        .filter(|b| !b.resolved_for(1))
         .map(|b| b.id)
         .collect();
     assert_eq!(waiting, [middle]);
@@ -694,7 +749,15 @@ async fn queued_task_edit_deletion_keeps_edges_unresolved_after_id_reuse(_app: A
 async fn queued_task_edit_restart_promotes_only_requested_clean_drafts_once(_app: Application) {
     let fake = fake("awake").await;
     project(1).await;
-    let draft = |title| json!({"project_id":1,"title":title,"brief":READY,"objectives":command()});
+    let draft = |title| {
+        json!({
+            "project_id": 1,
+            "title": title,
+            "brief": READY,
+            "objectives": command(),
+            "owner": {"environment_id": "env", "thread_id": uuid::Uuid::new_v4().to_string()},
+        })
+    };
     let ordinary = tasks::create(None, &draft("Ordinary")).await.unwrap();
     let mut requested = Vec::new();
     for title in ["Pending", "Changes", "Invalid"] {
@@ -800,6 +863,7 @@ async fn waiting_since(project_id: i64, at: DateTime<Utc>) -> i64 {
             issue: None,
             runner: None,
             mode: None,
+            owner: None,
             ready_at: Some(at),
         },
         at,

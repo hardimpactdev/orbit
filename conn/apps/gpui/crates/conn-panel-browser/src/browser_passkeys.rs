@@ -12,13 +12,16 @@
 //! - Each page load has a random token that lives only in the main frame's shim. A message
 //!   without it (a subframe, or a page that already went away) is refused with `SecurityError`.
 //! - A page that is not HTTPS is refused with `SecurityError`.
-//! - A tab runs one ceremony at a time.
+//! - A tab runs one ceremony at a time. An explicit one takes the place of a conditional offer.
+//!
+//! A conditional request (`mediation: "conditional"`, which login pages make as they load) is a
+//! passive offer: Vault shows a panel that never takes the keyboard, and only when it is unlocked
+//! and has a match. Conn passes one on only while the panel is shown, and shows nothing itself.
 
 use std::sync::{Arc, Mutex};
 
 use conn_desktop::vault::{
-    PASSKEY_OPTIONS_MAX_BYTES, PASSKEY_URL_MAX_BYTES, PasskeyError, PasskeyMode, VaultClient,
-    https_origin,
+    PASSKEY_OPTIONS_MAX_BYTES, PASSKEY_URL_MAX_BYTES, PasskeyError, PasskeyMode, https_origin,
 };
 
 const SHIM: &str = include_str!("browser_passkeys.js");
@@ -102,6 +105,7 @@ pub(super) enum PasskeyOp {
         id: String,
         mode: String,
         options: String,
+        conditional: bool,
     },
     Abort {
         id: String,
@@ -115,6 +119,7 @@ pub(super) fn parse_message(
     id: String,
     mode: String,
     options: String,
+    conditional: bool,
 ) -> Option<PasskeyMessage> {
     let id_ok = !id.is_empty()
         && id.len() <= ID_MAX_CHARS
@@ -125,7 +130,12 @@ pub(super) fn parse_message(
         return None;
     }
     let op = match op {
-        "start" => PasskeyOp::Start { id, mode, options },
+        "start" => PasskeyOp::Start {
+            id,
+            mode,
+            options,
+            conditional,
+        },
         "abort" => PasskeyOp::Abort { id },
         _ => return None,
     };
@@ -149,10 +159,21 @@ pub(super) struct Admitted {
     pub mode: PasskeyMode,
     pub url: String,
     pub options: String,
+    pub conditional: bool,
+}
+
+/// The page a tab shows now, as the browser and the panel know it, never as a message says.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ShownPage<'a> {
+    pub token: Option<&'a str>,
+    pub url: &'a str,
+    /// Whether the panel is on screen.
+    pub visible: bool,
 }
 
 struct Ceremony {
     id: String,
+    conditional: bool,
     task: Option<tokio::task::AbortHandle>,
 }
 
@@ -163,27 +184,35 @@ pub(super) struct PasskeyGate {
 }
 
 impl PasskeyGate {
-    /// Whether Vault is being waited for.
-    pub(super) fn is_active(&self) -> bool {
+    /// Whether a person started a ceremony Vault has not answered. The toolbar shows this one only:
+    /// a conditional offer is silent.
+    pub(super) fn is_explicit_active(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| !active.conditional)
+    }
+
+    /// Whether Vault holds any request of this tab, a conditional offer included.
+    pub(super) fn has_any_active(&self) -> bool {
         self.active.is_some()
     }
 
-    /// Decides whether a `start` message may reach Vault. `page_token` is the token of the page
-    /// the browser shows, and `page_url` that page's address, both from the browser.
+    /// Decides whether a `start` message may reach Vault. An admitted request takes the place of
+    /// a conditional offer, whose Vault call stops here.
     pub(super) fn admit(
         &mut self,
-        page_token: Option<&str>,
-        page_url: &str,
+        page: ShownPage<'_>,
         message_token: &str,
         id: &str,
         mode: &str,
         options: &str,
+        conditional: bool,
     ) -> Result<Admitted, PasskeyError> {
-        if page_token != Some(message_token) {
+        if page.token != Some(message_token) {
             // A subframe cannot read the token, and a page that already went away has an old one.
             return Err(PasskeyError::Security);
         }
-        if https_origin(page_url).is_none() || page_url.len() > PASSKEY_URL_MAX_BYTES {
+        if https_origin(page.url).is_none() || page.url.len() > PASSKEY_URL_MAX_BYTES {
             return Err(PasskeyError::Security);
         }
         let mode = match mode {
@@ -191,20 +220,26 @@ impl PasskeyGate {
             "passkey-get" => PasskeyMode::Get,
             _ => return Err(PasskeyError::NotSupported),
         };
+        if conditional && mode == PasskeyMode::Create {
+            return Err(PasskeyError::NotSupported);
+        }
         if options.is_empty() || options.len() > PASSKEY_OPTIONS_MAX_BYTES {
             return Err(PasskeyError::NotSupported);
         }
-        if self.active.is_some() {
+        if self.is_explicit_active() || (conditional && !page.visible) {
             return Err(PasskeyError::NotAllowed);
         }
+        self.cancel();
         self.active = Some(Ceremony {
             id: id.to_owned(),
+            conditional,
             task: None,
         });
         Ok(Admitted {
             mode,
-            url: page_url.to_owned(),
+            url: page.url.to_owned(),
             options: options.to_owned(),
+            conditional,
         })
     }
 
@@ -234,6 +269,14 @@ impl PasskeyGate {
         }
     }
 
+    /// Ends a conditional offer without an answer: the panel is no longer on screen. A ceremony a
+    /// person started goes on.
+    pub(super) fn cancel_conditional(&mut self) {
+        if !self.is_explicit_active() {
+            self.cancel();
+        }
+    }
+
     /// Ends any ceremony without an answer: the page went away, or the tab closed.
     pub(super) fn cancel(&mut self) {
         if let Some(Ceremony {
@@ -245,21 +288,10 @@ impl PasskeyGate {
     }
 }
 
-/// The Vault client that runs ceremonies: the installed Vault app.
-#[cfg(not(any(test, feature = "test-support")))]
-pub(super) fn vault_client() -> VaultClient {
-    VaultClient::new()
-}
-
-/// Tests never reach Vault: the real client talks to [`stub_vault`] instead.
-#[cfg(any(test, feature = "test-support"))]
-pub(super) fn vault_client() -> VaultClient {
-    VaultClient::with_transport(stub_vault())
-}
-
-/// A stand-in Vault. The `publicKey` of the request's options says what it does: `hang` never
-/// answers, `error` answers with that error name, and anything else yields a credential that
-/// names the mode and the URL Vault was given.
+/// A stand-in Vault: tests never reach the real one. The `publicKey` of the request's options says
+/// what it does: `hang` never answers, `error` answers with that error name, and anything else
+/// yields a credential that names the mode and the URL Vault was given, and `conditional` as it was
+/// sent when it was.
 #[cfg(any(test, feature = "test-support"))]
 pub(super) fn stub_vault() -> conn_desktop::vault::fake::FakeVault {
     use conn_desktop::vault::fake::{FakeReply, FakeVault};
@@ -275,16 +307,21 @@ pub(super) fn stub_vault() -> conn_desktop::vault::fake::FakeVault {
         }
         FakeReply::Json(match key["error"].as_str() {
             Some(name) => json!({"status": "error", "error": name}),
-            None => json!({
-                "status": "ok",
-                "passkey": json!({"mode": request["mode"], "url": request["url"]}).to_string(),
-            }),
+            None => {
+                let mut credential = json!({"mode": request["mode"], "url": request["url"]});
+                if let Some(conditional) = request.get("conditional") {
+                    credential["conditional"] = conditional.clone();
+                }
+                json!({"status": "ok", "passkey": credential.to_string()})
+            }
         })
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use conn_desktop::vault::VaultClient;
+
     use super::*;
 
     const URL: &str = "https://example.com/login";
@@ -296,13 +333,14 @@ mod tests {
         let vault = stub_vault();
         let client = VaultClient::with_transport(vault.clone());
         let credential = client
-            .passkey(PasskeyMode::Create, URL, OPTIONS, None)
+            .passkey(PasskeyMode::Create, URL, OPTIONS, None, false)
             .await
             .expect("the stand-in answers");
         let credential: serde_json::Value =
             serde_json::from_str(&credential).expect("a JSON credential");
         assert_eq!(credential["mode"], "passkey-create");
         assert_eq!(credential["url"], URL);
+        assert_eq!(credential.get("conditional"), None);
 
         let refused = client
             .passkey(
@@ -310,6 +348,7 @@ mod tests {
                 URL,
                 r#"{"publicKey":{"error":"InvalidStateError"}}"#,
                 None,
+                false,
             )
             .await;
         assert_eq!(refused, Err(PasskeyError::InvalidState));
@@ -324,6 +363,7 @@ mod tests {
                         URL,
                         r#"{"publicKey":{"hang":true}}"#,
                         None,
+                        true,
                     )
                     .await
             }
@@ -338,8 +378,25 @@ mod tests {
         assert_eq!(vault.settled(), 2);
     }
 
+    const PAGE: ShownPage<'static> = ShownPage {
+        token: Some("tok"),
+        url: URL,
+        visible: true,
+    };
+
     fn admit(gate: &mut PasskeyGate, id: &str) -> Result<Admitted, PasskeyError> {
-        gate.admit(Some("tok"), URL, "tok", id, "passkey-get", OPTIONS)
+        gate.admit(PAGE, "tok", id, "passkey-get", OPTIONS, false)
+    }
+
+    fn offer(gate: &mut PasskeyGate, id: &str) -> Result<Admitted, PasskeyError> {
+        gate.admit(PAGE, "tok", id, "passkey-get", OPTIONS, true)
+    }
+
+    /// A task that waits for Vault for ever, held by the ceremony `id`.
+    fn wait_for_vault(gate: &mut PasskeyGate, id: &str) -> tokio::task::JoinHandle<()> {
+        let task = tokio::spawn(std::future::pending::<()>());
+        gate.attach(id, task.abort_handle());
+        task
     }
 
     #[test]
@@ -410,6 +467,7 @@ mod tests {
             "request-1".into(),
             "passkey-get".into(),
             OPTIONS.into(),
+            true,
         );
         assert_eq!(
             start,
@@ -419,6 +477,7 @@ mod tests {
                     id: "request-1".into(),
                     mode: "passkey-get".into(),
                     options: OPTIONS.into(),
+                    conditional: true,
                 },
             })
         );
@@ -428,6 +487,7 @@ mod tests {
             "request-1".into(),
             String::new(),
             String::new(),
+            false,
         );
         assert_eq!(
             abort.map(|message| message.op),
@@ -443,7 +503,14 @@ mod tests {
             ("start", &"x".repeat(ID_MAX_CHARS + 1)),
         ] {
             assert_eq!(
-                parse_message("tok".into(), op, id.into(), String::new(), String::new()),
+                parse_message(
+                    "tok".into(),
+                    op,
+                    id.into(),
+                    String::new(),
+                    String::new(),
+                    false
+                ),
                 None,
                 "{op} {id:?}"
             );
@@ -477,9 +544,10 @@ mod tests {
         assert_eq!(admitted.mode, PasskeyMode::Get);
         assert_eq!(admitted.url, URL);
         assert_eq!(admitted.options, OPTIONS);
-        assert!(gate.is_active());
+        assert!(gate.has_any_active());
+        assert!(!admitted.conditional);
         let create =
-            PasskeyGate::default().admit(Some("tok"), URL, "tok", "r-2", "passkey-create", OPTIONS);
+            PasskeyGate::default().admit(PAGE, "tok", "r-2", "passkey-create", OPTIONS, false);
         assert_eq!(
             create.map(|admitted| admitted.mode),
             Ok(PasskeyMode::Create)
@@ -490,42 +558,48 @@ mod tests {
     fn a_subframe_or_stale_page_is_a_security_error() {
         let mut gate = PasskeyGate::default();
         // The subframe cannot read the token.
-        for wrong in ["", "guess", "TOK"] {
+        for conditional in [false, true] {
+            for wrong in ["", "guess", "TOK"] {
+                assert_eq!(
+                    gate.admit(PAGE, wrong, "r-1", "passkey-get", OPTIONS, conditional),
+                    Err(PasskeyError::Security),
+                    "{wrong:?}"
+                );
+            }
+            // A page the browser has no token for (not HTTPS, or none made yet).
+            let page = ShownPage {
+                token: None,
+                ..PAGE
+            };
             assert_eq!(
-                gate.admit(Some("tok"), URL, wrong, "r-1", "passkey-get", OPTIONS),
-                Err(PasskeyError::Security),
-                "{wrong:?}"
+                gate.admit(page, "tok", "r-1", "passkey-get", OPTIONS, conditional),
+                Err(PasskeyError::Security)
             );
         }
-        // A page the browser has no token for (not HTTPS, or none made yet).
-        assert_eq!(
-            gate.admit(None, URL, "tok", "r-1", "passkey-get", OPTIONS),
-            Err(PasskeyError::Security)
-        );
-        assert!(!gate.is_active(), "nothing started");
+        assert!(!gate.has_any_active(), "nothing started");
     }
 
     #[test]
     fn a_page_that_is_not_https_is_a_security_error() {
         let mut gate = PasskeyGate::default();
+        let long = format!("https://example.com/{}", "a".repeat(PASSKEY_URL_MAX_BYTES));
         for url in [
             "http://example.com/",
             "about:blank",
             "https://user:pw@example.com/",
             "",
+            &long,
         ] {
-            assert_eq!(
-                gate.admit(Some("tok"), url, "tok", "r-1", "passkey-get", OPTIONS),
-                Err(PasskeyError::Security),
-                "{url:?}"
-            );
+            for conditional in [false, true] {
+                let page = ShownPage { url, ..PAGE };
+                assert_eq!(
+                    gate.admit(page, "tok", "r-1", "passkey-get", OPTIONS, conditional),
+                    Err(PasskeyError::Security),
+                    "{url:?}"
+                );
+            }
         }
-        let long = format!("https://example.com/{}", "a".repeat(PASSKEY_URL_MAX_BYTES));
-        assert_eq!(
-            gate.admit(Some("tok"), &long, "tok", "r-1", "passkey-get", OPTIONS),
-            Err(PasskeyError::Security)
-        );
-        assert!(!gate.is_active());
+        assert!(!gate.has_any_active());
     }
 
     #[test]
@@ -537,17 +611,22 @@ mod tests {
             ("passkey-get", ""),
         ] {
             assert_eq!(
-                gate.admit(Some("tok"), URL, "tok", "r-1", mode, options),
+                gate.admit(PAGE, "tok", "r-1", mode, options, false),
                 Err(PasskeyError::NotSupported),
                 "{mode:?} {options:?}"
             );
         }
         let big = "x".repeat(PASSKEY_OPTIONS_MAX_BYTES + 1);
         assert_eq!(
-            gate.admit(Some("tok"), URL, "tok", "r-1", "passkey-get", &big),
+            gate.admit(PAGE, "tok", "r-1", "passkey-get", &big, false),
             Err(PasskeyError::NotSupported)
         );
-        assert!(!gate.is_active());
+        assert_eq!(
+            gate.admit(PAGE, "tok", "r-1", "passkey-create", OPTIONS, true),
+            Err(PasskeyError::NotSupported),
+            "there is no conditional creation"
+        );
+        assert!(!gate.has_any_active());
     }
 
     #[test]
@@ -556,10 +635,10 @@ mod tests {
         admit(&mut gate, "r-1").expect("the first runs");
         assert_eq!(admit(&mut gate, "r-2"), Err(PasskeyError::NotAllowed));
         // The refusal leaves the first alone.
-        assert!(gate.is_active());
+        assert!(gate.has_any_active());
         assert!(!gate.finish("r-2"));
         assert!(gate.finish("r-1"));
-        assert!(!gate.is_active());
+        assert!(!gate.has_any_active());
         admit(&mut gate, "r-3").expect("a new one runs once the slot is free");
     }
 
@@ -581,10 +660,10 @@ mod tests {
         // An abort from a subframe (wrong token) or for another request changes nothing.
         gate.abort(Some("tok"), "guess", "r-1");
         gate.abort(Some("tok"), "tok", "other");
-        assert!(gate.is_active());
+        assert!(gate.has_any_active());
         assert!(!task.is_finished());
         gate.abort(Some("tok"), "tok", "r-1");
-        assert!(!gate.is_active());
+        assert!(!gate.has_any_active());
         assert!(task.await.unwrap_err().is_cancelled());
 
         // A new page cancels the live ceremony.
@@ -592,10 +671,116 @@ mod tests {
         let task = tokio::spawn(std::future::pending::<()>());
         gate.attach("r-2", task.abort_handle());
         gate.cancel();
-        assert!(!gate.is_active());
+        assert!(!gate.has_any_active());
         assert!(task.await.unwrap_err().is_cancelled());
         // Its answer, if one still comes, is stale.
         assert!(!gate.finish("r-2"));
+    }
+
+    #[test]
+    fn a_conditional_offer_is_admitted_as_one_and_never_shows_in_the_toolbar() {
+        let mut gate = PasskeyGate::default();
+        let admitted = offer(&mut gate, "c-1").expect("a shown login page may offer");
+        assert!(admitted.conditional);
+        assert_eq!(admitted.mode, PasskeyMode::Get);
+        assert_eq!(admitted.url, URL);
+        assert!(gate.has_any_active());
+        assert!(!gate.is_explicit_active());
+        assert!(gate.finish("c-1"));
+        assert!(!gate.has_any_active());
+    }
+
+    #[test]
+    fn a_panel_off_screen_gets_no_conditional_offer() {
+        let mut gate = PasskeyGate::default();
+        let hidden = ShownPage {
+            visible: false,
+            ..PAGE
+        };
+        assert_eq!(
+            gate.admit(hidden, "tok", "c-1", "passkey-get", OPTIONS, true),
+            Err(PasskeyError::NotAllowed)
+        );
+        assert!(!gate.has_any_active());
+        gate.admit(hidden, "tok", "r-1", "passkey-get", OPTIONS, false)
+            .expect("an explicit ceremony does not depend on it");
+    }
+
+    #[tokio::test]
+    async fn an_explicit_ceremony_takes_the_place_of_a_conditional_offer() {
+        for mode in ["passkey-get", "passkey-create"] {
+            let mut gate = PasskeyGate::default();
+            offer(&mut gate, "c-1").unwrap();
+            let passive = wait_for_vault(&mut gate, "c-1");
+            gate.admit(PAGE, "tok", "r-1", mode, OPTIONS, false)
+                .expect("an offer never blocks a person");
+            assert!(gate.is_explicit_active());
+            assert!(passive.await.unwrap_err().is_cancelled());
+            // Whatever still comes for the offer is stale and leaves the ceremony alone.
+            assert!(!gate.finish("c-1"));
+            gate.abort(Some("tok"), "tok", "c-1");
+            assert!(gate.is_explicit_active());
+            assert!(gate.finish("r-1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_start_leaves_the_conditional_offer_alone() {
+        let mut gate = PasskeyGate::default();
+        offer(&mut gate, "c-1").unwrap();
+        let passive = wait_for_vault(&mut gate, "c-1");
+        assert_eq!(
+            gate.admit(PAGE, "guess", "r-1", "passkey-get", OPTIONS, false),
+            Err(PasskeyError::Security)
+        );
+        tokio::task::yield_now().await;
+        assert!(!passive.is_finished());
+        assert!(gate.finish("c-1"));
+    }
+
+    #[tokio::test]
+    async fn a_conditional_offer_during_an_explicit_ceremony_is_declined() {
+        let mut gate = PasskeyGate::default();
+        admit(&mut gate, "r-1").unwrap();
+        let explicit = wait_for_vault(&mut gate, "r-1");
+        assert_eq!(offer(&mut gate, "c-1"), Err(PasskeyError::NotAllowed));
+        tokio::task::yield_now().await;
+        assert!(!explicit.is_finished());
+        assert!(gate.is_explicit_active());
+        assert!(gate.finish("r-1"));
+    }
+
+    #[tokio::test]
+    async fn a_newer_conditional_offer_cancels_the_last_one() {
+        let mut gate = PasskeyGate::default();
+        offer(&mut gate, "c-1").unwrap();
+        let first = wait_for_vault(&mut gate, "c-1");
+        offer(&mut gate, "c-2").expect("the newer one runs");
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert!(!gate.finish("c-1"));
+        assert!(gate.finish("c-2"));
+    }
+
+    #[tokio::test]
+    async fn hiding_ends_an_offer_only_and_cancelling_ends_both() {
+        let mut gate = PasskeyGate::default();
+        offer(&mut gate, "c-1").unwrap();
+        let passive = wait_for_vault(&mut gate, "c-1");
+        gate.cancel_conditional();
+        assert!(!gate.has_any_active());
+        assert!(passive.await.unwrap_err().is_cancelled());
+
+        offer(&mut gate, "c-2").unwrap();
+        let passive = wait_for_vault(&mut gate, "c-2");
+        gate.cancel();
+        assert!(!gate.has_any_active());
+        assert!(passive.await.unwrap_err().is_cancelled());
+
+        admit(&mut gate, "r-1").unwrap();
+        gate.cancel_conditional();
+        assert!(gate.is_explicit_active(), "a person started this one");
+        gate.cancel();
+        assert!(!gate.has_any_active());
     }
 
     #[tokio::test]

@@ -25,16 +25,10 @@ pub(crate) fn install(cx: &mut App) {
     // `host_quit_mode` says, which is `Shutdown` unless an update restart or a completed handover
     // chose `Detach` right before its own quit.
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.on_action(|_: &CloseWindow, cx| {
-        if let Some(handle) = cx.active_window() {
-            let _ = handle.update(cx, |_, window, cx| {
-                window.remove_window();
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            });
-        }
-    });
+    // The window that is in front is borrowed while an action runs. Closing the main window quits,
+    // whatever other windows are open.
+    cx.on_action(|_: &CloseWindow, cx| cx.defer(crate::app::panel_windows::close_front_window));
+    cx.on_action(|_: &ToggleSidebar, cx| cx.defer(crate::app::panel_windows::toggle_front_bar));
     cx.on_action(|_: &MinimizeWindow, cx| {
         if let Some(handle) = cx.active_window() {
             let _ = handle.update(cx, |_, window, _| window.minimize_window());

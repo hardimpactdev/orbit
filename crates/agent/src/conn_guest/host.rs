@@ -42,6 +42,30 @@ const CLI_OUTPUT_LIMIT: usize = 1024 * 1024;
 /// The `PATH` the CLI runs with.
 const CLI_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
+/// Discovery wraps filesystem and CLI errors in strings. Return only a safe classification.
+pub(crate) fn problem(error: &str) -> orbit_proto::conn_server::HostConnServerProblem {
+    use orbit_proto::conn_server::HostConnServerProblem as Problem;
+    let lower = error.to_ascii_lowercase();
+    if [
+        "eperm",
+        "eacces",
+        "permissiondenied",
+        "permission denied",
+        "operation not permitted",
+        "(os error 1)",
+        "(os error 13)",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        Problem::PermissionDenied
+    } else if error.starts_with("conn.host_conn_server_missing:") {
+        Problem::Missing
+    } else {
+        Problem::Unavailable
+    }
+}
+
 /// A subject the Conn Server counts as held by the Orbit Hub: `orbit-held-` and 32 lowercase hex digits, as
 /// `conn-server`'s `auth::is_hub_held_subject` reads it.
 #[must_use]

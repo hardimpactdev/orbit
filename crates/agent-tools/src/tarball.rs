@@ -53,15 +53,15 @@ pub struct ManifestIdentity {
 
 /// This host's platform as a release manifest names it (`linux-x86_64`, `darwin-arm64`).
 pub fn host_platform() -> String {
-    let os = match std::env::consts::OS {
-        "macos" => "darwin",
-        os => os,
-    };
-    let arch = match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        arch => arch,
-    };
-    format!("{os}-{arch}")
+    manifest_platform(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn manifest_platform(os: &str, arch: &str) -> String {
+    match (os, arch) {
+        ("macos", "aarch64") => "darwin-arm64".to_owned(),
+        ("macos", _) => format!("darwin-{arch}"),
+        _ => format!("{os}-{arch}"),
+    }
 }
 
 fn valid_sha256(sha256: &str) -> bool {
@@ -571,6 +571,13 @@ fn extract_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_manifest_names_match_published_agent_pins() {
+        assert_eq!(manifest_platform("linux", "aarch64"), "linux-aarch64");
+        assert_eq!(manifest_platform("macos", "aarch64"), "darwin-arm64");
+        assert_eq!(manifest_platform("linux", "x86_64"), "linux-x86_64");
+    }
 
     fn scratch() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("orbit-tarball-{}", uuid::Uuid::new_v4()));

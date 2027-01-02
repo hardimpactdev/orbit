@@ -24,6 +24,7 @@ use orbit_incus::{
     FileKind, FileOwner, FilePath, Local, NetworkRequest, PoolQuery, PoolRequest, ProfileRequest,
     ProjectRequest, RemoteImage, VolumeRequest,
 };
+use orbit_proto::role_settings::LinuxArchitecture;
 use serde_json::{Value, json};
 
 use super::instance_image::{self, Definition, GuestStep, Pace};
@@ -318,14 +319,15 @@ pub struct IncusDebs {
 
 impl IncusDebs {
     fn of(s: &Settings) -> Self {
+        let (vm, base, client) = pins::incus_debs(s.effective().linux_arch());
         let deb = |name: &str, pin: pins::Artifact| {
             let dest = format!("{}/debs/{name}_{}.deb", s.cache(), pins::INCUS_VERSION);
             Download::at(pin.url, pin.sha256, dest)
         };
         Self {
-            vm: deb("incus", pins::INCUS_DEB),
-            base: deb("incus-base", pins::INCUS_BASE_DEB),
-            client: deb("incus-client", pins::INCUS_CLIENT_DEB),
+            vm: deb("incus", vm),
+            base: deb("incus-base", base),
+            client: deb("incus-client", client),
         }
     }
 }
@@ -455,11 +457,20 @@ const OVERLAY_TEST_CHROME_ENV: &str = "CONN_OVERLAY_TEST_CHROME";
 /// Disables Cargo's incremental compilation cache in development containers, matching `dev/cargo.sh` and CI.
 const CARGO_INCREMENTAL_ENV: &str = "CARGO_INCREMENTAL";
 
-/// Target-scoped Linux x86-64 GNU `mold` linker flags matching `runtime::MOLD` (Orbit's Linux x86-64
-/// `app-dev` container runtime tools), so raw `cargo`, `dev/cargo.sh`, and `monorepo/task-check.sh`
+/// Target-scoped Linux GNU `mold` linker flags matching `runtime::MOLD` / `runtime::MOLD_LINUX_ARM64`
+/// (Orbit's Linux `app-dev` container runtime tools), so raw `cargo`, `dev/cargo.sh`, and `monorepo/task-check.sh`
 /// share identical Cargo build fingerprints without affecting `musl` or cross-target builds.
 const CARGO_X86_64_LINUX_GNU_RUSTFLAGS_ENV: &str =
     "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS";
+const CARGO_AARCH64_LINUX_GNU_RUSTFLAGS_ENV: &str =
+    "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS";
+
+fn cargo_linux_gnu_rustflags_env(arch: LinuxArchitecture) -> &'static str {
+    match arch {
+        LinuxArchitecture::X86_64 => CARGO_X86_64_LINUX_GNU_RUSTFLAGS_ENV,
+        LinuxArchitecture::Aarch64 => CARGO_AARCH64_LINUX_GNU_RUSTFLAGS_ENV,
+    }
+}
 
 pub(crate) fn runtime_conf_path(prefix: &str) -> String {
     format!("/etc/systemd/system.conf.d/90-{prefix}-runtime.conf")
@@ -533,9 +544,8 @@ fn sccache_shell(prefix: &str, env: &[(&str, String)]) -> String {
     )
 }
 
-/// Linker flags pairing the x86-64 `runtime::MOLD` binary in `root/bin` with Cargo's native
-/// `x86_64-unknown-linux-gnu` target.
-fn cargo_x86_64_linux_gnu_rustflags(root: &str) -> String {
+/// Linker flags pairing the `runtime::MOLD` binary in `root/bin` with Cargo's native Linux GNU target.
+fn cargo_linux_gnu_rustflags(root: &str) -> String {
     format!(
         "-C link-arg=-fuse-ld=mold -C link-arg=-B{}",
         runtime::shared_bin(root)
@@ -548,7 +558,7 @@ fn cargo_x86_64_linux_gnu_rustflags(root: &str) -> String {
 /// `development` container's units and shells also get [`TEST_NATS_SERVER_ENV`] naming the runtime folder's pinned
 /// `nats-server` ([`test_nats_server`]), [`OVERLAY_TEST_CHROME_ENV`] naming its pinned `chrome-headless-shell`
 /// ([`runtime::chrome_headless_shell`]), and target-scoped Cargo build parity flags ([`CARGO_INCREMENTAL_ENV`] and
-/// [`CARGO_X86_64_LINUX_GNU_RUSTFLAGS_ENV`]) matching the x86-64 `app-dev` `mold` toolchain so raw `cargo`,
+/// [`cargo_linux_gnu_rustflags_env`]) matching the `app-dev` `mold` toolchain for `arch` so raw `cargo`,
 /// `dev/cargo.sh`, and `monorepo/task-check.sh` share one build fingerprint without affecting `musl` or production
 /// builds. With `sccache` in its [`Toolset`] and an egress proxy, whose host is the bridge address, they also get
 /// [`sccache_environment`].
@@ -559,6 +569,7 @@ fn runtime_env_files(
     proxy: Option<&str>,
     pkg_cache: bool,
     toolset: Toolset,
+    arch: LinuxArchitecture,
 ) -> [(String, String); 2] {
     let mut systemd_env = environment(vp_home, proxy, pkg_cache);
     let mut shell_env = environment(vp_home, proxy, false);
@@ -572,8 +583,8 @@ fn runtime_env_files(
             (OVERLAY_TEST_CHROME_ENV, chrome),
             (CARGO_INCREMENTAL_ENV, "0".to_owned()),
             (
-                CARGO_X86_64_LINUX_GNU_RUSTFLAGS_ENV,
-                cargo_x86_64_linux_gnu_rustflags(&root),
+                cargo_linux_gnu_rustflags_env(arch),
+                cargo_linux_gnu_rustflags(&root),
             ),
         ] {
             systemd_env.push(dev_env.clone());
@@ -628,6 +639,7 @@ pub fn node_bound_files(
     pkg_cache: bool,
     toolset: Toolset,
 ) -> Vec<(String, String)> {
+    let arch = s.effective().linux_arch();
     proxy_bound_files(
         &s.prefix,
         &runtime_dirs(s, rt).join(":"),
@@ -636,10 +648,12 @@ pub fn node_bound_files(
         proxy,
         pkg_cache,
         toolset,
+        arch,
     )
 }
 
 /// [`node_bound_files`] from its parts: `dirs` is the runtime folder's part of the `PATH`, `apt_conf` apt's drop-in.
+#[allow(clippy::too_many_arguments)]
 fn proxy_bound_files(
     prefix: &str,
     dirs: &str,
@@ -648,9 +662,10 @@ fn proxy_bound_files(
     proxy: &str,
     pkg_cache: bool,
     toolset: Toolset,
+    arch: LinuxArchitecture,
 ) -> Vec<(String, String)> {
     let mut files =
-        runtime_env_files(prefix, dirs, vp_home, Some(proxy), pkg_cache, toolset).to_vec();
+        runtime_env_files(prefix, dirs, vp_home, Some(proxy), pkg_cache, toolset, arch).to_vec();
     if let Some(proxy) = container_proxy(Some(proxy)) {
         files.push((
             apt_conf.to_owned(),
@@ -778,6 +793,7 @@ struct RecipeInputs<'a> {
     pkg_cache: bool,
     /// A development image: adds [`DEV_PACKAGES`] and masks [`UNATTENDED_UNITS`].
     development: bool,
+    arch: LinuxArchitecture,
 }
 
 /// The Instance image's guest recipe, as root in the build container in order: packages, the Fleet Root CA in the system
@@ -796,6 +812,7 @@ fn image_recipe(inputs: &RecipeInputs<'_>) -> Vec<GuestStep> {
         fleet_root,
         pkg_cache,
         development,
+        arch,
     } = *inputs;
     let root_dir = |path: &str| GuestStep::Dir {
         path: path.to_owned(),
@@ -928,6 +945,7 @@ fn image_recipe(inputs: &RecipeInputs<'_>) -> Vec<GuestStep> {
         } else {
             Toolset::Production
         },
+        arch,
     ) {
         steps.push(file(path, 0o644, content));
     }
@@ -1046,6 +1064,7 @@ pub struct ImageBuild {
     pub stock: String,
     pub prefix: String,
     pub flavor: Flavor,
+    pub arch: LinuxArchitecture,
     /// The proxy the build container fetches through.
     pub egress: egress::Config,
     /// The runtime folder's live Vite+ home, which the image's writable home links into.
@@ -1066,6 +1085,7 @@ const PLAN_PROXY: &str = "http://192.0.2.1:3128";
 
 impl ImageBuild {
     pub fn from_settings(s: &Settings, flavor: Flavor) -> Self {
+        let effective = s.effective();
         let mut build = Self {
             project: project(s, flavor),
             pool: pool(s, flavor),
@@ -1074,12 +1094,13 @@ impl ImageBuild {
             stock: STOCK_IMAGE.to_owned(),
             prefix: s.prefix.clone(),
             flavor,
+            arch: effective.linux_arch(),
             egress: egress::Config::from_settings(s),
             shared_vp_home: format!("{}/current/vite-plus-home", runtime::root(s)),
             runtime_dirs: runtime_dirs(s, &Runtime::Legacy).join(":"),
             vp_home: vp_home(s),
             apt_egress_conf: apt_egress_conf(s),
-            fleet_root: s.effective().pki.map(|p| p.root),
+            fleet_root: effective.pki.map(|p| p.root),
             recipe_digest: String::new(),
         };
         build.recipe_digest =
@@ -1100,6 +1121,7 @@ impl ImageBuild {
             fleet_root: self.fleet_root.as_deref(),
             pkg_cache: self.flavor == Flavor::Development && pkg_cache,
             development: self.flavor == Flavor::Development,
+            arch: self.arch,
         })
     }
 }
@@ -1366,6 +1388,7 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
             .then(|| nested_project(s)),
         address_problems: s.address_problems(),
         zram_helper: super::zram_unit::Helper::new(&s.agent_folder()),
+        arch: s.effective().linux_arch(),
     })));
     steps.push(Step::InstanceImage(Box::new(ImageBuild::from_settings(
         s, flavor,
@@ -2048,6 +2071,8 @@ pub struct Host {
     pub address_problems: String,
     /// The executable in the agent folder that `zram-swap.service` runs ([`super::zram_unit`]).
     pub zram_helper: super::zram_unit::Helper,
+    /// The Linux architecture of this node, which selects target-scoped development container environment variables.
+    pub arch: LinuxArchitecture,
 }
 
 impl Host {
@@ -3216,6 +3241,7 @@ fn converge_container_runtime_env(
         Some(proxy),
         pkg_cache,
         Toolset::of(&host.runtime, Flavor::Development),
+        host.arch,
     );
     push_runtime_env(&host.project, name, files, running)
 }
@@ -4384,7 +4410,15 @@ mod tests {
     #[test]
     fn a_login_shell_names_each_runtime_folder_once() {
         let dirs = "/opt/r/php/8.5/bin:/opt/r/bin";
-        let (_, profile) = &runtime_env_files("orbit", dirs, "/vp", None, false, DEV)[1];
+        let (_, profile) = &runtime_env_files(
+            "orbit",
+            dirs,
+            "/vp",
+            None,
+            false,
+            DEV,
+            LinuxArchitecture::X86_64,
+        )[1];
         let login = |path: &str, times: usize| {
             let script = format!(
                 "PATH='{path}'\n{}printf %s \"$PATH\"",
@@ -4425,8 +4459,15 @@ mod tests {
             (selected, "/opt/orbit-runtime/bin/nats-server"),
         ] {
             let dirs = runtime_dirs(&s, &rt).join(":");
-            let [(_, systemd), (_, profile)] =
-                runtime_env_files("orbit", &dirs, "/vp", None, false, DEV);
+            let [(_, systemd), (_, profile)] = runtime_env_files(
+                "orbit",
+                &dirs,
+                "/vp",
+                None,
+                false,
+                DEV,
+                LinuxArchitecture::X86_64,
+            );
             let assignment = format!(" ORBIT_TEST_NATS_SERVER={nats}");
             assert!(systemd.contains(&assignment), "{systemd}");
             assert!(profile.contains(&assignment), "{profile}");
@@ -4439,9 +4480,15 @@ mod tests {
                 .output()
                 .unwrap();
             assert_eq!(String::from_utf8(out.stdout).unwrap(), nats);
-            for (_, text) in
-                runtime_env_files("orbit", &dirs, "/vp", None, false, Toolset::Production)
-            {
+            for (_, text) in runtime_env_files(
+                "orbit",
+                &dirs,
+                "/vp",
+                None,
+                false,
+                Toolset::Production,
+                LinuxArchitecture::X86_64,
+            ) {
                 assert!(!text.contains(TEST_NATS_SERVER_ENV), "{text}");
             }
         }
@@ -4459,8 +4506,15 @@ mod tests {
         });
         for rt in [Runtime::Legacy, selected] {
             let dirs = runtime_dirs(&s, &rt).join(":");
-            let [(_, systemd), (_, profile)] =
-                runtime_env_files("orbit", &dirs, "/vp", None, false, DEV);
+            let [(_, systemd), (_, profile)] = runtime_env_files(
+                "orbit",
+                &dirs,
+                "/vp",
+                None,
+                false,
+                DEV,
+                LinuxArchitecture::X86_64,
+            );
             let assignment = format!(" CONN_OVERLAY_TEST_CHROME={chrome}");
             assert!(systemd.contains(&assignment), "{systemd}");
             assert!(profile.contains(&assignment), "{profile}");
@@ -4473,9 +4527,15 @@ mod tests {
                 .output()
                 .unwrap();
             assert_eq!(String::from_utf8(out.stdout).unwrap(), chrome);
-            for (_, text) in
-                runtime_env_files("orbit", &dirs, "/vp", None, false, Toolset::Production)
-            {
+            for (_, text) in runtime_env_files(
+                "orbit",
+                &dirs,
+                "/vp",
+                None,
+                false,
+                Toolset::Production,
+                LinuxArchitecture::X86_64,
+            ) {
                 assert!(!text.contains(OVERLAY_TEST_CHROME_ENV), "{text}");
             }
         }
@@ -4559,6 +4619,7 @@ mod tests {
             None,
             false,
             DEV,
+            LinuxArchitecture::X86_64,
         );
         let expected_rustflags = "-C link-arg=-fuse-ld=mold -C link-arg=-B/opt/orbit-runtime/bin";
         assert!(
@@ -4616,8 +4677,16 @@ mod tests {
         let s = settings("orbit-alt");
         let dirs = runtime_dirs(&s, &Runtime::Legacy).join(":");
         let render = |proxy, toolset| {
-            runtime_env_files("orbit-alt", &dirs, "/vp", proxy, false, toolset)
-                .map(|(_, text)| text)
+            runtime_env_files(
+                "orbit-alt",
+                &dirs,
+                "/vp",
+                proxy,
+                false,
+                toolset,
+                LinuxArchitecture::X86_64,
+            )
+            .map(|(_, text)| text)
         };
         let proxy = Some("http://10.253.2.1:3128");
         let [systemd, profile] = render(proxy, CACHED);
@@ -5734,6 +5803,7 @@ mod tests {
             nested_project: None,
             address_problems: s.address_problems(),
             zram_helper: super::super::zram_unit::Helper::new(&s.agent_folder()),
+            arch: LinuxArchitecture::X86_64,
         };
         let real = profile(&host, Some("http://10.253.0.1:3128"), true);
         // Every container sits behind the guard ACL with IPv4/MAC filtering and rejects what no rule allows.
@@ -6324,6 +6394,35 @@ mod tests {
             Ok(order)
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn development_reuses_an_existing_file_backed_zfs_pool_without_claiming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = nested_host(dir.path());
+        let fake = orbit_incus::fake::Fake::new();
+        let source = "/var/lib/incus/disks/orbit-alt-instances.img";
+        fake.insert(
+            "/1.0/storage-pools/orbit-alt-instances",
+            json!({
+                "name": "orbit-alt-instances",
+                "driver": "zfs",
+                "config": {"source": source, "size": "128GiB", "zfs.pool_name": "orbit-alt-instances"}
+            }),
+        );
+        let (changes, pool) = converge_pool(
+            &host,
+            Some(&fake.socket()),
+            false,
+            |_| panic!("no nested pool"),
+            |_| panic!("no parent dataset"),
+        )
+        .unwrap();
+        assert_eq!(changes, 0);
+        assert_eq!(pool.driver, "zfs");
+        assert_eq!(pool.config["source"], source);
+        assert!(!pool.config.contains_key(&host.pool_owner));
+        assert!(fake.calls().iter().all(|c| c.method == "GET"));
     }
 
     #[test]
@@ -8321,6 +8420,64 @@ mod tests {
                 |st| matches!(st, Step::IncusInstall { packages, .. } if **packages == expected)
             ));
         }
+    }
+
+    #[test]
+    fn arm64_development_runtime_env_uses_aarch64_cargo_rustflags() {
+        let s = settings("orbit").with_role_settings(&orbit_proto::RoleSettings {
+            linux_architecture: Some(LinuxArchitecture::Aarch64),
+            ..Default::default()
+        });
+        let files = node_bound_files(&s, &Runtime::Legacy, "http://10.253.0.1:3128", false, DEV);
+        let expected_rustflags = "-C link-arg=-fuse-ld=mold -C link-arg=-B/opt/orbit-runtime/bin";
+        let systemd = &files[0].1;
+        let profile = &files[1].1;
+        assert!(
+            systemd.contains(&format!(
+                "\"CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS={expected_rustflags}\""
+            )),
+            "{systemd}"
+        );
+        assert!(
+            profile.contains(&format!(
+                "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS='{expected_rustflags}'"
+            )),
+            "{profile}"
+        );
+        assert!(!systemd.contains(CARGO_X86_64_LINUX_GNU_RUSTFLAGS_ENV));
+        assert!(!profile.contains(CARGO_X86_64_LINUX_GNU_RUSTFLAGS_ENV));
+
+        let build = ImageBuild::from_settings(&s, Flavor::Development);
+        assert_eq!(build.arch, LinuxArchitecture::Aarch64);
+        let recipe = recipe_files(&build.recipe("http://10.253.0.1:3128", false));
+        assert!(
+            recipe["/etc/profile.d/90-orbit-runtime.sh"]
+                .1
+                .contains(CARGO_AARCH64_LINUX_GNU_RUSTFLAGS_ENV)
+        );
+        assert!(
+            !recipe["/etc/profile.d/90-orbit-runtime.sh"]
+                .1
+                .contains(CARGO_X86_64_LINUX_GNU_RUSTFLAGS_ENV)
+        );
+    }
+
+    #[test]
+    fn arm64_incus_uses_native_pinned_packages() {
+        let s = settings("alt").with_role_settings(&orbit_proto::RoleSettings {
+            linux_architecture: Some(LinuxArchitecture::Aarch64),
+            ..Default::default()
+        });
+        let packages = IncusDebs::of(&s);
+        assert_eq!(packages.vm.sha256, pins::INCUS_DEB_LINUX_ARM64.sha256);
+        assert_eq!(
+            packages.base.sha256,
+            pins::INCUS_BASE_DEB_LINUX_ARM64.sha256
+        );
+        assert_eq!(
+            packages.client.sha256,
+            pins::INCUS_CLIENT_DEB_LINUX_ARM64.sha256
+        );
     }
 
     /// An image as Incus lists its own cached download of [`STOCK_IMAGE`].

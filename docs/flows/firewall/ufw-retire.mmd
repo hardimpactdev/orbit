@@ -1,0 +1,67 @@
+sequenceDiagram
+  autonumber
+  %% lane GW icon=hub pill=intent tone=blue
+  %% lane N icon=server pill=target tone=amber
+  participant GW as Hub<br/>orbit-hub
+  participant N as Shared node<br/>orbit-agent
+  %% path: preflight
+  GW->>N: Read the rules in ufw that are not Orbit's<br/>firewall.ufw.preflight
+  %%> What it does:
+  %%> - changes nothing and takes no turn of the node's firewall
+  %%> - reads `ufw status numbered` whole. A rule is Orbit's own only by an exact comment of this installation: one in its `<prefix>:` namespace, a valid Cluster LAN tag, or one of the three tags of its Instance bridge. Every other rule is somebody else's
+  N-->>GW: Every such rule in order, and their digest
+  %%> Result:
+  %%> - the digest is the SHA-256 of the lines without their numbers, joined by a line feed. Credentials in comments are redacted in the list only
+  %%> Failure:
+  %%> - `firewall.ufw_inactive`, `firewall.ufw_unreadable`, `firewall.ufw_manages_builtins` or `firewall.ufw_rules_too_large`. A part of the list is never answered
+  %% path: retire
+  GW->>N: Retire ufw<br/>firewall.ufw.retire
+  %%> Requirements:
+  %%> - `order` names the order. The same order again gets the answer it got before and changes nothing
+  %%> - `snapshot` has a higher revision than the node has seen and the access it has. `allows` names the operator allows that waited for this
+  %%> - `ufw_rules_sha256` is the digest that somebody accepted, also when there is no rule
+  %%> - no change of the node's roles or settings failed and was put back. The table would open its ports
+  Note over N: Take the firewall's turn<br/>Undo an attempt that was cut off
+  Note over N: Check the mode, the snapshot, the allows<br/>and the digest
+  alt refused
+    %% path: refused
+    N--xGW: The reason, before anything changed
+    %%> Failure:
+    %%> - `firewall.coexist_required` · `firewall.revision_stale` · `firewall.revision_conflict` · `firewall.input_invalid` · `firewall.protected_port` · `firewall.ufw_rules_changed` · `firewall.busy` · `firewall.unconfirmed`, or a code of the preflight
+  else it can begin
+    Note over N: Mark the attempt on disk<br/>Load the enforced table beside ufw
+    %%> What it does:
+    %%> - the mark holds the policy from before and the new one. While it is there, the node reports the former mode and snapshot, and the retirement as `pending`
+    Note over N: Install the boot unit and check it
+    N->>GW: Ask for a confirmation over a new connection
+    GW-->>N: Confirmed within 20 seconds
+    Note over N: Check the digest and the table again<br/>Switch ufw off
+    N->>GW: Ask for a confirmation over another new connection
+    GW-->>N: Confirmed within 20 seconds
+    alt both confirmed
+      %% path: retired
+      Note over N: Save the enforced policy<br/>Remove the mark last
+      %%> Result:
+      %%> - the write that removes the mark also says `confirmed` under the order. `ufw` stays installed with its rules, switched off
+      N-->>GW: Confirmed
+    else a step fails, or the agent or the node restarts
+      %% path: undone
+      Note over N: Start ufw anew and check that it is active
+      %%> What it does:
+      %%> - the enforced table is loaded first, by the boot unit after a reboot. `ufw` that was never told to stop is only checked, and is left as it is when its status cannot be read
+      alt ufw is active
+        Note over N: Remove the enforced table and the boot unit<br/>Restore the former policy, remove the mark
+        N--xGW: Reverted, with the first reason
+      else ufw does not start, or nobody can read its status
+        %% path: blocked
+        Note over N: Keep the enforced table, SSH and the boot unit
+        N--xGW: Still pending<br/>firewall.ufw_restore_failed
+        %%> Result:
+        %%> - every other change of the node's firewall fails with this code. The next change, repair or start tries again
+      end
+    end
+  end
+  GW->>N: Ask what became of the order<br/>firewall.list
+  N-->>GW: Mode, snapshot and retirement
+  %%> Result:
+  %%> - only an answer without `busy` and `pending` settles anything. It stays the same over restarts, until another order retires `ufw`

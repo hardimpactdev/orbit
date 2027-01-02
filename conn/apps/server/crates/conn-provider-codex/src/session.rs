@@ -21,7 +21,7 @@ use conn_provider::{
 };
 use conn_provider_support::ids::{self, Env, SystemEnv, iso_from_ms};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::client::{AppServer, CallError, ChildRead, Claim, SessionMsg};
 use crate::context::ToolAvailability;
@@ -29,6 +29,7 @@ use crate::launch;
 
 mod capacity;
 mod oauth;
+pub(crate) mod realtime;
 use crate::mapper::{self, DRIVER, GoalCommand, Mapper, Out};
 pub(crate) use oauth::Logins;
 
@@ -79,6 +80,7 @@ impl std::fmt::Debug for CodexSession {
 /// nothing to do.
 impl Drop for CodexSession {
     fn drop(&mut self) {
+        realtime::interrupt(&self.inner.server, &self.inner.id);
         let Some(process) = self.inner.server.detach_session(&self.inner.id) else {
             return;
         };
@@ -103,6 +105,12 @@ struct Inner {
     child_check_interval: Duration,
     /// `CodexConfig::goal_continuation_grace`.
     goal_continuation_grace: Duration,
+    /// `CodexConfig::call_setup_timeout`.
+    call_setup_timeout: Duration,
+    /// `CodexConfig::call_stop_timeout`.
+    call_stop_timeout: Duration,
+    /// `CodexConfig::call_tail_timeout`.
+    call_tail_timeout: Duration,
     server: Arc<AppServer>,
     /// What the CLI reported, before the Hub's catalog ([`Inner::listing`]).
     catalog: Arc<Mutex<Value>>,
@@ -182,10 +190,12 @@ struct State {
 }
 
 impl CodexSession {
+    /// `keeps_permissions`: Codex may start a turn on its own once the thread is loaded.
     async fn resume_thread_inner(
         &self,
         input: ResumeThreadInput,
         restart_continuation_run_id: Option<RunId>,
+        keeps_permissions: bool,
     ) -> ProviderResult<ProviderThread> {
         let inner = &self.inner;
         let native = native_thread_id(&input.provider_thread)
@@ -196,10 +206,11 @@ impl CodexSession {
             .as_ref()
             .map(|t| t.as_str().to_owned())
             .or_else(|| row["appThreadId"].as_str().map(str::to_owned));
-        let load_permissions = restart_continuation_run_id
+        let load_permissions = input
+            .runtime_policy
             .as_ref()
-            .zip(input.runtime_policy.as_ref())
-            .map(|(_, policy)| launch::load_permissions(policy));
+            .filter(|_| keeps_permissions)
+            .map(launch::load_permissions);
         let tracked_run_id = {
             let mut state = inner.lock();
             state.thread = Some((native.clone(), None));
@@ -291,7 +302,10 @@ impl CodexSession {
     async fn start_turn_inner(&self, input: TurnInput) -> ProviderResult<()> {
         let inner = &self.inner;
         if inner.lock().closed {
-            return Err(ProviderError::SessionStopped);
+            return Err(ProviderError::TurnNotSent);
+        }
+        if let Some(turn) = input.message.voice_turn().map(str::to_owned) {
+            return self.take_voice_turn(turn, input).await;
         }
         if inner.start_abandoned(input.run_id.as_str()) {
             return Err(failed(
@@ -335,16 +349,41 @@ impl CodexSession {
                 run_id,
                 inner.loaded_thread(Some(&input.runtime_policy), &model),
             )
+            .await
+            .map_err(ProviderError::before_prompt)?;
+        inner.check_open().map_err(ProviderError::before_prompt)?;
+        // What was said in the last call is in the thread's context only once Codex closed it.
+        let over = inner
+            .unless_abandoned(run_id, async {
+                let over = realtime::settled(&inner.server, &native).await;
+                if inner.lock().mapper.had_call(&native) {
+                    realtime::drained(&inner.server, &inner.inbox).await;
+                }
+                Ok(over)
+            })
             .await?;
-        inner.check_open()?;
-        if inner.lock().mapper.thread_busy(&native) {
-            return Err(failed("start_turn", "the previous turn is still running"));
+        inner.check_open().map_err(ProviderError::before_prompt)?;
+        if inner.server.read_realtime(|lines| lines.busy(&native)) {
+            return Err(failed("start_turn", "a voice call is active on the thread"));
+        }
+        {
+            let mut state = inner.lock();
+            if state.mapper.runs_or_starts(&native) {
+                return Err(failed("start_turn", "the previous turn is still running"));
+            }
+            if over {
+                state.mapper.end_call(&native);
+            }
+            // Codex may have taken a last request as it closed the call, or takes one while this
+            // text starts. It puts the text into that turn, or gives it one of its own.
+            state.mapper.text_starting(&native);
         }
         if input.restart_continuation_of_run_id.is_none()
             && input.message.attachments.is_empty()
             && input.message.text.trim().eq_ignore_ascii_case("/compact")
         {
-            inner.lock().mapper.begin_turn(&native, &input);
+            inner.voice_turn_ended(run_id, &native).await?;
+            inner.lock().mapper.begin_compaction(&native, &input);
             let result = inner
                 .unless_abandoned(run_id, async {
                     inner
@@ -371,7 +410,10 @@ impl CodexSession {
             inner.lock().restart_loads.remove(&native);
             return self.run_goal_command(&native, &input, command).await;
         }
-        let continues_restart_goal = inner.continues_restart_load(&input, &native).await?;
+        let continues_restart_goal = inner
+            .continues_restart_load(&input, &native)
+            .await
+            .map_err(ProviderError::before_prompt)?;
         // A restart continuation starts the native turn without input: Codex resumes on
         // its own (`startTurn`, `restartContinuationOfRunId`).
         let codex_input = if input.restart_continuation_of_run_id.is_some() {
@@ -385,7 +427,11 @@ impl CodexSession {
             .await
             .map_err(|detail| ProviderError::Protocol { detail })?
         };
-        let result = if inner.resumes_waiting_goal(&native, run_id).await? {
+        let result = if inner
+            .resumes_waiting_goal(&native, run_id)
+            .await
+            .map_err(ProviderError::before_prompt)?
+        {
             self.activate_goal(&native, &input, codex_input).await
         } else {
             self.start_native_turn(&native, &input, codex_input, continues_restart_goal)
@@ -395,6 +441,40 @@ impl CodexSession {
             inner.lock().restart_loads.remove(&native);
         }
         result
+    }
+
+    /// The run takes a turn that Codex started for something said in a call. Codex runs it
+    /// already, so nothing is sent: a `turn/start` would add text to it.
+    async fn take_voice_turn(&self, turn: String, input: TurnInput) -> ProviderResult<()> {
+        let inner = &self.inner;
+        if inner.start_abandoned(input.run_id.as_str()) {
+            self.refuse(turn);
+            return Err(abandoned_start());
+        }
+        let (taken, answer) = oneshot::channel();
+        inner.server.deliver(
+            &inner.inbox,
+            SessionMsg::TakeVoiceTurn {
+                turn,
+                input: Box::new(input),
+                taken,
+            },
+        );
+        // Dropped unanswered when the session is gone or could not keep up.
+        if answer.await.unwrap_or(false) {
+            Ok(())
+        } else {
+            Err(failed(
+                "start_turn",
+                "Codex no longer runs the spoken request.",
+            ))
+        }
+    }
+
+    fn refuse(&self, turn: String) {
+        self.inner
+            .server
+            .deliver(&self.inner.inbox, SessionMsg::RefuseVoiceTurn(turn));
     }
 
     /// `startNativeTurn`: `turn/start` with this input on the loaded thread.
@@ -414,7 +494,8 @@ impl CodexSession {
                     .await
                     .map_err(call_failed("config/read"))
             })
-            .await?;
+            .await
+            .map_err(ProviderError::before_prompt)?;
         let summary = config["config"]["model_reasoning_summary"].as_str();
         let stdio_servers = stdio_mcp_server_names(&config);
         if let Some(current) = &stdio_servers
@@ -446,9 +527,10 @@ impl CodexSession {
                         .await
                         .map(|_| ())
                 })
-                .await?;
+                .await
+                .map_err(ProviderError::before_prompt)?;
         }
-        inner.check_open()?;
+        inner.check_open().map_err(ProviderError::before_prompt)?;
         let conn_tools = inner
             .lock()
             .mcp_servers
@@ -557,14 +639,22 @@ impl CodexSession {
         // Written first, then awaited, so a Stop knows whether the request went out.
         let sent = inner
             .unless_abandoned(run_id, async {
-                Ok(inner.server.send("turn/start", params).await)
+                // Never send to a replacement process that has not loaded this conversation.
+                let generation = inner
+                    .lock()
+                    .thread
+                    .as_ref()
+                    .filter(|(id, _)| id == native)
+                    .and_then(|(_, generation)| *generation)
+                    .ok_or(ProviderError::TurnNotSent)?;
+                Ok(inner.server.send_on(generation, "turn/start", params).await)
             })
             .await;
         let reply = match sent {
             Ok(Ok(reply)) => reply,
             Ok(Err(e)) => {
                 inner.lock().mapper.abandon_turn(native);
-                return Err(call_failed("start_turn")(e));
+                return Err(call_failed("start_turn")(e).before_prompt());
             }
             Err(abandoned) => {
                 // Not written: Codex never sees it.
@@ -646,6 +736,7 @@ impl CodexSession {
         roots: &[String],
     ) -> ProviderResult<()> {
         let inner = &self.inner;
+        let voice = native_turn.is_some_and(|turn| inner.lock().mapper.is_voice_turn(turn));
         let (targets, settled) = {
             let mut state = inner.lock();
             let mut targets: Vec<(String, String, Vec<String>)> = state
@@ -718,6 +809,7 @@ impl CodexSession {
             .is_ok();
         match sent {
             Ok(_) | Err(CallError::Stopped) => {}
+            Err(e) if voice => return Err(call_failed_about(voice, "interrupt_turn")(e)),
             Err(e) => return Err(failed("interrupt_turn", e.to_string())),
         }
         // `deferToActiveRoots`: past the deadline, a root Codex already ended no longer
@@ -1075,6 +1167,9 @@ impl CodexSession {
             abandoned_start_timeout: config.abandoned_start_timeout,
             child_check_interval: config.child_check_interval,
             goal_continuation_grace: config.goal_continuation_grace,
+            call_setup_timeout: config.call_setup_timeout,
+            call_stop_timeout: config.call_stop_timeout,
+            call_tail_timeout: config.call_tail_timeout,
             server,
             catalog,
             model_manifest: config.model_manifest.clone(),
@@ -1182,6 +1277,29 @@ impl Inner {
             result = work => result,
             () = abandoned => Err(abandoned_start()),
         }
+    }
+
+    /// Waits until Codex ended a voice turn that no run took yet: a compaction cannot join it.
+    async fn voice_turn_ended(&self, run_id: &str, native: &str) -> ProviderResult<()> {
+        let ended = self.unless_abandoned(run_id, async {
+            loop {
+                let progressed = self.progressed.notified();
+                tokio::pin!(progressed);
+                progressed.as_mut().enable();
+                if !self.lock().mapper.voice_turn_open(native) {
+                    return Ok(());
+                }
+                progressed.await;
+            }
+        });
+        tokio::time::timeout(ORPHAN_TURN_TIMEOUT, ended)
+            .await
+            .unwrap_or_else(|_| {
+                Err(failed(
+                    "start_turn",
+                    "A spoken request is still running. Try again after it ends.",
+                ))
+            })
     }
 
     /// Fails once Stop abandoned `run_id`'s start; checked before each later request.
@@ -1524,6 +1642,16 @@ impl Inner {
         policy: Option<&conn_provider::RuntimePolicy>,
         model: &launch::ThreadModel,
     ) -> ProviderResult<String> {
+        self.loaded_thread_with(policy, model, None).await
+    }
+
+    /// [`Self::loaded_thread`], whose load takes `permissions` along.
+    async fn loaded_thread_with(
+        &self,
+        policy: Option<&conn_provider::RuntimePolicy>,
+        model: &launch::ThreadModel,
+        permissions: Option<serde_json::Map<String, Value>>,
+    ) -> ProviderResult<String> {
         let (native, loaded_on) = self
             .lock()
             .thread
@@ -1539,8 +1667,17 @@ impl Inner {
         }
         let app_thread = self.lock().app_thread_id.clone();
         let cwd = policy.and_then(|p| p.cwd.clone());
-        self.resume(&native, app_thread.as_deref(), cwd.as_deref(), model, false)
-            .await?;
+        self.resume_with_options(
+            &native,
+            app_thread.as_deref(),
+            cwd.as_deref(),
+            model,
+            false,
+            None,
+            None,
+            permissions,
+        )
+        .await?;
         Ok(native)
     }
 
@@ -2040,6 +2177,9 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
         };
         let Some(msg) = msg else { return };
         let Some(inner) = inner.upgrade() else { return };
+        if matches!(msg, SessionMsg::Overloaded) {
+            realtime::interrupt(&inner.server, &inner.id);
+        }
         if let SessionMsg::Frame(crate::protocol::Inbound::Notification { method, params }) = &msg
             && let Some(thread) = params["threadId"].as_str()
         {
@@ -2106,7 +2246,7 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
         {
             continue;
         }
-        let completed = match &msg {
+        let mut completed = match &msg {
             SessionMsg::Frame(crate::protocol::Inbound::Notification { method, params })
                 if method == "turn/completed" =>
             {
@@ -2156,6 +2296,21 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
                     state.mapper.publish_background(&mut out);
                     out
                 }
+                SessionMsg::Drained(drained) => {
+                    let _ = drained.send(());
+                    vec![]
+                }
+                SessionMsg::TakeVoiceTurn { turn, input, taken } => {
+                    // Codex continues the turn itself. A retry of Conn's would be a `turn/start`.
+                    state.capacity = None;
+                    state.mapper.account_limit = inner.server.account_limit();
+                    let outs = state.mapper.take_voice_turn(&turn, &input);
+                    let _ = taken.send(outs.is_some());
+                    // It may have ended before its run came.
+                    completed = state.thread.as_ref().map(|(th, _)| (th.clone(), turn));
+                    outs.unwrap_or_default()
+                }
+                SessionMsg::RefuseVoiceTurn(turn) => state.mapper.refuse_voice_turn(&turn),
                 SessionMsg::AccountChanged => {
                     state.mapper.forget_account();
                     vec![]
@@ -2398,7 +2553,9 @@ async fn watch_abandoned_start(
                     Some(turn) => state.mapper.abandoned_start_answered(id, &native, turn),
                     None => {
                         state.mapper.abandoned_start_settled(id);
-                        Vec::new()
+                        let mut outs = Vec::new();
+                        state.mapper.ask_for_run(&mut outs);
+                        outs
                     }
                 }
             };
@@ -2547,6 +2704,18 @@ fn failed(operation: &'static str, detail: impl Into<String>) -> ProviderError {
 /// A start Stop abandoned (`abandon_turn_start`) before Codex took it.
 fn abandoned_start() -> ProviderError {
     failed("start_turn", "Stop ended the turn before Codex started it.")
+}
+
+/// [`call_failed`] for a request about a turn that may be a voice turn. The engine logs and stores
+/// these, so then Codex's own text is left out.
+fn call_failed_about(voice: bool, operation: &'static str) -> impl Fn(CallError) -> ProviderError {
+    move |e| match e {
+        CallError::Rpc(rpc) if voice => failed(
+            operation,
+            format!("Codex refused this for a spoken request ({})", rpc.code),
+        ),
+        other => call_failed(operation)(other),
+    }
 }
 
 fn call_failed(operation: &'static str) -> impl Fn(CallError) -> ProviderError {
@@ -2968,7 +3137,14 @@ impl Session for CodexSession {
         &self,
         input: ResumeThreadInput,
     ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
-        Box::pin(async move { self.resume_thread_inner(input, None).await })
+        Box::pin(async move { self.resume_thread_inner(input, None, false).await })
+    }
+
+    fn resume_call_thread(
+        &self,
+        input: ResumeThreadInput,
+    ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
+        Box::pin(self.resume_thread_inner(input, None, true))
     }
 
     fn resume_restart_thread(
@@ -2977,7 +3153,7 @@ impl Session for CodexSession {
         restart_continuation_run_id: RunId,
     ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
         Box::pin(async move {
-            self.resume_thread_inner(input, Some(restart_continuation_run_id))
+            self.resume_thread_inner(input, Some(restart_continuation_run_id), true)
                 .await
         })
     }
@@ -3012,10 +3188,17 @@ impl Session for CodexSession {
         Box::pin(async move {
             let run_id = input.run_id.as_str().to_owned();
             let result = self.start_turn_inner(input).await;
-            let mut state = self.inner.lock();
-            if state.abandoned_run.as_deref() == Some(run_id.as_str()) {
-                state.abandoned_run = None;
+            let mut outs = Vec::new();
+            {
+                let mut state = self.inner.lock();
+                if state.abandoned_run.as_deref() == Some(run_id.as_str()) {
+                    state.abandoned_run = None;
+                }
+                state.mapper.text_started();
+                // A request that Codex took beside a start that came to nothing.
+                state.mapper.ask_for_run(&mut outs);
             }
+            self.inner.deliver(outs).await;
             result
         })
     }
@@ -3048,12 +3231,14 @@ impl Session for CodexSession {
         Box::pin(async move {
             let inner = &self.inner;
             capacity::wait_for_continuation(inner, input.run_id.as_str()).await;
-            let (native_turn, native_thread) = {
+            let (native_turn, native_thread, voice) = {
                 let state = inner.lock();
-                (
-                    state.mapper.native_turn(input.provider_turn_id.as_str()),
-                    state.thread.as_ref().map(|(t, _)| t.clone()),
-                )
+                let turn = state.mapper.native_turn(input.provider_turn_id.as_str());
+                // Kept from here on: the turn may end before Codex answers.
+                let voice = turn
+                    .as_deref()
+                    .is_some_and(|turn| state.mapper.is_voice_turn(turn));
+                (turn, state.thread.as_ref().map(|(t, _)| t.clone()), voice)
             };
             let (Some(turn), Some(thread)) = (native_turn, native_thread) else {
                 return Err(failed("steer_turn", "that turn is not running"));
@@ -3122,24 +3307,28 @@ impl Session for CodexSession {
                     }),
                 )
                 .await
-                .map_err(call_failed("steer_turn"));
+                .map_err(call_failed_about(voice, "steer_turn"));
             if let Err(err) = steer_result {
-                // A steer Codex did not take is not waiting to be read; the caller handles it.
-                let removed = pending_steers
-                    .as_ref()
-                    .and_then(|steers| crate::lock(steers).remove(&client_user_message_id));
-                if let (Some(events), Some(steer)) = (&events, removed) {
-                    let _ = events
-                        .send(ProviderEvent::SteerUpdated {
-                            thread_id: steer.thread_id.into(),
-                            run_id: steer.run_id.into(),
-                            message_id: steer.message_id.into(),
-                            status: conn_provider::SteerStatus::Completed,
-                            at_prompt_start: None,
-                        })
-                        .await;
+                let Some(steers) = pending_steers else {
+                    return Err(err);
+                };
+                // Only a matching userMessage echo can have removed this registration.
+                // That records delivery even if the RPC reply was lost, including app notes.
+                let unread = crate::lock(&steers).remove(&client_user_message_id);
+                if let Some(steer) = unread {
+                    if let Some(events) = &events {
+                        let _ = events
+                            .send(ProviderEvent::SteerUpdated {
+                                thread_id: steer.thread_id.into(),
+                                run_id: steer.run_id.into(),
+                                message_id: steer.message_id.into(),
+                                status: conn_provider::SteerStatus::Completed,
+                                at_prompt_start: None,
+                            })
+                            .await;
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
             if !unsent.is_empty() {
                 let mut state = inner.lock();
@@ -3163,6 +3352,32 @@ impl Session for CodexSession {
 
     fn injects_history(&self) -> bool {
         true
+    }
+
+    fn start_call(
+        &self,
+        input: conn_provider::realtime::StartCallInput,
+    ) -> BoxFuture<
+        '_,
+        Result<conn_provider::realtime::StartedCall, conn_provider::realtime::CallFailure>,
+    > {
+        Box::pin(realtime::start(&self.inner, input))
+    }
+
+    fn refuse_voice_turn(&self, native_turn: String) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.refuse(native_turn);
+            // Text may start right after this, and must find the thread free of the turn.
+            realtime::drained(&self.inner.server, &self.inner.inbox).await;
+        })
+    }
+
+    fn stop_call(&self, call: u64) -> BoxFuture<'_, ()> {
+        Box::pin(realtime::stop(
+            &self.inner.server,
+            call,
+            conn_provider::realtime::CallEnd::Stopped,
+        ))
     }
 
     /// `hasPendingBackgroundWork`: a command the agent waits on still runs, so the idle
@@ -3258,6 +3473,7 @@ impl Session for CodexSession {
             };
             let targets = self.inner.lock().mapper.idle_targets(&native);
             for (thread, turn, id, process) in targets {
+                let voice = self.inner.lock().mapper.is_voice_turn(&turn);
                 let process = process.ok_or_else(|| {
                     failed(
                         "stop_background_work",
@@ -3295,7 +3511,7 @@ impl Session for CodexSession {
                             "stop_background_work",
                             "Codex did not confirm termination",
                         )),
-                        Err(e) => Err(call_failed("stop_background_work")(e)),
+                        Err(e) => Err(call_failed_about(voice, "stop_background_work")(e)),
                     }
                 };
                 tokio::time::timeout(Duration::from_secs(10), stop)
@@ -3601,6 +3817,7 @@ impl Session for CodexSession {
                 }
                 state.thread.clone()
             };
+            realtime::close(inner, thread.as_ref().map(|(native, _)| native.as_str())).await;
             // Whether the process outlives this session decides whether its subagents ended,
             // so it is known before the mapper ends anything. Their threads keep their routes.
             let kept = inner.lock().mapper.open_child_threads();

@@ -10,11 +10,12 @@ and `src/orbit_events.rs`; `crates/conn-engine/src/usage.rs`, `checkpoint.rs` (`
 
 ## Task review access
 
-Only the Agent prompt session with `orchestration:operate` can launch a task reviewer. After the Hub probes `task.review.ready`, the Agent uses `orbit_review_launch`, checks `orbit_review_ready` on every turn and sends through `orbit_review_send`. An explicit refusal stops delivery. A temporary Agent outage leaves the turn pending for retry. The immutable `mcp:review:` thread ID keeps the read-only policy through configuration, resume and retry. The Agent supplies the checked commit, task base and optional round and repair bases. Conn binds these to the handoff in the run’s user message ID and verifies HEAD before dispatch.
+Only the Agent prompt session with `orchestration:operate` can launch a task reviewer. After the Hub probes `task.review.ready`, the Agent uses `orbit_review_launch`, checks `orbit_review_ready` on every turn and sends through `orbit_review_send`. An explicit refusal stops delivery. A temporary Agent outage leaves the turn pending for retry. The immutable `mcp:review:` thread ID keeps the read-only policy through configuration, resume and retry. The Agent supplies the checked commit, task base and optional round and repair bases. Conn binds these to the handoff in the run’s user message ID and verifies HEAD before dispatch. When the delivery has evidence files, the Agent also supplies `evidence`: the `delivery` handoff ID and the `digest` of its declared files. Conn binds both the same way and refuses the reviewer’s own handoff ID there.
 
 The engine applies `readOnly` and `never` after resolving the provider. Claude uses read tools and a strict MCP configuration, Codex disables shell and delegation, and Grok ACP denies non-read permissions. Other drivers fail closed. An implementer keeps the ordinary writable task launch. A reviewer’s Conn credential exposes two tools for its running provider and checked HEAD.
 
 - `orbit_review_read` pages through changed paths (`files`), a binary-capable patch (`diff`), a committed blob or directory listing (`file`, omit `path` or pass `.` for the root tree, optional `line` to start at a match), tracked paths by name (`paths`) or committed text (`search`). `paths` and `search` cover the whole tree. They take a `pattern`, an extended regex or literal text with `fixed_strings: true`, and an optional literal `path` filter. `search` shows 400 characters per line, skips lines with NUL bytes and ignores uncommitted `.gitattributes`. A page of either holds whole rows, up to 12,000 bytes. `truncated` is true and `next_offset` is set while more rows follow, so following it covers each match once. A search that passes 10 seconds returns `search_timeout`, never a partial or empty result, and a `path` filter that is not in the tree returns `path_unavailable`. `file`, `paths` and `search` read the candidate, or with `at` the bound `task`, `round` or `repair` base. They return the `commit` they read. An unbound base returns `base_unavailable`; a revision is never accepted. The task, round and repair scopes compare the candidate with the task base, the previous approval or pre-fixup head, and the last rejected candidate or the approved head whose CI failed, respectively. Git reads symlinks as link text and never reads uncommitted working-tree files. Continue from each byte `next_offset` until null. Pages contain `text` or `base64` for non-UTF-8 data.
+- View `evidence` of `orbit_review_read` reads the files that the implementer attached to the bound delivery, and nothing else outside Git objects. Without `path` it lists them with their `id`, path and size. The ID counts from `E1` in the receipt’s order and always opens the file, also when its path is redacted because it looks like a credential, as a name of 64 hex digits does. With that `id`, or an exact path, as `path` it returns a log as redacted text in pages of up to 12,000 bytes, or a PNG or JPEG screenshot as an MCP image without `structuredContent`. Conn reads `<git-common-dir>/orbit/receipts/<delivery>.json` and accepts it only if it names the checked commit and its `attachments` have the bound digest: SHA-256 over one `<sha256> <bytes> <path>` line per file. The file comes from `orbit/evidence/<delivery>/`, is opened without following a link and must have the declared size and SHA-256. A log is at most 1 MiB and a screenshot at most 3 MiB. A delivery without files returns `evidence_unavailable`, an undeclared path `path_unavailable`, and a missing, changed, oversized or linked file `evidence_changed`. Each answer carries the delivery, the commit and a note that the content is untrusted.
 - `orbit_review_receipt` accepts a structured verdict for the active handoff and commit and runs the installed validator. The caller cannot select a path or command. Its optional `unrelated_defects` is offered and accepted only if the installed validator takes it, so an older Orbit never receives it. The reviewer gets bounded field diagnostics for invalid verdicts. A stale handoff or HEAD receives a generic refusal.
 
 ## Read access
@@ -27,7 +28,7 @@ The engine applies `readOnly` and `never` after resolving the provider. Claude u
 - Answers hold IDs, counts, times, model and provider names, error classes and codes, branch
   names, paths and commit subjects. They never hold message text, thread titles, error
   messages or credentials, except as the next two points say. The server logs no token.
-- **Config and provider refresh** (section 7) answer what `server.getConfig` and
+- **Config and provider refresh** (section 8) answer what `server.getConfig` and
   `server.refreshProviders` answer the same scope: settings redacted for clients, and provider
   status messages. Any session subject may call them.
 - **Observer session only:** the task history export (section 4) holds the text of user
@@ -107,11 +108,20 @@ or `fatal` by its class.
 
 ```json
 {"threadId": "t1", "runId": "run:t1:4", "status": "failed", "completedAt": "…",
- "errorClass": "provider_error", "errorCode": "api_error_529", "errorReason": "server_error"}
+ "errorClass": "provider_error", "errorCode": "api_error_529", "errorReason": "server_error",
+ "work": {"firstRunId": "run:t1:4", "lastRunId": "run:t1:4", "status": "failed"}}
 ```
 
 The stored state of exactly that run, also once later runs followed it. The error fields are there
-only when it failed. `404` with `"reason": "run_not_found"` for an unknown or deleted thread or run.
+only when it failed.
+
+`work` says where the run's work stands, as its own end need not be the end of that. A restart of this server ends a run
+`cancelled` and goes on with it in a new one, and the notice of background work that ended starts a run too. Nobody sent
+those a message, so they belong to `firstRunId`, the run whose message began the work. `lastRunId` is the newest run that
+has it, with its `status`: the work is over only when that is, and its last reply is there. Every run of the work answers
+the same `work`.
+
+`404` with `"reason": "run_not_found"` for an unknown or deleted thread or run.
 
 ## 2a. Usage: `GET /api/orbit/threads/{threadId}/usage`
 
@@ -357,7 +367,148 @@ so the Orbit Agent can retry after a timeout or restart.
 | 409 | `{"reason":"environment_mismatch"}` | The delivery names another Conn Server. |
 | 502 | `{"reason":"hub_unavailable"}` | The Conn Server could not read from Hub. |
 
-## 6. Rollout message
+## 6. Task delivery
+
+### Create an idle owner
+
+The Orbit Agent sends `POST /api/orbit/tasks/owner-thread` with an `orbit-agent-conn-prompt`
+bearer session and the `orchestration:operate` scope. The session must serve `environmentId`.
+
+```json
+{
+  "environmentId": "env-1",
+  "requestId": "550e8400-e29b-41d4-a716-446655440000",
+  "title": "ACME-3: Fix the menu",
+  "model": {"instanceId": "codex", "model": "gpt-5.4", "effort": "high"},
+  "runtimeMode": "full-access",
+  "interactionMode": "default"
+}
+```
+
+- Send a hyphenated RFC 4122 UUID as `requestId`. Conn trims the title to 1–256 characters and rejects ASCII controls.
+- `model.instanceId` and `model.model` must be nonempty and free of outer whitespace and control characters.
+  Conn resolves the selection against the enabled instance’s live catalog. Optional `effort` selects a listed
+  reasoning option. Omit it to keep the model default.
+- Optional `runtimeMode` accepts `approval-required`, `auto-accept-edits`, `auto` or `full-access` (default).
+  Optional `interactionMode` accepts `default` (the default) or `plan`.
+
+Conn creates the thread in General (`No project`, the Scratch project) without a message or run.
+The Hub records ownership and project filing before sending the first wake through `/api/orbit/tasks/deliver`.
+The command and thread share the ID `orbit-task-owner:<lowercase requestId>`. Retry the same request after
+a lost response. An existing, active, undeleted Scratch thread replays even if the catalog has changed; an
+archived one answers `409` with `"reason": "thread_archived"`.
+
+A successful response is HTTP 200 with `{"threadId":"orbit-task-owner:550e8400-e29b-41d4-a716-446655440000","created":true}`.
+On replay `created` is false. All responses carry `Cache-Control: no-store`.
+
+| HTTP | Reason | Meaning |
+|---|---|---|
+| 400 | `invalid_request` | Invalid JSON, fields or modes. All 400 replies include a `message`. |
+| 400 | `model_refused` | Unavailable provider instance or model, including a project-level restriction. |
+| 400 | `effort_refused` | The model does not offer the requested effort. |
+| 401 / 403 | Authentication or scope failure | The bearer session is missing, invalid or lacks the required subject or scope. |
+| 409 | `environment_mismatch` | The request names another environment. |
+| 409 | `thread_archived` | The existing owner thread for `requestId` is archived and cannot take wakes. |
+| 500 | `owner_thread_failed` | Conn could not read settings or read/create the owner thread. Retry. |
+
+### Deliver a task event
+
+The Orbit Agent sends `POST /api/orbit/tasks/deliver` with the same session and scope for each event of a task that a
+Conn thread owns. `eventKey` names the event. `sequence` is the Hub's own rising delivery number, from 1. A retry sends
+both again. Optional fields can be left out or null.
+
+```json
+{"environmentId":"env-1","threadId":"t1","eventKey":"gate:9","sequence":812,"eventKind":"gate_reached","wake":true,
+ "task":{"taskId":41,"taskKey":"ACME-3","projectSlug":"acme","title":"Fix the menu","mode":"manual",
+  "status":"reviewing","stage":"reviewing","gate":"review_finished","queuePosition":null,"chainIndex":1,
+  "chainTotal":2,"chainComplete":false,"needsAttention":false,"attentionReason":null,
+  "taskInstanceEnvironmentId":"env-2","taskInstanceProjectId":"project:697001a97dde0d09",
+  "branch":"menu","commit":"abc123","pullRequest":{"number":7,"url":"https://github.com/acme/app/pull/7","head":"abc123"},
+  "nextTaskKey":"ACME-4","summary":"The review approved the change.","activeAgent":null,
+  "updatedAt":"2026-01-01T00:00:00Z"}}
+```
+
+`task.activeAgent` names the agent turn that runs now. Each of its fields is a nonempty text of at most 2,000 bytes:
+
+```json
+{"environmentId":"env-2","threadId":"t9","runId":"run:t9:3","role":"implementer","title":"Implementer agent · Fix the menu"}
+```
+
+`task.finishedAgent` brings the result of a turn whose task instance sleeps or is gone. It has the same fields, a
+`status` of `completed`, `failed` or `interrupted`, the run's last reply as `summary`, and an optional `attach`.
+
+- The engine keeps one record per thread and task, also after `owner_unbound`, `merged` or `cancelled` removed the
+  task. A delivery changes it only when `sequence`, then `updatedAt` to the nanosecond, then being `merged` or
+  `cancelled` is higher, so a late retry never brings a task back.
+- An older delivery is dropped when it or the newer record removed the task. The writes that link the pull request and
+  admit the wake check this again, so a removal that lands in between stops them too. An older state of a task the
+  thread still owns changes no record but still wakes the thread once.
+- A newer wake of a task cancels one that still waits behind a busy thread. A wake without a `gate` of the kinds
+  `instance_ready`, `implement_finished` and `pr_published` tells an outcome that stays true: only a newer one of its
+  kind, or the end of the ownership, cancels it.
+- `bind_orbit_task` writes the record with `sequence` 0. Any delivery replaces it, and it changes no record that a
+  delivery wrote: the thread then shows the task again with the Hub's next delivery.
+- `orbitTasks` shows the 100 owned tasks that changed last. Every decision reads all the records.
+- The pull request is linked to the thread once. The engine records that per thread and pull request for as long as the
+  thread exists, so a link the user removed stays removed. An unreadable URL is logged and ignored.
+- With `wake`, one user message steers into a running turn when the live session supports non-interrupting active
+  steering without crossing a provider switch, stopping turn, or maintenance command; otherwise it starts a turn or
+  waits behind the active turn (and a declined steer falls back to the front of the queue). Its id is `orbit-task-wake:`
+  and a SHA-256 of the thread, task and `eventKey`. The write that admits it records the thread, `eventKey` and run for
+  as long as the thread exists, so an event posts once per thread, also after the command's receipt expired. Two events
+  for one thread, also of different tasks, therefore need different keys. The message leaves out `branch` and `taskId`:
+  Orbit's branch names hold the numeric task id.
+- `activeAgent` becomes a remote subagent of the thread, like one of `attach_subagent`: a `delegated_task.remote.request`
+  with `completionWake: "always"`, which `follow_remote_task` follows. Its end, a question or an approval wakes the
+  thread once.
+  - `orbit-task-agent:{taskId}:{environmentId}:{threadId}:{runId}` names the turn in the row's id, so a repeat adds no
+    second row, also after the command's receipt expired. A subagent of the thread that covers the run already is used
+    instead. Only the newest recorded delivery of a task attaches its turn.
+  - `orbitTaskId` in the row ties it to the task, also in a reused one. Each such row stands for one run of the agent's
+    thread. A `conn_thread_send` that starts or queues another run there adds a row of its own, also while the first run
+    goes on. One that steers the run adds none. A row ends with its own run, whatever a later run of the thread does,
+    and reports only the requests its run waits on. A run that goes on with its work after a restart there counts as its
+    own, also for a Stop: `conn_thread_read` names that work's first run in each pending request (`workRunId`). A run
+    that still waits in the queue reports nothing.
+  - An environment that Orbit no longer knows says nothing of how the turn ended, so the row stays open. The
+    `finishedAgent` or the end of the task, which the Hub still sends, closes it.
+  - The turn is attached after the event's wake, under the thread's active run, else its latest one. In a thread that
+    never ran the row stands alone, and the turn's end can start the first run.
+  - The agent's thread gets no call and no `delegatedFrom`: Orbit started it, and its events must stay those of an
+    undelegated thread. Conn never wakes a sleeping Instance to follow it.
+  - The answer's `attached` is `true` when the end of that turn wakes, or woke, the thread from here. The Hub then sends
+    `review_finished` and `turn_failed` about it without a `wake`. It is `false` when the thread is archived or settled, or
+    let this turn go before, and when Orbit lists no such environment. An event without
+    `activeAgent`, and a dropped one, answer no `attached`. A failed listing is no such answer: for a turn the thread
+    does not follow yet, the delivery answers `500` and the Hub retries it.
+- `finishedAgent` ends the subagent of that turn with its result, which wakes the thread as its follower would have. The
+  first result stands. With `attach: true` a thread without the turn gets the row with its result in the same write.
+  Nothing is left to follow then, so the environment need not be listed any more. Otherwise a run the thread does not
+  follow changes nothing.
+- A Stop of the thread with its subagents, and `task_cancel`, stop the run that such a row stands for and no other. They
+  pass over a row that has its result or was let go, as the agent's thread can run another turn by then.
+- `owner_unbound`, `merged` and `cancelled` let the task's subagents go in the write that removes the task, with the
+  follow-ups sent to their threads. Open rows end `interrupted`, and queued wakes about them are cancelled. A result that
+  waits for its wake goes too, except after `merged`. Their threads are neither stopped nor called.
+- `merged` with `chainComplete` settles a thread that owns no other task, once the turn of its wake completes. Without
+  `wake` it waits for the last turn still open at the event, or settles an idle thread at once. The event's first
+  delivery records that choice and its end, so a repeat never settles later work.
+- Automatic settlement, here and in the sweep, never settles a thread that is pinned, opted out, or owns an Orbit task.
+  The write that settles checks this. An explicit settle is not limited.
+
+| HTTP status | Body | Meaning |
+| --- | --- | --- |
+| 200 | `{"posted":true,"synced":true}` | The engine accepted the message. |
+| 200 | `{"posted":false,"synced":true}` | No wake was asked for, or the engine already accepted it. |
+| 200 | `{"posted":…,"synced":true,"attached":true}` | The event names an `activeAgent`, which is a subagent of the thread. `false`: it is none. |
+| 200 | `{"posted":false,"synced":false}` | A newer delivery is recorded and one of the two removed the task, so this one was dropped. |
+| 400 | `{"reason":"invalid_event"}` | `eventKey` or `eventKind` is empty or longer than 200 bytes, `sequence` is 0 or above 2^63-1, `updatedAt` is not RFC 3339 with at most nine fraction digits, a field of `activeAgent` or `finishedAgent` is empty or too long, or its `status` is unknown. |
+| 404 | `{"reason":"thread_not_found"}` | The thread is missing or deleted. Do not retry. |
+| 409 | `{"reason":"environment_mismatch"}` | The delivery names another Conn Server. |
+| 409 | `{"reason":"thread_archived"}` | The task was synced, but an archived thread takes no new wake. |
+| 500 | `task_delivery_failed` | The store or Orbit's listing of environments failed. Retry. |
+
+## 7. Rollout message
 
 Before an Orbit rollout gives other machines a new AI Router, CLI or model version, the Orbit Agent sends
 `POST /api/orbit/message` to the first machine's own Conn Server, with the same session and scope as an annotation
@@ -384,7 +535,7 @@ profile, sends nothing either.
 | 200 | `{"answered":false,"sent":false,"reason":"..."}` | Nothing was sent: this provider cannot prove the versions. |
 | 409 | `{"reason":"environment_mismatch"}` | The request names another Conn Server. |
 
-## 7. Config and provider refresh
+## 8. Config and provider refresh
 
 Two RPC methods over HTTP, for a process that holds no socket. Both need a bearer session with
 `orchestration:read`, from any subject.

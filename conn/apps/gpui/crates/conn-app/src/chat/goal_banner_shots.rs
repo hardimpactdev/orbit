@@ -42,6 +42,18 @@ fn scenes() -> Vec<(&'static str, &'static str, &'static str, Value)> {
             json!({"status": "active", "objective": "Make every test in the suite pass", "checks": 3}),
         ),
         (
+            "antigravity-active",
+            "antigravity",
+            "completed",
+            json!({"status": "active", "objective": "Make every test in the suite pass"}),
+        ),
+        (
+            "antigravity-checking",
+            "antigravity",
+            "running",
+            json!({"status": "active", "objective": "Make every test in the suite pass"}),
+        ),
+        (
             "codex-active",
             "codex",
             "completed",
@@ -213,7 +225,7 @@ fn the_goal_tray_tucks_under_the_composer_on_one_line() {
                 ink as f32 > 60.0 * scale,
                 "{theme} {name}: only {ink} columns of text ink in the tray"
             );
-            if matches!(name, "claude-active" | "claude-checking" | "codex-active") {
+            if name.ends_with("-active") || name.ends_with("-checking") {
                 // The 14px glyph sits 12px in from the border, centred on the visible line.
                 let (x0, y0) = (tray_left + 1.0 + 12.0, tray_bottom - 1.0 - 17.0 - 7.0);
                 let pink = (0..28)

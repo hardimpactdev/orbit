@@ -249,7 +249,7 @@ async fn take_approved(op: &Operation, mut target: Target) -> Result<Target, Job
     let Some(approved) = db::provider_approval::load()
         .await
         .map_err(super::db_err)?
-        .clis
+        .mac_clis()
     else {
         return Ok(target);
     };

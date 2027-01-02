@@ -21,13 +21,15 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::Context as _;
 use orbit_ai_forwarder::{
-    CredentialClient, Forwarder, PeerIdentity, SccacheBucket, SccacheCache, SccachePeer,
-    follow_access, node_proof,
+    ANSWER, CredentialClient, Forwarder, Notice, PeerIdentity, SccacheBucket, SccacheCache,
+    SccachePeer, Uplink, follow_access_over, node_proof,
 };
+use orbit_proto::ask;
 use orbit_proto::seal::SealKey;
 use orbit_proxy::identity::{self, Identity, SccacheAccess, SccacheDomain};
 use tokio::{
@@ -40,6 +42,9 @@ use crate::{
     executor::roles::{self, ai_forwarder::Activation},
     proxy_checks::{self, Agent, Checks},
 };
+
+/// The pause after the Hub did not say whether the node forwards models, such as while it restarts.
+const ACTIVATION_RETRY: Duration = Duration::from_secs(2);
 
 fn socket_path(directory: &Path) -> PathBuf {
     directory.with_extension("checks.sock")
@@ -90,7 +95,7 @@ pub(crate) fn services(
 }
 
 pub(crate) async fn run(
-    client: async_nats::Client,
+    uplink: Uplink,
     ctx: Arc<crate::executor::Context>,
     connected: orbit_ai_forwarder::Connection,
     seal: Arc<SealKey>,
@@ -110,7 +115,7 @@ pub(crate) async fn run(
     std::fs::rename(socket, path)?;
     let settings = ctx.roles.clone();
     let checks = Checks {
-        credentials: CredentialClient::new(client.clone(), &ctx.subject_prefix, &ctx.node),
+        credentials: CredentialClient::over(uplink.clone()),
         upstreams: Arc::clone(&ctx.model_access),
         origin: proxy_checks::origin(
             Arc::clone(&ctx.model_access),
@@ -121,9 +126,9 @@ pub(crate) async fn run(
     let open = |sealed: &str| credentials::open_text(&seal, sealed);
     tokio::select! {
         result = checks.serve(listener) => result,
-        result = follow_access(&client, &ctx.subject_prefix, &ctx.node, connected.clone(), &ctx.model_access, &open) => result,
+        result = follow_access_over(&uplink, connected.clone(), &ctx.model_access, &open) => result,
         result = direct.follow(ctx.model_access.ready(), ctx.model_forwarding.subscribe()) => result,
-        result = watch_activation(&client, &ctx, connected.clone()) => result,
+        result = watch_activation(&uplink, &ctx, connected.clone()) => result,
     }
 }
 
@@ -208,7 +213,7 @@ fn sccache_resolver(directory: PathBuf) -> impl Fn(IpAddr) -> orbit_ai_forwarder
 /// Keep reading activation while a single blocking worker converges the latest
 /// request. A disable must take effect even if a previous Instance sync is stuck.
 async fn watch_activation(
-    client: &async_nats::Client,
+    uplink: &Uplink,
     ctx: &Arc<crate::executor::Context>,
     connected: orbit_ai_forwarder::Connection,
 ) -> anyhow::Result<()> {
@@ -228,7 +233,7 @@ async fn watch_activation(
     };
     tokio::select! {
         result = reconcile => result,
-        result = read_activation(client, ctx, connected, &desired) => result,
+        result = read_activation(uplink, ctx, connected, &desired) => result,
     }
 }
 
@@ -245,52 +250,47 @@ fn request_activation(
 
 /// Tracks the extension state on the existing agent connection, including after offline changes.
 async fn read_activation(
-    client: &async_nats::Client,
+    uplink: &Uplink,
     ctx: &crate::executor::Context,
     mut connected: orbit_ai_forwarder::Connection,
     desired: &watch::Sender<Activation>,
 ) -> anyhow::Result<()> {
-    use futures::StreamExt as _;
-    use orbit_ai_forwarder::{activation_changed, activation_subject};
-
-    let mut updates = client
-        .subscribe(activation_changed(&ctx.subject_prefix))
-        .await?;
-    let topic = activation_subject(&ctx.subject_prefix, &ctx.node);
+    let mut heard = None;
     loop {
         connected.wait_for(|(_, online)| *online).await?;
-        let activation: anyhow::Result<_> = if roles::ai_forwarder::has_app_dev(&ctx.roles) {
-            let sync = async {
-                client.flush().await?;
-                client
-                    .request(topic.clone(), Default::default())
-                    .await
-                    .map_or_else(
-                        |error| {
-                            if error.kind() == async_nats::RequestErrorKind::NoResponders {
-                                Ok(Activation::Disabled)
-                            } else {
-                                Err(error.into())
-                            }
-                        },
-                        |_| Ok(Activation::Enabled),
-                    )
-            };
+        // What the Hub announced before the subscription is in the first answer. The notices come the way that the agent goes.
+        let bus = uplink.is_bus();
+        if heard.as_ref().is_none_or(|(over, _)| *over != bus) {
+            let changes = uplink.changes(Notice::ModelAccess, |prefix, _| {
+                orbit_ai_forwarder::activation_changed(prefix)
+            });
+            heard = Some((bus, changes.await?));
+        }
+        let Some((_, updates)) = &mut heard else {
+            continue;
+        };
+        let activation = if roles::ai_forwarder::has_app_dev(&ctx.roles) {
             tokio::select! {
                 biased;
                 update = connected.changed() => { update?; continue; }
-                activation = sync => activation,
+                answer = uplink.ask(ask::MODEL_FORWARDING, "", ANSWER) => match answer {
+                    Ok(_) => Ok(Activation::Enabled),
+                    Err(error) if error.denied() => Ok(Activation::Disabled),
+                    Err(error) => Err(error),
+                },
             }
         } else {
             Ok(Activation::Disabled)
         };
+        let unread = activation.is_err();
         match activation {
             Ok(activation) => request_activation(desired, &ctx.model_forwarding, activation),
             Err(error) => tracing::warn!(%error, "read model forwarding state"),
         }
         tokio::select! {
             update = connected.changed() => update?,
-            update = updates.next() => { update.context("model forwarding notifications ended")?; }
+            update = updates.next() => drop(update.context("model forwarding notifications ended")?),
+            () = tokio::time::sleep(ACTIVATION_RETRY), if unread => {}
         }
     }
 }
@@ -325,6 +325,121 @@ mod tests {
             let woken = futures::poll!(std::pin::pin!(changed.notified())).is_ready();
             assert_eq!(woken, before != ready);
         }
+    }
+
+    /// Over the message bus: whether the node forwards models is read after each notice, after a refusal that says nothing, and
+    /// after a connection whose notices were missed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn model_forwarding_over_the_bus_follows_notices_and_reconnects() {
+        use crate::test_bus::{Line, eventually};
+        use orbit_bus_proto::Refusal;
+        use std::sync::Mutex;
+
+        let mut line = Line::start().await;
+        // What the Hub says: nothing for active.
+        let says = Arc::new(Mutex::new(Some(ask::DENIED)));
+        let said = Arc::clone(&says);
+        let answer = move |_: &[u8]| match *said.lock().unwrap() {
+            None => Ok(Vec::new()),
+            Some(code) => Err(Refusal::new(code, "synthetic")),
+        };
+        line.answer(ask::MODEL_FORWARDING, answer).await;
+        let ctx = crate::executor::tests::ctx();
+        std::fs::create_dir_all(ctx.roles.role_marks()).unwrap();
+        std::fs::write(format!("{}/app-dev", ctx.roles.role_marks()), "").unwrap();
+        ctx.model_forwarding.send_replace(true);
+        let (state, forwards) = (ctx.roles.state.clone(), ctx.model_forwarding.subscribe());
+        let (desired, mut wants) = watch::channel(Activation::Enabled);
+        let (uplink, connected) = (line.uplink(), line.connection());
+        let reader =
+            tokio::spawn(async move { read_activation(&uplink, &ctx, connected, &desired).await });
+        let mut next = async |enabled: bool| {
+            let wanted = wants.wait_for(|now| matches!(now, Activation::Enabled) == enabled);
+            tokio::time::timeout(crate::test_bus::SOON, wanted)
+                .await
+                .unwrap_or_else(|_| panic!("never {enabled}"))
+                .unwrap();
+        };
+        next(false).await;
+        eventually("forwarding stops at once", || !*forwards.borrow()).await;
+
+        *says.lock().unwrap() = None;
+        line.notify(Notice::ModelAccess).await;
+        next(true).await;
+        // A Hub that is not ready says neither, so the node goes on as it is and asks again.
+        *says.lock().unwrap() = Some("hub.not_ready");
+        line.notify(Notice::ModelAccess).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        next(true).await;
+        *says.lock().unwrap() = Some(ask::DENIED);
+        next(false).await;
+
+        line.cut().await;
+        *says.lock().unwrap() = None;
+        line.mend().await;
+        next(true).await;
+        reader.abort();
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    /// The agent moves to the bus while it runs. What the Hub says there counts from then on, also once NATS is gone.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_model_forwarding_follows_the_agent_to_the_bus() {
+        use crate::test_bus::{Line as Bus, NODE, SOON};
+        use futures::StreamExt as _;
+        use orbit_agent::transport::{Line, Way};
+        use orbit_bus_proto::Refusal;
+        use std::sync::Mutex;
+
+        let nats = crate::test_nats::Nats::start().await;
+        let hub = async_nats::connect(&nats.url).await.unwrap();
+        let subject = orbit_ai_forwarder::activation_subject("orbit", NODE);
+        let mut asks = hub.subscribe(subject).await.unwrap();
+        hub.flush().await.unwrap();
+        tokio::spawn(async move {
+            while let Some(ask) = asks.next().await {
+                hub.publish(ask.reply.unwrap(), "".into()).await.unwrap();
+            }
+        });
+        let mut bus = Bus::start().await;
+        let says = Arc::new(Mutex::new(Some(ask::DENIED)));
+        let said = Arc::clone(&says);
+        let answer = move |_: &[u8]| match *said.lock().unwrap() {
+            None => Ok(Vec::new()),
+            Some(code) => Err(Refusal::new(code, "synthetic")),
+        };
+        bus.answer(ask::MODEL_FORWARDING, answer).await;
+        let client = async_nats::connect(&nats.url).await.unwrap();
+        let over = Uplink::over_nats(client, "orbit", NODE);
+        let (_connection, connected) = watch::channel((1, true));
+        let line = Line::new(Way::nats(over, connected));
+
+        let ctx = crate::executor::tests::ctx();
+        std::fs::create_dir_all(ctx.roles.role_marks()).unwrap();
+        std::fs::write(format!("{}/app-dev", ctx.roles.role_marks()), "").unwrap();
+        let state = ctx.roles.state.clone();
+        let (desired, mut wants) = watch::channel(Activation::Disabled);
+        let (uplink, connected) = (line.uplink(), line.connection());
+        let reader =
+            tokio::spawn(async move { read_activation(&uplink, &ctx, connected, &desired).await });
+        let mut next = async |enabled: bool| {
+            let wanted = wants.wait_for(|now| matches!(now, Activation::Enabled) == enabled);
+            let wanted = tokio::time::timeout(SOON, wanted).await;
+            wanted
+                .unwrap_or_else(|_| panic!("never {enabled}"))
+                .unwrap();
+        };
+        next(true).await;
+        line.go(Way::bus(&bus.node, NODE, |_| {}));
+        next(false).await;
+        drop(nats);
+        *says.lock().unwrap() = None;
+        bus.notify(Notice::ModelAccess).await;
+        next(true).await;
+        assert!(!reader.is_finished());
+        reader.abort();
+        std::fs::remove_dir_all(state).unwrap();
     }
 
     #[tokio::test(start_paused = true)]

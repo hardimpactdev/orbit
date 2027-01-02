@@ -162,7 +162,7 @@ pub async fn repository_token(
     access: Access,
 ) -> Result<Token, GitHubError> {
     let credentials = Credentials::stored().await?;
-    let jwt = credentials.jwt()?;
+    let jwt = credentials.jwt().await?;
     let (id, installation) = installation(api, repository, &jwt).await?;
     Ok(mint(api, repository, &jwt, id, wanted(access, &installation)).await?)
 }
@@ -190,7 +190,7 @@ impl TokenCache {
         access: Access,
     ) -> Result<Token, GitHubError> {
         let credentials = Credentials::stored().await?;
-        let jwt = credentials.jwt()?;
+        let jwt = credentials.jwt().await?;
         let (installation_id, installation) = installation(api, repository, &jwt).await?;
         if installation["suspended_at"].is_string() {
             return Err(GitHubError::NotInstalled);
@@ -264,6 +264,14 @@ pub(super) async fn installation(
     if response.status() == 404 {
         return Err(GitHubError::NotInstalled);
     }
+    if !response.successful() {
+        tracing::warn!(
+            status = response.status().as_u16(),
+            owner = %repository.owner,
+            repo = %repository.name,
+            "GitHub installation lookup returned a non-success status"
+        );
+    }
     let installation = ok_json(&response)?;
     let id = installation["id"]
         .as_i64()
@@ -293,8 +301,17 @@ pub(super) async fn mint(
     if response.status() == 422 {
         return Err(GitHubError::NotInstalled.into());
     }
+    if !response.successful() {
+        tracing::warn!(
+            status = response.status().as_u16(),
+            installation = id,
+            owner = %repository.owner,
+            repo = %repository.name,
+            "GitHub installation token mint returned a non-success status"
+        );
+    }
     let (token, expires_at) =
-        checked(&ok_json(&response)?, &wanted, Utc::now()).ok_or(GitHubError::Unavailable)?;
+        checked(&super::token_json(&response)?, &wanted, Utc::now()).ok_or(TokenError::Refused)?;
     orbit_github_api::GitHubApi::resolve_current()
         .await
         .bind_token_installation(&token, id);

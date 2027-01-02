@@ -4,10 +4,13 @@
 pub(crate) mod card;
 pub(crate) mod summary;
 
+use std::collections::HashMap;
+use std::ops::Range;
+
 use crate::runner::Runner;
 use chrono::{DateTime, Utc};
 use laravel::db::{Query, Row as SqlRow};
-use orbit_extension::{NodeFacts, Refusal};
+use orbit_extension::{NodeFacts, Refusal, TaskName};
 use orbit_hub_operations::task::TaskObjective;
 use orbit_proto::instance::{INSTANCE_AGENT_UPGRADE_REQUIRED, INSTANCE_VM_LIMIT_REACHED};
 
@@ -54,7 +57,7 @@ pub(crate) fn parse_time(s: &str) -> Result<DateTime<Utc>> {
         .map_err(|e| laravel::Error::msg(format!("stored timestamp {s:?}: {e}")).into())
 }
 
-fn opt_time(r: &SqlRow, i: usize) -> Result<Option<DateTime<Utc>>> {
+pub(crate) fn opt_time(r: &SqlRow, i: usize) -> Result<Option<DateTime<Utc>>> {
     r.try_get::<Option<String>>(i)?
         .map(|s| parse_time(&s))
         .transpose()
@@ -85,8 +88,9 @@ pub(crate) struct Row {
     pub issue: Option<i64>,
     /// The task's own macOS runner; none inherits its Project's.
     pub runner: Option<crate::runner::Runner>,
-    /// Execution mode (`automated` when stored as NULL or `automated`, else `interactive`).
     pub mode: TaskMode,
+    /// The Conn thread that steers the task, if one is bound.
+    pub owner: Option<crate::owner::Owner>,
     /// Boxed so a task row stays small.
     pub attention: Option<Box<Attention>>,
     /// When the task first entered `todo`. The queue order uses it.
@@ -107,6 +111,63 @@ pub(crate) struct Row {
     pub archived_at: Option<DateTime<Utc>>,
     /// Post-merge deployment verification (`crate::merged`), boxed so a task row stays small.
     pub deploy: Box<Deploy>,
+}
+
+/// Only historical subtasks lack a Project number.
+pub(crate) fn task_key(code: &str, number: Option<i64>) -> String {
+    number.map_or_else(|| code.to_owned(), |number| format!("{code}-{number}"))
+}
+
+/// What the numbered tasks among `ids` are called, in one query.
+pub(crate) async fn names(ids: &[i64]) -> Result<HashMap<i64, TaskName>> {
+    sql(
+        "SELECT t.id, p.code, t.number, t.title, t.created_at FROM tasks t JOIN projects p ON p.id = t.project_id
+         WHERE t.id IN (SELECT value FROM json_each(?1)) AND t.number IS NOT NULL",
+    )?
+    .bind(id_list(ids))
+    .select()
+    .await?
+    .iter()
+    .map(|row| {
+        let name = TaskName {
+            identifier: task_key(&row.try_get::<String>(1)?, row.try_get(2)?),
+            title: row.try_get(3)?,
+            created_at: parse_time(&row.try_get::<String>(4)?)?,
+        };
+        Ok((row.try_get(0)?, name))
+    })
+    .collect()
+}
+
+impl Row {
+    pub(crate) async fn project(&self) -> Result<Project> {
+        Ok(project(self.project_id)
+            .await?
+            .ok_or_else(|| laravel::Error::msg("the task's Project is gone"))?)
+    }
+
+    pub(crate) async fn key(&self) -> Result<String> {
+        Ok(task_key(&self.project().await?.code, self.number))
+    }
+
+    /// The attention that holds the task's work: any but one that is only about its owner
+    /// ([`AttentionReason::owner_unreachable`]). Whatever decides if work goes on asks this, never `attention` itself.
+    pub(crate) fn hold(&self) -> Option<&Attention> {
+        self.attention
+            .as_deref()
+            .filter(|attention| !attention.reason.owner_unreachable())
+    }
+
+    pub(crate) fn node_offline(&self) -> bool {
+        self.attention
+            .as_ref()
+            .is_some_and(|a| a.reason == AttentionReason::NodeOffline)
+    }
+
+    /// Whether the task's attention is only about its owner, whom no event reaches.
+    pub(crate) fn owner_unreachable(&self) -> bool {
+        self.attention.is_some() && self.hold().is_none()
+    }
 }
 
 /// When and for which published commit the merge queue last refused the task's pull request, and what only a person can
@@ -141,7 +202,24 @@ pub(crate) struct Deploy {
     pub outcome: Option<String>,
 }
 
+pub(crate) const DONE_TIME: &str = "%F %T%.9f";
+
 fn row(r: &SqlRow) -> Result<Row> {
+    row_with_key(r).map(|(_, row)| row)
+}
+
+/// The generated key is the only interpretation of `ended_at`. Empty means missing or invalid.
+fn row_with_key(r: &SqlRow) -> Result<(String, Row)> {
+    let key: String = r.try_get("done_key")?;
+    let ended_at = if key.is_empty() {
+        None
+    } else {
+        Some(
+            chrono::NaiveDateTime::parse_from_str(&key, DONE_TIME)
+                .map_err(|e| laravel::Error::msg(format!("invalid task end key: {e}")))?
+                .and_utc(),
+        )
+    };
     let attention = match r.try_get::<Option<String>>(9)? {
         Some(reason) => Some(Box::new(Attention {
             reason: AttentionReason::stored(&reason),
@@ -150,13 +228,11 @@ fn row(r: &SqlRow) -> Result<Row> {
         })),
         None => None,
     };
-    let mode = match r.try_get::<Option<String>>(19)? {
-        Some(text) => text
-            .parse::<TaskMode>()
-            .map_err(|error| laravel::Error::msg(format!("stored task mode {text:?}: {error}")))?,
-        None => TaskMode::Automated,
-    };
-    Ok(Row {
+    let mode: String = r.try_get(19)?;
+    let mode = mode
+        .parse::<TaskMode>()
+        .map_err(|error| laravel::Error::msg(format!("stored task mode {mode:?}: {error}")))?;
+    let task = Row {
         id: r.try_get(0)?,
         project_id: r.try_get(1)?,
         number: r.try_get(29)?,
@@ -180,11 +256,12 @@ fn row(r: &SqlRow) -> Result<Row> {
         issue: r.try_get(8)?,
         runner: crate::runner::Runner::from_columns(r.try_get(36)?, r.try_get(17)?, r.try_get(18)?),
         mode,
+        owner: crate::owner::Owner::from_columns(r.try_get(37)?, r.try_get(38)?),
         attention,
         ready_at: opt_time(r, 12)?,
         todo_since: opt_time(r, 30)?,
         started_at: opt_time(r, 13)?,
-        ended_at: opt_time(r, 14)?,
+        ended_at,
         created_at: parse_time(&r.try_get::<String>(15)?)?,
         updated_at: parse_time(&r.try_get::<String>(16)?)?,
         merged_at: opt_time(r, 20)?,
@@ -209,7 +286,8 @@ fn row(r: &SqlRow) -> Result<Row> {
             release_id: r.try_get(26)?,
             outcome: r.try_get(27)?,
         }),
-    })
+    };
+    Ok((key, task))
 }
 
 /// Keep both list projections in the column order [`row`] reads.
@@ -221,9 +299,9 @@ macro_rules! select {
         sql(concat!(
             "SELECT id, project_id, parent_id, position, title, ", $brief, ", status, ", $deliverables, ", issue, \
              attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, \
-             COALESCE((SELECT name FROM node_names WHERE id = runner_node), runner_node), runner_template, mode, merged_at, admission_refusal, archived_at, \
+             COALESCE((SELECT name FROM node_names WHERE id = runner_node), runner_node), runner_template, task_mode, merged_at, admission_refusal, archived_at, \
              merge_commit_sha, deployed_at, deploy_commit, deploy_release_id, deploy_outcome, ", $objectives, ", number, todo_since, \
-             admission_refused_at, admission_refused_head, merge_hold, merge_hold_at, merge_hold_head, runner_node FROM tasks ",
+             admission_refused_at, admission_refused_head, merge_hold, merge_hold_at, merge_hold_head, runner_node, owner_environment_id, owner_thread_id, done_key FROM tasks ",
             $tail
         ))
     };
@@ -276,6 +354,8 @@ pub(crate) struct Filter {
     pub lane: Option<String>,
     pub needs_attention: Option<bool>,
     pub mode: Option<TaskMode>,
+    /// Only tasks that ended in this half-open span, the last one first. [`Self::status`] is one that ends a task then.
+    pub ended: Option<Range<DateTime<Utc>>>,
 }
 
 // Keep the SQL mapping shared by page selection and counts. Reserved and settling are
@@ -294,7 +374,7 @@ macro_rules! board_filter {
         "WHERE parent_id IS NULL
            AND (?1 IS NULL OR project_id = ?1)
            AND (?2 IS NULL OR (attention_reason IS NOT NULL) = ?2)
-           AND (?3 IS NULL OR COALESCE(mode, 'automated') = ?3) "
+           AND (?3 IS NULL OR task_mode = ?3) "
     };
 }
 
@@ -334,6 +414,83 @@ pub(crate) async fn list(filter: &Filter, before: Option<i64>, limit: usize) -> 
         .await?
         .iter()
         .map(row)
+        .collect()
+}
+
+/// The Done lane combines all terminal statuses, ordered by the UTC instant and then ID.
+/// The indexed key is empty for a missing end, including when a page ends on such a row.
+pub(crate) async fn list_done(
+    filter: &Filter,
+    after: Option<&(String, i64)>,
+    limit: usize,
+) -> Result<Vec<(String, Row)>> {
+    macro_rules! page {
+        ($seek:literal) => {
+            select!(
+                concat!(
+                    "INDEXED BY tasks_done ",
+                    board_filter!(),
+                    "AND ",
+                    task_lane!(),
+                    " = 'done' ",
+                    $seek,
+                    " ORDER BY done_key DESC, id DESC LIMIT ?4"
+                ),
+                "CASE WHEN ?5 THEN '' ELSE brief END",
+                "CASE WHEN ?5 THEN NULL ELSE deliverables END",
+                "CASE WHEN ?5 THEN NULL ELSE objectives END"
+            )
+        };
+    }
+    let query = match after {
+        None => page!("")?,
+        Some(_) => page!("AND (done_key, id) < (?6, ?7)")?,
+    };
+    let mut query = filter
+        .board(query)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(filter.summary);
+    if let Some((at, id)) = after {
+        query = query.bind(at.clone()).bind(*id);
+    }
+    query.select().await?.iter().map(row_with_key).collect()
+}
+
+/// The tasks that `filter` finds in `ended`, the last end first, after the place `after`. Ends that are the same are ordered by ID,
+/// so no page misses or repeats a task. Each comes with its end exactly as it is stored, which a place has to
+/// name: the same time can be written in more than one way. `tasks_ended` leads right to the first one, and only `limit` rows are read when no
+/// other filter leaves some out.
+pub(crate) async fn list_ended(
+    filter: &Filter,
+    ended: &Range<DateTime<Utc>>,
+    after: Option<&(String, i64)>,
+    limit: usize,
+) -> Result<Vec<(String, Row)>> {
+    // The end of the span is no end of a task in it, and no task has an ID below 1.
+    let (at, id) = after.cloned().unwrap_or_else(|| (ts(ended.end), 0));
+    let query = select!(
+        concat!(
+            "INDEXED BY tasks_ended ",
+            board_filter!(),
+            "AND status = ?4 AND ended_at >= ?5 AND ended_at <= ?6 AND (ended_at < ?6 OR id < ?7)
+             ORDER BY ended_at DESC, id DESC LIMIT ?8"
+        ),
+        "CASE WHEN ?9 THEN '' ELSE brief END",
+        "CASE WHEN ?9 THEN NULL ELSE deliverables END",
+        "CASE WHEN ?9 THEN NULL ELSE objectives END"
+    )?;
+    filter
+        .board(query)
+        .bind(filter.status.clone())
+        .bind(ts(ended.start))
+        .bind(at)
+        .bind(id)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(filter.summary)
+        .select()
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get(14)?, row(r)?)))
         .collect()
 }
 
@@ -380,13 +537,15 @@ pub(crate) struct New<'a> {
     pub issue: Option<i64>,
     pub runner: Option<&'a crate::runner::Runner>,
     pub mode: Option<TaskMode>,
+    pub owner: Option<&'a crate::owner::Owner>,
     pub ready_at: Option<DateTime<Utc>>,
 }
 
+/// `tasks.mode` for `mode`, in the words every Hub that shares the database reads. `tasks.task_mode` is read from it.
 fn stored_mode(mode: TaskMode) -> Option<&'static str> {
     match mode {
-        TaskMode::Automated => None,
-        TaskMode::Interactive => Some(TaskMode::Interactive.as_str()),
+        TaskMode::Autopilot => None,
+        TaskMode::Manual => Some("interactive"),
     }
 }
 
@@ -415,9 +574,9 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     let id = sql(
         "INSERT INTO tasks (project_id, title, brief, status, issue, ready_at, todo_since,
              created_at, updated_at, runner_node, runner_template, mode, objectives, number,
-             blocked_wait_ms, blocked_wait_at)
+             blocked_wait_ms, blocked_wait_at, owner_environment_id, owner_thread_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12,
-             CASE WHEN ?6 IS NOT NULL THEN 0 END, ?6) RETURNING id",
+             CASE WHEN ?6 IS NOT NULL THEN 0 END, ?6, ?13, ?14) RETURNING id",
     )?
     .bind(new.project_id)
     .bind(new.title)
@@ -431,6 +590,8 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     .bind(new.mode.and_then(stored_mode))
     .bind(objectives_text(new.objectives))
     .bind(number)
+    .bind(new.owner.map(|owner| owner.environment_id.as_str()))
+    .bind(new.owner.map(|owner| owner.thread_id.as_str()))
     .insert_returning_id()
     .await?;
     let id = id.ok_or_else(|| laravel::Error::msg("the task insert returned no id"))?;
@@ -450,7 +611,8 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
 pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     sql(
         "UPDATE tasks SET title = ?2, brief = ?3, status = ?4, ready_at = ?5, updated_at = ?6,
-            runner_node = ?7, runner_template = ?8, mode = ?9, objectives = ?10, todo_since = ?11
+            runner_node = ?7, runner_template = ?8, mode = ?9, objectives = ?10, todo_since = ?11,
+            owner_environment_id = ?12, owner_thread_id = ?13
          WHERE id = ?1",
     )?
     .bind(r.id)
@@ -464,6 +626,8 @@ pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     .bind(stored_mode(r.mode))
     .bind(objectives_text(r.objectives.as_deref()))
     .bind(r.todo_since.map(ts))
+    .bind(r.owner.as_ref().map(|owner| owner.environment_id.as_str()))
+    .bind(r.owner.as_ref().map(|owner| owner.thread_id.as_str()))
     .update()
     .await?;
     Ok(())
@@ -478,20 +642,47 @@ pub(crate) async fn track_blocked_wait(task: i64) -> Result<()> {
     Ok(())
 }
 
+/// SQL predicate matching an unresolved row of `task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id`
+/// for a dependent task aliased as `$task`.
+///
+/// A cross-Project blocker resolves once it is `completed`. A same-Project blocker that published a pull request and
+/// completed without a merge (`auto_merge: off`) stays unresolved until GitHub records its merge, because the
+/// dependant's starting commit must contain the blocker's merge commit.
+macro_rules! unresolved_blocker {
+    ($task:literal) => {
+        concat!(
+            "(d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed' \
+             OR (x.project_id = ",
+            $task,
+            ".project_id AND x.merge_commit_sha IS NULL AND x.merged_at IS NULL \
+                AND EXISTS (SELECT 1 FROM task_publications p WHERE p.task_id = x.id)))"
+        )
+    };
+}
+pub(crate) use unresolved_blocker;
+
 /// Adds the time since the last count in which `todo` task `task` had an unresolved blocker to its blocked wait, up to
 /// `now`. Call it in the transaction that changes the task's blockers, before the change, and in the one that starts it.
 ///
-/// Every blocker counts from the last count until it completed (`ended_at`), or until `now` while it has not, so the
-/// longest one is the union of them all. A deleted blocker never completes. The wait becomes untracked when the clock
+/// Every blocker counts from the last count until it resolved (`ended_at`, or `merged_at` when a same-Project
+/// `auto_merge: off` blocker completed on publication and merged later), or until `now` while it has not, so the
+/// longest one is the union of them all. A deleted blocker never resolves. The wait becomes untracked when the clock
 /// went back or a completed blocker has no end, and an untracked wait stays so.
 pub(crate) async fn count_blocked_wait(task: i64, now: DateTime<Utc>) -> Result<()> {
     sql("WITH span AS (
-            SELECT CAST(round(unixepoch(blocked_wait_at, 'subsec') * 1000) AS INTEGER) AS since,
+            SELECT project_id,
+                   CAST(round(unixepoch(blocked_wait_at, 'subsec') * 1000) AS INTEGER) AS since,
                    CAST(round(unixepoch(?2, 'subsec') * 1000) AS INTEGER) AS now
             FROM tasks WHERE id = ?1
          ), blockers AS (
             SELECT CASE WHEN d.blocker_deleted_at IS NULL AND b.status = 'completed'
-                        THEN min(CAST(round(unixepoch(b.ended_at, 'subsec') * 1000) AS INTEGER), span.now)
+                             AND NOT (b.project_id = span.project_id AND b.merge_commit_sha IS NULL
+                                      AND b.merged_at IS NULL
+                                      AND EXISTS (SELECT 1 FROM task_publications p WHERE p.task_id = b.id))
+                        THEN min(CAST(round(unixepoch(
+                            CASE WHEN b.project_id = span.project_id AND b.merged_at IS NOT NULL
+                                      AND b.ended_at IS NOT NULL AND b.merged_at > b.ended_at
+                                 THEN b.merged_at ELSE b.ended_at END, 'subsec') * 1000) AS INTEGER), span.now)
                         ELSE span.now END AS until
             FROM span JOIN task_dependencies d ON d.task_id = ?1 LEFT JOIN tasks b ON b.id = d.blocker_id
          )
@@ -750,7 +941,7 @@ pub(crate) struct TaskInstance {
     pub slot_held: bool,
 }
 
-/// Why a requested start waits, and since when.
+/// Why a requested start or wake waits, and since when.
 #[derive(Debug, Clone)]
 pub(crate) struct Waiting {
     pub code: String,
@@ -778,16 +969,21 @@ pub(crate) async fn start_record(task: i64) -> Result<Option<TaskInstance>> {
     .transpose()
 }
 
-fn start_row(r: &SqlRow) -> Result<TaskInstance> {
-    let code: Option<String> = r.try_get(2)?;
-    let waiting = match (code, opt_time(r, 4)?) {
+/// The wait whose code, message and time are the columns from `at` on.
+fn waiting(r: &SqlRow, at: usize) -> Result<Option<Waiting>> {
+    let code: Option<String> = r.try_get(at)?;
+    Ok(match (code, opt_time(r, at + 2)?) {
         (Some(code), Some(since)) => Some(Waiting {
             code,
-            message: r.try_get::<Option<String>>(3)?.unwrap_or_default(),
+            message: r.try_get::<Option<String>>(at + 1)?.unwrap_or_default(),
             since,
         }),
         _ => None,
-    };
+    })
+}
+
+fn start_row(r: &SqlRow) -> Result<TaskInstance> {
+    let waiting = waiting(r, 2)?;
     Ok(TaskInstance {
         reserved: r.try_get::<i64>(9)? != 0,
         name: r.try_get(0)?,
@@ -954,13 +1150,125 @@ pub(crate) async fn wake_requested(task: i64) -> Result<bool> {
     )
 }
 
-/// The wake ended: its waiting steps resume or are flagged.
-pub(crate) async fn clear_wake(task: i64) -> Result<()> {
+/// A task's place among its node's requested wakes: published pull requests come ahead of unpublished tasks, then
+/// oldest request first.
+pub(crate) struct WakePlace {
+    pub published: bool,
+    pub requested_at: String,
+}
+
+/// The task's priority and request time among its node's wakes; `None` without a request.
+pub(crate) async fn wake_place(task: i64) -> Result<Option<WakePlace>> {
+    sql(
+        "SELECT EXISTS (SELECT 1 FROM task_publications p WHERE p.task_id = b.task_id), b.wake_requested_at
+         FROM task_instances b
+         WHERE b.task_id = ?1 AND b.wake_requested_at IS NOT NULL",
+    )?
+    .bind(task)
+    .select_one()
+    .await?
+    .map(|r| {
+        Ok(WakePlace {
+            published: r.try_get(0)?,
+            requested_at: r.try_get(1)?,
+        })
+    })
+    .transpose()
+}
+
+/// The wake ended: its waiting steps resume or are flagged. Call it in a transaction. Answers whether the wake still
+/// waited for slots, so the caller tells whoever its reservation held back.
+pub(crate) async fn clear_wake(task: i64) -> Result<bool> {
+    let waited = clear_wake_waiting(task).await?;
     sql("UPDATE task_instances SET wake_requested_at = NULL WHERE task_id = ?1")?
         .bind(task)
         .statement()
         .await?;
-    Ok(())
+    Ok(waited)
+}
+
+/// Records, in the caller's transaction, why the requested wake waits, keeping the time it first began waiting.
+/// A task without a requested wake records nothing. Answers whether the wait or its message changed.
+pub(crate) async fn defer_wake(
+    task: i64,
+    code: &str,
+    message: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    Ok(sql(
+        "UPDATE task_instances SET wake_waiting_code = ?2, wake_waiting_message = ?3,
+            wake_waiting_since = COALESCE(wake_waiting_since, ?4)
+         WHERE task_id = ?1 AND wake_requested_at IS NOT NULL
+           AND (wake_waiting_code IS NOT ?2 OR wake_waiting_message IS NOT ?3)",
+    )?
+    .bind(task)
+    .bind(code)
+    .bind(message)
+    .bind(ts(now))
+    .update()
+    .await?
+        > 0)
+}
+
+/// Clears any wake wait. Answers whether it changed.
+pub(crate) async fn clear_wake_waiting(task: i64) -> Result<bool> {
+    Ok(sql(
+        "UPDATE task_instances SET wake_waiting_code = NULL, wake_waiting_message = NULL,
+            wake_waiting_since = NULL
+         WHERE task_id = ?1 AND wake_waiting_code IS NOT NULL",
+    )?
+    .bind(task)
+    .update()
+    .await?
+        > 0)
+}
+
+/// The persisted reason `task`'s requested wake waits, if any.
+pub(crate) async fn wake_waiting_code(task: i64) -> Result<Option<String>> {
+    Ok(
+        sql("SELECT wake_waiting_code FROM task_instances WHERE task_id = ?1")?
+            .bind(task)
+            .scalar::<Option<String>>()
+            .await?
+            .flatten(),
+    )
+}
+
+/// A requested wake of a Linux task instance.
+pub(crate) struct LinuxWake {
+    pub task: i64,
+    pub instance: i64,
+    pub requested_at: String,
+    /// It was refused its slots and waits for them.
+    pub waiting_for_slots: bool,
+    /// Whether the task already has a published pull request (prioritized ahead of unpublished wakes).
+    pub published: bool,
+}
+
+/// The requested Linux wakes, published pull requests first, then in request order.
+pub(crate) async fn linux_wakes() -> Result<Vec<LinuxWake>> {
+    sql(
+        "SELECT b.task_id, b.instance_id, b.wake_requested_at, b.wake_waiting_code IS ?1,
+                EXISTS (SELECT 1 FROM task_publications p WHERE p.task_id = b.task_id)
+         FROM task_instances b
+         WHERE b.wake_requested_at IS NOT NULL AND b.host IS NULL AND b.instance_id IS NOT NULL
+         ORDER BY EXISTS (SELECT 1 FROM task_publications p WHERE p.task_id = b.task_id) DESC,
+                  b.wake_requested_at, b.task_id",
+    )?
+    .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        Ok(LinuxWake {
+            task: r.try_get(0)?,
+            instance: r.try_get(1)?,
+            requested_at: r.try_get(2)?,
+            waiting_for_slots: r.try_get(3)?,
+            published: r.try_get(4)?,
+        })
+    })
+    .collect()
 }
 
 /// The `tasks.wake` Operation last started for the task, while it may still run. Its status decides whether it runs.
@@ -974,14 +1282,16 @@ pub(crate) async fn wake_operation(task: i64) -> Result<Option<String>> {
     )
 }
 
-/// Records the task's running `tasks.wake` Operation; `None` once it ended.
-pub(crate) async fn set_wake_operation(task: i64, operation: Option<&str>) -> Result<()> {
+/// Records the task's running `tasks.wake` Operation; `None` once it ended. An admitted wake no longer waits:
+/// call it in the transaction that admits it. Answers whether the wake was waiting.
+pub(crate) async fn set_wake_operation(task: i64, operation: Option<&str>) -> Result<bool> {
+    let waited = operation.is_some() && clear_wake_waiting(task).await?;
     sql("UPDATE task_instances SET wake_operation_id = ?2 WHERE task_id = ?1")?
         .bind(task)
         .bind(operation)
         .statement()
         .await?;
-    Ok(())
+    Ok(waited)
 }
 
 /// What an explicit wake request recorded under `request`: its task, the task instance it named and the Operation it
@@ -1109,10 +1419,13 @@ fn safety_wake_end(end: &str) -> Result<SafetyWake> {
     }
 }
 
-/// Waiting wakes in request order. Mac VMs belong to the shared VM drain.
+/// Waiting wakes with published pull requests prioritized ahead of unpublished tasks, then oldest request first.
+/// Mac VMs belong to the shared VM drain.
 pub(crate) async fn requested_wakes() -> Result<Vec<(i64, bool)>> {
-    sql("SELECT task_id, host IS NOT NULL FROM task_instances
-         WHERE wake_requested_at IS NOT NULL ORDER BY wake_requested_at, task_id")?
+    sql("SELECT b.task_id, b.host IS NOT NULL FROM task_instances b
+         WHERE b.wake_requested_at IS NOT NULL
+         ORDER BY EXISTS (SELECT 1 FROM task_publications p WHERE p.task_id = b.task_id) DESC,
+                  b.wake_requested_at, b.task_id")?
     .select()
     .await?
     .iter()
@@ -1277,19 +1590,25 @@ pub(crate) async fn end_request(task: i64) -> Result<bool> {
 /// their dedicated queues drain them in FIFO order ([`crate::queue`]). A start that waits for its blockers, or has a
 /// blocker that has not completed, is excluded too: its blockers' end releases it ([`crate::dependencies`]).
 pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
-    sql("SELECT b.task_id FROM task_starts b JOIN tasks t ON t.id = b.task_id
+    sql(concat!(
+        "SELECT b.task_id FROM task_starts b JOIN tasks t ON t.id = b.task_id
          WHERE b.start_requested_at IS NOT NULL AND t.status = 'todo' AND (?1 IS NULL OR t.project_id = ?1)
             AND (
-                (b.host IS NULL AND (b.waiting_code IS NULL OR b.waiting_code NOT IN (?2, ?3, ?4)))
+                (b.host IS NULL AND (b.waiting_code IS NULL OR b.waiting_code NOT IN (?2, ?3, ?4, ?5, ?6)))
                 OR b.slot_taken_at IS NOT NULL
             )
             AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
-                WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))
-         ORDER BY t.ready_at, b.task_id")?
+                WHERE d.task_id = t.id AND ",
+        unresolved_blocker!("t"),
+        ")
+         ORDER BY t.ready_at, b.task_id"
+    ))?
     .bind(project)
     .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
     .bind(crate::dependencies::BLOCKED)
     .bind(INSTANCE_VM_LIMIT_REACHED)
+    .bind(crate::orchestrator::UNCONFIGURED)
+    .bind(crate::orchestrator::UNAVAILABLE)
     .select()
     .await?
     .iter()
@@ -1313,17 +1632,22 @@ pub(crate) async fn requested_backlog() -> Result<Vec<i64>> {
 }
 
 /// The top-level `todo` tasks whose start is not queued, oldest ready first (`ready_at`, then id): no requested start
-/// and no Instance. A flagged task waits for its operator's `task:start`, and a task with a blocker that has not
-/// completed waits for it ([`crate::dependencies::recover`] holds it).
+/// and no Instance. A flagged task waits for its operator's `task:start`, unless the flag is only about its owner
+/// ([`Row::hold`]), and a task with a blocker that has not completed waits for it ([`crate::dependencies::recover`] holds
+/// it).
 pub(crate) async fn unqueued_todo() -> Result<Vec<i64>> {
-    sql(
+    sql(concat!(
         "SELECT t.id FROM tasks t LEFT JOIN task_starts b ON b.task_id = t.id
-         WHERE t.parent_id IS NULL AND t.status = 'todo' AND t.attention_reason IS NULL
+         WHERE t.parent_id IS NULL AND t.status = 'todo'
+            AND (t.attention_reason IS NULL OR t.attention_reason IN
+                ('owner_thread_missing', 'owner_thread_archived', 'owner_environment_missing'))
             AND b.instance_id IS NULL AND b.start_requested_at IS NULL
             AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
-                WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))
-         ORDER BY t.ready_at, t.id",
-    )?
+                WHERE d.task_id = t.id AND ",
+        unresolved_blocker!("t"),
+        ")
+         ORDER BY t.ready_at, t.id"
+    ))?
     .select()
     .await?
     .iter()
@@ -1406,13 +1730,41 @@ pub(crate) async fn provisioned(task: i64, instance: i64, now: DateTime<Utc>) ->
     Ok(())
 }
 
-/// Ends a task with `status`, clearing its attention, which closes its open `task_attention_events` row.
+/// Whether ending a task deletes its `task_instances` row or keeps it while async Instance removal runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstanceRow {
+    Remove,
+    Keep,
+}
+
+/// Ends a task with `status`, clearing its attention, which closes its open `task_attention_events` row. Returns whether the
+/// task was open until now: a repeated end counts nothing.
+#[cfg(test)]
 pub(crate) async fn end(
     task: i64,
     status: crate::model::TaskStatus,
     now: DateTime<Utc>,
-) -> Result<()> {
+) -> Result<bool> {
+    end_keeping_instance(task, status, now, InstanceRow::Remove).await
+}
+
+/// [`end`], optionally keeping the `task_instances` binding (name, instance ID, host and VM slot) while asynchronous
+/// Instance removal runs or retries after completion. When `instance` is [`InstanceRow::Keep`], start/wake/teardown
+/// requests on the binding are cleared, and [`finish_cleanup`] removes the row once `instance.destroy` confirms the
+/// Instance gone.
+pub(crate) async fn end_keeping_instance(
+    task: i64,
+    status: crate::model::TaskStatus,
+    now: DateTime<Utc>,
+    instance: InstanceRow,
+) -> Result<bool> {
     let now = ts(now);
+    let open =
+        sql("SELECT status NOT IN ('completed', 'failed', 'cancelled') FROM tasks WHERE id = ?1")?
+            .bind(task)
+            .scalar::<bool>()
+            .await?
+            .unwrap_or(false);
     sql(
         "UPDATE tasks SET status = ?2, ended_at = COALESCE(ended_at, ?3), updated_at = ?3,
             attention_reason = NULL, attention_message = NULL, attention_since = NULL
@@ -1432,17 +1784,58 @@ pub(crate) async fn end(
     .statement()
     .await?;
     dequeue(task).await?;
-    sql("DELETE FROM task_instances WHERE task_id = ?1")?
-        .bind(task)
-        .statement()
-        .await?;
+    match instance {
+        InstanceRow::Keep => {
+            sql("UPDATE task_instances
+                 SET active_owner = NULL, attempt_generation = attempt_generation + 1,
+                     start_requested_at = NULL, waiting_code = NULL, waiting_message = NULL,
+                     waiting_since = NULL, queued_at = NULL,
+                     wake_requested_at = NULL, wake_operation_id = NULL,
+                     wake_waiting_code = NULL, wake_waiting_message = NULL, wake_waiting_since = NULL,
+                     teardown_end = NULL
+                 WHERE task_id = ?1")?
+            .bind(task)
+            .statement()
+            .await?;
+        }
+        InstanceRow::Remove => {
+            sql("DELETE FROM task_instances WHERE task_id = ?1")?
+                .bind(task)
+                .statement()
+                .await?;
+        }
+    }
     // An ended task holds no Project reservation; one its successor holds stays.
     crate::reservation::release(task).await?;
-    // An ended task retries nothing.
+    // An ended task retries nothing (a failed async cleanup records a fresh `cleanup` retry afterwards).
     sql("DELETE FROM task_retries WHERE task_id = ?1")?
         .bind(task)
         .statement()
         .await?;
+    Ok(open)
+}
+
+/// Completes asynchronous cleanup of an ended task once its task Instance is confirmed removed: deletes its retained
+/// `task_instances` row (releasing any held VM slot), removes any `cleanup` retry row, and clears `cleanup_failed`.
+pub(crate) async fn finish_cleanup(task: i64, now: DateTime<Utc>) -> Result<()> {
+    let now = ts(now);
+    sql("DELETE FROM task_instances WHERE task_id = ?1")?
+        .bind(task)
+        .statement()
+        .await?;
+    sql("DELETE FROM task_retries WHERE task_id = ?1 AND kind = 'cleanup'")?
+        .bind(task)
+        .statement()
+        .await?;
+    sql(
+        "UPDATE tasks SET attention_reason = NULL, attention_message = NULL, attention_since = NULL,
+            updated_at = ?2
+         WHERE id = ?1 AND attention_reason = 'cleanup_failed'",
+    )?
+    .bind(task)
+    .bind(&now)
+    .statement()
+    .await?;
     Ok(())
 }
 
@@ -1839,7 +2232,8 @@ pub(crate) async fn spillover(
 /// Resolve the current task override or Project default. An override without a hint never inherits
 /// the Project hint. A changed execution policy must go back through lifecycle validation.
 pub(crate) async fn mac_waiters() -> Result<Vec<(i64, String, Option<Runner>)>> {
-    sql("SELECT b.task_id, COALESCE(b.queued_at, b.start_requested_at),
+    sql(concat!(
+        "SELECT b.task_id, COALESCE(b.queued_at, b.start_requested_at),
             CASE WHEN t.runner_template IS NULL THEN r.node ELSE t.runner_node END,
             CASE WHEN t.runner_template IS NULL THEN COALESCE((SELECT name FROM node_names WHERE id = r.node), r.node)
                  ELSE COALESCE((SELECT name FROM node_names WHERE id = t.runner_node), t.runner_node) END,
@@ -1852,8 +2246,11 @@ pub(crate) async fn mac_waiters() -> Result<Vec<(i64, String, Option<Runner>)>> 
             AND t.status = 'todo'
             AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL AND b.waiting_code = ?1
             AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
-                WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))
-         ORDER BY b.queued_at, b.task_id")?
+                WHERE d.task_id = t.id AND ",
+        unresolved_blocker!("t"),
+        ")
+         ORDER BY b.queued_at, b.task_id"
+    ))?
         .bind(INSTANCE_VM_LIMIT_REACHED).select().await?.iter()
         .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, Runner::from_columns(r.try_get(2)?, r.try_get(3)?, r.try_get(4)?))))
         .collect()
@@ -2004,27 +2401,36 @@ pub(crate) async fn queued_ahead(code: &str, queued_at: &str, task: i64) -> Resu
          WHERE b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
            AND b.waiting_code = ?1 AND b.start_requested_at IS NOT NULL
            AND b.instance_id IS NULL AND t.status = 'todo'
-           AND (b.queued_at < ?2 OR (b.queued_at = ?2 AND b.task_id < ?3))",
+           AND (CASE WHEN ?1 = ?4 THEN NOT EXISTS (
+                 SELECT 1 FROM project_nested_fleets f WHERE f.project_id = t.project_id
+               ) ELSE 0 END, b.queued_at, b.task_id)
+             < (CASE WHEN ?1 = ?4 THEN NOT EXISTS (
+                 SELECT 1 FROM project_nested_fleets f JOIN tasks x ON x.project_id = f.project_id WHERE x.id = ?3
+               ) ELSE 0 END, ?2, ?3)",
     )?
     .bind(code)
     .bind(queued_at)
     .bind(task)
+    .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
     .scalar::<i64>()
     .await?
     .unwrap_or(0))
 }
 
-/// Waiting Linux task starts in strict FIFO order (`queued_at ASC, task_id ASC`).
+/// Nested fleets need x86 nodes. Give them first use of shared capacity, FIFO within each group.
 pub(crate) async fn linux_queued_starts() -> Result<Vec<i64>> {
-    sql(
+    sql(concat!(
         "SELECT b.task_id FROM task_starts b JOIN tasks t ON t.id = b.task_id
          WHERE b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
            AND b.waiting_code = ?1 AND b.start_requested_at IS NOT NULL
            AND b.instance_id IS NULL AND t.status = 'todo'
            AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
-                WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))
-         ORDER BY b.queued_at ASC, b.task_id ASC",
-    )?
+                WHERE d.task_id = t.id AND ",
+        unresolved_blocker!("t"),
+        ")
+         ORDER BY EXISTS (SELECT 1 FROM project_nested_fleets f WHERE f.project_id = t.project_id) DESC,
+                  b.queued_at ASC, b.task_id ASC"
+    ))?
     .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
     .select()
     .await?

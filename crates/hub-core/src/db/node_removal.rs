@@ -292,6 +292,7 @@ pub async fn delete(node: &str, offline: bool) -> Result<bool> {
             super::routes::delete(route.id).await?;
         }
         super::conn::release_node_ports(node).await?;
+        super::vpn::delete_node_overrides(node).await?;
         // A rollback (a record the node still owns) drops the queued event with the delete.
         realtime::deleted(Record::Node(node)).await?;
         let address: Option<String> = sql("SELECT wireguard_ip FROM nodes WHERE name = ?1")?
@@ -464,5 +465,42 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Removing a node deletes its imported private DNS overrides while keeping global, peer, and other nodes' records.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn removing_a_node_deletes_its_private_dns_overrides() {
+        let now = Utc::now();
+        for name in ["gone", "kept"] {
+            crate::db::insert_node(name, "h", &[], now).await.unwrap();
+        }
+        crate::db::vpn::insert_peer(
+            &crate::db::vpn::Peer {
+                name: "peer".into(),
+                address: "10.44.0.20".parse().unwrap(),
+                public_key: "k".into(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        for (name, requester) in [
+            ("global.orbit", ""),
+            ("reverb.orbit", "gone"),
+            ("reverb.orbit", "kept"),
+            ("reverb.orbit", "peer"),
+        ] {
+            crate::testing::seed_private_dns_record("record", name, "10.44.0.3", requester).await;
+        }
+
+        assert!(delete("gone", false).await.unwrap());
+
+        let remaining: Vec<String> = crate::db::vpn::imported()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.requester)
+            .collect();
+        assert_eq!(remaining, vec!["", "kept", "peer"]);
     }
 }

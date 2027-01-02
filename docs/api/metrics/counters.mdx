@@ -1,0 +1,36 @@
+---
+title: "metrics:counters"
+sidebarTitle: "metrics:counters"
+openapi: "/openapi.json GET /api/v1/metrics/counters"
+description: "Scrape the Hub's durable event counters in Prometheus format."
+---
+
+Scrape the totals of finished Operations, production deploys, task merges, reviews, flags and results, the time from merge to production, final tokens, commands and schedule runs in Prometheus exposition format. [Event counters](/concepts/metrics#event-counters) lists the metrics, their labels and how to read increases.
+
+<div className="flow-at" data-chart="metrics/counters"></div>
+
+```bash
+curl -s "$HUB/api/v1/metrics/counters"
+```
+
+```text
+orbit_counter_epoch_start_timestamp_seconds{epoch="5f0c…"} 1798640000.5
+orbit_operations_total{epoch="5f0c…",kind="node.converge",node="*",status="succeeded"} 4
+orbit_operations_baseline_timestamp_seconds{epoch="5f0c…",kind="node.converge",node="*",status="succeeded",baseline="zero"} 1798640000.5
+orbit_commands_total{epoch="5f0c…",command="node:update",caller="web-1",status="failed"} 2
+orbit_command_errors_total{epoch="5f0c…",command="node:update",code="node.unreachable"} 2
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity. Peers with Hub access and the node that runs Metrics can read it (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the [`metrics`](/concepts/metrics) extension (`409 extension.disabled` when off). With the [`tasks`](/concepts/tasks) extension off, the scrape leaves out the task, token and merge series. The Hub counts in both cases, but matches no merge to a deploy while `tasks` is off.
+- **Reads only**: A scrape reads the stored totals. It changes nothing, asks no node and reads no history.
+- **MCP**: Not available. The managed Prometheus reads it over HTTP.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `metrics.scraper_required` | Unknown WireGuard peer, forbidden cross-origin browser request, or a peer that neither has Hub access nor runs Metrics. |
+| `409` | `extension.disabled` | The `metrics` extension switch is off. |

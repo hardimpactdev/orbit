@@ -17,10 +17,11 @@ use super::super::color::{hsla, hsla_alpha};
 use super::super::icons;
 use super::Composer;
 use crate::a11y::ConnA11yExt as _;
-use crate::panels::chrome::ConnTooltipExt as _;
+use crate::panels::chrome::{self, ConnTooltipExt as _, FloatingSurfaceExt as _};
 
-/// Footer control height (`ComposerControl size="sm"`, `h-7`).
-pub(super) const FOOTER_CONTROL_HEIGHT_PX: f32 = 28.0;
+/// The height of everything in the composer's footer, its send button included, and its corners.
+pub(super) const FOOTER_CONTROL_HEIGHT_PX: f32 = chrome::BAR_CONTROL_PX;
+pub(super) const FOOTER_CONTROL_RADIUS_PX: f32 = chrome::BAR_BUTTON_RADIUS_PX;
 /// A footer chip squeezed to its 16px icon and padding.
 pub(super) const ICON_ONLY_CHIP_PX: f32 = 30.0;
 /// How much faster than the model picker the permissions and mode chips shrink: in a narrow
@@ -28,16 +29,14 @@ pub(super) const ICON_ONLY_CHIP_PX: f32 = 30.0;
 pub(super) const GIVES_WAY_FIRST: f32 = 100.0;
 /// The model picker's least width: its provider mark and the start of its name.
 const MODEL_TRIGGER_MIN_PX: f32 = 80.0;
-/// The gap between footer controls.
-const CONTROL_GAP_PX: f32 = 4.0;
 
 /// The least width of the footer's model picker, its `chips` (permissions, Plan) squeezed to
 /// their icons, and the context meter when shown. With less room beside them, the microphone
 /// and the primary action wrap to a line of their own.
 pub(super) fn controls_min_px(chips: usize, meter: bool) -> f32 {
-    let chips = chips as f32 * (ICON_ONLY_CHIP_PX + CONTROL_GAP_PX);
+    let chips = chips as f32 * (ICON_ONLY_CHIP_PX + super::TOOLS_GAP_PX);
     let meter = if meter {
-        FOOTER_CONTROL_HEIGHT_PX + CONTROL_GAP_PX
+        FOOTER_CONTROL_HEIGHT_PX + super::TOOLS_GAP_PX
     } else {
         0.0
     };
@@ -123,7 +122,7 @@ pub(super) fn render_interaction_mode_toggle(
 ) -> AnyElement {
     let fg = hsla(tokens.foreground);
     let muted = hsla(tokens.muted_foreground);
-    let hover_bg = hsla(tokens.shell_highlight);
+    let hover_bg = chrome::hover_fill(tokens);
     let tooltip = if plan_active {
         "Plan mode. Click to return to normal build mode"
     } else {
@@ -148,7 +147,7 @@ pub(super) fn render_interaction_mode_toggle(
         .gap(px(6.0))
         .h(px(FOOTER_CONTROL_HEIGHT_PX))
         .px(px(8.0))
-        .rounded_full()
+        .rounded(px(FOOTER_CONTROL_RADIUS_PX))
         .cursor_pointer()
         .text_size(px(13.0))
         .line_height(px(20.0))
@@ -190,7 +189,7 @@ pub(super) fn render_permissions_chip(
     let option = runtime_mode_option(runtime_mode);
     let fg = hsla(tokens.foreground);
     let label_color = hsla_alpha(tokens.foreground, 0.80);
-    let hover_bg = hsla(tokens.shell_highlight);
+    let hover_bg = chrome::hover_fill(tokens);
     let tooltip = format!("Permissions: {}. {}", option.label, option.description);
     let chip = div()
         .id("composer-permissions-chip")
@@ -209,7 +208,7 @@ pub(super) fn render_permissions_chip(
         .h(px(FOOTER_CONTROL_HEIGHT_PX))
         .pl(px(6.0))
         .pr(px(8.0))
-        .rounded_full()
+        .rounded(px(FOOTER_CONTROL_RADIUS_PX))
         .cursor_pointer()
         .text_size(px(13.0))
         .line_height(px(20.0))
@@ -233,15 +232,22 @@ pub(super) fn render_permissions_chip(
     if menu_open {
         let section =
             render_permissions_section(runtime_mode, options, preview, "footer", tokens, cx);
-        slot =
-            slot.child(
-                conn_ui::overlay::deferred(
-                    div().absolute().bottom_full().left_0().mb(px(4.0)).child(
-                        popover_surface("composer-permissions-popup", tokens).child(section),
-                    ),
-                )
-                .with_priority(3),
-            );
+        slot = slot.child(
+            conn_ui::overlay::deferred(
+                div().absolute().bottom_full().left_0().mb(px(4.0)).child(
+                    popover_surface("composer-permissions-popup", tokens)
+                        .test_support()
+                        .dismissed_by_press_on_sheet({
+                            let composer = cx.entity();
+                            move |_, cx| {
+                                composer.update(cx, |composer, cx| composer.close_overlays(cx))
+                            }
+                        })
+                        .child(section),
+                ),
+            )
+            .with_priority(3),
+        );
     }
     slot.into_any_element()
 }

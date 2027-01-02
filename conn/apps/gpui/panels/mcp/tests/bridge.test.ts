@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import type { Root } from "react-dom/client";
 
 import { bootstrapConnPanel, handleToolCall } from "../src/bridge";
 import { createBridgeHost, MCP_BRIDGE_ROUTE } from "../src/host";
@@ -7,6 +9,7 @@ import {
   blockedReason,
   createMcpPanelStore,
   selectedToolOf,
+  useMcpPanelStore,
   type McpPanelState,
 } from "../src/store";
 
@@ -962,7 +965,7 @@ describe("re-review 4251 regressions", () => {
     expect(live.calls).toEqual([]);
   });
 
-  test("a delayed call_tool from an earlier root shows its result but leaves the session unusable here", async () => {
+  test("a delayed call_tool from an earlier root says that it moved the session, and shows no result here", async () => {
     const live = liveHost(["agentCall"]);
     using _fetch = withFetch(live.fake.impl);
     const store = await openPanel(live, "/one");
@@ -977,7 +980,8 @@ describe("re-review 4251 regressions", () => {
     expect(live.sessions.get("b")).toBe("/one");
     let state = store.getState();
     expect(state.connection.status).toBe("disconnected");
-    expect(state.invocation.status === "done" && state.invocation.byAgent).toBe(true);
+    expect(state.invocation.status).toBe("idle");
+    expect(state.agentNote).toContain("in an earlier workspace; connect it again");
     store.getState().selectTool("deploy");
     await store.getState().invoke();
     expect(live.calls.map((c) => c.root)).toEqual(["/one"]);
@@ -2074,7 +2078,7 @@ describe("review 4322 and session generations", () => {
     expect(state.selectedTool).toBeNull();
   });
 
-  test("a manual call that completes during a same-server agent reconnect settles once", async () => {
+  test("a manual call that completes during a same-server agent reconnect settles once, and goes with its session", async () => {
     const live = liveHost(["call", "agentConnect"]);
     using _fetch = withFetch(live.fake.impl);
     const store = await openPanel(live, "/one");
@@ -2087,9 +2091,10 @@ describe("review 4322 and session generations", () => {
     const connectRequest = await live.fake.next("agentConnect");
     callRequest.reply(live.handlers.call!(callRequest.body));
     await calling;
+    expect(store.getState().invocation.status).toBe("done");
     connectRequest.reply(live.handlers.agentConnect!(connectRequest.body));
     await reconnect;
-    expect(store.getState().invocation.status).toBe("done");
+    expect(store.getState().invocation.status).toBe("idle");
     store.getState().setFormValue("port", "2");
     const again = store.getState().invoke();
     (await live.fake.next("call")).reply(
@@ -4859,4 +4864,678 @@ test("binds the protocol log and clear to the owner's log generation after disco
       generation: 8,
     })),
   );
+});
+
+describe("a call belongs to its session", () => {
+  const contents = (state: McpPanelState) =>
+    state.invocation.status === "done" ? state.invocation.arguments : state.invocation.status;
+
+  /** An agent's call is under way on the first session, and has an answer that did not arrive yet. */
+  async function slowAgentCall() {
+    const live = liveHost(["agentCall"], { generations: true });
+    const fetching = withFetch(live.fake.impl);
+    const store = await openPanel(live, "/one");
+    await store.getState().connect();
+    store.getState().selectTool("deploy");
+    const answered = handleToolCall("call_tool", { tool: "deploy", arguments: { port: 1 } }, store);
+    const request = await live.fake.next("agentCall");
+    const answer = live.handlers.agentCall!(request.body);
+    async function call(port: string) {
+      store.getState().setFormValue("port", port);
+      await store.getState().invoke();
+    }
+    return { live, store, request, answer, answered, call, [Symbol.dispose]: () => fetching[Symbol.dispose]() };
+  }
+
+  test("a late answer from an ended session reaches the agent, and changes nothing here", async () => {
+    using slow = await slowAgentCall();
+    const { store } = slow;
+    await store.getState().disconnect();
+    await store.getState().connect();
+    store.getState().selectTool("deploy");
+    await slow.call("2");
+    store.getState().setFormValue("port", "3");
+    const before = store.getState();
+    expect(contents(before)).toEqual({ port: 2, limit: 3 });
+
+    slow.request.reply(slow.answer);
+    expect(await slow.answered).toEqual({ content: [{ type: "text", text: "deploy ran" }] });
+    await store.getState().loadServers();
+    const after = store.getState();
+    expect(after.invocation).toBe(before.invocation);
+    expect(after.formValues).toEqual(before.formValues);
+    expect([after.agentNote, after.agentError, after.connection.status]).toEqual([
+      null,
+      null,
+      "connected",
+    ]);
+  });
+
+  test("a late refusal from an ended session does not end the new one", async () => {
+    using slow = await slowAgentCall();
+    const { store } = slow;
+    await store.getState().disconnect();
+    await store.getState().connect();
+    store.getState().selectTool("deploy");
+    await slow.call("2");
+    const before = store.getState();
+    const refusal = { error: "b was replaced or closed. Nothing ran.", result: null, durationMs: 0 };
+    slow.request.reply({ body: refusal });
+    await expect(slow.answered).rejects.toThrow("was replaced or closed");
+    await store.getState().loadServers();
+    const after = store.getState();
+    expect(after.invocation).toBe(before.invocation);
+    expect([after.agentError, after.connectionNote, after.connection.status]).toEqual([
+      null,
+      null,
+      "connected",
+    ]);
+  });
+
+  test("a late answer does not connect again what was disconnected", async () => {
+    using slow = await slowAgentCall();
+    const { store } = slow;
+    const leaving = store.getState().disconnect();
+    slow.request.reply(slow.answer);
+    await Promise.all([leaving, slow.answered]);
+    await store.getState().loadServers();
+    const { connection, invocation, agentNote } = store.getState();
+    expect([connection.status, invocation.status, agentNote]).toEqual(["disconnected", "idle", null]);
+  });
+
+  test("on one session, an older call never replaces a newer one", async () => {
+    using slow = await slowAgentCall();
+    const { store } = slow;
+    await slow.call("2");
+    // Also not once the newer result is gone again
+    store.getState().selectTool("deploy");
+    store.getState().setFormValue("port", "3");
+    slow.request.reply(slow.answer);
+    await slow.answered;
+    const { invocation, formValues, agentNote } = store.getState();
+    expect([invocation.status, formValues.port, agentNote]).toEqual(["idle", "3", null]);
+  });
+
+  test("connecting the same server again ends its calls and clears its result, not the draft", async () => {
+    const live = liveHost(["call"], { generations: true });
+    using _fetch = withFetch(live.fake.impl);
+    const store = await openPanel(live, "/one");
+    await store.getState().connect();
+    store.getState().selectTool("deploy");
+    store.getState().setFormValue("port", "1");
+    const first = store.getState().invoke();
+    const finished = await live.fake.next("call");
+    finished.reply(live.handlers.call!(finished.body));
+    await first;
+    expect(contents(store.getState())).toEqual({ port: 1, limit: 3 });
+
+    store.getState().setFormValue("port", "2");
+    await handleToolCall("connect_server", {}, store);
+    expect([contents(store.getState()), store.getState().formValues.port]).toEqual(["idle", "2"]);
+
+    const second = store.getState().invoke();
+    const running = await live.fake.next("call");
+    const answer = live.handlers.call!(running.body);
+    await handleToolCall("connect_server", {}, store);
+    expect(contents(store.getState())).toBe("idle");
+    running.reply(answer);
+    await second;
+    const { formValues, connection } = store.getState();
+    expect([contents(store.getState()), formValues.port, connection.status]).toEqual([
+      "idle",
+      "2",
+      "connected",
+    ]);
+  });
+
+  test.each([
+    ["refusal", { error: "b was replaced or closed. Nothing ran.", result: null, durationMs: 0 }],
+    ["list", { error: null, result: { tools: [{ name: "old" }] }, durationMs: 1, generation: 1 }],
+  ])("a late %s of tools from an ended session does not reach the new one", async (_name, body) => {
+    const live = liveHost(["tools"], { generations: true });
+    using _fetch = withFetch(live.fake.impl);
+    const store = await openPanel(live, "/one");
+    await store.getState().connect();
+    const reload = store.getState().loadTools();
+    const request = await live.fake.next("tools");
+    await store.getState().disconnect();
+    await store.getState().connect();
+    request.reply({ body });
+    await reload;
+    const { connection, tools, connectionNote } = store.getState();
+    expect([connection.status, connectionNote]).toEqual(["connected", null]);
+    expect(tools.status === "ready" && tools.value.map((tool) => tool.name)).toEqual(["deploy"]);
+  });
+
+  describe.each([
+    ["without a server", {}],
+    ["by its name", { server: "B" }],
+    ["by its id", { serverId: "b" }],
+  ])("an agent call from before the person connected, %s", (_name, target) => {
+    /** Its answer is held back; the person connects, and has a result on that newer session. */
+    async function overtaken(ranFirst = true) {
+      const live = liveHost(["agentCall"], { generations: true });
+      const fetching = withFetch(live.fake.impl);
+      const store = await openPanel(live, "/one");
+      const answered = handleToolCall(
+        "call_tool",
+        { tool: "deploy", arguments: { port: 1 }, ...target },
+        store,
+      );
+      const request = await live.fake.next("agentCall");
+      const early = ranFirst && live.handlers.agentCall!(request.body);
+      await store.getState().connect();
+      const answer = early || live.handlers.agentCall!(request.body);
+      store.getState().selectTool("deploy");
+      store.getState().setFormValue("port", "2");
+      await store.getState().invoke();
+      const before = store.getState();
+      expect(contents(before)).toEqual({ port: 2, limit: 3 });
+      return {
+        live,
+        store,
+        request,
+        answer,
+        answered,
+        /** The newer session is still the one in use, with its result and the draft. */
+        async stays() {
+          await store.getState().loadServers();
+          const after = store.getState();
+          expect(after.connection).toMatchObject({
+            status: "connected",
+            serverId: "b",
+            generation: live.gens.get("b"),
+          });
+          expect(after.invocation).toBe(before.invocation);
+          expect(after.formValues).toEqual(before.formValues);
+          expect([after.agentError, after.connectionNote]).toEqual([null, null]);
+          await store.getState().invoke();
+          expect(contents(store.getState())).toEqual({ port: 2, limit: 3 });
+        },
+        [Symbol.dispose]: () => fetching[Symbol.dispose](),
+      };
+    }
+
+    test("does not touch the newer session when its answer comes late", async () => {
+      using call = await overtaken();
+      expect((call.answer.body as { generation: number }).generation).toBe(1);
+      call.request.reply(call.answer);
+      await call.answered;
+      await call.stays();
+    });
+
+    test("does not touch it when it fails late, which has no number", async () => {
+      using call = await overtaken();
+      const error = "A newer connect or a disconnect replaced this B connection before it finished.";
+      call.request.reply({ body: { error, result: null, durationMs: 0 } });
+      await expect(call.answered).rejects.toThrow("A newer connect");
+      await call.stays();
+    });
+
+    test("is noticed when it fails late and did replace the newer session", async () => {
+      using call = await overtaken();
+      call.live.replace("b");
+      call.request.reply({ body: { error: "The connection was lost.", result: null, durationMs: 0 } });
+      await expect(call.answered).rejects.toThrow("lost");
+      await call.store.getState().loadServers();
+      const { connection, connectionNote } = call.store.getState();
+      expect(connection.status).toBe("disconnected");
+      expect(connectionNote).toContain("replaced this server's session");
+    });
+
+    test("does not touch it when it ran on that same session", async () => {
+      using call = await overtaken(false);
+      call.request.reply(call.answer);
+      await call.answered;
+      await call.stays();
+    });
+  });
+
+  test("the newer of two overlapping numbered sessions is used, whichever was asked for first", async () => {
+    const live = liveHost(["agentConnect"], { generations: true });
+    using _fetch = withFetch(live.fake.impl);
+    const store = await openPanel(live, "/one");
+    const connecting = handleToolCall("connect_server", { serverId: "b" }, store);
+    const request = await live.fake.next("agentConnect");
+    await store.getState().connect();
+    request.reply(live.handlers.agentConnect!(request.body));
+    await connecting;
+    expect(store.getState().connection).toMatchObject({ status: "connected", generation: 2 });
+  });
+
+  test("a late refusal does not end a newer session of a server that is not in view", async () => {
+    const live = liveHost(["tools"], { generations: true });
+    using _fetch = withFetch(live.fake.impl);
+    const store = await openPanel(live, "/one");
+    await store.getState().connect();
+    const reload = store.getState().loadTools();
+    const request = await live.fake.next("tools");
+    await handleToolCall("connect_server", { serverId: "b" }, store);
+    store.getState().selectServer("a");
+    request.reply(live.handlers.tools!(request.body));
+    await reload;
+    expect(store.getState().tools.status).toBe("idle");
+    store.getState().selectServer("b");
+    expect(store.getState().connection).toMatchObject({ status: "connected", generation: 2 });
+  });
+
+  test("a new session of one server leaves another server's call alone", async () => {
+    using slow = await slowAgentCall();
+    const { store } = slow;
+    await handleToolCall("connect_server", { serverId: "a" }, store);
+    expect(store.getState().selectedServerId).toBe("a");
+    slow.request.reply(slow.answer);
+    await slow.answered;
+    const { selectedServerId, agentNote } = store.getState();
+    expect([selectedServerId, contents(store.getState())]).toEqual(["b", { port: 1 }]);
+    expect(agentNote).toBe("An agent called deploy on b.");
+  });
+});
+
+describe("the panel's page", () => {
+  const SEARCH = {
+    name: "search",
+    title: "Search tasks",
+    description: "Finds tasks.",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: "object",
+      properties: { project: { type: "string" }, limit: { type: "integer" } },
+      required: ["project"],
+      examples: [{ project: "One" }],
+    },
+  };
+  const LIST = { name: "list", inputSchema: { type: "object", properties: {} } };
+
+  let root: Root;
+  let page: HTMLElement;
+  let restore: Disposable;
+  let render: (container: HTMLElement) => Root;
+
+  beforeAll(async () => {
+    GlobalRegistrator.register({ url: "http://localhost/" });
+    const { createElement } = await import("react");
+    const { createRoot } = await import("react-dom/client");
+    const { McpPanel } = await import("../src/components/McpPanel");
+    render = (container) => {
+      const made = createRoot(container);
+      made.render(createElement(McpPanel));
+      return made;
+    };
+  });
+  afterAll(() => GlobalRegistrator.unregister());
+  beforeEach(() => {
+    page = document.createElement("div");
+    document.body.append(page);
+  });
+  afterEach(async () => {
+    root.unmount();
+    page.remove();
+    useMcpPanelStore.getState().useHost(null);
+    restore[Symbol.dispose]();
+    // React finishes what it scheduled before the DOM goes
+    await pause();
+  });
+
+  /** A host with one remote server: tools, a resource template and a prompt, each on its generation. */
+  function pageHost(hold: string[] = []) {
+    let generation = 0;
+    let said: string | undefined;
+    const result = (text: string): Reply => ({
+      body: {
+        error: null,
+        result: { content: [{ type: "text", text }], contents: [{ uri: "x:1", text }] },
+        durationMs: 4.2,
+        generation,
+      },
+    });
+    const at = (value: unknown): Reply => ({
+      body: { error: null, result: value, durationMs: 1, generation },
+    });
+    const bound = (reply: (b: Body) => Reply) => (b: Body) =>
+      b.generation === generation
+        ? reply(b)
+        : { body: { error: "S was replaced or closed. Nothing ran.", result: null, durationMs: 0 } };
+    const handlers: Record<string, (b: Body) => Reply> = {
+      servers: () =>
+        ok({
+          servers: [
+            {
+              id: "s",
+              label: "S",
+              transport: "http",
+              url: "https://s.test/",
+              headerNames: [],
+              envNames: [],
+              selected: true,
+              connected: generation > 0,
+              ...(generation > 0 && { generation }),
+            },
+          ],
+        }),
+      connect: () => {
+        generation += 1;
+        return at({ serverId: "s", info: INFO, tools: [SEARCH, LIST], toolsError: null });
+      },
+      tools: bound(() => at({ tools: [SEARCH, LIST] })),
+      call: bound((b) => result(said ?? `${b.tool} on ${generation}`)),
+      resources: bound(() =>
+        at({
+          resources: [],
+          resourceTemplates: [{ id: "t", name: "Record", uriTemplate: "x:{id}", variables: ["id"] }],
+        }),
+      ),
+      prompts: bound(() =>
+        at({ prompts: [{ id: "p", name: "Review", arguments: [{ name: "id", required: true }] }] }),
+      ),
+      readResource: bound(() => result(`read on ${generation}`)),
+      getPrompt: bound(() => result(`prompt on ${generation}`)),
+    };
+    const fake = fakeHost(
+      Object.fromEntries(Object.entries(handlers).filter(([action]) => !hold.includes(action))),
+    );
+    return {
+      fake,
+      handlers,
+      /** What every tool answers from now on. */
+      say: (text: string) => void (said = text),
+      /** Another client connects the server again. */
+      replace: () => void (generation += 1),
+      sent: (action: string) =>
+        fake.requests.map((r) => r.body).filter((body) => body.action === action),
+    };
+  }
+
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 5));
+  async function shown<T>(look: () => T | null | undefined | false): Promise<T> {
+    for (let i = 0; i < 100; i += 1) {
+      const found = look();
+      if (found) return found;
+      await pause();
+    }
+    throw new Error(`not shown: ${look}\n${page.textContent}`);
+  }
+  /** What is in sight: a section that is not open is hidden, not gone. */
+  const all = <T extends HTMLElement>(selector: string) =>
+    [...page.querySelectorAll<T>(selector)].filter((element) => !element.closest("[hidden]"));
+  const text = () => all("main > *").map((part) => part.textContent).join(" ");
+  const button = (name: string) =>
+    shown(() =>
+      all<HTMLButtonElement>("button").find(
+        (b) => (b.getAttribute("aria-label") ?? b.textContent)!.startsWith(name),
+      ),
+    );
+  const press = async (name: string) => (await button(name)).click();
+  const field = (name: string) =>
+    shown(() =>
+      all<HTMLInputElement>("input, textarea").find((i) => i.getAttribute("aria-label") === name),
+    );
+  /** Changes a field as typing does. */
+  async function type(name: string, value: string) {
+    const input = await field(name);
+    const { prototype } = input.tagName === "INPUT" ? HTMLInputElement : HTMLTextAreaElement;
+    Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await pause();
+  }
+  const key = (init: KeyboardEventInit, target: EventTarget = document.body) =>
+    target.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init }),
+    );
+  const owner = (ownerKey: string) =>
+    useMcpPanelStore.getState().setContext({ ownerKey, projectId: "p", workspaceRoot: "/w" });
+
+  async function open(host: ReturnType<typeof pageHost>) {
+    restore = withFetch(host.fake.impl);
+    useMcpPanelStore.getState().setBridge({ ...BRIDGE, token: crypto.randomUUID() });
+    owner("A");
+    root = render(page);
+    await press("Connect");
+    await button("Search tasks");
+  }
+
+  test("lists what the server has, and tells what an item is and needs", async () => {
+    const host = pageHost();
+    await open(host);
+    await shown(() => text().includes("Resources1"));
+    expect(all('[aria-label="MCP sections"] [role=tab]').map((t) => t.textContent)).toEqual([
+      "Tools2",
+      "Resources1",
+      "Prompts1",
+      "Log0",
+      "Server",
+    ]);
+    const rows = () => all(".mcp-items-list button").map((row) => row.textContent);
+    expect(rows()).toEqual(["Search tasks", "list"]);
+    // The first one is open, on its overview, with the example inputs open
+    expect(all(".mcp-item-title")[0]!.textContent).toBe("Search taskssearchread-only");
+    expect(all(".mcp-part-name").map((part) => part.textContent!.trim())).toEqual([
+      "Arguments 2",
+      "Example inputs 1",
+    ]);
+    const examples = all<HTMLDetailsElement>(".mcp-overview details")[0]!;
+    expect(examples.open).toBe(true);
+
+    await type("Filter tools", "finds");
+    expect(rows()).toEqual(["Search tasks"]);
+    key({ key: "Escape" }, await field("Filter tools"));
+    await shown(() => rows().length === 2);
+
+    await press("list");
+    await shown(() => text().includes("This tool takes no arguments."));
+    await press("Resources");
+    await shown(() => text().includes("Templates") && text().includes("x:{id}"));
+    // Reading a list runs nothing
+    expect(["call", "readResource", "getPrompt"].flatMap(host.sent)).toEqual([]);
+  });
+
+  test("the play button, Cmd+Enter and Ctrl+Enter each send one call, and none while one runs", async () => {
+    const host = pageHost(["call"]);
+    await open(host);
+    key({ metaKey: true });
+    await pause();
+    // Nothing runs from the overview
+    expect(host.sent("call")).toEqual([]);
+    await press("Playground");
+    await type("project", "One");
+    const actions = [
+      () => press("Call tool"),
+      async () => key({ metaKey: true }, await field("project")),
+      async () => key({ ctrlKey: true }, await field("project")),
+    ];
+    for (const [index, act] of actions.entries()) {
+      await act();
+      const request = await host.fake.next("call");
+      await button("Calling…");
+      key({ metaKey: true });
+      key({ metaKey: true, repeat: true });
+      await pause();
+      expect(host.sent("call").length).toBe(index + 1);
+      request.reply(host.handlers.call!(request.body));
+      await shown(() => all(".mcp-output")[0]?.textContent!.includes("search on 1"));
+      expect(all(".panel-bar-figures")[0]!.textContent).toBe("4.20 ms");
+    }
+    expect(host.sent("call").map((b) => b.arguments)).toEqual(Array(3).fill({ project: "One" }));
+
+    // The shortcut runs the section that is open, not the one behind it
+    await press("Prompts");
+    await type("id", "7");
+    key({ metaKey: true });
+    await shown(() => text().includes("prompt on 1"));
+    await press("Get prompt");
+    await shown(() => host.sent("getPrompt").length === 2);
+    expect([host.sent("call").length, host.sent("readResource").length]).toEqual([3, 0]);
+  });
+
+  test("an argument that is wrong or missing sends nothing and says so under its input", async () => {
+    const host = pageHost();
+    await open(host);
+    await press("Playground");
+    await type("limit", "ten");
+    await press("Call tool");
+    const wrong = await shown(() => all(".mcp-argument[data-invalid]")[0]);
+    expect(wrong.querySelector("[role=alert]")!.textContent).toBe("limit must be a whole number.");
+    const limit = await field("limit");
+    expect(limit.getAttribute("aria-invalid")).toBe("true");
+    expect(limit.getAttribute("aria-describedby")).toBe(wrong.querySelector("p")!.id);
+
+    await type("limit", "10");
+    expect(all("[data-invalid]")).toEqual([]);
+    await press("Edit arguments as JSON");
+    await type("Arguments (JSON object)", '{"project": "On');
+    key({ metaKey: true });
+    await shown(() => text().includes("Arguments are not valid JSON"));
+    expect(host.sent("call")).toEqual([]);
+
+    await press("Resources");
+    await press("Read resource");
+    await shown(() => text().includes("id is required."));
+    await press("Prompts");
+    key({ ctrlKey: true });
+    await shown(() => all("[data-invalid]")[0]?.textContent!.includes("id is required."));
+    expect(["readResource", "getPrompt"].flatMap(host.sent)).toEqual([]);
+  });
+
+  test("a replaced session cannot show an old result", async () => {
+    const host = pageHost(["readResource"]);
+    await open(host);
+    await press("Playground");
+    await type("project", "One");
+    await press("Call tool");
+    await shown(() => text().includes("search on 1"));
+    await press("Resources");
+    await type("id", "7");
+    await press("Read resource");
+    const late = await host.fake.next("readResource");
+    const answer = host.handlers.readResource!(late.body);
+
+    host.replace();
+    await press("Reload");
+    await shown(() => text().includes("The host replaced this server's session."));
+    await press("Connect");
+    await field("id");
+    late.reply(answer);
+    await pause();
+    expect(text()).toContain("Read the resource to see its contents.");
+    await press("Tools");
+    await shown(() => text().includes("Call the tool to see its result."));
+    expect(text()).not.toContain("on 1");
+    // The draft is the user's, not the session's
+    expect((await field("project")).value).toBe("One");
+  });
+
+  test("what play runs stays in the list, chosen, while a search does not match it", async () => {
+    const host = pageHost();
+    await open(host);
+    const rows = () =>
+      all(".mcp-items-list button").map((row) => [row.textContent, row.getAttribute("aria-pressed")]);
+    await press("list");
+    await press("Playground");
+    await type("Filter tools", "finds");
+    expect(rows()).toEqual([
+      ["list", "true"],
+      ["Search tasks", "false"],
+    ]);
+    expect((await button("Call tool")).getAttribute("aria-label")).toBe("Call tool list");
+    key({ metaKey: true });
+    await shown(() => text().includes("list on 1"));
+    expect(host.sent("call").map((b) => b.tool)).toEqual(["list"]);
+
+    await type("Filter tools", "nothing");
+    expect(rows()).toEqual([["list", "true"]]);
+    expect(all(".mcp-items-list")[0]!.textContent).toContain("No matches");
+    await type("Filter tools", "");
+    expect(rows().map(([name]) => name)).toEqual(["Search tasks", "list"]);
+
+    // Also the first one of a list, which is open without a press
+    await press("Resources");
+    await type("Filter resources", "nothing");
+    expect(rows()).toEqual([["Record", "true"]]);
+    expect((await button("Read resource")).getAttribute("aria-label")).toBe("Read resource Record");
+    await press("Prompts");
+    await type("Filter prompts", "nothing");
+    expect(rows()).toEqual([["Review", "true"]]);
+    expect((await button("Get prompt")).getAttribute("aria-label")).toBe("Get prompt Review");
+  });
+
+  test("a large result is plain text, whole to copy, and a key in an argument does not read it again", async () => {
+    const large = Array.from({ length: 6_000 }, (_, i) => `worker[${i}] handled **request** ${i} in 12 ms`).join("\n");
+    expect(large.length).toBeGreaterThan(250_000);
+    const host = pageHost();
+    host.say(large);
+    await open(host);
+    await press("Playground");
+    await type("project", "One");
+    await press("Call tool");
+    const output = await shown(() => all(".mcp-output")[0]);
+    expect(output.querySelector("pre")!.textContent).toBe(large);
+    expect(output.querySelectorAll(".markdown, [class^=tok-]").length).toBe(0);
+
+    const copied: string[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (value: string) => void copied.push(value) },
+    });
+    await press("Copy raw text");
+    await press("JSON");
+    await shown(() => output.textContent!.startsWith("{"));
+    expect(output.querySelectorAll("[class^=tok-]").length).toBe(0);
+    await press("Copy JSON");
+    expect(copied[0]).toBe(large);
+    expect(JSON.parse(copied[1]!).content[0].text).toBe(large);
+
+    const { stringify } = JSON;
+    let read = 0;
+    JSON.stringify = ((...args: Parameters<typeof stringify>) => {
+      const made = stringify(...args);
+      if (made?.length > large.length) read += 1;
+      return made;
+    }) as typeof stringify;
+    try {
+      for (const value of ["On", "O", "Ot"]) await type("project", value);
+    } finally {
+      JSON.stringify = stringify;
+    }
+    expect(read).toBe(0);
+
+    // Markdown costs more than colours, so it ends sooner
+    host.say("**bold** ".repeat(12_000));
+    await press("Call tool");
+    await shown(() => all(".mcp-output pre")[0]?.textContent!.startsWith("**bold** **bold**"));
+    await press("JSON");
+    await shown(() => all(".mcp-output .tok-attr").length > 0);
+
+    // A smaller one is formatted, as ever
+    host.say("Some **bold** text");
+    await press("Call tool");
+    await shown(() => all(".mcp-output .markdown strong")[0]?.textContent === "bold");
+  });
+
+  test("a thread's draft, result and error stay out of the next thread's panel", async () => {
+    const host = pageHost(["readResource"]);
+    await open(host);
+    await press("Playground");
+    await type("project", "One");
+    await press("Call tool");
+    await shown(() => text().includes("search on 1"));
+    await type("limit", "ten");
+    await press("Call tool");
+    await shown(() => text().includes("limit must be a whole number."));
+    await press("Resources");
+    await type("id", "7");
+    await press("Read resource");
+    const late = await host.fake.next("readResource");
+
+    owner("B");
+    await shown(() => text().includes("Finds tasks."));
+    late.reply(host.handlers.readResource!(late.body));
+    await press("Playground");
+    expect([(await field("project")).value, (await field("limit")).value]).toEqual(["", ""]);
+    expect(text()).toContain("Call the tool to see its result.");
+    expect(text()).not.toContain("must be a whole number");
+    await press("Resources");
+    expect((await field("id")).value).toBe("");
+    expect(text()).toContain("Read the resource to see its contents.");
+    expect(text()).not.toContain("read on");
+  });
 });

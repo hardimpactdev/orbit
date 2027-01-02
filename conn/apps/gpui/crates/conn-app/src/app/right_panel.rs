@@ -10,11 +10,12 @@ use conn_state::{PanelOwner, PanelSurface, RightPanelTab, ShellState, ThreadPane
 use gpui_kit::{App, Context, Focusable, Window};
 
 use crate::panels::SurfaceVisibility;
-use crate::shell::{PANEL_GAP_PX, is_narrow, narrow_panel_width};
+use crate::shell::{Beside, PANEL_GAP_PX, is_narrow, narrow_panel_width};
 
 use super::{
     ConnMacApp, FilesSubscription, PRIMARY_NOT_READY, PanelOrigin, SeamDrag,
-    TERMINAL_DRAWER_DEFAULT_PX, agent_panel_tab, clamp_terminal_drawer_height,
+    TERMINAL_DRAWER_DEFAULT_PX, TERMINAL_DRAWER_MIN_PX, agent_panel_tab,
+    clamp_terminal_drawer_height,
 };
 
 impl ConnMacApp {
@@ -324,6 +325,8 @@ impl ConnMacApp {
     /// Toggles the right panel slot (`Cmd+Alt+B`).
     pub(crate) fn toggle_right_panel(&mut self, cx: &mut Context<'_, Self>) {
         self.pending_restore_right_panel = None;
+        // The menu hangs from the panel's header.
+        self.right_panel_add_menu_open = false;
         self.layout.right_panel_open = !self.layout.right_panel_open;
         self.sync_browser_visibility(cx);
         self.sync_device_fleet(cx);
@@ -364,12 +367,17 @@ impl ConnMacApp {
         cx.notify();
     }
 
-    /// Starts dragging the terminal drawer's top edge from pointer height `y`.
-    pub(crate) fn begin_terminal_drawer_drag(&mut self, y: f32, cx: &mut Context<'_, Self>) {
-        self.seam_drag = Some(SeamDrag::TerminalDrawer {
-            from_y: y,
-            start: self.terminal_drawer_height,
-        });
+    /// Starts dragging the terminal drawer's top edge from pointer height `y`, in a window
+    /// `viewport_h` high. It moves from where it stands, which a short window puts lower than the
+    /// height kept for it.
+    pub(crate) fn begin_terminal_drawer_drag(
+        &mut self,
+        y: f32,
+        viewport_h: f32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let (_, start) = self.chat_and_drawer_heights(viewport_h, cx);
+        self.seam_drag = Some(SeamDrag::TerminalDrawer { from_y: y, start });
         cx.notify();
     }
 
@@ -432,6 +440,7 @@ impl ConnMacApp {
                 }
             }
             self.right_panel_add_menu_open = false;
+            self.panel_windows.tab_menu = None;
             self.panel_route_menu_open = false;
             self.seam_drag = None;
             self.layout.right_panel_tab = panel
@@ -566,6 +575,9 @@ impl ConnMacApp {
         self.panel_addons = std::sync::Arc::clone(&shared);
         self.right_panel.update(cx, |panel, cx| {
             panel.set_addons(std::sync::Arc::clone(&shared), cx)
+        });
+        self.update_panel_windows(cx, |view, cx| {
+            view.set_addons(std::sync::Arc::clone(&shared), cx);
         });
         self.schedule_recovered_panel_retry(cx);
         cx.notify();
@@ -864,14 +876,22 @@ impl ConnMacApp {
     /// The shown thread's browser tab titles: whichever changed last, the title of the page here or
     /// the one another Mac gave the tab. A tab without a page here has the title it was left with.
     pub(super) fn browser_tab_titles(&self, cx: &App) -> Vec<(conn_state::BrowserTabId, String)> {
+        self.browser_tab_titles_of(self.thread_panels.owner(), &self.right_panel_tabs, cx)
+    }
+
+    /// As [`Self::browser_tab_titles`], for `tabs` of thread `owner`, shown or not.
+    pub(super) fn browser_tab_titles_of(
+        &self,
+        owner: Option<&PanelOwner>,
+        tabs: &conn_state::RightPanelTabs,
+        cx: &App,
+    ) -> Vec<(conn_state::BrowserTabId, String)> {
         let panel = self.right_panel.read(cx);
-        let tabs = &self.right_panel_tabs;
         let mut titles = panel.browser_titles(tabs.browser_ids(), cx);
         for (id, title) in &mut titles {
             let Some(tab) = tabs.id_of(&PanelSurface::Browser(*id)) else {
                 continue;
             };
-            let owner = self.thread_panels.owner();
             let elsewhere = owner.is_some_and(|owner| self.retitled(owner, tab));
             if (elsewhere || !panel.browser_is_live(*id, cx))
                 && let Some(shared) = tabs.title(tab)
@@ -911,26 +931,6 @@ impl ConnMacApp {
     ) {
         let tab = self.tab_for_shown_thread(tab);
         self.right_panel_tabs.open(tab);
-        self.show_right_panel_surface(cx);
-    }
-
-    /// Opens a specific pull request detail view inside the unified `Pull requests` right-panel
-    /// tab (`RightPanelTab::PullRequests`). Works with or without a local project because Orbit
-    /// Hub resolves `(host, repository, number)` fleet-wide.
-    pub(crate) fn open_pull_request_detail(
-        &mut self,
-        host: Option<String>,
-        repository: String,
-        number: i64,
-        url: String,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let project_id = self.context_project_id();
-        self.right_panel.update(cx, |panel, cx| {
-            panel.open_pull_request(project_id, host, repository, number, url, cx);
-        });
-        self.right_panel_tabs
-            .activate(PanelSurface::Kind(RightPanelTab::PullRequests));
         self.show_right_panel_surface(cx);
     }
 
@@ -977,7 +977,7 @@ impl ConnMacApp {
             .is_some_and(|id| self.addon_needs_project(id))
     }
 
-    fn surface_needs_project(&self, surface: &PanelSurface) -> bool {
+    pub(super) fn surface_needs_project(&self, surface: &PanelSurface) -> bool {
         match surface {
             PanelSurface::Kind(tab) => self.tab_needs_project(tab),
             PanelSurface::File(_) | PanelSurface::Browser(_) | PanelSurface::OrbitDocument(_) => {
@@ -1030,16 +1030,12 @@ impl ConnMacApp {
         !self.is_scratch_project(project_id, root)
     }
 
-    /// `tab`, normalized (the retired `Addon("tasks-addon")` → Mission Control,
-    /// `Addon("pull-request-addon")` → Pull requests), or Browser when the shown thread has no
-    /// project and `tab` is an add-on that needs one.
+    /// `tab`, normalized (the retired `Addon("tasks-addon")` → Mission Control), or Browser when the
+    /// shown thread has no project and `tab` is an add-on that needs one.
     pub(super) fn tab_for_shown_thread(&self, tab: RightPanelTab) -> RightPanelTab {
         let tab = match tab {
             RightPanelTab::Addon(id) if id == conn_state::RETIRED_TASKS_ADDON_ID => {
                 RightPanelTab::Addon(crate::panels::addons::MISSION_CONTROL_ADDON_ID.to_owned())
-            }
-            RightPanelTab::Addon(id) if id == crate::panels::addons::PULL_REQUEST_ADDON_ID => {
-                RightPanelTab::PullRequests
             }
             other => other,
         };
@@ -1134,7 +1130,9 @@ impl ConnMacApp {
             .update(cx, |panel, cx| panel.focus_browser_address(window, cx));
     }
 
-    /// Closes a right panel tab (`closeSurface`); closing the last one closes the panel.
+    /// Test helper: closes the tab that shows `surface` (`closeSurface`). Two tabs can show the same,
+    /// so the app itself closes one by its id ([`Self::close_open_tab`]).
+    #[cfg(test)]
     pub(crate) fn close_right_panel_tab(
         &mut self,
         surface: &PanelSurface,
@@ -1145,7 +1143,7 @@ impl ConnMacApp {
         }
     }
 
-    /// Closes open tab `id`, whatever else shows the same.
+    /// Closes open tab `id`, whatever else shows the same. Closing the last one closes the panel.
     pub(crate) fn close_open_tab(&mut self, id: &TabId, cx: &mut Context<'_, Self>) {
         let Some(surface) = self.right_panel_tabs.surface(id).cloned() else {
             return;
@@ -1179,12 +1177,32 @@ impl ConnMacApp {
 
     /// Applies one pointer move of a seam drag: the width follows the pointer between its
     /// minimum and what the window leaves (`LayoutState::drag_sidebar_width`).
-    pub(super) fn apply_seam_drag(&mut self, drag: SeamDrag, x: f32, y: f32, viewport: (f32, f32)) {
+    pub(super) fn apply_seam_drag(
+        &mut self,
+        drag: SeamDrag,
+        x: f32,
+        y: f32,
+        viewport: (f32, f32),
+        cx: &mut Context<'_, Self>,
+    ) {
         let (viewport_w, viewport_h) = viewport;
         match drag {
             SeamDrag::TerminalDrawer { from_y, start } => {
-                self.terminal_drawer_height =
-                    clamp_terminal_drawer_height(start + (from_y - y), viewport_h);
+                let wanted = start + (from_y - y);
+                let (kept, (_, shown)) = (
+                    self.terminal_drawer_height,
+                    self.chat_and_drawer_heights(viewport_h, cx),
+                );
+                // As for the thread list: what is shown at the wanted height is where it stops.
+                self.terminal_drawer_height = wanted;
+                let (_, height) = self.chat_and_drawer_heights(viewport_h, cx);
+                if height != wanted {
+                    self.seam_drag = Some(SeamDrag::TerminalDrawer {
+                        from_y: y,
+                        start: height,
+                    });
+                }
+                self.terminal_drawer_height = if height == shown { kept } else { height };
             }
             SeamDrag::Sidebar {
                 from_x,
@@ -1244,7 +1262,13 @@ impl ConnMacApp {
 
     /// Moves the gap beside the sidebar or the right panel `by` points to the right, within the
     /// same limits as a drag, and keeps the width.
-    pub(super) fn move_seam_by(&mut self, right_panel: bool, by: f32, viewport: (f32, f32)) {
+    pub(super) fn move_seam_by(
+        &mut self,
+        right_panel: bool,
+        by: f32,
+        viewport: (f32, f32),
+        cx: &mut Context<'_, Self>,
+    ) {
         let drag = if right_panel {
             let width = self.right_panel_effective_width(viewport.0);
             SeamDrag::RightPanel {
@@ -1259,7 +1283,7 @@ impl ConnMacApp {
                 initial: self.layout.sidebar_width,
             }
         };
-        self.apply_seam_drag(drag, by, 0.0, viewport);
+        self.apply_seam_drag(drag, by, 0.0, viewport, cx);
         self.seam_drag = None;
         self.remember_seam_width(drag);
     }
@@ -1319,6 +1343,14 @@ impl ConnMacApp {
             ))
     }
 
+    /// Which sides of the thread's card have a gap and another card.
+    pub(super) fn beside_chat(&self, viewport_w: f32) -> Beside {
+        Beside {
+            left: self.sidebar_beside_chat(viewport_w),
+            right: self.right_panel_beside_chat(viewport_w),
+        }
+    }
+
     /// The chat column's width as drawn in a window `viewport_w` wide: what the sidebar, the
     /// right panel and their gaps leave. The thread is laid out for it (`ChatWidth`).
     pub(crate) fn chat_column_width(&self, viewport_w: f32) -> f32 {
@@ -1327,6 +1359,46 @@ impl ConnMacApp {
             width -= self.right_panel_effective_width(viewport_w) + PANEL_GAP_PX;
         }
         width.max(0.0)
+    }
+
+    /// The right panel's content width as drawn: a panel that fills the window has what the sidebar
+    /// leaves. A conversation it shows is laid out for it (`ChatWidth`).
+    pub(super) fn right_panel_drawn_width(&self, viewport_w: f32) -> f32 {
+        if self.right_panel_maximized {
+            (viewport_w - self.chat_column_left(viewport_w)).max(0.0)
+        } else {
+            self.right_panel_effective_width(viewport_w)
+        }
+    }
+
+    /// Whether the terminal stands under the thread. The right panel's Terminal tab shows the same
+    /// view, so the drawer yields to it.
+    pub(super) fn terminal_drawer_visible(&self) -> bool {
+        self.terminal_drawer_open
+            && !(self.layout.right_panel_open
+                && self.layout.right_panel_tab == RightPanelTab::Terminal)
+    }
+
+    /// The heights the thread and the terminal under it are drawn at in a window `viewport_h` high:
+    /// the thread's card's content, less the terminal at the height kept for it. In a short window
+    /// the terminal gives way to the thread's least height, down to its own. The kept height shows
+    /// again once there is room.
+    pub(super) fn chat_and_drawer_heights(
+        &self,
+        viewport_h: f32,
+        cx: &mut Context<'_, Self>,
+    ) -> (f32, f32) {
+        let card = viewport_h
+            - self.geometry.header_height_px
+            - self.geometry.shell_inset_px
+            - 2.0 * crate::shell::CARD_EDGE_PX;
+        if !self.terminal_drawer_visible() {
+            return (card, 0.0);
+        }
+        let least = self.chat.update(cx, |chat, cx| chat.least_height_px(cx));
+        let drawer = clamp_terminal_drawer_height(self.terminal_drawer_height, viewport_h)
+            .min((card - least).max(TERMINAL_DRAWER_MIN_PX));
+        (card - drawer, drawer)
     }
 
     /// Keeps the width a finished seam drag ended on, when it moved (`finish` in
@@ -1410,6 +1482,29 @@ impl ConnMacApp {
             }
             _ => false,
         }
+    }
+
+    /// Closes the add-surface menu.
+    pub(super) fn dismiss_add_menu(&mut self, cx: &mut Context<'_, Self>) {
+        if std::mem::take(&mut self.right_panel_add_menu_open) {
+            cx.notify();
+        }
+    }
+
+    /// For the root, while that menu is open: a press beside it closes it, also one that a panel
+    /// keeps for itself.
+    pub(super) fn render_add_menu_closer(
+        &self,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        if !self.right_panel_add_menu_open {
+            return None;
+        }
+        let app = cx.weak_entity();
+        let place = &self.right_panel_add_menu_place;
+        Some(place.closed_by_press_beside(move |cx| {
+            let _ = app.update(cx, |app, cx| app.dismiss_add_menu(cx));
+        }))
     }
 
     /// Handles a key while the add-surface menu is open: a surface's letter opens it, Escape

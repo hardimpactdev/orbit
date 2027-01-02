@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Practical check entry points for the Orbit + Conn monorepo.
 
-    python3 monorepo/check.py plan  [--diff A..B | --paths P... | --worktree]   # which checks a change needs
-    python3 monorepo/check.py run   [--diff A..B | --paths P... | --worktree] [--report out.json]
+    python3 monorepo/check.py plan  [--diff A..B | --since A | --paths P... | --worktree]   # which checks a change needs
+    python3 monorepo/check.py run   [--diff A..B | --since A | --paths P... | --worktree] [--report out.json]
                                     # either with --task-check: monorepo/task-check.sh's profile (TASK_CHECK_DEFERRED;
                                     # on a Mac only local steps, MAC_TASK_CHECK_GROUPS and _STEPS)
     python3 monorepo/check.py workspaces      # `cargo metadata --locked` in every Cargo workspace, lockfiles unchanged
@@ -13,7 +13,8 @@
                                               # (what a prose-only change runs)
     python3 monorepo/check.py typescript      # contracts/typescript/check.sh with its pinned Bun and Node 24
 
-With no selector, `plan` and `run` use the commits since `main` plus uncommitted changes.
+`--since A` is the commits since A plus uncommitted changes (staged, unstaged and untracked); no selector is `--since`
+the merge base with `main`.
 `run` exits 0 when every check passed, 1 when an executed check failed and 2 on a setup, infrastructure or
 usage failure, a step's setup exit included (step_failure_class); a check failure wins when both occur.
 `--report` is written in every case, early failures included.
@@ -32,8 +33,10 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import platform
+import posixpath
 import re
 import shutil
 import signal
@@ -42,6 +45,7 @@ import sys
 import tempfile
 import textwrap
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -76,6 +80,7 @@ import plan as ci_plan  # noqa: E402
 import surfaces  # noqa: E402
 
 REMOTE_CONTROL = surfaces.REMOTE_CONTROL.rstrip("/")
+LIVE_BUS_LABEL = "realtime tests with a real orbit-bus"
 LIVE_NATS_ARGS = ("live_nats_", "--", "--ignored", "--test-threads=4")
 WORKSPACE_DIRS = [ws.dir for ws in surfaces.CONN_WORKSPACES] + [".", REMOTE_CONTROL]
 # Lockfiles that must not change during a check run (the fixture lockfile included).
@@ -121,8 +126,13 @@ def changed_paths(args: argparse.Namespace) -> list[str]:
         base, _, head = args.diff.partition("..")
         head = head or "HEAD"
         return sorted(names(*diff, base, head, "--"))
-    base = git("merge-base", "HEAD", "main").strip() if not args.worktree else "HEAD"
-    return sorted(names(*diff, base, "--") | names("ls-files", "--others", "--exclude-standard", "-z"))
+    base = args.since or ("HEAD" if args.worktree else git("merge-base", "HEAD", "main").strip())
+    untracked = names("ls-files", "--others", "--exclude-standard", "-z")
+    if report := getattr(args, "report", None):
+        # The run's own report is no change to check.
+        untracked.discard(os.path.relpath(os.path.realpath(report), ROOT))
+    # Each layer on its own: a net diff against the base drops a commit or staged edit that a later layer reverts.
+    return sorted(names(*diff, base, "HEAD", "--") | names(*diff, "--cached", "--") | names(*diff, "--") | untracked)
 
 
 # ---------------------------------------------------------------- selection
@@ -164,7 +174,7 @@ def panel_steps(panels: list[str]) -> list[Step]:
 TYPESCRIPT = "contracts/typescript"
 # The lane's Bun: the panels lane installs this pin (conn-checks.yml `bun-version-file`), and the
 # TypeScript contract runs there. A pin of its own, once it declares one, must be the same Bun.
-LANE_BUN = "apps/gpui/panels/pull-request"
+LANE_BUN = "apps/gpui/panels/linked-items"
 
 
 def typescript_bun_pin() -> str:
@@ -309,6 +319,15 @@ def always_steps() -> list[Step]:
     ]
 
 
+# The publisher of builds-main, and the Hub code that selects a release from it.
+RELEASE_SELECTION = (".github/workflows/ci.yml", "tools/ci-plan/github.py", "tools/main_deploy_ready.py",
+                     "tools/test_main_deploy_ready.py", "crates/hub-projects/src/github/release")
+# What a deployment takes from builds-main, which CI's readiness check has to agree with.
+DEPLOYMENT_SELECTION = ("tools/main_deploy_ready.py", "crates/agent/src/executor/instance/fleet/published",
+                        "crates/agent/src/executor/instance/fleet/runtime.rs")
+DEPLOYMENT_SELECTION_TEST = "a_deployment_takes_the_newest_whole_pair_or_none_as_readiness_expects"
+
+
 def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], dict]:
     orbit, sel = selection(paths, graphs=graphs, workspace=workspace)
     steps: list[Step] = []
@@ -362,7 +381,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         steps.append(Step("proofs", "proof fixture tests", ".", [sys.executable, "-m", "unittest", "discover", "-s", "proofs/offline"]))
     if orbit.docs:
         steps += [
-            Step("orbit-docs", "flows build", ".", ["python3", "docs/flows/build.py"]),
+            Step("orbit-docs", "flows data current", ".", ["python3", "docs/flows/build.py", "--check"]),
             Step("orbit-docs", "flows check", ".", ["python3", "docs/flows/check.py"]),
             Step("orbit-docs", "flows unit tests", ".", ["python3", "-m", "unittest", "discover", "-s", "docs/flows"]),
             Step("orbit-docs", "flow renderer test", ".", ["node", "--test", "docs/flows/render_test.mjs",
@@ -370,6 +389,11 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         ]
     if sel.core:
         steps += cargo_group("conn-core", "conn", None if "" in sel.core else sorted(sel.core), True)
+        if sel.core & {"", "conn-orbit"}:
+            # Its `live_bus_*` tests need an orbit-bus of this tree, which no Conn crate may depend on. No CI job runs
+            # them, so --task-check never defers this step.
+            steps.append(Step("conn-core", LIVE_BUS_LABEL, ".", ["conn/crates/conn-orbit/tests/live-bus.sh"],
+                              conn_cargo_env(), needs="" if IS_LINUX else "linux (orbit-bus, dev/cargo.sh)", kind="platform"))
     if sel.gpui:
         steps += cargo_group("conn-desktop", "conn/apps/gpui", None, False)
     if sel.server:
@@ -394,25 +418,19 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
             steps.append(Step("conn-server", "musl release build", "conn/apps/server", ["cargo", "build-musl-release"],
                               needs="linux (x86_64 musl production build)", kind="platform"))
     if sel.hub_api:
-        # The full local check, negative proofs included; hosted CI runs it with --no-negative.
         steps += [
             Step("api-contract", "operations against docs/openapi.json", ".", [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "api-drift"]),
             # Linux only, as CI runs it (conn-checks.yml `api` on ubuntu): dev/cargo.sh, GNU sed -i, sha256sum.
-            Step("api-contract", "contracts/check-hub-api.sh (served document to generated client, negatives)", ".",
+            Step("api-contract", "contracts/check-hub-api.sh (served document to generated client)", ".",
                  ["contracts/check-hub-api.sh"], {"CARGO_INCREMENTAL": "0"},
                  "" if IS_LINUX else "linux (contracts/check-hub-api.sh, as CI's api job)", "platform"),
         ]
     if sel.contracts:
         steps += cargo_group("contracts", "contracts", None, True)
-        if not sel.hub_api:
-            # CI's contracts job runs the exporter's shape proofs; the full local
-            # check-hub-api.sh (above) already runs them as its step 5g.
-            steps += [
-                Step("contracts", "fetch (check-shape.sh is offline)", "contracts", ["cargo", "fetch", "--locked"]),
-                Step("contracts", "exporter shape proofs (hub-openapi/check-shape.sh)", "contracts",
-                     ["hub-openapi/check-shape.sh"], {} if IS_LINUX else {"CHECK_SHAPE_CARGO": "cargo"}),
-            ]
         steps += [
+            Step("contracts", "fetch (check-shape.sh is offline)", "contracts", ["cargo", "fetch", "--locked"]),
+            Step("contracts", "exporter shape proofs (hub-openapi/check-shape.sh)", "contracts",
+                 ["hub-openapi/check-shape.sh"], {} if IS_LINUX else {"CHECK_SHAPE_CARGO": "cargo"}),
             Step("contracts", "boundary check unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_check_boundaries.py"]),
             Step("contracts", "Cargo dependency boundaries", ".", [sys.executable, "-I", "contracts/check_boundaries.py"]),
         ]
@@ -467,6 +485,21 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
             Step("tooling", "ci-plan unit tests", ".", ["python3", "-m", "unittest", "discover", "-s", "tools/ci-plan"]),
             Step("tooling", "check.py unit tests", ".", ["python3", "-m", "unittest", "monorepo/test_check.py", "monorepo/test_task_check.py"]),
             Step("tooling", "actionlint", ".", ["actionlint"], needs="" if shutil.which("actionlint") else "actionlint"),
+        ]
+    # What the Hub releases and what a deployment takes depend on what these files publish. Few and fast, so a task
+    # check runs them too.
+    if any(p.startswith((*RELEASE_SELECTION, *DEPLOYMENT_SELECTION)) for p in paths):
+        steps.append(Step("release-selection", "main build admission and readiness tests", ".",
+                          ["python3", "-m", "unittest", "discover", "-s", "tools", "-p", "test_main_deploy_ready.py", "-v"]))
+    if any(p.startswith(DEPLOYMENT_SELECTION) for p in paths):
+        steps.append(Step("release-selection", "deployment selection test", ".",
+                          [*orbit_cargo(), "test", "--locked", "-p", "orbit-agent", "--bin", "orbit-agent",
+                           DEPLOYMENT_SELECTION_TEST], {"CARGO_INCREMENTAL": "0"}))
+    if any(p.startswith(RELEASE_SELECTION) for p in paths):
+        steps += [
+            Step("release-selection", "release selection tests", ".",
+                 [*orbit_cargo(), "test", "--locked", "-p", "orbit-hub-projects", "--lib", "github::release::"],
+                 {"CARGO_INCREMENTAL": "0"}),
         ]
     if prose_only(paths) and not steps:
         # Only exempt prose or AGENTS.md files changed (no CI job reads them): their links, offline.
@@ -607,6 +640,57 @@ def run_swift_tests(s: Step, argv: list[str], replay: list[str]) -> int:
     return rc
 
 
+RUST_TEST_LINE = re.compile(r"test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)\b")
+RUST_RESULT_LINE = re.compile(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;")
+
+
+def suite_problem(suite: BusSuite, lines: list[str]) -> tuple[str, str]:
+    """What libtest's output says of `suite`: its counts, and why it proves nothing ("" when it does). Cargo
+    exits 0 when a filter matches no test, so the exit status alone is no proof."""
+    results = [m.groups() for line in lines if (m := RUST_RESULT_LINE.match(line))]
+    tests = [m.groups() for line in lines if (m := RUST_TEST_LINE.match(line))]
+    passed = {name for name, result in tests if result == "ok"}
+    if len(results) != 1:
+        return "no result", f"{len(results)} test results instead of one"
+    verdict, *numbers = results[0]
+    ok, failed, ignored = map(int, numbers)
+    counts = f"{ok} passed, {failed} failed, {ignored} ignored"
+    if verdict != "ok" or failed:
+        return counts, "a test failed"
+    if not ok:
+        return counts, "no test ran"
+    if len(passed) != ok or any(not name.startswith(suite.modules) for name, _ in tests):
+        return counts, "the tests that ran are not the suite's"
+    if missing := [name for name in suite.required if name not in passed]:
+        return counts, f"did not pass: {', '.join(missing)}"
+    return counts, ""
+
+
+def run_agent_bus_suite(s: Step, argv: list[str], replay: list[str]) -> tuple[int, list[dict]]:
+    """Run one suite of the agent bus proof. Its report entry and its line in Hub's log tail name the commit and the
+    counts, read from the run itself."""
+    suite = AGENT_BUS_PROOF_SUITES[s.label.removeprefix(AGENT_BUS_PROOF_LABEL).strip()]
+    head = (report_head() or "no commit")[:12]
+    if git("status", "--porcelain").strip():
+        head += "+changes"
+    lines = []
+    with subprocess.Popen(argv, cwd=ROOT / s.cwd, env={**os.environ, **s.env}, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, errors="replace") as process:
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            lines.append(line)
+        rc = process.wait()
+    counts, problem = suite_problem(suite, lines)
+    if rc == 0 and problem:
+        rc = EXIT_CHECK
+    if rc:
+        print(f"FAIL  {s.label}: {problem or 'the program failed'}", flush=True)
+    label = f"{s.label} at {head}: {counts}"
+    replay.append(f"{label} (exit {rc})")
+    return rc, [{"group": s.group, "step": label, "result": "failed" if rc else "passed",
+                 "failure": step_failure_class(argv, rc, s.cwd) if rc else None, "exit_code": rc}]
+
+
 def run_program(s: Step, argv: list[str], timings: bool) -> tuple[int, list[dict]]:
     env = {**os.environ, **s.env}
     if timings and s.group == "conn-server" and argv in (
@@ -701,7 +785,7 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         results.append(setup_failure("task-check", "selection", message="the selection has no check step"))
         return write_report(report, results)
     lock_before = {p: digest(p) for p in LOCKFILES}
-    swift_replay = []
+    replay = []
 
     def run_step(s: Step) -> dict:
         name = f"[{s.group}] {s.label}"
@@ -727,7 +811,9 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         start = time.monotonic()
         try:
             if s.group == "remote-control" and argv[:3] == ["swift", "test", "--package-path"]:
-                rc, substeps = run_swift_tests(s, argv, swift_replay), []
+                rc, substeps = run_swift_tests(s, argv, replay), []
+            elif s.group == "orbit" and s.label.startswith(AGENT_BUS_PROOF_LABEL):
+                rc, substeps = run_agent_bus_suite(s, argv, replay)
             else:
                 rc, substeps = run_program(s, argv, bool(report))
         except OSError as error:
@@ -749,11 +835,14 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         result = {**base, "result": "passed" if rc == 0 else "failed", "failure": failure,
                   "seconds": secs, "exit_code": rc}
         if substeps:
+            if len(substeps) == 1:
+                substeps[0].setdefault("seconds", secs)
             result["substeps"] = substeps
         return result
 
     if task_check and IS_LINUX:
-        # Only independent, read-only checks overlap. pool.map yields results in plan order.
+        # Only static_step's quick, read-only checks overlap. Everything that builds or tests (Cargo, Swift, the Hub API
+        # contract) runs after them, one step at a time. pool.map yields results in plan order.
         stop = Event()
 
         def validate(step):
@@ -805,7 +894,7 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
             print(f"  [{result['group']}] {result['step']}{suffix}")
     else:
         print(f"\n{len(results) - len(failed)} of {len(results)} steps passed or skipped; {len(failed)} failed")
-    for line in swift_replay:
+    for line in replay:
         print(line)
     # Planning is timing evidence only. It must never satisfy the executed-check guard.
     if plan_seconds is not None:
@@ -828,14 +917,18 @@ def digest(rel: str) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else ""
 
 
-# --task-check (monorepo/task-check.sh): fast local lint/compile/static checks on Linux, and the unit tests of a
-# few directly changed crates (add_direct_tests). Heavy Rust test suites, multi-target/release builds, and negative
-# proofs run on Hosted Draft PR CI's parallel runners
+# --task-check (monorepo/task-check.sh): fast local lint/compile/static checks on Linux, and the unit tests and changed
+# integration tests of a few directly changed crates (add_direct_tests), and the Hub API contract when its inputs change.
+# Heavy Rust test suites, multi-target/release builds, and negative proofs run on Hosted Draft PR CI's parallel runners
 # (`rust` shards, `nats` shards, `conn-server-checks`, `conn-server-ci`, `conn-checks`, `remote-control`).
 TASK_CHECK_DEFERRED = {
-    ("api-contract", "contracts/check-hub-api.sh"),
     ("conn-server", "tools/check.sh --group flows"),
     ("conn-server", "cargo build-musl-release"),
+}
+LINUX_CONTRACTS_SHAPE_STEPS = {
+    ("contracts", "test"),
+    ("contracts", "fetch (check-shape.sh is offline)"),
+    ("contracts", "exporter shape proofs (hub-openapi/check-shape.sh)"),
 }
 LINUX_TASK_CHECK_DEFERRED_STEPS = {
     ("orbit", "test"),
@@ -844,17 +937,76 @@ LINUX_TASK_CHECK_DEFERRED_STEPS = {
     ("orbit-core-yaml-nightly", "test"),
     ("remote-control", "test"),
     ("conn-core", "test"),
-    ("contracts", "test"),
-    ("contracts", "fetch (check-shape.sh is offline)"),
-    ("contracts", "exporter shape proofs (hub-openapi/check-shape.sh)"),
+    *LINUX_CONTRACTS_SHAPE_STEPS,
 }
 DEFERRED_REASON = "deferred to hosted CI in --task-check mode"
 # The workspaces whose directly changed crates run their unit tests on Linux, by step group.
 DIRECT_TEST_WORKSPACES = {"orbit": ".", "conn-core": "conn", "contracts": "contracts"}
+# Workspace manifests and lockfiles do not block direct crate tests; toolchain, lint and Cargo config files still do.
+DIRECT_TEST_CROSS_CUTTING_FILES = surfaces.WORKSPACE_FILES - {"Cargo.toml", "Cargo.lock"}
 DIRECT_TEST_LABEL = "unit tests of directly changed crates"
-DIRECT_TEST_LIMIT = 4  # directly changed crates, over all three workspaces
+DIRECT_TEST_LIMIT = 12  # directly changed crates, over all three workspaces
 # Too slow for a local check (over half of Orbit's test time), or outside CI's default test filter.
 HOSTED_TEST_PACKAGES = {"orbit-hub", ci_plan.PROOF}
+# orbit-hub runs only the tests of its changed modules.
+HUB_FOLDER = "crates/hub"
+HUB_ROOT = f"{HUB_FOLDER}/src/main.rs"
+HUB_TARGETED_TEST_LABEL = "targeted unit tests of orbit-hub"
+HUB_TARGETED_TEST_LIMIT = 120  # tests, over all changed modules
+DIRECT_INTEGRATION_TEST_LABEL = "changed integration tests"
+DIRECT_INTEGRATION_TEST_LIMIT = 8  # test targets, over all three workspaces
+
+# Fast cross-crate contract invariants run in Linux --task-check whenever their inputs change, even in wide changes.
+# Matches CRATES in crates/agent/tests/action_codes.rs (verified by monorepo/test_check.py).
+ACTION_CODES_CRATES = (
+    "agent", "agent-database", "agent-tools", "agent-vpn", "ai-forwarder", "atomic-file",
+    "broker-handoff", "broker-inspect", "bulk", "caddy", "command", "core-yaml", "dns", "docker",
+    "firewall", "git", "host", "http", "http1-server", "incus", "power", "proto", "proxy",
+    "redact", "vpn-zone",
+)
+ACTION_CODES_ROOTS = (*(f"crates/{name}/src/" for name in ACTION_CODES_CRATES), "contracts/bus-proto/src/")
+ACTION_CODES_FILES = {
+    "crates/proto/src/action_codes.txt",
+    "crates/proto/src/action_codes.rs",
+    "crates/agent/tests/action_codes.rs",
+}
+ACTION_CODES_LABEL = "agent action codes"
+
+GITHUB_APP_EVENTS_INPUTS = {"crates/hub-core/src/db/github.rs"}
+GITHUB_APP_EVENTS_FILTERS = ("api::github::tests::", "github::actions::observe::tests::")
+GITHUB_APP_EVENTS_LABEL = "GitHub App event invariants"
+
+HUB_ROUTE_INVENTORY_FILTER = "api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency"
+HUB_ROUTE_INVENTORY_LABEL = "Hub route inventory"
+
+
+def exporter_shape_input(path: str) -> bool:
+    """Whether `path` affects docs/openapi.json's derived slots or contracts/hub-openapi's shape proofs."""
+    if any(surfaces.match(path, pattern) for pattern in surfaces.CONTRACTS_INERT):
+        return False
+    return (path in {"docs/openapi.json", "contracts/Cargo.toml", "contracts/Cargo.lock"}
+            or path.startswith(surfaces.DOCUMENT_SOURCES))
+
+
+def action_codes_input(path: str) -> bool:
+    """Whether `path` is scanned by crates/agent/tests/action_codes.rs."""
+    if path in ACTION_CODES_FILES:
+        return True
+    if not path.endswith(".rs"):
+        return False
+    for root in ACTION_CODES_ROOTS:
+        if path.startswith(root):
+            return all("test" not in part for part in path.removeprefix(root).split("/"))
+    return False
+
+
+def hub_route_inventory_input(path: str) -> bool:
+    """Whether a changed non-test Hub API source can add, change or drop a registered HTTP route."""
+    prefix = f"{HUB_FOLDER}/src/api/"
+    if not path.startswith(prefix) or not path.endswith(".rs"):
+        return False
+    return not any(part in ("tests", "tests.rs") or part.endswith(("_tests", "_tests.rs"))
+                   for part in path.removeprefix(prefix).split("/"))
 
 # --task-check on a Mac: a macOS task VM (two slots per host) runs macOS checks, Remote Control and the prose check
 # that a prose-only change selects. Every other step Linux can run is deferred to hosted Linux CI, which runs it for
@@ -934,11 +1086,24 @@ def narrow_orbit(paths: set[str], steps: list[Step], info: dict, workspace: ci_p
     ))
 
 
+def contracts_members() -> dict[str, str]:
+    """The packages of the contracts workspace, as {name: folder}."""
+    folders = (f"contracts/{member}" for member in
+               ci_plan.read_toml(ROOT / "contracts/Cargo.toml")["workspace"]["members"])
+    return {ci_plan.read_toml(ROOT / folder / "Cargo.toml")["package"]["name"]: folder for folder in folders}
+
+
 def workspace_wide(path: str) -> bool:
-    """Whether a path reaches every crate of a workspace in DIRECT_TEST_WORKSPACES, or the selector itself."""
+    """Whether a path changes toolchain, lint or Cargo config across a workspace in DIRECT_TEST_WORKSPACES,
+    a scoped workflow, or the selector itself. Manifests and lockfiles (Cargo.toml, Cargo.lock) are excluded
+    so dependency bumps still run direct crate tests."""
     folder, _, name = path.rpartition("/")
+    cargo_config = any(path.startswith(".cargo/" if ws == "." else f"{ws}/.cargo/")
+                       for ws in DIRECT_TEST_WORKSPACES.values())
     return (path.startswith("tools/ci-plan/") or path in ci_plan.CONFIG | ci_plan.TEST_CONFIG
-            or (folder or ".") in DIRECT_TEST_WORKSPACES.values() and name in surfaces.WORKSPACE_FILES)
+            or path in surfaces.SCOPED_WORKFLOWS or path in surfaces.CONN_ALL or path in surfaces.CONN_WIDE
+            or cargo_config
+            or (folder or ".") in DIRECT_TEST_WORKSPACES.values() and name in DIRECT_TEST_CROSS_CUTTING_FILES)
 
 
 def direct_test_crates(paths: list[str], info: dict, groups, *, graphs, workspace) -> dict[str, dict[str, str]]:
@@ -952,48 +1117,529 @@ def direct_test_crates(paths: list[str], info: dict, groups, *, graphs, workspac
     changed = [p for p in paths if not any(surfaces.match(p, pattern) for pattern in surfaces.CONTRACTS_INERT)]
     if "conn-core" in groups:
         graph = graphs() if callable(graphs) else graphs
+        core_selected = info.get("conn_core", ())
         crates["conn-core"] = {name: folder for folder, name in graph.members["conn-core"].items()
-                               if name in info.get("conn_core", ()) and any(p.startswith(folder + "/") for p in changed)}
+                               if ("<workspace>" in core_selected or name in core_selected)
+                               and any(p.startswith(folder + "/") for p in changed)}
     if "contracts" in groups:
         # The planner reads no graph of this workspace.
-        folders = (f"contracts/{member}" for member in
-                   ci_plan.read_toml(ROOT / "contracts/Cargo.toml")["workspace"]["members"])
-        crates["contracts"] = {ci_plan.read_toml(ROOT / folder / "Cargo.toml")["package"]["name"]: folder
-                               for folder in folders if any(p.startswith(folder + "/") for p in changed)}
+        crates["contracts"] = {name: folder for name, folder in contracts_members().items()
+                               if any(p.startswith(folder + "/") for p in changed)}
     return crates
 
 
+RUST_NOISE = re.compile(r"""//[^\n]*|/\*|(?<!\w)[bc]?r(?P<hashes>\#*)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"
+                            |'(?:\\(?:x..|u\{[^}]*\}|.)|[^\\'])'""", re.S | re.X)
+RUST_COMMENT_EDGE = re.compile(r"/\*|\*/")
+RUST_PLAIN_STRING = re.compile(r'"[\w./-]+"')
+RUST_ATTRIBUTE = r"\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*"
+RUST_INNER_ATTRIBUTES = re.compile(rf"\s*(?:#!{RUST_ATTRIBUTE})*")
+RUST_ITEM = re.compile(rf"(?P<attributes>(?:#{RUST_ATTRIBUTE})+)"
+                       r"|\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(?P<module>\w+)\s*(?P<end>[;{])"
+                       r"|\bmacro_rules\s*!\s*(?:r#)?(?P<macro>\w+)\s*(?=[({\[])"
+                       r"|\bpub\b\s*(?:\([^)]*\)\s*)?\buse\b(?P<reexport>[^;]*);|[{}]")
+RUST_BRACKET = re.compile(r"[(\[{]|[)\]}]")
+RUST_TEST = re.compile(r"#\[(?:[\w:]+::)?test(?:\b|\s*\()")
+RUST_CFG = re.compile(r"\[\s*cfg\s*\(([^\]]*)\)\s*\]")
+RUST_PATH = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
+# What holds in a local Linux test build, beside the crate's default features (default_features).
+RUST_LINUX_TEST_CFG = {("test", ""), ("unix", ""), ("debug_assertions", ""), ("target_os", "linux"),
+                       ("target_family", "unix")}
+
+
+def rust_code(text: str) -> str:
+    """Rust source without comments, and with only plain strings kept, so quoted code never counts as code."""
+    out, at = [], 0
+    while found := RUST_NOISE.search(text, at):
+        out.append(text[at:found.start()])
+        token, at = found.group(), found.end()
+        if token == "/*":  # Block comments nest.
+            depth = 1
+            while depth:
+                edge = RUST_COMMENT_EDGE.search(text, at)
+                if not edge:
+                    at = len(text)
+                    break
+                depth += 1 if edge.group() == "/*" else -1
+                at = edge.end()
+        out.append(" " if token.startswith("/") else token if RUST_PLAIN_STRING.fullmatch(token) else '""')
+    return "".join(out) + text[at:]
+
+
+def default_features(manifest: dict) -> set[str]:
+    """The features of the package itself that a plain `cargo test -p <package>` turns on."""
+    features, enabled = manifest.get("features", {}), set()
+    pending = ["default"] if "default" in features else []
+    while pending:
+        name = pending.pop()
+        # `dep:<crate>` and `<crate>/<feature>` turn on nothing a `cfg` of this package sees.
+        if name not in enabled and not re.search("[:/]", name):
+            enabled.add(name)
+            pending += features.get(name, ())
+    return enabled
+
+
+def rust_built(attributes: str, features: set[str]) -> bool:
+    """Whether every `cfg` in `attributes` holds in a local Linux test build with these Cargo features."""
+    def holds(tokens: list[str]) -> bool:
+        name = tokens.pop(0)
+        if tokens[:1] == ["("]:
+            tokens.pop(0)
+            values = []
+            while tokens[0] != ")":
+                values.append(holds(tokens))
+                if tokens[0] == ",":
+                    tokens.pop(0)
+            tokens.pop(0)
+            return not values[0] if name == "not" else any(values) if name == "any" else all(values)
+        value = ""
+        if tokens[:1] == ["="]:
+            value = tokens[1].strip('"')
+            del tokens[:2]
+        return value in features if name == "feature" else (name, value) in RUST_LINUX_TEST_CFG
+    return all(holds(re.findall(r'\w+|"[^"]*"|[(),=]', cfg)) for cfg in RUST_CFG.findall(attributes))
+
+
+def rust_group_end(code: str, at: int) -> int:
+    """The end of the bracketed group that opens at `at`. Rust source always balances its brackets."""
+    depth = 0
+    for bracket in RUST_BRACKET.finditer(code, at):
+        depth += 1 if bracket.group() in "([{" else -1
+        if not depth:
+            return bracket.end()
+    return len(code)
+
+
+def rust_inside(module: str, parent: str) -> bool:
+    """Whether `module` is `parent` or one of its descendants. The crate root is ""."""
+    return not parent or f"{module}::".startswith(f"{parent}::")
+
+
+def rust_tests(root: str, features: set[str]) -> tuple[dict[str, list[str]], Counter]:
+    """The module tree of the crate root `root`, read without a build: each file's module paths, and how many tests
+    each module (inline ones included) runs itself on Linux with `features` and without `--ignored`. A macro
+    that writes tests leaves every module that can see it without a known count: math.inf. Those are its own module
+    and the descendants, or the whole crate once it is exported, re-exported or under #[macro_use]."""
+    files: dict[str, list[str]] = {}
+    tests: Counter = Counter()
+    macros: list[tuple[str, str, bool]] = []  # (module, name, exported) of those that write tests
+    reexports: list[tuple[str, str]] = []  # (module, what its `pub use` names)
+
+    def runs(attributes: str) -> bool:
+        return bool(RUST_TEST.search(attributes)) and "#[ignore" not in attributes and rust_built(attributes, features)
+
+    def scope_built(code: str, at: int) -> bool:
+        """Whether the inner attributes of the file or inline module that starts at `at` keep it in the build."""
+        return rust_built(RUST_INNER_ATTRIBUTES.match(code, at).group(), features)
+
+    def walk(file: str, module: tuple[str, ...], owns_folder: bool, parents: tuple[str, ...]) -> None:
+        if file in parents or not (ROOT / file).is_file():
+            return
+        code = rust_code((ROOT / file).read_text(encoding="utf-8", errors="replace"))
+        if not scope_built(code, 0):
+            return
+        files.setdefault(file, []).append("::".join(module))
+        folder = posixpath.dirname(file)
+        # The crate root, a mod.rs and a #[path] file look for their modules beside them, any other file in its folder.
+        children = folder if owns_folder else file.removesuffix(".rs")
+        scopes: list[tuple[str, bool]] = []  # (inline module or "", built) of each open brace
+        attributes, attributes_end, at = "", -1, 0
+        while item := RUST_ITEM.search(code, at):
+            at = item.end()
+            built = all(live for _, live in scopes)
+            inline = [name for name, _ in scopes if name]
+            if item["attributes"]:
+                attributes, attributes_end = item["attributes"], at
+                if built and runs(attributes):
+                    tests["::".join((*module, *inline))] += 1
+                continue
+            if item.group() == "}":
+                if scopes:
+                    scopes.pop()
+                continue
+            if item.group() == "{":
+                scopes.append(("", True))
+                continue
+            own = attributes if attributes_end == item.start() else ""
+            built = built and rust_built(own, features)
+            if item["macro"]:
+                body, at = at, rust_group_end(code, at)
+                if built and any(runs(found["attributes"] or "") for found in RUST_ITEM.finditer(code, body, at)):
+                    macros.append(("::".join((*module, *inline)), item["macro"], "macro_export" in own))
+                continue
+            if item["reexport"]:
+                if built:
+                    reexports.append(("::".join((*module, *inline)), item["reexport"]))
+                continue
+            name = item["module"]
+            child = (*module, *inline, name)
+            if built and "macro_use" in own:  # Its macros reach the parent module.
+                reexports.append(("::".join(child), "*"))
+            if item["end"] == "{":
+                scopes.append((name, built and scope_built(code, at)))
+            elif built:
+                base = "/".join((children, *inline))
+                if path := RUST_PATH.search(own):
+                    target = posixpath.normpath(posixpath.join(base if inline else folder, path[1]))
+                    walk(target, child, True, (*parents, file))
+                elif (ROOT / f"{base}/{name}.rs").is_file():
+                    walk(f"{base}/{name}.rs", child, False, (*parents, file))
+                else:
+                    walk(f"{base}/{name}/mod.rs", child, True, (*parents, file))
+
+    walk(root, (), True, ())
+    for module, name, exported in macros:
+        # An importer can rename an escaped macro, so its calls cannot be found by name.
+        escaped = exported or any(rust_inside(user, module) and re.search(rf"\*|\b{name}\b", names)
+                                  for user, names in reexports)
+        seen = {module, *tests, *(m for modules in files.values() for m in modules)}
+        tests.update({m: math.inf for m in seen if escaped or rust_inside(m, module)})
+    return files, tests
+
+
+def hub_test_filters(paths: list[str]) -> list[str]:
+    """The changed orbit-hub modules whose tests fit within HUB_TARGETED_TEST_LIMIT, without those inside another one.
+    When the union exceeds the budget, greedily retain the smallest fitting modules instead of dropping all of them."""
+    files, tests = rust_tests(HUB_ROOT, default_features(ci_plan.read_toml(ROOT / HUB_FOLDER / "Cargo.toml")))
+    selected = set()
+    for module in {m for path in paths for m in files.get(path, ()) if m}:
+        if 0 < sum(n for name, n in tests.items() if rust_inside(name, module)) <= HUB_TARGETED_TEST_LIMIT:
+            selected.add(module)
+    filters = sorted(m for m in selected if not any(m != other and rust_inside(m, other) for other in selected))
+
+    # libtest matches a filter anywhere in a test's name, so count what these filters really run.
+    def matched_count(mods: list[str]) -> float:
+        return sum(n for name, n in tests.items() if any(f"{m}::" in f"{name}::" for m in mods))
+
+    if matched_count(filters) <= HUB_TARGETED_TEST_LIMIT:
+        return filters
+    kept: list[str] = []
+    for module in sorted(filters, key=lambda m: (matched_count([m]), m)):
+        if matched_count([*kept, module]) <= HUB_TARGETED_TEST_LIMIT:
+            kept.append(module)
+    return sorted(kept)
+
+
+def integration_roots(folder: str, manifest: dict) -> dict[str, str]:
+    """The root file of each integration test target that `cargo test --test <name>` can run for the crate at `folder`:
+    its [[test]] entries, and those Cargo discovers in `tests/`."""
+    found = {}
+    for path in (ROOT / folder / "tests").glob("[!.]*"):
+        root = path if path.suffix == ".rs" else path / "main.rs"
+        if root.is_file():
+            found[path.stem if root == path else path.name] = root.relative_to(ROOT).as_posix()
+    declared = {test["name"]: posixpath.normpath(posixpath.join(folder, test["path"])) if "path" in test
+                else found.get(test["name"], f"{folder}/tests/{test['name']}.rs") for test in manifest.get("test", ())}
+    # Cargo skips a target without its features, and one without the harness runs no #[test].
+    features = default_features(manifest)
+    roots = {test["name"]: declared[test["name"]] for test in manifest.get("test", ())
+             if test.get("harness", True) and features.issuperset(test.get("required-features", ()))}
+    if manifest["package"].get("autotests", True):
+        roots |= {name: root for name, root in found.items()
+                  if name not in declared and root not in declared.values()}
+    return roots
+
+
+def integration_targets(paths: list[str], folder: str) -> list[str]:
+    """The integration test targets of the crate at `folder` whose module tree holds a changed file and at least one
+    runnable test."""
+    manifest = ci_plan.read_toml(ROOT / folder / "Cargo.toml")
+    features = default_features(manifest)
+    selected = []
+    for name, root in integration_roots(folder, manifest).items():
+        files, tests = rust_tests(root, features)
+        if tests.total() and not files.keys().isdisjoint(paths):
+            selected.append(name)
+    return sorted(selected)
+
+
 def add_direct_tests(paths: list[str], steps: list[Step], info: dict, *, graphs=None, workspace=None) -> None:
-    """Run the unit tests of a few directly changed crates beside each workspace's `test` step, which stays deferred:
-    hosted CI runs their integration tests and every reverse dependent. A wide change gets no local test step."""
+    """Run the unit tests and the changed integration tests of a few directly changed crates beside each workspace's
+    `test` step, which stays deferred: hosted CI runs the rest and every reverse dependent. orbit-hub runs only the unit
+    tests of its changed modules. A wide change gets no local test step."""
+    keep_contracts = any(exporter_shape_input(p) for p in paths)
     tests = {s.group: s for s in steps
-             if s.group in DIRECT_TEST_WORKSPACES and s.label == "test" and not s.deferred and not s.needs}
+             if s.group in DIRECT_TEST_WORKSPACES and s.label == "test" and not s.deferred and not s.needs
+             and not (keep_contracts and s.group == "contracts")}
     if not tests:
         return
     crates, reason = {}, ""
-    if info.get("full") or "<workspace>" in info.get("conn_core", ()) or any(map(workspace_wide, paths)):
+    if info.get("full") or info.get("conservative") or any(map(workspace_wide, paths)):
         reason = "the change is cross-cutting"
     else:
         crates = direct_test_crates(paths, info, tests, graphs=graphs if graphs is not None else _root_graphs,
                                     workspace=workspace)
+        if keep_contracts and "orbit" in crates:
+            # The active `contracts` workspace `test` step already tests every contract package.
+            for name in contracts_members():
+                crates["orbit"].pop(name, None)
         count = len({name for group in crates.values() for name in group})
         if count > DIRECT_TEST_LIMIT:
             reason = f"{count} directly changed crates, over the limit of {DIRECT_TEST_LIMIT}"
-    for group, step in tests.items():
-        if reason:
+    if reason:
+        for step in tests.values():
             step.deferred = f"{DEFERRED_REASON}: {reason}"
-            continue
-        # Some contracts crates are Orbit members too: their own workspace tests them once.
-        elsewhere = HOSTED_TEST_PACKAGES | (set(crates.get("contracts", ())) if group == "orbit" else set())
-        local = {name: folder for name, folder in crates[group].items() if name not in elsewhere}
-        if not local:
-            continue
-        # --lib errors on a selection of binary-only crates such as orbit-dns.
-        lib = ["--lib"] if any((ROOT / folder / "src/lib.rs").is_file() for folder in local.values()) else []
+        return
+    # Some contracts crates are Orbit members too: their own workspace tests them once.
+    own = {group: {name: folder for name, folder in crates[group].items()
+                   if name != ci_plan.PROOF and (group != "orbit" or name not in crates.get("contracts", ()))}
+           for group in tests}
+    targets = {(group, name): found for group in own for name, folder in own[group].items()
+               if (found := integration_targets(paths, folder))}
+    if sum(map(len, targets.values())) > DIRECT_INTEGRATION_TEST_LIMIT:
+        targets = {}
+    for group, step in tests.items():
         cargo = orbit_cargo() if group == "orbit" else ("cargo",)
-        steps.insert(steps.index(step), Step(
-            group, DIRECT_TEST_LABEL, step.cwd,
-            [*cargo, "test", "--locked", *package_args(sorted(local)), *lib, "--bins"], step.env))
+        local = {name: folder for name, folder in own[group].items() if name not in HOSTED_TEST_PACKAGES}
+        added = []
+        if local:
+            # --lib errors on a selection of binary-only crates such as orbit-dns.
+            lib = ["--lib"] if any((ROOT / folder / "src/lib.rs").is_file() for folder in local.values()) else []
+            added.append(Step(group, DIRECT_TEST_LABEL, step.cwd,
+                              [*cargo, "test", "--locked", *package_args(sorted(local)), *lib, "--bins"], step.env))
+        if "orbit-hub" in own[group] and (filters := hub_test_filters(paths)):
+            added.append(Step(group, HUB_TARGETED_TEST_LABEL, step.cwd,
+                              [*cargo, "test", "--locked", "-p", "orbit-hub", "--bin", "orbit-hub", "--",
+                               "--test-threads=4", *(f"{m}::" for m in filters)], step.env))
+        for name in sorted(own[group]):
+            if found := targets.get((group, name)):
+                added.append(Step(group, f"{DIRECT_INTEGRATION_TEST_LABEL} ({name})", step.cwd,
+                                  [*cargo, "test", "--locked", "-p", name, *(a for t in found for a in ("--test", t)),
+                                   "--", "--test-threads=4"], step.env))
+        at = steps.index(step)
+        steps[at:at] = added
+
+
+def add_fast_contract_checks(paths: list[str], steps: list[Step]) -> None:
+    """Run fast cross-crate contract invariants on Linux --task-check before the deferred Orbit `test` step."""
+    added: list[Step] = []
+    if any(action_codes_input(p) for p in paths):
+        already = any(
+            not s.deferred and not s.needs and s.group == "orbit"
+            and s.label == f"{DIRECT_INTEGRATION_TEST_LABEL} (orbit-agent)"
+            and "action_codes" in s.argv
+            for s in steps
+        )
+        if not already:
+            added.append(Step(
+                "orbit", ACTION_CODES_LABEL, ".",
+                [*orbit_cargo(), "test", "--locked", "-p", "orbit-agent", "--test", "action_codes"],
+                {"CARGO_INCREMENTAL": "0"},
+            ))
+    if not GITHUB_APP_EVENTS_INPUTS.isdisjoint(paths):
+        already = any(
+            not s.deferred and not s.needs and s.group == "orbit" and s.label == DIRECT_TEST_LABEL
+            and "--lib" in s.argv
+            and any(s.argv[i:i + 2] == ["-p", "orbit-hub-projects"] for i in range(len(s.argv) - 1))
+            for s in steps
+        )
+        if not already:
+            added.append(Step(
+                "orbit", GITHUB_APP_EVENTS_LABEL, ".",
+                [*orbit_cargo(), "test", "--locked", "-p", "orbit-hub-projects", "--lib", "--",
+                 "--test-threads=4", *GITHUB_APP_EVENTS_FILTERS],
+                {"CARGO_INCREMENTAL": "0"},
+            ))
+    if any(hub_route_inventory_input(p) for p in paths):
+        has_api_contract = any(
+            not s.deferred and not s.needs and s.argv == ["contracts/check-hub-api.sh"]
+            for s in steps
+        )
+        has_targeted = any(
+            not s.deferred and not s.needs and s.group == "orbit" and s.label == HUB_TARGETED_TEST_LABEL
+            and "--test-threads=4" in s.argv
+            and any(f in HUB_ROUTE_INVENTORY_FILTER
+                    for f in s.argv[s.argv.index("--test-threads=4") + 1:])
+            for s in steps
+        )
+        if not has_api_contract and not has_targeted:
+            added.append(Step(
+                "orbit", HUB_ROUTE_INVENTORY_LABEL, ".",
+                [*orbit_cargo(), "test", "--locked", "-p", "orbit-hub", "--bin", "orbit-hub", "--",
+                 "--test-threads=4", HUB_ROUTE_INVENTORY_FILTER],
+                {"CARGO_INCREMENTAL": "0"},
+            ))
+    if not added:
+        return
+    at = next((i for i, s in enumerate(steps) if (s.group, s.label) == ("orbit", "test")), len(steps))
+    steps[at:at] = added
+
+
+# The proof of the agent's message bus. A change of the bus modules runs it whatever else it touches, since the modules' own
+# dependencies reach the root lockfile, and then add_direct_tests leaves every Rust test to hosted CI. It adds to that rule
+# and changes nothing of it.
+AGENT_BUS_PROOF_LABEL = "agent bus proof"
+AGENT_BUS_PROOF_INPUTS = {f"crates/agent/src/{name}.rs" for name in
+                          ("bus", "bus_tests", "bus_orders", "bus_orders_tests", "hub_calls", "hub_calls_tests",
+                           "test_bus", "transport", "transport_tests", "ways", "ways_tests")} | {
+                              "crates/hub/src/core_tests/core_agent_transport.rs"} | {f"crates/ai-forwarder/src/{name}.rs" for name in ("uplink", "uplink_tests")}
+
+
+@dataclass(frozen=True)
+class BusSuite:
+    """One step of the agent bus proof: the tests of one test program whose names begin with one of `modules`."""
+    modules: tuple[str, ...]
+    # The tests it must hold, each with its module: those that need a real orbit_bus::Bus and prove what no other one does.
+    required: tuple[str, ...] = ()
+    package: str = "orbit-agent"
+    target: tuple[str, ...] = ("--lib",)
+    # libtest matches parts of names, so a filter can match another suite's tests too.
+    skip: tuple[str, ...] = ()
+    # Runs the tests that compare the bus with a real nats-server, which are ignored elsewhere.
+    nats: bool = False
+
+
+def bus_suite(module: str, *required: str, **more) -> BusSuite:
+    """The suite of the library module `module`."""
+    return BusSuite((f"{module}::tests::",), tuple(f"{module}::tests::{name}" for name in required), **more)
+
+
+AGENT_BINARY = ("--bin", "orbit-agent")
+AGENT_BUS_PROOF_SUITES = {
+    "bus": bus_suite(
+        "bus", "the_connection_follows_the_bus_without_a_restart",
+        "the_certificate_is_renewed_before_it_ends_and_the_connection_stays",
+        "a_missing_malformed_or_changed_pin_connects_to_nothing",
+        "no_secret_of_the_node_reaches_a_log_an_error_or_the_hub",
+        "a_dialed_connection_is_a_new_one_beside_the_agents_own",
+        "a_kept_certificate_opens_a_connection_for_a_question_alone"),
+    "bus_orders": bus_suite(
+        "bus_orders", "a_running_order_is_joined_on_the_bus_that_the_connection_moved_to",
+        "a_running_order_is_joined_and_outlives_its_call_and_its_connection",
+        "an_order_first_seen_over_nats_does_not_run_again_over_the_bus",
+        "a_lost_reply_to_node_remove_tears_nothing_down",
+        "node_remove_ends_the_agent_only_after_its_receipt_is_stored",
+        "a_receipt_whose_confirmation_was_lost_is_offered_again_without_its_order",
+        "only_the_hubs_confirmation_of_a_receipt_ends_the_agent",
+        "no_receipt_is_offered_once_nobody_serves_the_orders",
+        "an_open_call_keeps_no_offer_alive_once_nobody_serves_the_orders",
+        "no_parameter_reaches_a_log_an_error_or_the_journal"),
+    "hub_calls": bus_suite(
+        "hub_calls", "every_valid_call_reaches_its_handler_over_the_bus",
+        "an_unknown_unreadable_or_panicking_call_fails_with_its_reason_alone",
+        "a_stalled_log_reader_delays_neither_another_reader_nor_a_call",
+        "a_closed_log_and_a_lost_connection_end_the_source",
+        "no_log_shows_what_a_call_or_a_live_log_holds"),
+    "journal": bus_suite("journal"),
+    "orders": bus_suite("orders", skip=("bus_orders::tests::",)),
+    "lane": bus_suite("lane", "bulk_requests_go_over_the_bus_and_wait_for_the_hub"),
+    "calls beside NATS": BusSuite(
+        ("hub_calls::tests::live_nats_",), ("hub_calls::tests::live_nats_every_call_gets_the_same_answer_over_both",),
+        nats=True),
+    "transport": bus_suite(
+        "transport", "the_bus_comes_first_and_without_it_the_agent_works_over_nats_and_moves_later",
+        "neither_way_is_an_error_and_a_node_that_may_not_ask_loses_no_time",
+        "an_origin_that_an_order_brings_takes_the_running_agent_to_the_bus",
+        "everything_on_the_line_goes_along_when_the_way_changes"),
+    "leaving NATS": BusSuite(
+        ("transport::tests::live_nats_",),
+        ("transport::tests::live_nats_each_queued_order_runs_once_and_then_the_connection_closes",
+         "transport::tests::live_nats_an_order_a_former_process_left_unacknowledged_is_finished_first",
+         "transport::tests::live_nats_a_restart_at_any_step_loses_and_repeats_nothing",
+         "transport::tests::live_nats_the_agent_stays_for_a_running_order_and_a_receipt_that_jetstream_forgot",
+         "transport::tests::live_nats_a_drain_waits_for_an_unreachable_server_and_goes_on_after_a_lost_session",
+         "transport::tests::live_nats_an_agent_on_nats_keeps_its_connection_until_it_leaves",
+         "transport::tests::live_nats_a_missing_consumer_keeps_nats_until_there_is_one_that_has_nothing_left",
+         "transport::tests::live_nats_only_a_consumer_that_reports_its_zeros_has_nothing_left",
+         "transport::tests::live_nats_no_parameter_reaches_the_log"),
+        nats=True),
+    "agent ways": BusSuite(
+        ("ways::tests::live_nats_", "process_states::tests::live_nats_"),
+        ("ways::tests::live_nats_an_installed_agent_learns_the_origin_and_moves_to_the_bus_while_it_runs",
+         "ways::tests::live_nats_an_agent_that_starts_on_the_bus_needs_no_nats_and_drains_it_later",
+         "ways::tests::live_nats_a_rolled_back_broker_takes_a_draining_agent_back_without_a_restart",
+         "ways::tests::live_nats_the_settings_an_agent_follows_come_over_the_bus_once_it_is_there",
+         "ways::tests::live_nats_a_report_that_nats_did_not_store_proves_no_health_whoever_sent_it",
+         "ways::tests::live_nats_an_update_is_confirmed_after_a_failed_bus_attempt_or_rolled_back",
+         "process_states::tests::live_nats_the_hub_gets_everything_over_the_bus_once_the_agent_is_there"),
+        target=AGENT_BINARY, nats=True),
+    "agent start": BusSuite(
+        ("ways::tests::the_bus_hears_", "ways::tests::an_agent_under_"),
+        ("ways::tests::the_bus_hears_nothing_of_a_node_before_its_firewall_is_restored",
+         "ways::tests::an_agent_under_its_legacy_name_stays_off_the_bus"),
+        target=AGENT_BINARY),
+    # The agent's library against the Hub's own records, callout and receipts.
+    "agent and Hub": BusSuite(
+        ("core_tests::core_agent_transport::live_nats_",),
+        ("core_tests::core_agent_transport::"
+         "live_nats_an_agent_finishes_its_move_to_the_identity_before_it_gets_on_the_bus",
+         "core_tests::core_agent_transport::live_nats_a_fresh_node_leaves_nats_on_its_consumers_own_word",
+         "core_tests::core_agent_transport::live_nats_an_admission_does_not_wait_for_the_consumer_that_it_asks_for",
+         "core_tests::core_agent_transport::"
+         "live_nats_a_restarted_hub_gets_the_result_of_an_order_that_an_agent_finishes_as_it_leaves"),
+        package="orbit-hub", target=("--bin", "orbit-hub"), nats=True),
+    "uplink": bus_suite(
+        "uplink", "model_access_over_the_bus_follows_notices_reconnects_and_another_hub",
+        "a_credential_request_over_the_bus_gets_the_hubs_decision",
+        "a_new_connection_and_another_hub_are_new_generations",
+        "only_its_own_notices_are_changes_and_a_refusal_keeps_its_code", package="orbit-ai-forwarder"),
+    "agent calls and logs": BusSuite(
+        ("executor::calls::", "executor::logs::", "executor::database::", "executor::bus::",
+         "executor::hub_switch::bus_tests::"),
+        ("executor::calls::tests::the_real_handler_answers_a_request_from_the_bus_and_opens_no_bad_log",
+         "executor::logs::controller::tests::a_stream_of_its_own_follows_a_log_and_says_when_it_went_away",
+         "executor::logs::controller::tests::a_dropped_stream_ends_its_source_and_a_node_serves_only_so_many",
+         "executor::database::object_tests::an_object_is_received_over_the_bus_chunk_by_chunk",
+         "executor::database::object_tests::a_dump_is_read_over_the_bus_for_an_import",
+         "executor::bus::tests::progress_goes_over_the_bus_in_order_and_never_holds_up_the_order",
+         "executor::hub_switch::bus_tests::hub_switch_vpn_and_broker_orders_mean_the_same_over_each_transport",
+         "executor::hub_switch::bus_tests::hub_switch_confirmation_needs_the_hub_and_the_prepared_step_and_counts_once",
+         "executor::hub_switch::bus_tests::hub_switch_rolls_back_at_the_deadline_with_both_ways_gone"),
+        target=AGENT_BINARY),
+    "agent settings": BusSuite(
+        ("egress_policy::", "observer::websocket_apps::", "ai_forwarder::", "github_credentials::", "wake::"),
+        ("egress_policy::tests::egress_over_the_bus_is_read_again_after_a_notice_and_after_a_missed_one",
+         "observer::websocket_apps::tests::"
+         "websocket_apps_over_the_bus_follow_notices_and_reconnects_without_a_nats_dial",
+         "ai_forwarder::tests::model_forwarding_over_the_bus_follows_notices_and_reconnects",
+         "github_credentials::tests::github_credentials_are_relayed_over_the_bus_and_stay_secret",
+         "wake::idle::tests::the_hub_says_over_the_bus_whether_an_instance_may_sleep",
+         "wake::tests::a_power_notice_goes_over_the_bus_until_the_hub_took_it"),
+        # The modules of the macOS forwarder and of its role end in the same words.
+        target=AGENT_BINARY, skip=("mac_ai_forwarder::", "executor::roles::")),
+    "agent reports": BusSuite(
+        ("observer::state::", "schedule_reports::", "process_states::"),
+        ("observer::state::tests::state_goes_over_the_bus_whole_at_each_connect_above_all_that_came_before",
+         "observer::state::tests::seq_is_monotonic_within_one_boot",
+         "schedule_reports::tests::an_unconfirmed_run_goes_over_the_bus_again_and_counts_once",
+         "process_states::tests::an_answer_lost_with_its_connection_holds_up_no_report_over_the_next_one",
+         "process_states::tests::a_report_that_the_hub_did_not_take_goes_out_again_before_the_next_look"),
+        target=AGENT_BINARY),
+    "agent firewall": BusSuite(
+        ("executor::firewall::confirm::",),
+        ("executor::firewall::confirm::tests::a_changed_firewall_is_confirmed_over_a_new_bus_connection_alone",),
+        target=AGENT_BINARY),
+    # What the Hub itself makes of the agent's reports.
+    "hub state": BusSuite(
+        ("presence::tests::a_node_", "bus_link::tests::a_node_is_certified_"),
+        ("presence::tests::a_node_that_reconnects_to_the_bus_is_taken_at_its_word_again",
+         "presence::tests::a_node_reports_over_the_bus_and_its_former_put_never_comes_back",
+         "bus_link::tests::a_node_is_certified_only_once_its_agent_moved_to_the_identity"),
+        package="orbit-hub-core"),
+}
+
+
+def agent_bus_step(name: str, suite: BusSuite) -> Step:
+    first, *others = suite.modules
+    argv = [*orbit_cargo(), "test", "--locked", "-p", suite.package, *suite.target, first, "--", *others,
+            "--test-threads=4", *(arg for part in suite.skip for arg in ("--skip", part)),
+            *(("--ignored",) if suite.nats else ())]
+    env, needs = {"CARGO_INCREMENTAL": "0"}, ""
+    if suite.nats:
+        if server := os.environ.get("ORBIT_TEST_NATS_SERVER") or shutil.which("nats-server"):
+            env["ORBIT_TEST_NATS_SERVER"] = server
+        else:
+            # A missing tool, so a strict run fails: without the comparison the proof is not whole.
+            needs = "nats-server (ORBIT_TEST_NATS_SERVER)"
+    return Step("orbit", f"{AGENT_BUS_PROOF_LABEL} {name}", ".", argv, env, needs=needs)
+
+
+def add_agent_bus_proof(paths: list[str], steps: list[Step]) -> None:
+    """Run the agent bus proof when a bus module changed, before the deferred `test` step."""
+    if AGENT_BUS_PROOF_INPUTS.isdisjoint(paths):
+        return
+    at = next((i for i, s in enumerate(steps) if (s.group, s.label) == ("orbit", "test")), len(steps))
+    steps[at:at] = [agent_bus_step(name, suite) for name, suite in AGENT_BUS_PROOF_SUITES.items()]
 
 
 PROVIDER_PROOF_SUITES = ("ai-router-release", "managed-cli")
@@ -1106,13 +1752,13 @@ def workspace_fmt_packages(cwd: str, paths: list[str]) -> list[str] | None:
     return sorted(packages)
 
 
-def will_run_locally_on_linux(s: Step) -> bool:
+def will_run_locally_on_linux(s: Step, keep_contracts: bool = False) -> bool:
     if s.deferred or s.needs or s.group == ALWAYS:
         return False
     if (s.group, " ".join(s.argv)) in TASK_CHECK_DEFERRED:
         return False
     if (s.group, s.label) in LINUX_TASK_CHECK_DEFERRED_STEPS:
-        return False
+        return keep_contracts and (s.group, s.label) in LINUX_CONTRACTS_SHAPE_STEPS
     return True
 
 
@@ -1120,6 +1766,7 @@ def scope_task_check_fmt(paths: list[str], steps: list[Step]) -> list[Step]:
     """Scope workspace-wide `cargo fmt --all -- --check` (and conn-server fast-lint fmt) to changed
     Cargo packages in Linux --task-check mode. Keeps full cargo fmt when rustfmt config, workspace
     Cargo.toml, or an unmapped `.rs` file changed."""
+    keep_contracts = any(exporter_shape_input(p) for p in paths)
     out: list[Step] = []
     for idx, s in enumerate(steps):
         if s.deferred:
@@ -1131,7 +1778,7 @@ def scope_task_check_fmt(paths: list[str], steps: list[Step]) -> list[Step]:
                 out.append(s)
             elif not pkgs:
                 # Omit fmt when zero workspace `.rs` files changed, unless it is the only runnable step left.
-                if not any(will_run_locally_on_linux(other) for other in (*out, *steps[idx + 1:])):
+                if not any(will_run_locally_on_linux(other, keep_contracts) for other in (*out, *steps[idx + 1:])):
                     out.append(s)
             else:
                 out.append(Step(s.group, s.label, s.cwd, ["cargo", "fmt", *package_args(pkgs), "--", "--check"],
@@ -1162,15 +1809,6 @@ def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs
             for step in steps:
                 if step.group in ("conn-core", "conn-server", "conn-ios") and not step.needs:
                     step.deferred = DEFERRED_REASON
-        manifest = ["--manifest-path", "crates/conn-hub-api/Cargo.toml"]
-        steps += [
-            Step("conn-hub-api", "generated client current", "conn/apps/server",
-                 ["cargo", "run", "--locked", "-q", *manifest, "--features", "gen", "--", "--check"],
-                 conn_cargo_env()),
-            Step("conn-hub-api", "test", "conn/apps/server",
-                 ["cargo", "test", "--locked", *manifest, "-p", "conn-hub-api"],
-                 conn_cargo_env(), deferred=DEFERRED_REASON),
-        ]
 
     # The hosted bindings job omits UniFFI for Swift-only changes. Indirect Rust changes
     # (crates conn-ffi depends on) defer UniFFI binding checks to hosted conn-ios CI.
@@ -1232,7 +1870,7 @@ def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, g
     if (any(p.startswith(surfaces.RELEASE_TOOL_WORKFLOWS) for p in paths)
             and ("conn-server-release-tools", "release tools") not in scoped):
         kept.append(release_tools_step())
-    groups = {"tooling"}
+    groups = {"tooling", "release-selection"}
     if any(surfaces.hub_inventory_input(p, ROOT) or p == "tools/ci-plan/gate_names.py" for p in paths):
         groups.add("hub-inventory")
     if any(surfaces.proofs_offline_input(p) for p in paths):
@@ -1250,12 +1888,14 @@ def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, g
     return scope_linux_steps(direct_paths, kept, info, graphs=graphs, workspace=workspace, trusted=trusted) + deferred
 
 
-def task_check_profile(steps: list[Step]) -> list[Step]:
-    """The task check's selection. On Linux: keep fast fmt/clippy/fast-lint/static validators and
-    add_direct_tests' steps local and defer heavy Rust test suites, flows, musl release builds, and hub-api
-    negative proofs to Hosted CI.
+def task_check_profile(steps: list[Step], paths: list[str] | tuple[str, ...] = ()) -> list[Step]:
+    """The task check's selection. On Linux: keep fast fmt/clippy/fast-lint/static validators,
+    add_direct_tests' steps, add_fast_contract_checks' steps, the Hub API contract, and (when exporter
+    or OpenAPI inputs change) the contracts workspace's tests and exporter shape proofs local, and defer
+    heavy Rust test suites, flows and musl release builds to Hosted CI.
     On a Mac: defer checks outside MAC_TASK_CHECK_GROUPS and MAC_TASK_CHECK_STEPS. Either way a
     step this platform cannot run stays inapplicable with its own reason: there is nothing here to defer."""
+    keep_contracts = not IS_MAC and any(exporter_shape_input(p) for p in paths)
     extra_deferred: list[Step] = []
     for s in steps:
         if s.needs and s.kind == "platform":
@@ -1273,6 +1913,8 @@ def task_check_profile(steps: list[Step]) -> list[Step]:
             s.argv = ["tools/check.sh", "--group", "fast-lint"]
             extra_deferred.append(Step("conn-server", "tools/check.sh --group rust", s.cwd,
                                        ["tools/check.sh", "--group", "rust"], deferred=DEFERRED_REASON))
+        elif keep_contracts and (s.group, s.label) in LINUX_CONTRACTS_SHAPE_STEPS:
+            continue
         elif ((s.group, " ".join(s.argv)) in TASK_CHECK_DEFERRED
               or (s.group, s.label) in LINUX_TASK_CHECK_DEFERRED_STEPS):
             s.deferred = DEFERRED_REASON
@@ -1562,6 +2204,7 @@ def main() -> int:
         p = sub.add_parser(name)
         g = p.add_mutually_exclusive_group()
         g.add_argument("--diff", help="A..B commit range")
+        g.add_argument("--since", metavar="A", help="commits since A plus uncommitted changes, untracked files included")
         g.add_argument("--paths", nargs="+")
         g.add_argument("--worktree", action="store_true", help="uncommitted changes only")
         p.add_argument("--task-check", action="store_true",
@@ -1641,7 +2284,9 @@ def plan_and_run(args: argparse.Namespace, report: str | None) -> int:
             if IS_LINUX:
                 steps = linux_task_check_steps(paths, steps, info)
                 add_direct_tests(paths, steps, info)
-            steps = task_check_profile(steps)
+                add_fast_contract_checks(paths, steps)
+                add_agent_bus_proof(paths, steps)
+            steps = task_check_profile(steps, paths)
             info["deferred"] = [f"[{s.group}] {s.label}" for s in steps if s.deferred]
         steps = always_steps() + steps
     except FileNotFoundError as error:

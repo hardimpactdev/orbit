@@ -1027,6 +1027,13 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     func settleThread(threadId: String, settled: Bool) async throws 
     
     /**
+     * Starts a voice call on an existing Codex thread with the WebRTC offer `sdp`. The call
+     * belongs to the session that is up now: without one it fails as disconnected, and it is
+     * never sent again after a reconnect.
+     */
+    func startVoiceCall(threadId: String, sdp: String)  -> VoiceCall
+    
+    /**
      * Stops the running turn on `thread_id` (`thread.stop`).
      *
      * # Errors
@@ -2032,6 +2039,22 @@ open func settleThread(threadId: String, settled: Bool)async throws   {
             liftFunc: { $0 },
             errorHandler: FfiConverterTypeFfiError_lift
         )
+}
+    
+    /**
+     * Starts a voice call on an existing Codex thread with the WebRTC offer `sdp`. The call
+     * belongs to the session that is up now: without one it fails as disconnected, and it is
+     * never sent again after a reconnect.
+     */
+open func startVoiceCall(threadId: String, sdp: String) -> VoiceCall  {
+    return try!  FfiConverterTypeVoiceCall_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_conncore_start_voice_call(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(threadId),
+        FfiConverterString.lower(sdp),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -4286,7 +4309,7 @@ public func FfiConverterTypeOfflineReader_lower(_ value: OfflineReader) -> UInt6
 
 
 /**
- * UniFFI handle to the Orbit Hub client, NATS realtime follower, and shared Tokio runtime handle.
+ * UniFFI handle to the Orbit Hub client, realtime follower, and shared Tokio runtime handle.
  */
 public protocol OrbitCoreProtocol: AnyObject, Sendable {
     
@@ -4541,6 +4564,12 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func reserveProject(projectId: Int64) async throws  -> FfiOrbitReservation
     
     /**
+     * Allows one new attempt after the Hub refused this device ([`OrbitListener::on_refused`]).
+     * Without a refusal, or without a follower, it does nothing.
+     */
+    func retryAfterAccessRefresh() 
+    
+    /**
      * Fetches one pull request view (`detail`, `activity`, `diff`, `file_contents`) from Orbit
      * Hub (`GET /api/v1/pull-requests/{project}/{number}`), returning the serialized
      * `HubPullRequestViewResponse` JSON object.
@@ -4586,16 +4615,16 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func startProjectThread(target: FfiOrbitProjectTarget, text: String, listener: CoreListener) async throws  -> FfiStartedOrbitThread
     
     /**
-     * Starts Orbit's realtime follower (`conn_orbit::realtime`: Orbit NATS `EVENTS` +
-     * `PROFILE_NOTICES`, plus a
-     * 30 s fallback poll) and forwards task/fleet/profile invalidations to `listener`. Binds
-     * the private profile channel from `GET /api/v1/conn/me` and renews it every 5 minutes.
+     * Starts Orbit's realtime follower (`conn_orbit::realtime`) and forwards what it hears to
+     * `listener`. The follower hears the Hub over its message bus, asks for a full read on each new
+     * connection, and polls only while it has none. Reads `GET /api/v1/conn/me` now and every 5 minutes.
      * Replaces any active follower.
      */
     func startRealtime(listener: OrbitListener) 
     
     /**
-     * Stops the active Orbit NATS realtime follower, if any. Safe to call more than once.
+     * Stops the active realtime follower, if any, with its connection and every task it started.
+     * Safe to call more than once.
      */
     func stopRealtime() 
     
@@ -4767,7 +4796,7 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     
 }
 /**
- * UniFFI handle to the Orbit Hub client, NATS realtime follower, and shared Tokio runtime handle.
+ * UniFFI handle to the Orbit Hub client, realtime follower, and shared Tokio runtime handle.
  */
 open class OrbitCore: OrbitCoreProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -5436,6 +5465,18 @@ open func reserveProject(projectId: Int64)async throws  -> FfiOrbitReservation  
 }
     
     /**
+     * Allows one new attempt after the Hub refused this device ([`OrbitListener::on_refused`]).
+     * Without a refusal, or without a follower, it does nothing.
+     */
+open func retryAfterAccessRefresh()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_orbitcore_retry_after_access_refresh(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
      * Fetches one pull request view (`detail`, `activity`, `diff`, `file_contents`) from Orbit
      * Hub (`GET /api/v1/pull-requests/{project}/{number}`), returning the serialized
      * `HubPullRequestViewResponse` JSON object.
@@ -5537,10 +5578,9 @@ open func startProjectThread(target: FfiOrbitProjectTarget, text: String, listen
 }
     
     /**
-     * Starts Orbit's realtime follower (`conn_orbit::realtime`: Orbit NATS `EVENTS` +
-     * `PROFILE_NOTICES`, plus a
-     * 30 s fallback poll) and forwards task/fleet/profile invalidations to `listener`. Binds
-     * the private profile channel from `GET /api/v1/conn/me` and renews it every 5 minutes.
+     * Starts Orbit's realtime follower (`conn_orbit::realtime`) and forwards what it hears to
+     * `listener`. The follower hears the Hub over its message bus, asks for a full read on each new
+     * connection, and polls only while it has none. Reads `GET /api/v1/conn/me` now and every 5 minutes.
      * Replaces any active follower.
      */
 open func startRealtime(listener: OrbitListener)  {try! rustCall() {
@@ -5553,7 +5593,8 @@ open func startRealtime(listener: OrbitListener)  {try! rustCall() {
 }
     
     /**
-     * Stops the active Orbit NATS realtime follower, if any. Safe to call more than once.
+     * Stops the active realtime follower, if any, with its connection and every task it started.
+     * Safe to call more than once.
      */
 open func stopRealtime()  {try! rustCall() {
         uniffiCallStatus in
@@ -5969,13 +6010,19 @@ public protocol OrbitListener: AnyObject, Sendable {
     func onTasksChanged(taskId: Int64?) 
     
     /**
-     * Fired when the Orbit NATS realtime follower transitions between `Connecting`, `Live`, and
-     * `Polling`.
+     * Fired when the realtime follower transitions between `Connecting`, `Live`, and `Polling`.
      */
     func onRealtimeStatus(status: FfiTasksLiveStatus) 
     
     /**
-     * Fired when a Node or Instance changed on the Orbit NATS `EVENTS` stream.
+     * Fired each time the Hub refuses this device: `NotANode` (`peer.identity_unknown`) or
+     * `AccessRequired` (`node_access.required`). Nothing asks the Hub by timer from then on, until
+     * [`OrbitCore::retry_after_access_refresh`] or a new start.
+     */
+    func onRefused(reason: FfiOrbitErrorReason) 
+    
+    /**
+     * Fired when a Node or Instance changed.
      */
     func onFleetChanged() 
     
@@ -6063,8 +6110,7 @@ open func onTasksChanged(taskId: Int64?)  {try! rustCall() {
 }
     
     /**
-     * Fired when the Orbit NATS realtime follower transitions between `Connecting`, `Live`, and
-     * `Polling`.
+     * Fired when the realtime follower transitions between `Connecting`, `Live`, and `Polling`.
      */
 open func onRealtimeStatus(status: FfiTasksLiveStatus)  {try! rustCall() {
         uniffiCallStatus in
@@ -6076,7 +6122,21 @@ open func onRealtimeStatus(status: FfiTasksLiveStatus)  {try! rustCall() {
 }
     
     /**
-     * Fired when a Node or Instance changed on the Orbit NATS `EVENTS` stream.
+     * Fired each time the Hub refuses this device: `NotANode` (`peer.identity_unknown`) or
+     * `AccessRequired` (`node_access.required`). Nothing asks the Hub by timer from then on, until
+     * [`OrbitCore::retry_after_access_refresh`] or a new start.
+     */
+open func onRefused(reason: FfiOrbitErrorReason)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_orbitlistener_on_refused(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeFfiOrbitErrorReason_lower(reason),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Fired when a Node or Instance changed.
      */
 open func onFleetChanged()  {try! rustCall() {
         uniffiCallStatus in
@@ -6173,6 +6233,30 @@ fileprivate struct UniffiCallbackInterfaceOrbitListener {
                 }
                 return uniffiObj.onRealtimeStatus(
                      status: try FfiConverterTypeFfiTasksLiveStatus_lift(status)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onRefused: { (
+            uniffiHandle: UInt64,
+            reason: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeOrbitListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onRefused(
+                     reason: try FfiConverterTypeFfiOrbitErrorReason_lift(reason)
                 )
             }
 
@@ -6966,6 +7050,166 @@ public func FfiConverterTypeThreadMcpApp_lift(_ handle: UInt64) throws -> Thread
 #endif
 public func FfiConverterTypeThreadMcpApp_lower(_ value: ThreadMcpApp) -> UInt64 {
     return FfiConverterTypeThreadMcpApp.lower(value)
+}
+
+
+
+
+
+
+/**
+ * One call this device owns, on the connection it started on. Releasing it hangs up.
+ */
+public protocol VoiceCallProtocol: AnyObject, Sendable {
+    
+    /**
+     * The next thing that happened. `None` after the end or an error.
+     *
+     * # Errors
+     *
+     * Returns [`FfiVoiceCallError`] once, when the call was refused or broke off.
+     */
+    func next() async throws  -> FfiVoiceCallEvent?
+    
+    /**
+     * Hangs up, also while the call starts. It returns at once, and a repeat changes nothing.
+     */
+    func stop() 
+    
+}
+/**
+ * One call this device owns, on the connection it started on. Releasing it hangs up.
+ */
+open class VoiceCall: VoiceCallProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_conn_ffi_fn_clone_voicecall(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_conn_ffi_fn_free_voicecall(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * The next thing that happened. `None` after the end or an error.
+     *
+     * # Errors
+     *
+     * Returns [`FfiVoiceCallError`] once, when the call was refused or broke off.
+     */
+open func next()async throws  -> FfiVoiceCallEvent?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_voicecall_next(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionTypeFfiVoiceCallEvent.lift,
+            errorHandler: FfiConverterTypeFfiVoiceCallError_lift
+        )
+}
+    
+    /**
+     * Hangs up, also while the call starts. It returns at once, and a repeat changes nothing.
+     */
+open func stop()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_voicecall_stop(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeVoiceCall: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = VoiceCall
+
+    public static func lift(_ handle: UInt64) throws -> VoiceCall {
+        return VoiceCall(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: VoiceCall) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> VoiceCall {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: VoiceCall, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeVoiceCall_lift(_ handle: UInt64) throws -> VoiceCall {
+    return try FfiConverterTypeVoiceCall.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeVoiceCall_lower(_ value: VoiceCall) -> UInt64 {
+    return FfiConverterTypeVoiceCall.lower(value)
 }
 
 
@@ -15980,7 +16224,7 @@ public struct FfiTaskDraftSubmission: Equatable, Hashable {
     public var status: String?
     public var issue: UInt32?
     /**
-     * `"automated"` or `"interactive"`.
+     * `"manual"` or `"autopilot"`.
      */
     public var mode: String?
     public var runner: FfiTaskRunner?
@@ -16022,7 +16266,7 @@ public struct FfiTaskDraftSubmission: Equatable, Hashable {
          * Left out, or `"backlog"`. A draft is never submitted in `todo`.
          */status: String?, issue: UInt32?, 
         /**
-         * `"automated"` or `"interactive"`.
+         * `"manual"` or `"autopilot"`.
          */mode: String?, runner: FfiTaskRunner?, 
         /**
          * A non-nil UUID picked once per draft and kept across retries. Save and start requires one.
@@ -16558,7 +16802,7 @@ public func FfiConverterTypeFfiTaskReadinessIssue_lower(_ value: FfiTaskReadines
 
 
 /**
- * The macOS runner of an interactive task (mirrors [`TaskRunner`]).
+ * The macOS runner of a task (mirrors [`TaskRunner`]).
  */
 public struct FfiTaskRunner: Equatable, Hashable {
     public var node: String
@@ -17888,6 +18132,117 @@ public func FfiConverterTypeFfiThreadKey_lower(_ value: FfiThreadKey) -> RustBuf
 
 
 /**
+ * An Orbit task the thread owns (mirrors [`conn_contract::ThreadOrbitTask`]).
+ */
+public struct FfiThreadOrbitTask: Equatable, Hashable {
+    public var taskId: Int64
+    /**
+     * The short ID people use, such as `ORB-12`.
+     */
+    public var taskKey: String
+    public var projectSlug: String
+    public var title: String
+    public var stage: String
+    public var gate: String?
+    public var queuePosition: Int64?
+    public var chainIndex: Int64?
+    public var chainTotal: Int64?
+    public var needsAttention: Bool
+    public var attentionReason: String?
+    public var pullRequestNumber: Int64?
+    public var pullRequestUrl: String?
+    public var updatedAt: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(taskId: Int64, 
+        /**
+         * The short ID people use, such as `ORB-12`.
+         */taskKey: String, projectSlug: String, title: String, stage: String, gate: String?, queuePosition: Int64?, chainIndex: Int64?, chainTotal: Int64?, needsAttention: Bool, attentionReason: String?, pullRequestNumber: Int64?, pullRequestUrl: String?, updatedAt: String) {
+        self.taskId = taskId
+        self.taskKey = taskKey
+        self.projectSlug = projectSlug
+        self.title = title
+        self.stage = stage
+        self.gate = gate
+        self.queuePosition = queuePosition
+        self.chainIndex = chainIndex
+        self.chainTotal = chainTotal
+        self.needsAttention = needsAttention
+        self.attentionReason = attentionReason
+        self.pullRequestNumber = pullRequestNumber
+        self.pullRequestUrl = pullRequestUrl
+        self.updatedAt = updatedAt
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiThreadOrbitTask: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiThreadOrbitTask: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiThreadOrbitTask {
+        return
+            try FfiThreadOrbitTask(
+                taskId: FfiConverterInt64.read(from: &buf), 
+                taskKey: FfiConverterString.read(from: &buf), 
+                projectSlug: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                stage: FfiConverterString.read(from: &buf), 
+                gate: FfiConverterOptionString.read(from: &buf), 
+                queuePosition: FfiConverterOptionInt64.read(from: &buf), 
+                chainIndex: FfiConverterOptionInt64.read(from: &buf), 
+                chainTotal: FfiConverterOptionInt64.read(from: &buf), 
+                needsAttention: FfiConverterBool.read(from: &buf), 
+                attentionReason: FfiConverterOptionString.read(from: &buf), 
+                pullRequestNumber: FfiConverterOptionInt64.read(from: &buf), 
+                pullRequestUrl: FfiConverterOptionString.read(from: &buf), 
+                updatedAt: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiThreadOrbitTask, into buf: inout [UInt8]) {
+        FfiConverterInt64.write(value.taskId, into: &buf)
+        FfiConverterString.write(value.taskKey, into: &buf)
+        FfiConverterString.write(value.projectSlug, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.stage, into: &buf)
+        FfiConverterOptionString.write(value.gate, into: &buf)
+        FfiConverterOptionInt64.write(value.queuePosition, into: &buf)
+        FfiConverterOptionInt64.write(value.chainIndex, into: &buf)
+        FfiConverterOptionInt64.write(value.chainTotal, into: &buf)
+        FfiConverterBool.write(value.needsAttention, into: &buf)
+        FfiConverterOptionString.write(value.attentionReason, into: &buf)
+        FfiConverterOptionInt64.write(value.pullRequestNumber, into: &buf)
+        FfiConverterOptionString.write(value.pullRequestUrl, into: &buf)
+        FfiConverterString.write(value.updatedAt, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiThreadOrbitTask_lift(_ buf: RustBuffer) throws -> FfiThreadOrbitTask {
+    return try FfiConverterTypeFfiThreadOrbitTask.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiThreadOrbitTask_lower(_ value: FfiThreadOrbitTask) -> RustBuffer {
+    return FfiConverterTypeFfiThreadOrbitTask.lower(value)
+}
+
+
+/**
  * A pull request linked to the thread, with what opening its record needs.
  */
 public struct FfiThreadPullRequest: Equatable, Hashable {
@@ -18305,7 +18660,8 @@ public struct FfiThreadSummary: Equatable, Hashable {
     public var effort: String?
     /**
      * The badge on the row's icon: what the thread itself or a child asks of the user, its
-     * goal's state, a failure or its work (desktop `sidebar/row_status.rs`). `None` draws none.
+     * goal's state, a failure or its work, else what its Orbit tasks say (desktop
+     * `sidebar/row_status.rs`). `None` draws none.
      * A lost connection is no property of the thread; the client puts it first.
      */
     public var rowStatus: FfiRowStatus?
@@ -18314,6 +18670,11 @@ public struct FfiThreadSummary: Equatable, Hashable {
      * under the row (desktop `SidebarAgents`). Idle and finished ones are left out.
      */
     public var agents: [FfiActiveAgent]
+    /**
+     * The Orbit tasks the thread owns. A thread that owns one is listed under Tasks unless it is
+     * settled or pinned.
+     */
+    public var orbitTasks: [FfiThreadOrbitTask]
     /**
      * The name the thread's Orbit Project shows: the Hub's display name (else its slug) where
      * the session's Hub identity covers the thread's environment, else Conn Server's slug. `None`
@@ -18346,13 +18707,18 @@ public struct FfiThreadSummary: Equatable, Hashable {
          */model: String?, effort: String?, 
         /**
          * The badge on the row's icon: what the thread itself or a child asks of the user, its
-         * goal's state, a failure or its work (desktop `sidebar/row_status.rs`). `None` draws none.
+         * goal's state, a failure or its work, else what its Orbit tasks say (desktop
+         * `sidebar/row_status.rs`). `None` draws none.
          * A lost connection is no property of the thread; the client puts it first.
          */rowStatus: FfiRowStatus?, 
         /**
          * Direct subagents that work or wait on a subagent of their own, in shell order, listed
          * under the row (desktop `SidebarAgents`). Idle and finished ones are left out.
          */agents: [FfiActiveAgent], 
+        /**
+         * The Orbit tasks the thread owns. A thread that owns one is listed under Tasks unless it is
+         * settled or pinned.
+         */orbitTasks: [FfiThreadOrbitTask] = [], 
         /**
          * The name the thread's Orbit Project shows: the Hub's display name (else its slug) where
          * the session's Hub identity covers the thread's environment, else Conn Server's slug. `None`
@@ -18383,6 +18749,7 @@ public struct FfiThreadSummary: Equatable, Hashable {
         self.effort = effort
         self.rowStatus = rowStatus
         self.agents = agents
+        self.orbitTasks = orbitTasks
         self.orbitProjectLabel = orbitProjectLabel
         self.orbitProjectIcon = orbitProjectIcon
     }
@@ -18424,6 +18791,7 @@ public struct FfiConverterTypeFfiThreadSummary: FfiConverterRustBuffer {
                 effort: FfiConverterOptionString.read(from: &buf), 
                 rowStatus: FfiConverterOptionTypeFfiRowStatus.read(from: &buf), 
                 agents: FfiConverterSequenceTypeFfiActiveAgent.read(from: &buf), 
+                orbitTasks: FfiConverterSequenceTypeFfiThreadOrbitTask.read(from: &buf), 
                 orbitProjectLabel: FfiConverterOptionString.read(from: &buf), 
                 orbitProjectIcon: FfiConverterOptionTypeFfiOrbitProjectIconFace.read(from: &buf)
         )
@@ -18451,6 +18819,7 @@ public struct FfiConverterTypeFfiThreadSummary: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.effort, into: &buf)
         FfiConverterOptionTypeFfiRowStatus.write(value.rowStatus, into: &buf)
         FfiConverterSequenceTypeFfiActiveAgent.write(value.agents, into: &buf)
+        FfiConverterSequenceTypeFfiThreadOrbitTask.write(value.orbitTasks, into: &buf)
         FfiConverterOptionString.write(value.orbitProjectLabel, into: &buf)
         FfiConverterOptionTypeFfiOrbitProjectIconFace.write(value.orbitProjectIcon, into: &buf)
     }
@@ -27576,6 +27945,297 @@ public func FfiConverterTypeFfiUserInputAnswerValue_lower(_ value: FfiUserInputA
 }
 
 
+
+/**
+ * Why a call ended.
+ */
+
+public enum FfiVoiceCallEnd: Equatable, Hashable {
+    
+    /**
+     * This client hung up.
+     */
+    case stopped
+    /**
+     * Codex ended it.
+     */
+    case closed
+    /**
+     * Codex reported an error on it.
+     */
+    case failed
+    /**
+     * The thread's Codex session went away.
+     */
+    case lost
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiVoiceCallEnd: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiVoiceCallEnd: FfiConverterRustBuffer {
+    typealias SwiftType = FfiVoiceCallEnd
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiVoiceCallEnd {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .stopped
+        
+        case 2: return .closed
+        
+        case 3: return .failed
+        
+        case 4: return .lost
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiVoiceCallEnd, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .stopped:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .closed:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .failed:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .lost:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVoiceCallEnd_lift(_ buf: RustBuffer) throws -> FfiVoiceCallEnd {
+    return try FfiConverterTypeFfiVoiceCallEnd.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVoiceCallEnd_lower(_ value: FfiVoiceCallEnd) -> RustBuffer {
+    return FfiConverterTypeFfiVoiceCallEnd.lower(value)
+}
+
+
+
+/**
+ * Why a call did not start or broke off. The messages are safe to show.
+ */
+public 
+enum FfiVoiceCallError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+
+    
+    
+    /**
+     * An older server: it has no voice calls.
+     */
+    case Unavailable
+    case Forbidden
+    /**
+     * A turn, an active goal or another call runs on the thread. It is left alone.
+     */
+    case Busy(reason: String
+    )
+    case Refused(reason: String
+    )
+    case Disconnected
+    case Failed
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
+}
+
+#if compiler(>=6)
+extension FfiVoiceCallError: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiVoiceCallError: FfiConverterRustBuffer {
+    typealias SwiftType = FfiVoiceCallError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiVoiceCallError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .Unavailable
+        case 2: return .Forbidden
+        case 3: return .Busy(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 4: return .Refused(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 5: return .Disconnected
+        case 6: return .Failed
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiVoiceCallError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case .Unavailable:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .Forbidden:
+            writeInt(&buf, Int32(2))
+        
+        
+        case let .Busy(reason):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case let .Refused(reason):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case .Disconnected:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .Failed:
+            writeInt(&buf, Int32(6))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVoiceCallError_lift(_ buf: RustBuffer) throws -> FfiVoiceCallError {
+    return try FfiConverterTypeFfiVoiceCallError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVoiceCallError_lower(_ value: FfiVoiceCallError) -> RustBuffer {
+    return FfiConverterTypeFfiVoiceCallError.lower(value)
+}
+
+
+/**
+ * What happened on a call: the answer once, then the end once.
+ */
+
+public enum FfiVoiceCallEvent: Equatable, Hashable {
+    
+    /**
+     * The remote description for the peer connection.
+     */
+    case answer(sdp: String
+    )
+    case ended(reason: FfiVoiceCallEnd
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiVoiceCallEvent: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiVoiceCallEvent: FfiConverterRustBuffer {
+    typealias SwiftType = FfiVoiceCallEvent
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiVoiceCallEvent {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .answer(sdp: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .ended(reason: try FfiConverterTypeFfiVoiceCallEnd.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiVoiceCallEvent, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .answer(sdp):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(sdp, into: &buf)
+            
+        
+        case let .ended(reason):
+            writeInt(&buf, Int32(2))
+            FfiConverterTypeFfiVoiceCallEnd.write(reason, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVoiceCallEvent_lift(_ buf: RustBuffer) throws -> FfiVoiceCallEvent {
+    return try FfiConverterTypeFfiVoiceCallEvent.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVoiceCallEvent_lower(_ value: FfiVoiceCallEvent) -> RustBuffer {
+    return FfiConverterTypeFfiVoiceCallEvent.lower(value)
+}
+
+
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
@@ -29211,6 +29871,30 @@ fileprivate struct FfiConverterOptionTypeFfiUploadStatus: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiVoiceCallEvent: FfiConverterRustBuffer {
+    typealias SwiftType = FfiVoiceCallEvent?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiVoiceCallEvent.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiVoiceCallEvent.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionSequenceString: FfiConverterRustBuffer {
     typealias SwiftType = [String]?
 
@@ -30684,6 +31368,31 @@ fileprivate struct FfiConverterSequenceTypeFfiThreadKey: FfiConverterRustBuffer 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiThreadOrbitTask: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiThreadOrbitTask]
+
+    public static func write(_ value: [FfiThreadOrbitTask], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiThreadOrbitTask.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiThreadOrbitTask] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiThreadOrbitTask]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiThreadOrbitTask.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiThreadPullRequest: FfiConverterRustBuffer {
     typealias SwiftType = [FfiThreadPullRequest]
 
@@ -31907,6 +32616,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_conncore_settle_thread() != 64028) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_conncore_start_voice_call() != 59148) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_conncore_stop_thread() != 56935) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -32054,6 +32766,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_reserve_project() != 16040) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_retry_after_access_refresh() != 3057) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_orbitcore_show_pull_request_view_json() != 26672) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -32066,10 +32781,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_start_project_thread() != 49625) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_start_realtime() != 43584) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_start_realtime() != 41704) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_stop_realtime() != 47588) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_stop_realtime() != 50130) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_sync_projects() != 5549) {
@@ -32120,16 +32835,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitlistener_on_tasks_changed() != 39529) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_realtime_status() != 18806) {
+    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_realtime_status() != 31452) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_fleet_changed() != 28361) {
+    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_refused() != 11260) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_profile_changed() != 28485) {
+    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_fleet_changed() != 20845) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_pull_requests_changed() != 469) {
+    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_profile_changed() != 30247) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_pull_requests_changed() != 61840) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_ffitextfits_fits() != 56087) {
@@ -32244,6 +32962,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_sessionlistener_on_thread_deleted() != 2089) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_voicecall_next() != 21976) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_voicecall_stop() != 30311) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_constructor_conncore_connect() != 19757) {

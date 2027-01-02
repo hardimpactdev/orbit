@@ -315,6 +315,9 @@ impl Item {
         let name = vendor.name();
         let version = update.release.version.to_string();
         let mut digests = BTreeMap::from([("linux-x64".to_owned(), update.release.integrity)]);
+        if let Some(arm64) = update.release.linux_arm64 {
+            digests.insert("linux-arm64".to_owned(), arm64.integrity);
+        }
         if let Some(mac) = update.release.darwin_arm64 {
             digests.insert("darwin-arm64".to_owned(), mac.integrity);
         }

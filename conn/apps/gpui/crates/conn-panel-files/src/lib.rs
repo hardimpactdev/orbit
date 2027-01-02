@@ -4527,6 +4527,8 @@ mod php_navigation_tests {
     /// row in the tree and its bar stay.
     #[gpui_kit::test]
     fn a_stale_load_never_reopens_the_previous_file(cx: &mut TestAppContext) {
+        // The connection's driver answers a read from its own thread.
+        cx.executor().allow_parking();
         let server = MockDefinitionServer::start(Arc::new(|_, _| ("404 Not Found", "{}".into())));
         let (mut visual, files, _events) =
             mount_php_panel(cx, server.conn.clone(), "<?php\n".into());

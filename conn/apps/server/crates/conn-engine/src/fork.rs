@@ -166,6 +166,8 @@ pub(crate) fn thread_fork(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let mut target = source.clone();
     if let Some(map) = target.as_object_mut() {
         map.remove("delegatedFrom");
+        // A task has one owner thread, and it stays the source.
+        map.remove(crate::orbit_tasks::FIELD);
     }
     if let Some(links) = target["pullRequests"].as_array_mut() {
         for link in links {

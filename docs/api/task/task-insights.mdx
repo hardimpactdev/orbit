@@ -29,11 +29,24 @@ In this excerpt from `data.current`, one of four tasks is automated maintenance.
 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the [`tasks`](/concepts/tasks) extension to be enabled (`409 extension.disabled` when off).
+- **Metrics**: The node that runs [Metrics](/concepts/metrics#tasks-report) computes the report. See [Availability](#availability).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-insights` when `tasks` is enabled.
 - Omit `project_id` to include all Projects. The default period is `30d`.
 - **Periods**: Choose `1h`, `3h`, `6h`, `12h`, `24h`, `7d` or `30d`. Any other value answers `422 validation_failed`. `to` is the next UTC boundary of the period's interval, so the period includes the interval in progress. `from` is inclusive and `to` is exclusive. `previous` covers the window of equal length that ends at `from`.
 - **Rows**: A row is a top-level task whose pull request merged, counted at the merge, or that completed, failed or was cancelled without one, counted when it ended. The per-Project summary counts merges at the same time.
 - Counts start at zero. Shares are fractions from 0 to 1. A share is `null` when its denominator is zero and `0` when there are samples but none qualify.
+
+## Availability
+
+The report needs the [`metrics`](/concepts/metrics) extension. Its node keeps a copy of the facts about your tasks and computes every number from that. The report includes every change Orbit had recorded when you asked.
+
+When the node cannot give that report, the answer is `503 task_insights.unavailable`. It never holds partial or empty numbers. `error.details.reason` says why:
+
+| Reason | Meaning | What to do |
+| --- | --- | --- |
+| `metrics_missing` | Metrics is disabled, or runs on no node. | [Enable Metrics](/api/metrics/enable). |
+| `node_unavailable` | The Metrics node is offline, did not answer within 10 seconds, or runs an `orbit-agent` without this report. | Check the node and update its agent. |
+| `catching_up` | The copy misses a change. After a change to a task this lasts about 2 seconds. It takes longer right after you enable Metrics or restore a backup of the Hub, as Orbit makes a new copy. | Try again. |
 
 ## Numbers
 
@@ -61,7 +74,7 @@ In this excerpt from `data.current`, one of four tasks is automated maintenance.
 | `pr_first_pass` | Share of merged rows with a pull request and complete revision history (`task_published_revisions`) that had exactly one published revision and no review round that requested changes. Older rows whose revision history is incomplete are excluded. |
 | `touchless_share` | Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Hub release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded `task:start`, `task:wake`, `task:turn`, `task:resolve-conflicts`, `task:complete`, `task:request-changes`, `task:model-set` or `task:cancel` after the task was ready, and with no person (a GitHub sender that is not a bot) converting its pull request to a draft, marking it ready for review, adding it to the merge queue, reopening it or removing it from the queue. Moving a task out of the backlog and `task:finish` do not count, nor does Orbit's own GitHub App. Tasks created before Orbit recorded task Activity targets are not judged, nor is a merge still waiting for its verified deploy or with no merge commit recorded to verify it by. |
 | `review_rounds` | Review verdicts per reviewed subtask. |
-| `checks_reruns` | Mean per merged row of executed Hub check reruns after the first run (`task_checks` with `status` `passed` or `failed`, `runs - 1`, never below zero), counting both same-commit reruns and runs triggered by a new revision. `null` when there are no merged rows. |
+| `checks_reruns` | Mean per merged row of executed Hub check reruns after the first run (`task_checks` with `status` `passed`, `unconfigured` or `failed`, `runs - 1`, never below zero), counting both same-commit reruns and runs triggered by a new revision. `null` when there are no merged rows. |
 | `stuck_prs` | Live count of open task pull requests created more than two hours ago, independent of the requested period. Reported in `current`; `null` in `previous` and trend buckets. |
 
 The five deploy and maintenance fields appear in `current`, `previous` and each `daily` or `hourly` bucket. Older Hubs may omit them.
@@ -163,3 +176,4 @@ Flags count when they were raised. Runs count when Conn says they failed, also w
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `422` | `validation_failed` | Invalid query parameters. |
+| `503` | `task_insights.unavailable` | The Metrics node gives no report now. See [Availability](#availability). |

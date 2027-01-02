@@ -18,7 +18,7 @@ use conn_orbit::{TaskDraftSubmission, TaskRunner, TaskSubmitError};
 
 use crate::orbit::{FfiTaskSummary, OrbitCore};
 
-/// The macOS runner of an interactive task (mirrors [`TaskRunner`]).
+/// The macOS runner of a task (mirrors [`TaskRunner`]).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiTaskRunner {
     pub node: String,
@@ -38,7 +38,7 @@ pub struct FfiTaskDraftSubmission {
     /// Left out, or `"backlog"`. A draft is never submitted in `todo`.
     pub status: Option<String>,
     pub issue: Option<u32>,
-    /// `"automated"` or `"interactive"`.
+    /// `"manual"` or `"autopilot"`.
     pub mode: Option<String>,
     pub runner: Option<FfiTaskRunner>,
     /// A non-nil UUID picked once per draft and kept across retries. Save and start requires one.
@@ -361,7 +361,7 @@ mod tests {
         hub.save(FfiTaskDraftSubmission {
             status: Some("backlog".to_owned()),
             issue: Some(42),
-            mode: Some("interactive".to_owned()),
+            mode: Some("manual".to_owned()),
             runner: Some(FfiTaskRunner {
                 node: "nick".to_owned(),
                 vm_template: "nick-vm".to_owned(),
@@ -377,7 +377,7 @@ mod tests {
         let body = &hub.bodies()[0];
         assert_eq!(body["status"], json!("backlog"));
         assert_eq!(body["issue"], json!(42));
-        assert_eq!(body["mode"], json!("interactive"));
+        assert_eq!(body["mode"], json!("manual"));
         assert_eq!(
             body["runner"],
             json!({ "node": "nick", "vm_template": "nick-vm" })

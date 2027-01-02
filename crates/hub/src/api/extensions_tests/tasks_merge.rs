@@ -68,6 +68,9 @@ const GROUP: &str = "ffffffffffffffffffffffffffffffffffffffff";
 const ACTIONS_TOKEN: &str = "ghs_tasks_actions";
 /// The token that may only run failed jobs again.
 const RERUN_TOKEN: &str = "ghs_tasks_actions_rerun";
+/// The trees `.github` and `.github/workflows` of the head whose root tree was read last.
+const GITHUB_TREE: &str = "1111111111111111111111111111111111111111";
+const WORKFLOWS_TREE: &str = "2222222222222222222222222222222222222222";
 /// The first job ID the fixture gives a run with a log.
 const JOB: u64 = 9000;
 const BUILD_NODE: &str = "factory-build";
@@ -98,6 +101,16 @@ struct GitHub {
     /// Raw pages for malformed responses and checks from other Apps.
     check_page: Option<Value>,
     status_page: Option<Value>,
+    /// GitHub reports no check run and no commit status on a pull request's head while set.
+    silent: bool,
+    /// The files in `.github/workflows` by head. A head without any has no `.github` either.
+    workflows: HashMap<String, Vec<&'static str>>,
+    /// How GitHub answers the root tree of a head, in place of the live one.
+    root_tree: Option<(StatusCode, Value)>,
+    /// The head whose root tree was read last.
+    tree_head: String,
+    /// What changes once, right after the read of a head's root tree, which is the last read of its CI.
+    after_tree: Option<fn(&mut GitHub)>,
     /// A push between reconciliation and the admission read under the task lock.
     push_after_checks: Option<&'static str>,
     queue_reply: Option<Value>,
@@ -149,6 +162,10 @@ struct GitHub {
     target_reads: usize,
     /// The queue events of each pull request, oldest first, as `QueueTarget` answers them.
     timeline: HashMap<u64, Vec<Value>>,
+    /// Explicit draft timeline events (`ConvertToDraftEvent` / `ReadyForReviewEvent`) for `DraftOrigin`.
+    draft_events: HashMap<u64, Vec<Value>>,
+    /// Pull requests opened directly as drafts (empty `DraftOrigin` timeline rather than simulated human redraft).
+    opened_as_draft: std::collections::HashSet<u64>,
     /// Pauses this `QueueTarget` read, counted from one, while a test changes GitHub or the Hub.
     pause_target: Option<(
         usize,
@@ -251,6 +268,7 @@ fn serve(github: MockGitHub) -> String {
         .route("/pulls/{number}", get(pull).patch(close_pull))
         .route("/pulls/{number}/files", get(actions::files))
         .route("/git/commits/{sha}", get(actions::commit))
+        .route("/git/trees/{sha}", get(git_tree))
         .route("/pulls/{number}/reviews", get(pull_reviews))
         .route("/pulls/{number}/merge", axum::routing::put(merge_pull))
         .route(
@@ -478,9 +496,7 @@ async fn pull(
     Json(pr).into_response()
 }
 
-/// Every open pull request the fixture serves from [`GitHub::pulls`].
-/// `PATCH /pulls/{number}` with a `title` and `body` changes the text. With `{"state": "closed"}` it closes an open pull request; one that merged is refused with
-/// `422`, as GitHub refuses it.
+/// A patch changes only the supplied text fields. Closing a merged pull request returns `422`.
 async fn close_pull(
     State(github): State<MockGitHub>,
     Path(number): Path<u64>,
@@ -490,14 +506,17 @@ async fn close_pull(
     use axum::http::StatusCode as Status;
     use axum::response::IntoResponse as _;
     token_auth(&headers);
-    if body.get("title").is_some() {
+    if body.get("title").is_some() || body.get("body").is_some() {
         let mut github = github.lock().unwrap();
         if github.text_fails {
             return Status::INTERNAL_SERVER_ERROR.into_response();
         }
         let pull = github.pulls.get_mut(&number).unwrap();
-        pull["title"] = body["title"].clone();
-        pull["body"] = body["body"].clone();
+        for field in ["title", "body"] {
+            if let Some(value) = body.get(field) {
+                pull[field] = value.clone();
+            }
+        }
         return Json(pull.clone()).into_response();
     }
     assert_eq!(body, json!({"state": "closed"}));
@@ -603,6 +622,10 @@ async fn checks(
     if let Some(page) = &github.check_page {
         return Ok(Json(page.clone()));
     }
+    let extra_commit = github.commits.contains_key(sha.as_str());
+    if github.silent && !extra_commit && !matches!(sha.as_str(), BASE | GROUP) {
+        return Ok(Json(json!({"total_count": 0, "check_runs": []})));
+    }
     if sha == BASE && github.base_fails {
         return Err(StatusCode::BAD_GATEWAY);
     }
@@ -613,6 +636,7 @@ async fn checks(
             .get(sha.as_str())
             .cloned()
             .unwrap_or_default(),
+        sha if github.commits.contains_key(sha) => github.commits[sha].clone(),
         HEAD | MOVED | PENDING | WRONG_CHECK => github.actions.clone(),
         sha if github.known.contains_key(sha) => github.actions.clone(),
         _ => panic!("unexpected commit {sha}"),
@@ -633,8 +657,9 @@ async fn checks(
         let job = if sha == BASE || github.tip == Some(sha.as_str()) {
             actions::base_job(&github, &sha, name)
                 .or_else(|| Some((workflow, job_id(&github, name)?)))
-        } else if sha == GROUP {
-            actions::group_job(&github, name).map(|job| (workflow, job))
+        } else if sha == GROUP || extra_commit {
+            actions::group_job_for(&github, &sha, name)
+                .map(|job| (actions::group_workflow_run(&github, &sha, name), job))
         } else {
             actions::head_job(&github, name).map(|job| (workflow, job))
         };
@@ -657,8 +682,10 @@ async fn statuses(
     token_auth(&headers);
     let mut github = github.lock().unwrap();
     let known = github.known.get(sha.as_str()).copied();
+    let extra_commit = github.commits.contains_key(sha.as_str());
     assert!(
         known.is_some()
+            || extra_commit
             || matches!(
                 sha.as_str(),
                 HEAD | MOVED | PENDING | WRONG_CHECK | BASE | GROUP
@@ -668,9 +695,12 @@ async fn statuses(
     if let Some(page) = &github.status_page {
         return Json(page.clone());
     }
+    if github.silent && !extra_commit && !matches!(sha.as_str(), BASE | GROUP) {
+        return Json(json!({"sha": sha, "total_count": 0, "statuses": []}));
+    }
     let status = if let Some(known) = known {
         known
-    } else if matches!(sha.as_str(), BASE | GROUP) {
+    } else if extra_commit || matches!(sha.as_str(), BASE | GROUP) {
         "success"
     } else if github.failing_ci {
         "failure"
@@ -682,6 +712,50 @@ async fn statuses(
     Json(json!({"sha": sha, "total_count": 1, "statuses": [
         {"context": "test", "state": status}
     ]}))
+}
+
+/// One directory of a pull request's exact live head. Any other commit or tree fails the test.
+async fn git_tree(
+    State(github): State<MockGitHub>,
+    Path(sha): Path<String>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    token_auth(&headers);
+    assert_eq!(query, None, "one directory at a time");
+    let mut github = github.lock().unwrap();
+    let directory = |name: &str, sha: &str| json!([{"path": name, "type": "tree", "sha": sha}]);
+    let files = |github: &GitHub, head: &str| github.workflows.get(head).cloned();
+    let entries = match sha.as_str() {
+        GITHUB_TREE => directory("workflows", WORKFLOWS_TREE),
+        WORKFLOWS_TREE => files(&github, &github.tree_head)
+            .unwrap()
+            .iter()
+            .map(|file| json!({"path": file, "type": "blob", "sha": BASE}))
+            .collect(),
+        head => {
+            assert!(
+                github
+                    .pulls
+                    .values()
+                    .any(|pull| pull["head"]["sha"] == head),
+                "{head} is no pull request's head"
+            );
+            head.clone_into(&mut github.tree_head);
+            let entries = files(&github, head)
+                .map_or_else(|| json!([]), |_| directory(".github", GITHUB_TREE));
+            let answer = github.root_tree.clone();
+            if let Some(change) = github.after_tree.take() {
+                change(&mut github);
+            }
+            if let Some((status, body)) = answer {
+                return (status, Json(body)).into_response();
+            }
+            entries
+        }
+    };
+    Json(json!({"sha": sha, "tree": entries, "truncated": false})).into_response()
 }
 
 /// The job the fixture's run named `name` reports, when it has a log.
@@ -817,15 +891,45 @@ async fn graphql(
         return queue_target(&github, &body["variables"]).await;
     }
     let mut github = github.lock().unwrap();
+    if query.contains("query DraftOrigin") {
+        let number = pr_number(&body["variables"]["id"]);
+        let is_draft = github
+            .pulls
+            .get(&number)
+            .and_then(|pr| pr["draft"].as_bool())
+            .unwrap_or(false);
+        let nodes = if let Some(events) = github.draft_events.get(&number) {
+            events.last().cloned().into_iter().collect::<Vec<_>>()
+        } else if is_draft && !github.opened_as_draft.contains(&number) {
+            // Existing fixtures create ready PRs via `pull_json` and mutate `pull["draft"] = true`
+            // directly to simulate a human redraft.
+            vec![json!({"__typename": "ConvertToDraftEvent", "actor": {"__typename": "User"}})]
+        } else {
+            Vec::new()
+        };
+        return Json(json!({"data": {"node": {
+            "isDraft": is_draft,
+            "timelineItems": {"nodes": nodes}
+        }}}));
+    }
     let draft = query.contains("convertPullRequestToDraft");
     if draft || query.contains("markPullRequestReadyForReview") {
         let number = pr_number(&body["variables"]["id"]);
         github.ready_calls += usize::from(!draft);
-        let pull = github.pulls.get_mut(&number).unwrap();
-        assert_ne!(pull["draft"], draft);
-        pull["draft"] = json!(draft);
+        let (head, is_draft) = {
+            let pull = github.pulls.get_mut(&number).unwrap();
+            assert_ne!(pull["draft"], draft);
+            pull["draft"] = json!(draft);
+            (pull["head"]["sha"].clone(), draft)
+        };
+        let event = if is_draft {
+            json!({"__typename": "ConvertToDraftEvent", "actor": {"__typename": "Bot", "databaseId": 18}})
+        } else {
+            json!({"__typename": "ReadyForReviewEvent"})
+        };
+        github.draft_events.entry(number).or_default().push(event);
         return Json(
-            json!({"data":{"change":{"pullRequest":{"headRefOid":pull["head"]["sha"],"isDraft":draft}}}}),
+            json!({"data":{"change":{"pullRequest":{"headRefOid":head,"isDraft":is_draft}}}}),
         );
     }
     if query.contains("query QueueEntry") {
@@ -917,7 +1021,9 @@ async fn task(project: i64, branch: &str, node: &str) -> (i64, i64) {
     )
     .await
     .unwrap();
-    instances::restrict_guest(instance.id).await.unwrap();
+    instances::restrict_guest(instance.id, instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     instances::set_status(instance.id, "active", now)
         .await
         .unwrap();
@@ -1094,6 +1200,7 @@ fn node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
         }
         rpc::kind::TASK_HISTORY => Ok(crate::api::tests::history_answer(params)),
         rpc::kind::TASK_METRICS => Ok(json!({"usage":{"Err":""}, "line_diff":{"Err":""}})),
+        action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
         _ => panic!("unexpected order {kind}"),
     }
 }

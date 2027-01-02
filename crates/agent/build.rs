@@ -40,9 +40,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         writeln!(constants, "pub const {identifier}_MINORS: &[Minor] = &[")?;
         for (minor, pin) in catalog.minors {
+            let linux_arm64 = match &pin.linux_arm64 {
+                Some(arm64) => format!(
+                    "Some(Artifact {{ url: {:?}, sha256: {:?} }})",
+                    arm64.url, arm64.sha256
+                ),
+                None => "None".to_owned(),
+            };
             writeln!(
                 constants,
-                "    Minor {{ minor: {minor:?}, version: {:?}, artifact: Artifact {{ url: {:?}, sha256: {:?} }} }},",
+                "    Minor {{ minor: {minor:?}, version: {:?}, artifact: Artifact {{ url: {:?}, sha256: {:?} }}, linux_arm64: {linux_arm64} }},",
                 pin.version, pin.url, pin.sha256
             )?;
         }

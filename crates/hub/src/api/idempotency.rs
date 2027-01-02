@@ -241,6 +241,8 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "tasks.resolve_conflicts",
     ),
     endpoint("POST", "/api/v1/tasks/{}/wake", "tasks.wake"),
+    endpoint("POST", "/api/v1/tasks/{}/step", "tasks.step"),
+    endpoint("POST", "/api/v1/tasks/{}/park", "tasks.park"),
     endpoint("PUT", "/api/v1/ci/runners/{}", "ci.runners_reconcile"),
     endpoint("POST", "/api/v1/ci/scaleset/proof", "ci.scaleset_proof"),
     endpoint(
@@ -331,6 +333,16 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "/api/v1/nodes/{}/firewall-rules/{}",
         "firewall.remove",
     ),
+    endpoint(
+        "PUT",
+        "/api/v1/nodes/{}/firewall-access",
+        orbit_hub_core::operations::kinds::firewall::ACCESS,
+    ),
+    endpoint(
+        "POST",
+        "/api/v1/nodes/{}/ufw/retire",
+        orbit_hub_core::operations::kinds::firewall::UFW_RETIRE,
+    ),
     // Instances
     endpoint(
         "POST",
@@ -416,6 +428,11 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "/api/v1/routes/{}/cache/token/rotate",
         "route.cache_token_rotate",
     ),
+    endpoint(
+        "PUT",
+        "/api/v1/routes/{}/certificate",
+        "route.certificate_set",
+    ),
     // Databases
     endpoint("POST", "/api/v1/database-servers", "database_server.create"),
     endpoint(
@@ -427,6 +444,11 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "POST",
         "/api/v1/database-servers/{}/transfer",
         "database_server.transfer",
+    ),
+    endpoint(
+        "POST",
+        "/api/v1/database-servers/{}/restart",
+        "database_server.restart",
     ),
     endpoint("POST", "/api/v1/database-connections", "database.create"),
     secret_endpoint(

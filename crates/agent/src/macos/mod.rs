@@ -1,12 +1,18 @@
 //! macOS `orbit-agent` runtime: LaunchDaemon lifecycle, WireGuard tunnel management,
-//! local Unix-socket IPC for `Orbit.app`, NATS nkey auth, and JetStream KV presence & state.
+//! local Unix-socket IPC for `Orbit.app`, and the agent's way to its Hub: the message bus, or NATS until that is reached
+//! ([`ways`]). The process that holds the tunnel also moves from the one to the other, so no tunnel goes down for it.
 
 mod ai_forwarder;
 pub(crate) mod app_install;
 pub(crate) mod app_permissions;
 pub(crate) mod app_scan;
 pub(crate) mod app_sign;
+#[cfg(test)]
+mod bus_tests;
+mod calls;
+mod clones;
 pub mod config;
+mod context;
 pub(crate) mod devices;
 pub mod host;
 pub(crate) mod host_remote_control;
@@ -14,17 +20,25 @@ pub(crate) mod ios_delivery;
 pub mod ipc;
 pub mod lan_peers;
 mod metrics;
-pub mod nats;
+mod orders;
 pub(crate) mod policy_config;
 mod providers;
 pub(crate) use providers::template::provider_guest;
 pub(super) mod proxy_job;
+mod remote_control_terminal;
 // Native macOS CI Scale Set runner (disabled by default; explicit opt-in via host config/env).
 pub(crate) mod scaleset;
+// The library's own tests of the relay, which the Terminal rests on, run with the agent's: CI's macOS job and the task
+// check of a Mac run the `macos::` tests of this binary.
+#[cfg(test)]
+#[path = "../remote_control_terminal/mod.rs"]
+#[allow(dead_code, unused_imports)]
+mod shared_relay;
 pub mod sync;
 #[cfg(test)]
 mod test_hub;
 mod vmpal;
+mod ways;
 pub mod wireguard;
 
 use std::path::{Path, PathBuf};
@@ -34,14 +48,13 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
-use futures::StreamExt as _;
-use orbit_agent::lane::{HubKey, Lane, over_nats};
+use orbit_agent::bus::HubOrigin;
+use orbit_agent::lane::{HubKey, Lane, over};
+use orbit_agent::transport::{Line, Start, Way};
+use orbit_agent::{Notice, Uplink};
 use orbit_agent_tools::agent_install::{self, Health, launchd, runtime};
-use orbit_proto::state::{AgentState, STATE_INTERVAL_SECS};
-use orbit_proto::{
-    DEFAULT_SUBJECT_PREFIX, HEARTBEAT_INTERVAL_SECS, Heartbeat, InstallOutcome, InstallRecord, kv,
-    managed, rpc, subject,
-};
+use orbit_proto::state::{AgentState, NodeState, STATE_INTERVAL_SECS, Sequence};
+use orbit_proto::{DEFAULT_SUBJECT_PREFIX, Heartbeat, InstallOutcome, InstallRecord, kv, managed};
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -57,6 +70,8 @@ const CONN_ROUTE_VALIDATE_INTERVAL_SECS: u64 = 10;
 
 #[derive(Debug, Clone, Copy)]
 enum RefreshRequest {
+    /// Only asks the Hub. The host is not scanned.
+    Policy,
     Observe(host::ScanMode),
     PolicyAndObserve(host::ScanMode),
 }
@@ -101,10 +116,15 @@ async fn run_refresh<P, PF, O, OF>(
             }
         };
         while let Some(request) = next {
-            let (RefreshRequest::Observe(mode) | RefreshRequest::PolicyAndObserve(mode)) = request;
-            need_policy |= matches!(request, RefreshRequest::PolicyAndObserve(_));
+            let mode = match request {
+                RefreshRequest::Policy => None,
+                RefreshRequest::Observe(mode) | RefreshRequest::PolicyAndObserve(mode) => {
+                    Some(mode)
+                }
+            };
+            need_policy |= !matches!(request, RefreshRequest::Observe(_));
             if scan != Some(host::ScanMode::WithOutdated) {
-                scan = Some(mode);
+                scan = mode.or(scan);
             }
             next = requests.try_recv().ok();
         }
@@ -123,6 +143,77 @@ async fn run_refresh<P, PF, O, OF>(
         }
         if let Some(mode) = scan {
             observe(mode).await;
+        }
+    }
+}
+
+/// Asks for the Mac's managed policy whenever it may have changed, for as long as the agent runs. Over NATS the Hub's notice says
+/// so; over the message bus also a connection that came back, since nobody keeps a notice.
+async fn follow_policy(hub: Uplink, refresh: mpsc::UnboundedSender<RefreshRequest>) {
+    loop {
+        // One round goes one way. NATS may be away or stay open for a while when the agent leaves it, so the move ends the round.
+        let over = hub.now();
+        let hears = async {
+            match over
+                .changes(Notice::Managed, managed::changed_subject)
+                .await
+            {
+                Ok(mut changes) => {
+                    // Nobody told what changed before this.
+                    let _ = refresh.send(RefreshRequest::Policy);
+                    while changes.next().await.is_ok() {
+                        let _ = refresh
+                            .send(RefreshRequest::PolicyAndObserve(host::ScanMode::LocalOnly));
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "the managed policy's notices are not heard; retrying");
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        tokio::select! {
+            () = hears => {}
+            () = hub.left_nats(), if !over.is_bus() => {}
+        }
+    }
+}
+
+/// Wants the whole state read: on every tick, when something here changed, and on each connection to the Hub.
+async fn full_state_triggers(
+    ctx: Arc<context::MacContext>,
+    changed: Arc<Notify>,
+    mut connection: watch::Receiver<(u64, bool)>,
+    shutdown: CancellationToken,
+    wanted: mpsc::Sender<()>,
+) {
+    let mut tick = tokio::time::interval(Duration::from_secs(STATE_INTERVAL_SECS));
+    // Mark the current connection state seen so an already-connected startup does not race the first tick.
+    let _ = connection.borrow_and_update();
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            _ = tick.tick() => providers::on_state_tick(&ctx),
+            _ = changed.notified() => {}
+            () = orbit_agent::conn_relay::wait_for_connect(&mut connection) => {}
+        }
+        let _ = wanted.try_send(());
+    }
+}
+
+/// Has the Hub take `report`, which proves the agent's health. Answers whether it did, the way that the agent goes by then: what NATS
+/// stored for an agent that left it meanwhile proves nothing about the message bus, and the Hub has to hear it there.
+async fn report_state(hub: &Uplink, state: &Path, agent: &AgentFacts, report: &NodeState) -> bool {
+    let over = hub.now();
+    match over.report_state(report).await {
+        Ok(()) if over.is_bus() != hub.is_bus() => false,
+        Ok(()) => {
+            write_health(state, agent, report.observed_at);
+            true
+        }
+        Err(err) => {
+            tracing::warn!(%err, "the Hub did not confirm the node state");
+            false
         }
     }
 }
@@ -193,6 +284,7 @@ impl AgentFacts {
         started_at: DateTime<Utc>,
         seal_key: &str,
         hub_key: &HubKey,
+        hub_origin: &HubOrigin,
     ) -> AgentState {
         let install = install_record(state);
         // Until the swap has settled, the services door can still be the previous version's, which reads other answers.
@@ -208,6 +300,7 @@ impl AgentFacts {
             seal_key: seal_key.to_owned(),
             ai_router_direct_ready: settled && ai_forwarder::direct_ready(),
             hub_public_key: hub_key.text(),
+            hub_url: hub_origin.get(),
         }
     }
 
@@ -219,7 +312,9 @@ impl AgentFacts {
         seal_key: &str,
         hub_key: &HubKey,
     ) -> Heartbeat {
-        let agent = self.agent_state(state, started_at, seal_key, hub_key);
+        // The Hub's origin is in the state report alone.
+        let no_origin = HubOrigin::default();
+        let agent = self.agent_state(state, started_at, seal_key, hub_key, &no_origin);
         Heartbeat {
             node: node.to_owned(),
             version: agent.version,
@@ -240,7 +335,7 @@ fn install_record(state: &Path) -> Option<InstallRecord> {
     serde_json::from_slice(&std::fs::read(agent_install::record_path(state)).ok()?).ok()
 }
 
-/// Writes the health file the agent swap waits for, after a heartbeat the presence bucket stored.
+/// Writes the health file the agent swap waits for, after a state that the Hub took ([`report_state`]), and after nothing else.
 fn write_health(state: &Path, agent: &AgentFacts, sent_at: DateTime<Utc>) {
     let health = Health {
         pid: std::process::id(),
@@ -404,6 +499,78 @@ fn install_shutdown_token() -> CancellationToken {
     token
 }
 
+/// Who hears of the agent's connection to its Hub: the one that brings its orders, and no other.
+struct BusEvents {
+    terminal: Arc<remote_control_terminal::Terminal>,
+    connected: Arc<AtomicBool>,
+    connection: watch::Sender<(u64, bool)>,
+    sync: Arc<sync::MacSync>,
+    refresh: mpsc::UnboundedSender<RefreshRequest>,
+    /// Whether the agent is on the message bus. What NATS says counts no more then. Held while an event of NATS is told, so that none
+    /// that began before the move ends after it.
+    on_bus: Mutex<bool>,
+}
+
+impl BusEvents {
+    fn on(&self, event: &async_nats::Event) {
+        let on_bus = self.bus_lock();
+        if *on_bus {
+            return;
+        }
+        match event {
+            async_nats::Event::Connected => self.heard(true),
+            async_nats::Event::Disconnected | async_nats::Event::Closed => self.heard(false),
+            // The connection stands, and a message on it was dropped, which may have ended somebody's access. Whoever follows the
+            // connection reads anew, as after a new one. Nobody else has lost anything.
+            async_nats::Event::SlowConsumer(_) => {
+                orbit_ai_forwarder::track_connection(&self.connection, event);
+            }
+            _ => {}
+        }
+    }
+
+    fn bus_lock(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.on_bus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn on_bus(&self) -> bool {
+        *self.bus_lock()
+    }
+
+    /// The way over the message bus that `client` has for `node`. From now on that connection alone is heard of. As with any new one,
+    /// the Terminal admits nobody new until its next order, and its open streams stay.
+    fn bus(self: &Arc<Self>, client: &orbit_bus_client::Client, node: &str) -> Way {
+        let mut on_bus = self.bus_lock();
+        *on_bus = true;
+        self.terminal.bus_disconnected();
+        drop(on_bus);
+        let events = Arc::clone(self);
+        Way::bus(client, node, move |connected| events.heard(connected))
+    }
+
+    /// The connection came or went, whichever way to the Hub it is ([`orbit_ai_forwarder::bus_connection`]).
+    fn heard(&self, connected: bool) {
+        // First: whoever hears of the new connection finds the Terminal closed and without a digest.
+        if connected {
+            self.terminal.bus_connected();
+        } else {
+            self.terminal.bus_disconnected();
+        }
+        self.connected.store(connected, Ordering::Relaxed);
+        orbit_agent::conn_relay::set_connected(&self.connection, connected);
+        self.sync.notify_ui();
+        if connected {
+            // The model bridge may have come up while the Hub was away.
+            ai_forwarder::wake();
+            let _ = self.refresh.send(RefreshRequest::PolicyAndObserve(
+                host::ScanMode::WithOutdated,
+            ));
+        }
+    }
+}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -420,7 +587,7 @@ async fn serve(
     wg: wireguard::WireGuardManager,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
-    // Cached peers can restore connectivity before enrollment, runner recovery or NATS.
+    // Cached peers can restore connectivity before enrollment, runner recovery or the Hub.
     let network_changed = Arc::new(Notify::new());
     // Event-driven Cluster LAN WireGuard peer selection and immediate IPv4 presence reporting via
     // `SCDynamicStore` (no periodic loops).
@@ -454,8 +621,8 @@ async fn serve(
             "running from legacy version path; deferring brew/host tool observation until fixed-path activation"
         );
     }
-    let nats_connected = Arc::new(AtomicBool::new(false));
-    let nats_handle = Arc::new(RwLock::new(None));
+    let connected = Arc::new(AtomicBool::new(false));
+    let hub = Arc::new(RwLock::new(None::<Uplink>));
     let changed = Arc::new(Notify::new());
     let sync = Arc::new(sync::MacSync::new(&state_dir));
     let initial =
@@ -466,8 +633,8 @@ async fn serve(
         state_dir: state_dir.clone(),
         started_at,
         saved: Mutex::new(saved),
-        nats_connected: nats_connected.clone(),
-        nats_handle: nats_handle.clone(),
+        connected: connected.clone(),
+        hub: Arc::clone(&hub),
         changed: changed.clone(),
         sync: Arc::clone(&sync),
         remote_control: Default::default(),
@@ -486,7 +653,7 @@ async fn serve(
         }
     }));
 
-    // Start the local observer/policy refresher before connecting to NATS so Orbit.app stays
+    // Start the local observer/policy refresher before connecting to the Hub so Orbit.app stays
     // populated from managed-cache.json even when the Mac boots offline. Skip host brew/tool
     // observation while running from a transient legacy version path awaiting fixed-path swap.
     let (refresh_tx, refresh_rx) = mpsc::unbounded_channel::<RefreshRequest>();
@@ -497,17 +664,17 @@ async fn serve(
         let policy_sync = Arc::clone(&sync);
         let observe_sync = Arc::clone(&sync);
         let ipc_state = Arc::clone(&ipc_state);
-        let nats_handle = Arc::clone(&nats_handle);
+        let hub = Arc::clone(&hub);
         let changed = Arc::clone(&changed);
         run_refresh(
             refresh_rx,
             move || {
                 let sync = Arc::clone(&policy_sync);
-                let handle = nats_handle.read().ok().and_then(|g| g.clone());
+                let hub = hub.read().ok().and_then(|g| g.clone());
                 async move {
                     // Before the first connection there is nothing to ask; connecting requests a policy sync.
-                    if let Some(handle) = handle {
-                        sync.sync_policy_from_hub(&handle).await?;
+                    if let Some(hub) = hub {
+                        sync.sync_policy_from_hub(&hub).await?;
                     }
                     Ok(())
                 }
@@ -565,6 +732,7 @@ async fn serve(
     };
 
     let hub_key = enrolled.pinned_hub_key();
+    let hub_origin = enrolled.hub_origin();
     let name = enrolled.node.context("enrolled config missing node name")?;
     let wire =
         orbit_agent::identity::resolve(&name, &[("config.json", enrolled.node_id.as_deref())]);
@@ -577,11 +745,10 @@ async fn serve(
             return Ok(());
         }
     };
-    // Who the agent is on NATS and to the other nodes. The Hub's orders for host services name the node by its name.
-    let node = wire.token;
-    let nats_url = enrolled
-        .nats_url
-        .unwrap_or_else(|| "nats://10.44.0.2:4222".into());
+    // Who the agent is to its Hub and to the other nodes. The Hub's orders for host services name the node by its name.
+    let node = wire.token.clone();
+    // None on a Mac that was given no NATS server. Nobody guesses one.
+    let nats_url = enrolled.nats_url;
     let subject_prefix = enrolled
         .subject_prefix
         .unwrap_or_else(|| DEFAULT_SUBJECT_PREFIX.into());
@@ -604,7 +771,7 @@ async fn serve(
         let dir = state_dir.clone();
         let user = primary_user.clone();
         async move {
-            let env = nats::install_env(&dir, user.as_deref());
+            let env = orders::install_env(&dir, user.as_deref());
             let monitor = async {
                 let mut tick = tokio::time::interval(Duration::from_secs(5));
                 loop {
@@ -637,8 +804,8 @@ async fn serve(
                     primary_user.clone(),
                     Arc::clone(&sync),
                     Arc::clone(&changed),
-                    Arc::clone(&nats_connected),
-                    Arc::clone(&nats_handle),
+                    Arc::clone(&connected),
+                    Arc::clone(&hub),
                 ),
             ))
         })
@@ -646,12 +813,6 @@ async fn serve(
     // The agent's fixed path comes first: a legacy path installs no Tools, and its swap would cut an install.
     let _devices =
         (!agent.awaiting_fixed_path).then(|| AbortOnDrop(tokio::spawn(devices.clone().run())));
-    let _device_relay = (!agent.awaiting_fixed_path).then(|| {
-        let wg = wg.clone();
-        let tunnel = vmpal::tunnel_admit(move || wg.interface(), nats_url.clone());
-        let relay = devices::Relay::new(devices.clone(), remote_control.clone());
-        AbortOnDrop(tokio::spawn(relay.run(move |ip| tunnel.check(ip))))
-    });
     let scaleset_cfg =
         build_scaleset_config(&name, primary_user.clone(), enrolled.ci_scaleset.as_ref());
     let scaleset = Arc::new(scaleset::NativeRunner::new(
@@ -695,7 +856,8 @@ async fn serve(
         }
     }
 
-    let seed = credentials::nats_seed(&config::nats_key_path(&state_dir))?;
+    let seed_path = config::nats_key_path(&state_dir);
+    let seed = zeroize::Zeroizing::new(credentials::nats_seed(&seed_path)?);
     let nats_key = nkeys::KeyPair::from_seed(&seed)
         .context("read the node's NATS key")?
         .public_key();
@@ -705,90 +867,72 @@ async fn serve(
     let seal_public = seal.public();
 
     let (connection_tx, connection) = watch::channel((0_u64, false));
-    let flag = nats_connected.clone();
-    let connection_ev = connection_tx.clone();
-    let sync_ev = Arc::clone(&sync);
-    let refresh_ev = refresh_tx.clone();
-    // The node's own nkey; its NATS user may receive replies only under its own inbox prefix.
-    let connect = async_nats::ConnectOptions::with_nkey(seed)
-        .custom_inbox_prefix(subject::inbox(&node))
-        .name(orbit_proto::identity::client(&node))
-        .retry_on_initial_connect()
-        .event_callback(move |ev| {
-            let f = flag.clone();
-            let s = Arc::clone(&sync_ev);
-            let r = refresh_ev.clone();
-            let c = connection_ev.clone();
-            async move {
-                match ev {
-                    async_nats::Event::Connected => {
-                        f.store(true, Ordering::Relaxed);
-                        orbit_agent::conn_relay::set_connected(&c, true);
-                        s.notify_ui();
-                        // The model bridge may have come up while NATS was away.
-                        ai_forwarder::wake();
-                        let _ = r.send(RefreshRequest::PolicyAndObserve(
-                            host::ScanMode::WithOutdated,
-                        ));
-                    }
-                    async_nats::Event::Disconnected | async_nats::Event::Closed => {
-                        f.store(false, Ordering::Relaxed);
-                        orbit_agent::conn_relay::set_connected(&c, false);
-                        s.notify_ui();
-                    }
-                    _ => {}
-                }
-            }
-        })
-        .connect(&nats_url);
-    let client = tokio::select! {
-        res = connect => res.with_context(|| format!("connect to NATS at {nats_url}"))?,
+    let terminal = remote_control_terminal::system(wg.clone(), Arc::clone(&network_changed));
+    let events = Arc::new(BusEvents {
+        terminal: Arc::clone(&terminal),
+        connected: Arc::clone(&connected),
+        connection: connection_tx.clone(),
+        sync: Arc::clone(&sync),
+        refresh: refresh_tx.clone(),
+        on_bus: Mutex::new(false),
+    });
+    let nats = nats_url.map(|url| ways::Nats {
+        url,
+        node: node.clone(),
+        seed: seed_path,
+        events: Arc::clone(&events),
+    });
+    let bus = ways::start_bus(&wire, &seed, Path::new(&state_dir), &hub_origin, &hub_key);
+    let control = ways::ControlTargets {
+        nats: nats.as_ref().map(|nats| nats.url.clone()),
+        hub: hub_origin.clone(),
+        bus: bus.clone(),
+        events: Arc::clone(&events),
+    };
+    let tunnel_admit = || {
+        let (wg, control) = (wg.clone(), control.clone());
+        vmpal::tunnel_admit(move || wg.interface(), move || control.now())
+    };
+    let _device_relay = (!agent.awaiting_fixed_path).then(|| {
+        let tunnel = tunnel_admit();
+        let relay = devices::Relay::new(devices.clone(), remote_control.clone());
+        AbortOnDrop(tokio::spawn(relay.run(move |ip| tunnel.check(ip))))
+    });
+    let began = tokio::select! {
+        began = ways::begin(nats.as_ref(), bus.as_deref()) => began?,
         () = shutdown.cancelled() => {
             tracing::info!("shutting down");
             return Ok(());
         }
     };
-    let connected_now = client.connection_state() == async_nats::connection::State::Connected;
-    nats_connected.store(connected_now, Ordering::Relaxed);
-    orbit_agent::conn_relay::set_connected(&connection_tx, connected_now);
-    if let Ok(mut slot) = nats_handle.write() {
-        *slot = Some(ipc::NatsHandle {
-            client: client.clone(),
-            prefix: subject_prefix.clone(),
-            node: node.clone(),
-        });
+    let (line, client) = match began {
+        Start::Bus(client) => (Line::new(events.bus(&client, &node)), None),
+        Start::Nats(client) => {
+            let connected_now =
+                client.connection_state() == async_nats::connection::State::Connected;
+            connected.store(connected_now, Ordering::Relaxed);
+            orbit_agent::conn_relay::set_connected(&connection_tx, connected_now);
+            let over = Uplink::over_nats(client.clone(), &subject_prefix, &node);
+            (Line::new(Way::nats(over, connection)), Some(client))
+        }
+    };
+    // The agent's one way to its Hub. Whatever asks, tells or hears something there takes this one, and goes along when the agent
+    // moves to the message bus.
+    let uplink = line.uplink();
+    if let Ok(mut slot) = hub.write() {
+        *slot = Some(uplink.clone());
     }
     sync.notify_ui();
     let _ = refresh_tx.send(RefreshRequest::PolicyAndObserve(
         host::ScanMode::WithOutdated,
     ));
-    tracing::info!(node = %name, identity = %node, nats = %nats_url, subjects = %subject_prefix, "macOS orbit-agent connected");
+    tracing::info!(node = %name, identity = %node, ?uplink, subjects = %subject_prefix, "macOS orbit-agent started");
 
-    let _managed_watch = AbortOnDrop(tokio::spawn({
-        let client = client.clone();
-        let subj = managed::changed_subject(&subject_prefix, &node);
-        let refresh_tx = refresh_tx.clone();
-        async move {
-            loop {
-                match client.subscribe(subj.clone()).await {
-                    Ok(mut sub) => {
-                        while sub.next().await.is_some() {
-                            let _ = refresh_tx
-                                .send(RefreshRequest::PolicyAndObserve(host::ScanMode::LocalOnly));
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(%err, subject = %subj, "managed.changed subscription failed; retrying");
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
-        }
-    }));
+    let _managed_watch = AbortOnDrop(tokio::spawn(follow_policy(
+        uplink.clone(),
+        refresh_tx.clone(),
+    )));
 
-    let js = async_nats::jetstream::new(client.clone());
-    let presence_subj = kv::presence_subject(&subject_prefix, &node);
-    let state_subj = kv::node_state_subject(&subject_prefix, &node);
     let node_removed = Arc::new(Notify::new());
     let links = Arc::new(vmpal::Links::new(
         vmpal::link_dir(Path::new(&state_dir), host::is_root()),
@@ -796,21 +940,16 @@ async fn serve(
         Arc::clone(&changed),
     ));
     let user = primary_user.clone();
-    let routes = vmpal::Routes::with_admitter(vmpal::tunnel_admit(
-        {
-            let wg = wg.clone();
-            move || wg.interface()
-        },
-        nats_url.clone(),
-    ))
-    .with_udp(Arc::clone(&links), move |id| {
-        nats::clone_ownership(user.as_deref(), id)
-    });
-    let ctx = Arc::new(nats::MacContext {
+    let routes = vmpal::Routes::with_admitter(tunnel_admit())
+        .with_udp(Arc::clone(&links), move |id| {
+            clones::clone_ownership(user.as_deref(), id)
+        });
+    let ctx = Arc::new(context::MacContext {
         node: name.clone(),
         wire: node.clone(),
         state_dir: state_dir.clone(),
         hub_key: hub_key.clone(),
+        hub_origin,
         primary_user,
         started_at,
         sync: Arc::clone(&sync),
@@ -819,59 +958,41 @@ async fn serve(
         links,
         routes: Arc::new(routes),
         remote_control,
+        terminal,
         devices,
         scaleset: Arc::clone(&scaleset),
         wireguard: wg.clone(),
         lan_peers_trigger: wg.tunnel_up_notify(),
+        lan_addresses: Box::new(lan_peers::current_lan_addresses),
+        scans: context::HostScans::live(),
     });
 
-    let mut presence_loop = tokio::spawn({
-        let js = js.clone();
-        let node = node.clone();
-        let agent = agent.clone();
-        let seal_public = seal_public.clone();
-        let hub_key = hub_key.clone();
-        let state = PathBuf::from(&state_dir);
-        async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
-            loop {
-                tick.tick().await;
-                let hb = agent.heartbeat(&node, &state, started_at, &seal_public, &hub_key);
-                let Ok(payload) = serde_json::to_vec(&hb) else {
-                    continue;
-                };
-                match kv::put(&js, presence_subj.clone(), payload).await {
-                    Ok(()) => write_health(&state, &agent, hb.sent_at),
-                    Err(err) => tracing::warn!(%err, "presence put failed"),
-                }
-            }
-        }
+    // Only NATS keeps the presence apart: the message bus knows who is connected.
+    let _presence = client.clone().map(|client| {
+        let heartbeat = {
+            let (agent, node) = (agent.clone(), node.clone());
+            let (seal_public, hub_key) = (seal_public.clone(), hub_key.clone());
+            let state = PathBuf::from(&state_dir);
+            move || agent.heartbeat(&node, &state, started_at, &seal_public, &hub_key)
+        };
+        AbortOnDrop(tokio::spawn(ways::keep_presence(
+            client,
+            kv::presence_subject(&subject_prefix, &node),
+            heartbeat,
+            uplink.clone(),
+        )))
     });
 
-    let boot_id = uuid::Uuid::new_v4();
     let (full_state_tx, full_state_rx) = mpsc::channel::<()>(1);
-    let _full_state_triggers = AbortOnDrop(tokio::spawn({
-        let provider_ctx = Arc::clone(&ctx);
-        let changed = Arc::clone(&changed);
-        let mut connection = connection.clone();
-        let shutdown = shutdown.clone();
-        async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(STATE_INTERVAL_SECS));
-            // Mark the current connection state seen so an already-connected startup does not race the first tick.
-            let _ = connection.borrow_and_update();
-            loop {
-                tokio::select! {
-                    () = shutdown.cancelled() => return,
-                    _ = tick.tick() => providers::on_state_tick(&provider_ctx),
-                    _ = changed.notified() => {}
-                    () = orbit_agent::conn_relay::wait_for_connect(&mut connection) => {}
-                }
-                let _ = full_state_tx.try_send(());
-            }
-        }
-    }));
+    let _full_state_triggers = AbortOnDrop(tokio::spawn(full_state_triggers(
+        Arc::clone(&ctx),
+        Arc::clone(&changed),
+        line.reach(),
+        shutdown.clone(),
+        full_state_tx,
+    )));
     let mut state_loop = tokio::spawn({
-        let js = js.clone();
+        let uplink = uplink.clone();
         let ctx_full = Arc::clone(&ctx);
         let ctx_net = Arc::clone(&ctx);
         let ctx_base = Arc::clone(&ctx);
@@ -887,7 +1008,7 @@ async fn serve(
         let shutdown = shutdown.clone();
         async move {
             lan_peers::StatePublisher {
-                boot_id,
+                sequence: Sequence::default(),
                 full_observe: move || {
                     let ctx_run = Arc::clone(&ctx_full);
                     let agent_run = agent_full.clone();
@@ -903,6 +1024,7 @@ async fn serve(
                                 started_at,
                                 &seal_run,
                                 &ctx_run.hub_key,
+                                &ctx_run.hub_origin,
                             ));
                             report
                         })
@@ -910,7 +1032,7 @@ async fn serve(
                         .ok()
                     }
                 },
-                refresh_network: move |mut report: orbit_proto::state::NodeState| {
+                refresh_network: move |mut report: NodeState| {
                     ai_forwarder::wake();
                     let ctx_run = Arc::clone(&ctx_net);
                     async move {
@@ -930,22 +1052,15 @@ async fn serve(
                         started_at,
                         &seal_base,
                         &ctx_base.hub_key,
+                        &ctx_base.hub_origin,
                     ));
                     report
                 },
-                publish: move |report: orbit_proto::state::NodeState| {
-                    let js = js.clone();
-                    let state_subj = state_subj.clone();
+                publish: move |report: NodeState| {
+                    let uplink = uplink.clone();
                     let state_pub = state_pub.clone();
                     let agent_pub = agent_pub.clone();
-                    async move {
-                        if let Ok(payload) = serde_json::to_vec(&report) {
-                            match kv::put(&js, state_subj, payload).await {
-                                Ok(()) => write_health(&state_pub, &agent_pub, report.observed_at),
-                                Err(err) => tracing::warn!(%err, "node state put failed"),
-                            }
-                        }
-                    }
+                    async move { report_state(&uplink, &state_pub, &agent_pub, &report).await }
                 },
             }
             .run(full_state_rx, network_changed, shutdown)
@@ -954,43 +1069,58 @@ async fn serve(
     });
 
     // Conn sessions, turns and observations of the task clones, all through this host: the Hub never connects to a guest.
-    let relay = Arc::new(nats::conn_relay(&ctx).context("build the Conn relay")?);
-    let _conn_events = AbortOnDrop(tokio::spawn({
-        let relay = Arc::clone(&relay);
-        let client = client.clone();
-        let prefix = subject_prefix.clone();
-        let node = node.clone();
-        async move {
-            loop {
-                if let Err(err) = Arc::clone(&relay)
-                    .follow(client.clone(), &prefix, &node, connection.clone())
-                    .await
-                {
-                    tracing::warn!(%err, "Conn relay stopped; retrying");
+    let relay = Arc::new(calls::conn_relay(&ctx).context("build the Conn relay")?);
+    // On the message bus the relay follows the Hub another way, and begins anew there.
+    let _conn_events = client.clone().map(|client| {
+        let (relay, uplink, connection) = (Arc::clone(&relay), uplink.clone(), line.connection());
+        let (prefix, node) = (subject_prefix.clone(), node.clone());
+        AbortOnDrop(tokio::spawn(async move {
+            let follows = async {
+                loop {
+                    let (relay, client) = (Arc::clone(&relay), client.clone());
+                    if let Err(err) = relay
+                        .follow(client, &prefix, &node, connection.clone())
+                        .await
+                    {
+                        tracing::warn!(%err, "Conn relay stopped; retrying");
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+            };
+            tokio::select! {
+                () = follows => {}
+                () = uplink.left_nats() => {}
             }
-        }
-    }));
+        }))
+    });
 
-    let journal = crate::journal::Journal::open(&nats::journal_dir(&state_dir))
+    let journal = crate::journal::Journal::open(&context::journal_dir(&state_dir))
         .with_context(|| format!("open macOS order journal in {state_dir}"))?;
-    let in_flight = nats::InFlight::default();
-    // A Mac from before identities moves once nothing is under way here.
+    match journal.prune() {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(results = n, "pruned old journal results"),
+        Err(err) => tracing::warn!(%err, "journal prune failed"),
+    }
+    let in_flight = orders::InFlight::default();
+    // A Mac from before identities moves once nothing is under way here. It is on NATS alone.
     let moved = {
-        let (named, in_flight) = (wire.named, in_flight.clone());
-        let mover = orbit_agent::identity::Mover {
-            client: client.clone(),
-            prefix: subject_prefix.clone(),
-            node: name,
-            nats_key,
-            hub_key: hub_key.clone(),
-        };
+        let in_flight = in_flight.clone();
+        let mover =
+            client
+                .clone()
+                .filter(|_| wire.named)
+                .map(|client| orbit_agent::identity::Mover {
+                    client,
+                    prefix: subject_prefix.clone(),
+                    node: name,
+                    nats_key,
+                    hub_key: hub_key.clone(),
+                });
         let (dir, saved) = (state_dir.clone(), Arc::clone(&ipc_state));
         async move {
-            if !named {
+            let Some(mover) = mover else {
                 return std::future::pending().await;
-            }
+            };
             let settled = || {
                 let record = install_record(Path::new(&dir));
                 record.is_none_or(|record| record.outcome != InstallOutcome::Swapping)
@@ -1012,63 +1142,80 @@ async fn serve(
     };
     tokio::pin!(moved);
 
-    let _rpc_loop = AbortOnDrop(tokio::spawn({
-        let client = client.clone();
-        let prefix = subject_prefix.clone();
-        let node = node.clone();
-        let seal = Arc::clone(&seal);
-        let handler = Arc::new(nats::MacRpcHandler::new(
-            Arc::clone(&ctx),
-            relay,
-            journal.clone(),
-            in_flight.clone(),
-        ));
-        async move {
+    // This Mac's end of the bulk lane. It only dials the Hub's artifact store, so it opens no port.
+    let lane = Lane::new(&node, over(uplink.clone()), hub_key, Path::new(&state_dir));
+    lane.keep_swept();
+    let calls = Arc::new(calls::MacRpcHandler::new(
+        Arc::clone(&ctx),
+        Arc::clone(&relay),
+        journal.clone(),
+        in_flight.clone(),
+    ));
+    let ways = Arc::new(ways::Ways {
+        nats,
+        leaving: watch::Sender::new(line.on_bus()),
+        events,
+        handler: orders::MacOrderHandler {
+            uplink: uplink.clone(),
+            prefix: subject_prefix.clone(),
+            lane,
+            ctx: Arc::clone(&ctx),
+            changed: Arc::clone(&changed),
+            shutdown: Arc::clone(&node_removed),
+            in_flight,
+        },
+        calls,
+        journal,
+        seal: Arc::clone(&seal),
+        line: line.clone(),
+    });
+    let on_nats = client.map(|client| {
+        let answers = ways.answer_nats(&client);
+        (client, answers)
+    });
+    let (recovered, recovering) = watch::channel(false);
+    // Dropped with the agent's end, it serves nothing on the bus any more.
+    let _on_bus = bus.map(|bus| {
+        let ways = Arc::clone(&ways);
+        AbortOnDrop(tokio::spawn(async move {
+            let (client, _served) = ways.move_to_bus(&bus, recovering).await;
+            let node = &ways.handler.ctx.wire;
             loop {
-                if let Err(err) = rpc::serve(
-                    client.clone(),
-                    &prefix,
-                    &node,
-                    Arc::clone(&seal),
-                    Arc::clone(&handler),
-                )
-                .await
-                {
-                    tracing::error!(%err, "macOS RPC server stopped; retrying");
+                if let Err(err) = Arc::clone(&relay).follow_bus(client.clone(), node).await {
+                    tracing::warn!(%err, "Conn relay over the message bus stopped; retrying");
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
-        }
-    }));
+        }))
+    });
 
     if !shutdown.is_cancelled() {
-        nats::reconcile_task_orphans(&ctx, &client, &subject_prefix, &shutdown).await;
+        clones::reconcile_task_orphans(&ctx, &uplink, &shutdown).await;
     }
     // Recover clone identities and addresses before opening the bridge or taking new orders.
-    let credentials =
-        orbit_ai_forwarder::CredentialClient::new(client.clone(), &subject_prefix, &node);
+    let credentials = orbit_ai_forwarder::CredentialClient::over(uplink.clone());
     if !shutdown.is_cancelled() {
-        nats::restore_ai_clones(&ctx, &shutdown, credentials).await;
+        clones::restore_ai_clones(&ctx, &shutdown, credentials).await;
     }
     // A converge never outlives its process: its work and verify clones go before any order runs.
     if !shutdown.is_cancelled() {
-        nats::sweep_converge_orphans(&ctx, &shutdown).await;
+        clones::sweep_converge_orphans(&ctx, &shutdown).await;
     }
     if shutdown.is_cancelled() {
-        presence_loop.abort();
         state_loop.abort();
         return Ok(());
     }
     let user = ctx.primary_user.clone();
     let _ai_forwarder = AbortOnDrop(tokio::spawn(ai_forwarder::run(ai_forwarder::Settings {
         state: PathBuf::from(&state_dir),
-        address: Arc::new(move |id| nats::clone_address(user.as_deref(), id)),
-        seed: zeroize::Zeroizing::new(credentials::nats_seed(&config::nats_key_path(&state_dir))?),
-        seal: Arc::clone(&seal),
+        address: Arc::new(move |id| clones::clone_address(user.as_deref(), id)),
+        seed,
+        seal,
         changed: Arc::clone(&changed),
-        node: node.clone(),
-        nats_url: nats_url.clone(),
-        subject_prefix: subject_prefix.clone(),
+        hub: uplink,
+        connection: line.connection(),
+        node,
+        subject_prefix,
     })));
 
     // The private Conn routes and state link listeners of the clones that outlive this process; each route opens once
@@ -1079,7 +1226,7 @@ async fn serve(
             let mut tick = tokio::time::interval(Duration::from_secs(CONN_ROUTE_INTERVAL_SECS));
             loop {
                 tick.tick().await;
-                nats::reconcile_conn_routes(&ctx).await;
+                clones::reconcile_conn_routes(&ctx).await;
             }
         }
     }));
@@ -1093,7 +1240,7 @@ async fn serve(
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                nats::revalidate_conn_routes(&ctx).await;
+                clones::revalidate_conn_routes(&ctx).await;
             }
         }
     }));
@@ -1112,51 +1259,17 @@ async fn serve(
                 holds_address: host::holds_address,
             },
             fleet_root_ca: None,
-            wireguard_ip: Box::new(move || nats::wireguard_ip(&wg)),
+            wireguard_ip: Box::new(move || context::wireguard_ip(&wg)),
         })
     }));
 
-    // This Mac's end of the bulk lane. It only dials the Hub's artifact store, so it opens no port.
-    let lane = Lane::new(
-        &node,
-        over_nats(client.clone(), &subject_prefix, &node),
-        hub_key,
-        Path::new(&state_dir),
-    );
-    lane.keep_swept();
-    let _orders_loop = AbortOnDrop(tokio::spawn({
-        let client = client.clone();
-        let prefix = subject_prefix;
-        let seal = Arc::clone(&seal);
-        let ctx = Arc::clone(&ctx);
-        let changed = Arc::clone(&changed);
-        let node_removed = Arc::clone(&node_removed);
-        async move {
-            loop {
-                if let Err(err) = nats::run_orders(
-                    client.clone(),
-                    prefix.clone(),
-                    Arc::clone(&lane),
-                    Arc::clone(&seal),
-                    Arc::clone(&ctx),
-                    Arc::clone(&changed),
-                    Arc::clone(&node_removed),
-                    journal.clone(),
-                    in_flight.clone(),
-                )
-                .await
-                {
-                    tracing::warn!(%err, "macOS order loop stopped; retrying");
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
-        }
-    }));
+    // Every clone of a former run is settled: orders may come, over either way.
+    recovered.send_replace(true);
+    let _nats_orders = AbortOnDrop(tokio::spawn(async move { ways.serve_nats(on_nats).await }));
 
     let ended = tokio::select! {
         // It starts again as its identity (launchd restarts it), with every connection, proof and certificate anew.
         moved = &mut moved => moved,
-        _ = &mut presence_loop => Ok(()),
         _ = &mut state_loop => Ok(()),
         _ = node_removed.notified() => {
             tracing::info!("node removed; shutting down");
@@ -1167,7 +1280,6 @@ async fn serve(
             Ok(())
         }
     };
-    presence_loop.abort();
     state_loop.abort();
     ended
 }
@@ -1222,6 +1334,18 @@ fn build_scaleset_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Who hears of the connection of an agent that works over NATS. Nobody reads what they are told.
+    pub(super) fn events() -> Arc<BusEvents> {
+        Arc::new(BusEvents {
+            terminal: remote_control_terminal::tests::unused(),
+            connected: Arc::default(),
+            connection: watch::channel((0, false)).0,
+            sync: Arc::clone(&context::tests::ctx().sync),
+            refresh: mpsc::unbounded_channel().0,
+            on_bus: Mutex::new(false),
+        })
+    }
 
     #[test]
     fn parses_brew_tools_and_services() {
@@ -1293,26 +1417,24 @@ mod tests {
     }
 
     #[test]
-    fn parses_sysctl_boottime() {
-        let boot = host::parse_boottime("{ sec = 1765350000, usec = 123456 } Thu Dec 10").unwrap();
-        assert_eq!(boot, 1_765_350_000);
-    }
-
-    #[test]
     fn dispatches_macos_orders_and_validates_power_actions() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
         let wg = wireguard::WireGuardManager::new("/tmp/orbit-mac-unused");
         let lan_peers_trigger = wg.tunnel_up_notify();
-        let ctx = nats::MacContext {
+        let ctx = context::MacContext {
             node: "nick".into(),
             wire: "nick".into(),
             state_dir: "/tmp/orbit-mac-unused".into(),
             hub_key: HubKey::default(),
+            hub_origin: HubOrigin::default(),
             primary_user: None,
             started_at: Utc::now(),
             sync: Arc::new(sync::MacSync::new("/tmp/orbit-mac-unused")),
             runtime_version: None,
             awaiting_fixed_path: false,
             remote_control: Default::default(),
+            terminal: remote_control_terminal::tests::unused(),
             devices: devices::Supervisor::unused(),
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
             links: Arc::new(vmpal::Links::unused()),
@@ -1322,12 +1444,19 @@ mod tests {
             )),
             wireguard: wg,
             lan_peers_trigger,
+            lan_addresses: Box::new(lan_peers::current_lan_addresses),
+            scans: context::HostScans::live(),
         };
-        let ping = nats::dispatch_order(&ctx, orbit_proto::action::PING, &serde_json::json!({}));
+        let ping = orders::dispatch_order(&ctx, orbit_proto::action::PING, &serde_json::json!({}));
         assert!(ping.ok);
         assert_eq!(ping.output["platform"], "macos");
+        let hostname = ping.output["hostname"].as_str().unwrap();
+        assert!(!hostname.is_empty());
+        assert_eq!(hostname, hostname.trim());
+        assert!(ping.output["uptime_secs"].is_u64(), "{}", ping.output);
+        assert!(ping.output["agent_uptime_secs"].is_u64(), "{}", ping.output);
 
-        let managers = nats::dispatch_order(
+        let managers = orders::dispatch_order(
             &ctx,
             orbit_proto::action::TOOL_MANAGER_LIST,
             &serde_json::json!({}),
@@ -1356,7 +1485,7 @@ mod tests {
             ]
         );
 
-        let remove = nats::dispatch_order(
+        let remove = orders::dispatch_order(
             &ctx,
             orbit_proto::action::NODE_REMOVE,
             &serde_json::json!({}),
@@ -1370,13 +1499,77 @@ mod tests {
             orbit_proto::action::INSTANCE_WAKE,
             orbit_proto::action::INSTANCE_WAKE_TASK,
         ] {
-            let result = nats::dispatch_order(&ctx, kind, &serde_json::json!({}));
+            let result = orders::dispatch_order(&ctx, kind, &serde_json::json!({}));
             assert_eq!(
                 result.error_code.as_deref(),
                 Some("validation.failed"),
                 "{kind}"
             );
         }
+    }
+
+    /// The bus's own events, as the NATS client hands them over, up to the state that is published next.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bus_events_close_the_terminal_to_new_peers_until_a_fresh_order() {
+        use async_nats::Event;
+        use orbit_proto::remote_control::RemoteControlTerminalOrder as Order;
+        use orbit_proto::state::NodeRemoteControlTerminalStatus as Status;
+        use remote_control_terminal::tests::{Agent, Mac, NODE};
+
+        let mac = Mac::new();
+        let agent = Agent::on(&mac);
+        let mut ctx = context::tests::ctx();
+        ctx.terminal = Arc::clone(&agent.terminal);
+        let (refresh, mut refreshes) = mpsc::unbounded_channel();
+        let (connection, _) = watch::channel((0, true));
+        let bus = BusEvents {
+            terminal: Arc::clone(&agent.terminal),
+            connected: Arc::new(AtomicBool::new(true)),
+            connection,
+            sync: Arc::clone(&ctx.sync),
+            refresh,
+            on_bus: Mutex::new(false),
+        };
+        let [ann, bob] = [8, 9].map(|last| std::net::Ipv4Addr::new(10, 44, 0, last));
+        let apply =
+            |order: Order| orbit_agent::remote_control_terminal::converge(&agent.terminal, order);
+        let both = Order::enabled("orbit", NODE, [ann, bob]);
+        apply(both.clone()).await;
+        let (gone, mut kept) = (agent.session(ann), agent.session(bob));
+        // The last full report, which every network event starts from.
+        let mut cached = ctx.fast_baseline_node_state();
+        assert_eq!(cached.remote_control_terminal, Some(Status::Ready));
+        assert_eq!(cached.remote_control_terminal_digest, Some(both.digest()));
+
+        for lost in [Event::Disconnected, Event::Closed] {
+            bus.on(&lost);
+            assert!(!bus.connected.load(Ordering::Relaxed));
+            assert!(!agent.report_was_wanted());
+            ctx.refresh_network_state(&mut cached);
+            assert_eq!(cached.remote_control_terminal, Some(Status::Ready));
+            assert_eq!(cached.remote_control_terminal_digest, None);
+            agent.assert_refused(bob);
+            kept.assert_open();
+        }
+        bus.on(&Event::Connected);
+        assert!(bus.connected.load(Ordering::Relaxed));
+        assert!(agent.report_was_wanted(), "the Hub must hear of it");
+        assert!(refreshes.try_recv().is_ok());
+        ctx.refresh_network_state(&mut cached);
+        assert_eq!(cached.remote_control_terminal_digest, None);
+        agent.assert_refused(bob);
+        kept.assert_open();
+
+        // Ann's grant went while the Mac was away.
+        let fresh = Order::enabled("orbit", NODE, [bob]);
+        apply(fresh.clone()).await;
+        gone.assert_ended();
+        agent.assert_refused(ann);
+        kept.assert_open();
+        agent.session(bob);
+        assert_eq!(mac.starts(), 1, "Rex kept running");
+        ctx.refresh_network_state(&mut cached);
+        assert_eq!(cached.remote_control_terminal_digest, Some(fresh.digest()));
     }
 
     #[test]
@@ -1387,6 +1580,7 @@ mod tests {
             node: Some("nick".into()),
             node_id: None,
             nats_url: Some("nats://10.44.0.2:4222".into()),
+            hub_url: None,
             subject_prefix: Some("orbit".into()),
             primary_user: Some("nckrtl".into()),
             hub_public_key: Some("A".repeat(43)),
@@ -1777,6 +1971,7 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
             node: Some("mac-test".into()),
             node_id: None,
             nats_url: Some(format!("nats://127.0.0.1:{port}")),
+            hub_url: None,
             subject_prefix: Some("orbit".into()),
             primary_user: Some("daemon".into()),
             hub_public_key: None,
@@ -2020,8 +2215,10 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
             exe: Some(PathBuf::from("/opt/orbit-agent/live/bin/orbit-agent")),
             awaiting_fixed_path: false,
         };
-        let hub_key = HubKey::default();
-        let state = facts.agent_state(dir.path(), started_at, "seal-pub", &hub_key);
+        let (hub_key, hub_origin) = (HubKey::default(), HubOrigin::default());
+        let report =
+            || facts.agent_state(dir.path(), started_at, "seal-pub", &hub_key, &hub_origin);
+        let state = report();
         let hb = facts.heartbeat("nick", dir.path(), started_at, "seal-pub", &hub_key);
         assert_eq!((state.hub_public_key, hb.hub_public_key), (None, None));
         assert_eq!(state.version, hb.version);
@@ -2033,10 +2230,17 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
         // An order pins the key while the agent runs: both carry it from then on.
         let key = "A".repeat(43);
         hub_key.pin(&key, |_| Ok(())).unwrap();
-        let state = facts.agent_state(dir.path(), started_at, "seal-pub", &hub_key);
+        let state = report();
         let hb = facts.heartbeat("nick", dir.path(), started_at, "seal-pub", &hub_key);
         assert_eq!(state.hub_public_key.as_ref(), Some(&key));
         assert_eq!(hb.hub_public_key, Some(key));
+
+        // The origin is in the state report alone, once it is stored.
+        assert_eq!(state.hub_url, None);
+        let order = serde_json::json!({"hub_url": "https://Hub.example.com:8443/"});
+        hub_origin.keep_ordered(&order, |_| Ok(())).unwrap();
+        let kept = report().hub_url;
+        assert_eq!(kept.as_deref(), Some("https://hub.example.com:8443"));
     }
 
     #[test]

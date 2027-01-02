@@ -31,7 +31,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
-use orbit_hub_core::development_mail;
+use orbit_hub_core::{development_mail, operations::cluster_routes::RouteChanges};
 use orbit_proto::{
     action,
     firewall::PolicyMode,
@@ -51,6 +51,7 @@ use crate::{
     api::routes::mailpit,
     converge::{Desired, MetTool, Plan, agent_in_sync, desired_tool, desired_tools, plan},
     db::{self, Operation},
+    locks::{Claim, Key, ResourceKind},
 };
 
 /// One node to converge: its desired roles with the status each had at admission, and whether its
@@ -204,11 +205,27 @@ fn changes_agent(p: &Prepared) -> bool {
 
 /// Agent Tool rollout pin deferred while a fleet `node.converge` waits in Hub FIFO behind
 /// earlier shared work. Persisted in the Operation's input (non-secret URL + SHA-256 + source) so
-/// a Hub restart preserves both the FIFO queue position and the pending pin.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// a Hub restart preserves both the FIFO queue position and the pending pin per Linux architecture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeferredAgentPin {
     pub sha: String,
-    pub release: db::tools::Release,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<db::tools::Release>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_aarch64: Option<db::tools::Release>,
+}
+
+impl DeferredAgentPin {
+    pub fn release_for(
+        &self,
+        platform: orbit_hub_core::release_assets::Platform,
+    ) -> Option<&db::tools::Release> {
+        match platform {
+            orbit_hub_core::release_assets::Platform::LinuxX86_64 => self.release.as_ref(),
+            orbit_hub_core::release_assets::Platform::LinuxAarch64 => self.linux_aarch64.as_ref(),
+            orbit_hub_core::release_assets::Platform::DarwinArm64 => None,
+        }
+    }
 }
 
 /// Converges `targets`. The calling Operation holds their nodes until its outcome is stored,
@@ -256,6 +273,10 @@ pub async fn run_with_pin(
         .map(|i| Orders {
             roles: step_order_id(action::NODE_CONVERGE, &format!("node-{i}")),
             devices: step_order_id(action::DEVICES_CONVERGE, &format!("node-{i}")),
+            terminal: step_order_id(
+                action::REMOTE_CONTROL_TERMINAL_CONVERGE,
+                &format!("node-{i}"),
+            ),
             tools: step_order_id(action::TOOL_CONVERGE, &format!("node-{i}")),
             registry: step_order_id(action::WEBSOCKET_LISTENER, &format!("node-{i}")),
             mailpit: format!("mailpit-node-{i}"),
@@ -298,10 +319,18 @@ pub async fn run_with_pin(
         let state = &state;
         let orders = orders[i].clone();
         async move {
-            (
-                i,
-                apply(state, target, p, full, origin.operator, orders).await,
-            )
+            // Neither waits for the other's success: the node's own work reports its failure first.
+            let terminal = if origin.operator {
+                let order = orders.terminal.clone();
+                match terminal_turn(state, &target.node).await {
+                    Ok(turn) => converge_terminal(state, &target.node, true, order, turn).await,
+                    Err(error) => Err(error),
+                }
+            } else {
+                Ok(None)
+            };
+            let applied = apply(state, target, p, full, origin.operator, orders).await;
+            (i, with_terminal(applied, terminal))
         }
     };
     let serving = state.serving_node.as_deref();
@@ -549,6 +578,8 @@ struct Orders {
     roles: String,
     /// A Mac's device settings.
     devices: String,
+    /// The node's Remote Control Terminal.
+    terminal: String,
     tools: String,
     registry: String,
     mailpit: String,
@@ -706,6 +737,7 @@ async fn prepare(
             .map_err(db_err)?,
         fleet_root_ca: db::pki::root_certificate().await.map_err(db_err)?,
         hub_key: Some(db::hub_key::public_key().await.map_err(db_err)?),
+        hub_url: state.hub_url.as_deref().map(str::to_owned),
         agent_roles: state.node_states.known_roles(&target.node),
     };
     let agent = state.presence.online_agent(&target.node);
@@ -723,6 +755,63 @@ fn record_converge_receipt(state: &AppState, node: &str, res: &Value) {
     {
         state.node_states.record_receipt(fresh, Utc::now());
     }
+}
+
+/// Waits for the turn to send `node` its Terminal order. Each sender reads the records in its turn, so a node never gets an
+/// older allowlist after a newer one.
+pub(crate) async fn terminal_turn(state: &AppState, node: &str) -> Result<Claim, JobError> {
+    super::cancel::wait(async {
+        let key = Key::new(ResourceKind::TerminalSend, node);
+        let turn = state.locks.claim([key], None).await;
+        Ok(turn.expect("an untimed Terminal claim waits until free"))
+    })
+    .await
+}
+
+/// Sends `node` its Remote Control Terminal order ([`crate::converge::terminal_order`]) as order `order` when it can apply
+/// it and has not. With `again` a Terminal that is on gets it whatever the node reports, which is how a caller has a node
+/// retry one that is not installed or failed. Answers the status the node reported back, or None without an order.
+pub(crate) async fn converge_terminal(
+    state: &AppState,
+    node: &str,
+    again: bool,
+    order: String,
+    _turn: Claim,
+) -> Result<Option<Value>, JobError> {
+    let Some(record) = db::get_node(node).await.map_err(db_err)? else {
+        return Ok(None);
+    };
+    let known = state.node_states.known_roles(node);
+    // One that is away gets its order when it returns.
+    if !record.agent
+        || !state.presence.is_online(node)
+        || !known.supports(orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY)
+    {
+        return Ok(None);
+    }
+    let wanted = crate::converge::terminal_order(&record)
+        .await
+        .map_err(db_err)?;
+    let report = state.node_states.latest(node);
+    if !(again && wanted.enabled)
+        && !crate::converge::terminal_pending(&wanted, report.as_ref(), &known)
+    {
+        return Ok(None);
+    }
+    let kind = action::REMOTE_CONTROL_TERMINAL_CONVERGE;
+    let res = send_order(state, node, kind, json!(wanted), order).await?;
+    record_converge_receipt(state, node, &res);
+    Ok(Some(res["state"]["remote_control_terminal"].clone()))
+}
+
+/// A node's outcome with that of its Terminal order.
+fn with_terminal(applied: JobResult, terminal: Result<Option<Value>, JobError>) -> JobResult {
+    let mut out = applied?;
+    if let Some(status) = terminal? {
+        out["status"] = json!("converged");
+        out["remote_control_terminal"] = status;
+    }
+    Ok(out)
 }
 
 async fn apply(
@@ -798,7 +887,7 @@ async fn apply(
         WebsocketActivation::Immediate
     };
     if state.presence.is_online(&target.node) {
-        super::clusters::clear_abandoned(state, &target.node).await?;
+        Box::pin(super::clusters::clear_before_converge(state, &target.node)).await?;
     }
     let rebind = Rebind::of(state, target).await?;
     let holder = target
@@ -828,6 +917,7 @@ async fn apply(
     settle_tools(&target.node, &work.met_tools).await?;
     if work.is_empty() && !websocket && rebind.is_empty() && mailpit.is_none() && !retired {
         if state.presence.is_online(&target.node) {
+            refresh_router(state, &target.node).await;
             out["vpn"] = crate::vpn::converge_node(state, &target.node, vpn_mode).await?;
         }
         out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
@@ -873,7 +963,11 @@ async fn apply(
         }
         if work.host_conn_server {
             if !work.roles.iter().any(|role| role == "app-dev") {
-                attach_conn_server(&mut params, &target.node, &state.github_api).await?;
+                let node = db::get_node(&target.node)
+                    .await
+                    .map_err(db_err)?
+                    .ok_or("node was removed")?;
+                attach_conn_server(&mut params, &node, &state.github_api).await?;
             }
             if params.get("conn_server").is_none() {
                 return Err(JobError::coded(
@@ -951,9 +1045,31 @@ async fn apply(
         log_phase(action::TOOL_CONVERGE, start, &result);
         out["tools"] = result?;
     }
+    refresh_router(state, &target.node).await;
     out["vpn"] = crate::vpn::converge_node(state, &target.node, vpn_mode).await?;
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(out)
+}
+
+/// Sends `node` what a Router has to know of the Routes that it forwards, as a change of one of them does. After a release its agent can
+/// keep more of that than the one before did, and is the new one by now. A failure is on record for the next converge or Route change,
+/// and holds up nothing here.
+async fn refresh_router(state: &AppState, node: &str) {
+    let refreshed = async {
+        let cluster = db::clusters::for_member(node).await.map_err(db_err)?;
+        if cluster
+            .as_ref()
+            .and_then(db::clusters::Cluster::active_router)
+            != Some(node)
+        {
+            return Ok(());
+        }
+        RouteChanges::lock(state, [node]).await?.refresh().await
+    };
+    if let Err(error) = Box::pin(refreshed).await {
+        let error: JobError = error;
+        tracing::warn!(%node, %error, "the Cluster Router keeps its configuration for now");
+    }
 }
 
 /// The identity a Mac serves viewers under, for `service`.
@@ -968,9 +1084,10 @@ fn mac_identity(
         .ok_or_else(|| format!("{service} needs a registered WireGuard IPv4 address").into())
 }
 
-/// Sends the Mac `node` what it lacks of the Hub's public key, its Screen setting and the approved provider CLIs, in one
-/// order. Every order carries the key ([`crate::bulk::configure_order`]), so a Mac that lacks nothing else gets one without
-/// settings; an agent that cannot pin the key gets none for it. An order with the setting sets Screen up again and ends its viewer, so the setting goes only to a Mac where it was ever set and
+/// Sends the Mac `node` what it lacks of the Hub's public key and HTTP origin, its Screen setting and the approved provider
+/// CLIs, in one order. Every order carries the key, and the origin to an agent that takes it
+/// ([`crate::bulk::configure_order`]), so a Mac that lacks nothing else gets one without settings; an agent that cannot keep
+/// them gets none for them. An order with the setting sets Screen up again and ends its viewer, so the setting goes only to a Mac where it was ever set and
 /// that has not applied it. An order without it leaves Screen as it is.
 async fn converge_mac_host(
     state: &AppState,
@@ -996,12 +1113,15 @@ async fn converge_mac_host(
     });
     let screen_due = settings.remote_control.is_some()
         && (full || crate::converge::mac_screen_pending(node, report.as_ref()));
-    let hub_key_due = crate::converge::hub_key_pending(
-        &db::hub_key::public_key().await.map_err(db_err)?,
+    let hub_due = crate::converge::HubFacts {
+        key: &db::hub_key::public_key().await.map_err(db_err)?,
+        url: state.hub_url.as_deref(),
+    }
+    .pending(
         state.presence.online_agent(&node.name).as_ref(),
         &state.node_states.known_roles(&node.name),
     );
-    if !screen_due && !clis_outdated && !hub_key_due {
+    if !screen_due && !clis_outdated && !hub_due {
         return Ok(false);
     }
     let mut params = json!({"roles": [], "full": full});
@@ -1235,7 +1355,7 @@ pub(crate) async fn role_params(
         // the agent keeps running existing Instances on their installed Conn Server and refuses to
         // create new ones.
         if node.agent && node.platform == "linux" {
-            attach_conn_server(&mut params, &target.node, github_api).await?;
+            attach_conn_server(&mut params, &node, github_api).await?;
         }
     }
     Ok(params)
@@ -1252,14 +1372,16 @@ async fn attach_provider_clis(params: &mut Value, node: &str) -> Result<(), Stri
 
 async fn attach_conn_server(
     params: &mut Value,
-    node: &str,
+    node: &db::Node,
     github_api: &str,
 ) -> Result<(), String> {
-    match crate::hub_release::conn_server::mint_active_conn_server_pin(github_api).await {
+    match crate::hub_release::conn_server::mint_active_conn_server_pin_for_node(node, github_api)
+        .await
+    {
         Ok(pin) => params["conn_server"] = json!(pin),
         Err(err) if err.is_unavailable() => {
             tracing::warn!(
-                %node,
+                node = %node.name,
                 code = err.code(),
                 "node converge carries no Linux Conn Server pin: {err}"
             );
@@ -1469,7 +1591,8 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
 }
 
 /// Applies a deferred fleet agent rollout pin once exclusive Hub FIFO ownership of every target
-/// node is held. Only outdated Linux agent Tools on target nodes are updated.
+/// node is held. Only outdated Linux agent Tools on target nodes matching a carried architecture
+/// pin are updated.
 async fn apply_deferred_agent_pin(
     targets: &[Target],
     pin: &DeferredAgentPin,
@@ -1477,6 +1600,17 @@ async fn apply_deferred_agent_pin(
     db::transaction(async |_| {
         let now = Utc::now();
         for target in targets {
+            let Some(node) = db::get_node(&target.node).await? else {
+                continue;
+            };
+            let Some(platform) =
+                orbit_hub_core::release_assets::Platform::for_node(&node).filter(|p| p.is_linux())
+            else {
+                continue;
+            };
+            let Some(release) = pin.release_for(platform) else {
+                continue;
+            };
             let Some(tool) = db::tools::find(
                 &target.node,
                 db::tools::ORBIT_MANAGER,
@@ -1486,12 +1620,23 @@ async fn apply_deferred_agent_pin(
             else {
                 continue;
             };
-            if tool.desired_version.as_deref() != Some(pin.sha.as_str()) || tool.release.is_none() {
+            let platform_mismatch = tool.release.as_ref().is_some_and(|stored| {
+                orbit_hub_core::release_assets::own_pin_target(&stored.url)
+                    .is_some_and(|(_, stored_platform)| stored_platform != platform)
+                    || stored
+                        .manifest
+                        .as_deref()
+                        .is_some_and(|manifest| manifest.platform != platform.as_str())
+            });
+            if tool.desired_version.as_deref() != Some(pin.sha.as_str())
+                || tool.release.is_none()
+                || platform_mismatch
+            {
                 db::tools::set_intent(
                     tool.id,
                     Some(&pin.sha),
                     tool.apt_repository_id,
-                    Some(&pin.release),
+                    Some(release),
                     &tool.status,
                     now,
                 )

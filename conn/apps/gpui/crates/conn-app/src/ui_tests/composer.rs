@@ -99,7 +99,7 @@ async fn new_thread_uses_the_primary_scratch_project_and_launches_the_first_mess
         window.render_frame(cx);
         let filter = window.find_by_label("Filter by project").bounds();
         let new_thread = window.find_by_label("New thread").bounds();
-        // One rounded group, 2px apart (`thread_list.rs`, the browser toolbar's gap).
+        // One group, 2px apart (`chrome::bar_group`).
         assert_eq!(filter.right() + gpui_kit::px(2.0), new_thread.left());
     })
     .expect("sidebar actions");
@@ -218,6 +218,8 @@ struct Machine {
     launches: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     /// `projects.ensureScratch` waits while this is set.
     hold_scratch: tokio::sync::watch::Sender<bool>,
+    /// `orchestration.launchThread` waits while this is set.
+    hold_launch: tokio::sync::watch::Sender<bool>,
     /// The machine is off: its connections end and new ones get no answer.
     down: tokio::sync::watch::Sender<bool>,
     /// The message `orchestration.launchThread` fails with.
@@ -228,6 +230,7 @@ struct Machine {
 impl Machine {
     fn start(name: &'static str) -> Self {
         let (hold_scratch, held) = tokio::sync::watch::channel(false);
+        let (hold_launch, launch_held) = tokio::sync::watch::channel(false);
         let (down, is_down) = tokio::sync::watch::channel(false);
         let listener = RT
             .block_on(TcpListener::bind("127.0.0.1:0"))
@@ -239,6 +242,7 @@ impl Machine {
             tags: std::sync::Arc::default(),
             launches: std::sync::Arc::default(),
             hold_scratch,
+            hold_launch,
             down,
             refuse_launch: std::sync::Arc::default(),
             uploads: std::sync::Arc::new(std::sync::Mutex::new(UploadAnswer::Store)),
@@ -253,6 +257,7 @@ impl Machine {
                 let (tags, launches) = (tags.clone(), launches.clone());
                 let (refuse_launch, uploads) = (refuse_launch.clone(), uploads.clone());
                 let (mut held, mut is_down) = (held.clone(), is_down.clone());
+                let mut launch_held = launch_held.clone();
                 tokio::spawn(async move {
                     let mut head = [0u8; 4096];
                     let Ok(read) = tcp.peek(&mut head).await else {
@@ -300,6 +305,7 @@ impl Machine {
                                 }
                                 "orchestration.launchThread" => {
                                     launches.lock().expect("launches").push(req.payload);
+                                    let _ = launch_held.wait_for(|held| !*held).await;
                                     match refuse_launch.lock().expect("refusal").clone() {
                                         Some(message) => {
                                             conn_ws::Exit::fail(json!({"message": message}))
@@ -651,6 +657,61 @@ impl FleetApp {
             self.chip(cx).is_some_and(|chip| chip.starts_with(machine)),
             "the draft stays on {machine}"
         );
+    }
+}
+
+/// The first message docks the composer at once, in its place for good: 4px from the thread's card
+/// while the server starts the thread and after. The unsent draft stands in the middle.
+#[gpui_kit::test]
+fn a_launching_thread_docks_its_composer_where_it_stays(cx: &mut TestAppContext) {
+    for context_strip in [false, true] {
+        let agent = Machine::start("agent");
+        let fleet = FleetApp::mount(cx, &[("agent", &agent, true)], &[]);
+        cx.update(|cx| {
+            fleet.app.update(cx, |app, cx| {
+                app.set_persist_composer_context_strip(context_strip, cx);
+            });
+        });
+        fleet.new_thread(cx);
+        let place = |cx: &mut TestAppContext| {
+            cx.update_window(fleet.window, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let card = window.find("chat-composer-card").bounds();
+                let hero = window.try_find("chat-draft-hero").map(|hero| hero.bounds());
+                (card, hero)
+            })
+            .expect("test window")
+        };
+        let (card, hero) = place(cx);
+        let hero = hero.expect("the unsent draft");
+        let (above, below) = (card.top() - hero.top(), hero.bottom() - card.bottom());
+        assert!(
+            (f32::from(above) - f32::from(below)).abs() <= 2.0,
+            "in the middle: {card:?} in {hero:?}"
+        );
+
+        agent.hold_launch.send_replace(true);
+        cx.update(|cx| {
+            fleet
+                .app
+                .update(cx, |app, cx| app.send_prompt("Start it".into(), cx));
+        });
+        assert!(pump_until(cx, |_| agent.launches().len() == 1));
+        let (launching, hero) = place(cx);
+        assert!(hero.is_none(), "the first message shows");
+        assert!(fleet.draft(cx).is_some(), "still launching");
+        // The card stands 4px from the window, and the composer 4px in it.
+        let gap = TEST_WINDOW_HEIGHT - f32::from(launching.bottom());
+        let expected = if context_strip { 4.5 + 40.0 } else { 8.0 };
+        assert!((gap - expected).abs() <= 0.5, "{gap}px while launching");
+
+        agent.hold_launch.send_replace(false);
+        fleet.wait(cx, "the started thread", |app, _| {
+            app.open_draft_for_test().is_none()
+        });
+        let (started, _) = place(cx);
+        assert_eq!(started, launching, "the composer does not move");
     }
 }
 
@@ -2283,7 +2344,7 @@ fn composer_attach_file_uploads_via_background_tokio_runtime(cx: &mut TestAppCon
 
 /// A loopback Conn server that hands out `attachment_id` and answers its first `fail_first`
 /// uploads with a 500. Returns its address and how many uploads reached it.
-fn upload_mock_server(
+pub(super) fn upload_mock_server(
     attachment_id: &'static str,
     fail_first: usize,
 ) -> (
@@ -2387,7 +2448,7 @@ fn upload_mock_server(
 }
 
 /// A connected client for a [`upload_mock_server`].
-fn connect_mock(addr: std::net::SocketAddr) -> Connection {
+pub(super) fn connect_mock(addr: std::net::SocketAddr) -> Connection {
     let base_url = url::Url::parse(&format!("http://{addr}")).expect("loopback URL");
     let (conn, mut events) = Connection::start(
         ServerConfig {
@@ -2411,7 +2472,10 @@ fn connect_mock(addr: std::net::SocketAddr) -> Connection {
 }
 
 /// Pumps GPUI until `done` holds, or five seconds pass.
-fn pump_until(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) -> bool {
+pub(super) fn pump_until(
+    cx: &mut TestAppContext,
+    mut done: impl FnMut(&mut TestAppContext) -> bool,
+) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
         cx.run_until_parked();
@@ -2439,18 +2503,29 @@ fn a_parked_draft_never_uploads_to_another_server(cx: &mut TestAppContext) {
 
     let chat = cx.read(|cx| app.read(cx).chat_for_test());
     let composer = cx.read(|cx| chat.read(cx).composer_for_test());
-    let show = |cx: &mut TestAppContext, server: &str, conn: &Connection, key: &str| {
+    // The threads themselves, so what draws them parks and shows their drafts as well.
+    let show = |cx: &mut TestAppContext, server: &str, conn: &Connection, thread: &str| {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut state = chatty_thread();
+                state.thread_id = thread.to_owned();
+                app.set_thread_for_test(thread.to_owned(), state, cx);
+            });
+        });
         let _ = cx.update_window(window, |_, window, cx| {
             chat.update(cx, |chat, cx| {
                 chat.set_environment_key(Some(server.to_owned()));
                 chat.set_connection(Some(conn.clone()), cx);
             });
-            composer.update(cx, |c, cx| c.sync_draft_key(Some(key), window, cx));
+            let key = format!("thread:{thread}");
+            composer.update(cx, |c, cx| {
+                c.sync_draft_key(Some(&key), Some(&key), window, cx);
+            });
         });
     };
 
     // A thread on A: the file's first upload fails there.
-    show(cx, &server_a, &conn_a, "thread:on-a");
+    show(cx, &server_a, &conn_a, "on-a");
     let tmp = std::env::temp_dir().join(format!("conn-gpui-parked-{}.txt", std::process::id()));
     std::fs::write(&tmp, b"hello").expect("write temp file");
     let _ = cx.update_window(window, |_, window, cx| {
@@ -2465,7 +2540,7 @@ fn a_parked_draft_never_uploads_to_another_server(cx: &mut TestAppContext) {
     assert!(failed, "the first upload to A fails");
 
     // Open a thread on B: A's parked draft keeps its failed file and B gets nothing.
-    show(cx, &server_b, &conn_b, "thread:on-b");
+    show(cx, &server_b, &conn_b, "on-b");
     pump_until(cx, |_| false);
     assert_eq!(
         uploads_b.load(std::sync::atomic::Ordering::SeqCst),
@@ -2477,13 +2552,15 @@ fn a_parked_draft_never_uploads_to_another_server(cx: &mut TestAppContext) {
             .read(cx)
             .parked_attachment_states_for_test("thread:on-a")
     });
+    assert_eq!(parked.len(), 1, "A's draft is parked: {parked:?}");
     assert!(
         parked.iter().all(|(_, st)| !st.starts_with("ready:")),
         "A's parked file holds no upload id from B: {parked:?}"
     );
 
-    // Back on A, the file uploads again to A and gets A's id.
-    show(cx, &server_a, &conn_a, "thread:on-a");
+    // Back on A, the file uploads again to A and gets A's id. The thread is narrower by then.
+    resize_window(cx, window, 780.0);
+    show(cx, &server_a, &conn_a, "on-a");
     let ready = pump_until(cx, |cx| {
         cx.read(|cx| composer.read(cx).attachment_states_for_test())
             .iter()
@@ -2495,6 +2572,51 @@ fn a_parked_draft_never_uploads_to_another_server(cx: &mut TestAppContext) {
         "A's file uploads to A when its thread opens again: {states:?}"
     );
     assert_eq!(uploads_a.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(uploads_b.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Leave for B with a second file of A still on its way, resize there, and come back: the
+    // text and both files are A's, the file went up once, and nothing was sent on either side.
+    let second = std::env::temp_dir().join(format!("conn-gpui-mid-{}.txt", std::process::id()));
+    std::fs::write(&second, b"again").expect("write temp file");
+    let _ = cx.update_window(window, |_, window, cx| {
+        composer.update(cx, |c, cx| {
+            c.set_text_for_test("with two files", window, cx);
+            c.attach_paths(vec![second.clone()], window, cx);
+        });
+    });
+    // The file is read, and its upload under way.
+    assert!(pump_until(cx, |cx| {
+        cx.read(|cx| composer.read(cx).attachment_states_for_test())
+            .len()
+            == 2
+    }));
+    show(cx, &server_b, &conn_b, "on-b");
+    resize_window(cx, window, 900.0);
+    let done = pump_until(cx, |cx| {
+        cx.read(|cx| {
+            composer
+                .read(cx)
+                .parked_attachment_states_for_test("thread:on-a")
+        })
+        .iter()
+        .all(|(_, st)| st == "ready:att-on-a")
+    });
+    let _ = std::fs::remove_file(&second);
+    assert!(done, "A's upload finishes while B shows");
+    cx.read(|cx| {
+        let shown = composer.read(cx);
+        assert_eq!(shown.draft_text_for_test(cx), "", "B's own draft");
+        assert!(shown.attachment_states_for_test().is_empty());
+    });
+    show(cx, &server_a, &conn_a, "on-a");
+    resize_window(cx, window, 780.0);
+    cx.read(|cx| {
+        let shown = composer.read(cx);
+        assert_eq!(shown.draft_text_for_test(cx), "with two files");
+        assert_eq!(shown.attachment_states_for_test().len(), 2);
+        assert!(chat.read(cx).pending_sends_for_test().is_empty());
+    });
+    assert_eq!(uploads_a.load(std::sync::atomic::Ordering::SeqCst), 3);
     assert_eq!(uploads_b.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
@@ -2508,17 +2630,16 @@ fn composer_keeps_bottom_breathing_room_and_context_strip_layout(cx: &mut TestAp
         });
     });
 
-    // 1. Active thread with default `persistComposerContextStrip = false`: the composer card must
-    // sit above the 16px bottom spacer (the sidebar's last line bottom) + ~4.5px shell
-    // inset/border (never slammed flush against the bottom of the window).
+    // 1. Active thread with default `persistComposerContextStrip = false`: the composer stands
+    // 4px from the bottom of the thread's card, which stands 4px from the window's.
     const SHELL_BOTTOM_CHROME_PX: f32 = 4.5;
     let _ = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         let card = window.find_by_label("Message input card");
         let bottom_gap = TEST_WINDOW_HEIGHT - f32::from(card.bounds().bottom());
         assert!(
-            (19.5..=22.0).contains(&bottom_gap),
-            "composer card must keep 16px bottom breathing room + ~4.5px shell inset (got {bottom_gap:.1}px)"
+            (bottom_gap - 8.0).abs() <= 0.5,
+            "the composer stands 4px inside the thread's card (got {bottom_gap:.1}px)"
         );
         assert!(
             window.try_find_by_label("Thread context").is_none(),
@@ -2527,7 +2648,7 @@ fn composer_keeps_bottom_breathing_room_and_context_strip_layout(cx: &mut TestAp
     });
 
     // 2. Enabling `persist_composer_context_strip` renders the branch/worktree row below the
-    // composer card with symmetric 9px margins above and below (not stacked on top of the 20px
+    // composer card with symmetric 9px margins above and below (not stacked on top of the
     // no-strip spacer).
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -3235,6 +3356,134 @@ fn a_drag_in_scrolled_composer_text_selects_the_visible_rows(cx: &mut TestAppCon
         last_start = range.start;
     }
     release_at(cx, window, composer_row(visible, 2, 40.0), 1);
+
+    // A narrower thread wraps nothing of this draft, but moves the box: the selection stays, and
+    // the next press lands on the row under the pointer where it is drawn now.
+    let selected = composer.read_with(cx, |c, cx| c.selected_range_for_test(cx));
+    resize_window(cx, window, 780.0);
+    assert_eq!(
+        composer.read_with(cx, |c, cx| c.selected_range_for_test(cx)),
+        selected,
+        "a resize keeps the selection"
+    );
+    let (_, moved) = composer.read_with(cx, |c, cx| c.textarea_bounds_for_test(cx));
+    assert!(moved.size.width < visible.size.width, "{moved:?}");
+    press_at(
+        cx,
+        window,
+        composer_row(moved, 5, 120.0),
+        1,
+        gpui_kit::Modifiers::default(),
+    );
+    let anchor = composer
+        .read_with(cx, |c, cx| c.selected_range_for_test(cx))
+        .start;
+    let range = drag_frame!(cx, window, composer, composer_row(moved, 3, 40.0));
+    assert_eq!(range.end, anchor);
+    assert!(
+        range.start > first_visible_line && text[range.clone()].matches('\n').count() == 2,
+        "two rows up: {range:?}"
+    );
+    release_at(cx, window, composer_row(moved, 3, 40.0), 1);
+}
+
+/// Resizes the window to `width` and draws until the thread is laid out for it.
+fn resize_window(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, width: f32) {
+    cx.simulate_window_resize(
+        window,
+        gpui_kit::size(gpui_kit::px(width), gpui_kit::px(TEST_WINDOW_HEIGHT)),
+    );
+    for _ in 0..3 {
+        step(cx, window, |window, cx| window.render_frame(cx));
+        cx.run_until_parked();
+    }
+}
+
+/// Text an input method is composing survives a resize that wraps the draft again: it stays
+/// marked, its candidates open at it where it is drawn, and committing it, a paste and an undo
+/// each change only what they should. None of it sends the message.
+#[gpui_kit::test]
+fn composed_text_and_its_candidates_follow_the_caret_through_a_resize(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+    let draft = "a draft of enough words that it takes more than one line once the thread is as \
+                 narrow as it gets beside a panel, and one in a wide one ";
+    let (window, app, composer, _) = mount_composer_with_text!(cx, draft);
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
+    let textarea = composer.read_with(cx, |c, _| c.textarea_for_test());
+    let content =
+        |cx: &mut TestAppContext| composer.read_with(cx, |c, cx| c.draft_text_for_test(cx));
+    step(cx, window, |window, cx| {
+        window.press("cmd-down", cx);
+        textarea.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "にほん", None, window, cx);
+        });
+        window.render_frame(cx);
+    });
+    // The marked text, in UTF-16 units as the input method counts, and where its candidates go.
+    let start = draft.encode_utf16().count();
+    let candidates = |cx: &mut TestAppContext| {
+        let (_, visible) = composer.read_with(cx, |c, cx| c.textarea_bounds_for_test(cx));
+        let mut place = None;
+        step(cx, window, |window, cx| {
+            textarea.update(cx, |input, cx| {
+                assert_eq!(input.marked_text_range(window, cx), Some(start..start + 3));
+                place = input.bounds_for_range(start..start + 3, visible, window, cx);
+            });
+        });
+        let place = place.expect("the marked text is laid out");
+        assert!(
+            place.left() >= visible.left()
+                && place.right() <= visible.right()
+                && place.top() >= visible.top()
+                && place.bottom() <= visible.bottom() + gpui_kit::px(1.0),
+            "{place:?} in {visible:?}"
+        );
+        (visible, place)
+    };
+    let row = |(visible, place): (
+        gpui_kit::Bounds<gpui_kit::Pixels>,
+        gpui_kit::Bounds<gpui_kit::Pixels>,
+    )| (f32::from(place.top() - visible.top()) / COMPOSER_LINE_PX).floor();
+    let wide = candidates(cx);
+    resize_window(cx, window, 780.0);
+    let narrow = candidates(cx);
+    assert!(
+        row(narrow) > row(wide),
+        "the caret's line moved down with the text: {wide:?}, {narrow:?}"
+    );
+    resize_window(cx, window, super::TEST_WINDOW_WIDTH);
+    assert_eq!(candidates(cx), wide, "and back");
+    resize_window(cx, window, 780.0);
+
+    step(cx, window, |window, cx| {
+        textarea.update(cx, |input, cx| {
+            input.replace_text_in_range(None, "日本", window, cx);
+            assert_eq!(input.marked_text_range(window, cx), None);
+        });
+        window.render_frame(cx);
+    });
+    assert_eq!(content(cx), format!("{draft}日本"));
+    step(cx, window, |window, cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(" pasted".to_owned()));
+        window.press("cmd-v", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(content(cx), format!("{draft}日本 pasted"));
+    resize_window(cx, window, 900.0);
+    step(cx, window, |window, cx| {
+        window.press("cmd-z", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        content(cx),
+        format!("{draft}日本"),
+        "undo takes the paste back"
+    );
+    assert!(
+        cx.read(|cx| chat.read(cx).pending_sends_for_test())
+            .is_empty(),
+        "nothing was sent"
+    );
 }
 
 /// A drag in the composer neither scrolls the timeline under it nor starts a transcript
@@ -3402,7 +3651,7 @@ fn a_file_dropped_on_the_composer_card_is_attached(cx: &mut TestAppContext) {
             chat.set_connection(Some(conn.clone()), cx);
         });
         composer.update(cx, |c, cx| {
-            c.sync_draft_key(Some("thread:drop"), window, cx)
+            c.sync_draft_key(Some("thread:drop"), Some("thread:drop"), window, cx)
         });
     });
     let tmp = std::env::temp_dir().join(format!("conn-gpui-drop-{}.txt", std::process::id()));
@@ -4002,7 +4251,7 @@ fn pick_goal_from_slash_menu(
     }
 }
 
-/// `/goal` is offered for Claude and Codex threads, and picking it fills `/goal ` like the
+/// `/goal` is offered for Claude, Codex and Antigravity threads, and picking it fills `/goal ` like the
 /// other `/` entries.
 #[gpui_kit::test]
 fn picking_goal_in_the_slash_menu_fills_the_draft_for_claude(cx: &mut TestAppContext) {
@@ -4016,13 +4265,14 @@ fn picking_goal_in_the_slash_menu_fills_the_draft_for_codex(cx: &mut TestAppCont
     assert_eq!(draft, "/goal ");
 }
 
-/// Grok and Antigravity have no native goals: the menu has no `/goal`, so Enter picks nothing.
 #[gpui_kit::test]
-fn the_slash_menu_has_no_goal_for_antigravity(cx: &mut TestAppContext) {
-    let draft = pick_goal_from_slash_menu("antigravity", None)(cx);
-    assert_eq!(draft, "/goal", "nothing was picked");
+fn picking_goal_in_the_slash_menu_fills_the_draft_for_antigravity(cx: &mut TestAppContext) {
+    // The fixture's Antigravity is switched off, so its driver comes with the selection.
+    let draft = pick_goal_from_slash_menu("antigravity", Some("antigravity"))(cx);
+    assert_eq!(draft, "/goal ");
 }
 
+/// Grok has no native goals: the menu has no `/goal`, so Enter picks nothing.
 #[gpui_kit::test]
 fn the_slash_menu_has_no_goal_for_grok(cx: &mut TestAppContext) {
     let draft = pick_goal_from_slash_menu("grok", Some("grok"))(cx);

@@ -86,6 +86,7 @@ Every maintenance run persists a structured receipt in the Hub database, readabl
 - `kernel` when the post-pass report includes a [kernel observation](#kernel-status)
 - `reboot_required` (`true`, `false`, or `null` if the agent could not confirm it)
 - `errors`: phase-scoped failure codes (`prepare`, `os`, `doctor`, or `interrupted`)
+- `changes`: every package version that a scan after the pass found different from one before it, by architecture, for Tools and other packages alike. `changes_unverified` names each manager that a scan did not read whole. `changes` is `null` when a scan did not answer or the run was interrupted.
 
 If the Hub stops while a maintenance Operation is running, startup recovery closes the open receipt as `failed` with `phase: "interrupted"` and `code: "operation.interrupted"`.
 

@@ -56,7 +56,19 @@ mod correction;
 )]
 #[path = "../database/migrations/2026_12_20_990000_nullable_task_correction_approval.rs"]
 mod correction_approval_migration;
+mod counts;
+mod dashboard;
 mod defects;
+mod deliveries;
+/// The migration that creates the outbox, for the test of its backfill.
+#[cfg(test)]
+#[expect(dead_code, reason = "the test runs only its backfill again")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the test reads the backfill from the migration itself, which `tasks_migrations` also loads"
+)]
+#[path = "../database/migrations/2026_12_31_950000_create_task_deliveries.rs"]
+mod deliveries_migration;
 mod dependencies;
 mod evidence;
 mod failover;
@@ -79,9 +91,28 @@ mod feedback_ci_charge_migration;
 )]
 #[path = "../database/migrations/2026_12_20_995000_nullable_task_feedback_fixup_subtask.rs"]
 mod feedback_fixup_migration;
+/// The migration that records the first production release of each merge, for the test that it gives no merge a time.
+#[cfg(test)]
+#[expect(dead_code, reason = "the test runs only its statements again")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the test reads the statements from the migration itself, which `tasks_migrations` also loads"
+)]
+#[path = "../database/migrations/2026_12_31_960000_create_task_first_releases.rs"]
+mod first_releases_migration;
 mod groups;
+mod interventions;
 mod lifecycle;
 mod maintenance;
+/// The migration to the `manual` and `autopilot` modes, for the test that every task keeps the mode it ran in.
+#[cfg(test)]
+#[expect(dead_code, reason = "the test runs only its statements again")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the test reads the statements from the migration itself, which `tasks_migrations` also loads"
+)]
+#[path = "../database/migrations/2026_12_30_960000_manual_task_mode.rs"]
+mod manual_mode_migration;
 mod merge;
 mod merged;
 mod metrics;
@@ -96,6 +127,8 @@ mod model;
 #[path = "../database/migrations/2026_12_24_950000_number_tasks.rs"]
 mod number_migration;
 mod objective;
+mod orchestrator;
+mod owner;
 mod park;
 mod pricing;
 mod problem;
@@ -146,6 +179,8 @@ mod validation;
 mod wake;
 mod workflow;
 
+use std::collections::HashMap;
+
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query};
 use axum::http::{HeaderMap, StatusCode};
@@ -157,7 +192,9 @@ use laravel::{
     container::{Inject, Registrar},
     db::Migrations,
 };
-use orbit_extension::{Api, Caller, Extension, Host, HostResult, Refusal, Registry, ScheduledWork};
+use orbit_extension::{
+    Api, Caller, Extension, Host, HostResult, Refusal, Registry, ScheduledWork, TaskName,
+};
 use serde_json::{Map, Value, json};
 
 pub use brief_review::{BriefVerdict, VerdictSubmission, submit as submit_brief_verdict};
@@ -188,7 +225,6 @@ impl Extension for Tasks {
 
     fn configure(&self, config: &mut laravel::config::Config, env: &laravel::config::Env) {
         config.set(pulls::TrustedReviewers::from_env(env));
-        maintenance::configure(config, env);
     }
 
     fn live_event_types(&self) -> orbit_extension::live::EventTypes {
@@ -239,10 +275,22 @@ impl Extension for Tasks {
             resolve_conflicts_route,
         );
         route.post("task:wake", "/tasks/{task}/wake", wake_route);
+        route.post("task:step", "/tasks/{task}/step", step_route);
+        route.post("task:park", "/tasks/{task}/park", park_route);
         route.put(
             "task:model-set",
             "/tasks/{task}/models/{role}",
             model_set_route,
+        );
+        route.get(
+            "task-orchestrator:show",
+            "/task-orchestrator",
+            task_orchestrator_show,
+        );
+        route.patch(
+            "task-orchestrator:update",
+            "/task-orchestrator",
+            task_orchestrator_update,
         );
         route.get("task-models:show", "/task-models", task_models_show);
         route.patch("task-models:update", "/task-models", task_models_update);
@@ -270,6 +318,13 @@ impl Extension for Tasks {
         Box::pin(conversations::annotation_root_thread(instance_id))
     }
 
+    fn task_names<'a>(
+        &'a self,
+        ids: &'a [i64],
+    ) -> BoxFuture<'a, HostResult<HashMap<i64, TaskName>>> {
+        Box::pin(async move { Ok(store::names(ids).await?) })
+    }
+
     fn observe_conn<'a>(
         &'a self,
         observation: &'a orbit_proto::conn::Observation,
@@ -279,6 +334,16 @@ impl Extension for Tasks {
                 .await
                 .map_err(database_error)?;
             Box::pin(workflow::observe(host.into(), observation)).await
+        })
+    }
+
+    fn conn_servers_returned<'a>(
+        &'a self,
+        environments: &'a [String],
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            let sent = deliveries::returned(environments).await;
+            sent.and(orchestrator::returned(environments).await)
         })
     }
 
@@ -300,11 +365,13 @@ impl Extension for Tasks {
                 .await
                 .map_err(database_error)?
                 .into();
-            lifecycle::resume_waiting(&host, Some(project), lifecycle::Claim::Wait).await?;
-            if store::has_linux_queued_starts().await? {
-                queue::wake_linux(&host).await;
-            }
-            Ok(())
+            // The queue first: a resumed start can wait for whoever holds its task.
+            queue::wake_linux(&host).await;
+            let resumed =
+                lifecycle::resume_waiting(&host, Some(project), lifecycle::Claim::Wait).await;
+            // A create or deploy of the default can have moved its checkout to another commit.
+            maintenance::observe::source_changed(project).await?;
+            resumed
         })
     }
 
@@ -340,7 +407,7 @@ impl Extension for Tasks {
     }
 
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
-        static WORK: [ScheduledWork; 5] = [
+        static WORK: [ScheduledWork; 8] = [
             ScheduledWork {
                 period: workflow::ACTIVE_TURN_RECONCILE_PERIOD,
                 tick: || Box::pin(workflow::reconcile_active_turns_tick()),
@@ -371,6 +438,21 @@ impl Extension for Tasks {
                 tick: || Box::pin(maintenance::routine::tick()),
                 while_disabled: false,
             },
+            ScheduledWork {
+                period: metrics::REFRESH_PERIOD,
+                tick: || Box::pin(workflow::refresh_active_turns_tick()),
+                while_disabled: false,
+            },
+            ScheduledWork {
+                period: std::time::Duration::from_mins(1),
+                tick: || Box::pin(minute_tick()),
+                while_disabled: false,
+            },
+            ScheduledWork {
+                period: maintenance::facts::PERIOD,
+                tick: || Box::pin(maintenance::facts::tick()),
+                while_disabled: false,
+            },
         ];
         &WORK
     }
@@ -381,9 +463,6 @@ impl Extension for Tasks {
                 .await
                 .map_err(database_error)?
                 .into();
-            wake::wake_deferred(&host).await?;
-            // Wait for deferred wakes to claim freed slots before draining new queued `todo` starts.
-            wake::settled_claims().await;
             queue::wake_linux(&host).await;
             Ok(())
         })
@@ -391,6 +470,10 @@ impl Extension for Tasks {
 
     fn claimed_linux_wakes<'a>(&'a self, node: &'a str) -> BoxFuture<'a, Vec<i64>> {
         Box::pin(wake::claimed_on(node))
+    }
+
+    fn deferred_linux_wake_nodes(&self) -> BoxFuture<'_, HostResult<Vec<String>>> {
+        Box::pin(wake::reserved_nodes())
     }
 
     fn node_converged<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
@@ -402,18 +485,8 @@ impl Extension for Tasks {
             let nodes = host.linux_task_nodes().await?;
             if queue::is_eligible_linux_task_node(&nodes, node) {
                 // `node.converge` awaits this hook while it holds its node locks, and a deferred wake's `instance.wake`
-                // can queue behind them: the wakes run detached, so the Operation ends and frees the nodes first.
-                let node = node.to_owned();
-                wake::detach(async move {
-                    if let Err(error) = wake_after_converge(&host).await {
-                        tracing::warn!(
-                            node,
-                            code = error.code,
-                            "Could not wake the tasks waiting after node convergence"
-                        );
-                    }
-                })
-                .await;
+                // can queue behind them: the hook only signals the queue, so the Operation ends and frees the nodes.
+                queue::wake_linux(&host).await;
             }
             Ok(())
         })
@@ -429,6 +502,12 @@ impl Extension for Tasks {
                 .map_err(database_error)?
                 .into();
             if host.extension_enabled(SLUG).await? {
+                if let Err(error) = maintenance::observe::deployed::returned(node).await {
+                    tracing::warn!(
+                        code = error.code,
+                        "Could not retry the dependency inventories of a node"
+                    );
+                }
                 if host
                     .node(node)
                     .await?
@@ -454,6 +533,13 @@ impl Extension for Tasks {
                 .into();
             merged::deployment_settled(&*host, event).await
         })
+    }
+
+    fn instance_deployed<'a>(
+        &'a self,
+        event: &'a orbit_extension::InstanceDeployed,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(maintenance::observe::deployed::deployed(event))
     }
 
     /// A destroyed task Instance frees its host's VM slot and wakes the Mac FIFO (`task/slot-release`). This covers a
@@ -490,6 +576,7 @@ impl Extension for Tasks {
         services.instance(lifecycle::Starts::default());
         services.instance(wake::WakeState::default());
         services.instance(park::ParkState::default());
+        services.instance(deliveries::Dispatcher::default());
         services.instance_as::<dyn orbit_extension::task_groups::TaskGroups>(std::sync::Arc::new(
             groups::Groups,
         ));
@@ -503,6 +590,12 @@ impl Extension for Tasks {
         services.instance_as::<dyn orbit_extension::task_merge::TaskMergeQueue>(
             std::sync::Arc::new(PullRequestReactions),
         );
+        services.instance_as::<dyn orbit_extension::insights::TaskItemsSource>(
+            std::sync::Arc::new(dashboard::Source),
+        );
+        services.instance_as::<dyn orbit_extension::insights::PullRequestWaitsSource>(
+            std::sync::Arc::new(dashboard::Source),
+        );
         maintenance::services(services);
     }
 
@@ -514,6 +607,7 @@ impl Extension for Tasks {
             runner::PROJECT_SETTING,
             maintenance::settings::AUTO_MERGE,
             maintenance::settings::MAINTENANCE,
+            maintenance::settings::TASK_MODE,
         ]
     }
 
@@ -558,8 +652,12 @@ impl Extension for Tasks {
             runner::set_project(project, &changes).await?;
             if changes.contains_key(maintenance::settings::AUTO_MERGE)
                 || changes.contains_key(maintenance::settings::MAINTENANCE)
+                || changes.contains_key(maintenance::settings::TASK_MODE)
             {
                 maintenance::settings::update(project, &changes).await?;
+                if changes.contains_key(maintenance::settings::AUTO_MERGE) {
+                    owner::resume_after_commit().await?;
+                }
             }
             if changes.contains_key(runner::EXECUTION)
                 || changes.contains_key(runner::PROJECT_SETTING)
@@ -579,13 +677,14 @@ impl Extension for Tasks {
         })
     }
 
-    /// Waits until every queued `todo` start has begun and every wake of a task queue sent so far has been drained.
+    /// Waits for queued starts, wakes, park checks and pull request follow-ups for this application.
     fn background_settled(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {
             lifecycle::starts_settled().await;
-            wake::settled().await;
+            wake::settled_claims().await;
             queue::settled().await;
             park::settled().await;
+            maintenance::observe::settled().await;
         })
     }
 
@@ -623,6 +722,39 @@ impl Extension for Tasks {
     }
 }
 
+/// What the scheduler looks at every minute: gates that waited long enough to park, inactive agent turns, events for an owner
+/// thread that may be sent again, advisory feeds that are due, and deployed Instances whose dependencies could not be read yet.
+/// A failure of one holds up no other.
+async fn minute_tick() -> HostResult<()> {
+    let now = Utc::now();
+    let parked = park::idle_gates().await;
+    let told = deliveries::long_turns(now, deliveries::LONG_TURN).await;
+    let sent = deliveries::retry_due(now).await;
+    let retried = orchestrator::retry_unavailable().await;
+    for error in [&told, &sent, &retried]
+        .into_iter()
+        .filter_map(|done| done.as_ref().err())
+    {
+        tracing::warn!(
+            code = error.code,
+            "Could not look at the owners' task events"
+        );
+    }
+    if let Err(error) = maintenance::advisories::refresh().await {
+        tracing::warn!(
+            code = error.code,
+            "Could not have the advisory feeds checked"
+        );
+    }
+    if let Err(error) = maintenance::observe::deployed::tick().await {
+        tracing::warn!(
+            code = error.code,
+            "Could not look at the dependency inventories of deployed Instances"
+        );
+    }
+    parked.and(told).and(sent).and(retried)
+}
+
 /// Recovers what a Hub restart, or a switch that was off, held up in the task workflow.
 async fn reconcile_tasks() -> HostResult<()> {
     let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
@@ -633,6 +765,7 @@ async fn reconcile_tasks() -> HostResult<()> {
         // Before any workflow step pulls usage to price.
         pricing::sync_approved().await?;
         store::reconcile_parked_slots(None).await?;
+        workflow::gate::adopt_all(&*host).await?;
         workflow::reconcile(&host).await?;
         // A running task a restart cut off before its first turn was saved waits for `task:start`.
         lifecycle::flag_stranded(&*host).await?;
@@ -660,21 +793,11 @@ async fn reconcile_tasks() -> HostResult<()> {
         // Requested starts that waited across, or were cut off by, a Hub restart try again once; admission decides
         // whether they wait on.
         lifecycle::resume_waiting(&host, None, lifecycle::Claim::Try).await?;
+        orchestrator::retry_unavailable().await?;
         // The shared Mac FIFO drains once, so a wake a restart lost still runs.
         queue::wake_queued(&host).await?;
     }
     relay::invalidate(&*host).await
-}
-
-/// The deferred task wakes, then the queued Linux task starts, after a Linux task node converged. The deferred wakes
-/// claim the freed slots first, so a queued `todo` start cannot take a slot a parked task waits for.
-async fn wake_after_converge(host: &std::sync::Arc<dyn Host>) -> HostResult<()> {
-    wake::wake_deferred(host).await?;
-    wake::settled_claims().await;
-    if store::has_linux_queued_starts().await? {
-        queue::wake_linux(host).await;
-    }
-    Ok(())
 }
 
 /// Adds the tasks extension to the Hub's registry.
@@ -721,7 +844,7 @@ pub(crate) async fn flag_turn_failed(
 }
 
 /// The input a task's Operation records: the task's ID only, so `operation:show` and a restart that interrupts it name
-/// the task (`operation.interrupted`). It never holds a prompt, credential or other secret.
+/// the task (`operation.interrupted`). It never holds a prompt, command, credential or other secret.
 pub(crate) fn operation_input(task: i64) -> Value {
     json!({ "task_id": task })
 }
@@ -736,6 +859,7 @@ pub async fn clear_attention(task: i64) -> HostResult<bool> {
         let changed = store::clear(task, Utc::now()).await?;
         if changed {
             tasks::publish(tasks::UPDATED, task).await?;
+            owner::resume_after_commit().await?;
         }
         Ok(changed)
     })
@@ -958,6 +1082,34 @@ async fn finish_route(
     .await
 }
 
+/// `task:step` takes the next step of a manual task from the gate it is paused at.
+async fn step_route(
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+    body: Bytes,
+) -> HostResult<Response> {
+    lifecycle::step(
+        host.into(),
+        tasks::task_id(&json!(task))?,
+        workflow::gate::StepInput::parse(&body)?,
+    )
+    .await
+}
+
+/// `task:park` puts the awake task instance of an idle manual task to sleep and frees its slot.
+async fn park_route(
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+    body: Bytes,
+) -> HostResult<Response> {
+    lifecycle::park(
+        host.into(),
+        tasks::task_id(&json!(task))?,
+        workflow::gate::parse_park(&body)?,
+    )
+    .await
+}
+
 async fn cancel_route(
     host: Inject<dyn Host>,
     Path(task): Path<String>,
@@ -996,6 +1148,20 @@ async fn request_changes_route(
     correction::authorize(&*host, &caller).await?;
     let task = tasks::task_id(&json!(task))?;
     correction::request(host.into(), task, correction::Input::parse(&body)?).await
+}
+
+async fn task_orchestrator_show() -> HostResult<Json<Value>> {
+    Ok(data(orchestrator::show().await?))
+}
+
+async fn task_orchestrator_update(
+    host: Inject<dyn Host>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> HostResult<Json<Value>> {
+    let Json(body) = body.map_err(|e| validation(e.body_text()))?;
+    Ok(data(
+        tasks::transaction(orchestrator::update(&*host, &body)).await?,
+    ))
 }
 
 async fn task_models_show() -> HostResult<Json<Value>> {
@@ -1130,6 +1296,9 @@ mod tests {
             })
             .with_migrations(migrations)
             .with_services(orbit_extension::testing::register)
+            .with_services(|services| {
+                services.instance(maintenance::observe::Refreshes::default());
+            })
     }
 
     async fn task(parent: Option<(i64, i64)>) -> i64 {
@@ -1144,6 +1313,7 @@ mod tests {
                 issue: None,
                 runner: None,
                 mode: None,
+                owner: None,
                 ready_at: None,
             },
             Utc::now(),
@@ -1498,6 +1668,7 @@ mod tests {
                 issue: None,
                 runner: None,
                 mode: None,
+                owner: None,
                 ready_at: None,
             },
             Utc::now(),
@@ -1785,6 +1956,7 @@ mod tests {
                 issue: None,
                 runner: None,
                 mode: None,
+                owner: None,
                 ready_at: ready_at.map(|s| t0 + chrono::Duration::seconds(s)),
             },
             t0,

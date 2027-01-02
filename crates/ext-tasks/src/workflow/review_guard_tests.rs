@@ -15,6 +15,7 @@ use super::*;
 /// A run of the Project command that was not refused.
 const COMMAND_RUN: task_checks::Run = task_checks::Run {
     kind: task_checks::Kind::Command,
+    project: true,
     refusal: None,
 };
 
@@ -221,13 +222,27 @@ pub(super) async fn flagged(task: i64) -> Option<(String, String)> {
 
 /// The implementer delivers `commit` in run `run`.
 pub(super) async fn deliver(task: i64, run: &str, commit: &Commit) {
+    deliver_receipt(task, run, &delivery_of(commit)).await;
+}
+
+/// The implementer hands in `receipt` in run `run`.
+pub(super) async fn deliver_receipt(task: i64, run: &str, receipt: &Value) {
     let turn = accept(task, run, Role::Implementer, "").await;
-    observe_receipt(task, &turn, run, &delivery_of(commit)).await;
+    observe_receipt(task, &turn, run, receipt).await;
 }
 
 /// The check Operation as `check::start` runs it, minus the node: a refused delivery fails with the refusal, any
 /// other passes. Returns the check's failure.
 pub(super) async fn run_check(task: i64) -> Option<Refusal> {
+    run_check_as(task, task_checks::Kind::Command).await
+}
+
+/// [`run_check`] of a check of `kind`. One without a command only verifies the commit and prints nothing.
+pub(super) async fn run_check_as(task: i64, kind: task_checks::Kind) -> Option<Refusal> {
+    let printed = match kind {
+        task_checks::Kind::Command => "ok",
+        task_checks::Kind::Verification => "",
+    };
     let pending = pending_check(task).await.unwrap().expect("a pending check");
     let refused = check::refusal(task, &pending).await.unwrap();
     let result = Ok(Checked {
@@ -235,11 +250,12 @@ pub(super) async fn run_check(task: i64) -> Option<Refusal> {
         project_exit_code: None,
         deliverables: Vec::new(),
         exit_code: i64::from(refused.is_some()),
-        output: refused.unwrap_or("ok").into(),
+        output: refused.unwrap_or(printed).into(),
         report: None,
     });
     let run = task_checks::Run {
-        kind: task_checks::Kind::Command,
+        kind,
+        project: kind == task_checks::Kind::Command,
         refusal: refused,
     };
     Box::pin(tasks::transaction(async {
@@ -522,12 +538,11 @@ async fn review_progress_bounds_rounds(_app: Application) {
     use Left::{Kept, New};
     type Case<'a> = (&'a [Left], Option<&'a [&'a str]>);
     let first = group_task().await;
-    let cases: [Case<'_>; 18] = [
-        // Real progress finishes by itself, also with one review that only replaced findings or with a final review.
-        (&[Kept(8), Kept(4), New(4), Kept(1), Kept(0)], None),
-        (&[Kept(4), Kept(3), Kept(2), Kept(1), Kept(0)], None),
-        (&[Kept(4), New(3), New(2), New(1), Kept(0)], None),
-        (&[Kept(4), Kept(3), Kept(1), Kept(0)], None),
+    let cases: [Case<'_>; 17] = [
+        // Real progress finishes by itself, also on the last review and after one that only replaced findings.
+        (&[Kept(8), Kept(4), Kept(0)], None),
+        (&[Kept(4), New(4), Kept(0)], None),
+        (&[Kept(4), New(3), Kept(0)], None),
         (&[Kept(2), Kept(0)], None),
         (&[Kept(0)], None),
         // The same findings, or more of them, are no progress.
@@ -540,55 +555,50 @@ async fn review_progress_bounds_rounds(_app: Application) {
             ]),
         ),
         (
+            &[Kept(1), Kept(1)],
+            Some(&["not converging", "1 → 1.", "Still open: F1."]),
+        ),
+        (
             &[Kept(2), New(3)],
             Some(&["not converging", "2 → 3.", "Resolved: F1, F2."]),
         ),
+        // The third review is the last one, also when it went down to one blocker.
+        (
+            &[Kept(5), Kept(4), Kept(3)],
+            Some(&["Review limit reached: 3 reviews", "5 → 4 → 3."]),
+        ),
+        (
+            &[Kept(4), Kept(3), Kept(1)],
+            Some(&["Review limit reached: 3 reviews", "4 → 3 → 1."]),
+        ),
+        (
+            &[Kept(3), Kept(2), New(1)],
+            Some(&["Review limit reached: 3 reviews", "3 → 2 → 1."]),
+        ),
+        (
+            &[Kept(8), New(8), Kept(1)],
+            Some(&["Review limit reached: 3 reviews", "8 → 8 → 1."]),
+        ),
+        // It stops a loop without progress as well.
         (
             &[Kept(4), Kept(2), Kept(2)],
-            Some(&["not converging", "4 → 2 → 2."]),
+            Some(&["Review limit reached: 3 reviews", "4 → 2 → 2."]),
         ),
-        // Replacing findings counts as progress once in a loop.
+        (
+            &[Kept(4), Kept(2), New(3)],
+            Some(&["Review limit reached: 3 reviews", "4 → 2 → 3."]),
+        ),
+        (
+            &[Kept(4), Kept(1), New(1)],
+            Some(&["Review limit reached: 3 reviews", "4 → 1 → 1."]),
+        ),
         (
             &[Kept(3), New(3), New(3)],
-            Some(&[
-                "not converging",
-                "3 → 3 → 3.",
-                "Resolved: F4, F5, F6. Still open: none. New: F7, F8, F9.",
-            ]),
+            Some(&["Review limit reached: 3 reviews", "3 → 3 → 3."]),
         ),
         (
             &[Kept(3), New(3), Kept(3)],
-            Some(&["not converging", "3 → 3 → 3."]),
-        ),
-        // The fourth review is the last one unless it went down to one blocker.
-        (
-            &[Kept(5), Kept(4), Kept(3), Kept(2)],
-            Some(&["Review limit reached: 4 reviews", "5 → 4 → 3 → 2."]),
-        ),
-        (
-            &[Kept(4), New(4), Kept(3), New(3)],
-            Some(&["Review limit reached: 4 reviews", "4 → 4 → 3 → 3."]),
-        ),
-        (
-            &[Kept(4), Kept(3), Kept(1), Kept(1)],
-            Some(&["Review limit reached: 4 reviews", "4 → 3 → 1 → 1."]),
-        ),
-        (
-            &[Kept(4), Kept(3), Kept(1), New(1)],
-            Some(&["Review limit reached: 4 reviews", "4 → 3 → 1 → 1."]),
-        ),
-        // No sixth review, whatever the fifth one left.
-        (
-            &[Kept(4), Kept(3), Kept(2), Kept(1), Kept(1)],
-            Some(&["Review limit reached: 5 reviews", "4 → 3 → 2 → 1 → 1."]),
-        ),
-        (
-            &[Kept(4), Kept(3), Kept(2), Kept(1), New(1)],
-            Some(&["Review limit reached: 5 reviews", "4 → 3 → 2 → 1 → 1."]),
-        ),
-        (
-            &[Kept(8), Kept(4), New(4), New(1), New(1)],
-            Some(&["Review limit reached: 5 reviews", "8 → 4 → 4 → 1 → 1."]),
+            Some(&["Review limit reached: 3 reviews", "3 → 3 → 3."]),
         ),
     ];
     for (case, (counts, stopped)) in cases.into_iter().enumerate() {
@@ -686,14 +696,10 @@ async fn task_start_keeps_the_loop_and_a_correction_after_its_last_review_begins
         Ok::<_, Refusal>(())
     };
     release(None).await.unwrap();
-    assert!(step(3, 2).await.contains("- Repair review:"));
-    assert!(flagged(task).await.is_none(), "3 → 2 goes on");
-    step(4, 1).await;
-    assert!(flagged(task).await.is_none(), "one blocker is left");
-    step(5, 1).await;
+    assert!(step(3, 1).await.contains("- Repair review:"));
     assert_review_limit(
         flagged(task).await,
-        &["Review limit reached", "3 → 3 → 2 → 1 → 1"],
+        &["Review limit reached: 3 reviews", "3 → 3 → 1.", "guidance"],
     );
 
     let before = json!(store::workflow(task).await.unwrap().unwrap());
@@ -703,7 +709,7 @@ async fn task_start_keeps_the_loop_and_a_correction_after_its_last_review_begins
     release(Some("Compute the total on the server."))
         .await
         .unwrap();
-    let prompt = step(6, 2).await;
+    let prompt = step(4, 2).await;
     assert!(prompt.contains("- First review:") && !prompt.contains("Repair diff:"));
     assert!(prompt.contains("- Unresolved findings (1). New ones start at F4:"));
     assert!(
@@ -712,7 +718,7 @@ async fn task_start_keeps_the_loop_and_a_correction_after_its_last_review_begins
     );
     let workflow = store::workflow(task).await.unwrap().unwrap();
     assert_eq!(workflow.review.history.completed(), 1);
-    step(7, 0).await;
+    step(5, 0).await;
     assert!(flagged(task).await.is_none());
     assert_eq!(
         tasks::find(task).await.unwrap().status,
@@ -775,6 +781,7 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
         round.clone(),
         Uuid::now_v7(),
         "Merge main.",
+        crate::conflict::Source::Event,
     ))
     .await
     .unwrap();
@@ -805,7 +812,7 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
     assert!(!start(task).await);
     assert_eq!(completed().await, (2, Some(sha(3))));
 
-    // Review 3 does not, and a conflict on the same head cannot start another automatic repair.
+    // Review 3 is the last one, and a conflict on the same head cannot start another automatic repair.
     let head = publish_checked(task, 4).await;
     let verdict = leaving(task, &head, 3).await;
     review(task, "review-3", &verdict).await;
@@ -815,21 +822,38 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
         MergeRound { head, ..round },
         Uuid::now_v7(),
         "Merge main.",
+        crate::conflict::Source::Event,
     ))
     .await
     .unwrap();
-    assert_review_limit(flagged(task).await, &["not converging", "4 → 3 → 3"]);
+    assert_review_limit(
+        flagged(task).await,
+        &["Review limit reached: 3 reviews", "4 → 3 → 3."],
+    );
     assert!(!dispatch_pending(task).await.unwrap());
     assert_eq!(recovery_of(task).await, Recovery::None);
     assert_eq!(completed().await, (3, Some(sha(4))));
 
-    // The released round is review 4. Red CI joins it with the second CI repair still unspent: the loop stops anyway, and
-    // the repair it holds costs nothing.
-    assert!(start(task).await);
+    // A correction begins the next loop. Red CI joins its last review with the second CI repair still unspent: the loop
+    // stops anyway, and the repair it holds costs nothing.
+    tasks::transaction(Box::pin(prepare_start_with(task, Some("Start over."))))
+        .await
+        .unwrap();
     tasks_store::clear(task, Utc::now()).await.unwrap();
-    let head = publish_checked(task, 5).await;
-    let verdict = leaving(task, &head, 2).await;
-    review(task, "review-4", &verdict).await;
+    assert_eq!(completed().await, (0, None));
+    for (n, left) in [(5, 3), (6, 2)] {
+        let head = publish_checked(task, n).await;
+        let verdict = leaving(task, &head, left).await;
+        review(task, &format!("review-{}", n - 1), &verdict).await;
+        assert!(
+            tasks::transaction(return_findings(task, &head, None))
+                .await
+                .unwrap()
+        );
+    }
+    let head = publish_checked(task, 7).await;
+    let verdict = leaving(task, &head, 1).await;
+    review(task, "review-6", &verdict).await;
     observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
     assert!(
         !tasks::transaction(join(task, &head, Some("lint failed again")))
@@ -838,25 +862,29 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
     );
     assert_review_limit(
         flagged(task).await,
-        &["Review limit reached", "4 → 3 → 3 → 2", "lint failed again"],
+        &[
+            "Review limit reached: 3 reviews",
+            "3 → 2 → 1.",
+            "lint failed again",
+        ],
     );
     assert!(!dispatch_pending(task).await.unwrap());
     assert_eq!(feedback::red_rounds(task).await.unwrap(), 1);
 
-    // A correction begins the next loop. Approval closes it, and red CI on the approved head starts at review 1.
+    // Approval closes the loop after another correction, and red CI on the approved head starts at review 1.
     tasks::transaction(Box::pin(prepare_start_with(task, Some("Start over."))))
         .await
         .unwrap();
     tasks_store::clear(task, Utc::now()).await.unwrap();
     assert_eq!(completed().await, (0, None));
-    let head = publish_checked(task, 6).await;
+    let head = publish_checked(task, 8).await;
     assert_eq!(
         feedback::red_rounds(task).await.unwrap(),
         2,
         "now it is sent"
     );
     let verdict = leaving(task, &head, 0).await;
-    review(task, "review-5", &verdict).await;
+    review(task, "review-7", &verdict).await;
     observe_ci(task, &head, CiOutcome::Green, None)
         .await
         .unwrap();
@@ -871,19 +899,19 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
     assert_eq!(completed().await, (0, None));
 }
 
-/// One blocker is left after four reviews. A replayed verdict, a reload, a start and a conflict round count nothing again
-/// and all keep the one final review, which the Hub sends. A second conflict after it cannot win another.
+/// A replayed verdict, a reload, a start and a conflict round count nothing again and all keep the third review, which the
+/// Hub sends. A conflict after it cannot win a fourth, though only one blocker is left.
 #[laravel::test(app = super::wake_tests::app)]
-async fn the_final_review_survives_replays_a_reload_and_a_conflict(_app: Application) {
+async fn the_third_review_is_the_last_across_replays_a_reload_and_a_conflict(_app: Application) {
     let task = dispatchable().await;
     let fake = super::wake_tests::fake("awake").await;
     let host = fake.host();
     let history = async || store::workflow(task).await.unwrap().unwrap().review.history;
-    for (n, left) in [(1, 4), (2, 3), (3, 2), (4, 1)] {
+    for (n, left) in [(1, 4), (2, 2)] {
         let head = publish_checked(task, n).await;
         let verdict = leaving(task, &head, left).await;
         review(task, &format!("review-{n}"), &verdict).await;
-        if n < 4 {
+        if n < 2 {
             assert!(
                 tasks::transaction(return_findings(task, &head, None))
                     .await
@@ -891,9 +919,9 @@ async fn the_final_review_survives_replays_a_reload_and_a_conflict(_app: Applica
             );
         }
     }
-    let earned = history().await;
-    assert_eq!((earned.completed(), earned.spent()), (4, false));
-    assert_eq!(earned.stop(), None);
+    let open = history().await;
+    assert_eq!((open.completed(), open.spent()), (2, false));
+    assert_eq!(open.stop(), None);
 
     let implementer = store::agent_for(task, Role::Implementer).await.unwrap();
     let conflict = async |head: Commit, base: u8| {
@@ -908,13 +936,14 @@ async fn the_final_review_survives_replays_a_reload_and_a_conflict(_app: Applica
             round,
             Uuid::now_v7(),
             "Merge main.",
+            crate::conflict::Source::Event,
         ))
         .await
         .unwrap();
     };
-    conflict(sha(4), 0xb0).await;
+    conflict(sha(2), 0xb0).await;
     assert!(
-        !tasks::transaction(return_findings(task, &sha(4), None))
+        !tasks::transaction(return_findings(task, &sha(2), None))
             .await
             .unwrap(),
         "the conflict round has the findings"
@@ -922,52 +951,120 @@ async fn the_final_review_survives_replays_a_reload_and_a_conflict(_app: Applica
     let saved = store::workflow(task).await.unwrap().unwrap();
     store::save(task, &saved).await.unwrap();
     assert!(!start(task).await);
-    assert_eq!(history().await, earned);
+    assert_eq!(history().await, open);
     assert!(flagged(task).await.is_none());
 
-    publish_checked(task, 5).await;
-    assert_eq!(sent_repair(&fake, &host, task).await, Some(sha(4)));
-    let verdict = leaving(task, &sha(5), 1).await;
+    publish_checked(task, 3).await;
+    assert_eq!(sent_repair(&fake, &host, task).await, Some(sha(2)));
+    let verdict = leaving(task, &sha(3), 1).await;
     answer(task, &verdict).await;
-    conflict(sha(5), 0xb1).await;
+    conflict(sha(3), 0xb1).await;
     assert_review_limit(
         flagged(task).await,
-        &["Review limit reached: 5 reviews", "4 → 3 → 2 → 1 → 1."],
+        &["Review limit reached: 3 reviews", "4 → 2 → 1."],
     );
     assert!(!dispatch_pending(task).await.unwrap());
     assert_eq!(recovery_of(task).await, Recovery::None);
     assert!(history().await.spent());
 }
 
-/// The final review needs proof: a review whose findings are unknown, or a last review of the same commit, earns none.
+/// A history an earlier version stored loads unchanged. Three or more reviews of its loop spend it, whatever they left,
+/// and reviews of loops a correction ended do not.
 #[test]
-fn the_final_review_needs_a_complete_inventory_and_a_new_commit() {
-    let findings = |ids: std::ops::RangeInclusive<u16>| -> Vec<Value> {
-        ids.map(|id| blocker(&format!("F{id}"), "It breaks"))
-            .collect()
+fn a_stored_loop_with_three_or_more_reviews_is_spent() {
+    let round = |n: u8, blockers: Option<u16>| {
+        let blockers = blockers.map(|count| {
+            (1..=count)
+                .map(|id| blocker(&format!("F{id}"), "It breaks"))
+                .collect::<Vec<_>>()
+        });
+        json!({"handoff": n, "commit": sha(n).as_str(), "blockers": blockers})
     };
-    let round = |handoff: i64, commit: u8, blockers: Option<Vec<Value>>| json!({"handoff": handoff, "commit": sha(commit).as_str(), "blockers": blockers});
-    let spent = |rounds: [Value; 4]| {
-        serde_json::from_value::<History>(json!({"rounds": rounds}))
-            .unwrap()
-            .spent()
-    };
-    let first = round(1, 1, Some(findings(1..=4)));
-    let second = round(2, 2, Some(findings(1..=3)));
-    let third = round(3, 3, Some(findings(1..=2)));
-    let last = round(4, 4, Some(findings(1..=1)));
-    assert!(!spent([
-        first.clone(),
-        second.clone(),
-        third.clone(),
-        last.clone()
-    ]));
-    let same = round(4, 3, Some(findings(1..=1)));
-    assert!(spent([first.clone(), second.clone(), third.clone(), same]));
-    let unknown = round(4, 4, None);
-    assert!(spent([first.clone(), second, third.clone(), unknown]));
-    let unread = round(2, 2, None);
-    assert!(spent([first, unread, third, last]));
+    let counted = json!({"handoff": null, "commit": null, "blockers": null});
+    let limit = Some(history::Stop::Limit);
+    let rounds = [
+        round(1, Some(4)),
+        round(2, Some(3)),
+        round(3, Some(1)),
+        round(4, Some(1)),
+    ];
+    for (stored, completed, stop) in [
+        (json!({"rounds": rounds[..2]}), 2, None),
+        (json!({"rounds": rounds[..3]}), 3, limit),
+        // The state in which an earlier version still sent another review.
+        (
+            json!({"rounds": [round(1, Some(4)), round(2, Some(3)), round(3, Some(2)), round(4, Some(1))]}),
+            4,
+            limit,
+        ),
+        (
+            json!({"rounds": [counted, counted, round(3, Some(1))]}),
+            3,
+            limit,
+        ),
+        (
+            json!({"rounds": [round(1, Some(4)), round(2, Some(3)), round(3, None)]}),
+            3,
+            limit,
+        ),
+        (
+            json!({"rounds": [round(1, Some(4)), round(2, None)]}),
+            2,
+            Some(history::Stop::Unknown),
+        ),
+        (json!({"rounds": rounds, "ended": 3}), 1, None),
+    ] {
+        let history: History = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(history.completed(), completed, "{stored}");
+        assert_eq!(history.stop(), stop, "{stored}");
+        assert_eq!(history.spent(), stop == limit, "{stored}");
+        assert_eq!(json!(history), stored);
+    }
+}
+
+/// An earlier version sent a fourth review before the upgrade. Its verdict still counts: an approval wins, and a change
+/// request stops the loop at once.
+#[tokio::test]
+async fn a_fourth_review_sent_before_an_upgrade_approves_or_stops() {
+    for left in [0, 1] {
+        app()
+            .scope(async || {
+                let task = group_task().await.id;
+                for (n, count) in [(1, 4), (2, 2)] {
+                    checked(task, &n.to_string(), &sha(n)).await;
+                    let verdict = leaving(task, &sha(n), count).await;
+                    review(task, &format!("review-{n}"), &verdict).await;
+                }
+                checked(task, "3", &sha(3)).await;
+                // The loop had one more review than this version saw.
+                let mut state = json!(store::workflow(task).await.unwrap().unwrap());
+                let rounds = state["review"]["history"]["rounds"].as_array_mut().unwrap();
+                let mut earlier = rounds[0].clone();
+                earlier["handoff"] = Value::Null;
+                rounds.insert(0, earlier);
+                let workflow: Workflow = serde_json::from_value(state).unwrap();
+                assert!(workflow.review.history.spent() && !workflow.review.held);
+                store::save(task, &workflow).await.unwrap();
+
+                let verdict = leaving(task, &sha(3), left).await;
+                review(task, "review-3", &verdict).await;
+                if left == 0 {
+                    assert!(flagged(task).await.is_none());
+                    assert_eq!(
+                        tasks::find(task).await.unwrap().status,
+                        "waiting_for_review"
+                    );
+                } else {
+                    assert_review_limit(
+                        flagged(task).await,
+                        &["Review limit reached: 4 reviews", "4 → 4 → 2 → 1."],
+                    );
+                    assert!(!dispatch_pending(task).await.unwrap());
+                    assert_eq!(recovery_of(task).await, Recovery::None);
+                }
+            })
+            .await;
+    }
 }
 
 /// A repair of red CI counts once Conn has its turn, however often the turn is sent again.
@@ -1038,6 +1135,7 @@ async fn a_held_ci_repair_costs_nothing() {
                         round,
                         Uuid::now_v7(),
                         "Merge main.",
+                        crate::conflict::Source::Event,
                     ))
                     .await
                     .unwrap();
@@ -1193,6 +1291,31 @@ fn a_repair_prompt_steers_by_the_reviews_of_earlier_loops_too() {
     assert_eq!(repair_steer(&findings[..1], &history), later);
 }
 
+/// Every repair asks for a failing test before the fix: a first one with a short or a long list, one after a repair that did
+/// not pass, and one whose findings have no numbers. Without findings there is nothing to reproduce.
+#[test]
+fn a_repair_prompt_asks_to_reproduce_each_finding_first() {
+    const REPRODUCE: &str = "For each behavioral finding, reproduce the failure with a failing test before editing production code, then confirm it passes after the fix.\n";
+    let numbered: Finding = serde_json::from_value(blocker("F1", "Totals are wrong.")).unwrap();
+    let unnumbered = Finding {
+        id: None,
+        ..numbered.clone()
+    };
+    let first = History::default();
+    let mut later = History::default();
+    later.spend(2);
+    for history in [&first, &later] {
+        for finding in [&numbered, &unnumbered] {
+            for count in [1, MANY_BLOCKERS] {
+                let prompt = findings_prompt(&sha(1), &vec![finding.clone(); count], history);
+                assert_eq!(prompt.matches(REPRODUCE).count(), 1, "{prompt}");
+            }
+        }
+        let prompt = findings_prompt(&sha(1), &[], history);
+        assert!(!prompt.contains("reproduce the failure"), "{prompt}");
+    }
+}
+
 /// A workflow saved before the history was kept: its rounds stay spent, its last findings are numbered from the stored
 /// receipt, and a verdict that reports no outcome for them resolves nothing.
 #[laravel::test(app = app)]
@@ -1232,7 +1355,7 @@ async fn a_legacy_round_keeps_its_budget_and_never_counts_as_progress(_app: Appl
     assert_review_limit(
         flagged(task).await,
         &[
-            "not converging",
+            "Review limit reached: 3 reviews",
             "unknown → 2 → 3",
             "F1 [regression]",
             "F2 [race]",
@@ -1394,6 +1517,7 @@ async fn an_upgrade_with_a_rejected_draft_keeps_every_earlier_finding() {
                             round,
                             Uuid::now_v7(),
                             "Merge main.",
+                            crate::conflict::Source::Event,
                         ))
                         .await
                         .unwrap();
@@ -1412,7 +1536,7 @@ async fn an_upgrade_with_a_rejected_draft_keeps_every_earlier_finding() {
 }
 
 /// The saved count of an earlier version left out a review that red CI took along. The handoffs since the last approval
-/// say how many were spent and what each left open, and a loop that already had four starts no fifth.
+/// say how many were spent and what each left open, and a loop that already had more than its limit starts no other.
 #[laravel::test(app = super::wake_tests::app)]
 async fn an_upgrade_counts_every_review_of_the_open_loop(_app: Application) {
     let task = group_task().await.id;
@@ -1500,7 +1624,7 @@ async fn an_upgrade_counts_every_review_of_the_open_loop(_app: Application) {
 }
 
 /// An earlier version kept its count when red CI sent an approved head back. The rejection of the fix is the first review
-/// of the next loop: the reviews before the approval are not charged to it, so it may still take three more.
+/// of the next loop: the reviews before the approval are not charged to it, so it may still take two more.
 #[laravel::test(app = super::wake_tests::app)]
 async fn an_upgrade_charges_no_review_from_before_an_approval(_app: Application) {
     let task = group_task().await.id;
@@ -1757,13 +1881,15 @@ async fn interactive_edit_turns_do_not_count_and_the_review_after_finish_does(_a
             status: "running",
             issue: None,
             runner: None,
-            mode: Some(crate::model::TaskMode::Interactive),
+            mode: Some(crate::model::TaskMode::Manual),
+            owner: None,
             ready_at: None,
         },
         Utc::now(),
     )
     .await
     .unwrap();
+    crate::annotation::created_for_test(id).await;
     assert!(prepare_start(id).await.unwrap());
 
     // Four edit turns, each delivering a commit, as task:turn sends them.
@@ -2316,6 +2442,15 @@ async fn post_publish_red_ci_limit_holds_a_repair_turn_that_task_start_resumes(_
     );
     checked(task, "delivery-2", &head2).await;
     review(task, "review-2", &approval_of(&head2)).await;
+    assert!(publication(task).await.unwrap().unwrap().preserve_body);
+    super::published(task, &head2).await.unwrap();
+    assert!(
+        !store::workflow(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .preserve_pr_body
+    );
     assert_eq!(
         record_feedback(task, red(&head2, "Merge queue failure 2"))
             .await
@@ -2474,6 +2609,199 @@ async fn green_rerun_recovers_approved_draft_from_check_failed_and_guards_findin
     assert_eq!(row.status, "waiting_for_review");
     assert!(row.attention.is_none());
     assert!(row.admission_refusal.is_none());
+}
+
+/// A task whose approved, published head `sha(1)` conflicts with its base, and whose implementer resolved that in the
+/// published draft `sha(2)`. Its review and CI are still to come.
+async fn conflict_draft() -> (i64, MergeRound, Commit) {
+    let task = group_task().await.id;
+    let pinned = publish_checked(task, 1).await;
+    review(task, "rev-pinned", &approval_of(&pinned)).await;
+    green(task, &pinned).await;
+    ready(task, &pinned).await.unwrap();
+    let round = MergeRound {
+        head: pinned,
+        base: sha(0xb),
+        base_branch: "main".into(),
+    };
+    tasks_store::sql(
+        "INSERT INTO task_conflict_rounds (task_id, pull_request, head, base, base_branch, operation_id, source,
+             request_id, created_at)
+         VALUES (?1, 42, ?2, ?3, 'main', ?4, 'event', ?4, ?5)",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(round.head.as_str())
+    .bind(round.base.as_str())
+    .bind(Uuid::new_v4().to_string())
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    let implementer = store::agent_for(task, Role::Implementer).await.unwrap();
+    crate::tasks::transaction(begin_merge_round(
+        task,
+        implementer,
+        round.clone(),
+        Uuid::now_v7(),
+        &crate::conflict::instruction(&round),
+        crate::conflict::Source::Event,
+    ))
+    .await
+    .unwrap();
+    // Nothing of the round is approved yet: green CI on the pinned head, which is still in conflict, recovers nothing.
+    assert_not_recovered(task, &round.head, &round).await;
+    let resolved = publish_checked(task, 2).await;
+    (task, round, resolved)
+}
+
+/// The publication that completed `task`'s only conflict round, once it is complete.
+async fn round_completed_by(task: i64) -> Option<String> {
+    tasks_store::sql(
+        "SELECT published FROM task_conflict_rounds WHERE task_id = ?1 AND completed_at IS NOT NULL",
+    )
+    .unwrap()
+    .bind(task)
+    .scalar()
+    .await
+    .unwrap()
+}
+
+async fn assert_not_recovered(task: i64, head: &Commit, round: &MergeRound) {
+    let recovery = red_ci_recovery(task).await.unwrap();
+    assert!(
+        !recovery.is_some_and(|r| r.head == *head && r.recoverable),
+        "{head:?} is not recoverable"
+    );
+    for state in [PullDraftState::Draft, PullDraftState::Ready] {
+        assert!(
+            !crate::tasks::transaction(recover_green_rerun(task, head, state))
+                .await
+                .unwrap()
+        );
+    }
+    let kept = store::workflow(task).await.unwrap().unwrap();
+    assert_eq!(json!(kept.merge_round), json!(round));
+    assert!(!matches!(kept.step, Step::Approved(_)));
+    assert_eq!(round_completed_by(task).await, None);
+}
+
+/// A conflict round whose resolution passed review keeps its pins while red CI on it is repaired. A green rerun of that
+/// very commit completes the round and restores the approval, right after the repair was queued and from a record an
+/// earlier Hub saved, also one held at the CI repair limit.
+#[laravel::test(app = super::wake_tests::app)]
+async fn green_rerun_recovers_an_approved_conflict_resolution_and_completes_its_round(
+    _app: Application,
+) {
+    let (task, round, resolved) = conflict_draft().await;
+    review(task, "rev-resolved", &approval_of(&resolved)).await;
+    observe_ci(task, &resolved, CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        crate::tasks::transaction(join(task, &resolved, Some("macOS agent flake")))
+            .await
+            .unwrap()
+    );
+    let queued = store::workflow(task).await.unwrap().unwrap();
+    assert_eq!(json!(queued.merge_round), json!(round));
+    assert_eq!(queued.review.red_ci_approved.as_ref(), Some(&resolved));
+    assert!(queued.conflict_merged);
+
+    // A live repair turn is never raced, and the pinned head never recovers.
+    let mut live = json!(queued);
+    live["step"] = json!(Step::Agent(super::tests::active(None)));
+    let save = async |state: &Value| {
+        change(
+            "UPDATE task_workflows SET state = ?2 WHERE task_id = ?1",
+            task,
+            state.to_string(),
+        )
+        .await;
+    };
+    save(&live).await;
+    assert_not_recovered(task, &resolved, &round).await;
+    let unsent = json!(queued);
+    save(&unsent).await;
+    assert_not_recovered(task, &round.head, &round).await;
+
+    // The same record as another Hub left it: whatever it says of an earlier approval and whoever has the turn.
+    let implementer = store::agent_for(task, Role::Implementer).await.unwrap();
+    let mut persisted = unsent.clone();
+    persisted["conflict_prior_approved"] = json!(true);
+    persisted["conflict_implementer"] = json!(implementer);
+    persisted["review"]["held"] = json!(true);
+    for (case, state) in [("fresh", &unsent), ("persisted", &persisted)] {
+        save(state).await;
+        change(
+            "UPDATE task_conflict_rounds SET completed_at = NULL, published = nullif(?2, '') WHERE task_id = ?1",
+            task,
+            String::new(),
+        )
+        .await;
+        let recovery = red_ci_recovery(task).await.unwrap().unwrap();
+        assert_eq!(recovery.head, resolved, "{case}");
+        assert!(recovery.recoverable && recovery.allows_draft, "{case}");
+        assert!(
+            crate::tasks::transaction(recover_green_rerun(task, &resolved, PullDraftState::Draft))
+                .await
+                .unwrap(),
+            "{case}"
+        );
+
+        assert_eq!(
+            round_completed_by(task).await.as_deref(),
+            Some(resolved.as_str()),
+            "{case}"
+        );
+        let restored = store::workflow(task).await.unwrap().unwrap();
+        assert!(
+            matches!(&restored.step, Step::Approved(commit) if *commit == resolved),
+            "{case}"
+        );
+        assert!(restored.merge_round.is_none(), "{case}");
+        assert_eq!(restored.conflict_implementer, None, "{case}");
+        assert!(
+            !restored.conflict_prior_approved && !restored.conflict_merged,
+            "{case}"
+        );
+        assert!(!restored.review.held, "{case}");
+        assert_eq!(restored.review.red_ci_approved, None, "{case}");
+        let draft = restored.review.draft.expect("a draft to promote");
+        assert_eq!(
+            (&draft.head, draft.ci, draft.reviewed, draft.ready),
+            (&resolved, Some(CiOutcome::Green), true, false),
+            "{case}"
+        );
+        assert_eq!(
+            tasks::find(task).await.unwrap().status,
+            "waiting_for_review"
+        );
+        assert!(!should_publish(task).await.unwrap(), "{case}");
+    }
+    ready(task, &resolved).await.unwrap();
+}
+
+/// A resolution without an approval, and one with findings, stay in their round whatever a rerun of CI shows.
+#[laravel::test(app = super::wake_tests::app)]
+async fn green_rerun_leaves_an_unapproved_conflict_round_alone(_app: Application) {
+    let (task, round, resolved) = conflict_draft().await;
+    observe_ci(task, &resolved, CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert_not_recovered(task, &resolved, &round).await;
+
+    review(task, "rev-resolved", &changes_on(&resolved, "Drops a fix")).await;
+    assert!(
+        crate::tasks::transaction(join(task, &resolved, Some("CI red too")))
+            .await
+            .unwrap()
+    );
+    let rejected = store::workflow(task).await.unwrap().unwrap();
+    assert_eq!(rejected.review.red_ci_approved, None);
+    for head in [&resolved, &round.head] {
+        assert_not_recovered(task, head, &round).await;
+    }
 }
 
 #[laravel::test(app = super::wake_tests::app)]
@@ -2731,9 +3059,25 @@ async fn a_correction_after_approval_keeps_its_scope_and_a_ci_fixup_does_not(_ap
         assert!(prompt.contains(expected), "{expected}\n{prompt}");
     }
     assert_eq!(prompt.matches("merge group failed").count(), 1, "{prompt}");
+    assert!(publication(task).await.unwrap().unwrap().preserve_body);
     publish(task, &sha(2)).await;
     assert_eq!(sent_repair(&fake, &host, task).await, Some(sha(1)));
     approve(2).await;
+    assert!(
+        store::workflow(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .preserve_pr_body
+    );
+    ready(task, &sha(2)).await.unwrap();
+    assert!(
+        !store::workflow(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .preserve_pr_body
+    );
 
     let change = feedback(FeedbackSource::Review(5), "Handle an empty cart.");
     assert_eq!(
@@ -2887,6 +3231,7 @@ async fn repaired(obstacle: Obstacle) -> (i64, Arc<super::wake_tests::Fake>) {
         reviewed: false,
         rejection: None,
         ready: false,
+        update_body: false,
     });
     store::save(task, &workflow).await.unwrap();
     publish::moved(
@@ -2981,7 +3326,7 @@ async fn admits(task: i64, head: &Commit) -> bool {
 /// turn, and again for the next such update, always from the one original receipt.
 #[laravel::test(app = super::wake_tests::app)]
 async fn clean_update_carries_once(_app: Application) {
-    let (task, fake) = repaired(Obstacle::None).await;
+    let (task, fake) = Box::pin(repaired(Obstacle::None)).await;
     let host = fake.host();
     let (approved, update, tip) = (sha(1), sha(2), sha(3));
     let expected = |candidate: &Commit, onto: &Commit, published_base: &Commit| BaseUpdate {
@@ -3175,6 +3520,42 @@ async fn clean_update_carries_once(_app: Application) {
         }
     );
 
+    // On wake the checkout changes once. The original delivery still owns the receipt.
+    super::wake_tests::rested(&fake).await;
+    assert_eq!(
+        carry::checkout_head(task, pushed.clone()).await.unwrap(),
+        next
+    );
+    *fake.power.lock().unwrap() = "asleep";
+    assert_eq!(
+        carry::sync_checkout(&*host, task).await.unwrap_err().code,
+        "tasks.instance_unavailable"
+    );
+    assert_eq!(
+        carry::checkout_head(task, pushed.clone()).await.unwrap(),
+        next
+    );
+    *fake.power.lock().unwrap() = "awake";
+    for _ in 0..2 {
+        carry::sync_checkout(&*host, task).await.unwrap();
+    }
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|&&name| name == "sync_task_head")
+            .count(),
+        1
+    );
+    assert_eq!(
+        carry::checkout_head(task, pushed.clone()).await.unwrap(),
+        pushed
+    );
+    assert_eq!(
+        carry::delivered_head(task, pushed.clone()).await.unwrap(),
+        next
+    );
+    assert!(parked_work_published(task).await.unwrap());
+
     // The binding ends with what it rests on.
     change(
         "UPDATE tasks SET objectives = json_set(objectives, '$[0].title', ?2) WHERE id = ?1",
@@ -3183,6 +3564,73 @@ async fn clean_update_carries_once(_app: Application) {
     )
     .await;
     assert!(!admits(task, &pushed).await, "other objectives");
+}
+
+#[laravel::test(app = super::wake_tests::app)]
+async fn only_outdated_refusals_are_compared_again(_app: Application) {
+    let (task, fake) = Box::pin(repaired(Obstacle::None)).await;
+    let host = fake.host();
+    let next = sha(4);
+    green(task, &sha(2)).await;
+    let plan = carry::pushed(&*host, task, 7, &next)
+        .await
+        .unwrap()
+        .unwrap();
+    let refused = BaseUpdateVerdict::Unproven("changed patch");
+    let version =
+        "SELECT proof_version FROM task_approval_carries WHERE task_id = ?1 AND source = 'push'";
+    let old = "UPDATE task_approval_carries SET proof_version = 1 WHERE task_id = ?1 AND candidate_head = ?2";
+    for _ in 0..2 {
+        assert!(
+            carry::settle_pushed(&*host, task, &plan, &refused)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(count(version, task).await, 2);
+        assert!(
+            carry::pushed(&*host, task, 7, &next)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        change(old, task, next.as_str().into()).await;
+        assert_eq!(
+            carry::pushed(&*host, task, 7, &next)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&plan)
+        );
+    }
+    let proof = merged_onto(&sha(9), &sha(5));
+    assert!(
+        carry::settle_pushed(&*host, task, &plan, &proof)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(count(version, task).await, 2);
+    assert_eq!(count(CARRIES, task).await, 2);
+    change(old, task, next.as_str().into()).await;
+    assert!(admits(task, &next).await);
+    let later = sha(6);
+    let step = carry::pushed(&*host, task, 7, &later)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        carry::settle_pushed(&*host, task, &step, &merged_onto(&sha(9), &sha(7)))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        carry::pushed(&*host, task, 7, &next)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// Everything short of a proven clean update of the latest valid approval goes to a fresh reviewer, exactly once.
@@ -3200,7 +3648,7 @@ async fn clean_update_carries_nothing_past_an_obstacle() {
     ] {
         super::wake_tests::app()
             .scope(async || {
-                let (task, fake) = repaired(obstacle).await;
+                let (task, fake) = Box::pin(repaired(obstacle)).await;
                 let turns = || {
                     fake.calls()
                         .iter()
@@ -3241,7 +3689,7 @@ async fn clean_update_carries_nothing_past_an_obstacle() {
 /// until the jobs of exactly that head are verified. A review of the head itself settles it, as its reviewer saw them.
 #[laravel::test(app = super::wake_tests::app)]
 async fn clean_update_keeps_the_hosted_ci_requirement(_app: Application) {
-    let (task, fake) = repaired(Obstacle::Hosted).await;
+    let (task, fake) = Box::pin(repaired(Obstacle::Hosted)).await;
     let update = sha(2);
     assert_eq!(count(CARRIES, task).await, 1);
     assert!(!fake.calls().contains(&"task_turn"));
@@ -3466,7 +3914,18 @@ async fn assumptions_show_on_the_review_and_the_pull_request_of_their_delivery(_
         "{context}"
     );
     assert!(!policy.contains("Kept the label."));
+    tasks_store::sql("UPDATE tasks SET number = 928 WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
     let draft = publication(task).await.unwrap().unwrap();
+    assert!(
+        draft.body.starts_with("Orbit task PPP-928."),
+        "{}",
+        draft.body
+    );
     assert!(
         draft.body.contains(
             "are pending.\n\nReversible assumptions of this delivery:\n\n    Sorted by name. ``` "
@@ -3505,6 +3964,170 @@ async fn assumptions_show_on_the_review_and_the_pull_request_of_their_delivery(_
     review(task, "r2", &approve_open(task, &sha(2)).await).await;
     let plain = publication(task).await.unwrap().unwrap().body;
     assert!(!plain.contains("assumptions"), "{plain}");
+}
+
+/// A Project without a check command: the delivery goes through draft, a retried publication and review with the warning,
+/// and no gate of its CI or review is any easier. A later configured check drops the warning again.
+#[laravel::test(app = super::wake_tests::app)]
+async fn an_unconfigured_check_warns_and_still_delivers(_app: Application) {
+    use super::setup_failure_tests::settle_as;
+    const WARNING: &str = "Warning — No Project check configured. Verified the clean checkout of the candidate commit and 2 passing objective commands.";
+    let task = commanded().await;
+    let unconfigured = task_checks::Run {
+        kind: task_checks::Kind::Command,
+        project: false,
+        refusal: None,
+    };
+    let passed = || ran(0, &[("api", 0), ("docs", 0)]);
+    deliver_both(task, "d1", &sha(1), &[]).await;
+    assert!(settle_as(task, unconfigured, passed()).await.is_none());
+
+    // The live prompt and one rebuilt from the kept row say the same.
+    let live = reviewer_turn(task).await.2;
+    let group = tasks::find(task).await.unwrap();
+    let facts = context::gather(&group, Some(&sha(1)), Pins::default())
+        .await
+        .unwrap();
+    for prompt in [&live, &context::render(&facts)] {
+        for expected in [
+            "  - Ran: objective commands only. The Hub ordered no Project check.\n  - Status: unconfigured\n",
+            &format!("  - Summary: {WARNING}\n"),
+            "  - Objective api: passed, exit code 0",
+            "  - Objective docs: passed, exit code 0",
+        ] {
+            assert!(prompt.contains(expected), "{expected}\n{prompt}");
+        }
+        assert!(!prompt.contains("  - Report:"), "{prompt}");
+    }
+
+    // The draft and the retry of a failed publication.
+    let text = format!(
+        "Orbit task {}. {WARNING} Checked commit: {}. Hosted checks and independent review are pending.",
+        group.key().await.unwrap(),
+        sha(1).as_str()
+    );
+    assert_eq!(publication(task).await.unwrap().unwrap().body, text);
+    tasks_store::flag(task, AttentionReason::PublishFailed, None, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(publication(task).await.unwrap().unwrap().body, text);
+    tasks_store::clear(task, Utc::now()).await.unwrap();
+
+    // Evidence that is incomplete, not clean or of another delivery opens nothing.
+    let stale = async || publication(task).await.unwrap_err().code == "tasks.stale_check";
+    let whole = "SELECT objective_results FROM task_checks WHERE task_id = ?1";
+    let whole = tasks_store::sql(whole)
+        .unwrap()
+        .bind(task)
+        .scalar::<String>()
+        .await
+        .unwrap()
+        .unwrap();
+    let mut part: Vec<Value> = serde_json::from_str(&whole).unwrap();
+    part.pop();
+    let results = "UPDATE task_checks SET objective_results = ?2 WHERE task_id = ?1";
+    change(results, task, json!(part).to_string()).await;
+    assert!(stale().await, "a missing objective result");
+    change(results, task, whole).await;
+    let status = "UPDATE task_checks SET status = ?2 WHERE task_id = ?1";
+    change(status, task, "unverified".into()).await;
+    assert!(stale().await, "an unverified checkout");
+    change(status, task, "unconfigured".into()).await;
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let delivery = workflow.review.delivery.unwrap();
+    workflow.review.delivery = Some(delivery + 1);
+    store::save(task, &workflow).await.unwrap();
+    assert!(stale().await, "another delivery");
+    workflow.review.delivery = Some(delivery);
+    store::save(task, &workflow).await.unwrap();
+
+    // The draft still needs its review, and green CI of this same head.
+    publish(task, &sha(1)).await;
+    assert!(ready(task, &sha(1)).await.is_err());
+    assert!(dispatch_pending(task).await.unwrap());
+    review(task, "r1", &changes_on(&sha(1), "Broken.")).await;
+    assert!(ready(task, &sha(1)).await.is_err());
+    assert!(
+        tasks::transaction(return_findings(task, &sha(1), None))
+            .await
+            .unwrap()
+    );
+
+    // A repair without a Project check goes the same way. Its approval waits for green CI of the same head.
+    deliver_both(task, "d2", &sha(2), &[]).await;
+    assert!(settle_as(task, unconfigured, passed()).await.is_none());
+    publish(task, &sha(2)).await;
+    assert!(dispatch_pending(task).await.unwrap());
+    let mut approval = approve_open(task, &sha(2)).await;
+    approval["objective_evidence"] =
+        json!([{"id": "api", "evidence": "Read it."}, {"id": "docs", "evidence": "Read it."}]);
+    review(task, "r2", &approval).await;
+    assert!(!join(task, &sha(2), None).await.unwrap(), "CI is pending");
+    assert!(ready(task, &sha(2)).await.is_err());
+    observe_ci(task, &sha(2), CiOutcome::Green, Some("tests passed"))
+        .await
+        .unwrap();
+    assert!(join(task, &sha(2), None).await.unwrap());
+    ready(task, &sha(2)).await.unwrap();
+}
+
+/// The text of an updated pull request says what holds for its own commit: a revision checked after the Project got a
+/// command drops the warning of the one before.
+#[laravel::test(app = app)]
+async fn a_configured_check_drops_the_warning_of_the_revision_before(_app: Application) {
+    use super::setup_failure_tests::{settle, settle_as};
+    let task = commanded().await;
+    let passed = || ran(0, &[("api", 0), ("docs", 0)]);
+    let unconfigured = task_checks::Run {
+        kind: task_checks::Kind::Command,
+        project: false,
+        refusal: None,
+    };
+    deliver_both(task, "d1", &sha(1), &[]).await;
+    assert!(settle_as(task, unconfigured, passed()).await.is_none());
+    let draft = publication(task).await.unwrap().unwrap().body;
+    assert!(draft.contains(task_checks::UNCONFIGURED_WARNING), "{draft}");
+    review(task, "r1", &changes_on(&sha(1), "Broken.")).await;
+
+    // The Project got its command meanwhile, and the updated text says what holds for the new commit.
+    deliver_both(task, "d2", &sha(2), &[]).await;
+    assert!(settle(task, passed()).await.is_none());
+    let update = publication(task).await.unwrap().unwrap().body;
+    assert!(
+        update.contains(&format!("Local checks passed on {}.", sha(2).as_str())),
+        "{update}"
+    );
+    assert!(!update.contains("Warning"), "{update}");
+    let checks = task_checks::list(task, None).await.unwrap();
+    let kept: Vec<_> = checks
+        .iter()
+        .map(|check| (&check["status"], &check["exit_code"]))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (&json!("unconfigured"), &Value::Null),
+            (&json!("passed"), &json!(0))
+        ]
+    );
+}
+
+/// An approval published without a draft before it, as after Finish, gets the warning below the reviewer's own text.
+#[laravel::test(app = app)]
+async fn an_unconfigured_check_warns_below_the_reviewers_text(_app: Application) {
+    let task = group_task().await.id;
+    deliver(task, "d1", &sha(1)).await;
+    assert!(
+        run_check_as(task, task_checks::Kind::Verification)
+            .await
+            .is_none()
+    );
+    review(task, "r1", &approval_of(&sha(1))).await;
+    let body = publication(task).await.unwrap().unwrap().body;
+    assert_eq!(
+        body,
+        "Describe what changed.\n\nWarning — No Project check configured. Verified the clean checkout of the candidate commit; no command ran."
+    );
 }
 
 /// The lines a review prompt labels as the delivery's claims, apart from everything the Hub states itself.

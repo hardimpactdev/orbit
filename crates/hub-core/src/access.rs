@@ -151,8 +151,7 @@ pub fn resolve_peer_ip(socket_ip: IpAddr, headers: &axum::http::HeaderMap) -> (I
 
 /// The DNS names the Hub answers to: `localhost`, `hub.<ORBIT_DOMAIN_SUFFIX>`, the older
 /// `gateway.<ORBIT_DOMAIN_SUFFIX>` until every client has moved off it, the private names the zone gives the Hub
-/// whatever the suffix ([`crate::vpn_zone::HUB_NAMES`]), the release origin's host and the names in `ORBIT_HUB_HOSTS`
-/// (or `ORBIT_GATEWAY_HOSTS`).
+/// whatever the suffix ([`crate::vpn_zone::HUB_NAMES`]), the release origin's host and the names in `ORBIT_HUB_HOSTS`.
 ///
 /// A browser sends the name in its address bar as `Host`. A page on another name that DNS rebinding points at the
 /// Hub's address is same-origin to the browser, so its requests carry that foreign name. An IP literal cannot be
@@ -181,13 +180,13 @@ impl HubHosts {
             .fold(hosts, |hosts, name| hosts.with(name))
     }
 
-    /// The names for `domain_suffix` and those `ORBIT_HUB_HOSTS` (or `ORBIT_GATEWAY_HOSTS`) adds.
+    /// The names for `domain_suffix` and those `ORBIT_HUB_HOSTS` adds.
     pub fn from_env(domain_suffix: &str) -> anyhow::Result<Self> {
         let hosts = Self::for_suffix(domain_suffix);
-        match crate::state::hub_var("ORBIT_HUB_HOSTS") {
+        match std::env::var("ORBIT_HUB_HOSTS") {
             Ok(value) => hosts.with_names(&value),
             Err(std::env::VarError::NotPresent) => Ok(hosts),
-            Err(_) => anyhow::bail!("ORBIT_HUB_HOSTS (or ORBIT_GATEWAY_HOSTS) must be UTF-8"),
+            Err(_) => anyhow::bail!("ORBIT_HUB_HOSTS must be UTF-8"),
         }
     }
 
@@ -196,7 +195,7 @@ impl HubHosts {
         for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
             anyhow::ensure!(
                 is_dns_name(name),
-                "ORBIT_HUB_HOSTS (or ORBIT_GATEWAY_HOSTS) contains {name}, which is not a DNS name such as gateway.example.com"
+                "ORBIT_HUB_HOSTS contains {name}, which is not a DNS name such as hub.example.com"
             );
             self = self.with(name);
         }
@@ -569,6 +568,8 @@ pub enum Scope<'a> {
     Project(String),
     /// A hold Operation can be read by the consumer that started it.
     Operation(uuid::Uuid),
+    /// One deployment: what its Instance needs.
+    Deployment(i64),
     /// One Conn environment: its own node or a consumer with a direct grant to it.
     Conn(String),
 }
@@ -580,6 +581,7 @@ const COLLECTIONS: &[&str] = &[
     "projects",
     "egress",
     "operations",
+    // Its handler limits it to the Processes that the caller may read.
     "processes",
     "routes",
     "schedules",
@@ -587,10 +589,12 @@ const COLLECTIONS: &[&str] = &[
     "firewall-rules",
     "database-servers",
     "database-connections",
+    // Its handler limits it to the Instances that the caller may read.
+    "deployments",
 ];
 
 /// Access needed for the matched API route. Changing grants, issuing NATS credentials, changing a node's settings
-/// through their own route, assigning or removing roles,
+/// through their own route, switching its firewall access, retiring its `ufw`, assigning or removing roles,
 /// removing a node and moving resources across nodes require Hub authority: a grant to one node does not decide
 /// that node's place in the fleet. An action whose targets depend on validated inputs or records also admits a
 /// `Scope::Nodes` before using those targets.
@@ -632,9 +636,38 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         | "nodes/{node}/credentials"
         | "nodes/{node}/settings"
         | "nodes/{node}/roles/{role}/relocate" => Scope::Hub,
+        // Its preview needs the node alone. The switch decides who in the fleet still reaches it.
+        "nodes/{node}/firewall-access" if *method == Method::PUT => Scope::Hub,
+        // It decides which rules on the node stop applying, and who in the fleet reaches it then.
+        "nodes/{node}/ufw/retire" => Scope::Hub,
         "operations/{id}" if matches!(*method, Method::GET | Method::HEAD) => param("id")
             .and_then(|id| id.parse().ok())
             .map_or(Scope::Hub, Scope::Operation),
+        "deployments/{deployment}" if matches!(*method, Method::GET | Method::HEAD) => {
+            param("deployment")
+                .and_then(|id| id.parse().ok())
+                .map_or(Scope::Hub, Scope::Deployment)
+        }
+        // The Dashboard holds only what the caller reaches: the handler resolves that once for all of its sources.
+        "insights/dashboard" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
+        // So does the read of the requests to Routes, which holds only the Routes that the caller reaches.
+        "insights/routes" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
+        // And the read of the runs of schedules, which holds only the schedules that the caller reaches.
+        "insights/schedules" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
+        // And the read of the database servers, which holds only those on the nodes that the caller reaches.
+        "insights/databases" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
+        // And the read of Processes over time, which holds only the Processes that the caller reaches.
+        "insights/processes" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
+        // And the read of pull requests over time, which holds only the repositories of the Projects that the caller reaches.
+        "insights/pull-requests" if matches!(*method, Method::GET | Method::HEAD) => {
+            Scope::Collection
+        }
+        // And the two reads of CI jobs, which hold only the repositories of the Projects that the caller reaches.
+        "ci/jobs" | "insights/ci" if matches!(*method, Method::GET | Method::HEAD) => {
+            Scope::Collection
+        }
+        // Nobody else may list all commands (`activity:list`), and a part of their counts would tell of the rest.
+        "insights/activity" => Scope::Hub,
         // A host name names no Instance before the lookup: admission needs any access, then the handler checks the
         // resolved Instance's own scope.
         "instances/resolve" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
@@ -832,15 +865,21 @@ pub async fn admit(
             }
             None
         }
+        Scope::Deployment(id) => {
+            if let Some(instance) = db::deployments::instance_of(*id).await?
+                && let Some(instance) = db::instances::get(instance).await?
+                && instance_grants(caller, &instance).await?.is_ok()
+            {
+                return Ok(Ok(()));
+            }
+            // Naming the Instance's node here would tell that there is such a deployment.
+            None
+        }
         Scope::Hub | Scope::Conn(_) | Scope::Peer => None,
         Scope::Node(node) => db::get_node(node).await?.map(|n| n.name),
         Scope::Instance(id) => {
             if let Some(i) = db::instances::get(*id).await? {
-                let mut nodes = vec![i.node.as_str()];
-                if let Some(worker) = i.worker_node.as_deref() {
-                    nodes.push(worker);
-                }
-                return require_grants(caller, &nodes).await;
+                return instance_grants(caller, &i).await;
             }
             None
         }
@@ -851,12 +890,96 @@ pub async fn admit(
     }
 }
 
+/// The nodes whose records `caller` finds in a list that is limited to what it reaches: `None` is every node, and what is on
+/// several of them.
+pub async fn reached_nodes(
+    state: &AppState,
+    caller: &Caller,
+) -> db::Result<Option<Vec<uuid::Uuid>>> {
+    if admit(state, caller, &Scope::Hub).await?.is_ok() {
+        return Ok(None);
+    }
+    let reach = adb::reach(caller.node_id, false).await?;
+    Ok(Some(reach.machines.iter().map(|one| one.id).collect()))
+}
+
+/// Whose Processes a list for `caller` is limited to ([`db::processes::list_readable`]): `None` has every one.
+pub async fn process_reader(state: &AppState, caller: &Caller) -> db::Result<Option<NodeId>> {
+    let fleet = admit(state, caller, &Scope::Hub).await?.is_ok();
+    Ok((!fleet).then_some(caller.node_id))
+}
+
+/// The Routes whose requests `caller` may read, and whether that is all of them ([`adb::routes`]).
+pub async fn reached_routes(
+    state: &AppState,
+    caller: &Caller,
+) -> db::Result<(bool, Vec<(orbit_proto::dashboard::routes::Route, String)>)> {
+    let fleet = admit(state, caller, &Scope::Hub).await?.is_ok();
+    Ok((fleet, adb::routes(caller.node_id, fleet).await?))
+}
+
+/// The counted schedules whose runs `caller` may read, and whether that is all of them ([`adb::schedules`]).
+pub async fn reached_schedules(
+    state: &AppState,
+    caller: &Caller,
+) -> db::Result<(bool, Vec<adb::Scheduled>)> {
+    let fleet = admit(state, caller, &Scope::Hub).await?.is_ok();
+    Ok((fleet, adb::schedules(caller.node_id, fleet).await?))
+}
+
+/// The measured database servers that `caller` may read, the databases on them, and whether these are all ([`adb::database_servers`]).
+pub async fn reached_databases(
+    state: &AppState,
+    caller: &Caller,
+) -> db::Result<(bool, Vec<adb::DatabaseServer>, Vec<adb::ServedDatabase>)> {
+    let fleet = admit(state, caller, &Scope::Hub).await?.is_ok();
+    let (servers, databases) = adb::database_servers(caller.node_id, fleet).await?;
+    Ok((fleet, servers, databases))
+}
+
+/// The Processes that `caller` may read, as a list of them has, and whether that is all of them ([`adb::processes`]).
+pub async fn reached_processes(
+    state: &AppState,
+    caller: &Caller,
+) -> db::Result<(bool, Vec<adb::ReachedProcess>)> {
+    let reader = process_reader(state, caller).await?;
+    Ok((reader.is_none(), adb::processes(reader).await?))
+}
+
+/// The Projects that `caller` reaches ([`allows_project`]), and whether that is all of them.
+pub async fn reached_projects(state: &AppState, caller: &Caller) -> db::Result<(bool, Vec<i64>)> {
+    let fleet = admit(state, caller, &Scope::Hub).await?.is_ok();
+    Ok((fleet, adb::reach(caller.node_id, fleet).await?.projects))
+}
+
 /// Whether `caller` is the node `serving` or holds a grant to it.
 async fn reaches(caller: &Caller, serving: &str) -> db::Result<bool> {
     let Some(serving) = db::node_ids::find(serving).await? else {
         return Ok(false);
     };
     Ok(serving == caller.node_id || adb::holds_grant(caller.node_id, serving).await?)
+}
+
+/// An Instance needs a grant to each node it is on: its own and that of its worker. Being one of them is none.
+/// [`instance_nodes`] says the same of a list.
+async fn instance_grants(
+    caller: &Caller,
+    instance: &db::instances::Instance,
+) -> db::Result<Result<(), Refused>> {
+    let mut nodes = vec![instance.node.as_str()];
+    nodes.extend(instance.worker_node.as_deref());
+    require_grants(caller, &nodes).await
+}
+
+/// The nodes whose Instances `caller` may read: `None` is every node. An Instance counts when each node it is on does.
+pub async fn instance_nodes(
+    state: &AppState,
+    caller: &Caller,
+) -> db::Result<Option<Vec<uuid::Uuid>>> {
+    if admit(state, caller, &Scope::Hub).await?.is_ok() {
+        return Ok(None);
+    }
+    Ok(Some(adb::granted(caller.node_id).await?))
 }
 
 async fn require_grants(caller: &Caller, nodes: &[&str]) -> db::Result<Result<(), Refused>> {
@@ -951,7 +1074,7 @@ pub type RevokeFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(), Vec<RevokeFailure>>> + Send + 'a>>;
 
 /// Where a revocation failed: a host Conn Server, an Instance's Conn Server, the NATS server, the message
-/// bus, or a Mac host's Remote Control routes.
+/// bus, or a host's Remote Control: a Mac, or a node with Terminal on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevokeTargetKind {
@@ -1010,14 +1133,12 @@ impl RevokeFailure {
             (K::Bus, C::Unreachable) => "The message bus could not be reached.",
             (K::Bus, C::Rejected) => "The message bus refused to end the connections.",
             (K::Bus, C::Timeout) => "The message bus did not end the connections in time.",
-            (K::RemoteControl, C::Unreachable) => {
-                "The Mac host's Remote Control could not be reached."
-            }
+            (K::RemoteControl, C::Unreachable) => "The host's Remote Control could not be reached.",
             (K::RemoteControl, C::Rejected) => {
-                "The Mac host refused to end the Remote Control connections."
+                "The host refused to end the Remote Control connections."
             }
             (K::RemoteControl, C::Timeout) => {
-                "The Mac host did not end the Remote Control connections in time."
+                "The host did not end the Remote Control connections in time."
             }
             (_, C::Internal) => "The Hub failed while revoking. See its log.",
         };

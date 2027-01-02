@@ -44,6 +44,24 @@ impl NodePki {
     }
 }
 
+/// A publicly trusted certificate that the Hub obtained for one private Route, and its key. Only the node that answers the
+/// Route's clients gets it, in sealed params.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicCertificate {
+    /// The leaf, then its issuers (PEM). Public.
+    pub chain: String,
+    /// The leaf's private key (PKCS #8 PEM). Secret.
+    pub key: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for PublicCertificate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicCertificate")
+            .field("chain", &sha256_hex(self.chain.as_bytes()))
+            .finish_non_exhaustive()
+    }
+}
+
 /// Lowercase hex SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
@@ -74,5 +92,14 @@ mod tests {
         assert_ne!(pki("RI", "", "k").digest(), pki("R", "I", "k").digest());
         assert!(!format!("{a:?}").contains("secret-key"));
         assert_eq!(a.root_sha256(), sha256_hex(b"R"));
+    }
+
+    #[test]
+    fn a_public_certificate_never_shows_its_key() {
+        let certificate = PublicCertificate {
+            chain: "CHAIN".into(),
+            key: Zeroizing::new("secret-key".into()),
+        };
+        assert!(!format!("{certificate:?}").contains("secret-key"));
     }
 }

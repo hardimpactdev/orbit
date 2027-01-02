@@ -14,15 +14,17 @@ use axum::{
 use futures::future::try_join_all;
 use laravel::container::Inject;
 use orbit_extension::{
-    Caller, FORWARDED_PEER_HEADER, Host, HostResult, Refusal, task_insights::TaskInsights,
+    CadvisorReads, Caller, EVENT_COUNTERS_JOB, FORWARDED_PEER_HEADER, Host, HostResult, Refusal,
+    task_insights::TaskInsights,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    SLUG, TASK_INSIGHTS_PATH,
+    COUNTERS_PATH, SLUG, TASK_INSIGHTS_PATH, counters as event_counters,
     exporters::{self, Exporter, Runtime},
     grafana::{self, Grafana},
+    scrape::READS_INSTANCES,
     stack, store,
     store::{ExporterMode, Exporters},
     task_insights,
@@ -242,6 +244,21 @@ impl TargetGroup {
         }
     }
 
+    /// The cAdvisor of `selected` at `address`. The scrape rule applies to one that `reads` Instances.
+    fn cadvisor(selected: &Exporters, address: SocketAddrV4, reads: CadvisorReads) -> Self {
+        let job = Exporter::Cadvisor;
+        let mut group = Self::new(job.job(), &selected.node, address.to_string());
+        let usual = job.address(selected.address);
+        if address != usual {
+            // Its series go on under the same labels when cAdvisor moves into Docker.
+            group.labels.insert("instance", usual.to_string());
+        }
+        if reads == CadvisorReads::Instances {
+            group.labels.insert(READS_INSTANCES, "true".into());
+        }
+        group
+    }
+
     fn direct_web(job: &'static str, node: &str, address: SocketAddrV4, path: String) -> Self {
         let mut group = Self::new(job, node, address.to_string());
         group.labels.insert("__metrics_path__", path);
@@ -295,6 +312,7 @@ pub(super) async fn discovery(
         }
         if let Some(hub) = hub {
             groups.push(TargetGroup::hub("task-insights", hub, TASK_INSIGHTS_PATH));
+            groups.push(TargetGroup::hub(EVENT_COUNTERS_JOB, hub, COUNTERS_PATH));
         }
         for selected in store::exporters(&db)
             .await?
@@ -313,30 +331,26 @@ pub(super) async fn discovery(
                     &selected.node,
                     SocketAddrV4::new(selected.address, selected.port).to_string(),
                 )),
-                ExporterMode::Docker if facts.online => {
-                    for exporter in Exporter::ALL {
-                        if exporters::is_registered(&*host, &selected, exporter).await? {
-                            groups.push(TargetGroup::new(
-                                exporter.job(),
-                                &selected.node,
-                                exporter.address(selected.address).to_string(),
-                            ));
-                        }
+                ExporterMode::Docker => {
+                    if facts.online
+                        && exporters::is_registered(&*host, &selected, Exporter::Node).await?
+                    {
+                        groups.push(TargetGroup::new(
+                            Exporter::Node.job(),
+                            &selected.node,
+                            Exporter::Node.address(selected.address).to_string(),
+                        ));
                     }
                 }
-                ExporterMode::Docker => {}
+            }
+            if facts.online
+                && let Some((address, reads)) =
+                    exporters::cadvisor_target(&*host, &selected, &facts).await?
+            {
+                groups.push(TargetGroup::cadvisor(&selected, address, reads));
             }
             if selected.mode != ExporterMode::Host || !facts.online {
                 continue;
-            }
-            if selected.docker_available
-                && exporters::is_registered(&*host, &selected, Exporter::Cadvisor).await?
-            {
-                groups.push(TargetGroup::new(
-                    Exporter::Cadvisor.job(),
-                    &selected.node,
-                    Exporter::Cadvisor.address(selected.address).to_string(),
-                ));
             }
             if let (true, Some(port), Some(scraper)) =
                 (facts.serves_routes, selected.caddy_metrics_port, scraper)
@@ -395,12 +409,9 @@ fn web_target_groups(
     groups
 }
 
-pub(super) async fn task_insights(
-    host: Inject<dyn Host>,
-    insights: Inject<dyn TaskInsights>,
-    Extension(caller): Extension<Caller>,
-) -> HostResult<PrometheusText> {
-    if !host.hub_access(&caller).await? {
+/// Admits a peer with Hub access and the node Metrics runs on.
+async fn require_reader(host: &dyn Host, caller: &Caller) -> HostResult<()> {
+    if !host.hub_access(caller).await? {
         let db = host.database()?;
         let placement = store::stack(&db).await?;
         if placement
@@ -410,6 +421,23 @@ pub(super) async fn task_insights(
             return Err(scraper_required());
         }
     }
+    Ok(())
+}
+
+pub(super) async fn counters(
+    host: Inject<dyn Host>,
+    Extension(caller): Extension<Caller>,
+) -> HostResult<PrometheusText> {
+    require_reader(&*host, &caller).await?;
+    Ok(prometheus_text(event_counters::scrape(&*host).await?))
+}
+
+pub(super) async fn task_insights(
+    host: Inject<dyn Host>,
+    insights: Inject<dyn TaskInsights>,
+    Extension(caller): Extension<Caller>,
+) -> HostResult<PrometheusText> {
+    require_reader(&*host, &caller).await?;
     Ok(prometheus_text(
         task_insights::scrape(&*host, &*insights).await?,
     ))
@@ -539,10 +567,25 @@ async fn exporter_status(
                 Ok(if native { status.host_probe() } else { status })
             };
             let cadvisor = async {
-                if native && selected.docker_available {
-                    Ok(runtime(Exporter::Cadvisor).await?.host_cadvisor())
-                } else {
-                    Ok(Runtime::Missing)
+                let target = match &facts {
+                    Some(facts) if native && facts.wireguard_address == Some(selected.address) => {
+                        exporters::cadvisor_target(host, &selected, facts).await?
+                    }
+                    _ => None,
+                };
+                let in_docker = Exporter::Cadvisor.address(selected.address);
+                match (target, probe_client) {
+                    (Some((endpoint, _)), Some(client)) if endpoint != in_docker => {
+                        Ok(exporters::probe_cadvisor(client, endpoint).await)
+                    }
+                    // The node is at another address than its exporters.
+                    (None, _) if native && selected.native_cadvisor.is_some() => {
+                        Ok(Runtime::Unknown)
+                    }
+                    _ if native && selected.docker_available => {
+                        Ok(runtime(Exporter::Cadvisor).await?.host_cadvisor())
+                    }
+                    _ => Ok(Runtime::Missing),
                 }
             };
             tokio::try_join!(probe, cadvisor)?

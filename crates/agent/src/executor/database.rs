@@ -3,9 +3,12 @@
 use std::io::Write as _;
 use std::net::Ipv4Addr;
 use std::path::Path;
+use std::pin::pin;
 use std::sync::Arc;
 
-use orbit_agent_database::import::{Download, ImportNode};
+use futures::StreamExt as _;
+use orbit_agent::Uplink;
+use orbit_agent_database::import::{Download, ImportNode, ReadObject};
 use orbit_agent_database::{LanListener, Settings};
 use orbit_bulk::code;
 use orbit_bulk::staging::Stored;
@@ -30,6 +33,15 @@ pub fn settings(ctx: &Context) -> Settings<'_> {
 
 pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
     orbit_agent_database::server_create(
+        &settings(ctx),
+        params,
+        || access::bridge_gateway(&ctx.roles),
+        |slug, listener| set_lan(ctx, slug, listener),
+    )
+}
+
+pub fn server_restart(ctx: &Context, params: &Value) -> Result<Value, String> {
+    orbit_agent_database::server_restart(
         &settings(ctx),
         params,
         || access::bridge_gateway(&ctx.roles),
@@ -87,16 +99,14 @@ pub fn server_transfer_export(ctx: &Context, params: &Value) -> Result<Value, St
         return Err("params.bucket is not this node's out-bucket".into());
     }
     let transfer = params["transfer"].as_str().unwrap_or_default();
-    let nats = ctx
-        .nats
-        .as_ref()
-        .ok_or("NATS is not available on this agent")?;
+    let link = ctx.link()?;
     orbit_agent_database::server_transfer_export(&settings(ctx), params, |file, _, _| {
-        nats.runtime.block_on(async {
+        let nats = link.nats()?;
+        link.runtime.block_on(async {
             let mut reader = tokio::fs::File::open(file)
                 .await
                 .map_err(|e| format!("open the volume archive: {e}"))?;
-            let js = async_nats::jetstream::new(nats.client.clone());
+            let js = async_nats::jetstream::new(nats.clone());
             tokio::time::timeout(
                 orbit_proto::database_limits::SERVER_TRANSFER,
                 orbit_proto::object::write(
@@ -121,19 +131,16 @@ pub fn server_transfer_import(ctx: &Context, params: &Value) -> Result<Value, St
     if carrier(params)? == Carrier::Bulk {
         return bulk_transfer_import(ctx, params);
     }
-    let nats = ctx
-        .nats
-        .as_ref()
-        .ok_or("NATS is not available on this agent")?;
+    let link = ctx.link()?;
     let transfer = params["transfer"].as_str().unwrap_or_default();
     orbit_agent_database::server_transfer_import(
         &settings(ctx),
         params,
         |file| {
-            nats.runtime.block_on(async {
+            link.runtime.block_on(async {
                 tokio::time::timeout(
                     orbit_proto::database_limits::SERVER_TRANSFER,
-                    receive(ctx, &nats.client, transfer, file),
+                    receive(&link.uplink, transfer, file),
                 )
                 .await
                 .map_err(|_| {
@@ -220,23 +227,14 @@ pub fn server_transfer_restore(ctx: &Context, params: &Value) -> Result<Value, S
 
 /// Reads object `transfer` through the Hub's object relay into the new private file `file`, at most
 /// [`orbit_proto::database_limits::SERVER_TRANSFER_BYTES`], and answers its SHA-256 and size.
-async fn receive(
-    ctx: &Context,
-    client: &async_nats::Client,
-    transfer: &str,
-    file: &Path,
-) -> Result<(String, u64), String> {
-    let mut object =
-        orbit_proto::object::Reader::new(client.clone(), &ctx.subject_prefix, &ctx.node, transfer);
+async fn receive(uplink: &Uplink, transfer: &str, file: &Path) -> Result<(String, u64), String> {
+    let mut object = pin!(uplink.object(transfer));
     let mut out = orbit_agent_database::server::private_file(file)
         .map_err(|e| format!("create {}: {e}", file.display()))?;
     let mut hash = Sha256::new();
     let mut bytes = 0u64;
-    while let Some(chunk) = object
-        .next()
-        .await
-        .map_err(|e| format!("database.server_transfer_receive_failed: {e}"))?
-    {
+    while let Some(chunk) = object.next().await {
+        let chunk = chunk.map_err(|e| format!("database.server_transfer_receive_failed: {e}"))?;
         bytes += chunk.len() as u64;
         if bytes > orbit_proto::database_limits::SERVER_TRANSFER_BYTES {
             return Err(
@@ -264,9 +262,11 @@ pub fn import(ctx: &Context, params: &Value) -> Result<Value, String> {
     orbit_agent_database::import::import(
         &ImportNode {
             download,
-            nats: ctx.nats.as_ref().map(|nats| (&nats.client, &nats.runtime)),
-            subject_prefix: &ctx.subject_prefix,
-            node: &ctx.node,
+            relay: ctx.link.as_ref().map(|link| {
+                let uplink = link.uplink.clone();
+                let read: ReadObject = Arc::new(move |name| uplink.object(name).boxed());
+                (read, link.runtime.clone())
+            }),
             postgres_port: ctx.roles.postgres_port,
         },
         params,
@@ -303,5 +303,53 @@ mod transfer_import_error_tests {
                 orbit_proto::ACTION_FAILED
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod object_tests {
+    use super::*;
+    use crate::test_bus::Line;
+
+    /// Over the message bus a volume archive comes chunk by chunk, whole and in order. One that is not there, and a Hub that
+    /// stops answering halfway, fail as such.
+    #[tokio::test]
+    async fn an_object_is_received_over_the_bus_chunk_by_chunk() {
+        let mut line = Line::start().await;
+        let chunks: Vec<Vec<u8>> = (0..9u8).map(|at| vec![at; 700_000]).collect();
+        line.keeps("transfer-0001", chunks.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (uplink, file) = (line.uplink(), dir.path().join("archive"));
+        let (digest, bytes) = receive(&uplink, "transfer-0001", &file).await.unwrap();
+        let whole = chunks.concat();
+        assert!(std::fs::read(&file).unwrap() == whole);
+        assert_eq!(bytes, whole.len() as u64);
+        assert_eq!(digest, format!("{:x}", Sha256::digest(&whole)));
+
+        let missing = receive(&uplink, "transfer-0002", &file.with_extension("2")).await;
+        assert_eq!(
+            missing.unwrap_err(),
+            "database.server_transfer_receive_failed: the object is not in the node's in-bucket"
+        );
+        line.silence();
+        let failed = receive(&uplink, "transfer-0001", &file.with_extension("3")).await;
+        let failed = failed.unwrap_err();
+        assert!(failed.contains("the object relay failed: bus."), "{failed}");
+    }
+
+    /// The import's dump comes the same way.
+    #[tokio::test]
+    async fn a_dump_is_read_over_the_bus_for_an_import() {
+        use futures::TryStreamExt as _;
+
+        let mut line = Line::start().await;
+        line.keeps("dump-0001", vec![b"create ".to_vec(), b"table".to_vec()])
+            .await;
+        let uplink = line.uplink();
+        let read: ReadObject = Arc::new(move |name| uplink.object(name).boxed());
+        let dump: Vec<_> = read("dump-0001").try_collect().await.unwrap();
+        assert_eq!(dump.concat(), b"create table");
+        let missing: Result<Vec<_>, _> = read("dump-0002").try_collect().await;
+        assert_eq!(missing, Err(orbit_proto::object::ReadError::Missing));
     }
 }

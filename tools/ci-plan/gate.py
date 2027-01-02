@@ -2,17 +2,19 @@
 
     python3 tools/ci-plan/gate.py --checks  # Checks verdict: reads NEEDS, SELECTED, PROVED, EVENT
     python3 tools/ci-plan/gate.py           # Required checks: also HUB_CHANGED, AGENT_CHANGED, DNS_CHANGED,
-                                            # BUS_CHANGED, PUBLISH
+                                            # BUS_CHANGED, PUBLISH, ADMISSION, SUPERSEDED_BY
 
 NEEDS is `toJSON(needs)` of the judging job. A selected job must report `success`; a failed,
 cancelled, skipped or absent selected job fails the gate. A job that was not selected must report
 `skipped`; one that ran anyway means the plan and the workflow disagree, which also fails.
 
-`--checks` judges the check jobs only. The release jobs need that job (Checks verdict), so
-nothing is built for release before the complete check verdict passes. Required checks judges
-everything: the check jobs, Checks verdict itself, and the release jobs, which run only for a
-main push that changed a binary while publishing is on (PUBLISH, the plan's reading of
-tools/ci-plan/publishing.json) and then must all succeed. While it is off they must be skipped.
+`--checks` judges the check jobs only. Publication needs that job (Checks verdict), so nothing is
+published before the complete check verdict passes. Required checks judges everything: the check
+jobs, Checks verdict itself, Admit main build, and the release jobs. Admission runs for every main
+push while publishing is on (PUBLISH, the plan's reading of tools/ci-plan/publishing.json) and says
+what the push builds (*_CHANGED); those release jobs must then all succeed and every other one must
+be skipped. A push that a newer main commit covers (SUPERSEDED_BY) builds nothing. While publishing
+is off they must all be skipped.
 """
 
 from __future__ import annotations
@@ -24,17 +26,19 @@ import sys
 
 from surfaces import CHECK_JOBS
 
-RELEASE_JOBS = ("release-binaries", "release-agent-darwin", "publish")
+RELEASE_JOBS = ("release-binaries", "release-agent-linux-aarch64", "release-agent-darwin", "publish")
 APPLE_SIGNING_JOBS = ("apple-signing-inputs",)
 VERDICT_JOB = "verdict"
+ADMISSION_JOB = "admission"
 CANONICAL_REPOSITORY = "hardimpactdev/orbit"
 MAIN_REF = "refs/heads/main"
 ATTEMPT_RE = re.compile(r"^[1-9][0-9]*$")
+COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 
 
 def verdict(needs, selected, *, proved, event, hub_changed=False, agent_changed=False, dns_changed=False,
             bus_changed=False,
-            publish=None,
+            publish=None, admission="", superseded_by="", sha="",
             ref=MAIN_REF, repo=CANONICAL_REPOSITORY,
             apple_sign_conn_server=False, apple_sign_agent=False, apple_sign_conn=False,
             apple_sign_orbit=False, apple_sign_remote_control=False,
@@ -78,6 +82,20 @@ def verdict(needs, selected, *, proved, event, hub_changed=False, agent_changed=
 
     if publish is not True and publish is not False:
         problems.append(f"the plan's publish switch is not true or false: {publish!r}")
+    admission_wanted = event == "push" and ref == MAIN_REF and publish is True
+    state = result(ADMISSION_JOB)
+    if state != ("success" if admission_wanted else "skipped"):
+        problems.append(f"{ADMISSION_JOB}: runs exactly for a main push while publishing is on, "
+                        f"but it is {state or 'absent'}")
+    elif admission_wanted:
+        if admission not in ("admitted", "superseded"):
+            problems.append(f"{ADMISSION_JOB}: the push was not admitted and nothing covers it: {admission or 'no decision'}")
+        covered = bool(COMMIT_RE.fullmatch(superseded_by)) and superseded_by != sha
+        if covered != (admission == "superseded") or (superseded_by and not covered):
+            problems.append(f"{ADMISSION_JOB}: {admission or 'no decision'} does not agree with the commit that "
+                            f"covers the push: {superseded_by or 'none'}")
+        if admission != "admitted" and (hub_changed or agent_changed or dns_changed or bus_changed):
+            problems.append(f"{ADMISSION_JOB}: a push that was not admitted builds nothing")
     publishing = (event == "push" and ref == MAIN_REF and (hub_changed or agent_changed or dns_changed or bus_changed)
                   and publish is True)
     for job in RELEASE_JOBS:
@@ -85,7 +103,7 @@ def verdict(needs, selected, *, proved, event, hub_changed=False, agent_changed=
         if state is None:
             problems.append(f"{job}: absent from the Required checks needs")
             continue
-        wanted = publishing and (job != "release-agent-darwin" or agent_changed)
+        wanted = publishing and (job not in ("release-agent-linux-aarch64", "release-agent-darwin") or agent_changed)
         if wanted and state != "success":
             problems.append(f"{job}: a main push that changed a binary needs it, but it is {state}")
         elif not wanted and state != "skipped":
@@ -174,6 +192,9 @@ def main(argv=None):
         dns_changed=os.environ.get("DNS_CHANGED") == "true",
         bus_changed=os.environ.get("BUS_CHANGED") == "true",
         publish={"true": True, "false": False}.get(os.environ.get("PUBLISH", "")),
+        admission=os.environ.get("ADMISSION", ""),
+        superseded_by=os.environ.get("SUPERSEDED_BY", ""),
+        sha=os.environ.get("GITHUB_SHA", ""),
         apple_sign_conn_server=os.environ.get("APPLE_SIGN_CONN_SERVER") == "true",
         apple_sign_agent=os.environ.get("APPLE_SIGN_AGENT") == "true",
         apple_sign_conn=os.environ.get("APPLE_SIGN_CONN") == "true",

@@ -1,0 +1,44 @@
+---
+title: "task:step"
+sidebarTitle: "task:step"
+description: "Take the next step of a manual task from the gate it is paused at."
+---
+
+Use `POST /api/v1/tasks/{task}/step` when [`task:show`](/api/task/show) names a `manual_gate`. Clean `manual` steps advance automatically through the managed draft pull request, hosted checks and independent review; Orbit pauses at a gate on exceptions so you choose how to proceed. See [Manual and autopilot](/concepts/tasks#manual-and-autopilot).
+
+```bash
+curl -s -X POST "$HUB/api/v1/tasks/1/step" \
+  -H 'Content-Type: application/json' \
+  -d '{"action": "implement", "guidance": "Keep the old endpoint working."}'
+```
+
+## Request
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `action` | `implement`, `review` or `publish` | The step to take. `manual_gate_context.actions` lists what the gate takes now. |
+| `guidance` | text, optional | Steering for the implementer turn. Only with `implement`. |
+| `override_reason` | text, optional | Required to publish over a reviewer's verdict at `review_finished`. Orbit records the reason with the task and keeps it out of the pull request. |
+
+Every new candidate commit requires an independent review before `publish`. At `implement_finished`, pass the check and use `review`. Even with `override_reason`, you cannot publish from this gate. You can override a verdict only at `review_finished`, after the reviewer has judged that commit.
+
+The answer is `202` with the `tasks.step` Operation. A sleeping task instance (when no wake is already queued or running) accepts `task:step` directly, records the step, and queues its wake; the step goes out once it is awake. After a publication the task instance parks.
+
+## Flow
+
+<div className="flow-at" data-chart="task/step"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `404` | `not_found` | Task not found. |
+| `409` | `extension.busy` | Another task command holds the task. |
+| `409` | `tasks.not_manual` | The task runs on `autopilot`. |
+| `409` | `tasks.not_at_gate` | The task is not paused at a gate. |
+| `409` | `tasks.step_not_allowed` | The gate does not take this action. In particular, `publish` cannot skip review at `implement_finished`. |
+| `409` | `tasks.check_not_passed` | The check failed, or the objectives changed since it ran. No review or publication goes on, also with an `override_reason`. Use `implement`. |
+| `409` | `tasks.review_outdated` | The objectives changed since the review. No publication goes on, also with an `override_reason`. Use `implement`. |
+| `409` | `tasks.instance_waking` | The task instance is being woken. Send the same step again once it is awake. |
+| `422` | `tasks.override_required` | Publishing over the review needs an `override_reason`. |
+| `422` | `validation_failed` | Invalid task ID or body. |

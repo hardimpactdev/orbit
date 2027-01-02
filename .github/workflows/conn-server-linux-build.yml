@@ -1,9 +1,10 @@
 name: Linux Conn Server build
 
-# The Linux Conn Server archive: conn/apps/server/tools/release-tarball.mjs for
-# linux-x64 (x86_64-unknown-linux-musl), with the same locked steps and pins as
-# conn-server-release.yml's Linux job, then the archive verifier (tools/release/conn-server-verify.sh)
-# on the commit-keyed pair. Called by conn-server-linux.yml on main pushes.
+# The Linux Conn Server archives: conn/apps/server/tools/release-tarball.mjs for
+# linux-x64 (x86_64-unknown-linux-musl) and linux-arm64 (aarch64-unknown-linux-musl), with the same
+# locked steps and pins as conn-server-release.yml's Linux job, then the archive verifier
+# (tools/release/conn-server-verify.sh) on each commit-keyed pair. Called by conn-server-linux.yml
+# on main pushes.
 #
 # Read only: no job here holds a write permission or persists credentials.
 
@@ -16,14 +17,23 @@ on:
         default: false
     outputs:
       version:
-        description: The conn-server crate version inside the archive
+        description: The conn-server crate version inside the x86_64 archive
         value: ${{ jobs.archive.outputs.version }}
       sha256:
-        description: The verified archive's SHA-256
+        description: The verified x86_64 archive's SHA-256
         value: ${{ jobs.archive.outputs.sha256 }}
       run_attempt:
-        description: The run attempt that built it
+        description: The run attempt that built x86_64
         value: ${{ jobs.archive.outputs.run_attempt }}
+      version_aarch64:
+        description: The conn-server crate version inside the aarch64 archive
+        value: ${{ jobs.archive-aarch64.outputs.version }}
+      sha256_aarch64:
+        description: The verified aarch64 archive's SHA-256
+        value: ${{ jobs.archive-aarch64.outputs.sha256 }}
+      run_attempt_aarch64:
+        description: The run attempt that built aarch64
+        value: ${{ jobs.archive-aarch64.outputs.run_attempt }}
 
 permissions:
   contents: read
@@ -130,3 +140,92 @@ jobs:
         run: |
           echo "::error::Linux Conn Server for $GITHUB_SHA failed at stage: build"
           echo "### Linux Conn Server failed for \`$GITHUB_SHA\` at stage: build" >> "$GITHUB_STEP_SUMMARY"
+
+  archive-aarch64:
+    name: Linux ARM64 Conn Server archive
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha256: ${{ steps.build.outputs.sha256 }}
+      run_attempt: ${{ steps.version.outputs.run_attempt }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # A full checkout: a sparse one is blob-less, and its promisor fetch has no retry.
+
+      - name: Setup Node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-unknown-linux-musl
+
+      # musl-gcc compiles the bundled SQLite.
+      - name: Install musl tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+
+      - name: Version and commit epoch
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "conn-server") | .version')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::no conn-server crate version ($version)"; exit 1; }
+          epoch="$(git log -1 --format=%ct HEAD)"
+          [[ "$epoch" =~ ^[0-9]+$ ]] || { echo "::error::no commit time for $GITHUB_SHA"; exit 1; }
+          echo "SOURCE_DATE_EPOCH=$epoch" >> "$GITHUB_ENV"
+          {
+            echo "version=$version"
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
+
+      # Builds, checks --version and starts the SDK host (tools/release-tarball.mjs), in an empty
+      # target folder. The packager's bytes are published unchanged under the commit-keyed name.
+      - name: Build and verify the archive
+        id: build
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ ! -e "$RUNNER_TEMP/target" ]] || { echo "::error::$RUNNER_TEMP/target exists before the build"; exit 1; }
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target" node tools/release-tarball.mjs --platform linux-arm64 --out "$RUNNER_TEMP/build-a"
+          eval "$(node tools/release/release.mjs names --version "$VERSION" | sed 's/^/n_/')"
+          node tools/release/release.mjs check-archive "$RUNNER_TEMP/build-a/$n_linuxArm64Tarball" --kind linux-arm64 --version "$VERSION" \
+            --sha256-file "$RUNNER_TEMP/build-a/$n_linuxArm64Tarball.sha256"
+          (cd "$RUNNER_TEMP/build-a" && sha256sum --check --strict "$n_linuxArm64Tarball.sha256")
+          archive="conn-server-$GITHUB_SHA-linux-aarch64.tar.gz"
+          mkdir "$RUNNER_TEMP/conn-server"
+          cp "$RUNNER_TEMP/build-a/$n_linuxArm64Tarball" "$RUNNER_TEMP/conn-server/$archive"
+          digest="$(sha256sum "$RUNNER_TEMP/conn-server/$archive" | cut -d ' ' -f 1)"
+          printf '%s  %s\n' "$digest" "$archive" > "$RUNNER_TEMP/conn-server/$archive.sha256"
+          tools/release/conn-server-verify.sh --platform linux-aarch64 "$RUNNER_TEMP/conn-server" "$GITHUB_SHA" "$VERSION" "$digest"
+          {
+            echo "sha256=$digest"
+          } >> "$GITHUB_OUTPUT"
+          {
+            printf '**%s**: %s bytes\n\n' "$archive" "$(stat -c %s "$RUNNER_TEMP/conn-server/$archive")"
+            printf 'conn-server %s, sha256 %s\n' "$VERSION" "$digest"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified pair for publication
+        if: inputs.upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conn-server-linux-aarch64-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/conn-server
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Report the failed stage
+        if: failure()
+        run: |
+          echo "::error::Linux ARM64 Conn Server for $GITHUB_SHA failed at stage: build"
+          echo "### Linux ARM64 Conn Server failed for \`$GITHUB_SHA\` at stage: build" >> "$GITHUB_STEP_SUMMARY"

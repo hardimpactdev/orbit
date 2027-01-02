@@ -114,7 +114,7 @@ test(
           error_code: null,
           unmatched: [],
         });
-        const rows = expected.map((rule) => expect.objectContaining({ status: "active", drift: "in_sync", ...rule }));
+        const rows = expected.map((rule) => expect.objectContaining({ status: "active", waiting: false, drift: "in_sync", ...rule }));
         expect(cached.rules).toEqual(rows);
         expect(fresh.rules).toEqual(rows);
         healthy();

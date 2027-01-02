@@ -67,6 +67,19 @@ pub(super) const CHEVRONS_DOWN_UP: &str = "superhero/chevrons-down-up.svg";
 /// `ExternalLink` (secret sign-in page).
 pub(super) const EXTERNAL_LINK: &str = "superhero/external-link.svg";
 
+/// From the box of a request's icon, `size_px` wide, to the shape drawn in it, on the left as on the
+/// right. The text line of a request goes by the shapes, not by their boxes.
+pub(super) fn drawn_inset_px(path: &str, size_px: f32) -> f32 {
+    // In the glyph's own 16 units.
+    let units = match path {
+        ERROR_CIRCLE | CHAT_CIRCLE => 1.0,
+        LOCK => 3.0,
+        // The shields, the terminal and Copy.
+        _ => 2.0,
+    };
+    size_px * units / 16.0
+}
+
 /// The Conn brand mark (`ConnMark`), drawn for Conn MCP tools that have no more specific icon.
 pub(super) const CONN_MARK: &str = "brand/conn-mark.svg";
 const PULL_REQUEST: &str = "superhero/pull-request.svg";

@@ -11,6 +11,7 @@
 //!
 //! A failed create or destroy leaves the Instance `failed`, to destroy and create again.
 
+use crate::api::routes as route_api;
 use crate::operations::JobError;
 
 use std::time::{Duration, Instant};
@@ -294,32 +295,41 @@ pub(super) async fn publish_routes(
     i: &Instance,
 ) -> Result<Option<String>, JobError> {
     let routes = rdb::for_instance(i.id).await.map_err(db_err)?;
-    let ids: Vec<i64> = routes
-        .iter()
-        .filter(|r| r.status == "pending")
-        .map(|r| r.id)
-        .collect();
+    let private = |r: &rdb::Route| r.publication == "private";
     let member = routes
         .iter()
-        .any(|r| r.publication == "private" && matches!(r.status.as_str(), "pending" | "active"))
+        .any(|r| private(r) && matches!(r.status.as_str(), "pending" | "active"))
         .then_some(i.node.as_str());
-    let cluster = super::cluster_routes::RouteChanges::lock(state, member).await?;
-    if ids.is_empty() {
+    let pending: Vec<rdb::Route> = routes
+        .into_iter()
+        .filter(|r| r.status == "pending")
+        .collect();
+    if pending.is_empty() {
+        let cluster = super::cluster_routes::RouteChanges::lock(state, member).await?;
         cluster.refresh().await?;
         return Ok(None);
     }
-    crate::api::routes::converge_step(state, &i.node, &ids, None, "publish")
-        .await
-        .map_err(|e| e.map_message(|text| format!("route: {text}")))?;
+    let around = match member {
+        Some(_) => route_api::Around::Cluster,
+        None => route_api::Around::Nothing,
+    };
+    let failed = |e: JobError| e.map_message(|text| format!("route: {text}"));
+    // Kept until the Router follows, too.
+    let held = route_api::hold_publication(state, &i.node, &pending, around);
+    let mut held = held.await.map_err(failed)?;
+    let published = held.publish(state, &i.node, &pending, "publish").await;
+    published.map_err(failed)?;
     crate::db::transaction(async |_| {
-        for id in ids {
-            rdb::set_status(id, "active", Utc::now()).await?;
+        for route in &pending {
+            rdb::set_status(route.id, "active", Utc::now()).await?;
         }
         Ok(())
     })
     .await
     .map_err(db_err)?;
-    cluster.refresh().await?;
+    if let Some(cluster) = &held.cluster {
+        cluster.refresh().await?;
+    }
     Ok(i.domain.clone())
 }
 
@@ -419,7 +429,7 @@ pub(super) async fn withdraw_routes(
         .iter()
         .any(|r| r.publication == "private" && matches!(r.status.as_str(), "active" | "removing"))
         .then_some(node.as_str());
-    let cluster = super::cluster_routes::RouteChanges::lock(state, member).await?;
+    let mut held = route_api::hold_withdrawal(state, member, &node, plan.contact).await?;
     for r in &routes {
         if r.status == "active" {
             rdb::set_status(r.id, "removing", Utc::now())
@@ -428,13 +438,13 @@ pub(super) async fn withdraw_routes(
         }
     }
     let res = if plan.contact {
-        let converge = crate::api::routes::converge_step(state, &node, &[], None, step);
+        let converge = held.converge(state, &node, Some(step));
         phases.run_async("caddy", converge).await
     } else {
         Ok(Value::Null)
     };
     if res.is_ok() {
-        phases.run_async("cluster", cluster.refresh()).await?;
+        phases.run_async("cluster", held.cluster.refresh()).await?;
     }
     for r in &routes {
         match (&res, delete) {
@@ -471,7 +481,7 @@ fn process_plan_target(
     for_create: bool,
     staged: bool,
 ) -> jobs::InstanceTarget {
-    let role = if i.is_default() || staged {
+    let role = if i.has_own_seed() || staged {
         jobs::InstanceRole::Default
     } else {
         jobs::InstanceRole::Copy
@@ -591,7 +601,18 @@ async fn create_phases(
                         .map_err(db_err)?
                         .ok_or("the default Instance was removed")?;
                     seed_source = Some(SeedSource::read(&d).await.map_err(db_err)?);
-                    let base_branch = linux_copy_base_branch(&p, &d, nested_task);
+                    let policy = if d.is_arm_default() {
+                        Some(
+                            idb::by_name(i.project_id, idb::DEFAULT)
+                                .await
+                                .map_err(db_err)?
+                                .ok_or("the primary default was removed")?,
+                        )
+                    } else {
+                        None
+                    };
+                    let base_branch =
+                        linux_copy_base_branch(&p, policy.as_ref().unwrap_or(&d), nested_task);
                     let mut source = json!({"instance_id": d.id});
                     if d.node != i.node {
                         source["replica"] = json!(
@@ -609,6 +630,22 @@ async fn create_phases(
             };
             // As Orbit: the Instance's Processes come from its Project processes, as records of its own; a copy's seed units go.
             let steps = idb::setup_steps(p.id).await.map_err(db_err)?;
+            let build_commit = if i.is_arm_default() {
+                let primary = idb::by_name(i.project_id, idb::DEFAULT)
+                    .await
+                    .map_err(db_err)?
+                    .filter(|primary| {
+                        primary.branch == i.branch && primary.status == status::ACTIVE
+                    })
+                    .ok_or("ARM64 build needs an active default on the same branch")?;
+                let commit = primary
+                    .seed_commit
+                    .filter(|sha| crate::api::instances::valid_commit(sha))
+                    .ok_or("The default has no committed seed")?;
+                Some(commit)
+            } else {
+                None
+            };
             // The host fetch uses a read grant. The workspace requests its own credentials when needed.
             let source_token =
                 crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
@@ -622,8 +659,10 @@ async fn create_phases(
                 node: &i.node,
                 access: &attachments.order["access"],
                 owners: attachments.nodes.clone(),
+                untold: Vec::new(),
             };
-            open_paths(state, &[side]).await?;
+            // It publishes the ports of the Instance's Conn Server on its own node, too.
+            let _admission = open_paths(state, &[side], &[&i.node]).await?;
             let mut seed_order = seed_archive.clone();
             if let Some(archive) = &mut seed_order {
                 let carrier = seed_archive_on_node(state, &i.node, archive).await?;
@@ -658,6 +697,7 @@ async fn create_phases(
                 "source_token": source_token,
                 "branch": i.branch,
                 "base_branch": base_branch,
+                "build_commit": build_commit,
                 "source": source,
                 "application": application(&i, &p),
                 "environment": {"content": render_env(&i.environment), "merge": merge_names(&i, seed_source.as_ref())},
@@ -668,7 +708,7 @@ async fn create_phases(
                 "processes": jobs::instance_params(&plan.records),
                 "dev_env": {"domain": domain},
                 // A staged default takes its seed as the default does.
-                "seed": i.is_default() || candidate,
+                "seed": i.has_own_seed() || candidate,
                 "php_index": php_index_policy(&i, &p),
                 "seed_archive": seed_order,
                 "agent_home_files": files,
@@ -716,6 +756,11 @@ async fn create_phases(
                 field("branch")?,
                 field("commit")?,
             );
+            if let Some(expected) = build_commit
+                && (expected != commit || made["seed"]["snapshot"] != format!("seed-{expected}"))
+            {
+                return Err("The native build did not return the requested seed".into());
+            }
             idb::set_container(id, &container, &address, &branch, &commit, Utc::now())
                 .await
                 .map_err(db_err)?;
@@ -954,10 +999,7 @@ async fn vm_create_params(
         .await?
         .is_some_and(|node| node.settings.task_instances == Some(true));
     let approval = crate::db::provider_approval::load().await.map_err(db_err)?;
-    let verified_clis = approval
-        .templates()
-        .filter(|_| pooled)
-        .map(orbit_proto::provider_cli::ApprovedSet::digest);
+    let verified_clis = approval.template_digest().filter(|_| pooled);
     Ok(json!({
         "instance_id": i.id,
         "instance_name": i.name,
@@ -1193,36 +1235,50 @@ pub(crate) struct Side<'a> {
     pub access: &'a Value,
     /// The nodes behind the endpoints of the databases and services in it.
     pub owners: Vec<EndpointNode>,
+    /// Where the container may get, too, though nobody tells ([`paths::Side`]).
+    pub untold: Vec<EndpointNode>,
 }
 
 /// Opens the way from each of `sides` to every endpoint of its access. An Operation does this before its first order, so a
-/// refusal sends none. The paths stay open until it ends. One that goes on after a Hub restart had them open before it sent
-/// anything: an order that may run already waits for nobody.
+/// refusal sends none. The paths stay open until it ends, and no node on the way gets strict access while the caller keeps the answer: until
+/// the order that gives the access to the containers is answered. One that goes on after a Hub restart had them open before it sent
+/// anything: an order that may run already asks nobody again, unless a switch to strict access came since. `nodes` are those where the
+/// order makes a way in itself, which no switch comes to in between either.
 ///
 /// # Errors
 ///
 /// As [`paths::open`].
-pub(crate) async fn open_paths(state: &AppState, sides: &[Side<'_>]) -> Result<(), JobError> {
+pub(crate) async fn open_paths(
+    state: &AppState,
+    sides: &[Side<'_>],
+    nodes: &[&str],
+) -> Result<Option<paths::Admission>, JobError> {
     let reaches = |access: &Value| {
         let endpoints = access["endpoints"].as_array();
         endpoints.is_some_and(|endpoints| !endpoints.is_empty())
     };
-    if !sides.iter().any(|side| reaches(side.access)) {
-        return Ok(());
+    if !sides
+        .iter()
+        .any(|side| reaches(side.access) || !side.untold.is_empty())
+    {
+        return match nodes {
+            [] => Ok(None),
+            _ => paths::admit_again(state, nodes).await.map(Some),
+        };
     }
-    let opened: Vec<_> = sides.iter().map(|side| (side.node, side.access)).collect();
-    let opened = json!(opened);
-    if load_step(STEP_PATHS_OPEN).await?.as_ref() == Some(&opened) {
-        return Ok(());
-    }
+    let mut opened = Vec::new();
     for side in sides {
         let listener = attach::listener_node(side.node, side.access);
         let listener = listener.await.map_err(db_err)?;
-        let known: Vec<_> = side.owners.iter().cloned().chain(listener).collect();
-        paths::open_access(state, side.node, side.access, &known).await?;
+        opened.push(paths::Side {
+            consumer: side.node,
+            access: side.access,
+            known: side.owners.iter().cloned().chain(listener).collect(),
+            untold: side.untold.clone(),
+        });
     }
-    record_step(STEP_PATHS_OPEN, &opened).await?;
-    Ok(())
+    let admission = paths::open_sides(state, STEP_PATHS_OPEN, &opened, nodes);
+    Ok(Some(Box::pin(admission).await?))
 }
 
 /// The default's attachment keys and network access. The agent removes them for the seed and restores them before
@@ -1268,28 +1324,45 @@ async fn conn_params(i: &Instance, p: &Project, domain: Option<&str>) -> Result<
                 "the Instance has no Conn Server port",
             )
         })?;
-    publication(i, p, &i.node, env.port, domain).await
+    let node = crate::db::get_node(&i.node)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("node {} was removed", i.node))?;
+    let host = crate::api::instances::conn_address(&node)
+        .map_err(|e| e.message)?
+        .to_string();
+    // A failed create on an older Hub may have reserved the relay address.
+    // Keep the port and repair the stored URL before retrying the order.
+    if node.platform == "linux" && env.url != format!("http://{host}:{}", env.port) {
+        crate::db::conn::relocate(i.id, &i.node, &host, env.port, Utc::now())
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(publication_payload(i, p, &host, &i.node, env.port, domain))
 }
 
 /// Where a transfer's destination publishes the Instance's Conn Server: its address and the port reserved there.
 pub async fn conn_publication(i: &Instance, node: &str, port: u16) -> Result<Value, JobError> {
     let p = project_by_id(i.project_id).await?;
-    publication(i, &p, node, port, instance_domain(i).await?.as_deref()).await
+    let host = conn_host(node).await?;
+    Ok(publication_payload(
+        i,
+        &p,
+        &host,
+        node,
+        port,
+        instance_domain(i).await?.as_deref(),
+    ))
 }
 
-async fn publication(
-    i: &Instance,
-    p: &Project,
-    node: &str,
-    port: u16,
-    domain: Option<&str>,
-) -> Result<Value, crate::operations::JobError> {
-    let host = crate::db::get_node(node)
+pub(super) async fn conn_host(node: &str) -> Result<String, String> {
+    let node = crate::db::get_node(node)
         .await
         .map_err(db_err)?
-        .ok_or_else(|| format!("node {node} was removed"))?
-        .host;
-    Ok(publication_payload(i, p, &host, node, port, domain))
+        .ok_or_else(|| format!("node {node} was removed"))?;
+    crate::api::instances::conn_address(&node)
+        .map(|ip| ip.to_string())
+        .map_err(|e| e.message)
 }
 
 /// The `conn` order: where the proxy listens, the server's label and title, and the Instance's Orbit identity, which
@@ -1328,7 +1401,7 @@ const DEFAULT_AUTOMATIC_ORIGIN: &str = "auto";
 
 /// The Operation input identifies automatic development deploys as `auto`.
 pub(super) fn automatic_deploy_origin(i: &Instance) -> &'static str {
-    if i.is_default() {
+    if i.has_own_seed() {
         DEFAULT_AUTOMATIC_ORIGIN
     } else {
         crate::db::deployments::origin::AUTOMATIC
@@ -1359,7 +1432,7 @@ pub(crate) async fn record_seed_waiting_deploy(
     commit: Option<&str>,
     origin: &str,
 ) -> crate::db::Result<crate::db::Operation> {
-    debug_assert!(i.is_default());
+    debug_assert!(i.has_own_seed());
     let mut input =
         json!({"instance_id": i.id, "commit": commit, "origin": origin, WAITS_FOR_SEED: true});
     if let Some(worker) = &i.worker_node {
@@ -1428,8 +1501,9 @@ async fn deploy_default(
                 node: &i.node,
                 access: &access,
                 owners: attach::endpoint_nodes(&i, &i.node).await.map_err(db_err)?,
+                untold: Vec::new(),
             };
-            open_paths(state, &[side]).await?;
+            let _admission = open_paths(state, &[side], &[]).await?;
             let woke_step = load_step(STEP_DEPLOY_WOKE).await?;
             let was_asleep = i.power == idb::power::ASLEEP || woke_step.is_some();
             let (wake_supports_auto_sleep, wake) = if let Some(saved) = &woke_step {
@@ -1481,7 +1555,7 @@ async fn deploy_default(
                 crate::operations::ensure_runtimes(state, &[&i.node], (&i.node, &order)).await?;
                 let plan =
                     jobs::plan_instance_processes(&process_target(&i, &p, false).await?).await?;
-                let boot_autostart = if i.is_default() {
+                let boot_autostart = if i.has_own_seed() {
                     Some(if i.never_sleep { "default" } else { "disable" })
                 } else {
                     None
@@ -1515,6 +1589,12 @@ async fn deploy_default(
                 }
                 let answer = async {
                     let out = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await?;
+                    if i.is_arm_default() && out["commit"].as_str() != commit.as_deref() {
+                        return Err(JobError::coded(
+                            "instance.default_seed_missing",
+                            "Native deploy returned another commit",
+                        ));
+                    }
                     let commit = out["commit"]
                         .as_str()
                         .ok_or("deploy: the answer has no commit")?

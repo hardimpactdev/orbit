@@ -9,6 +9,7 @@
 //! - `macos/remote-control/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `macos/chromium/<cef_version>/<platform>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `linux/conn-server/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
+//! - `linux/conn-server-aarch64/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `static/<artifact_id>/<version_or_sha>/<filename>` (+ `.sha256`, `manifest.json`)
 //!
 //! `hub-backups/` belongs to [`crate::hub_backup`] and is never an artifact key: the pruner
@@ -26,6 +27,7 @@ use std::fmt;
 
 use orbit_proto::macos_app_install::ApprovedMacApp;
 use orbit_proto::macos_signing::is_valid_source_commit;
+use orbit_proto::role_settings::LinuxArchitecture;
 
 pub use config::{
     ConfigError, DEFAULT_MAX_RELEASES_PER_ARTIFACT, LedgerError, MAX_RELEASES_PER_ARTIFACT_LIMIT,
@@ -233,12 +235,30 @@ impl ArtifactKey {
         }
     }
 
-    /// Built-in helper constructor for `linux/conn-server`, Linux Conn Server releases.
+    /// Built-in helper constructor for `linux/conn-server`, Linux x86_64 Conn Server releases.
     #[must_use]
     pub fn linux_conn_server() -> Self {
         Self {
             namespace: ArtifactNamespace::Linux,
             slug: "conn-server".to_owned(),
+        }
+    }
+
+    /// Built-in helper constructor for `linux/conn-server-aarch64`, Linux ARM64 Conn Server releases.
+    #[must_use]
+    pub fn linux_conn_server_aarch64() -> Self {
+        Self {
+            namespace: ArtifactNamespace::Linux,
+            slug: "conn-server-aarch64".to_owned(),
+        }
+    }
+
+    /// Built-in helper constructor for the Linux Conn Server artifact key matching `arch`.
+    #[must_use]
+    pub fn linux_conn_server_for_arch(arch: LinuxArchitecture) -> Self {
+        match arch {
+            LinuxArchitecture::X86_64 => Self::linux_conn_server(),
+            LinuxArchitecture::Aarch64 => Self::linux_conn_server_aarch64(),
         }
     }
 
@@ -278,10 +298,12 @@ impl ArtifactKey {
         self.namespace == ArtifactNamespace::Macos && self.slug == "chromium"
     }
 
-    /// Returns whether this key holds Linux Conn Server releases ([`Self::linux_conn_server`]).
+    /// Returns whether this key holds Linux Conn Server releases
+    /// ([`Self::linux_conn_server`] or [`Self::linux_conn_server_aarch64`]).
     #[must_use]
     pub fn holds_linux_conn_server(&self) -> bool {
-        self.namespace == ArtifactNamespace::Linux && self.slug == "conn-server"
+        self.namespace == ArtifactNamespace::Linux
+            && matches!(self.slug.as_str(), "conn-server" | "conn-server-aarch64")
     }
 
     /// Canonical string form used as the S3 prefix root and `release_publications.artifact_key`.

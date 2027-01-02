@@ -18,6 +18,9 @@ pub fn is_orbit(repository: &str) -> bool {
     repository.eq_ignore_ascii_case(ORBIT_REPOSITORY)
 }
 
+/// Bump when the Hub can prove updates previously refused. Version 2 omits unchanged patch context.
+pub const BASE_UPDATE_PROOF_VERSION: i64 = 2;
+
 /// A pull request head that moved since its approval, for the Hub to prove from Git objects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseUpdate {
@@ -105,13 +108,15 @@ pub struct LivePullRequest {
     pub queued: bool,
 }
 
-/// GitHub's live answer to whether a task pull request merged. A closed pull request is never taken for a merged one:
-/// only GitHub's own `merged` answer is.
+/// GitHub's live answer to whether a task pull request is open, draft, closed unmerged or merged. A closed pull request
+/// is never taken for a merged one: only GitHub's own `merged` answer is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PullRequestState {
-    /// Open and not merged.
+    /// Open, ready for review (not draft), and not merged.
     Open,
+    /// Open as a draft pull request, and not merged.
+    Draft,
     /// Closed without a merge.
     ClosedUnmerged,
     /// Merged.
@@ -281,12 +286,27 @@ pub enum MergeEvent {
         /// failure, so a rerun that turns it green before the next read cannot hide it.
         failed: Option<FailedCheck>,
     },
+    /// CI started or was re-requested on a commit, with PR numbers when GitHub supplies them.
+    /// Used only to refresh tasks that already hold hosted-CI `check_failed` attention or an
+    /// unconfirmed `claimed` retry, without reading GitHub for unaffected tasks.
+    ChecksRunning {
+        /// Commit GitHub is checking.
+        head: Commit,
+        /// Associated pull requests, if GitHub identified any.
+        pulls: Vec<u64>,
+    },
     /// A branch moved. A push to a Project's default branch makes its task pull requests worth reading for a conflict.
     Push {
         /// The branch that moved.
         branch: String,
+        /// The default branch of the repository, if supplied by the delivery.
+        default_branch: Option<String>,
+        /// Its tip until then, if supplied by the delivery.
+        before: Option<Commit>,
         /// Its new tip.
         head: Commit,
+        /// GitHub's time of the last push to the repository, in seconds, if supplied by the delivery.
+        pushed_at: Option<i64>,
     },
     /// A pull request became ready or changed its head.
     PullRequest {
@@ -296,6 +316,12 @@ pub enum MergeEvent {
         head: Commit,
         /// The pull request was reopened: a fresh request to queue it, which ends a manual dequeue's hold.
         reopened: bool,
+    },
+    /// GitHub added a pull request to its merge queue. Refreshes live queue membership for held
+    /// pull requests without triggering admission.
+    Enqueued {
+        /// Number in the Project's repository.
+        number: u64,
     },
     /// A pull request closed as merged and may unblock its dependency group.
     Merged {
@@ -312,6 +338,10 @@ pub enum MergeEvent {
     MergeGroup {
         /// The pull request identified in the merge queue ref.
         number: u64,
+        /// The synthetic merge group commit, when GitHub supplies it.
+        group: Option<Commit>,
+        /// GitHub's commit timestamp for the synthetic merge group, when supplied.
+        group_at: Option<DateTime<Utc>>,
     },
     /// GitHub took a pull request out of its merge queue.
     Dequeued {
@@ -328,6 +358,8 @@ pub enum MergeEvent {
         number: u64,
         /// The synthetic merge group commit.
         group: Option<Commit>,
+        /// GitHub's commit timestamp for the synthetic merge group, when supplied.
+        group_at: Option<DateTime<Utc>>,
         /// GitHub's reason, such as `merged`, `invalidated` or `dequeued`.
         reason: Option<String>,
     },

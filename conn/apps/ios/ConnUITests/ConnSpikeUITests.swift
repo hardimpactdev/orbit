@@ -167,10 +167,10 @@ final class ConnSpikeUITests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(0.6))
         saveScreenshot(named: "thread", dir: screensDir)
 
-        // 3b. Thread ellipsis menu
-        let moreButton = app.buttons["thread.moreButton"].firstMatch
-        if moreButton.waitForExistence(timeout: 5) {
-            moreButton.tap()
+        // 3b. Thread details
+        let titlePill = app.buttons["thread.titlePill"].firstMatch
+        if titlePill.waitForExistence(timeout: 5) {
+            titlePill.tap()
             RunLoop.current.run(until: Date().addingTimeInterval(0.5))
             saveScreenshot(named: "thread-menu", dir: screensDir)
             // Dismiss menu by tapping center of screen
@@ -387,7 +387,7 @@ final class ConnSpikeUITests: XCTestCase {
         XCTAssertEqual(rows.count, 1)
         capture("thread-list-demo")
         rows.firstMatch.tap()
-        XCTAssertTrue(app.buttons["thread.moreButton"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["thread.titlePill"].waitForExistence(timeout: 10))
         capture("thread")
         let diff = app.buttons["Open diff"].firstMatch
         if diff.exists && diff.isHittable {
@@ -452,7 +452,7 @@ final class ConnSpikeUITests: XCTestCase {
         jump.tap()
         assertAtLatest()
 
-        app.buttons["thread.moreButton"].tap()
+        app.buttons["thread.titlePill"].tap()
         app.buttons["Thread outline"].tap()
         let prompt = "Reading prompt 04"
         let search = app.searchFields.firstMatch
@@ -1629,7 +1629,7 @@ final class ConnSpikeUITests: XCTestCase {
         expectRows(["b"], ["page-11", "page-10", "page-09", "page-08"], phase: "Merged older pages")
         XCTAssertFalse(loadOlder.exists)
         tap(app.buttons["inbox.thread.b"])
-        XCTAssertTrue(app.buttons["thread.moreButton"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["thread.titlePill"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["Primary b complete"].exists)
     }
 
@@ -1722,7 +1722,7 @@ final class ConnSpikeUITests: XCTestCase {
         app.open(try XCTUnwrap(URL(string: "conn://thread/\(identity)/thread-parity-sub-1")))
         XCTAssertTrue(app.staticTexts["Only the linked environment has this reply"].firstMatch.waitForExistence(timeout: 15))
         capture("02-offline-linked-child")
-        tap(app.buttons["thread.moreButton"])
+        tap(app.buttons["thread.titlePill"])
         tap(app.buttons["Thread outline"])
         let outlineSearch = app.searchFields.firstMatch
         tap(outlineSearch)
@@ -1748,7 +1748,7 @@ final class ConnSpikeUITests: XCTestCase {
         XCTAssertTrue(tail.waitForExistence(timeout: 15))
         XCTAssertTrue(tail.isHittable)
         capture("05-new-tail")
-        tap(app.buttons["thread.moreButton"])
+        tap(app.buttons["thread.titlePill"])
         tap(app.buttons["Thread outline"])
         tap(outlineSearch)
         let clearSearch = outlineSearch.buttons.firstMatch

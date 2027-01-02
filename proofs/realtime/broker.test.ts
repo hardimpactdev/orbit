@@ -43,8 +43,6 @@ test(
         expect(reply.status).toBe(200);
         expect(reply.headers["cache-control"]).toBe("no-store");
         expect(data.token.length).toBeGreaterThan(20);
-        // This world runs no message bus: NATS alone serves it.
-        expect(data).not.toHaveProperty("ticket");
         const left = data.expires_at - Date.now() / 1000;
         expect(left).toBeGreaterThan(890);
         expect(left).toBeLessThanOrEqual(901);
@@ -88,7 +86,8 @@ test(
         for (const guest of ["gateway", "node-b"] as const) exec(w, guest, ["tee", "/run/proof-root.crt"], ca + "\n");
         quiet(() => {
           const shown = ok("GET", "/realtime").data;
-          expect(shown).toMatchObject({ url: `wss://${w.ips.gateway}:8443/`, subject: events, subjects: { fleet: events, profile: null }, auth_endpoint: "/api/v1/realtime/auth", bus: null });
+          expect(shown).toMatchObject({ url: `wss://${w.ips.gateway}:8443/`, subject: events, subjects: { fleet: events, profile: null }, auth_endpoint: "/api/v1/realtime/auth", bus: { endpoints: [`quic://${w.ips.gateway}:4470`], subject: "conn.events" } });
+          expect(shown.bus.root.trim()).toBe(ca.trim());
           for (const type of ["instance.updated", "operation.updated", "tool.created", "tool.updated", "tool.deleted"]) expect(shown.events).toContain(type);
         });
         const foreign = { headers: ["Origin: https://other.invalid", "Sec-Fetch-Site: cross-site"] };
@@ -111,6 +110,8 @@ test(
         expect(request(w, auth, "POST", undefined, foreign).text).not.toContain("token");
 
         const grant = quiet(() => mint());
+        // The bus that runs beside the broker takes the caller too, by a ticket.
+        expect(typeof grant.ticket).toBe("string");
         // The Hub keeps no copy of what it handed out.
         expect(request(w, "/activity?limit=20").text).not.toContain(grant.token);
         await hears("gateway", grant);
@@ -187,12 +188,12 @@ test(
         // passes the Hub's own inspection.
         const adopt = () =>
           JSON.parse(script(w, "gateway", `set -a; . /etc/orbit/hub.env; set +a; ${root}/current/bin/orbit-hub broker-adopt --node gateway | tail -1`, 60));
-        expect(roles("gateway")).toEqual([]);
+        expect(roles("gateway")).toEqual([["bus", "active"]]);
         expect(adopt()).toMatchObject({ adopted: true, node: "gateway", placement_created: true });
         expect(adopt()).toMatchObject({ adopted: true, unchanged: true });
         await restartHub(w);
         for (const name of ["node-a", "node-b"]) await online(name);
-        expect(roles("gateway")).toEqual([["nats", "active"]]);
+        expect(roles("gateway")).toEqual([["bus", "active"], ["nats", "active"]]);
         await ping("node-a");
 
         const path = "/nodes/node-b/roles/nats/relocate";
@@ -224,6 +225,9 @@ test(
 
         const filled = JSON.parse(exec(w, "gateway", ["python3", "-I", "/run/proof-fixtures/nats_observations.py", "fill", "60"]));
         expect(filled).toEqual({ PROOF_HANDOFF: 60, KV_proof_handoff: 61 });
+        // An Agent on the message bus leaves NATS once nothing of its is left there.
+        for (const name of ["node-a", "node-b"] as const)
+          await until(name + " to leave NATS", 90, () => get(w, `/nodes/${name}`).transport === "bus" && get(w, `/nodes/${name}/doctor`).broker.reason === "not_reported");
         const agents = { "node-a": agentPid(w, "node-a"), "node-b": agentPid(w, "node-b") };
         const hub = hubPid();
         const settled = store();
@@ -257,7 +261,8 @@ test(
         expect(cut.accepted).toBe(true);
         expect(cut.closed).not.toBeNull();
 
-        expect(roles("gateway")).toEqual([]);
+        // The bus stays where it is.
+        expect(roles("gateway")).toEqual([["bus", "active"]]);
         expect(roles("node-b")).toEqual([["app-prod", "active"], ["nats", "active"]]);
         const resumed = hubPid();
         expect(resumed).not.toBe(hub);
@@ -270,13 +275,15 @@ test(
         broker = w.ips["node-b"];
         expect(listeners("node-b")).toEqual([`${broker}:4222`, `${broker}:8443`]);
 
-        // Both Agents followed without a restart, and will start on the new broker.
+        // Both Agents went on over the message bus without a restart and without a broker, and will finish what JetStream holds on
+        // the new one when they start.
         for (const name of ["node-a", "node-b"] as const) {
           await online(name);
           expect(agentPid(w, name)).toBe(agents[name]);
           const [url, peers] = script(w, name, `grep ^ORBIT_NATS_URL= /etc/orbit/agent.env; ss -Htnp state established '( dport = :4222 )' | grep orbit-agent | awk '{ print $4 }' | sort -u`).split("\n");
-          expect([url, peers]).toEqual([`ORBIT_NATS_URL=nats://${broker}:4222`, `${broker}:4222`]);
-          expect(get(w, `/nodes/${name}/doctor`).broker.status).toBe("ok");
+          expect([url, peers ?? ""]).toEqual([`ORBIT_NATS_URL=nats://${broker}:4222`, ""]);
+          expect(get(w, `/nodes/${name}`).transport).toBe("bus");
+          expect(get(w, `/nodes/${name}/doctor`).broker).toMatchObject({ status: "unknown", reason: "not_reported" });
         }
 
         // Every stream moved whole. What the fleet wrote since only adds to it.

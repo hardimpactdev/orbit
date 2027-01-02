@@ -28,7 +28,7 @@ const VSYNCS_PER_SECOND: u32 = 120;
 const WORKING: &str = "thread-working-bg";
 
 /// The kitchen-sink shell plus `extra` active threads, so the sidebar has real work to do.
-fn busy_shell(extra: usize) -> ShellState {
+pub(super) fn busy_shell(extra: usize) -> ShellState {
     let base = kitchen_sink_shell();
     let ids: Vec<(String, String)> = (0..extra)
         .map(|n| {
@@ -249,6 +249,40 @@ fn a_working_thread_draws_thirty_frames_a_second_and_rebuilds_only_the_chat() {
     assert!(
         drawn.renders.header <= 1,
         "shimmer frames reuse the header: {drawn}"
+    );
+}
+
+/// The same beside a long list, scrolled, and after switching to another thread and back.
+#[test]
+fn a_long_sidebar_is_reused_while_a_thread_streams_and_after_switching() {
+    let (mut ctx, window, app) = mount_working(120);
+    ctx.update_window(window, |_, window, cx| {
+        let by = gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(-400.0)));
+        window.scroll("sidebar-thread-scroll", by, cx);
+    })
+    .expect("the window is open");
+    let select = |ctx: &mut HeadlessAppContext, id: &str| {
+        let before = render_stats::snapshot().sidebar;
+        ctx.update(|cx| app.update(cx, |app, cx| app.select_thread(id, cx)));
+        ctx.run_until_parked();
+        assert_eq!(
+            ctx.update(|cx| app.read(cx).selected_thread_for_test().map(str::to_owned)),
+            Some(id.to_owned())
+        );
+        render_stats::snapshot().sidebar - before
+    };
+    for id in ["thread-extra-3", WORKING, "thread-extra-4", WORKING] {
+        let renders = select(&mut ctx, id);
+        assert!(renders <= 2, "a switch rebuilt the sidebar {renders} times");
+    }
+    // The scrollbars shown by the scroll fade first.
+    run_display(&mut ctx, window, 4 * VSYNCS_PER_SECOND);
+    let drawn = run_display(&mut ctx, window, 2 * VSYNCS_PER_SECOND);
+    eprintln!("render_redraws: long sidebar: {drawn}");
+    assert!(drawn.renders.chat >= 55, "the thread streams: {drawn}");
+    assert!(
+        drawn.renders.sidebar <= 3,
+        "its frames reuse the long sidebar: {drawn}"
     );
 }
 

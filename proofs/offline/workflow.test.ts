@@ -214,6 +214,7 @@ test("candidate transport preserves only the locked executable set and original 
       "orbit-hub": stage("orbit-hub", build_sha),
       "orbit-agent": stage("orbit-agent", "agent"),
       "orbit-dns": stage("orbit-dns", "resolver"),
+      "orbit-bus": stage("orbit-bus", "bus"),
     };
     const release = { commit, sha256: stage("orbit-hub-b", commit) };
     const locked = JSON.stringify({ build_sha, candidates, release });
@@ -237,7 +238,7 @@ test("candidate transport preserves only the locked executable set and original 
     const dest = dir + "/proof-bin";
     expect(readFileSync(dir + "/env", "utf8")).toBe(`WORLD_BIN=${dest}\n`);
     expect(verifiedLive(dest + "/live")).toEqual(rust);
-    expect(readdirSync(dest).sort()).toEqual(["live", "orbit-agent", "orbit-dns", "orbit-hub", "orbit-hub-b", manifest, "proof-conn-server"]);
+    expect(readdirSync(dest).sort()).toEqual(["live", "orbit-agent", "orbit-bus", "orbit-dns", "orbit-hub", "orbit-hub-b", manifest, "proof-conn-server"]);
     expect(verifiedConnServer(dest + "/proof-conn-server/build.json")).toEqual({ ...conn, archive: dest + "/proof-conn-server/conn-server.tar.gz" });
     for (const name of [...Object.keys(candidates), "orbit-hub-b"])
       expect(statSync(dest + "/" + name).mode & 0o777).toBe(0o755);

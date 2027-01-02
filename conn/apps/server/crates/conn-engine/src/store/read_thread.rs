@@ -13,11 +13,13 @@ impl Store {
     pub(crate) fn thread_projection(&self, thread_id: &str) -> StoreResult<Option<Value>> {
         self.reader().thread_projection(thread_id)
     }
+}
 
+impl super::Tx<'_> {
     /// Runs that were live when the store was last written: `(thread_id, run)`.
     pub(crate) fn unfinished_runs(&self) -> StoreResult<Vec<(String, Value)>> {
         let mut stmt = self
-            .conn
+            .sql()
             .prepare(
                 "SELECT thread_id, body FROM entities WHERE kind = 'runs'
                  AND json_extract(body, '$.status') IN ('preparing','queued','starting','running','waiting')",
@@ -35,7 +37,7 @@ impl Store {
     /// process that ran them is gone.
     pub(crate) fn threads_with_background_rosters(&self) -> StoreResult<Vec<String>> {
         let mut stmt = self
-            .conn
+            .sql()
             .prepare(
                 "SELECT DISTINCT thread_id FROM entities WHERE kind = 'providerThreads'
                  AND json_array_length(body, '$.pendingBackgroundTasks') > 0",
@@ -50,7 +52,7 @@ impl Store {
     /// Threads with a provider-native subagent still open: no process is left to end it.
     pub(crate) fn threads_with_live_native_subagents(&self) -> StoreResult<Vec<String>> {
         let mut stmt = self
-            .conn
+            .sql()
             .prepare(
                 "SELECT DISTINCT thread_id FROM entities WHERE kind = 'subagents'
                  AND json_extract(body, '$.origin') = 'provider_native'
@@ -79,11 +81,30 @@ pub(super) const OPEN_REMOTE_TASK_SQL: &str = "e.kind = 'subagents'
    )";
 
 impl StoreRead<'_> {
+    pub(crate) fn entity(
+        &self,
+        thread_id: &str,
+        kind: &str,
+        id: &str,
+    ) -> StoreResult<Option<Value>> {
+        self.conn
+            .prepare_cached(
+                "SELECT body FROM entities WHERE thread_id = ?1 AND kind = ?2 AND id = ?3",
+            )
+            .map_err(err)?
+            .query_row(params![thread_id, kind, id], |row| row.get::<_, String>(0))
+            .optional()
+            .map_err(err)?
+            .map(parse)
+            .transpose()
+    }
+
     pub(crate) fn entities(&self, thread_id: &str, kind: &str) -> StoreResult<Vec<Value>> {
         entities(self.conn, thread_id, kind)
     }
 
-    /// [`crate::turn_failure::run_state`] of exactly run `run_id`; `None` when the thread or the run
+    /// [`crate::turn_failure::run_state`] of exactly run `run_id`, and where its work stands
+    /// (`run_work.rs`); `None` when the thread or the run
     /// does not exist or was deleted.
     pub(crate) fn thread_run(&self, thread_id: &str, run_id: &str) -> StoreResult<Option<Value>> {
         if !self.thread_exists(thread_id)? {
@@ -111,11 +132,9 @@ impl StoreRead<'_> {
             params![thread_id, run_id, run["rootNodeId"].as_str()],
         )?
         .map(|item| item["failure"].clone());
-        Ok(Some(crate::turn_failure::run_state(
-            thread_id,
-            &run,
-            failure.as_ref(),
-        )))
+        let mut state = crate::turn_failure::run_state(thread_id, &run, failure.as_ref());
+        state["work"] = json!(self.work_stands(thread_id, run_id)?);
+        Ok(Some(state))
     }
 
     pub(crate) fn thread_ever_deleted(&self, thread_id: &str) -> StoreResult<bool> {
@@ -223,6 +242,65 @@ impl StoreRead<'_> {
     /// See [`crate::settlement`].
     pub(crate) fn settlement_candidates(&self, thread_id: Option<&str>) -> StoreResult<Vec<Value>> {
         crate::settlement::candidates(self.conn, thread_id)
+    }
+
+    /// `None` means no live thread.
+    pub(crate) fn orbit_task_synced(
+        &self,
+        thread_id: &str,
+        sync: &crate::OrbitTaskSync,
+    ) -> StoreResult<Option<crate::OrbitTasksSynced>> {
+        if !self.thread_exists(thread_id)? {
+            return Ok(None);
+        }
+        crate::orbit_tasks::synced(self.conn, thread_id, sync).map(Some)
+    }
+
+    /// Include runs that completed before the watcher could record its decision.
+    /// A wake awaiting admission has no target yet. Idle settlements have no watcher.
+    pub(crate) fn pending_orbit_settlements(
+        &self,
+    ) -> StoreResult<Vec<(crate::OrbitCompletion, String)>> {
+        self.conn
+            .prepare(
+                "SELECT thread_id, task_id, event_key, run_id FROM orbit_task_completions
+                 WHERE outcome = 'pending' AND idle = 0 AND run_id IS NOT NULL",
+            )
+            .map_err(err)?
+            .query_map([], |row| {
+                Ok((
+                    crate::OrbitCompletion {
+                        thread_id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        event_key: row.get(2)?,
+                    },
+                    row.get(3)?,
+                ))
+            })
+            .map_err(err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(err)
+    }
+
+    pub(crate) fn orbit_settle_target(
+        &self,
+        completion: &crate::OrbitCompletion,
+    ) -> StoreResult<Option<crate::OrbitSettleTarget>> {
+        crate::orbit_tasks::settle_target(self.conn, completion)
+    }
+
+    pub(crate) fn orbit_settle_state(
+        &self,
+        completion: &crate::OrbitCompletion,
+    ) -> StoreResult<(Option<crate::OrbitSettleTarget>, bool)> {
+        crate::orbit_tasks::settle_state(self.conn, completion)
+    }
+
+    pub(crate) fn orbit_wake_origin_run(
+        &self,
+        completion: &crate::OrbitCompletion,
+    ) -> StoreResult<Option<String>> {
+        crate::orbit_tasks::wake_origin_run(self.conn, completion)
     }
 
     /// Upstream's projection also lists the provider threads this thread's subagents run on

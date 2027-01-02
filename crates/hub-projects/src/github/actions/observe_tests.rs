@@ -328,6 +328,7 @@ fn stored_job(
 ) -> store::Job {
     store::Job {
         job_id: id,
+        name: Some(format!("job {id}")),
         labels: vec!["self-hosted".into(), "linux".into()],
         status,
         created_at: time("2026-12-16T10:00:10Z"),
@@ -973,7 +974,9 @@ async fn stored_rows_hold_no_payload_or_credential_material() {
             "runner_id",
             "runner_name",
             "conclusion",
-            "read_at"
+            "read_at",
+            "name",
+            "replaced"
         ]
     );
     let mut text = String::new();
@@ -1175,6 +1178,78 @@ async fn lost_authorization_marks_the_source_unknown_until_access_returns() {
 }
 
 #[laravel::test(app = testing)]
+async fn an_outage_longer_than_discovery_leaves_a_gap_and_a_shorter_one_none() {
+    let h = Harness::new(Limits::default()).await;
+    let first = h.now();
+    h.reconcile().await;
+    let source = h.source().await;
+    assert_eq!(source.observed_from, Some(first - super::WINDOW));
+
+    let refuse = || {
+        h.world()
+            .fault("actions/runs", client::response().status(404));
+    };
+    refuse();
+    h.advance_to(first + TimeDelta::hours(1));
+    h.reconcile().await;
+    assert_eq!(h.source().await.state, SourceState::Unknown);
+    h.advance_to(first + TimeDelta::hours(20));
+    let second = h.now();
+    h.reconcile().await;
+    assert_eq!(store::gaps().await.unwrap(), []);
+
+    refuse();
+    h.advance_to(second + TimeDelta::hours(1));
+    h.reconcile().await;
+    h.advance_to(second + TimeDelta::hours(30));
+    h.reconcile().await;
+    let [gap] = &*store::gaps().await.unwrap() else {
+        panic!("one gap")
+    };
+    assert_eq!(gap.started_at, second);
+    assert_eq!(gap.ended_at, second + TimeDelta::hours(6));
+    assert_eq!(gap.refusal_code.as_deref(), Some("github.not_found"));
+}
+
+/// A hint for one head succeeds minutes after a refusal. Only the next scheduled pass covers the time, with the requests it
+/// always makes.
+#[laravel::test(app = testing)]
+async fn a_refusal_stands_until_a_reconciliation_covers_it() {
+    let h = Harness::new(Limits::default()).await;
+    let run = || finished(vec![completed_job(700, "success")], "success");
+    h.world().put(70, 1, run());
+    let first = h.now();
+    h.reconcile().await;
+    let pass = async |minute| {
+        h.advance_to(first + TimeDelta::minutes(minute));
+        let before = h.sent().len();
+        h.reconcile().await;
+        h.sent().len() - before
+    };
+    let usual = pass(2).await;
+    let good = h.now();
+
+    h.world()
+        .fault("actions/runs", client::response().status(404));
+    pass(5).await;
+    // The head has a run that the Hub did not know yet.
+    h.world().put(71, 1, run());
+    h.advance_to(first + TimeDelta::minutes(6));
+    h.observer.refresh(REPOSITORY, Some(SHA));
+    h.observer.serve_requests(&h.api).await;
+    let source = h.source().await;
+    assert_eq!(source.state, SourceState::Current, "GitHub answers");
+    assert_eq!(source.last_reconciled_at, Some(good));
+    assert!(source.last_refused_at.is_some());
+
+    assert_eq!(pass(10).await, usual, "no further request");
+    let source = h.source().await;
+    assert_eq!(source.last_reconciled_at, Some(h.now()));
+    assert_eq!(source.last_refused_at, None, "covered");
+    assert_eq!(store::gaps().await.unwrap(), []);
+}
+
+#[laravel::test(app = testing)]
 async fn a_refresh_requested_during_a_pass_yields_exactly_one_follow_up() {
     let h = Harness::new(Limits::default()).await;
     h.world()
@@ -1295,7 +1370,10 @@ async fn github_app_show_reports_the_observation_summary_per_source() {
     );
     // The readiness fields keep their meaning beside it.
     assert_eq!(show["webhook_events_ok"], false);
-    assert_eq!(show["missing_events"].as_array().unwrap().len(), 11);
+    assert_eq!(
+        show["missing_events"].as_array().unwrap().len(),
+        crate::db::github::APP_EVENTS.len()
+    );
 }
 
 #[laravel::test(app = testing)]

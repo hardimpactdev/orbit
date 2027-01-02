@@ -494,6 +494,25 @@ impl Settings {
         Ok(out)
     }
 
+    /// The Linux CPU architecture this node plans and installs roles for: the persisted Hub
+    /// `RoleSettings::linux_architecture` when set, else the compiled target architecture on Linux
+    /// (defaulting to `x86_64` on non-Linux test hosts).
+    pub fn linux_arch(&self) -> orbit_proto::role_settings::LinuxArchitecture {
+        use orbit_proto::role_settings::LinuxArchitecture;
+        if let Some(arch) = self
+            .role_settings
+            .as_ref()
+            .and_then(|rs| rs.linux_architecture)
+        {
+            return arch;
+        }
+        if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            LinuxArchitecture::Aarch64
+        } else {
+            LinuxArchitecture::X86_64
+        }
+    }
+
     /// The PHP and Bun minors the node serves: the Hub's last set, else the default PHP minor alone.
     pub fn runtimes(&self) -> orbit_proto::runtimes::NodeRuntimes {
         self.runtimes.clone().unwrap_or_default()
@@ -639,13 +658,15 @@ pub enum Step {
     },
     /// One PHP or Bun patch release of `minor` unpacked from its pinned archive at `<root>/<language>/<version>`, checked
     /// before it is published and (PHP) again whenever it exists, so its minor link only ever flips to a checked
-    /// release ([`runtime::install_release`]).
+    /// release ([`runtime::install_release`]). `archive` is `None` when Core YAML has no verified artifact for `arch`
+    /// yet, which fails cleanly rather than substituting another architecture.
     RuntimeRelease {
         language: runtime::Language,
         root: String,
         minor: String,
         version: String,
-        archive: runtime::Download,
+        arch: orbit_proto::role_settings::LinuxArchitecture,
+        archive: Option<runtime::Download>,
     },
     /// Composer, Node.js, `vp` or the Vite+ home built from its pinned download in the runtime folder and checked
     /// before it is published ([`runtime::install_tool`]).

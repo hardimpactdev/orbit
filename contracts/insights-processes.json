@@ -1,0 +1,107 @@
+{
+  "data": {
+    "period": "24h",
+    "scope": "granted",
+    "start": "2026-12-29T11:00:00Z",
+    "end": "2026-12-30T10:42:05Z",
+    "step_seconds": 3600,
+    "buckets": 24,
+    "last_partial": true,
+    "previous": {"start": "2026-12-28T11:00:00Z", "end": "2026-12-29T10:42:05Z"},
+    "sources": {"metrics": {"status": "partial", "reason": null, "observed_at": "2026-12-30T10:41:48Z"}},
+    "series": [
+      {
+        "metric": "process_restarts",
+        "group": "total",
+        "estimated": true,
+        "current": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 3.0,
+          "coverage": "incomplete",
+          "reasons": ["absent"],
+          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["absent"]}]
+        },
+        "previous": {
+          "values": [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 1.0,
+          "coverage": "incomplete",
+          "reasons": ["absent"],
+          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["absent"]}]
+        },
+        "change": {"difference": 2.0, "ratio": 2.0}
+      }
+    ],
+    "cpu": [
+      {
+        "ref": {"type": "process", "id": 12},
+        "name": "queue",
+        "target": {"type": "instance", "id": 42},
+        "target_name": "checkout",
+        "place": "shop",
+        "series": {
+          "metric": "process_cpu",
+          "group": "highest",
+          "estimated": true,
+          "current": {"values": [0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.94, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12], "value": 0.94, "coverage": "complete", "reasons": [], "incomplete": []},
+          "previous": {"values": [0.12, 0.12, 0.12, 0.12, 0.47, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12], "value": 0.47, "coverage": "complete", "reasons": [], "incomplete": []},
+          "change": {"difference": 0.47, "ratio": 1.0}
+        }
+      }
+    ],
+    "memory": [
+      {
+        "ref": {"type": "process", "id": 12},
+        "name": "queue",
+        "target": {"type": "instance", "id": 42},
+        "target_name": "checkout",
+        "place": "shop",
+        "series": {
+          "metric": "process_memory",
+          "group": "highest",
+          "estimated": true,
+          "current": {
+            "values": [100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 201326592.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0],
+            "value": 201326592.0,
+            "coverage": "complete",
+            "reasons": [],
+            "incomplete": []
+          },
+          "previous": {
+            "values": [100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0, 100663296.0],
+            "value": 100663296.0,
+            "coverage": "complete",
+            "reasons": [],
+            "incomplete": []
+          },
+          "change": {"difference": 100663296.0, "ratio": 1.0}
+        }
+      }
+    ],
+    "processes": {
+      "found": [
+        {
+          "ref": {"type": "process", "id": 12},
+          "name": "queue",
+          "target": {"type": "instance", "id": 42},
+          "target_name": "checkout",
+          "place": "shop",
+          "restarts": {"current": {"value": 3.0, "coverage": "complete", "reasons": []}, "previous": {"value": 1.0, "coverage": "complete", "reasons": []}, "change": {"difference": 2.0, "ratio": 2.0}},
+          "cpu": {"current": {"value": 0.94, "coverage": "complete", "reasons": []}, "previous": {"value": 0.47, "coverage": "complete", "reasons": []}, "change": {"difference": 0.47, "ratio": 1.0}, "at": "2026-12-30T02:00:00Z"},
+          "memory": {"current": {"value": 201326592.0, "coverage": "complete", "reasons": []}, "previous": {"value": 100663296.0, "coverage": "complete", "reasons": []}, "change": {"difference": 100663296.0, "ratio": 1.0}, "at": "2026-12-30T02:00:00Z"}
+        },
+        {
+          "ref": {"type": "process", "id": 31},
+          "name": "queue",
+          "target": {"type": "instance", "id": 57},
+          "target_name": "search",
+          "place": "shop",
+          "restarts": {"current": {"value": null, "coverage": "gap", "reasons": ["absent"]}, "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]}, "change": null},
+          "cpu": {"current": {"value": null, "coverage": "gap", "reasons": ["absent"]}, "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]}, "change": null, "at": null},
+          "memory": {"current": {"value": null, "coverage": "gap", "reasons": ["absent"]}, "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]}, "change": null, "at": null}
+        }
+      ],
+      "more": false,
+      "reasons": []
+    }
+  }
+}

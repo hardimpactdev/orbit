@@ -443,12 +443,14 @@ pub fn evaluate(watch: &Value, detail: &Value, remarks: Option<&[Value]>, now: f
         mergeability == Some("conflicting")
     };
 
+    let in_merge_queue = detail.get("inMergeQueue").and_then(Value::as_bool);
     let removal = detail.get("mergeQueueRemoval").filter(|v| v.is_object());
     let stored_removal = watch.get("mergeQueueRemovalId");
     if let Some(removal) = removal {
         let id = removal.get("id").unwrap_or(&Value::Null);
         let started = parse(string(watch, "startedAt").unwrap_or_default());
-        if removal["reason"] != "merged"
+        if in_merge_queue != Some(true)
+            && removal["reason"] != "merged"
             && Some(id) != stored_removal
             && (stored_removal.is_some()
                 || parse(string(removal, "removedAt").unwrap_or_default())
@@ -488,6 +490,9 @@ pub fn evaluate(watch: &Value, detail: &Value, remarks: Option<&[Value]>, now: f
     next.insert("conflicting".into(), json!(conflicting));
     if let Some(rebase) = rebase_required {
         next.insert("rebaseRequired".into(), rebase);
+    }
+    if let Some(queued) = in_merge_queue {
+        next.insert("inMergeQueue".into(), json!(queued));
     }
     next.insert("mergeQueueRemovalId".into(), merge_queue_removal_id);
     next.insert("wakes".into(), json!(wakes));
@@ -959,56 +964,124 @@ pub fn message(
     head_sha: Option<&str>,
     report: &Report,
 ) -> Wake {
+    message_with_changes(number, url, base_branch, head_sha, report).0
+}
+
+/// Keep the original display text for each change. A later sync can remove one
+/// without interpreting the host's prose or rendering the other changes again.
+pub fn message_with_changes(
+    number: u64,
+    url: &str,
+    base_branch: &str,
+    head_sha: Option<&str>,
+    report: &Report,
+) -> (Wake, Map<String, Value>) {
     let commit = head_sha
         .map(|sha| format!(" on {}", sha.chars().take(7).collect::<String>()))
         .unwrap_or_default();
-    let mut lines = vec![format!(
-        "Update on pull request #{number} ({url}), which Conn is watching for you:"
-    )];
-    for change in &report.changes {
-        lines.extend(change_lines(change, base_branch, &commit));
-    }
-    lines.push(String::new());
-    lines.push(if report.exhausted {
+    let header =
+        format!("Update on pull request #{number} ({url}), which Conn is watching for you:");
+    let footer = if report.exhausted {
         format!(
             "Conn stopped watching after {WAKE_LIMIT} comment-only updates in a row. Call watch_pull_request to watch it again."
         )
     } else {
         WATCHING_CLOSING.to_owned()
-    });
-    let failed = report.changes.iter().any(|c| {
-        matches!(
-            c,
+    };
+    let mut changes = Vec::new();
+    let mut fields = Map::new();
+    for change in &report.changes {
+        let outcome = match change {
             Change::ChecksFailed(_)
-                | Change::Conflicting
-                | Change::NeedsRebase
-                | Change::MergeQueueRemoved(_)
-        )
-    });
-    let mut summary: Vec<&str> = report.changes.iter().map(Change::summary).collect();
+            | Change::Conflicting
+            | Change::NeedsRebase
+            | Change::MergeQueueRemoved(_) => "failed",
+            Change::ChecksPassed { .. } => "completed",
+            _ => "updated",
+        };
+        let mut item = json!({"kind":change.kind(),"summary":change.summary(),"outcome":outcome,
+            "text":change_lines(change,base_branch,&commit).join("\n")});
+        match change {
+            Change::ChecksFailed(checks) => {
+                let names: Vec<_> = checks.iter().filter_map(|c| c["name"].as_str()).collect();
+                if !names.is_empty() {
+                    item["failedChecks"] = json!(names);
+                }
+            }
+            Change::MergeQueueRemoved(_) => {
+                if let Some(id) = report.next["mergeQueueRemovalId"].as_str() {
+                    item["mergeQueueRemovalId"] = json!(id);
+                }
+            }
+            Change::Remarks(_) => {
+                fields.insert("includesRemarks".into(), json!(true));
+            }
+            _ => {}
+        }
+        changes.push(item);
+    }
+    let wake = conn_source_control_core::wake::render(
+        number,
+        &header,
+        &footer,
+        report.exhausted,
+        &changes,
+    );
+    fields.insert("header".into(), Value::String(header));
+    fields.insert("footer".into(), Value::String(footer));
     if report.exhausted {
-        summary.push("stopped watching");
+        fields.insert("exhausted".into(), json!(true));
     }
-    Wake {
-        text: lines.join("\n"),
-        outcome: if failed {
-            "failed"
-        } else if report
-            .changes
-            .iter()
-            .all(|c| matches!(c, Change::ChecksPassed { .. }))
-        {
-            "completed"
-        } else {
-            "updated"
-        },
-        summary: format!("#{number}: {}", summary.join(", ")),
-    }
+    conn_source_control_core::wake::set_changes(&mut fields, changes);
+    (wake, fields)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn change_items_record_removal_identity_and_the_exhaustion_closing() {
+        let mut report = Report {
+            changes: vec![Change::MergeQueueRemoved(Some("manual".into()))],
+            next: json!({"mergeQueueRemovalId":"R1"}),
+            exhausted: false,
+        };
+        let (wake, fields) = message_with_changes(7, "url", "main", None, &report);
+        assert_eq!(wake.outcome, "failed");
+        assert_eq!(fields["changes"][0]["mergeQueueRemovalId"], "R1");
+        assert_eq!(fields["changes"][0]["summary"], "removed from merge queue");
+        report.changes = vec![Change::Remarks(vec![json!({"body":"Review this"})])];
+        report.exhausted = true;
+        let (wake, fields) = message_with_changes(7, "url", "main", None, &report);
+        assert_eq!(fields["exhausted"], true);
+        assert_eq!(wake.summary, "#7: new comments, stopped watching");
+        assert!(wake.text.ends_with(fields["footer"].as_str().unwrap()));
+        assert!(
+            fields["footer"]
+                .as_str()
+                .unwrap()
+                .contains("stopped watching")
+        );
+    }
+
+    #[test]
+    fn rejoined_queue_consumes_the_removal_without_announcing_it() {
+        let watch = json!({"mergeQueueRemovalId": "previous"});
+        let mut detail = json!({"inMergeQueue": true, "mergeQueueRemoval": {"id": "removed"}});
+        let queued = evaluate(&watch, &detail, None, 0.0);
+        assert!(queued.changes.is_empty());
+        assert_eq!(queued.next["mergeQueueRemovalId"], "removed");
+        assert_eq!(queued.next["inMergeQueue"], true);
+        detail["inMergeQueue"] = json!(false);
+        let left = evaluate(&queued.next, &detail, None, 0.0);
+        assert!(left.changes.is_empty());
+        assert_eq!(left.next["inMergeQueue"], false);
+        assert_eq!(
+            evaluate(&watch, &detail, None, 0.0).changes,
+            [Change::MergeQueueRemoved(None)]
+        );
+    }
 
     #[test]
     fn workflow_runs_take_the_last_run_on_the_first_line() {

@@ -85,9 +85,10 @@ Each role needs a model the Instance can use.
 
 ### Interactive placement
 
-- **Interactive tasks**: A task with `mode: interactive` and a macOS runner on the task or its Project always starts on that runner and never falls back to a Linux Instance. Without a macOS runner, it starts on Linux only when its Project is web-serving (any type except `laravel-package` and `node-package`); otherwise `422 tasks.macos_runner_required`. After its first turn finishes, it pauses in interactive idle (`interactive.phase: idle`) until [`task:turn`](/api/task/turn) sends a follow-up edit or [`task:finish`](/api/task/finish) hands the candidate to check and review.
-- **Linux placement**: An interactive Linux task gets a restricted, writable copy of the Project's development `default`, placed exactly like every Linux task copy. Core picks the node when it creates the copy: the default's node or a node holding a ready replica of it, among nodes opted in with [`task_instances`](/api/node/update), with enough free [`task_slots`](/api/node/update#task-slots). The copy takes two of them when the Project has a `nested_fleet`, else one. When no eligible node has room, the start waits in the Linux first-in, first-out queue (`start_waiting.code` `instance.task_capacity_reached`) like any other Linux task. The start takes no node.
-- **Private preview**: An interactive Linux task's copy serves a private HTTPS preview at `https://{reserved name}.{private suffix}` (such as `https://task-42-<uuid>.orbit`). The domain uses the task's stable reserved Instance name under the Hub's configured private suffix, so it is the same on every retry. Core reserves it as the copy's own private `app` Route when it creates the copy, and publishes it before the copy is active. Its certificate chains to the [Fleet Root CA](/concepts/certificates), and it answers only on the private fleet network. `interactive.preview.url` and `result.preview_url` appear only once the copy is active and its Route is live. A domain that another Route already holds fails the start with `route.domain_conflict`. No copy is made and no other domain is tried. A failed copy withdraws its Route with it.
+- **Manual tasks**: A task of either mode with a macOS runner on the task or its Project starts on that runner, and otherwise on Linux. A `manual` task pauses at a [gate](/concepts/tasks#manual-and-autopilot) after each step. There `task:start` is refused (`409 tasks.manual_gate`); use [`task:step`](/api/task/step).
+- **Owner**: While another task of the same `owner` holds a task slot, the start waits in `todo` with `start_waiting.code` `tasks.owner_busy`.
+- **Linux placement**: A Linux task gets a restricted, writable copy of the Project's development `default`, placed exactly like every Linux task copy. Core picks the node when it creates the copy: the default's node or a node holding a ready replica of it, among nodes opted in with [`task_instances`](/api/node/update), with enough free [`task_slots`](/api/node/update#task-slots). The copy takes two of them when the Project has a `nested_fleet`, else one. When no eligible node has room, the start waits in the Linux first-in, first-out queue (`start_waiting.code` `instance.task_capacity_reached`) like any other Linux task. The start takes no node.
+- **Private preview**: A manual task's Linux copy of a web-serving Project serves a private HTTPS preview at `https://{reserved name}.{private suffix}` (such as `https://task-42-<uuid>.orbit`). The domain uses the task's stable reserved Instance name under the Hub's configured private suffix, so it is the same on every retry. Core reserves it as the copy's own private `app` Route when it creates the copy, and publishes it before the copy is active. Its certificate chains to the [Fleet Root CA](/concepts/certificates), and it answers only on the private fleet network. `interactive.preview.url` and `result.preview_url` appear only once the copy is active and its Route is live. A domain that another Route already holds fails the start with `route.domain_conflict`. No copy is made and no other domain is tried. A failed copy withdraws its Route with it.
 - **Publication.** The task has no GitHub credentials. Interactive work reaches publication only after [Finish](/api/task/finish), a passing check and independent approval.
 
 ## When the Conn Server refuses the model
@@ -132,6 +133,8 @@ The Conn Server's MCP error keeps its `code` and `message` for every client, and
 
 A refusal is never shortened to fit, never recognized from its English wording, and never replaced by the original error. Attention, live events and logs carry no prompt, credential, raw Conn Server answer or provider diagnostic.
 
+The Hub's log helps with triage. Its `Could not start task agent turn` warning names the Conn tool that was refused in `refusal`, with the Conn Server's error code when that code is one plain word and says more than `invalid_request`.
+
 | Conn Server | `orbit-agent` | Hub | Attention message |
 | --- | --- | --- | --- |
 | sets `task_refusal` | relays it | maps it | Short code and refusal text |
@@ -154,7 +157,6 @@ A refusal is never shortened to fit, never recognized from its English wording, 
 | `422` | `tasks.brief_invalid`, `validation_failed` | A first start needs a complete brief and a nonempty objective checklist. |
 | `409` | `tasks.not_ready` | The task is not startable, and is not a `waiting_for_review` task flagged `wake_failed`, or `publish_failed` outside a conflict round. |
 | `409` | `tasks.guidance_unused` | This start gives the implementer no unsent turn for `guidance`, or a turn with other guidance already waits. Nothing changed. |
-| `422` | `tasks.macos_runner_required` | An interactive task has no macOS runner and its Project is not web-serving. |
 | `422` | `validation.failed` | Invalid request. |
 | `422` | `validation_failed` | Invalid body or `guidance`. |
 | `503` | `node.unavailable` | An offline Mac outside the pool is needed for this start. |

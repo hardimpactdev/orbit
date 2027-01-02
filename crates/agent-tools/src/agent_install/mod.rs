@@ -69,9 +69,8 @@ pub const MANAGER: &str = "agent";
 pub const ORBIT_MANAGER: &str = "orbit";
 /// The agent Tool's package.
 pub const PACKAGE: &str = "orbit-agent";
-/// The release manifest component the agent Tool installs (`agent-<platform>` entries), and its name before the rename,
-/// which stored pins still have.
-pub const COMPONENTS: &[&str] = &["agent", "technician"];
+/// The release manifest components the agent Tool installs (`agent-<platform>` entries).
+pub const COMPONENTS: &[&str] = &[orbit_proto::AGENT_COMPONENT];
 /// The argument that starts the binary as the swap: `orbit-agent agent-install-swap <plan>`.
 pub const SWAP_ARG: &str = "agent-install-swap";
 const VERSION_MARKER: &str = ".orbit-version";

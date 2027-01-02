@@ -18,7 +18,7 @@ use orbit_proto::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{host, nats::MacContext};
+use super::{context::MacContext, host};
 
 const FORMULA: &str = "node_exporter";
 const HOMEBREW_LABEL: &str = "homebrew.mxcl.node_exporter";
@@ -421,7 +421,7 @@ fn xml_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::macos::nats::dispatch_order;
+    use crate::macos::orders::dispatch_order;
     use orbit_proto::action;
     use std::os::unix::fs::symlink;
 
@@ -566,12 +566,14 @@ mod tests {
             wire: "mac".into(),
             state_dir: String::new(),
             hub_key: Default::default(),
+            hub_origin: Default::default(),
             primary_user: None,
             started_at: chrono::Utc::now(),
             sync: std::sync::Arc::new(crate::macos::sync::MacSync::new("")),
             runtime_version: None,
             awaiting_fixed_path: false,
             remote_control: Default::default(),
+            terminal: crate::macos::remote_control_terminal::tests::unused(),
             devices: crate::macos::devices::Supervisor::unused(),
             routes: std::sync::Arc::new(crate::macos::vmpal::Routes::new(Box::new(|_| {
                 Err("no routes".into())
@@ -583,6 +585,8 @@ mod tests {
             )),
             wireguard: wg,
             lan_peers_trigger,
+            lan_addresses: Box::new(Vec::new),
+            scans: crate::macos::context::HostScans::live(),
         };
         for (kind, params) in [
             (action::METRICS_EXPORTER_CONVERGE, json!({})),

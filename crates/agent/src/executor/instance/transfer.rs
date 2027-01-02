@@ -43,7 +43,10 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::Ipv4Addr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 
+use futures::StreamExt as _;
+use orbit_agent::Uplink;
 use orbit_agent::lane::Lane;
 use orbit_bulk::staging::Stored;
 use orbit_bulk::{Error, code};
@@ -292,7 +295,7 @@ fn ready_for_export(
 enum Departure<'c> {
     /// This node's out-bucket.
     Nats {
-        nats: &'c super::super::Nats,
+        link: &'c super::super::Link,
         bucket: String,
     },
     /// The staged artifacts of this node's end of the bulk lane.
@@ -315,12 +318,9 @@ fn export_params<'c>(
     if p.bucket != orbit_proto::object::out_bucket(&ctx.subject_prefix, &ctx.node) {
         return Err("params.bucket is not this node's out-bucket".into());
     }
-    let nats = ctx
-        .nats
-        .as_ref()
-        .ok_or("NATS is not available on this agent")?;
+    let link = ctx.link()?;
     let bucket = p.bucket.clone();
-    Ok((p, Departure::Nats { nats, bucket }))
+    Ok((p, Departure::Nats { link, bucket }))
 }
 
 /// Checks the size of the export in `file`, sends it on its way as `transfer`, and answers `{transfer, sha256, bytes}`,
@@ -334,11 +334,11 @@ fn send_export(to: &Departure<'_>, transfer: &str, file: &Path) -> Result<Value,
     }
     let mut receipt = json!({"transfer": transfer, "sha256": sha256, "bytes": bytes});
     match to {
-        Departure::Nats { nats, bucket } => nats.runtime.block_on(async {
+        Departure::Nats { link, bucket } => link.runtime.block_on(async {
             let mut reader = tokio::fs::File::open(file)
                 .await
                 .map_err(|e| format!("open export: {e}"))?;
-            let js = async_nats::jetstream::new(nats.client.clone());
+            let js = async_nats::jetstream::new(link.nats()?);
             orbit_proto::object::write(&js, bucket, transfer, &mut reader, BYTE_LIMIT)
                 .await
                 .map(drop)
@@ -605,10 +605,7 @@ fn development_import(ctx: &Context, params: &Value) -> Result<Value, String> {
     if let Some(conn) = &p.conn {
         conn.check()?;
     }
-    let nats = ctx
-        .nats
-        .as_ref()
-        .ok_or("NATS is not available on this agent")?;
+    let link = ctx.link()?;
     let project = project(&ctx.roles);
     let name = container_name(p.instance_id);
     let claim = import_claim(ctx, p.instance_id)?;
@@ -635,14 +632,14 @@ fn development_import(ctx: &Context, params: &Value) -> Result<Value, String> {
     let result = (|| {
         receive_export(
             ctx,
-            nats,
+            link,
             &p.arrival,
             &p.transfer,
             &p.sha256,
             p.bytes,
             &file,
         )?;
-        crate::egress_policy::before_import(ctx, nats, p.instance_id)?;
+        crate::egress_policy::before_import(ctx, link, p.instance_id)?;
         // The Instance's own ACL exists on the destination before the import: the exported container's eth0 names it
         // (`16de962`), and `instance.connection_environment` fills its egress rules right after. The export reserves
         // no address (see [`ready_for_export`]), so Incus accepts its NIC on this node's bridge.
@@ -735,10 +732,7 @@ fn production_import(ctx: &Context, params: &Value) -> Result<Value, ActionError
     let p: release::TransferStageParams = parse(params)?;
     check_import(&p.transfer, &p.sha256, p.bytes)?;
     p.check()?;
-    let nats = ctx
-        .nats
-        .as_ref()
-        .ok_or("NATS is not available on this agent")?;
+    let link = ctx.link()?;
     let id = p.instance_id;
     let project = release::transfer_project(ctx);
     let name = release::transfer_container(id, &p.commit);
@@ -764,7 +758,7 @@ fn production_import(ctx: &Context, params: &Value) -> Result<Value, ActionError
     let result = (|| -> Result<Value, ActionError> {
         receive_export(
             ctx,
-            nats,
+            link,
             &p.arrival,
             &p.transfer,
             &p.sha256,
@@ -785,7 +779,7 @@ fn production_import(ctx: &Context, params: &Value) -> Result<Value, ActionError
                 content: span_reader(&file, span)?,
             })
         };
-        crate::egress_policy::before_import(ctx, nats, id)?;
+        crate::egress_policy::before_import(ctx, link, id)?;
         let staged = release::transfer_stage(
             ctx,
             &p,
@@ -918,21 +912,17 @@ pub(super) fn import_seed_archive(
     name: &str,
     seed: &SeedArchive,
 ) -> Result<&'static str, String> {
-    let nats = ctx
-        .nats
-        .as_ref()
-        .ok_or("NATS is not available on this agent")?;
+    let link = ctx.link()?;
     let file = archive(ctx, &format!("seed-{}", uuid::Uuid::new_v4()))?;
     let pool = super::super::roles::instances::pool(&ctx.roles, super::FLAVOR);
     let limit = std::time::Duration::from_secs(MOVE_SECONDS);
     let received = match seed.carrier {
-        Carrier::Nats => nats.runtime.block_on(async {
-            tokio::time::timeout(
-                limit,
-                receive(ctx, &nats.client, &seed.name, &file, seed.bytes),
-            )
-            .await
-            .map_err(|_| "instance.seed_archive_receive_timeout: download exceeded its deadline")?
+        Carrier::Nats => link.runtime.block_on(async {
+            tokio::time::timeout(limit, receive(&link.uplink, &seed.name, &file, seed.bytes))
+                .await
+                .map_err(
+                    |_| "instance.seed_archive_receive_timeout: download exceeded its deadline",
+                )?
         }),
         Carrier::Bulk => super::super::bulk::lane(ctx).and_then(|lane| {
             let expected = Stored {
@@ -1031,7 +1021,7 @@ pub(super) fn own_seed_workspace(
 /// Brings the export of an import's params into `file`, whole and with the digest and size the Hub recorded.
 fn receive_export(
     ctx: &Context,
-    nats: &super::super::Nats,
+    link: &super::super::Link,
     arrival: &Arrival,
     transfer: &str,
     sha256: &str,
@@ -1039,9 +1029,9 @@ fn receive_export(
     file: &Path,
 ) -> Result<(), String> {
     if arrival.carrier == Carrier::Nats {
-        let received = nats
+        let received = link
             .runtime
-            .block_on(receive(ctx, &nats.client, transfer, file, bytes))?;
+            .block_on(receive(&link.uplink, transfer, file, bytes))?;
         if received != (sha256.to_owned(), bytes) {
             return Err(mismatch("the received export is not the one that was sent"));
         }
@@ -1090,22 +1080,17 @@ fn discard_received(ctx: &Context, carrier: Carrier, name: &str) {
 /// Reads object `transfer` from this node's in-bucket through the Hub's object relay into `file`, at most `limit`
 /// bytes, and returns its SHA-256 and size.
 async fn receive(
-    ctx: &Context,
-    client: &async_nats::Client,
+    uplink: &Uplink,
     transfer: &str,
     file: &Path,
     limit: u64,
 ) -> Result<(String, u64), String> {
-    let mut object =
-        orbit_proto::object::Reader::new(client.clone(), &ctx.subject_prefix, &ctx.node, transfer);
+    let mut object = pin!(uplink.object(transfer));
     let mut out = create_archive(file)?;
     let mut hash = Sha256::new();
     let mut bytes = 0u64;
-    while let Some(chunk) = object
-        .next()
-        .await
-        .map_err(|e| format!("instance.transfer_receive_failed: {e}"))?
-    {
+    while let Some(chunk) = object.next().await {
+        let chunk = chunk.map_err(|e| format!("instance.transfer_receive_failed: {e}"))?;
         bytes += chunk.len() as u64;
         if bytes > limit {
             return Err(

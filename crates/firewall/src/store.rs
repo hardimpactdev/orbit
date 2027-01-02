@@ -254,7 +254,8 @@ impl<N: Netfilter> Firewall<N> {
     /// `firewall.list`: the node's rules in the order the table checks them, and what the table holds.
     ///
     /// `rules` are the recorded rules, `live` the table's input rules read back from their expressions, `in_sync` whether
-    /// the table is the one the rules render as, and `applied` the snapshot the rules come from.
+    /// the table is the one the rules render as, and `applied` the snapshot the rules come from. What the node keeps beside
+    /// them, such as a change that waits for the Hub, is the caller's to add.
     ///
     /// # Errors
     ///
@@ -275,6 +276,13 @@ impl<N: Netfilter> Firewall<N> {
             live: described,
             applied,
             ssh_ports: Some(self.policy.ssh_ports.iter().copied().collect()),
+            mode: None,
+            access: None,
+            switch: None,
+            retirement: None,
+            unconfirmed: None,
+            pending: false,
+            busy: false,
         })
     }
 

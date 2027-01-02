@@ -209,7 +209,9 @@ async fn copy(project: i64, task: i64) -> u64 {
     db::instances::set_status(instance.id, "active", now)
         .await
         .unwrap();
-    db::instances::restrict_guest(instance.id).await.unwrap();
+    db::instances::restrict_guest(instance.id, db::instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     db::conn::reserve(instance.id, NODE, "10.44.0.20", (3800, 3899), now)
         .await
         .unwrap()
@@ -465,9 +467,8 @@ async fn an_unpublished_approval_is_refused_and_ineligible_requests_change_nothi
         set("UPDATE instances SET status = 'failed' WHERE id = (SELECT instance_id FROM task_instances WHERE task_id = ?1)", &task).await;
         refused(&s, &task, &head, "tasks.instance_unavailable").await;
         set("UPDATE instances SET status = 'active' WHERE id = (SELECT instance_id FROM task_instances WHERE task_id = ?1)", &task).await;
-        // An interactive task still edited before `task:finish` is refused; after it, it is offered as an automated one.
+        // A task still in its edit loop is refused; after `task:finish` it is offered as any other.
         set("UPDATE tasks SET mode = 'interactive' WHERE id = ?1", &task).await;
-        refused(&s, &task, &head, "tasks.not_correctable").await;
         interactive_state(&task, &json!({"turns": 1})).await;
         refused(&s, &task, &head, "tasks.not_correctable").await;
         interactive_state(&task, &json!({"turns": 1, "finished_commit": C2})).await;
@@ -680,12 +681,29 @@ async fn an_old_mac_agent_never_wakes_a_task_for_a_review_on_unrefreshed_tools()
         let mut decided = approval(C2);
         decided["finding_outcomes"] =
             json!([{"id": "F1", "outcome": "resolved", "evidence": "The message is back."}]);
-        conn.finish(instance, &conn.last(), decided).await;
+        // Handed in twice, it is still one review.
+        let turn = conn.last();
+        for _ in 0..2 {
+            conn.finish(instance, &turn, decided.clone()).await;
+        }
         let shown = show(&s, &task).await;
         assert_eq!(shown["evidence"]["checks"], checks);
         let reviews = shown["evidence"]["reviews"].as_array().unwrap();
         assert_eq!(reviews.len(), 2, "{shown}");
         assert_eq!(reviews[1]["verdict"], "approved");
+        // The event counters have each verdict and each flag once, by its typed reason.
+        let counters = db::counters::read().await.unwrap();
+        let of = |series: &[orbit_extension::counters::Series<2>]| {
+            let own = series.iter().filter(|one| one.labels[0] == project.to_string());
+            own.map(|one| (one.labels[1].clone(), one.value)).collect::<Vec<_>>()
+        };
+        assert_eq!(of(&counters.reviews), [("approved".into(), 1), ("changes_requested".into(), 1)]);
+        let flags = db::sql("SELECT reason, count(*) FROM task_attention_events GROUP BY reason ORDER BY reason");
+        let flags = flags.unwrap().select().await.unwrap();
+        let flags: Vec<(String, u64)> =
+            flags.iter().map(|row| (row.try_get(0).unwrap(), row.try_get(1).unwrap())).collect();
+        assert!(flags.contains(&("missing_receipt".into(), 1)), "{flags:?}");
+        assert_eq!(of(&counters.attention), flags);
     })
     .await;
 }

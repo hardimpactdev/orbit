@@ -445,6 +445,8 @@ async fn a_nested_fleet_instance_does_not_transfer(app: Application) {
 
 #[laravel::test(app = transfer_admission_app)]
 async fn task_copy_transfer_enforces_destination_task_instances_and_task_slots(app: Application) {
+    use idb::RestrictedGuestOwner::{self, Caller, ScheduleRun, Task};
+
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap().clone();
     dev_node("a", "10.9.0.5", true).await;
@@ -456,7 +458,7 @@ async fn task_copy_transfer_enforces_destination_task_instances_and_task_slots(a
     let def = idb::get(def_id).await.unwrap().unwrap();
     let now = Utc::now();
 
-    let make_copy = |node: &str, name: &str, restricted: bool| {
+    let make_copy = |node: &str, name: &str, owner: Option<RestrictedGuestOwner>| {
         let project_id = def.project_id;
         let node = node.to_owned();
         let name = name.to_owned();
@@ -477,8 +479,8 @@ async fn task_copy_transfer_enforces_destination_task_instances_and_task_slots(a
             )
             .await
             .unwrap();
-            if restricted {
-                idb::restrict_guest(copy.id).await.unwrap();
+            if let Some(owner) = owner {
+                idb::restrict_guest(copy.id, owner).await.unwrap();
             }
             idb::set_container(
                 copy.id,
@@ -495,9 +497,11 @@ async fn task_copy_transfer_enforces_destination_task_instances_and_task_slots(a
         }
     };
 
-    let task_a = make_copy("a", "task-1-a", true).await;
-    let task_a2 = make_copy("a", "task-2-a", true).await;
-    let feature_a = make_copy("a", "feat-a", false).await;
+    let task_a = make_copy("a", "task-1-a", Some(Task)).await;
+    let task_a2 = make_copy("a", "sched-2-a", Some(ScheduleRun)).await;
+    let feature_a = make_copy("a", "feat-a", None).await;
+    let caller_a = make_copy("a", "probe-a", Some(Caller)).await;
+    let caller_a2 = make_copy("a", "task-demo", Some(Caller)).await;
 
     // 1. Destination `b` is not opted in (`task_instances = None`): task copy transfer is refused
     //    with `409 instance.no_eligible_task_node`.
@@ -512,6 +516,19 @@ async fn task_copy_transfer_enforces_destination_task_instances_and_task_slots(a
         code(&res),
         orbit_proto::instance::INSTANCE_NO_ELIGIBLE_TASK_NODE
     );
+
+    // A restricted copy that a caller created moves as a feature Instance: no opt-in, no slot held on the way.
+    let moves = async |id: i64| {
+        agent.hold_kind(action::INSTANCE_TRANSFER_EXPORT);
+        let uri = format!("/api/v1/instances/{id}/transfer");
+        let (status, op) = post(&s, &uri, Some(json!({"node": "b"}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+        agent.wait_for_held_receipt().await;
+        assert_eq!(idb::incoming_linux_task_slots("b").await.unwrap(), 0);
+        s.bus.release_held();
+        super::tests::settle(&s, &op["data"]).await;
+    };
+    moves(caller_a).await;
 
     // Explicitly opted in without `task_slots` is also refused with `409 instance.no_eligible_task_node`.
     let mut b_settings = db::get_node("b").await.unwrap().unwrap().settings;
@@ -538,7 +555,7 @@ async fn task_copy_transfer_enforces_destination_task_instances_and_task_slots(a
     db::node_settings::set_settings("b", &b_settings)
         .await
         .unwrap();
-    let holder_b = make_copy("b", "task-3-b", true).await;
+    let holder_b = make_copy("b", "task-3-b", Some(Task)).await;
     let (status, res) = post(
         &s,
         &format!("/api/v1/instances/{task_a}/transfer"),
@@ -551,7 +568,9 @@ async fn task_copy_transfer_enforces_destination_task_instances_and_task_slots(a
         orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED
     );
 
-    // 3. Ordinary feature Instance transfer is NOT blocked by `task_slots` on `b`.
+    // 3. Ordinary feature Instance transfer is NOT blocked by `task_slots` on `b`, and neither is a caller's.
+    moves(caller_a2).await;
+    agent.hold_kind(action::INSTANCE_TRANSFER_EXPORT);
     let (status, feat_op) = post(
         &s,
         &format!("/api/v1/instances/{feature_a}/transfer"),
@@ -1985,6 +2004,51 @@ fn logs_app() -> Application {
         });
         s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
     })
+}
+
+#[laravel::test(app = logs_app)]
+async fn logs_refuse_mac_vms_before_checking_for_a_container(app: Application) {
+    let s = state(&app).await;
+    dev_node("dev", "10.9.0.5", true).await;
+    let id = instance_on("dev", "shop", "laravel-app", "creating").await;
+    db::sql("UPDATE instances SET container = NULL WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
+    let check = async |expected: &str| {
+        for follow in [false, true] {
+            let (status, res) = call(
+                &s,
+                Method::GET,
+                &format!("/api/v1/instances/{id}/logs?follow={follow}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{res}");
+            assert_eq!(code(&res), expected, "{res}");
+        }
+    };
+    check("instance.lifecycle_conflict").await;
+    idb::set_vm_template(id, "mac-base").await.unwrap();
+    check("instance.logs_unsupported").await;
+    let id = instance_on("dev", "tools", "laravel-app", "active").await;
+    db::sql("UPDATE nodes SET platform = 'macos' WHERE name = 'dev'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let (status, res) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/instances/{id}/logs"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&res), "instance.logs_unsupported");
+    assert!(s.bus.agent().unwrap().runs().is_empty());
 }
 
 /// A deployed production Instance's log is read from its live release: the agent learns the flavor, so it does not
@@ -3850,8 +3914,9 @@ fn worker_ssr(web: std::net::Ipv4Addr) -> Value {
         "host_port": 20_002, "container_port": 13_714, "web_peer_ip": web.to_string()})
 }
 
-/// How many `restore_quiesced` orders a `fail-restore` transfer's worker refused.
-static REFUSED_RESTORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The `fail-restore` transfers whose worker refused its first `restore_quiesced`.
+static REFUSED_RESTORES: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// The production transfer agent, with a retained worker that serves `LIVE` and an SSR service bound to the source web
 /// node, and Incus peer trust. A `fail-restore` transfer's worker refuses its first `restore_quiesced`.
@@ -3871,7 +3936,7 @@ fn split_transfer_answer(kind: &str, params: &Value) -> Result<Value, orbit_prot
         action::INSTANCE_SPLIT_WORKER_CUTOVER
             if params["phase"] == "restore_quiesced"
                 && transfer.starts_with("fail-restore")
-                && REFUSED_RESTORES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 =>
+                && REFUSED_RESTORES.lock().unwrap().insert(transfer.to_owned()) =>
         {
             Err(orbit_proto::ActionError::coded(
                 "deployment.not_ready",
@@ -5366,3 +5431,169 @@ async fn a_resumed_split_transfer_without_a_path_quiesces_no_worker(app: Applica
         );
     }
 }
+
+/// Gives the online node `name` strict access and an agent that keeps its firewall, which holds what the records give it by now.
+async fn make_strict(s: &TestState, name: &str) {
+    use orbit_hub_core::firewall::{exposures::refresh, fake};
+
+    let agent = s.bus.agent().unwrap();
+    // Only an enrolled node confirms a snapshot.
+    db::set_nats_key(name, &format!("synthetic-{name}"))
+        .await
+        .unwrap();
+    db::record_seal_key(name, &agent.seal_key(name))
+        .await
+        .unwrap();
+    agent.keep_firewall(name, fake::Node::default());
+    fake::announce_strict(s, name).await;
+    crate::presence::test_come_online(s, name, Utc::now())
+        .await
+        .unwrap();
+    refresh(s).await;
+}
+
+/// Whether `node` opens anything to the internet now.
+async fn is_public(s: &TestState, node: &str) -> bool {
+    orbit_hub_core::firewall::exposures::refresh(s).await;
+    let held = s.bus.agent().unwrap().firewall(node, |f| f.held.clone());
+    let mut exposures = held.unwrap().exposures.into_iter();
+    exposures.any(|e| e.zone == orbit_proto::firewall::exposure::Zone::Wan)
+}
+
+/// Every site that the Caddy of `node` was sent.
+fn sites_sent(agent: &Agent, node: &str) -> Vec<String> {
+    let runs = agent.runs().into_iter();
+    let sent = runs.filter(|r| r.node == node && r.kind == action::ROUTE_CADDY_CONVERGE);
+    sent.flat_map(|r| r.params["sites"].as_array().cloned().unwrap())
+        .map(|site| site["domain"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// HTTP/3 stays closed on `node`: an operator denies its port over UDP.
+async fn deny_http3(node: &str) -> i64 {
+    let rule = db::firewall::NewRule {
+        node,
+        action: "deny",
+        port: "443",
+        protocol: "udp",
+        source: "any",
+        label: None,
+    };
+    let id = db::firewall::insert(&rule, Utc::now()).await.unwrap();
+    db::sql("UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
+    id
+}
+
+/// Sends one create or clone on strict `node` with `domain` and answers its Operation and the Route.
+async fn publishes(s: &TestState, uri: &str, body: Value) -> (Value, rdb::Route) {
+    let domain = body["domain"].as_str().unwrap().to_owned();
+    let (status, res) = post(s, uri, Some(body)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = finished(s, res["data"]["id"].as_str().unwrap()).await;
+    (done, rdb::by_domain(&domain).await.unwrap().unwrap())
+}
+
+fn path_not_open(done: &Value) {
+    assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
+    let error = done["error"].as_str().unwrap();
+    assert!(error.contains("denies 443/udp"), "{error}");
+}
+
+/// A new Instance with a public domain goes live only once its strict node lets everyone in, over UDP too. One with a private
+/// domain opens nothing to the internet.
+#[laravel::test(app = default_auto_sleep_app)]
+async fn a_create_with_a_public_domain_waits_for_the_web_ports(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    dev_node("dev", "10.9.0.5", true).await;
+    make_strict(&s, "dev").await;
+    let uri = "/api/v1/instances";
+    let body = async |slug: &str, domain: &str| {
+        let project = json!({"slug": slug, "type": "laravel-app", "default_branch": "main",
+            "repository_url": format!("https://github.com/acme/{slug}.git"), "root": "public"});
+        let (status, res) = post(&s, "/api/v1/projects", Some(project)).await;
+        assert_eq!(status, StatusCode::CREATED, "{res}");
+        json!({"project": slug, "node": "dev", "name": "default", "domain": domain})
+    };
+    let deny = deny_http3("dev").await;
+    let private = body("inside", "inside.orbit").await;
+    let (done, route) = publishes(&s, uri, private).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!((&*route.publication, &*route.status), ("private", "active"));
+    assert!(!is_public(&s, "dev").await);
+
+    let public = body("shop", "shop.example.test").await;
+    let (done, route) = publishes(&s, uri, public.clone()).await;
+    path_not_open(&done);
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    assert_eq!((&*route.publication, &*route.status), ("public", "failed"));
+    assert!(!sites_sent(agent, "dev").contains(&"shop.example.test".to_owned()));
+    assert!(!is_public(&s, "dev").await);
+
+    db::firewall::delete(deny).await.unwrap();
+    let (done, route) = publishes(&s, uri, public).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(route.status, "active");
+    assert!(sites_sent(agent, "dev").contains(&"shop.example.test".to_owned()));
+    assert!(is_public(&s, "dev").await);
+}
+
+/// The same for the production Instance of a clone.
+#[laravel::test(app = clone_hold_app)]
+async fn a_clone_with_a_public_domain_waits_for_the_web_ports(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    dev_node("dev", "10.9.0.5", true).await;
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    let now = Utc::now();
+    for (node, host) in [
+        ("one", "10.9.0.6"),
+        ("two", "10.9.0.7"),
+        ("three", "10.9.0.8"),
+    ] {
+        db::insert_node(node, host, &["app-prod".into()], now)
+            .await
+            .unwrap();
+        db::set_role(node, "app-prod", "active", now).await.unwrap();
+        make_strict(&s, node).await;
+        if node != "three" {
+            deny_http3(node).await;
+        }
+    }
+    let id = instance_on("dev", "shop", "laravel-app", "active").await;
+    idb::set_container(id, "instance-1", "10.240.0.2", "main", "abc", now)
+        .await
+        .unwrap();
+    let uri = format!("/api/v1/instances/{id}/clone");
+    let clone = async |node: &str, domain: &str| {
+        let body = json!({"node": node, "name": format!("live-{node}"), "domain": domain});
+        publishes(&s, &uri, body).await
+    };
+    let (done, route) = clone("one", "shop.orbit").await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!((&*route.publication, &*route.status), ("private", "active"));
+    assert!(!is_public(&s, "one").await);
+
+    let (done, route) = clone("two", "two.example.test").await;
+    path_not_open(&done);
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    assert_eq!((&*route.publication, &*route.status), ("public", "failed"));
+    assert_eq!(sites_sent(agent, "two"), [""; 0]);
+    assert!(!is_public(&s, "two").await);
+
+    let (done, route) = clone("three", "three.example.test").await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(route.status, "active");
+    assert_eq!(sites_sent(agent, "three"), ["three.example.test"]);
+    assert!(is_public(&s, "three").await);
+}
+
+#[path = "transfer_switch_tests.rs"]
+mod switch_order;

@@ -74,18 +74,44 @@ impl Approval {
 
     /// The set `node` should hold and run now.
     #[must_use]
-    pub fn of(&self, node: &str) -> Option<&ApprovedSet> {
-        self.first
+    pub fn of(&self, node: &super::Node) -> Option<ApprovedSet> {
+        let set = self
+            .first
             .as_ref()
-            .filter(|first| first.node == node)
+            .filter(|first| first.node == node.name)
             .map(|first| &first.clis)
-            .or(self.clis.as_ref())
+            .or(self.clis.as_ref())?
+            .clone();
+        Some(if node.is_linux_arm64() {
+            set
+        } else {
+            set.without_linux_arm64()
+        })
+    }
+
+    /// The proven fleet set for `node`, ignoring any canary override in [`Self::first`].
+    #[must_use]
+    pub fn fleet_of(&self, node: &super::Node) -> Option<ApprovedSet> {
+        let set = self.clis.as_ref()?.clone();
+        Some(if node.is_linux_arm64() {
+            set
+        } else {
+            set.without_linux_arm64()
+        })
+    }
+
+    /// Mac templates always follow the fleet, even during a canary.
+    #[must_use]
+    pub fn mac_clis(&self) -> Option<ApprovedSet> {
+        self.clis.clone().map(ApprovedSet::without_linux_arm64)
     }
 
     /// The set a new task VM's template must be verified for, once a rollout has reached the templates.
     #[must_use]
-    pub fn templates(&self) -> Option<&ApprovedSet> {
-        self.clis.as_ref().filter(|_| self.rolled_out)
+    pub fn template_digest(&self) -> Option<String> {
+        self.mac_clis()
+            .filter(|_| self.rolled_out)
+            .map(|set| set.digest())
     }
 }
 
@@ -111,7 +137,10 @@ pub async fn store(approval: &Approval) -> Result<()> {
 
 /// The set `node` should hold and run now ([`Approval::of`]).
 pub async fn of(node: &str) -> Result<Option<ApprovedSet>> {
-    Ok(load().await?.of(node).cloned())
+    let Some(record) = super::get_node(node).await? else {
+        return Ok(None);
+    };
+    Ok(load().await?.of(&record))
 }
 
 /// The step an Operation records before it sends `node` provider CLIs outside a `node.converge`, with the node's name.
@@ -144,4 +173,81 @@ pub async fn changing(node: &str) -> Result<bool> {
     .scalar::<i64>()
     .await?
     .is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+    use orbit_proto::role_settings::LinuxArchitecture;
+
+    async fn upgrade() {
+        db::sql(
+            "DELETE FROM migrations WHERE migration = '2026_12_30_120000_provider_approval_arm64'",
+        )
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+        laravel::db::migrate().await.unwrap();
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn arm_downloads_follow_the_proven_set_while_a_newer_canary_waits(
+        _app: laravel::Application,
+    ) {
+        let full: ApprovedSet =
+            serde_json::from_str(include_str!("../../database/provider-approval-arm64.json"))
+                .unwrap();
+        full.validate().unwrap();
+        assert!(
+            full.releases()
+                .iter()
+                .all(|(_, release)| release.linux_arm64.is_some())
+        );
+        let pair = full.clone().without_linux_arm64();
+        assert_eq!(
+            pair.digest(),
+            "bbbf3d3f61812eaf3561887aba4538ab38fe0764da791d9c9af2029e4c77673c"
+        );
+        let mut other = pair.clone();
+        other.grok.linux_x64.sha256 = "ab".repeat(32);
+        let mut expected = Approval {
+            clis: Some(pair.clone()),
+            first: Some(First {
+                node: "canary".into(),
+                clis: other,
+            }),
+            previous: Some(Previous {
+                clis: pair.clone(),
+                routers: vec![],
+                proven: false,
+            }),
+            rolled_out: true,
+            ..Approval::default()
+        };
+        store(&expected).await.unwrap();
+        upgrade().await;
+        expected.clis = Some(full.clone());
+        expected.previous.as_mut().unwrap().clis = full.clone();
+        let upgraded = load().await.unwrap();
+        assert_eq!(upgraded, expected);
+        assert_eq!(upgraded.template_digest(), Some(pair.digest()));
+        db::insert_node("web", "10.0.0.5", &[], chrono::Utc::now())
+            .await
+            .unwrap();
+        let mut node = db::get_node("web").await.unwrap().unwrap();
+        node.platform = "linux".into();
+        assert_eq!(upgraded.of(&node), Some(pair.clone()));
+        node.settings.linux_architecture = Some(LinuxArchitecture::Aarch64);
+        assert_eq!(upgraded.of(&node), Some(full.clone()));
+
+        expected.first.as_mut().unwrap().clis = pair;
+        store(&expected).await.unwrap();
+        upgrade().await;
+        expected.first.as_mut().unwrap().clis = full;
+        assert_eq!(load().await.unwrap(), expected);
+        upgrade().await;
+        assert_eq!(load().await.unwrap(), expected);
+    }
 }

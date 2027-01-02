@@ -14,8 +14,8 @@
 #[cfg(target_os = "linux")]
 mod ai_forwarder;
 mod cli;
-#[cfg(unix)]
-mod credentials;
+#[cfg(target_os = "linux")]
+mod database_metrics;
 #[cfg(unix)]
 mod egress_policy;
 #[cfg(target_os = "linux")]
@@ -26,8 +26,6 @@ mod github_credentials;
 mod host_maintenance;
 #[cfg(target_os = "linux")]
 mod hub_switch;
-#[cfg(unix)]
-mod journal;
 #[cfg(target_os = "linux")]
 mod lan_peers;
 #[cfg(target_os = "macos")]
@@ -37,16 +35,21 @@ mod proxy_checks;
 // The macOS VMPal lifecycle is plain logic over a host trait: Linux builds it for its tests only.
 #[cfg(target_os = "linux")]
 mod observer;
-#[cfg(unix)]
-mod orders;
 #[cfg(target_os = "linux")]
 mod peer;
 #[cfg(target_os = "linux")]
+mod process_states;
+#[cfg(target_os = "linux")]
 mod proxy_cli;
+#[cfg(target_os = "linux")]
+mod route_requests;
 #[cfg(target_os = "linux")]
 mod schedule_reports;
 #[cfg(target_os = "linux")]
 mod site_metrics;
+#[cfg(all(test, unix))]
+#[allow(dead_code)]
+mod test_bus;
 #[cfg(all(test, unix))]
 mod test_nats;
 // The macOS model forwarder's registry and wiring are plain logic too.
@@ -80,16 +83,28 @@ mod mac_policy_config;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/scaleset/mod.rs"]
 mod mac_scaleset;
+// The Hub's end of the bulk lane, for the tests of what a Mac downloads.
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/test_hub.rs"]
+#[allow(dead_code)]
+mod mac_test_hub;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/vmpal/mod.rs"]
 mod vmpal;
 #[cfg(target_os = "linux")]
 mod wake;
+#[cfg(target_os = "linux")]
+mod ways;
+
+#[cfg(unix)]
+use orbit_agent::{credentials, journal, orders};
 
 #[cfg(target_os = "linux")]
 use anyhow::Context;
 #[cfg(target_os = "linux")]
 use chrono::{DateTime, Utc};
+#[cfg(target_os = "linux")]
+use orbit_agent::transport::{self, Line, Start, Way};
 #[cfg(target_os = "linux")]
 use orbit_proto::{
     DEFAULT_AGENT_UNIT, DEFAULT_SUBJECT_PREFIX, is_name_prefix, is_subject_token, subject,
@@ -123,6 +138,8 @@ pub struct Config {
     /// `ORBIT_HUB_PUBLIC_KEY`: the Hub's ed25519 public key this node pinned. A node from before it has none until its
     /// next converge.
     pub hub_public_key: Option<[u8; 32]>,
+    /// `ORBIT_HUB_URL`: where the Hub's HTTP is. Without it the agent stays on NATS, until a converge brings it.
+    pub hub_origin: orbit_agent::bus::HubOrigin,
 }
 
 #[cfg(target_os = "linux")]
@@ -158,6 +175,9 @@ impl Config {
                         .context("ORBIT_HUB_PUBLIC_KEY must be the Hub's base64url public key")
                 })
                 .transpose()?,
+            hub_origin: orbit_agent::bus::HubOrigin::read(
+                get(orbit_proto::hub_url::VAR).as_deref(),
+            ),
         })
     }
 
@@ -410,7 +430,9 @@ fn nats_options(
 #[cfg(target_os = "linux")]
 async fn connect_nats(
     config: &Config,
+    url: &str,
     connection: tokio::sync::watch::Sender<(u64, bool)>,
+    terminal: ways::TerminalLink,
     budget: Duration,
 ) -> anyhow::Result<async_nats::Client> {
     let refresh = std::sync::Arc::new(orbit_ai_forwarder::PermissionRefresh::default());
@@ -418,6 +440,8 @@ async fn connect_nats(
     let options = nats_options(&config.nats_credentials, &config.node, &name)?.event_callback({
         let refresh = std::sync::Arc::clone(&refresh);
         move |event| {
+            // First: whoever hears of the new connection finds the Terminal closed and without a digest.
+            terminal.on_nats_event(&event);
             let (connection, refresh) = (connection.clone(), std::sync::Arc::clone(&refresh));
             async move {
                 orbit_ai_forwarder::track_connection(&connection, &event);
@@ -426,28 +450,28 @@ async fn connect_nats(
         }
     });
     let client = initial_nats_connect(
-        || options.clone().connect(&config.nats_url),
+        || options.clone().connect(url),
         budget,
         Duration::from_millis(100),
     )
     .await
-    .with_context(|| format!("connect to NATS at {}", config.nats_url))?;
+    .with_context(|| format!("connect to NATS at {url}"))?;
     refresh.attach(&client);
     Ok(client)
 }
 
-/// Restores the last confirmed netlink firewall table BEFORE connecting to NATS so host policy and saved deny rules are
-/// enforced immediately at boot even if NATS is unreachable.
+/// Restores the last confirmed netlink firewall table BEFORE the agent looks for its Hub so host policy and saved deny rules are
+/// enforced immediately at boot even if the Hub is unreachable.
 #[cfg(target_os = "linux")]
-async fn boot_connect<R, C, F>(
+async fn boot_connect<T, R, C, F>(
     roles: &executor::roles::Settings,
     restore: R,
     connect: C,
-) -> anyhow::Result<async_nats::Client>
+) -> anyhow::Result<T>
 where
     R: FnOnce(&executor::roles::Settings) -> Result<(), String>,
     C: FnOnce() -> F,
-    F: std::future::Future<Output = anyhow::Result<async_nats::Client>>,
+    F: std::future::Future<Output = anyhow::Result<T>>,
 {
     restore(roles)
         .map_err(anyhow::Error::msg)
@@ -455,21 +479,44 @@ where
     connect().await
 }
 
+/// Restores the firewall with `restore`, and only then looks for the Hub: over the message bus, or else over what `nats` connects
+/// to. Before that the node asks for no certificate and connects to nothing.
+#[cfg(target_os = "linux")]
+async fn reach_hub(
+    config: &Config,
+    hub_key: &orbit_agent::lane::HubKey,
+    restore: impl FnOnce(&executor::roles::Settings) -> Result<(), String>,
+    nats: impl Future<Output = anyhow::Result<async_nats::Client>>,
+) -> anyhow::Result<(Option<orbit_agent::bus::Bus>, Start<async_nats::Client>)> {
+    boot_connect(&config.roles, restore, || async {
+        let bus = ways::start_bus(config, hub_key);
+        if let Some(bus) = &bus {
+            executor::firewall::confirm::bus_is(bus.dial());
+        }
+        let began = transport::start(bus.as_ref(), nats).await?;
+        Ok((bus, began))
+    })
+    .await
+}
+
 #[cfg(target_os = "linux")]
 async fn serve() -> anyhow::Result<()> {
     let mut config = Config::from_env()?;
     config.validate()?;
-    executor::firewall::confirm::through(&config);
+    // What the agent dials and reports as its broker from here on, whoever asks and whatever a hub switch does.
+    let broker = executor::hub_switch::Broker::new(&config.nats_url);
+    // The switch that settles next may change the firewall and then has to ask the Hub, and NATS may be away.
+    let hub_key = orbit_agent::lane::HubKey::new(config.hub_public_key);
+    let kept = ways::dial_kept(&config, &hub_key);
+    executor::firewall::confirm::through(&config, &broker, kept);
     // An active staged hub switch decides the broker over ORBIT_NATS_URL until it is confirmed or rolled back.
     let switch_store = hub_switch::Store::in_state_dir(&config.roles.state);
-    // The broker observation resolves the effective broker from this and the switch state on every read.
-    let bootstrap_nats_url = config.nats_url.clone();
     // A staged broker handoff keeps serving or pulling across restarts, with or without a broker to dial.
     executor::hub_switch::resume_broker_handoff(&config.roles);
-    let hub_switch_active = match hub_switch::startup(
+    let hub_switch_active = match executor::hub_switch::start(
         &switch_store,
         hub_switch::HubTarget::system(&config.roles),
-        &config.nats_url,
+        &broker,
         Utc::now(),
     ) {
         Ok(start) => {
@@ -477,17 +524,18 @@ async fn serve() -> anyhow::Result<()> {
             if active {
                 tracing::info!(nats = %start.nats_url, "an active hub switch decides the NATS broker");
             }
-            config.use_nats_url(start.nats_url)?;
             active
         }
         Err(err) => {
             tracing::error!(
                 err = format!("{err:#}"),
-                "ignore the unreadable hub switch state; ORBIT_NATS_URL decides"
+                nats = %broker.url(),
+                "could not settle the hub switch; the broker that is in effect decides"
             );
             false
         }
     };
+    config.use_nats_url(broker.url())?;
     let started_at: DateTime<Utc> = Utc::now();
     let agent_env = std::path::PathBuf::from(format!("{}/agent.env", config.roles.etc()));
     if executor::role::seed_role_settings_if_missing(&config.roles, &agent_env, |key| {
@@ -506,6 +554,10 @@ async fn serve() -> anyhow::Result<()> {
     ))?);
     observer::websocket_apps::withdraw(&config.roles).context("withdraw old Reverb credentials")?;
     let (connection, connected) = tokio::sync::watch::channel((0, false));
+    let changed = std::sync::Arc::new(tokio::sync::Notify::new());
+    // Admits nobody before the Hub's first order. A Rex that an earlier run left keeps running until then.
+    let terminal = executor::terminal::system(std::sync::Arc::clone(&changed));
+    let terminal_link = ways::TerminalLink::new(std::sync::Arc::clone(&terminal));
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let shutdown = async {
@@ -515,19 +567,28 @@ async fn serve() -> anyhow::Result<()> {
         }
     };
     tokio::pin!(shutdown);
-    let client = tokio::select! {
+    let (bus, began) = tokio::select! {
         _ = &mut shutdown => return Ok(()),
-        result = boot_connect(&config.roles, executor::firewall::restore, || {
-            connect_nats(&config, connection, Duration::from_secs(10))
-        }) => match result {
-            Ok(client) => client,
+        result = reach_hub(
+            &config,
+            &hub_key,
+            executor::firewall::restore,
+            connect_nats(
+                &config,
+                &config.nats_url,
+                connection,
+                terminal_link.clone(),
+                Duration::from_secs(10),
+            ),
+        ) => match result {
+            Ok(reached) => reached,
             Err(err) => {
-                // The switched broker cannot be reached: roll back locally (broker and WireGuard tunnel), so the restart
-                // uses the prior one.
+                // Neither the bus nor the switched broker can be reached: roll back locally (broker and WireGuard
+                // tunnel), so the restart uses the prior one.
                 if hub_switch_active {
                     hub_switch::Stager::new(
                         switch_store.clone(),
-                        hub_switch::HubTarget::system(&config.roles),
+                        hub_switch::HubTarget::system(&config.roles).with_broker(&broker),
                     )
                     .broker_unreachable()
                     .context("roll back the hub switch")?;
@@ -536,27 +597,54 @@ async fn serve() -> anyhow::Result<()> {
             }
         },
     };
-    // An agent from before identities moves once nothing is under way here.
-    let mover = {
-        let seed = zeroize::Zeroizing::new(credentials::nats_seed(&config.nats_credentials)?);
-        orbit_agent::identity::Mover {
-            client: client.clone(),
-            prefix: config.subject_prefix.clone(),
-            node: config.node.clone(),
-            nats_key: nkeys::KeyPair::from_seed(&seed)?.public_key(),
-            hub_key: orbit_agent::lane::HubKey::default(),
+    let (line, client) = match began {
+        Start::Bus(client) => (Line::new(terminal_link.bus(&client, &config.node)), None),
+        Start::Nats(client) => {
+            let uplink = orbit_agent::Uplink::over_nats(
+                client.clone(),
+                &config.subject_prefix,
+                &config.node,
+            );
+            broker.connected(client.clone(), &config.nats_url);
+            (
+                // From here on everything follows the line: this says nothing any more once the agent is on the bus.
+                Line::new(Way::nats(uplink, connected)),
+                Some(client),
+            )
         }
     };
-    let (named, id_path) = (config.named, node_id_path(&config.roles));
+    executor::firewall::confirm::goes(line.on_bus());
+    let uplink = line.uplink();
+    // An agent from before identities moves once nothing is under way here. It is on NATS alone.
+    let mover = match client.clone().filter(|_| config.named) {
+        None => None,
+        Some(client) => {
+            let seed = zeroize::Zeroizing::new(credentials::nats_seed(&config.nats_credentials)?);
+            Some(orbit_agent::identity::Mover {
+                client,
+                prefix: config.subject_prefix.clone(),
+                node: config.node.clone(),
+                nats_key: nkeys::KeyPair::from_seed(&seed)?.public_key(),
+                hub_key: hub_key.clone(),
+            })
+        }
+    };
+    let id_path = node_id_path(&config.roles);
     let moving_switch = switch_store.clone();
-    let hub_switch_watch = tokio::spawn(hub_switch::watch(
-        switch_store,
-        hub_switch::HubTarget::system(&config.roles),
-        Duration::from_secs(15),
-    ));
+    let hub_switch_watch = {
+        let (broker, uplink, roles) = (broker.clone(), uplink.clone(), config.roles.clone());
+        tokio::spawn(async move {
+            let watch = || {
+                let target = hub_switch::HubTarget::system(&roles).with_broker(&broker);
+                hub_switch::watch(switch_store.clone(), target, Duration::from_secs(15))
+            };
+            ways::watch_switch(watch, &broker, &uplink).await
+        })
+    };
     tracing::info!(
         node = %config.name,
         identity = %config.node,
+        ?uplink,
         nats = %config.nats_url,
         subjects = %config.subject_prefix,
         unit = %config.agent_unit,
@@ -571,11 +659,7 @@ async fn serve() -> anyhow::Result<()> {
     })
     .await
     .context("settle an interrupted agent install")?;
-    // Presence and state are raw puts on the node's own KV keys; the node holds no JetStream API.
-    let js = async_nats::jetstream::new(client.clone());
-    let changed = std::sync::Arc::new(tokio::sync::Notify::new());
     let direct = ai_forwarder::DirectReady::new(std::sync::Arc::clone(&changed));
-    let hub_key = orbit_agent::lane::HubKey::new(config.hub_public_key);
     let facts = observer::Facts::read(
         &config.node,
         started_at,
@@ -583,24 +667,28 @@ async fn serve() -> anyhow::Result<()> {
         seal.public(),
         direct.clone(),
         hub_key.clone(),
+        config.hub_origin.clone(),
     );
-    tokio::spawn(observer::run(
-        js.clone(),
-        orbit_proto::kv::presence_subject(&config.subject_prefix, &config.node),
-        facts.clone(),
-    ));
-    let logs = {
-        let (prefix, node) = (config.subject_prefix.clone(), config.node.clone());
-        executor::logs::Hub::start(client.clone(), move |stream| {
-            subject::log_stream(&prefix, &node, stream)
-        })
-    };
+    // Over the message bus the state reports alone say that the agent lives.
+    if let Some(client) = client.clone() {
+        // Presence and state are raw puts on the node's own KV keys; the node holds no JetStream API.
+        tokio::spawn(observer::run(
+            async_nats::jetstream::new(client),
+            orbit_proto::kv::presence_subject(&config.subject_prefix, &config.node),
+            facts.clone(),
+            uplink.clone(),
+        ));
+    }
+    let logs = executor::logs::Hub::start();
     let enabled = !executor::role::websocket_removal_started(&config.roles)
         && std::path::Path::new(&executor::roles::websocket::apps_dir(&config.roles)).is_dir();
     let (websocket_enabled, enable) = tokio::sync::watch::channel(enabled);
     let (registry_ready, websocket_ready) = tokio::sync::watch::channel(false);
     let websocket_apps = tokio::spawn(observer::websocket_apps::run(
         config.clone(),
+        broker.clone(),
+        uplink.clone(),
+        line.connection(),
         std::sync::Arc::clone(&seal),
         enable,
         registry_ready,
@@ -620,11 +708,14 @@ async fn serve() -> anyhow::Result<()> {
         std::sync::Arc::clone(&runs_queued),
     ));
     tokio::spawn(schedule_reports::deliver(
-        client.clone(),
-        config.subject_prefix.clone(),
-        config.node.clone(),
+        uplink.clone(),
         config.roles.clone(),
         std::sync::Arc::clone(&runs_queued),
+    ));
+    let process_states = tokio::spawn(process_states::run(
+        uplink.clone(),
+        config.roles.clone(),
+        line.reach(),
     ));
     let session_key = observer::state::SessionKey::new().context("read /dev/urandom")?;
     let lan_peers_trigger = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -642,26 +733,26 @@ async fn serve() -> anyhow::Result<()> {
         lan_shutdown.clone(),
     ));
     tokio::spawn(observer::state::run(
-        js,
-        orbit_proto::kv::node_state_subject(&config.subject_prefix, &config.node),
+        uplink.clone(),
+        orbit_proto::state::Sequence::default(),
         config.roles.clone(),
         config.node.clone(),
         session_key.clone(),
         changed.clone(),
         running.clone(),
         std::sync::Arc::clone(&deferred_conn_servers),
+        std::sync::Arc::clone(&terminal),
         observer::state::Broker::new(
-            &bootstrap_nats_url,
+            broker.clone(),
             hub_switch::Store::in_state_dir(&config.roles.state),
-            client.clone(),
         ),
         facts,
-        connected.clone(),
+        line.reach(),
     ));
     // The bulk lane: the offers a former run stored go on, and peers with a ticket may dial in. No order runs yet.
     let lane = orbit_agent::lane::Lane::new(
         &config.node,
-        orbit_agent::lane::over_nats(client.clone(), &config.subject_prefix, &config.node),
+        orbit_agent::lane::over(uplink.clone()),
         hub_key.clone(),
         std::path::Path::new(&config.roles.state),
     );
@@ -685,23 +776,24 @@ async fn serve() -> anyhow::Result<()> {
         std::env::var("ORBIT_AGENT_JOURNAL")
             .unwrap_or_else(|_| format!("{}/journal", config.roles.state)),
     );
+    let route_requests = route_requests::RouteRequests::new(&config.roles);
+    let route_requests = std::sync::Arc::new(route_requests);
     let ctx = executor::Context {
         started_at,
         node: config.node.clone(),
         session_key,
-        agent_unit: config.agent_unit,
-        nats_credentials: config.nats_credentials,
-        nats_url: config.nats_url.clone(),
+        agent_unit: config.agent_unit.clone(),
+        nats_credentials: config.nats_credentials.clone(),
+        broker: broker.clone(),
         journal_dir: journal_dir.clone(),
         model_forwarding: tokio::sync::watch::Sender::new(
             executor::roles::ai_forwarder::initially_enabled(&config.roles),
         ),
         model_access: std::sync::Arc::default(),
-        roles: config.roles,
-        nats: Some(executor::Nats {
-            client: client.clone(),
-            runtime: tokio::runtime::Handle::current(),
-        }),
+        task_insights: executor::task_insights(&config.roles.state),
+        advisories: executor::advisories(&config.roles.state),
+        roles: config.roles.clone(),
+        link: Some(executor::Link::new(uplink.clone())),
         subject_prefix: config.subject_prefix.clone(),
         websocket_enabled,
         websocket_ready,
@@ -710,12 +802,15 @@ async fn serve() -> anyhow::Result<()> {
         running: running.clone(),
         hibernation: config.hibernation.clone(),
         recent_use: std::sync::Arc::new(wake::idle::RecentUse::default()),
+        route_requests: std::sync::Arc::clone(&route_requests),
         deferred_conn_servers,
         lan_peers_trigger,
         hub_key,
+        hub_origin: config.hub_origin.clone(),
         lane: Some(lane),
+        terminal,
     };
-    let (moving_key, moving_running) = (ctx.hub_key.clone(), running.clone());
+    let moving_running = running.clone();
     let moving_state = std::path::PathBuf::from(&ctx.roles.state);
     let journal = executor::journal::Journal::open(&journal_dir)
         .with_context(|| format!("open the results journal {}", journal_dir.display()))?;
@@ -729,46 +824,46 @@ async fn serve() -> anyhow::Result<()> {
         observer::conn::Guests(ctx.roles.clone()),
         executor::roles::instances::WORKSPACE,
     )?);
+    // On the message bus the relay follows the Hub another way, and begins anew there.
     let conn_events = {
-        let relay = conn_relay.clone();
-        let client = client.clone();
-        let prefix = config.subject_prefix.clone();
-        let node = config.node.clone();
-        let connection = connected.clone();
-        tokio::spawn(async move { relay.follow(client, &prefix, &node, connection).await })
+        let (relay, client, uplink) = (conn_relay.clone(), client.clone(), uplink.clone());
+        let (prefix, node) = (config.subject_prefix.clone(), config.node.clone());
+        let connected = line.connection();
+        tokio::spawn(async move {
+            if let Some(client) = client {
+                tokio::select! {
+                    ended = relay.follow(client, &prefix, &node, connected) => return ended,
+                    () = uplink.left_nats() => {}
+                }
+            }
+            std::future::pending().await
+        })
     };
     let egress_policy = tokio::spawn(egress_policy::follow(
-        client.clone(),
-        config.subject_prefix.clone(),
-        config.node.clone(),
-        connected.clone(),
+        uplink.clone(),
+        line.connection(),
         egress_policy::directory(&executor::roles::egress::user(&ctx.roles)),
     ));
     let model_forwarding = tokio::spawn(ai_forwarder::run(
-        client.clone(),
+        uplink.clone(),
         std::sync::Arc::clone(&ctx),
-        connected,
+        line.connection(),
         std::sync::Arc::clone(&seal),
         direct,
     ));
-    let calls = {
-        let (client, prefix, node, seal, ctx, running, journal) = (
-            client.clone(),
-            config.subject_prefix.clone(),
-            config.node.clone(),
-            std::sync::Arc::clone(&seal),
-            std::sync::Arc::clone(&ctx),
-            running.clone(),
-            journal.clone(),
-        );
-        tokio::spawn(async move {
-            let handler =
-                std::sync::Arc::new(executor::calls::Calls(ctx, running, journal, conn_relay));
-            orbit_proto::rpc::serve(client, &prefix, &node, seal, handler).await?;
-            Err::<(), _>(anyhow::anyhow!("the call subscription ended"))
-        })
-    };
+    let calls = std::sync::Arc::new(executor::calls::Calls(
+        std::sync::Arc::clone(&ctx),
+        running.clone(),
+        journal.clone(),
+        std::sync::Arc::clone(&conn_relay),
+    ));
     let site_metrics = tokio::spawn(site_metrics::run(ctx.roles.clone()));
+    let database_metrics = tokio::spawn(database_metrics::run(
+        uplink.clone(),
+        ctx.roles.clone(),
+        std::sync::Arc::clone(&seal),
+    ));
+    let route_looks = tokio::spawn(std::sync::Arc::clone(&route_requests).run(ctx.roles.clone()));
     // The host's own Conn Server, when installed, is registered with Hub at start and renewed before its session ends.
     let host_conn_server_registration = {
         use orbit_agent::conn_guest::register;
@@ -808,9 +903,14 @@ async fn serve() -> anyhow::Result<()> {
         std::sync::Arc::clone(&seal),
     ));
     let shutdown_roles = ctx.roles.clone();
-    let executor = tokio::spawn(executor::bus::run(
-        executor::bus::Bus {
-            client: client.clone(),
+    let dialed = config.nats_url.clone();
+    let ways = std::sync::Arc::new(ways::Ways {
+        broker: broker.clone(),
+        leaving: tokio::sync::watch::Sender::new(line.on_bus()),
+        line,
+        terminal: terminal_link,
+        bus: executor::bus::Bus {
+            uplink,
             prefix: config.subject_prefix.clone(),
             node: config.node.clone(),
             journal,
@@ -818,16 +918,32 @@ async fn serve() -> anyhow::Result<()> {
             running,
             seal,
         },
+        config,
         ctx,
-    ));
+        calls,
+    });
+    let nats_orders = {
+        let ways = std::sync::Arc::clone(&ways);
+        tokio::spawn(async move {
+            ways.serve_nats(client.map(|client| (client, dialed)))
+                .await?;
+            // The agent is done with NATS, and goes on.
+            std::future::pending::<anyhow::Result<()>>().await
+        })
+    };
+    // Dropped with the agent's end, it serves nothing on the bus any more.
+    let on_bus = async {
+        let Some(bus) = &bus else {
+            return std::future::pending().await;
+        };
+        let (client, _served) = ways.move_to_bus(bus).await;
+        conn_relay.follow_bus(client, &ways.bus.node).await?;
+        Err(anyhow::anyhow!("the Conn relay over the message bus ended"))
+    };
 
     let moved = async {
-        if !named {
+        let Some(mover) = mover else {
             return std::future::pending().await;
-        }
-        let mover = orbit_agent::identity::Mover {
-            hub_key: moving_key,
-            ..mover
         };
         let settled = || {
             let switching = moving_switch.load().map(|held| {
@@ -850,11 +966,11 @@ async fn serve() -> anyhow::Result<()> {
     let result = tokio::select! {
         // It starts again as its identity (systemd restarts it), with every connection, proof and certificate anew.
         res = moved => res,
-        res = executor => res.map_err(anyhow::Error::from).and_then(|res| res),
+        res = nats_orders => res.map_err(anyhow::Error::from).and_then(|res| res),
+        res = on_bus => res,
         res = conn_events => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = egress_policy => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = model_forwarding => res.map_err(anyhow::Error::from).and_then(|res| res),
-        res = calls => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = wake => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = github => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = reports => res.map_err(anyhow::Error::from).and_then(|res| res),
@@ -869,9 +985,18 @@ async fn serve() -> anyhow::Result<()> {
     let _ = lan_peers.await;
     host_conn_server_registration.abort();
     let _ = host_conn_server_registration.await;
+    process_states.abort();
+    let _ = process_states.await;
+    process_states::withdraw(&shutdown_roles);
     site_metrics.abort();
     let _ = site_metrics.await;
     site_metrics::withdraw(&shutdown_roles);
+    route_looks.abort();
+    let _ = route_looks.await;
+    route_requests.withdraw();
+    database_metrics.abort();
+    let _ = database_metrics.await;
+    database_metrics::withdraw(&shutdown_roles);
     websocket_apps.abort();
     let _ = websocket_apps.await;
     observer::websocket_apps::withdraw(&shutdown_roles).context("withdraw Reverb credentials")?;
@@ -1083,7 +1208,7 @@ mod tests {
         let err = boot_connect(
             &roles,
             |_| Err("firewall.apply_failed".into()),
-            || async { panic!("NATS must wait for the firewall table") },
+            || async { panic!("NATS must wait for the firewall table") as anyhow::Result<()> },
         )
         .await
         .unwrap_err();
@@ -1106,6 +1231,7 @@ mod tests {
         let config = Config {
             hibernation: wake::idle::Settings::default(),
             hub_public_key: None,
+            hub_origin: Default::default(),
             nats_url: format!("nats://127.0.0.1:{closed_port}"),
             nats_credentials: nkey_path,
             name: "n1".into(),
@@ -1159,7 +1285,10 @@ mod tests {
             |roles| kernel.restore(roles, || Err(std::io::Error::other("ufw status failed"))),
             || {
                 kernel.assert_deny();
-                connect_nats(&config, connection, Duration::from_millis(20))
+                let terminal = executor::terminal::tests::Machine::new().terminal();
+                let terminal = ways::TerminalLink::new(terminal);
+                let limit = Duration::from_millis(20);
+                connect_nats(&config, &config.nats_url, connection, terminal, limit)
             },
         )
         .await;

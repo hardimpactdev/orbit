@@ -79,13 +79,15 @@ uuid.workspace = true
 orbit-broker-handoff = { path = "../broker-handoff" }
 
 [dev-dependencies]
+# What a node's Caddy makes of the orders the Hub sends.
+orbit-caddy = { path = "../caddy" }
 # A real message bus in the tests' own process, and its clients.
 orbit-bus = { path = "../orbit-bus" }
 orbit-bus-client.workspace = true
 orbit-ext-ai-router = { path = "../ext-ai-router", features = ["test-fixtures"] }
 orbit-broker-handoff = { path = "../broker-handoff", features = ["test-support"] }
 # The Orbit Agent library the scale set, Conn relay, interactive task and dependency tests drive.
-orbit-agent = { path = "../agent" }
+orbit-agent = { path = "../agent", features = ["test-fixtures"] }
 tokio = { workspace = true, features = ["test-util"] }
 orbit-hub-nodes = { path = "../hub-nodes", features = ["test-fixtures"] }
 orbit-hub-websockets = { path = "../hub-websockets", features = ["test-fixtures"] }
@@ -102,10 +104,14 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # Test-only extensions that prove the extension switch.
 orbit-ext-probe = { path = "../ext-probe" }
 orbit-ext-probe-dependent = { path = "../ext-probe-dependent" }
+# Applies the scrape rules of Prometheus to a sample.
+regex.workspace = true
 # Reads the manifests in tests/extension_boundary.rs.
 toml = "0.8"
 # Captures every log line in the .env value test.
 tracing-subscriber.workspace = true
+# What reqwest tells of its connections, for the egress recorder of a test.
+tracing-log = "0.2"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 orbit-incus = { path = "../incus", features = ["test-util"] }

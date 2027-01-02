@@ -26,7 +26,7 @@ const CONFIRM_LIMIT: TimeDelta = TimeDelta::minutes(15);
 
 /// What the agent is asked after its run failed. It repeats no work, and no reminder about a receipt: the conversation
 /// holds both.
-const CONTINUE_PROMPT: &str = "Your previous run in this conversation stopped early because the model provider or the connection to it failed for a moment. Continue the same work from where it stopped. Look at the current state first, and do not repeat a step that already finished.";
+pub(super) const CONTINUE_PROMPT: &str = "Your previous run in this conversation stopped early because the model provider or the connection to it failed for a moment. Continue the same work from where it stopped. Look at the current state first, and do not repeat a step that already finished.";
 
 pub(super) const UNCONFIRMED: &str =
     "Conn did not confirm how the run ended, so Orbit did not continue it.";
@@ -303,7 +303,13 @@ pub(crate) async fn retry_failed_turn(
     };
     let judged = match (coords.instance_id, &coords.conn_ref) {
         (Some(instance), Some((environment, thread))) => match host
-            .task_turn_status(instance, environment, thread, run)
+            .task_turn_status(
+                instance,
+                environment,
+                thread,
+                run,
+                coords.base_commit.as_deref(),
+            )
             .await?
         {
             TaskTurnStatus::Active { activity, .. } => {
@@ -332,7 +338,7 @@ pub(crate) async fn retry_failed_turn(
     // Only the retry and the turn that were read: another tick, a start or a cancel can have come between.
     let group = tasks::find(task).await?;
     if retries::get(task, RetryKind::TurnFailure).await?.as_ref() != Some(retry)
-        || group.attention.is_some()
+        || group.hold().is_some()
         || !tasks::status_of(&group)?.active()
         || !failed_turn_matches(task).await?
     {
@@ -425,6 +431,7 @@ async fn resume(task: i64, retry: &Retry, now: DateTime<Utc>) -> HostResult<bool
     } else {
         active.queue_prompt(CONTINUE_PROMPT.to_owned());
     }
+    workflow.instruction = None;
     store::state(active.id, AgentState::Working).await?;
     store::save(task, &workflow).await?;
     changed(task).await?;
@@ -473,5 +480,6 @@ async fn waiting_coords(task: i64, run: &str) -> HostResult<Option<ActiveTurnCoo
             .await?
             .and_then(|binding| binding.instance_id),
         conn_ref: agent.environment_id.zip(agent.conversation_id),
+        base_commit: tasks_store::actual_base(task).await?.0,
     }))
 }

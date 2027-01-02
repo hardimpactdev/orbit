@@ -9,11 +9,13 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use orbit_extension::{
     Caller, Host, Refusal, TaskPageAsk, TaskPageFacts,
+    insights::{FinishedPlace, finished_window},
     live::{self, Audience, LiveEvent, RecordId},
     task_groups::TaskEnd,
 };
 use orbit_hub_operations::task::{
-    HubTaskState, TaskAction, TaskConnServer, TaskObjective, TaskPower, TaskSetup,
+    HubTaskState, TaskAction, TaskConnServer, TaskInstanceState, TaskObjective, TaskPower,
+    TaskSetup,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -23,10 +25,11 @@ use crate::brief_review;
 use crate::dependencies;
 use crate::lifecycle::{self, End};
 use crate::model::{TaskMode, TaskStatus};
+use crate::owner::Owner;
 use crate::problem;
 use crate::runner::{self, Runner};
 use crate::store::{
-    self, Filter, New, Row,
+    self, DONE_TIME, Filter, New, Row,
     summary::{self, Depth, ProjectInfo, Summary},
 };
 use crate::trim_text;
@@ -54,7 +57,8 @@ struct TaskChanged {
     task_id: i64,
 }
 
-/// Invalidate the task list and detail.
+/// Invalidate the task list and detail, and tell the task's owner what changed ([`crate::deliveries`]). Called in the
+/// change's own transaction.
 pub(crate) async fn publish(kind: &'static str, task_id: i64) -> Result<(), Refusal> {
     live::publish(LiveEvent {
         kind,
@@ -62,7 +66,8 @@ pub(crate) async fn publish(kind: &'static str, task_id: i64) -> Result<(), Refu
         audience: Audience::Fleet,
         data: TaskChanged { task_id },
     })
-    .await
+    .await?;
+    crate::deliveries::observe(task_id).await
 }
 
 pub(crate) fn status_of(row: &Row) -> Result<TaskStatus, Refusal> {
@@ -144,7 +149,7 @@ struct Loaded {
 struct Fleet {
     /// None when it could not be read, which leaves every task instance unknown and offers no start.
     facts: Option<TaskPageFacts>,
-    /// The preview domain of each interactive task that can have one.
+    /// The preview domain of each manual task that can have one.
     domains: HashMap<i64, String>,
 }
 
@@ -184,11 +189,19 @@ impl Fleet {
             let Ok(Some(status)) = board_status(task) else {
                 continue;
             };
-            if status.ended() {
-                continue;
-            }
             let data = page.tasks.get(&task.id);
             let binding = data.and_then(Summary::binding);
+            if status.ended() {
+                if status == TaskStatus::Completed
+                    && let Some(binding) = binding
+                {
+                    match binding.instance_id {
+                        Some(id) => ask.instances.push(id),
+                        None => ask.reserved.push((task.project_id, binding.name.clone())),
+                    }
+                }
+                continue;
+            }
             match binding.map(|b| (b, b.instance_id)) {
                 Some((binding, Some(id))) => {
                     ask.instances.push(id);
@@ -263,6 +276,16 @@ fn start_waiting(data: &Summary) -> Value {
             "blocker_ids": data.blocked().then_some(&data.blockers),
         })
     }))
+}
+
+/// Why a requested wake waits for capacity or its owner. Null once admitted or no longer needed.
+fn wake_waiting(data: &Summary) -> Value {
+    json!(
+        data.wake
+            .waiting
+            .as_ref()
+            .map(|w| { json!({"code": w.code, "message": w.message, "since": w.since}) })
+    )
 }
 
 fn readiness(r: &Row, project: Option<&ProjectInfo>) -> Option<brief::Readiness> {
@@ -344,12 +367,16 @@ fn task_view(r: &Row, data: &Summary, page: &Loaded, lane: Option<&str>) -> Resu
         "project": project_view(project.map(|p| &p.project), r.project_id),
         "instance_id": instance,
         "start_waiting": start_waiting(data),
+        "wake_waiting": wake_waiting(data),
         "start_requested_at": time(data.start.as_ref().and_then(|i| i.requested_at)),
         "title": r.title,
         "link": task_link(r.id, &r.title),
         "brief": r.brief,
         "status": r.status,
         "mode": r.mode,
+        "owner": r.owner,
+        "manual_gate": data.gate.as_ref().map(|gate| &gate["gate"]),
+        "manual_gate_context": data.gate,
         "interactive": data.interactive,
         "corrections": crate::correction::history(&details.corrections, status),
         "issue": r.issue,
@@ -416,6 +443,36 @@ fn hub_state(
         return hub;
     };
     if status.ended() {
+        let binding = data.binding();
+        if status == TaskStatus::Completed && binding.is_some() {
+            let facts = fleet.facts.as_ref();
+            let observed = crate::wake::observe(facts, task, status, binding, &data.wake);
+            hub.instance_state = observed.state;
+            hub.instance_id = observed.instance_id();
+            if let Some(copy) = observed.facts.as_ref() {
+                hub.power = match copy.power.as_str() {
+                    "awake" => TaskPower::Awake,
+                    "asleep" => TaskPower::Asleep,
+                    _ => TaskPower::Unknown,
+                };
+                hub.setup = match copy.status.as_str() {
+                    "active" => TaskSetup::Ready,
+                    "creating" | "failed" | "destroying" => TaskSetup::NotReady,
+                    _ => TaskSetup::Unknown,
+                };
+                if hub.power != TaskPower::Awake || hub.setup != TaskSetup::Ready {
+                    hub.conn_server = TaskConnServer::Unavailable;
+                } else if facts
+                    .and_then(|facts| facts.environments.get(&copy.id))
+                    .is_some_and(|environment| data.agents_match(environment))
+                {
+                    hub.conn_server = TaskConnServer::Usable;
+                }
+            }
+            if End::Complete.check(task).is_ok() {
+                hub.available_actions.push(TaskAction::Complete);
+            }
+        }
         return hub;
     }
     let facts = fleet.facts.as_ref();
@@ -457,10 +514,34 @@ fn hub_state(
     if readiness.is_some_and(|r| r.ready) && admitted(lifecycle::StartAdmission::Todo) {
         hub.available_actions.push(TaskAction::MoveToTodo);
     }
-    if lifecycle::judge_start(task, instance, project.check.as_deref(), &data.publication).is_ok()
+    // A task paused at a gate goes on with task:step.
+    if (data.gate.is_none() || crate::wake::flagged(task))
+        && lifecycle::judge_start(task, instance, project.check.as_deref(), &data.publication)
+            .is_ok()
         && admitted(lifecycle::StartAdmission::Start)
     {
         hub.available_actions.push(TaskAction::Start);
+    }
+    if task.mode.is_manual()
+        && status.active()
+        && task.merged_at.is_none()
+        && matches!(
+            observed.state,
+            TaskInstanceState::Awake | TaskInstanceState::Asleep
+        )
+        && data.gate.as_ref().is_some_and(|gate| {
+            gate.get("actions")
+                .and_then(Value::as_array)
+                .is_some_and(|actions| {
+                    actions.iter().any(|action| {
+                        action
+                            .as_str()
+                            .is_some_and(|name| name != "implement" || task.owner.is_some())
+                    })
+                })
+        })
+    {
+        hub.available_actions.push(TaskAction::Step);
     }
     // Complete may confirm a publication on GitHub. The read never asks GitHub itself.
     if End::Complete.check(task).is_ok() && (task.merged_at.is_some() || data.card.pull.is_some()) {
@@ -533,6 +614,12 @@ pub(crate) async fn read(reader: Reader<'_>, id: i64) -> Result<Value, Refusal> 
             .map(str::to_owned);
         let revisions = crate::evidence::delivery::revisions(reader.host, &row, preview).await?;
         shown["delivery_revisions"] = json!(revisions);
+        shown["interventions"] = crate::interventions::view(row.id).await?;
+        // Only this authorized read shows the prompt a gate holds.
+        if shown["manual_gate_context"]["next_turn"].is_object() {
+            shown["manual_gate_context"]["next_turn"]["prompt"] =
+                json!(crate::workflow::gate::held_prompt(row.id).await?);
+        }
     }
     Ok(shown)
 }
@@ -550,6 +637,8 @@ pub(crate) struct ListArgs {
     pub filter: Filter,
     pub limit: usize,
     pub before: Option<i64>,
+    /// The end key and ID of the last task shown in Done or a finished span.
+    pub after: Option<(String, i64)>,
 }
 
 impl ListArgs {
@@ -599,15 +688,50 @@ impl ListArgs {
                     Some(n @ 1..=PAGE_MAX) => parsed.limit = n,
                     _ => e.add("limit", format!("must be between 1 and {PAGE_MAX}")),
                 },
-                "cursor" => match value.as_str().and_then(decode_cursor) {
-                    Some(id) => parsed.before = Some(id),
-                    None => e.add("cursor", "is not a cursor from meta.next_cursor"),
-                },
+                "finished_from" | "finished_before" if value.is_string() => {}
+                "finished_from" | "finished_before" => e.add(key.clone(), "must be a string"),
+                // It is read below, as what it holds depends on the order.
+                "cursor" => {}
                 _ => e.add(key.clone(), "is not a task:list filter"),
             }
         }
         if args.contains_key("status") && args.contains_key("lane") {
             e.add("lane", "cannot be combined with status");
+        }
+        let text = |name: &str| args.get(name).and_then(Value::as_str);
+        match finished_window(text("finished_from"), text("finished_before")) {
+            Ok(ended) => parsed.filter.ended = ended,
+            Err((name, message)) => e.add(name, message),
+        }
+        let status = parsed.filter.status.as_deref();
+        if parsed.filter.ended.is_some()
+            && !matches!(status, Some("completed" | "failed" | "cancelled"))
+        {
+            e.add(
+                "status",
+                "must be completed, failed or cancelled with finished_from",
+            );
+        }
+        if let Some(cursor) = args.get("cursor") {
+            let cursor = cursor.as_str().and_then(cursor_text);
+            let known = match &parsed.filter.ended {
+                None if parsed.filter.lane.as_deref() == Some("done") => {
+                    parsed.after = cursor.as_deref().and_then(done_position);
+                    parsed.after.is_some()
+                }
+                None => {
+                    parsed.before = cursor.and_then(|text| task_position(&text));
+                    parsed.before.is_some()
+                }
+                Some(ended) => {
+                    let place = cursor.and_then(|text| FinishedPlace::parse(&text, ended));
+                    parsed.after = place.and_then(|p| Some((p.at, task_position(&p.id)?)));
+                    parsed.after.is_some()
+                }
+            };
+            if !known {
+                e.add("cursor", "is not a cursor from meta.next_cursor");
+            }
         }
         e.finish()?;
         Ok(parsed)
@@ -622,16 +746,39 @@ pub(crate) fn whole(value: &Value) -> Option<i64> {
     }
 }
 
-/// Cursors are opaque to callers; inside they are the hex of the last id shown.
+fn done_position(text: &str) -> Option<(String, i64)> {
+    let (at, id) = text.strip_prefix("done|")?.split_once('|')?;
+    if !at.is_empty() {
+        let instant = chrono::NaiveDateTime::parse_from_str(at, DONE_TIME).ok()?;
+        if instant.format(DONE_TIME).to_string() != at {
+            return None;
+        }
+    }
+    Some((at.to_owned(), task_position(id)?))
+}
+
+/// The opaque cursor for lists ordered by ID alone.
 pub(crate) fn encode_cursor(id: i64) -> String {
+    encode_text(&id.to_string())
+}
+
+fn encode_text(position: &str) -> String {
     use std::fmt::Write as _;
-    id.to_string().bytes().fold(String::new(), |mut hex, b| {
+    position.bytes().fold(String::new(), |mut hex, b| {
         let _ = write!(hex, "{b:02x}");
         hex
     })
 }
 
 pub(crate) fn decode_cursor(cursor: &str) -> Option<i64> {
+    task_position(&cursor_text(cursor)?)
+}
+
+fn task_position(text: &str) -> Option<i64> {
+    text.parse().ok().filter(|id| *id >= 1)
+}
+
+fn cursor_text(cursor: &str) -> Option<String> {
     if cursor.is_empty() || !cursor.len().is_multiple_of(2) {
         return None;
     }
@@ -639,30 +786,54 @@ pub(crate) fn decode_cursor(cursor: &str) -> Option<i64> {
         .step_by(2)
         .map(|i| u8::from_str_radix(cursor.get(i..i + 2)?, 16).ok())
         .collect::<Option<Vec<u8>>>()?;
-    String::from_utf8(bytes)
-        .ok()?
-        .parse()
-        .ok()
-        .filter(|id| *id >= 1)
+    String::from_utf8(bytes).ok()
 }
 
-/// Top-level tasks, newest first, with the cursor and board totals.
+/// Top-level tasks with a cursor in the same order as the SQL page.
 pub(crate) async fn list(reader: Reader<'_>, args: &ListArgs) -> Result<Value, Refusal> {
-    let mut rows = store::list(&args.filter, args.before, args.limit + 1).await?;
-    let next = if rows.len() > args.limit {
-        rows.truncate(args.limit);
-        rows.last().map(|r| encode_cursor(r.id))
-    } else {
-        None
+    let (filter, limit) = (&args.filter, args.limit + 1);
+    let (mut rows, next) = match &filter.ended {
+        None if filter.lane.as_deref() == Some("done") => {
+            let found = store::list_done(filter, args.after.as_ref(), limit).await?;
+            let next = (found.len() > args.limit).then(|| {
+                let (key, row) = &found[args.limit - 1];
+                encode_text(&format!("done|{key}|{}", row.id))
+            });
+            (found.into_iter().map(|(_, row)| row).collect(), next)
+        }
+        None => {
+            let rows = store::list(filter, args.before, limit).await?;
+            let next = (rows.len() > args.limit).then(|| encode_cursor(rows[args.limit - 1].id));
+            (rows, next)
+        }
+        Some(ended) => {
+            let found = store::list_ended(filter, ended, args.after.as_ref(), limit).await?;
+            let next = (found.len() > args.limit).then(|| {
+                let (at, row) = &found[args.limit - 1];
+                encode_text(
+                    &FinishedPlace {
+                        at: at.clone(),
+                        id: row.id.to_string(),
+                    }
+                    .position(),
+                )
+            });
+            (found.into_iter().map(|(_, row)| row).collect(), next)
+        }
     };
-    let counts = store::lane_counts(&args.filter).await?;
+    rows.truncate(args.limit);
     let depth = if args.filter.summary {
         Depth::Summary
     } else {
         Depth::Full
     };
     let data = shown(Some(reader), &rows, depth, args.filter.lane.as_deref()).await?;
-    Ok(json!({"data": data, "meta": {"next_cursor": next, "lane_counts": counts}}))
+    let mut meta = json!({"next_cursor": next});
+    // The totals are the board's, over every task there is. A span reads only what ended in it.
+    if filter.ended.is_none() {
+        meta["lane_counts"] = json!(store::lane_counts(filter).await?);
+    }
+    Ok(json!({"data": data, "meta": meta}))
 }
 
 fn summary_view(r: &Row, data: &Summary, page: &Loaded) -> Result<Value, Refusal> {
@@ -683,11 +854,15 @@ fn summary_view(r: &Row, data: &Summary, page: &Loaded) -> Result<Value, Refusal
         "project": project_view(project.map(|p| &p.project), r.project_id),
         "instance_id": data.binding().and_then(|s| s.instance_id),
         "start_waiting": start_waiting(data),
+        "wake_waiting": wake_waiting(data),
         "start_requested_at": data.start.as_ref().and_then(|s| s.requested_at),
         "title": r.title,
         "link": task_link(r.id, &r.title),
         "status": r.status,
         "mode": r.mode,
+        "owner": r.owner,
+        "manual_gate": data.gate.as_ref().map(|gate| &gate["gate"]),
+        "manual_gate_context": data.gate,
         "issue": r.issue,
         "last_admission_refusal": r.admission_refusal,
         "merge_commit_sha": r.deploy.merge_commit_sha,
@@ -740,6 +915,7 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
             "brief",
             "status",
             "mode",
+            "owner",
             "issue",
             "runner",
             "objectives",
@@ -777,16 +953,17 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
         }
     };
     let mode = match map.get("mode") {
-        None | Some(Value::Null) => Some(TaskMode::Automated),
+        // The Project's `task_mode` decides once the task is made.
+        None | Some(Value::Null) => Some(None),
         Some(Value::String(s)) => match s.parse::<TaskMode>() {
-            Ok(mode) => Some(mode),
+            Ok(mode) => Some(Some(mode)),
             Err(m) => {
                 e.add("mode", m);
                 None
             }
         },
         Some(_) => {
-            e.add("mode", "must be automated or interactive");
+            e.add("mode", "must be manual or autopilot");
             None
         }
     };
@@ -808,6 +985,7 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
         e.add("objectives", "is required");
     }
     let blocked_by = dependencies::parse(&mut e, map.get("blocked_by"));
+    let owner = crate::owner::parse(&mut e, map).flatten();
     let draft = draft::parse(&mut e, map);
     e.finish()?;
     let (
@@ -847,6 +1025,10 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
         if let Some(runner) = &mut runner {
             runner::check_override(project_id, runner).await?;
         }
+        let mode = match mode {
+            Some(mode) => mode,
+            None => crate::maintenance::settings::task_mode(project_id).await?,
+        };
         let id = insert_task(NewTask {
             project_id,
             title,
@@ -857,6 +1039,7 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
             runner,
             objectives,
             blocked_by: blocked_by.unwrap_or_default(),
+            owner,
             approved_by: None,
         })
         .await?;
@@ -891,6 +1074,8 @@ pub(crate) struct NewTask {
     pub objectives: Vec<TaskObjective>,
     /// The top-level tasks this task waits for before it starts.
     pub blocked_by: Vec<i64>,
+    /// The Conn thread that steers it.
+    pub owner: Option<Owner>,
     /// The system reviewer whose approval of version 1 of the brief is recorded with the group.
     pub approved_by: Option<&'static str>,
 }
@@ -936,17 +1121,18 @@ fn ready(
         title: draft.title,
         brief: draft.brief,
         status: TaskStatus::Todo,
-        mode: TaskMode::Automated,
+        mode: TaskMode::Autopilot,
         issue: None,
         runner: None,
         objectives: vec![objective],
         blocked_by: Vec::new(),
+        owner: None,
         // The Hub authored this brief, so its own version is approved with it; a later edit invalidates that verdict.
         approved_by: Some(brief_review::CREATE_READY),
     })
 }
 
-/// The interactive Backlog task an annotation batch creates ([`crate::annotator_batch`]), in the caller's transaction
+/// The manual Backlog task an annotation batch creates ([`crate::annotator_batch`]), in the caller's transaction
 /// with its provenance and requested start.
 pub(crate) async fn create_annotator_task(
     project_id: i64,
@@ -960,11 +1146,12 @@ pub(crate) async fn create_annotator_task(
         title,
         brief,
         status: TaskStatus::Backlog,
-        mode: TaskMode::Interactive,
+        mode: TaskMode::Manual,
         issue: None,
         runner: None,
         objectives,
         blocked_by: Vec::new(),
+        owner: None,
         approved_by: None,
     })
     .await?;
@@ -1037,6 +1224,7 @@ async fn record_task(group: NewTask) -> Result<i64, Refusal> {
         runner,
         objectives,
         blocked_by,
+        owner,
         approved_by,
     } = group;
     if status == TaskStatus::Todo {
@@ -1058,6 +1246,7 @@ async fn record_task(group: NewTask) -> Result<i64, Refusal> {
             issue,
             runner: runner.as_ref(),
             mode: Some(mode),
+            owner: owner.as_ref(),
             ready_at: (status == TaskStatus::Todo).then_some(now),
         },
         now,
@@ -1091,9 +1280,27 @@ struct Changes {
     objectives: Option<Vec<TaskObjective>>,
     /// The new `blocked_by` list, replacing the old one; empty clears it.
     blocked_by: Option<Vec<i64>>,
+    /// The new owner; `Some(None)` unbinds the task.
+    #[expect(
+        clippy::option_option,
+        reason = "absent and null ask for different things"
+    )]
+    owner: Option<Option<Owner>>,
 }
 
 impl Changes {
+    /// Whether the update changes nothing but the owner.
+    fn only_owner(&self) -> bool {
+        self.owner.is_some()
+            && self.blocked_by.is_none()
+            && self.title.is_none()
+            && self.brief.is_none()
+            && self.status.is_none()
+            && self.mode.is_none()
+            && self.runner.is_none()
+            && self.objectives.is_none()
+    }
+
     /// Whether the update changes only `blocked_by`.
     fn only_blocked_by(&self) -> bool {
         self.blocked_by.is_some()
@@ -1123,6 +1330,7 @@ fn parse_changes(map: &Map<String, Value>) -> Result<Changes, Refusal> {
         "objectives",
         "runner",
         "blocked_by",
+        "owner",
     ];
     unknown(&mut e, map, known, "task:update");
     let title = map
@@ -1157,12 +1365,13 @@ fn parse_changes(map: &Map<String, Value>) -> Result<Changes, Refusal> {
             }
         },
         Some(_) => {
-            e.add("mode", "must be automated or interactive");
+            e.add("mode", "must be manual or autopilot");
             None
         }
     };
     let objectives = crate::objective::parse(&mut e, map.get("objectives"));
     let blocked_by = dependencies::parse(&mut e, map.get("blocked_by"));
+    let owner = crate::owner::parse(&mut e, map);
     e.finish()?;
     let runner = runner::field(map)?;
     Ok(Changes {
@@ -1173,19 +1382,46 @@ fn parse_changes(map: &Map<String, Value>) -> Result<Changes, Refusal> {
         runner,
         objectives,
         blocked_by,
+        owner,
     })
 }
 
 pub(crate) async fn update(id: i64, body: &Value) -> Result<Value, Refusal> {
     let map = object(body)?;
+    // A started task's text changes under its lock: a check or turn is sent for the text it was read with.
+    let started = status_of(&find(id).await?)?.active();
+    let lock = if started && (map.contains_key("brief") || map.contains_key("objectives")) {
+        let host = laravel::resolve::<dyn Host>()
+            .await
+            .map_err(crate::database_error)?;
+        Some(host.try_lock(crate::SLUG, &id.to_string())?)
+    } else {
+        None
+    };
     transaction(async {
         let row = find(id).await?;
         if row.parent_id.is_some() {
             return Err(crate::validation("Historical subtasks are read-only."));
         }
         let task = row.id;
-        let updated = update_task(row, parse_changes(map)?).await?;
-        publish(UPDATED, task).await?;
+        let changes = parse_changes(map)?;
+        // It started since the lock was looked for, so its first turn is under way.
+        if lock.is_none()
+            && row.mode.is_manual()
+            && status_of(&row)?.active()
+            && (changes.brief.is_some() || changes.objectives.is_some())
+        {
+            return Err(crate::workflow::gate::step_in_flight());
+        }
+        // Entering todo already checks blockers and schedules a start. For an existing todo,
+        // check the final edit here, including changes to the brief or status made with blocked_by.
+        let recheck = changes.blocked_by.is_some() && status_of(&row)? == TaskStatus::Todo;
+        let updated = Box::pin(update_task(row, changes)).await?;
+        if recheck {
+            dependencies::changed(task).await?;
+        } else {
+            publish(UPDATED, task).await?;
+        }
         if store::start_record(task)
             .await?
             .is_some_and(|b| b.requested)
@@ -1245,7 +1481,7 @@ async fn promote_requested(task: Row) -> Result<(), Refusal> {
         status: Some(TaskStatus::Todo.as_str().to_owned()),
         ..Changes::default()
     };
-    update_task(task, changes).await?;
+    Box::pin(update_task(task, changes)).await?;
     publish(UPDATED, id).await
 }
 
@@ -1264,10 +1500,56 @@ fn provisioning() -> Refusal {
     )
 }
 
-/// Applies `c` to a task and answers its id.
-async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
+/// Applies `c` to a task and answers its id. An edit of a started task needs the task lock.
+async fn update_task(mut task: Row, mut c: Changes) -> Result<i64, Refusal> {
     let current = status_of(&task)?;
     let now = Utc::now();
+    if let Some(owner) = &c.owner {
+        if current.ended() {
+            return Err(Refusal::conflict(
+                "tasks.owner_locked",
+                "A task's owner changes only until the task ends.",
+            ));
+        }
+        if task.owner != *owner && task.owner_unreachable() {
+            store::clear(task.id, now).await?;
+        }
+        // A pending owner RPC has not admitted a copy yet. Its fenced reply checks
+        // the winning owner's slot and parks the start if that owner is busy.
+        let claiming = current == TaskStatus::Todo
+            && task.mode.is_manual()
+            && task.owner.is_none()
+            && owner.is_some()
+            && store::sql("SELECT EXISTS (SELECT 1 FROM task_owner_spawns WHERE task_id = ?1)")?
+                .bind(task.id)
+                .scalar::<bool>()
+                .await
+                .map_err(crate::database_error)?
+                .unwrap_or(false);
+        task.owner.clone_from(owner);
+        if !claiming {
+            crate::owner::check_slot(&task).await?;
+        }
+        store::save(&task, now).await?;
+        crate::owner::changed(&task, now).await?;
+        if c.only_owner() {
+            // A change of the owner alone needs no draft and reaches a task at any step.
+            return Ok(task.id);
+        }
+        c.owner = None;
+    }
+    let before = task.clone();
+    let edits = current.active() && (c.brief.is_some() || c.objectives.is_some());
+    if edits {
+        if !task.mode.is_manual() {
+            return Err(not_in_backlog());
+        }
+        if c.objectives.is_some() {
+            crate::workflow::gate::check_objective_edit(&task).await?;
+        } else {
+            crate::workflow::gate::check_brief_edit(&task).await?;
+        }
+    }
     if c.blocked_by.is_some() && !matches!(current, TaskStatus::Backlog | TaskStatus::Todo) {
         return Err(Refusal::conflict(
             "tasks.blocked_by_locked",
@@ -1290,9 +1572,6 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
     if let Some(ids) = &c.blocked_by {
         dependencies::validate(Some(task.id), ids).await?;
         dependencies::set(task.id, ids, now).await?;
-        if current == TaskStatus::Todo {
-            dependencies::changed_after_commit(task.id).await?;
-        }
         if c.only_blocked_by() {
             if current == TaskStatus::Todo {
                 check_todo(&task).await?;
@@ -1302,7 +1581,8 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
     }
     if current != TaskStatus::Backlog
         && (c.mode.is_some_and(|m| m != task.mode)
-            || (current != TaskStatus::Todo && (c.title.is_some() || c.brief.is_some())))
+            || (current != TaskStatus::Todo
+                && (c.title.is_some() || (c.brief.is_some() && !edits))))
     {
         return Err(not_in_backlog());
     }
@@ -1310,7 +1590,7 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
         task.mode = mode;
     }
     if let Some(objectives) = c.objectives {
-        if !matches!(current, TaskStatus::Backlog | TaskStatus::Todo) {
+        if !edits && !matches!(current, TaskStatus::Backlog | TaskStatus::Todo) {
             return Err(not_in_backlog());
         }
         task.objectives = Some(objectives);
@@ -1354,10 +1634,13 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
             next.as_str().clone_into(&mut task.status);
         }
     }
-    if status_of(&task)? == TaskStatus::Todo {
+    if edits || status_of(&task)? == TaskStatus::Todo {
         check_todo(&task).await?;
     }
     store::save(&task, now).await?;
+    if edits {
+        crate::workflow::gate::edited(&before, &task).await?;
+    }
     // A material change makes a new brief version, which no earlier verdict covers, before the task can queue.
     brief_review::record(task.id, now).await?;
     if current == TaskStatus::Backlog && status_of(&task)? == TaskStatus::Todo {
@@ -1384,7 +1667,9 @@ pub(crate) async fn destroy(id: i64) -> Result<Value, Refusal> {
         }
         let gone = view(&task).await?;
         dependencies::task_deleting(id).await?;
+        crate::deliveries::deleting(&task).await?;
         store::delete(id).await?;
+        crate::deliveries::deleted(&task).await?;
         host.task_ended(id, TaskEnd::Deleted).await?;
         publish(DELETED, id).await?;
         Ok(gone)

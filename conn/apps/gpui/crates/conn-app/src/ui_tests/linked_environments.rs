@@ -1957,14 +1957,14 @@ mod task_agent_empty_cache {
     }
 }
 
-pub(crate) fn pull_request_addon(root: &std::path::Path) -> crate::panels::addons::PanelAddon {
+pub(crate) fn mission_control_addon(root: &std::path::Path) -> crate::panels::addons::PanelAddon {
     std::fs::create_dir_all(root.join("dist")).expect("dist dir");
     std::fs::write(root.join("dist/index.html"), "<!doctype html>").expect("entry");
     crate::panels::addons::PanelAddon {
         manifest: crate::panels::addons::PanelAddonManifest {
-            id: crate::panels::addons::PULL_REQUEST_ADDON_ID.to_owned(),
-            name: "Pull requests".to_owned(),
-            icon: Some("pull-request".to_owned()),
+            id: crate::panels::addons::MISSION_CONTROL_ADDON_ID.to_owned(),
+            name: "Mission Control".to_owned(),
+            icon: Some("orbit".to_owned()),
             needs_project: false,
             entry: Some("dist/index.html".to_owned()),
             url: None,
@@ -1979,104 +1979,12 @@ pub(crate) fn pull_request_addon(root: &std::path::Path) -> crate::panels::addon
             webmcp: true,
             tools: Vec::new(),
         },
-        root_dir: Some(std::fs::canonicalize(root).expect("canonical pr root")),
+        root_dir: Some(std::fs::canonicalize(root).expect("canonical root")),
         entry_rel_path: Some("dist/index.html".to_owned()),
         synced: false,
         bundled: true,
         placeholder: None,
     }
-}
-
-/// The Tasks panel's `openPullRequest` for a task's PR: the bridge decodes the panel's exact
-/// payload, the Pull requests tab opens on that host, repository and number, its queued command
-/// is consumed once the panel mounts, and nothing falls back to the system browser.
-#[gpui_kit::test]
-fn pull_request_tab_routing_from_the_tasks_panel_payload(cx: &mut TestAppContext) {
-    use conn_panel_browser::web_host_bridge::{HostPanelAction, validate_host_action};
-
-    let (window, app) = mount_app(cx);
-    let pr_dir = tempfile::TempDir::new().expect("tempdir for pr addon");
-    let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.set_shell(kitchen_sink_shell(), cx);
-            app.set_panel_addons_for_test(vec![pull_request_addon(pr_dir.path())], cx);
-            app.select_thread("thread-selected", cx);
-        });
-    });
-    let _ = crate::panels::external_opens::take();
-
-    // `App.tsx` `openPullRequest` for https://github.com/hardimpactdev/orbit/pull/536.
-    let body = json!({
-        "action": "openPullRequest",
-        "projectId": null,
-        "host": "github.com",
-        "repository": "hardimpactdev/orbit",
-        "number": 536,
-        "url": "https://github.com/hardimpactdev/orbit/pull/536",
-    });
-    let action: HostPanelAction = serde_json::from_value(body).expect("the bridge decodes it");
-    let capabilities = ["api.send".to_owned()].into_iter().collect();
-    validate_host_action(&capabilities, &action).expect("the bridge accepts it");
-    cx.update(|cx| {
-        right_panel.update(cx, |panel, cx| {
-            assert!(
-                !panel.addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID),
-                "the Pull requests panel starts cold"
-            );
-            panel.dispatch_host_action_for_test(&action, cx);
-            // Cold: the exact pull request waits for the panel.
-            let (tool, args) = panel
-                .pending_pr_command_args_for_test()
-                .expect("a cold Pull requests tab queues the command");
-            assert_eq!(tool, "open_pull_request");
-            assert_eq!(args["host"], "github.com");
-            assert_eq!(args["repository"], "hardimpactdev/orbit");
-            assert_eq!(args["number"], 536);
-            assert_eq!(
-                args["url"],
-                "https://github.com/hardimpactdev/orbit/pull/536"
-            );
-            assert_eq!(panel.tab(), conn_state::RightPanelTab::PullRequests);
-        });
-    });
-    assert!(
-        crate::panels::external_opens::take().is_empty(),
-        "a pull request never falls back to the system browser"
-    );
-
-    // The app shows the tab, which mounts the panel and consumes the queued command.
-    crate::ui_tests::render_twice(cx, window);
-    cx.read(|cx| {
-        let app = app.read(cx);
-        assert_eq!(
-            app.layout().right_panel_tab,
-            conn_state::RightPanelTab::PullRequests
-        );
-        let panel = right_panel.read(cx);
-        assert!(panel.addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID));
-        assert_eq!(
-            panel.pending_pr_command_args_for_test(),
-            None,
-            "consumed on mount"
-        );
-        assert_eq!(panel.tab(), conn_state::RightPanelTab::PullRequests);
-    });
-    assert!(crate::panels::external_opens::take().is_empty());
-
-    // A malformed target is refused at the bridge, before any tab or browser.
-    let bad: HostPanelAction = serde_json::from_value(json!({
-        "action": "openPullRequest",
-        "host": "github.com",
-        "repository": "hardimpactdev/orbit",
-        "number": 0,
-        "url": "https://github.com/hardimpactdev/orbit/pull/0",
-    }))
-    .expect("decodes");
-    assert_eq!(
-        validate_host_action(&capabilities, &bad),
-        Err((400, "Invalid pull request target"))
-    );
 }
 
 /// The Hub files threads per environment: the same thread id on two environments resolves by
@@ -2874,6 +2782,145 @@ mod task_agent_hub_first {
             assert_eq!(app.waking_instance_for_test(), None);
         });
         hub.assert_passive();
+    }
+
+    /// An agent's conversation in the panel is laid out for the panel's width: its minimap stays
+    /// beside the messages' text, which takes the presses on it, and a tick still jumps.
+    #[gpui_kit::test]
+    fn task_agent_minimap_leaves_the_messages_their_presses(cx: &mut TestAppContext) {
+        use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+        const ENV: &str = "env-1559-minimap";
+        const TASK: i64 = 155_901;
+        let (window, app) = mount(cx, ENV, Some(PowerState::Running));
+        let hub = ScriptedHub::live_in(TASK, ENV, THREAD, "working");
+        let _hub = Installed::new(TASK, &hub);
+        open_from_panel(cx, window, &app, ENV, TASK);
+        let chat = cx
+            .read(|cx| app.read(cx).task_agent_chat_for_test())
+            .unwrap_or_else(|| panic!("the agent page is open"));
+
+        // Three turns whose answers fill the page, so text stands beside the ticks.
+        let mut thread = conn_state::ThreadState::new(THREAD);
+        thread.synchronized = true;
+        for turn in 1..=3 {
+            thread.entries.push(conn_state::TimelineEntry::User {
+                id: format!("u-{turn}"),
+                text: format!("Prompt {turn}"),
+                created_by_agent: false,
+                sender: None,
+                created_at: None,
+                attachments: Vec::new(),
+                is_steer: false,
+                review_comments: Vec::new(),
+                run_id: Some(format!("run-{turn}")),
+            });
+            thread.entries.push(conn_state::TimelineEntry::Assistant {
+                id: format!("a-{turn}"),
+                markdown: "Words that fill the whole page beside the ticks. ".repeat(150),
+                streaming: false,
+                created_at: None,
+                run_id: Some(format!("run-{turn}")),
+                status: conn_state::ItemStatus::Completed,
+            });
+        }
+        let settle = |cx: &mut TestAppContext| {
+            for _ in 0..3 {
+                crate::ui_tests::render_twice(cx, window);
+                cx.run_until_parked();
+            }
+        };
+        for (panel_px, whole) in [
+            (900.0, true),
+            (600.0, false),
+            (420.0, false),
+            (700.0, false),
+            (900.0, true),
+        ] {
+            cx.update(|cx| {
+                app.update(cx, |app, cx| {
+                    app.set_right_panel_width_for_test(panel_px, cx)
+                });
+                chat.update(cx, |chat, cx| {
+                    chat.set_thread(
+                        Some(&thread),
+                        None,
+                        |_| crate::chat::SenderView::default(),
+                        cx,
+                    );
+                });
+            });
+            // Off the tick pressed last, whose preview lies over the text.
+            cx.update_window(window, |_, window, cx| {
+                window.pointer_move(
+                    gpui_kit::point(gpui_kit::px(5.0), gpui_kit::px(5.0)),
+                    None,
+                    cx,
+                );
+            })
+            .unwrap_or_else(|e| panic!("window: {e}"));
+            settle(cx);
+            cx.update(|cx| chat.update(cx, |chat, cx| chat.scroll_timeline_by_for_test(-9.0, cx)));
+            settle(cx);
+            let (rail, tick, text) = cx
+                .update_window(window, |_, window, _| {
+                    let page = window.within("tasks-agent-conversation");
+                    let rail = page.find("chat-toc-rail").bounds();
+                    let tick = page.find("chat-toc-tick-1").bounds();
+                    let text = (1..=3)
+                        .filter_map(|turn| page.try_find(format!("assistant-body-a-{turn}")))
+                        .map(|text| text.bounds())
+                        .find(|text| text.top() < tick.top() && text.bottom() > tick.bottom());
+                    (rail, tick, text)
+                })
+                .unwrap_or_else(|e| panic!("window: {e}"));
+            let text = text.unwrap_or_else(|| panic!("text beside the ticks at {panel_px}"));
+            assert!(
+                rail.right() <= text.left(),
+                "at {panel_px}: {rail:?} beside {text:?}"
+            );
+            assert_eq!(f32::from(rail.size.width) > 20.0, whole, "at {panel_px}");
+
+            let anchored =
+                |cx: &mut TestAppContext| cx.read(|cx| chat.read(cx).anchored_prompt_for_test());
+            let before = (
+                anchored(cx),
+                cx.read(|cx| chat.read(cx).timeline_scroll_for_test()),
+            );
+            let from = gpui_kit::point(text.left() + gpui_kit::px(1.0), tick.center().y);
+            let to = from + gpui_kit::point(gpui_kit::px(90.0), gpui_kit::px(0.0));
+            let selected = cx
+                .update_window(window, |_, window, cx| {
+                    window.drag(from, to, cx);
+                    window.render_frame(cx);
+                    gpui_kit::base::TextSelection::selected_text(window, cx)
+                })
+                .unwrap_or_else(|e| panic!("window: {e}"));
+            settle(cx);
+            assert!(
+                !selected.is_empty(),
+                "at {panel_px}: the text is selected from {from:?} in {text:?}, rail {rail:?}, tick {tick:?}"
+            );
+            assert_eq!(
+                (
+                    anchored(cx),
+                    cx.read(|cx| chat.read(cx).timeline_scroll_for_test())
+                ),
+                before,
+                "at {panel_px}: the reading place stays"
+            );
+            cx.update_window(window, |_, window, cx| {
+                window.pointer_move(tick.center(), None, cx);
+                window.pointer_down(tick.center(), gpui_kit::MouseButton::Left, cx);
+                window.pointer_up(tick.center(), gpui_kit::MouseButton::Left, cx);
+            })
+            .unwrap_or_else(|e| panic!("window: {e}"));
+            settle(cx);
+            assert_eq!(
+                anchored(cx).as_deref(),
+                Some("u-1"),
+                "at {panel_px}: a tick jumps"
+            );
+        }
     }
 
     /// A refusal of the machine ends a live read-only conversation: Work replaces the agent's

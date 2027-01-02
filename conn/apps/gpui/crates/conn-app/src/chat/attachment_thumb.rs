@@ -17,6 +17,7 @@ use gpui_kit::{
     SvgRenderer, TestSupportExt as _, Window, canvas, div, img, point, px,
 };
 
+use super::card_face::{CARD_BODY_RADIUS_PX, CARD_INSET_PX};
 use super::icons;
 use super::thumb_cache::{TargetPx, grid_tile_px, thumbnail_for};
 use crate::a11y::ConnA11yExt as _;
@@ -150,9 +151,9 @@ pub(super) fn load_viewer_image(
     Some((Arc::new(image), size, cost))
 }
 
-/// The widest a sent bubble gets: 80% of the capped chat column. Thumbnails decode for this
+/// The widest a sent bubble gets: 80% of the messages' text at its widest. Thumbnails decode for this
 /// width, so resizing the window never decodes again.
-const BUBBLE_MAX_PX: f32 = super::CHAT_CONTENT_MAX_WIDTH_PX * 0.8;
+const BUBBLE_MAX_PX: f32 = (super::THREAD_COLUMN_PX - 2.0 * super::COMPOSER_TEXT_PX) * 0.8;
 
 /// The pixel size to decode a gallery tile at, in a gallery of `columns` at `scale`.
 pub(super) fn gallery_tile_target(columns: usize, scale: f32) -> TargetPx {
@@ -165,8 +166,9 @@ pub(super) fn gallery_tile_target(columns: usize, scale: f32) -> TargetPx {
     TargetPx::from_logical(width, height, scale)
 }
 
-/// Gap between gallery tiles and the inset of the gallery inside a sent image bubble.
-pub(super) const GALLERY_INSET_PX: f32 = 3.0;
+/// Gap between gallery tiles and the inset of the gallery inside a sent image bubble. The gallery's
+/// outside corners are a card body's: concentric with the bubble's.
+pub(super) const GALLERY_INSET_PX: f32 = CARD_INSET_PX;
 /// Corner radius where two tiles meet or a tile meets an open cell.
 const GALLERY_TILE_RADIUS_PX: f32 = 3.0;
 /// Width over height of every gallery tile.
@@ -176,11 +178,6 @@ const GALLERY_MAX_COLUMNS: usize = 4;
 /// Columns of a sent image gallery: one per image, at most four.
 pub(super) fn gallery_columns(image_count: usize) -> usize {
     image_count.clamp(1, GALLERY_MAX_COLUMNS)
-}
-
-/// The outside corner of the gallery: the bubble radius less the inset around the gallery.
-fn gallery_outer_radius_px() -> f32 {
-    super::BUBBLE_RADIUS_PX - GALLERY_INSET_PX
 }
 
 /// Corner radii of one gallery tile, in px.
@@ -197,7 +194,7 @@ pub(super) struct TileRadii {
 /// the small tile radius. A ragged last row leaves its right end open, so the tile above that
 /// gap keeps the small radius at its bottom right.
 pub(super) fn tile_radii(index: usize, count: usize, columns: usize) -> TileRadii {
-    let outer = gallery_outer_radius_px();
+    let outer = CARD_BODY_RADIUS_PX;
     let row = index / columns;
     let column = index % columns;
     let last_row = count.div_ceil(columns).saturating_sub(1);
@@ -224,7 +221,7 @@ const FILE_ROW_JOIN_RADIUS_PX: f32 = 4.0;
 /// Corner radii of file row `index` of `count`. The first row takes the outer radius on top, the
 /// last row on the bottom; every corner where two rows meet takes the small join radius.
 pub(super) fn file_row_radii(index: usize, count: usize) -> TileRadii {
-    let outer = gallery_outer_radius_px();
+    let outer = CARD_BODY_RADIUS_PX;
     let top = if index == 0 {
         outer
     } else {
@@ -680,7 +677,7 @@ mod tests {
 
     #[test]
     fn only_gallery_corners_take_the_outer_radius() {
-        let (outer, inner) = (11.0, 3.0);
+        let (outer, inner) = (7.0, 3.0);
         let radii = |top_left, top_right, bottom_right, bottom_left| TileRadii {
             top_left,
             top_right,
@@ -712,7 +709,7 @@ mod tests {
         let kinds = [true, false, true, true];
         let columns = gallery_columns(kinds.iter().filter(|kind| **kind).count());
         assert_eq!(columns, 3);
-        let (outer, inner) = (11.0, 3.0);
+        let (outer, inner) = (7.0, 3.0);
         let radii = |top_left, top_right, bottom_right, bottom_left| TileRadii {
             top_left,
             top_right,
@@ -738,7 +735,7 @@ mod tests {
 
     #[test]
     fn file_rows_join_with_small_corners_and_close_with_the_outer_one() {
-        let outer = super::super::BUBBLE_RADIUS_PX - GALLERY_INSET_PX;
+        let outer = 7.0;
         let corners = |r: TileRadii| (r.top_left, r.top_right, r.bottom_right, r.bottom_left);
         assert_eq!(
             corners(file_row_radii(0, 1)),

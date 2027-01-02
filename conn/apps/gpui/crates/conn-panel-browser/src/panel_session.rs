@@ -281,6 +281,17 @@ impl PanelSessions {
         Self::with(cx, |hub| hub.recovered_observers.push(Box::new(observer)));
     }
 
+    /// The Conn before this one has exited: what it recorded last is the truth. This process read
+    /// the ledger when it started, and a pre-warmed one did that long ago. Call it before a panel
+    /// asks for its session.
+    pub fn reload_ledger(cx: &mut App) {
+        Self::with(cx, |hub| {
+            if let Some(path) = &hub.ledger_path {
+                hub.ledger = SessionLedger::load(path);
+            }
+        });
+    }
+
     /// Whether this process detached from the service for the next Conn.
     pub fn detaching(cx: &mut App) -> bool {
         Self::with(cx, |hub| hub.transport.detaching())
@@ -305,6 +316,38 @@ impl PanelSessions {
     /// The session the ledger records for `owner`, if any.
     pub fn recorded(owner: &str, cx: &mut App) -> Option<BridgeSessionId> {
         Self::with(cx, |hub| hub.ledger.sessions.get(owner).copied())
+    }
+
+    /// Records whether the page of `session_id` holds typed text, for the Conn that takes it over.
+    pub(crate) fn note_typed(session_id: BridgeSessionId, typed: bool, cx: &mut App) {
+        Self::with(cx, |hub| {
+            let changed = if typed {
+                hub.ledger.typed.insert(session_id)
+            } else {
+                hub.ledger.typed.remove(&session_id)
+            };
+            if changed {
+                hub.save_ledger();
+            }
+        });
+    }
+
+    /// Whether text was typed into the page of `session_id`, by this Conn or an earlier one.
+    pub(crate) fn typed(session_id: BridgeSessionId, cx: &mut App) -> bool {
+        Self::with(cx, |hub| hub.ledger.typed.contains(&session_id))
+    }
+
+    /// Whether the page recorded for `owner` holds typed text, taken over yet or not.
+    pub fn holds_text(owner: &str, cx: &mut App) -> bool {
+        Self::any_holds_text(|key| key == owner, cx)
+    }
+
+    /// As [`Self::holds_text`], for every owner key that `is_owner` names.
+    pub fn any_holds_text(is_owner: impl Fn(&str) -> bool, cx: &mut App) -> bool {
+        Self::with(cx, |hub| {
+            let mut sessions = hub.ledger.sessions.iter();
+            sessions.any(|(owner, session)| hub.ledger.typed.contains(session) && is_owner(owner))
+        })
     }
 
     /// Sends `command` on `connection` when it is still the live connection; drops it otherwise
@@ -601,7 +644,7 @@ impl PanelSessions {
             hub.hosts.remove(&session_id);
             let before = hub.ledger.sessions.len();
             hub.ledger.sessions.retain(|_, id| *id != session_id);
-            if hub.ledger.sessions.len() != before {
+            if hub.ledger.typed.remove(&session_id) || hub.ledger.sessions.len() != before {
                 hub.save_ledger();
             }
         });
@@ -609,7 +652,8 @@ impl PanelSessions {
 
     fn forget_owner(owner: &str, cx: &mut App) {
         Self::with(cx, |hub| {
-            if hub.ledger.sessions.remove(owner).is_some() {
+            if let Some(session) = hub.ledger.sessions.remove(owner) {
+                hub.ledger.typed.remove(&session);
                 hub.save_ledger();
             }
             hub.unclaimed.remove(owner);
@@ -625,7 +669,11 @@ impl PanelSessions {
         }
         if self.ledger.service != current || current.is_none() {
             self.ledger.sessions.clear();
+            self.ledger.typed.clear();
             self.unclaimed.clear();
+        } else if let Some(path) = &self.ledger_path {
+            // The Conn before this one had the service until now, and wrote what was typed last.
+            self.ledger.typed = SessionLedger::load(path).typed;
         }
         self.ledger.service = current;
         self.save_ledger();

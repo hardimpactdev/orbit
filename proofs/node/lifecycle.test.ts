@@ -27,13 +27,15 @@ test(
         return result.structuredContent ?? JSON.parse(result.content[0].text);
       }
 
-      function reads() {
+      async function reads() {
+        // The Agent goes to the message bus by itself and leaves NATS once nothing of its is left there.
+        await until("node-a to leave NATS", 90, () => node("node-a").transport === "bus" && ok("GET", "/nodes/node-a/doctor").data.broker.reason === "not_reported");
         quiet(() => {
           const { data, meta } = ok("GET", "/nodes");
           expect(data.map((n: any) => n.name).sort()).toEqual(["gateway", "node-a", "node-b"]);
           expect(meta).toHaveProperty("next_cursor");
           for (const row of data)
-            for (const key of ["id", "name", "host", "roles", "online", "health", "last_seen", "version", "created_at", "nats_key", "seal_key", "hub_public_key", "capabilities", "platform", "kernel", "reboot_required"])
+            for (const key of ["id", "name", "host", "roles", "online", "transport", "health", "last_seen", "version", "created_at", "nats_key", "seal_key", "hub_public_key", "capabilities", "platform", "kernel", "reboot_required"])
               expect(row).toHaveProperty(key);
           expect(ok("GET", "/nodes").data.map((n: any) => n.name)).toEqual(data.map((n: any) => n.name));
 
@@ -48,6 +50,7 @@ test(
             host: w.ips["node-a"],
             wireguard_ip: w.ips["node-a"],
             online: true,
+            transport: "bus",
             possibly_outdated: false,
             platform: "linux",
             roles: [],
@@ -67,7 +70,9 @@ test(
           expect(doctor.time).toHaveProperty("synchronized");
           for (const probe of [doctor.wireguard, doctor.broker, doctor.dns_resolution.private, doctor.dns_resolution.public, doctor.private_route])
             expect(["ok", "failing", "unknown"]).toContain(probe.status);
-          expect(doctor.broker.status).toBe("ok");
+          // Its Agent left NATS, so it says nothing about a broker and holds no connection to one.
+          expect(doctor.broker).toMatchObject({ status: "unknown", reason: "not_reported" });
+          expect(script(w, "node-a", "ss -Htnp state established '( dport = :4222 )' | grep -c orbit-agent || true")).toBe("0");
           facts.push({ health: doctor.health, broker: doctor.broker, time: doctor.time });
 
           // MCP answers from the same record.
@@ -87,7 +92,7 @@ test(
         const grant = "/nodes/node-a/access/node-b";
         // A Node knows itself before anyone grants it anything. A machine that is no
         // Node is nobody.
-        quiet(() => expect(ok("GET", "/nodes/whoami", undefined, peer).data).toMatchObject({ node: "node-b", ip: w.ips["node-b"], platform: "linux", agent: true, online: true }));
+        quiet(() => expect(ok("GET", "/nodes/whoami", undefined, peer).data).toMatchObject({ node: "node-b", ip: w.ips["node-b"], platform: "linux", agent: true, online: true, hub_url: expect.stringMatching(/^http:\/\/[\d.]+:8080$/) }));
         const required = (method: string, path: string, body?: object) =>
           [403, "node_access.required", method, path, body, peer] as [number, string, string, string, object | undefined, typeof peer];
         const fresh = { name: "unauthorized", host: w.ips.denied, wireguard_ip: w.ips.denied, ssh_host_fingerprint: "SHA256:" + "A".repeat(43) };
@@ -453,11 +458,22 @@ ip -br link show type wireguard`,
               { ...other, name: "bad name!" },
               { ...other, ssh_host_fingerprint: "not-a-fingerprint" },
               { ...other, login_user: "root" },
+              { ...other, settings: { remote_control_terminal: true } },
               { ...other, instance_proxy: "https://proxy.example/path" },
               { ...other, wireguard_ip: "192.0.2.1" },
             ].map((bad) => [422, "validation.failed", "POST", "/nodes", bad] as [number, string, string, string, object]),
           ],
           () => ok("GET", "/nodes").data.map((n: any) => n.name),
+        );
+
+        // Its Remote Control Terminal, with a stand-in for Rex, goes with the Agent. What Rex kept stays.
+        script(
+          w,
+          "node-b",
+          `
+printf '[Service]\\nStateDirectory=orbit-rex/orbit\\nStateDirectoryMode=0700\\nExecStart=/bin/sleep infinity\\n' > /etc/systemd/system/orbit-rex.service
+systemctl daemon-reload
+systemctl start orbit-rex.service`,
         );
 
         const op = await run("DELETE", path, { force: true }, { kind: "node.remove", node: "node-b", seconds: 120 });
@@ -471,12 +487,13 @@ ip -br link show type wireguard`,
             w,
             "node-b",
             `
-for path in /etc/systemd/system/orbit-agent.service /etc/systemd/system/orbit-agent-firewall.service /etc/orbit/agent.env /etc/orbit/nats.nkey /var/lib/orbit/agent; do
+for path in /etc/systemd/system/orbit-agent.service /etc/systemd/system/orbit-agent-firewall.service /etc/systemd/system/orbit-rex.service /etc/orbit/agent.env /etc/orbit/nats.nkey /var/lib/orbit/agent; do
   test ! -e "$path" || echo "$path"
 done
-systemctl is-active orbit-agent orbit-caddy orbit-proxy | sort -u || true`,
+systemctl is-active orbit-agent orbit-caddy orbit-proxy orbit-rex | sort -u || true`,
           ) === "inactive",
         );
+        expect(script(w, "node-b", "stat -c '%a' /var/lib/orbit-rex/orbit; rm -r /var/lib/orbit-rex")).toBe("700");
 
         const joined = await run("POST", "/nodes", body, { kind: "node.add", node: "node-b", seconds: 180 });
         expect(joined.result.bootstrap.agent_version).toBeString();

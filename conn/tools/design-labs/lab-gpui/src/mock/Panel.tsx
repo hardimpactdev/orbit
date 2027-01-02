@@ -1,20 +1,22 @@
 import {
   lazy,
   Suspense,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
   type ReactNode,
 } from "react";
 import { Icon, Tool } from "./Icon";
+import { AddPanel, afterClose, panelIcons, PanelTabs } from "./PanelTabs";
 import { LabActiveContext, useLabChoice, writeChoice } from "./labState";
 import { EmptyState } from "./EmptyState";
-import { panels, type Panel } from "./fixtures";
+import { canGroup, panels, type GroupPanel, type Panel } from "./fixtures";
+import type { GroupWindow } from "./PanelGroup";
 import { ZedFileIcon } from "./ZedIcon";
-import "./PanelTabs.css";
 import { prProjectMark } from "./pullRequestBadge";
 import { PanelBar, PanelBarDivider, PanelBarFilter, PanelBarGroup, PanelBarSearch } from "./PanelBar";
-import { Menu } from "./Menu";
+import { ContextMenu, Menu, type MenuEntry } from "./Menu";
 import { ConnectionStatus } from "./MissionControlConnection";
 import { ordinal } from "./pullRequestFixture";
 import { StateBadge, StateIcon, type StateName } from "./StateIcon";
@@ -57,7 +59,7 @@ const DiffPanel = lazy(async () => ({
 const TerminalPanel = lazy(async () => ({
   default: (await import("./TerminalPanel")).TerminalPanel,
 }));
-const workspacePanels = {
+export const workspacePanels = {
   Browser: BrowserPanel,
   Terminal: TerminalPanel,
   Diff: DiffPanel,
@@ -66,20 +68,6 @@ const workspacePanels = {
   MCP: McpPanel,
   API: ApiPanel,
 } as const;
-
-const panelIcons: Record<Panel, string> = {
-  Tasks: "checklist",
-  Browser: "globe",
-  Terminal: "terminal-window",
-  Files: "files",
-  Diff: "file-diff",
-  "Pull requests": "pull-request",
-  Devices: "phone",
-  Database: "database",
-  MCP: "mcp",
-  API: "webhook",
-  "Mission Control": "orbit",
-};
 
 type Surface = Panel | `file:${string}`;
 const isFile = (tab: Surface): tab is `file:${string}` => tab.startsWith("file:");
@@ -102,6 +90,8 @@ export function SidePanel({
   onMissionControl,
   seam,
   onPanel,
+  windows,
+  onWindow,
   onClose,
 }: {
   panel: Panel;
@@ -122,6 +112,10 @@ export function SidePanel({
   onMissionControl: (route: MissionControlRoute) => void;
   seam: import("react").ReactNode;
   onPanel: (panel: Panel) => void;
+  /** The windows with a panel group that are open, the last used one first. */
+  windows: readonly GroupWindow[];
+  /** Opens a new panel in one of them, or in a new window. The tab stays as it is. */
+  onWindow: (panel: GroupPanel, window?: number) => void;
   onClose: () => void;
 }) {
   // A file opens as its own tab (`PanelSurface::File`) next to the Files tree tab.
@@ -130,7 +124,7 @@ export function SidePanel({
   const [openTabs, setOpenTabs] = useState<Surface[]>(() => (activeFile ? ["Files", active] : [panel]));
   const missing = [panel, active].filter((tab, i, all) => all.indexOf(tab) === i && !openTabs.includes(tab));
   if (missing.length) setOpenTabs([...openTabs, ...missing]);
-  const [menu, setMenu] = useState(false);
+  const [tabMenu, setTabMenu] = useState<{ tab: Surface; x: number; y: number } | null>(null);
   function select(tab: Surface) {
     if (tab === active) return;
     if (isFile(tab)) onFile({ path: tab.slice(5), start: 0, end: 0 });
@@ -140,63 +134,51 @@ export function SidePanel({
     const remaining = openTabs.filter((t) => t !== tab);
     setOpenTabs(remaining);
     if (tab !== active) return;
-    const next = remaining.at(-1);
+    const next = afterClose(remaining, openTabs.indexOf(tab));
     if (next) select(next);
     else onClose();
   }
+  /** Where a panel can go besides this thread: a new window, or one that is open, which goes by the panel it shows. */
+  const elsewhere = (tab: GroupPanel) => [
+    { label: "Open in new window", icon: "picture-in-picture", run: () => onWindow(tab) },
+    ...windows.map(({ id, name, more }) => ({
+      label: `Open in ${name} window`,
+      icon: "layout",
+      ...(more && { hint: `+${more}` }),
+      run: () => onWindow(tab, id),
+    })),
+  ];
   return (
     <aside className="panel" aria-label="Right panel">
       {seam}
       <header>
-        <div className="panel-tabs" role="tablist" aria-label="Right panel tabs">
-          {openTabs.map((tab) => {
+        <PanelTabs
+          label="Right panel tabs"
+          tabs={openTabs.map((tab) => {
             const path = isFile(tab) ? tab.slice(5) : undefined;
             // An Orbit document goes by its project and number, with the panel's own icon.
             const document = path?.startsWith(ORBIT_DOCUMENT) ? path.slice(ORBIT_DOCUMENT.length) : undefined;
             const file = document ? undefined : path;
-            const label = document ?? file?.split("/").at(-1) ?? tab;
-            return (
-              <div
-                key={tab}
-                role="tab"
-                tabIndex={0}
-                className="panel-tab"
-                aria-selected={tab === active}
-                data-active={tab === active || undefined}
-                onMouseDown={(event) => {
-                  if (event.button === 0) select(tab);
-                  else if (event.button === 1) {
-                    event.preventDefault();
-                    close(tab);
-                  }
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") select(tab);
-                }}
-              >
-                <button
-                  type="button"
-                  className="panel-tab-close"
-                  aria-label={"Close " + label}
-                  onMouseDown={(event) => {
-                    if (event.button !== 0) return;
-                    event.stopPropagation();
-                    close(tab);
-                  }}
-                >
-                  <span className="panel-tab-glyph">
-                    {file ? <ZedFileIcon path={file} /> : <Icon name={panelIcons[document ? "Files" : (tab as Panel)]} />}
-                  </span>
-                  <span className="panel-tab-x">
-                    <Icon name="close" />
-                  </span>
-                </button>
-                <span className="panel-tab-label">{label}</span>
-              </div>
-            );
+            return {
+              id: tab,
+              label: document ?? file?.split("/").at(-1) ?? tab,
+              icon: file ? <ZedFileIcon path={file} /> : <Icon name={panelIcons[document ? "Files" : (tab as Panel)]} />,
+            };
           })}
-        </div>
-        <Tool icon="add" label="Add panel" aria-expanded={menu} onClick={() => setMenu(!menu)} />
+          active={active}
+          onSelect={select}
+          onClose={close}
+          onMove={(tab, index) => setOpenTabs((all) => all.filter((other) => other !== tab).toSpliced(index, 0, tab))}
+          onMenu={(tab, at) => setTabMenu({ tab, ...at })}
+        />
+        <AddPanel
+          panels={panels}
+          onAdd={(p) => {
+            if (p !== panel || activeFile) onPanel(p);
+          }}
+          // Only the window used last: this menu has a row for every panel already.
+          actions={(p) => (canGroup(p) ? elsewhere(p).slice(0, 2).toReversed() : [])}
+        />
         <div className="spacer" />
         <Tool
           icon={maximized ? "minimize" : "maximize"}
@@ -204,21 +186,17 @@ export function SidePanel({
           onClick={onMaximize}
         />
         <Tool icon="sidebar-right" label="Close panel" onClick={onClose} />
-        {menu && (
-          <div className="menu">
-            {panels.map((p) => (
-              <button
-                key={p}
-                onClick={() => {
-                  if (p !== panel || activeFile) onPanel(p);
-                  setMenu(false);
-                }}
-              >
-                <Icon name={panelIcons[p]} />
-                {p}
-              </button>
-            ))}
-          </div>
+        {tabMenu && (
+          <ContextMenu
+            label="Tab actions"
+            at={tabMenu}
+            onClose={() => setTabMenu(null)}
+            entries={[
+              // At most two of the open windows, so that the menu stays short.
+              ...(canGroup(tabMenu.tab) ? ([...elsewhere(tabMenu.tab).slice(0, 3), "separator"] satisfies MenuEntry[]) : []),
+              { label: "Close tab", icon: "close", run: () => close(tabMenu.tab) },
+            ]}
+          />
         )}
       </header>
       <div className="panel-body">
@@ -476,7 +454,7 @@ function readBoard(): BoardPreferences {
     return defaultBoard;
   }
 }
-function TaskBoard({
+export function TaskBoard({
   onTask,
   onPr,
 }: {
@@ -488,6 +466,7 @@ function TaskBoard({
   const data = useLabChoice("Tasks", "data", "Board", taskStates);
   const instance = useInstanceState();
   const boardRef = useRef<HTMLDivElement>(null);
+  const board = useId();
   function update(next: BoardPreferences) {
     setPreferences(next);
     try {
@@ -635,7 +614,7 @@ function TaskBoard({
                           <button
                             type="button"
                             className="board-card-open"
-                            aria-describedby={`board-card-meta-${t.id}`}
+                            aria-describedby={`${board}-${t.id}`}
                           >
                             <small>
                               <span className="mark-wrap">
@@ -669,7 +648,7 @@ function TaskBoard({
                             </small>
                             <span className="board-card-title">{t.title}</span>
                           </button>
-                          <CardMeta task={t} id={`board-card-meta-${t.id}`} onPr={onPr} />
+                          <CardMeta task={t} id={`${board}-${t.id}`} onPr={onPr} />
                         </div>
                       );
                     })}

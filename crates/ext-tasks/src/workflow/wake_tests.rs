@@ -49,6 +49,8 @@ pub(super) type HistoryAnswer = Arc<
         + Sync,
 >;
 
+pub(super) type RunStates = Arc<dyn Fn(&str) -> ThreadActivity + Send + Sync>;
+
 /// How core's create of a Linux copy ends.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum CreateEnd {
@@ -129,6 +131,12 @@ impl Placed {
     }
 }
 
+/// What an Instance answers about its dependencies, and what the answer waits for.
+type Workspace = (
+    HostResult<orbit_proto::dependencies::Inventory>,
+    Option<tokio::sync::watch::Receiver<()>>,
+);
+
 /// One `Host::instance_check` invocation recorded by [`Fake`].
 #[derive(Debug, Clone)]
 pub(super) struct CheckCall {
@@ -153,13 +161,21 @@ pub(super) struct ReviewScopes {
 #[derive(Default)]
 pub(crate) struct Fake {
     pub(crate) hub_access_checks: std::sync::atomic::AtomicUsize,
-    pub(super) power: Mutex<&'static str>,
+    /// What the default Instance of each Project has committed. Without that its node never answers.
+    pub(crate) sources:
+        Mutex<std::collections::BTreeMap<i64, Option<orbit_proto::dependencies::Inventory>>>,
+    /// The Projects whose default Instance was asked for that, in order.
+    pub(crate) scans: Mutex<Vec<i64>>,
+    pub(crate) power: Mutex<&'static str>,
     /// An `instance.sleep` still runs: the power reads awake until it ends, and nothing reaches the task instance.
     sleeping: Mutex<bool>,
     /// While set, a wake waits for it, as one the node is still carrying out.
     pub(super) gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// The error the next wake fails with; `None` wakes the task instance.
     wake_error: Mutex<Option<String>>,
+    /// The task instances whose Mac refuses to start another VM, and the task instance of each wake, in order.
+    pub(crate) vm_full: Mutex<Vec<i64>>,
+    pub(crate) wake_instances: Mutex<Vec<i64>>,
     /// The agent home files each wake carried, in order.
     pub(super) wake_files: Mutex<Vec<Vec<AgentHomeFile>>>,
     /// The code a freeze-only sleep refuses with; `None` puts the task instance to sleep.
@@ -174,11 +190,19 @@ pub(crate) struct Fake {
     /// While set, a usage reading waits for it, as one a slow Conn Server answers; and how many readings started.
     metrics_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(super) metrics_reads: std::sync::atomic::AtomicUsize,
+    /// The base commit each usage reading and each live status probe named, in order.
+    metrics_bases: Mutex<Vec<Option<String>>>,
+    /// The kind and data of each live event, in order.
+    live_events: Mutex<Vec<(&'static str, Value)>>,
     /// How the task instance's Conn answers each `task.history` page while set; otherwise it refuses. Each call, in
     /// order, and how long a page takes to answer.
     pub(super) history: Mutex<Option<HistoryAnswer>>,
     pub(super) history_calls: Mutex<Vec<orbit_proto::rpc::TaskHistory>>,
     pub(super) history_delay: Mutex<Option<Duration>>,
+    /// What Conn says about a thread when it is asked for the state of one run, while set.
+    pub(super) run_states: Mutex<Option<RunStates>>,
+    /// Accepted runs are named as Conn names them, `run:<thread>:<n>`.
+    pub(super) conn_runs: std::sync::atomic::AtomicBool,
     /// What a usage reading answers, while set; otherwise Conn has no metrics.
     metrics_reply: Mutex<Option<orbit_proto::rpc::TaskMetricsReply>>,
     /// Lock keys another request holds now: `try_lock` refuses them, as the Hub does.
@@ -192,12 +216,16 @@ pub(crate) struct Fake {
     pub(super) home_files: Mutex<Vec<Vec<orbit_proto::instance::AgentHomeFile>>>,
     /// How the Conn Server refuses the next agent turns, while set.
     pub(super) turn_refusal: Mutex<Option<Refusal>>,
+    /// While set, the next `task_turn` notifies `turn_entered` and waits until notified.
+    pub(super) turn_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pub(super) turn_entered: Arc<tokio::sync::Notify>,
     /// How the task Instance refuses to fetch a conflict round's base, while set.
     pub(super) merge_refusal: Mutex<Option<Refusal>>,
     /// The target of each agent turn sent, in order.
     pub(super) targets: Mutex<Vec<orbit_proto::rpc::TaskTurnTarget>>,
     /// The `(commit, base, round, repair)` scopes of each restricted review RPC sent, in order.
     pub(super) review_scopes: Mutex<Vec<ReviewScopes>>,
+    pub(super) review_evidence: Mutex<Vec<Option<rpc::DeliveryEvidence>>>,
     /// The `wake:{task}` locks, held as the Hub holds them: by the wake's Operation until it ends.
     wake_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// One-shot rendezvous for a test holding a task lock when a check finishes immediately.
@@ -206,7 +234,7 @@ pub(crate) struct Fake {
     /// The expected remote ref for each push.
     push_heads: Mutex<Vec<Option<Commit>>>,
     /// The text of the task's pull request on GitHub.
-    pull_text: Mutex<String>,
+    pub(super) pull_text: Mutex<String>,
     /// What the Git proof of a pull request update answers, while set, and each update it was asked for, in order.
     pub(super) base_update: Mutex<Option<BaseUpdateVerdict>>,
     pub(super) base_updates: Mutex<Vec<BaseUpdate>>,
@@ -223,7 +251,7 @@ pub(crate) struct Fake {
     /// While set, core keeps the start's copy across clones, lookups and destroys.
     pub(super) placed: Mutex<Option<Placed>>,
     /// How core refuses the next restricted clones, while set; otherwise the Project has no default Instance.
-    pub(super) clone_refusal: Mutex<Option<Refusal>>,
+    pub(crate) clone_refusal: Mutex<Option<Refusal>>,
     /// The restricted clones core was asked for.
     clones: std::sync::atomic::AtomicUsize,
     /// While set, a restricted clone succeeds at once with Instance [`INSTANCE`], as core's does once its node made the
@@ -231,16 +259,18 @@ pub(crate) struct Fake {
     pub(crate) clone_succeeds: std::sync::atomic::AtomicBool,
     /// While set, the next restricted clone notifies `clone_entered` and answers only once it is notified, as a slow
     /// core does: a test holds a start attempt mid-clone with it.
-    pub(super) clone_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
-    pub(super) clone_entered: Arc<tokio::sync::Notify>,
+    pub(crate) clone_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pub(crate) clone_entered: Arc<tokio::sync::Notify>,
     /// While set, a transaction that leaves a task publication recorded rolls back, as a failed commit would.
     rollback_publication: Mutex<bool>,
     /// Optional `task_slots` reported for the fake Linux node (`None` = uncapped).
-    node_task_slots: Mutex<Option<u16>>,
+    pub(crate) node_task_slots: Mutex<Option<u16>>,
     /// The `task_slots` the fake Linux node's other task instances take.
-    used_task_slots: Mutex<usize>,
+    pub(crate) used_task_slots: Mutex<usize>,
     /// Whether the task instance's Project has a nested fleet, so its wake needs two `task_slots`.
     nested_fleet: Mutex<bool>,
+    /// The `task_slots` the wake of a given task instance needs, before `nested_fleet` says it for all.
+    needed_task_slots: Mutex<HashMap<i64, usize>>,
     /// Simulated live status returned by `Host::task_turn_status` (defaults to `TaskTurnStatus::Unknown`).
     turn_status: Mutex<Option<TaskTurnStatus>>,
     /// While set, `Host::task_turn_status` waits for it (to test unlocked Conn RPC discipline).
@@ -298,8 +328,31 @@ pub(crate) struct Fake {
     pub(super) untracked: Mutex<std::collections::HashSet<String>>,
     /// How many `hub_release_rolled_out` lookups reached the host.
     pub(super) rollout_reads: std::sync::atomic::AtomicUsize,
+    /// The task events sent to an owner's Conn Server, in order, and how it answers each: an event with no answer left
+    /// is delivered.
+    pub(crate) mac_capacity: Mutex<Option<u8>>,
+    pub(crate) owner_entered: tokio::sync::Notify,
+    pub(crate) owner_calls: Mutex<Vec<rpc::TaskOwnerThread>>,
+    pub(crate) owner_replies: Mutex<std::collections::VecDeque<rpc::TaskOwnerThreadReply>>,
+    pub(crate) owner_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pub(crate) filings: Mutex<Vec<(String, String, i64)>>,
+    pub(crate) placement_error: Mutex<Option<Refusal>>,
+    pub(crate) deliveries: Mutex<Vec<orbit_proto::conn::TaskDelivery>>,
+    pub(crate) delivery_replies: Mutex<std::collections::VecDeque<rpc::TaskDeliverReply>>,
+    /// While set, the answer to the next event waits for it, as one still on its way.
+    pub(crate) delivery_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// What `recent_settled_deployments` answers.
     pub(super) settled_deployments: Mutex<Vec<orbit_extension::DeploymentSettled>>,
+    /// What `deployed_instances` answers.
+    pub(crate) deployed_instances: Mutex<Vec<orbit_extension::InstanceDeployed>>,
+    /// What each Instance that is asked for its dependencies has. The answer comes once the sender of its channel is gone.
+    pub(crate) workspaces: Mutex<HashMap<i64, Workspace>>,
+    /// The Instances whose dependencies were asked for.
+    pub(crate) workspace_scans: Mutex<Vec<i64>>,
+    /// What `production_releases` answers.
+    pub(super) production: Mutex<orbit_extension::ProductionReleases>,
+    /// Each merge that was counted: its Project and how long it took.
+    pub(super) delivered: Mutex<Vec<(i64, Duration)>>,
 }
 
 /// Conn Server's unsaved-work answer with `rows`, in `state`, every checkout read.
@@ -376,6 +429,14 @@ struct Run {
 }
 
 impl Fake {
+    pub(crate) async fn recover_active_copy(&self) {
+        let copy = self.instance(INSTANCE).await.unwrap();
+        *self.placed.lock().unwrap() = Some(Placed {
+            copy,
+            ..Placed::default()
+        });
+    }
+
     fn power(&self) -> String {
         (*self.power.lock().unwrap()).to_owned()
     }
@@ -725,7 +786,7 @@ impl Host for Fake {
         &self,
         project: i64,
     ) -> BoxFuture<'_, HostResult<GitHubContentsAccess>> {
-        unreachable!("github_contents_access")
+        Box::pin(async { Err(Refusal::conflict("source.protected", "It is private.")) })
     }
 
     fn github_runner_registration<'a>(
@@ -799,6 +860,31 @@ impl Host for Fake {
         Box::pin(async move { Ok(settled) })
     }
 
+    fn deployed_instance(
+        &self,
+        id: i64,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::InstanceDeployed>>> {
+        let deployed = self.deployed_instances.lock().unwrap();
+        let of = deployed.iter().filter(|event| event.instance_id == id);
+        let last = of.max_by_key(|event| event.deployment_id).cloned();
+        Box::pin(async move { Ok(last) })
+    }
+
+    fn deployed_instances(
+        &self,
+    ) -> BoxFuture<'_, HostResult<Vec<orbit_extension::InstanceDeployed>>> {
+        let deployed = self.deployed_instances.lock().unwrap().clone();
+        Box::pin(async move { Ok(deployed) })
+    }
+
+    fn production_releases(
+        &self,
+        _project: i64,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ProductionReleases>> {
+        let releases = self.production.lock().unwrap().clone();
+        Box::pin(async move { Ok(releases) })
+    }
+
     fn github_runner_remove<'a>(
         &'a self,
         repository: &'a str,
@@ -863,9 +949,18 @@ impl Host for Fake {
 
     fn instance_named<'a>(
         &'a self,
-        _project: i64,
+        project: i64,
         _name: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<InstanceFacts>>> {
+        if self.sources.lock().unwrap().contains_key(&project) {
+            return Box::pin(async move {
+                let facts = self.instance(project).await?;
+                Ok(facts.map(|facts| InstanceFacts {
+                    project_id: project,
+                    ..facts
+                }))
+            });
+        }
         let placed = self.placed.lock().unwrap();
         let copy = placed.as_ref().and_then(|placed| placed.copy.clone());
         Box::pin(async move { Ok(copy) })
@@ -893,7 +988,38 @@ impl Host for Fake {
         &'a self,
         instance: &'a InstanceFacts,
     ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
-        unreachable!("instance_dependencies")
+        self.workspace_scans.lock().unwrap().push(instance.id);
+        let (answer, held) = self.workspaces.lock().unwrap()[&instance.id].clone();
+        Box::pin(async move {
+            if let Some(mut held) = held {
+                while held.changed().await.is_ok() {}
+            }
+            answer
+        })
+    }
+
+    fn committed_dependencies<'a>(
+        &'a self,
+        instance: &'a InstanceFacts,
+        branch: &'a str,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
+        self.scans.lock().unwrap().push(instance.project_id);
+        let committed = self
+            .sources
+            .lock()
+            .unwrap()
+            .get(&instance.project_id)
+            .cloned();
+        Box::pin(async move {
+            match committed {
+                Some(Some(inventory)) => Ok(inventory),
+                Some(None) => std::future::pending().await,
+                None => Err(Refusal::conflict(
+                    "dependencies.checkout_unusable",
+                    "No checkout.",
+                )),
+            }
+        })
     }
 
     /// No relay environment is current: `task:list` rows read Hub state without one.
@@ -918,6 +1044,7 @@ impl Host for Fake {
                     base,
                     round,
                     repair,
+                    evidence,
                     ..
                 } => {
                     self.review_scopes.lock().unwrap().push(ReviewScopes {
@@ -926,12 +1053,18 @@ impl Host for Fake {
                         round,
                         repair,
                     });
+                    self.review_evidence.lock().unwrap().push(evidence);
                     *target
                 }
                 target => target,
             };
             self.targets.lock().unwrap().push(target.clone());
             let turn = self.called("task_turn");
+            let gate = self.turn_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                self.turn_entered.notify_one();
+                gate.notified().await;
+            }
             if let Some(refusal) = self.turn_refusal.lock().unwrap().clone() {
                 return Err(refusal);
             }
@@ -950,11 +1083,83 @@ impl Host for Fake {
                     }
                 }
             };
+            let run_id = if self.conn_runs.load(std::sync::atomic::Ordering::SeqCst) {
+                format!("run:{thread_id}:{turn}")
+            } else {
+                format!("run-{turn}")
+            };
             Ok(AcceptedTaskTurn {
                 environment_id: "env".into(),
                 thread_id,
-                run_id: format!("run-{turn}"),
+                run_id,
             })
+        })
+    }
+
+    fn task_owner_thread(
+        &self,
+        call: rpc::TaskOwnerThread,
+    ) -> BoxFuture<'_, HostResult<rpc::TaskOwnerThreadReply>> {
+        let thread_id = format!("orbit-task-owner:{}", call.request_id);
+        self.owner_calls.lock().unwrap().push(call);
+        self.owner_entered.notify_one();
+        let gate = self.owner_gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            Ok(self.owner_replies.lock().unwrap().pop_front().unwrap_or(
+                rpc::TaskOwnerThreadReply::Created {
+                    thread_id,
+                    created: true,
+                },
+            ))
+        })
+    }
+
+    fn host_conn_environment_exists<'a>(
+        &'a self,
+        environment_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(async move { Ok(matches!(environment_id, "host-a" | "host-b")) })
+    }
+
+    fn file_owner_thread<'a>(
+        &'a self,
+        environment_id: &'a str,
+        thread_id: &'a str,
+        project_id: i64,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            self.filings.lock().unwrap().push((
+                environment_id.into(),
+                thread_id.into(),
+                project_id,
+            ));
+            Ok(())
+        })
+    }
+
+    fn task_deliver(
+        &self,
+        event: orbit_proto::conn::TaskDelivery,
+    ) -> BoxFuture<'_, HostResult<rpc::TaskDeliverReply>> {
+        let posted = event.wake;
+        let attached = event.task.active_agent.is_some();
+        self.deliveries.lock().unwrap().push(event);
+        let reply = self.delivery_replies.lock().unwrap().pop_front();
+        let reply = reply.unwrap_or(rpc::TaskDeliverReply::Delivered {
+            posted,
+            synced: true,
+            attached,
+        });
+        let gate = self.delivery_gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            Ok(reply)
         })
     }
 
@@ -1004,6 +1209,20 @@ impl Host for Fake {
         })
     }
 
+    fn sync_task_head(
+        &self,
+        _id: i64,
+        delivered: Commit,
+        published: Commit,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            self.awake("tasks.instance_unavailable")?;
+            assert_ne!(delivered, published);
+            self.called("sync_task_head");
+            Ok(())
+        })
+    }
+
     fn prepare_task_merge(
         &self,
         _instance: i64,
@@ -1023,16 +1242,19 @@ impl Host for Fake {
     fn task_metrics<'a>(
         &'a self,
         _environment_id: &'a str,
-        _call: orbit_proto::rpc::TaskMetrics,
+        call: orbit_proto::rpc::TaskMetrics,
     ) -> BoxFuture<'a, HostResult<orbit_proto::rpc::TaskMetricsReply>> {
         Box::pin(async move {
             self.metrics_reads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.metrics_bases.lock().unwrap().push(call.base_commit);
+            // Conn answers what it knew when it was asked, however long the answer takes.
+            let reply = self.metrics_reply.lock().unwrap().clone();
             let gate = self.metrics_gate.lock().unwrap().clone();
             if let Some(gate) = gate {
                 gate.notified().await;
             }
-            if let Some(reply) = self.metrics_reply.lock().unwrap().clone() {
+            if let Some(reply) = reply {
                 return Ok(reply);
             }
             Err(Refusal::conflict(
@@ -1117,9 +1339,22 @@ impl Host for Fake {
         _instance_id: i64,
         _environment_id: &'a str,
         _thread_id: &'a str,
-        _run_id: &'a str,
+        run_id: &'a str,
+        base_commit: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<TaskTurnStatus>> {
         Box::pin(async move {
+            let about_run = self.run_states.lock().unwrap().clone();
+            if let Some(about_run) = about_run {
+                return Ok(TaskTurnStatus::Active {
+                    usage: None,
+                    line_diff: None,
+                    activity: Some(Box::new(about_run(run_id))),
+                });
+            }
+            self.metrics_bases
+                .lock()
+                .unwrap()
+                .push(base_commit.map(str::to_owned));
             self.turn_status_reads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let gate = self.turn_status_gate.lock().unwrap().clone();
@@ -1136,20 +1371,32 @@ impl Host for Fake {
         })
     }
 
-    fn wake_task_slots(&self, _instance: i64) -> BoxFuture<'_, HostResult<TaskSlots>> {
-        let slots = TaskSlots {
-            used: *self.used_task_slots.lock().unwrap(),
-            needed: if *self.nested_fleet.lock().unwrap() {
-                2
-            } else {
-                1
-            },
-        };
-        Box::pin(async move { Ok(slots) })
+    fn wake_task_slots(&self, instance: i64) -> BoxFuture<'_, HostResult<TaskSlots>> {
+        Box::pin(async move {
+            // As core does: the slots other wakes claimed are taken, those of this one are not.
+            let claimed = wake::claimed_on("dev").await;
+            let needed = |id: i64| {
+                let own = self.needed_task_slots.lock().unwrap().get(&id).copied();
+                own.unwrap_or(1 + usize::from(*self.nested_fleet.lock().unwrap()))
+            };
+            let others = claimed.into_iter().filter(|id| *id != instance);
+            Ok(TaskSlots {
+                used: *self.used_task_slots.lock().unwrap() + others.map(needed).sum::<usize>(),
+                needed: needed(instance),
+            })
+        })
     }
 
     fn mac_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<NodeFacts>>> {
-        Box::pin(async { Ok(Vec::new()) })
+        let capacity = *self.mac_capacity.lock().unwrap();
+        Box::pin(async move {
+            let Some(capacity) = capacity else {
+                return Ok(Vec::new());
+            };
+            let mut mac = self.node("mini").await?.unwrap();
+            mac.max_concurrent_vms = capacity;
+            Ok(vec![mac])
+        })
     }
 
     fn linux_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<LinuxTaskNode>>> {
@@ -1234,7 +1481,9 @@ impl Host for Fake {
             if let Some(refusal) = self.publish_refusal.lock().unwrap().clone() {
                 return Err(refusal);
             }
-            *self.pull_text.lock().unwrap() = review.body;
+            if review.pull_request.is_none() || !review.preserve_body {
+                *self.pull_text.lock().unwrap() = review.body;
+            }
             Ok(PublishedPullRequest {
                 pull_request: TaskPullRequest {
                     number: 7,
@@ -1248,10 +1497,18 @@ impl Host for Fake {
 
     fn restricted_instance<'a>(
         &'a self,
-        project: i64,
-        name: &'a str,
+        _project: i64,
+        _name: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<i64>>> {
-        unreachable!("restricted_instance")
+        let id = self
+            .placed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|placed| placed.copy.as_ref())
+            .filter(|copy| copy.restricted)
+            .map(|copy| copy.id);
+        Box::pin(async move { Ok(id) })
     }
 
     fn check_linux_task_placement<'a>(
@@ -1260,6 +1517,9 @@ impl Host for Fake {
         name: &'a str,
         excluded: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<()>> {
+        if let Some(error) = self.placement_error.lock().unwrap().clone() {
+            return Box::pin(async move { Err(error) });
+        }
         let mut full = self.full_once.lock().unwrap();
         if let Some(at) = full.iter().position(|full| full == name) {
             full.remove(at);
@@ -1363,10 +1623,17 @@ impl Host for Fake {
         })
     }
 
-    fn instance_wake(&self, _id: i64, files: Vec<AgentHomeFile>) -> BoxFuture<'_, HostResult<()>> {
+    fn instance_wake(&self, id: i64, files: Vec<AgentHomeFile>) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
             self.called("instance_wake");
             self.wake_files.lock().unwrap().push(files);
+            self.wake_instances.lock().unwrap().push(id);
+            if self.vm_full.lock().unwrap().contains(&id) {
+                return Err(Refusal::conflict(
+                    orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED,
+                    "The Mac runs two VMs.",
+                ));
+            }
             let gate = self.gate.lock().unwrap().clone();
             if let Some(gate) = gate {
                 gate.notified().await;
@@ -1380,17 +1647,31 @@ impl Host for Fake {
             if std::mem::take(&mut *self.sleeping.lock().unwrap()) {
                 *self.power.lock().unwrap() = "asleep";
             }
+            // As core does: a copy that fell asleep since its wake was admitted without slots stays asleep.
+            if self.power() == "asleep"
+                && self.node_task_slots.lock().unwrap().is_some()
+                && !wake::claimed_on("dev").await.contains(&id)
+            {
+                self.called("instance_wake_refused");
+                let code = orbit_extension::INSTANCE_TASK_CAPACITY_REACHED;
+                return Err(Refusal::new(429, code, "It holds no task slots."));
+            }
             let error = self.wake_error.lock().unwrap().clone();
             mac_power("instance.wake", error.is_none().then_some("awake")).await?;
             if let Some(error) = error {
                 return Err(Refusal::new(503, "instance.wake_failed", error));
             }
+            tasks_store::sql("UPDATE instances SET power = 'awake' WHERE id = ?1")?
+                .bind(id)
+                .statement()
+                .await
+                .map_err(crate::database_error)?;
             *self.power.lock().unwrap() = "awake";
             Ok(())
         })
     }
 
-    fn instance_sleep_frozen(&self, _id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
+    fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
         Box::pin(async move {
             self.called("instance_sleep_frozen");
             if self.power() != "awake" {
@@ -1412,6 +1693,11 @@ impl Host for Fake {
                 }
                 mac_power("instance.sleep", refusal.is_none().then_some("asleep")).await?;
                 if refusal.is_none() {
+                    tasks_store::sql("UPDATE instances SET power = 'asleep' WHERE id = ?1")?
+                        .bind(id)
+                        .statement()
+                        .await
+                        .map_err(crate::database_error)?;
                     *fake.power.lock().unwrap() = "asleep";
                 }
                 *fake.sleeping.lock().unwrap() = false;
@@ -1463,6 +1749,14 @@ impl Host for Fake {
         unreachable!("process_reconcile_docker")
     }
 
+    fn process_reconcile_starts<'a>(
+        &'a self,
+        id: i64,
+        process: &'a DockerProcess,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        unreachable!("process_reconcile_starts")
+    }
+
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>> {
         unreachable!("process_destroy")
     }
@@ -1481,7 +1775,7 @@ impl Host for Fake {
     fn open_node_exposures(
         &self,
         exposures: Vec<orbit_extension::NodeExposure>,
-    ) -> BoxFuture<'_, HostResult<()>> {
+    ) -> BoxFuture<'_, HostResult<orbit_extension::OpenPorts>> {
         unreachable!("open_node_exposures")
     }
 
@@ -1508,6 +1802,18 @@ impl Host for Fake {
         unreachable!("metrics_exporter_remove")
     }
 
+    fn metrics_cadvisor_converge<'a>(
+        &'a self,
+        node: &'a str,
+        input: orbit_extension::CadvisorConverge,
+    ) -> BoxFuture<'a, HostResult<Result<(), Refusal>>> {
+        unreachable!("metrics_cadvisor_converge")
+    }
+
+    fn metrics_cadvisor_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        unreachable!("metrics_cadvisor_remove")
+    }
+
     fn metrics_caddy_configure<'a>(
         &'a self,
         node: &'a str,
@@ -1521,6 +1827,93 @@ impl Host for Fake {
         node: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<CaddyMetricsTargets>>> {
         unreachable!("metrics_caddy_targets")
+    }
+
+    fn dashboard_access<'a>(
+        &'a self,
+        caller: &'a orbit_extension::Caller,
+        scope: orbit_extension::dashboard::Scope,
+    ) -> BoxFuture<'a, HostResult<Option<orbit_extension::dashboard::Access>>> {
+        unreachable!("dashboard_access")
+    }
+
+    fn metrics_dashboard<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_extension::dashboard::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::dashboard::Reply>> {
+        unreachable!("metrics_dashboard")
+    }
+
+    fn metrics_routes<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_extension::dashboard::routes::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::dashboard::routes::Reply>> {
+        unreachable!("metrics_routes")
+    }
+
+    fn metrics_runs<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_extension::dashboard::runs::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::dashboard::runs::Reply>> {
+        unreachable!("metrics_runs")
+    }
+
+    fn metrics_databases<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_extension::dashboard::databases::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::dashboard::databases::Reply>> {
+        unreachable!("metrics_databases")
+    }
+
+    fn metrics_processes<'a>(
+        &'a self,
+        _node_id: &'a str,
+        _query: &'a orbit_extension::dashboard::processes::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::dashboard::processes::Reply>> {
+        unreachable!("metrics_processes")
+    }
+
+    fn metrics_task_facts<'a>(
+        &'a self,
+        node_id: &'a str,
+        call: &'a orbit_extension::task_insights::FactsCall,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::task_insights::Cursor>> {
+        unreachable!("metrics_task_facts")
+    }
+
+    fn metrics_task_report<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_extension::task_insights::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::task_insights::Reply>> {
+        unreachable!("metrics_task_report")
+    }
+
+    fn metrics_task_rolling<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_extension::task_insights::RollingQuery,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::task_insights::RollingReply>> {
+        unreachable!("metrics_task_rolling")
+    }
+
+    fn metrics_advisories<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_proto::advisories::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::advisories::Reply>> {
+        unreachable!("metrics_advisories")
+    }
+
+    fn metrics_advisories_refresh<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<Vec<orbit_proto::advisories::Feed>>> {
+        unreachable!("metrics_advisories_refresh")
     }
 
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>> {
@@ -1654,8 +2047,21 @@ impl Host for Fake {
                 error_code: None,
                 input: input.clone(),
             };
+            let op_id = facts.id;
             // As the Hub does, `admit` writes in one transaction that rolls back whole when it refuses.
-            if let Err(refusal) = crate::tasks::transaction(admit(facts.id)).await {
+            if let Err(refusal) = crate::tasks::transaction(async {
+                tasks_store::sql(
+                    "INSERT INTO operations (id, kind, status) VALUES (?1, ?2, 'running')",
+                )?
+                .bind(op_id.to_string())
+                .bind(kind)
+                .statement()
+                .await
+                .map_err(crate::database_error)?;
+                admit(op_id).await
+            })
+            .await
+            {
                 facts.status = OperationStatus::Failed;
                 facts.error = Some(refusal.message.clone());
                 facts.error_code = Some(refusal.code.to_owned());
@@ -1669,6 +2075,20 @@ impl Host for Fake {
             // The Operation holds its lock until its job ends.
             let job = Box::pin(async move {
                 let result = job.await.map(drop);
+                let status = if result.is_ok() {
+                    "succeeded"
+                } else {
+                    "failed"
+                };
+                let _ = tasks_store::sql(
+                    "UPDATE operations SET status = ?2, finished_at = ?3 WHERE id = ?1",
+                )
+                .unwrap()
+                .bind(op_id.to_string())
+                .bind(status)
+                .bind(tasks_store::ts(Utc::now()))
+                .statement()
+                .await;
                 drop(lock);
                 result
             });
@@ -1769,7 +2189,10 @@ impl Host for Fake {
         unreachable!("enabled_dependents")
     }
 
-    fn publish_live(&self, _event: PendingEvent) -> BoxFuture<'_, HostResult<()>> {
+    fn publish_live(&self, event: PendingEvent) -> BoxFuture<'_, HostResult<()>> {
+        let (kind, _, _, data) = event.into_parts();
+        let data = serde_json::from_slice(&data).unwrap();
+        self.live_events.lock().unwrap().push((kind, data));
         Box::pin(async { Ok(()) })
     }
 
@@ -1809,6 +2232,59 @@ impl Host for Fake {
         // The Fake keeps no Project schedules: it records the call.
         self.task_ends.lock().unwrap().push((task, end));
         Box::pin(async { Ok(()) })
+    }
+
+    fn count_ended_task<'a>(
+        &'a self,
+        ended: &'a orbit_extension::counters::EndedTask,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        // The counters are the Hub's, and its own tests prove them.
+        Box::pin(async { Ok(()) })
+    }
+
+    fn count_delivered_merge(
+        &self,
+        project: i64,
+        delay: Duration,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        self.delivered.lock().unwrap().push((project, delay));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn count_task_merge(
+        &self,
+        project: i64,
+        cycle_ms: Option<u64>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn count_task_review(
+        &self,
+        project: i64,
+        verdict: orbit_extension::counters::ReviewVerdict,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn expect_task_models<'a>(
+        &'a self,
+        models: &'a [orbit_extension::counters::ModelLabel],
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn event_counters(
+        &self,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::counters::EventCounters>> {
+        unreachable!("event_counters")
+    }
+
+    fn bus_metrics(
+        &self,
+        _inspect_timeout: Duration,
+    ) -> BoxFuture<'_, orbit_extension::BusMetrics> {
+        unreachable!("bus_metrics")
     }
 }
 
@@ -1961,9 +2437,17 @@ impl TaskMergeQueue for MergeQueue {
     }
 }
 
-/// The test database with one [`Fake`] bound as the Hub's Host, so live events and the steps both reach it, and a
-/// [`MergeQueue`] that starts no round until a test gives it one.
+/// The test database with one [`Fake`] bound as the Hub's Host, so live events and the steps both reach it, a
+/// [`MergeQueue`] that starts no round until a test gives it one, and the queue workers that admit wakes and starts.
 pub(crate) fn app() -> Application {
+    crate::tests::app_with(|services| {
+        register(services);
+        services.instance(crate::queue::Queues::default());
+    })
+}
+
+/// [`app`] without the queue workers, for tests that do what the workers do step by step.
+pub(crate) fn undrained_app() -> Application {
     crate::tests::app_with(register)
 }
 
@@ -1973,6 +2457,7 @@ pub(crate) fn register(services: &mut laravel::container::Registrar) {
         services.instance(orbit_ext_ai_router::SnapshotFixture::default());
         services.instance(crate::wake::WakeState::default());
         services.instance(crate::park::ParkState::default());
+        services.instance(crate::deliveries::Dispatcher::default());
         // Each test app has its own start workers: tests that run at once and share task IDs never skip a resume.
         services.instance(crate::lifecycle::Starts::default());
         services.singleton(|_| async { Ok(Fake::default()) });
@@ -2081,6 +2566,22 @@ fn commit(text: &str) -> Commit {
     Commit::parse(text).unwrap()
 }
 
+/// Sets `auto_merge` (`"on"` or `"off"`) on `project` in `task_project_settings`.
+pub(super) async fn set_auto_merge(project: i64, value: &str) {
+    tasks_store::sql(
+        "INSERT INTO task_project_settings (project_id, auto_merge, maintenance, updated_at)
+         VALUES (?1, ?2, 'off', ?3)
+         ON CONFLICT (project_id) DO UPDATE SET auto_merge = excluded.auto_merge, updated_at = excluded.updated_at",
+    )
+    .unwrap()
+    .bind(project)
+    .bind(value)
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+}
+
 /// A top-level task with its task instance.
 pub(super) async fn task_with_instance() -> Row {
     tasks_store::sql(
@@ -2090,6 +2591,7 @@ pub(super) async fn task_with_instance() -> Row {
     .statement()
     .await
     .unwrap();
+    set_auto_merge(1, "on").await;
     let id = tasks_store::insert(
         &tasks_store::New {
             parent: None,
@@ -2101,6 +2603,7 @@ pub(super) async fn task_with_instance() -> Row {
             issue: None,
             runner: None,
             mode: None,
+            owner: None,
             ready_at: None,
         },
         Utc::now(),
@@ -2394,6 +2897,7 @@ async fn a_merge_round_wakes_before_it_fetches_the_base(_app: Application) {
         round.clone(),
         Uuid::new_v4(),
         "Merge the base.",
+        crate::conflict::Source::Event,
     ))
     .await
     .unwrap();
@@ -2606,6 +3110,7 @@ pub(super) async fn interactive_started() -> Row {
     .statement()
     .await
     .unwrap();
+    set_auto_merge(1, "on").await;
     let id = tasks_store::insert(
         &tasks_store::New {
             parent: None,
@@ -2616,13 +3121,15 @@ pub(super) async fn interactive_started() -> Row {
             status: "running",
             issue: None,
             runner: None,
-            mode: Some(crate::model::TaskMode::Interactive),
+            mode: Some(crate::model::TaskMode::Manual),
+            owner: None,
             ready_at: None,
         },
         Utc::now(),
     )
     .await
     .unwrap();
+    crate::annotation::created_for_test(id).await;
     tasks_store::reserve_instance(id, NAME).await.unwrap();
     tasks_store::provisioned(id, INSTANCE, Utc::now())
         .await
@@ -3578,6 +4085,7 @@ fn run_answer(run: &str, status: &str, reason: Option<TurnFailureReason>) -> Thr
             error_class: reason.map(|_| "provider_error".into()),
             error_code: reason.map(|_| "api_error_529".into()),
             error_reason: reason,
+            work: None,
         }),
         ..ThreadActivity::default()
     }
@@ -3982,6 +4490,7 @@ async fn an_unreadable_workflow_state_falls_back_to_updated_at_without_failing_r
                 issue: None,
                 runner: None,
                 mode: None,
+                owner: None,
                 ready_at: None,
             },
             Utc::now(),
@@ -4187,25 +4696,25 @@ async fn assert_silent_work_stalls(live: orbit_proto::conn::ThreadActivity) {
 
 #[laravel::test(app = app)]
 async fn reconcile_watchdog_waits_for_a_settle_while_conn_holds_delegated_work(_app: Application) {
-    assert_silent_work_stalls(activity(
+    Box::pin(assert_silent_work_stalls(activity(
         1,
         30,
         "2026-12-17T22:47:19.000Z",
         None,
         Some(false),
-    ))
+    )))
     .await;
 }
 
 #[laravel::test(app = app)]
 async fn reconcile_watchdog_waits_for_a_settle_while_conn_reports_a_live_run(_app: Application) {
-    assert_silent_work_stalls(activity(
+    Box::pin(assert_silent_work_stalls(activity(
         2,
         31,
         "2026-12-17T22:47:19.000Z",
         Some("run:2"),
         None,
-    ))
+    )))
     .await;
 }
 
@@ -4612,7 +5121,7 @@ async fn wake_respects_task_slots_when_full_and_wakes_once_a_slot_opens(_app: Ap
     *fake.used_task_slots.lock().unwrap() = 2;
 
     feedback_round(&fake.host(), &group).await;
-    wake::settled().await;
+    wake::settled_claims().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Must NOT oversubscribe the full node and must NOT flag `wake_failed`: defers cleanly.
@@ -4623,8 +5132,8 @@ async fn wake_respects_task_slots_when_full_and_wakes_once_a_slot_opens(_app: Ap
 
     // Once a slot opens (1 of 2 is taken) and capacity changes, deferred wake runs.
     *fake.used_task_slots.lock().unwrap() = 1;
-    wake::wake_deferred(&fake.host()).await.unwrap();
-    wake::settled().await;
+    crate::queue::wake_linux(&fake.host()).await;
+    wake::settled_claims().await;
     woken(&fake).await;
 
     assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
@@ -4655,15 +5164,15 @@ async fn a_nested_fleet_wake_needs_two_free_task_slots(_app: Application) {
         orbit_extension::INSTANCE_TASK_CAPACITY_REACHED
     );
     feedback_round(&host, &group).await;
-    wake::settled().await;
+    wake::settled_claims().await;
     assert_eq!(fake.calls(), Vec::<&str>::new());
     assert_eq!(claimed_wakes().await, 0);
     assert!(tasks_store::wake_requested(group.id).await.unwrap());
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
 
     *fake.used_task_slots.lock().unwrap() = 1;
-    wake::wake_deferred(&host).await.unwrap();
-    wake::settled().await;
+    crate::queue::wake_linux(&host).await;
+    wake::settled_claims().await;
     woken(&fake).await;
     assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
     assert_eq!(fake.power(), "awake");
@@ -4755,7 +5264,7 @@ async fn deferred_wake_claims_freed_slot_ahead_of_linux_queue_without_oversubscr
     *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
     *fake.used_task_slots.lock().unwrap() = 0;
 
-    wake::wake_deferred(&fake.host()).await.unwrap();
+    crate::queue::wake_linux(&fake.host()).await;
     wake::settled_claims().await;
 
     // The deferred wake claimed the 1 freed slot immediately, and core hears of it while it decides on a queued start,
@@ -4809,7 +5318,7 @@ async fn settled_claims_never_waits_behind_a_running_wake(_app: Application) {
     assert_eq!(wake_operations(&fake), 1);
     assert!(tasks_store::wake_requested(group.id).await.unwrap());
 
-    wake::wake_deferred(&fake.host()).await.unwrap();
+    crate::queue::wake_linux(&fake.host()).await;
     tokio::time::timeout(Duration::from_secs(5), wake::settled_claims())
         .await
         .expect("settled_claims waited behind the running wake");
@@ -4867,11 +5376,650 @@ fn is_eligible_linux_task_node_matches_unconfigured_fleet_fallback() {
     ));
 }
 
+/// A requested wake that its Linux node has no slots for says why it waits, keeps its place and holds the node for itself
+/// (`task/park-and-wake`).
+mod deferred_wakes {
+    use orbit_extension::{Extension, INSTANCE_TASK_CAPACITY_REACHED};
+
+    use super::*;
+    use crate::{queue, teardown};
+
+    pub(super) const OTHER: i64 = INSTANCE + 1;
+
+    pub(super) fn slots(fake: &Fake, cap: u16, used: usize) {
+        *fake.node_task_slots.lock().unwrap() = Some(cap);
+        *fake.used_task_slots.lock().unwrap() = used;
+    }
+
+    /// Holds each wake at the node until notified.
+    fn hold(fake: &Fake) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// A step of `task` asks for its wake.
+    pub(super) async fn ask(fake: &Arc<Fake>, task: i64) {
+        tasks_store::request_wake(task, Utc::now()).await.unwrap();
+        signal(fake).await;
+    }
+
+    pub(super) async fn signal(fake: &Arc<Fake>) {
+        queue::wake_linux(&fake.host()).await;
+        queue::settled().await;
+    }
+
+    /// Another running task, with sleeping task instance [`OTHER`].
+    pub(super) async fn another() -> i64 {
+        let id = tasks_store::insert(
+            &tasks_store::New {
+                parent: None,
+                objectives: Some(&[crate::objective::review("test", "Check checkout")]),
+                project_id: 1,
+                title: "Other work",
+                brief: "Fix cart",
+                status: "running",
+                issue: None,
+                runner: None,
+                mode: None,
+                owner: None,
+                ready_at: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        tasks_store::reserve_instance(id, "task-2-copy")
+            .await
+            .unwrap();
+        tasks_store::provisioned(id, OTHER, Utc::now())
+            .await
+            .unwrap();
+        id
+    }
+
+    pub(super) async fn waiting(task: i64) -> Value {
+        let shown = tasks::show(task).await.unwrap();
+        assert_eq!(shown["start_waiting"], Value::Null, "{shown}");
+        shown["wake_waiting"].clone()
+    }
+
+    async fn check_lists(host: &dyn Host, task: i64, wait: &Value) {
+        let caller = operator();
+        for view in [json!({}), json!({"view": "summary"})] {
+            let args = tasks::ListArgs::parse(view.as_object().unwrap()).unwrap();
+            let reader = tasks::Reader {
+                host,
+                caller: &caller,
+            };
+            let page = tasks::list(reader, &args).await.unwrap();
+            let row = page["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == task)
+                .unwrap();
+            assert_eq!(&row["wake_waiting"], wait, "{view}");
+            assert_eq!(row["start_waiting"], Value::Null, "{view}");
+            assert_eq!(row["hub"]["instance_state"], "waking");
+        }
+    }
+
+    fn updates(fake: &Fake) -> usize {
+        let events = fake.live_events.lock().unwrap();
+        events.iter().filter(|(k, _)| *k == tasks::UPDATED).count()
+    }
+
+    /// The tasks whose `tasks.wake` Operation started, in order.
+    fn woke(fake: &Fake) -> Vec<i64> {
+        fake.operation_inputs()
+            .into_iter()
+            .filter(|(_, kind, _)| kind == wake::KIND)
+            .map(|(_, _, input)| input["task_id"].as_i64().unwrap())
+            .collect()
+    }
+
+    pub(super) async fn reserved() -> Vec<String> {
+        crate::Tasks.deferred_linux_wake_nodes().await.unwrap()
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_waiting_shows_a_deferral_once_until_its_admission(_app: Application) {
+        let group = task_with_instance().await;
+        published(&group).await;
+        let fake = fake("asleep").await;
+        let host = fake.host();
+        slots(&fake, 2, 2);
+        assert_eq!(waiting(group.id).await, Value::Null);
+
+        feedback_round(&host, &group).await;
+        wake::settled_claims().await;
+        let first = waiting(group.id).await;
+        assert_eq!(first["code"], INSTANCE_TASK_CAPACITY_REACHED);
+        assert_eq!(
+            first["message"],
+            "Linux task node dev has 2 of its 2 task slots taken and the wake needs 1."
+        );
+        assert!(first["since"].is_string(), "{first}");
+        let row = tasks::find(group.id).await.unwrap();
+        assert_eq!(attention(&row), None);
+        check_lists(&*host, group.id, &first).await;
+
+        // The same refusal again, also after a restart, is no news.
+        let told = updates(&fake);
+        signal(&fake).await;
+        queue::wake_queued(&host).await.unwrap();
+        queue::settled().await;
+        assert_eq!(waiting(group.id).await, first);
+        assert_eq!(updates(&fake), told);
+        // Another number of taken slots is, and the wait keeps its first time.
+        *fake.used_task_slots.lock().unwrap() = 3;
+        signal(&fake).await;
+        let second = waiting(group.id).await;
+        assert!(second["message"].as_str().unwrap().contains("3 of its 2"));
+        assert_eq!(second["since"], first["since"]);
+        assert_eq!(updates(&fake), told + 1);
+
+        // The Hub's start admits it with no start queued. The wait is over before the node answers.
+        let gate = hold(&fake);
+        *fake.used_task_slots.lock().unwrap() = 1;
+        reconcile(&host).await.unwrap();
+        queue::settled().await;
+        assert_eq!(waiting(group.id).await, Value::Null);
+        assert_eq!(claimed_wakes().await, 1);
+        assert_eq!(updates(&fake), told + 2);
+        assert!(tasks_store::wake_requested(group.id).await.unwrap());
+        gate.notify_one();
+        woken(&fake).await;
+        assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+        assert_eq!(woke(&fake), [group.id]);
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_waiting_tracks_mac_capacity_before_and_after_dispatch(_app: Application) {
+        use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
+
+        let task = task_with_instance().await.id;
+        let fake = fake("asleep").await;
+        mac_vm(&fake, task).await;
+        let host = fake.host();
+        let mut occupants = Vec::new();
+        for name in ["first", "second"] {
+            let body = json!({
+                "project_id": 1, "title": name, "brief": "Work",
+                "objectives": [crate::objective::review("test", "Check checkout")]
+            });
+            let other = tasks::create(None, &body).await.unwrap();
+            let id = other["id"].as_i64().unwrap();
+            tasks_store::reserve_instance(id, name).await.unwrap();
+            tasks_store::take_slot(id, "mini", Utc::now())
+                .await
+                .unwrap();
+            occupants.push(id);
+        }
+        let refused = explicit_request(&host, task, Uuid::new_v4())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, INSTANCE_TASK_CAPACITY_REACHED);
+        assert_eq!(waiting(task).await, Value::Null);
+
+        tasks_store::request_wake(task, Utc::now()).await.unwrap();
+        let before = updates(&fake);
+        wake::drain_mac(&host).await.unwrap();
+        let full = waiting(task).await;
+        assert_eq!(full["code"], INSTANCE_VM_LIMIT_REACHED);
+        assert!(full["since"].is_string());
+        assert!(full["message"].as_str().unwrap().contains("mini"));
+        check_lists(&*host, task, &full).await;
+        assert_eq!(reserved().await, [""; 0]);
+        wake::drain_mac(&host).await.unwrap();
+        assert_eq!(updates(&fake), before + 1);
+        assert!(tasks_store::drop_slot(occupants[0]).await.unwrap());
+        *fake.node_offline.lock().unwrap() = true;
+        wake::drain_mac(&host).await.unwrap();
+        let offline = waiting(task).await;
+        assert_eq!(offline["code"], INSTANCE_VM_LIMIT_REACHED);
+        assert_eq!(offline["since"], full["since"]);
+        assert!(offline["message"].as_str().unwrap().contains("offline"));
+        assert!(fake.wake_instances.lock().unwrap().is_empty());
+
+        *fake.node_offline.lock().unwrap() = false;
+        fake.vm_full.lock().unwrap().push(INSTANCE);
+        wake::drain_mac(&host).await.unwrap();
+        woken(&fake).await;
+        let refused = waiting(task).await;
+        assert_eq!(refused["code"], INSTANCE_VM_LIMIT_REACHED);
+        assert_eq!(refused["message"], "The Mac runs two VMs.");
+        check_lists(&*host, task, &refused).await;
+        assert!(
+            !tasks_store::task_instance(task)
+                .await
+                .unwrap()
+                .unwrap()
+                .slot_held
+        );
+        assert_eq!(reserved().await, [""; 0]);
+
+        fake.vm_full.lock().unwrap().clear();
+        queue::wake(&host).await;
+        queue::settled().await;
+        woken(&fake).await;
+        assert_eq!(waiting(task).await, Value::Null);
+        assert!(!tasks_store::wake_requested(task).await.unwrap());
+        assert_eq!(fake.power(), "awake");
+    }
+
+    #[laravel::test(app = app)]
+    async fn an_explicit_mac_wake_refused_by_the_node_has_no_wait(_app: Application) {
+        let task = task_with_instance().await.id;
+        let fake = fake("asleep").await;
+        mac_vm(&fake, task).await;
+        fake.vm_full.lock().unwrap().push(INSTANCE);
+        let id = explicit_request(&fake.host(), task, Uuid::new_v4())
+            .await
+            .unwrap();
+        let op = fake.settle(id).await.unwrap();
+        assert_eq!(
+            op.error_code.as_deref(),
+            Some(orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED)
+        );
+        assert_eq!(waiting(task).await, Value::Null);
+        assert!(!tasks_store::wake_requested(task).await.unwrap());
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_waiting_is_never_recorded_for_a_refused_task_wake(_app: Application) {
+        let group = task_with_instance().await;
+        published(&group).await;
+        let fake = fake("asleep").await;
+        let host = fake.host();
+        slots(&fake, 1, 1);
+        let refuse = async || {
+            let told = updates(&fake);
+            let refused = explicit_request(&host, group.id, Uuid::new_v4())
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, INSTANCE_TASK_CAPACITY_REACHED);
+            queue::settled().await;
+            assert_eq!(updates(&fake), told);
+        };
+        refuse().await;
+        assert_eq!(waiting(group.id).await, Value::Null);
+        assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+        assert_eq!(reserved().await, [""; 0]);
+
+        // Nor does it reword the wait of a step that waits already.
+        ask(&fake, group.id).await;
+        let before = waiting(group.id).await;
+        *fake.used_task_slots.lock().unwrap() = 2;
+        refuse().await;
+        assert_eq!(waiting(group.id).await, before);
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_waiting_survives_an_admission_that_rolls_back(_app: Application) {
+        let group = task_with_instance().await;
+        published(&group).await;
+        let fake = fake("asleep").await;
+        slots(&fake, 1, 1);
+        ask(&fake, group.id).await;
+        let before = waiting(group.id).await;
+        let database = laravel::db::default_connection().unwrap();
+        database
+            .query(
+                "CREATE TRIGGER t1605_fail BEFORE UPDATE OF wake_operation_id ON task_instances
+                 WHEN NEW.wake_operation_id IS NOT NULL
+                 BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+            )
+            .statement()
+            .await
+            .unwrap();
+        *fake.used_task_slots.lock().unwrap() = 0;
+        signal(&fake).await;
+        assert_eq!(waiting(group.id).await, before);
+        assert_eq!(fake.calls(), [""; 0]);
+        assert_eq!(claimed_wakes().await, 0);
+        assert_eq!(reserved().await, ["dev"]);
+
+        database
+            .query("DROP TRIGGER t1605_fail")
+            .statement()
+            .await
+            .unwrap();
+        signal(&fake).await;
+        assert_eq!(waiting(group.id).await, Value::Null);
+        woken(&fake).await;
+        let sent = fake.calls();
+        let sent = sent.iter().filter(|call| **call == "instance_wake");
+        assert_eq!(
+            sent.count(),
+            1,
+            "only the admitted attempt reached the node"
+        );
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_waiting_ends_when_someone_else_woke_the_task_instance(_app: Application) {
+        let group = task_with_instance().await;
+        published(&group).await;
+        let fake = fake("asleep").await;
+        let host = fake.host();
+        slots(&fake, 1, 1);
+        feedback_round(&host, &group).await;
+        wake::settled_claims().await;
+        assert_eq!(reserved().await, ["dev"]);
+
+        *fake.power.lock().unwrap() = "awake";
+        assert_eq!(reserved().await, [""; 0], "it needs no slot any more");
+        assert!(wake::ready(&*host, group.id).await.unwrap());
+        assert_eq!(waiting(group.id).await, Value::Null);
+        // The step that waited for the wake still goes out, on a full node.
+        wake::settled_claims().await;
+        woken(&fake).await;
+        assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+        assert!(fake.calls().contains(&"task_turn"), "{:?}", fake.calls());
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_waiting_ends_with_the_task_and_reopens_its_node(_app: Application) {
+        let group = task_with_instance().await;
+        let other = another().await;
+        let fake = fake("asleep").await;
+        let host = fake.host();
+        fake.needed_task_slots.lock().unwrap().insert(INSTANCE, 2);
+        slots(&fake, 2, 1);
+        ask(&fake, group.id).await;
+        ask(&fake, other).await;
+        let before = waiting(group.id).await;
+
+        // A cancel that first needs to read the work keeps the wake and its place.
+        let cancel =
+            async |check| lifecycle::close(&host, group.id, lifecycle::End::Cancel, check).await;
+        let refused = cancel(teardown::Check::Work).await.unwrap_err();
+        assert_eq!(refused.code, teardown::WAKING);
+        queue::settled().await;
+        assert_eq!(waiting(group.id).await, before);
+        assert_eq!(reserved().await, ["dev"]);
+        assert_eq!(woke(&fake), [0; 0]);
+
+        // With `force` it ends, and nothing else signals the queue: no slot was freed.
+        let gate = hold(&fake);
+        cancel(teardown::Check::Skip).await.unwrap();
+        queue::settled().await;
+        let shown = tasks::show(group.id).await.unwrap();
+        assert_eq!(shown["status"], "cancelled");
+        assert_eq!(shown["wake_waiting"], Value::Null);
+        assert_eq!(woke(&fake), [other]);
+        assert_eq!(waiting(other).await, Value::Null);
+        assert_eq!(reserved().await, [""; 0]);
+        gate.notify_one();
+    }
+
+    /// A merged task that finishes parked needs no wake: its request, wait and reservation go together.
+    #[laravel::test(app = app)]
+    async fn wake_waiting_ends_with_a_completion_that_needs_no_wake(_app: Application) {
+        let group = task_with_instance().await;
+        let other = another().await;
+        let fake = fake("asleep").await;
+        fake.needed_task_slots.lock().unwrap().insert(INSTANCE, 2);
+        slots(&fake, 2, 1);
+        ask(&fake, group.id).await;
+        ask(&fake, other).await;
+        assert_eq!(reserved().await, ["dev"]);
+        let gate = hold(&fake);
+        assert!(wake::finish_parked(&fake.host(), group.id).await.unwrap());
+        queue::settled().await;
+        assert_eq!(waiting(group.id).await, Value::Null);
+        assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+        assert_eq!(woke(&fake), [other]);
+        gate.notify_one();
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_waiting_reserves_no_offline_or_too_small_node(_app: Application) {
+        let group = task_with_instance().await;
+        published(&group).await;
+        let fake = fake("asleep").await;
+        *fake.nested_fleet.lock().unwrap() = true;
+        slots(&fake, 1, 0);
+        ask(&fake, group.id).await;
+        let small = waiting(group.id).await;
+        assert_eq!(
+            small["message"],
+            "Linux task node dev has 1 task slots and the wake needs 2: it waits until the node's task_slots are raised."
+        );
+        assert_eq!(reserved().await, [""; 0]);
+
+        slots(&fake, 2, 1);
+        signal(&fake).await;
+        assert_eq!(reserved().await, ["dev"]);
+        assert_eq!(waiting(group.id).await["since"], small["since"]);
+
+        // Free slots on an offline node wake nothing and fail nothing.
+        *fake.node_offline.lock().unwrap() = true;
+        slots(&fake, 2, 0);
+        signal(&fake).await;
+        let offline = waiting(group.id).await;
+        assert!(offline["message"].as_str().unwrap().contains("is offline"));
+        assert_eq!(offline["since"], small["since"]);
+        assert_eq!(reserved().await, [""; 0]);
+        assert_eq!(fake.calls(), [""; 0]);
+        assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+
+        *fake.node_offline.lock().unwrap() = false;
+        assert_eq!(reserved().await, ["dev"]);
+        crate::Tasks.linux_task_capacity_changed().await.unwrap();
+        queue::settled().await;
+        assert_eq!(waiting(group.id).await, Value::Null);
+        woken(&fake).await;
+        assert_eq!(fake.calls()[0], "instance_wake");
+        assert_eq!(woke(&fake), [group.id]);
+    }
+
+    /// A node that loses its slot limit while it is offline keeps its deferred wakes until it is back.
+    #[laravel::test(app = app)]
+    async fn wake_waiting_outlives_a_slot_limit_removed_offline(_app: Application) {
+        let group = task_with_instance().await;
+        let fake = fake("asleep").await;
+        slots(&fake, 1, 1);
+        ask(&fake, group.id).await;
+        let before = waiting(group.id).await;
+        *fake.node_offline.lock().unwrap() = true;
+        *fake.node_task_slots.lock().unwrap() = None;
+        signal(&fake).await;
+        let offline = waiting(group.id).await;
+        assert_eq!(
+            offline["message"],
+            "Linux task node dev is offline: the wake waits until it comes online."
+        );
+        assert_eq!(offline["since"], before["since"]);
+        assert_eq!(reserved().await, [""; 0]);
+        assert_eq!(woke(&fake), [0; 0]);
+
+        let _gate = hold(&fake);
+        *fake.node_offline.lock().unwrap() = false;
+        signal(&fake).await;
+        signal(&fake).await;
+        assert_eq!(waiting(group.id).await, Value::Null);
+        assert_eq!(woke(&fake), [group.id]);
+    }
+
+    /// Two tasks on one node: the older wake needs two slots, the younger one.
+    async fn heavy_and_light() -> (i64, i64, Arc<Fake>) {
+        let heavy = task_with_instance().await.id;
+        let light = another().await;
+        let fake = fake("asleep").await;
+        fake.needed_task_slots.lock().unwrap().insert(INSTANCE, 2);
+        slots(&fake, 2, 1);
+        ask(&fake, heavy).await;
+        ask(&fake, light).await;
+        (heavy, light, fake)
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_fifo_keeps_a_free_slot_for_an_older_heavier_wake(_app: Application) {
+        let (heavy, light, fake) = heavy_and_light().await;
+        assert_eq!(
+            woke(&fake),
+            [0; 0],
+            "one slot is free, and the older wake needs two"
+        );
+        assert_eq!(
+            waiting(light).await["message"],
+            "Linux task node dev has 1 of its 2 task slots taken and an older wake waits for the free ones."
+        );
+        assert_eq!(reserved().await, ["dev"]);
+
+        let _gate = hold(&fake);
+        *fake.used_task_slots.lock().unwrap() = 0;
+        signal(&fake).await;
+        assert_eq!(woke(&fake), [heavy]);
+        assert_eq!(waiting(heavy).await, Value::Null);
+        assert!(
+            waiting(light).await["message"]
+                .as_str()
+                .unwrap()
+                .contains("2 of its 2")
+        );
+        assert_eq!(reserved().await, ["dev"], "for the younger wake now");
+    }
+
+    #[laravel::test(app = app)]
+    async fn published_pull_request_wake_is_admitted_ahead_of_older_unpublished_linux_wake(
+        _app: Application,
+    ) {
+        let published_task = task_with_instance().await;
+        published(&published_task).await;
+        let unpublished_older = another().await;
+        let fake = fake("asleep").await;
+        slots(&fake, 1, 1);
+        ask(&fake, unpublished_older).await;
+        ask(&fake, published_task.id).await;
+        assert_eq!(woke(&fake), [0; 0]);
+
+        // One slot frees up: the published PR wake takes it ahead of the older unpublished wake.
+        let _gate = hold(&fake);
+        *fake.used_task_slots.lock().unwrap() = 0;
+        signal(&fake).await;
+        assert_eq!(woke(&fake), [published_task.id]);
+        assert_eq!(waiting(published_task.id).await, Value::Null);
+        assert!(
+            waiting(unpublished_older).await["message"]
+                .as_str()
+                .unwrap()
+                .contains("1 of its 1")
+        );
+    }
+
+    #[laravel::test(app = app)]
+    async fn published_pull_request_wake_holds_free_slots_ahead_of_older_unpublished_lighter_wake(
+        _app: Application,
+    ) {
+        let published_heavy = task_with_instance().await;
+        published(&published_heavy).await;
+        let unpublished_older_light = another().await;
+        let fake = fake("asleep").await;
+        fake.needed_task_slots.lock().unwrap().insert(INSTANCE, 2);
+        slots(&fake, 2, 2);
+        ask(&fake, unpublished_older_light).await;
+        ask(&fake, published_heavy.id).await;
+
+        // One of two slots frees: the unpublished lighter wake waits behind the published PR wake.
+        *fake.used_task_slots.lock().unwrap() = 1;
+        signal(&fake).await;
+        assert_eq!(woke(&fake), [0; 0]);
+        assert_eq!(
+            waiting(unpublished_older_light).await["message"],
+            "Linux task node dev has 1 of its 2 task slots taken and a published pull request wake waits for the free ones."
+        );
+
+        let _gate = hold(&fake);
+        *fake.used_task_slots.lock().unwrap() = 0;
+        signal(&fake).await;
+        assert_eq!(woke(&fake), [published_heavy.id]);
+        assert_eq!(waiting(published_heavy.id).await, Value::Null);
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_fifo_never_waits_behind_a_wake_the_node_cannot_hold(_app: Application) {
+        let (heavy, light, fake) = heavy_and_light().await;
+        let _gate = hold(&fake);
+        slots(&fake, 1, 0);
+        signal(&fake).await;
+        assert_eq!(woke(&fake), [light]);
+        assert!(!waiting(heavy).await.is_null());
+        assert_eq!(reserved().await, [""; 0]);
+    }
+
+    /// A wake that fails gives its slot to the one that waits, and neither runs twice.
+    #[laravel::test(app = app)]
+    async fn wake_fifo_goes_on_after_a_failed_wake_without_doubling_it(_app: Application) {
+        let first = task_with_instance().await;
+        published(&first).await;
+        let second = another().await;
+        let fake = fake("asleep").await;
+        slots(&fake, 1, 0);
+        fake.fail_wakes(Some("The node said no."));
+        let gate = hold(&fake);
+        ask(&fake, first.id).await;
+        ask(&fake, second).await;
+        assert_eq!(woke(&fake), [first.id]);
+        assert!(!waiting(second).await.is_null());
+
+        *fake.gate.lock().unwrap() = None;
+        gate.notify_one();
+        woken(&fake).await;
+        queue::settled().await;
+        woken(&fake).await;
+        assert_eq!(woke(&fake), [first.id, second]);
+        assert_eq!(fake.calls(), ["instance_wake", "instance_wake"]);
+        assert_eq!(claimed_wakes().await, 0);
+        assert_eq!(
+            attention(&tasks::find(first.id).await.unwrap()),
+            Some(AttentionReason::WakeFailed)
+        );
+    }
+
+    /// Every signal that may free slots looks at the deferred wakes again, with no start queued.
+    #[laravel::test(app = app)]
+    async fn wake_retry_runs_on_every_signal_without_a_queued_start(_app: Application) {
+        let group = task_with_instance().await;
+        published(&group).await;
+        let fake = fake("asleep").await;
+        let host = fake.host();
+        slots(&fake, 1, 1);
+        ask(&fake, group.id).await;
+        assert!(!tasks_store::has_linux_queued_starts().await.unwrap());
+        for used in 2..=6 {
+            *fake.used_task_slots.lock().unwrap() = used;
+            match used {
+                2 => crate::Tasks.linux_task_capacity_changed().await.unwrap(),
+                3 => crate::Tasks
+                    .copy_admission_may_have_reopened(1)
+                    .await
+                    .unwrap(),
+                4 => crate::Tasks.node_converged("dev").await.unwrap(),
+                5 => reconcile(&host).await.unwrap(),
+                _ => queue::wake_queued(&host).await.unwrap(),
+            }
+            queue::settled().await;
+            let message = waiting(group.id).await["message"].to_string();
+            assert!(
+                message.contains(&format!("has {used} of its 1")),
+                "{message}"
+            );
+        }
+    }
+}
+
 #[path = "park_tests.rs"]
 mod park_tests;
 
 #[path = "turn_tests.rs"]
 mod turn_tests;
+
+#[path = "gate_tests.rs"]
+mod gate_tests;
 
 #[path = "task_teardown_safety.rs"]
 mod task_teardown_safety;
@@ -5004,6 +6152,536 @@ async fn a_checkpoint_pulls_metrics_and_estimates_their_cost(_app: Application) 
     // 1M uncached input at 2 USD and 0.1M output at 10 USD per million tokens.
     assert!((usage.cost_usd.unwrap() - 3.0).abs() < 1e-9, "{usage:?}");
     assert_eq!(agents[0].line_diff.as_ref().unwrap().additions, 3);
+}
+
+/// Conn's answer about `thread`: `out` output tokens, ten times as many input tokens, and `lines` added.
+fn metrics_answer(thread: &str, out: u64, lines: u64) -> orbit_proto::rpc::TaskMetricsReply {
+    orbit_proto::rpc::TaskMetricsReply {
+        usage: Ok(sample_usage(thread, 1, 0, out)),
+        line_diff: Ok(LineDiff {
+            thread_id: thread.into(),
+            turns: 0,
+            files: 1,
+            additions: lines,
+            deletions: 0,
+        }),
+        activity: None,
+    }
+}
+
+/// A task whose copy started from [`BASE`], its implementer's turn accepted: the agent, its thread and the run.
+async fn running_turn(host: &Arc<dyn Host>, fake: &Fake) -> (Row, i64, String, String) {
+    let group = task_with_instance().await;
+    tasks_store::record_actual_base(group.id, Some(BASE), None)
+        .await
+        .unwrap();
+    start_claimed(host, group.id).await.unwrap();
+    let coords = read_active_turn_coords(group.id).await.unwrap().unwrap();
+    let thread = coords.conn_ref.unwrap().1;
+    fake.metrics_bases.lock().unwrap().clear();
+    fake.live_events.lock().unwrap().clear();
+    (group, coords.agent_id, thread, coords.run_id)
+}
+
+/// The output tokens and added lines stored for the agent and, the same, for its only conversation.
+async fn stored_metrics(agent: i64) -> (Option<u64>, Option<u64>) {
+    let row = store::agent(agent).await.unwrap();
+    let kept = crate::conversations::of_agents(&[agent]).await.unwrap();
+    let view = kept.last().unwrap().view();
+    let usage = row.usage.map(|usage| usage.totals.output_tokens);
+    let lines = row.line_diff.map(|diff| diff.additions);
+    assert_eq!(view["usage"]["totals"]["outputTokens"].as_u64(), usage);
+    assert_eq!(view["line_diff"]["additions"].as_u64(), lines);
+    (usage, lines)
+}
+
+/// The saved turn with its progress times and stall snapshots, and the task's attention.
+async fn turn_state(task: i64) -> (Value, Option<AttentionReason>) {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let attention = attention(&tasks::find(task).await.unwrap());
+    (serde_json::to_value(&workflow).unwrap(), attention)
+}
+
+fn finished(thread: &str, run: &str) -> Observation {
+    Observation {
+        instance_id: u64::try_from(INSTANCE).unwrap(),
+        event_id: format!("finished-{run}"),
+        thread_id: thread.into(),
+        project_id: "project".into(),
+        delegated: false,
+        occurred_at: Utc::now(),
+        initial: false,
+        event: Event::TurnFinished { run_id: run.into() },
+    }
+}
+
+#[laravel::test(app = app)]
+async fn every_metrics_writer_names_the_recorded_base_and_saves_its_answer(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (group, agent, thread, run) = running_turn(&host, &fake).await;
+    let answer = |out, lines| {
+        *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(&thread, out, lines));
+    };
+
+    answer(10, 1);
+    refresh_active_turns(&*host).await.unwrap();
+    assert_eq!(stored_metrics(agent).await, (Some(10), Some(1)));
+
+    let probe = metrics_answer(&thread, 20, 2);
+    *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Active {
+        usage: probe.usage.ok(),
+        line_diff: probe.line_diff.ok(),
+        activity: None,
+    });
+    reconcile_active_turn(&host, group.id, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(stored_metrics(agent).await, (Some(20), Some(2)));
+
+    answer(30, 3);
+    observe(Arc::clone(&host), &finished(&thread, &run))
+        .await
+        .unwrap();
+    assert_eq!(stored_metrics(agent).await, (Some(30), Some(3)));
+
+    answer(40, 4);
+    complete(&*host, group.id, u64::try_from(INSTANCE).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(stored_metrics(agent).await, (Some(40), Some(4)));
+
+    let bases = std::mem::take(&mut *fake.metrics_bases.lock().unwrap());
+    assert_eq!(bases, vec![Some(BASE.to_owned()); 4]);
+
+    // Without a recorded base Conn is asked without one.
+    tasks_store::sql("UPDATE task_instances SET actual_base_commit = NULL")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    refresh_active_turns(&*host).await.unwrap();
+    reconcile_active_turn(&host, group.id, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(*fake.metrics_bases.lock().unwrap(), [None, None]);
+}
+
+#[laravel::test(app = app)]
+async fn a_refresh_publishes_the_task_only_when_its_card_changes(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (group, agent, thread, _) = running_turn(&host, &fake).await;
+    let turn = turn_state(group.id).await;
+    let refresh = async |answer: orbit_proto::rpc::TaskMetricsReply| {
+        *fake.metrics_reply.lock().unwrap() = Some(answer);
+        refresh_active_turns(&*host).await.unwrap();
+        std::mem::take(&mut *fake.live_events.lock().unwrap())
+            .into_iter()
+            .map(|(kind, data)| {
+                assert_eq!((kind, &data["id"]), ("task.updated", &json!(group.id)));
+                (data["tokens"].clone(), data["line_diff"].clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    let lines = |additions: u64| json!({"additions": additions, "deletions": 0});
+
+    let first = metrics_answer(&thread, 10, 1);
+    assert_eq!(refresh(first.clone()).await, [(json!(110), lines(1))]);
+    assert_eq!(refresh(first).await, []);
+    // More tokens alone, then more lines alone.
+    let tokens = metrics_answer(&thread, 20, 1);
+    assert_eq!(refresh(tokens).await, [(json!(220), lines(1))]);
+    let mut edited = metrics_answer(&thread, 20, 2);
+    assert_eq!(refresh(edited.clone()).await, [(json!(220), lines(2))]);
+    // The card shows neither the files nor the cost.
+    edited.line_diff.as_mut().unwrap().files = 9;
+    edited.usage.as_mut().unwrap().cost_usd = Some(1.0);
+    assert_eq!(refresh(edited).await, []);
+    let row = store::agent(agent).await.unwrap();
+    assert_eq!(row.line_diff.unwrap().files, 9);
+    // A part Conn does not answer keeps what is known.
+    let mut partial = metrics_answer(&thread, 30, 0);
+    partial.line_diff = Err("conn.unavailable".into());
+    assert_eq!(refresh(partial).await, [(json!(330), lines(2))]);
+
+    // The watchdog saves through the same gate.
+    turn_status(&fake, sample_usage(&thread, 1, 0, 30), None);
+    reconcile_active_turn(&host, group.id, Utc::now())
+        .await
+        .unwrap();
+    assert!(fake.live_events.lock().unwrap().is_empty());
+    turn_status(&fake, sample_usage(&thread, 1, 0, 40), None);
+    let before = turn_state(group.id).await;
+    assert_eq!(turn.1, before.1);
+    reconcile_active_turn(&host, group.id, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(fake.live_events.lock().unwrap().len(), 1);
+}
+
+#[laravel::test(app = app)]
+async fn a_refresh_skips_idle_tasks_and_survives_a_silent_conn(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (group, agent, thread, _) = running_turn(&host, &fake).await;
+    let turn = turn_state(group.id).await;
+    let reads = || fake.metrics_reads.load(std::sync::atomic::Ordering::SeqCst);
+
+    // Conn refuses, answers neither metric, and answers about another conversation.
+    refresh_active_turns(&*host).await.unwrap();
+    let mut neither = metrics_answer(&thread, 1, 1);
+    neither.usage = Err("conn.unavailable".into());
+    neither.line_diff = Err("conn.unavailable".into());
+    for answer in [neither, metrics_answer("another-thread", 1, 1)] {
+        *fake.metrics_reply.lock().unwrap() = Some(answer);
+        refresh_active_turns(&*host).await.unwrap();
+    }
+    assert_eq!(reads(), 3);
+    assert_eq!(stored_metrics(agent).await, (None, None));
+    assert_eq!(turn_state(group.id).await, turn);
+
+    // No Conn reference, no task instance, and no active turn: Conn is not asked.
+    *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(&thread, 1, 1));
+    let run = async |statement: &'static str| {
+        tasks_store::sql(statement)
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+    };
+    for (gone, back) in [
+        (
+            "UPDATE task_agents SET environment_id = NULL",
+            "UPDATE task_agents SET environment_id = (SELECT environment_id FROM task_agent_conversations)",
+        ),
+        (
+            "UPDATE task_instances SET instance_id = NULL",
+            "UPDATE task_instances SET instance_id = 41",
+        ),
+    ] {
+        run(gone).await;
+        refresh_active_turns(&*host).await.unwrap();
+        run(back).await;
+    }
+    assert_eq!(turn_state(group.id).await, turn);
+    published(&group).await;
+    refresh_active_turns(&*host).await.unwrap();
+    assert_eq!(reads(), 3);
+    assert!(fake.live_events.lock().unwrap().is_empty());
+}
+
+/// Holds one refresh in Conn, runs `meanwhile`, then delivers its old answer (99 output tokens, 99 lines).
+async fn late_refresh(fake: &Fake, thread: &str, meanwhile: impl Future<Output = ()>) {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.metrics_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(thread, 99, 99));
+    let asked = fake.metrics_reads.load(std::sync::atomic::Ordering::SeqCst);
+    let (refreshed, ()) = tokio::join!(refresh_active_turns(fake), async {
+        while fake.metrics_reads.load(std::sync::atomic::Ordering::SeqCst) == asked {
+            tokio::task::yield_now().await;
+        }
+        *fake.metrics_gate.lock().unwrap() = None;
+        Box::pin(meanwhile).await;
+        gate.notify_one();
+    });
+    refreshed.unwrap();
+}
+
+/// An answer asked for before a checkpoint arrives after it, while the same turn still waits for its settle: only the
+/// time it was asked for tells it is late.
+#[laravel::test(app = app)]
+async fn a_late_refresh_never_replaces_a_checkpoint(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (group, agent, thread, run) = running_turn(&host, &fake).await;
+    let checkpoint = Mutex::new(None);
+    late_refresh(&fake, &thread, async {
+        *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(&thread, 50, 5));
+        observe(Arc::clone(&host), &finished(&thread, &run))
+            .await
+            .unwrap();
+        let saved = (
+            stored_metrics(agent).await,
+            turn_state(group.id).await,
+            fake.live_events.lock().unwrap().len(),
+        );
+        *checkpoint.lock().unwrap() = Some(saved);
+    })
+    .await;
+
+    // The turn is still the active one.
+    assert!(read_active_turn_coords(group.id).await.unwrap().is_some());
+    let checkpoint = checkpoint.into_inner().unwrap().unwrap();
+    assert_eq!(checkpoint.0, (Some(50), Some(5)));
+    assert_eq!(stored_metrics(agent).await, checkpoint.0);
+    assert_eq!(turn_state(group.id).await, checkpoint.1);
+    assert_eq!(fake.live_events.lock().unwrap().len(), checkpoint.2);
+
+    // The next one is on time again.
+    *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(&thread, 60, 6));
+    refresh_active_turns(&*host).await.unwrap();
+    assert_eq!(stored_metrics(agent).await, (Some(60), Some(6)));
+}
+
+/// No checkpoint stored anything newer here: the turn, run or conversation alone tells that the answer is late.
+#[laravel::test(app = app)]
+async fn a_late_refresh_changes_nothing_once_its_turn_run_or_conversation_is_over(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (group, agent, thread, _) = running_turn(&host, &fake).await;
+    let edit = async |change: &dyn Fn(&mut Turn)| {
+        let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+        let Step::Agent(active) = &mut workflow.step else {
+            panic!("expected an agent turn");
+        };
+        change(&mut active.turn);
+        store::save(group.id, &workflow).await.unwrap();
+    };
+    late_refresh(&fake, &thread, async {
+        edit(&|turn| {
+            if let Turn::Accepted { run_id, .. } = turn {
+                *run_id = "run:next".into();
+            }
+        })
+        .await;
+    })
+    .await;
+    assert_eq!(stored_metrics(agent).await, (None, None));
+
+    late_refresh(&fake, &thread, async {
+        edit(&|turn| {
+            if let Turn::Accepted { terminal, .. } = turn {
+                *terminal = true;
+            }
+        })
+        .await;
+    })
+    .await;
+    assert_eq!(stored_metrics(agent).await, (None, None));
+
+    edit(&|turn| {
+        if let Turn::Accepted { terminal, .. } = turn {
+            *terminal = false;
+        }
+    })
+    .await;
+    late_refresh(&fake, &thread, async {
+        store::new_conversation(agent).await.unwrap();
+        let next = AcceptedTaskTurn {
+            environment_id: "env".into(),
+            thread_id: "next".into(),
+            run_id: "run:next".into(),
+        };
+        store::accept(agent, &next).await.unwrap();
+    })
+    .await;
+    assert_eq!(stored_metrics(agent).await, (None, None));
+    assert!(fake.live_events.lock().unwrap().is_empty());
+}
+
+/// The refresh stores the agent's usage before the watchdog looks. The turn's first look still counts it as progress.
+#[laravel::test(app = app)]
+async fn a_refresh_hides_no_progress_from_the_watchdog(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (group, _, thread, _) = running_turn(&host, &fake).await;
+    *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(&thread, 10, 1));
+    refresh_active_turns(&*host).await.unwrap();
+
+    turn_status(&fake, sample_usage(&thread, 1, 0, 10), None);
+    let look = Utc::now() + TimeDelta::minutes(20);
+    assert!(!reconcile_active_turn(&host, group.id, look).await.unwrap());
+    assert_eq!(last_progress(group.id).await, look);
+}
+
+/// The saved time of the turn's last progress.
+async fn last_progress(task: i64) -> DateTime<Utc> {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(active) = workflow.step else {
+        panic!("expected an agent turn");
+    };
+    let Turn::Accepted {
+        last_progress_at, ..
+    } = active.turn
+    else {
+        panic!("expected an accepted turn");
+    };
+    last_progress_at.unwrap()
+}
+
+/// Whether the card's refresh reads Conn between the end of a run and the watchdog's look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Card {
+    Untouched,
+    Refreshed,
+}
+
+/// What Conn answers a checkpoint.
+#[derive(Clone, Copy)]
+enum Answer {
+    /// Output tokens and added lines.
+    Both(u64, u64),
+    Silent,
+}
+
+/// Plays a turn in a fresh app: its first run ends at a checkpoint that reads `checkpoints[0]`, each further one ends a
+/// continuation run, then `live` is what Conn knows. On a [`Card::Refreshed`] the card's refresh reads it first. Returns, for the
+/// watchdog's usage and diff probes 5, 14, 16, 19 and 21 minutes later until one stalls the turn, the minute the saved
+/// `last_progress_at` stands at (0 is the end of the last run) and whether it stalled.
+fn continuation(checkpoints: &[Answer], live: (u64, u64), card: Card) -> Vec<(i64, bool)> {
+    laravel::testing::__run(app().scope(async || {
+        let fake = fake("awake").await;
+        let host = fake.host();
+        let (group, _, thread, run) = running_turn(&host, &fake).await;
+        let answers = |answer| {
+            *fake.metrics_reply.lock().unwrap() = match answer {
+                Answer::Both(out, lines) => Some(metrics_answer(&thread, out, lines)),
+                Answer::Silent => None,
+            };
+        };
+        for (index, checkpoint) in checkpoints.iter().enumerate() {
+            answers(*checkpoint);
+            let run = if index == 0 {
+                run.clone()
+            } else {
+                format!("run:continuation-{index}")
+            };
+            observe(Arc::clone(&host), &finished(&thread, &run))
+                .await
+                .unwrap();
+            if card == Card::Refreshed {
+                // Between the runs too: the newest live reading is never what a later look compares with.
+                answers(Answer::Both(live.0, live.1));
+                refresh_active_turns(&*host).await.unwrap();
+            }
+        }
+        let end = last_progress(group.id).await;
+        let mut looks = Vec::new();
+        for minutes in [5, 14, 16, 19, 21] {
+            let probe = metrics_answer(&thread, live.0, live.1);
+            *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Active {
+                usage: probe.usage.ok(),
+                line_diff: probe.line_diff.ok(),
+                activity: None,
+            });
+            let now = end + TimeDelta::minutes(minutes);
+            let stalled = reconcile_active_turn(&host, group.id, now).await.unwrap();
+            looks.push(((last_progress(group.id).await - end).num_minutes(), stalled));
+            if stalled {
+                break;
+            }
+        }
+        looks
+    }))
+}
+
+/// A run can end before the watchdog's first look and leave work that goes on. That look measures against what the
+/// checkpoint read, so the card's refresh in between changes neither the saved progress nor when the turn stalls.
+#[test]
+fn a_refresh_changes_no_stall_decision_after_a_run_ended() {
+    use Answer::{Both, Silent};
+    // The continuation went on until the look at 5 minutes: the settle bound of 15 counts from there.
+    let went_on = vec![(5, false), (5, false), (5, false), (5, false), (5, true)];
+    // Nothing happened after the checkpoint: it counts from the run's end, and no look buys more time.
+    let unchanged = vec![(0, false), (0, false), (0, true)];
+    for (case, checkpoints, live, expected) in [
+        ("tokens", &[Both(50, 3)][..], (60, 3), &went_on),
+        ("lines", &[Both(50, 3)], (50, 4), &went_on),
+        ("nothing", &[Both(50, 3)], (50, 3), &unchanged),
+        // A continuation run ended as well: its own checkpoint is the measure.
+        ("next run", &[Both(50, 3), Both(60, 4)], (60, 4), &unchanged),
+        ("after it", &[Both(50, 3), Both(60, 4)], (70, 4), &went_on),
+        // Conn did not answer the checkpoint, so nothing says that the usage is older.
+        ("silent", &[Silent], (60, 3), &went_on),
+    ] {
+        for card in [Card::Untouched, Card::Refreshed] {
+            let looks = continuation(checkpoints, live, card);
+            assert_eq!(&looks, expected, "{case}, {card:?}");
+        }
+    }
+}
+
+/// A run that ended before Conn's acceptance was saved takes its checkpoint at the dispatch: that is the measure as well.
+#[laravel::test(app = app)]
+async fn a_replayed_end_keeps_its_checkpoint_apart_from_the_refresh(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (group, _, thread, first) = running_turn(&host, &fake).await;
+    // The fake counts its runs, so the next turn's is known before it is sent.
+    let run = first.replace('1', "2");
+    let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+    let Step::Agent(active) = &mut workflow.step else {
+        panic!("expected an agent turn");
+    };
+    active.turn = Turn::Pending {
+        request_id: Uuid::now_v7(),
+        prompt: Some("Go on.".into()),
+        event_id: None,
+        buffered: vec![BufferedObservation::from_observation(&finished(
+            &thread, &run,
+        ))],
+    };
+    store::save(group.id, &workflow).await.unwrap();
+    *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(&thread, 50, 3));
+    dispatch_with_host(&host, group.id).await.unwrap();
+    let coords = read_active_turn_coords(group.id).await.unwrap().unwrap();
+    assert_eq!(coords.run_id, run);
+
+    *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(&thread, 60, 3));
+    refresh_active_turns(&*host).await.unwrap();
+    turn_status(&fake, sample_usage(&thread, 1, 0, 60), None);
+    let end = last_progress(group.id).await;
+    let look = end + TimeDelta::minutes(5);
+    assert!(!reconcile_active_turn(&host, group.id, look).await.unwrap());
+    assert_eq!(last_progress(group.id).await, look);
+}
+
+/// Compared with the task's base, the first lines a turn reports can all be from before it: a turn that does nothing
+/// stalls as early as before. Lines that change later are progress.
+#[laravel::test(app = app)]
+async fn the_watchdog_takes_only_changed_lines_against_the_base_as_progress(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (group, _, thread, _) = running_turn(&host, &fake).await;
+    let start = Utc::now();
+    let look = async |minutes: i64, lines: u64| {
+        *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Active {
+            usage: Some(sample_usage(&thread, 0, 1, 0)),
+            line_diff: metrics_answer(&thread, 0, lines).line_diff.ok(),
+            activity: Some(Box::new(activity(
+                1,
+                2,
+                "2026-12-17T22:00:00.000Z",
+                Some("run:1"),
+                Some(false),
+            ))),
+        });
+        reconcile_active_turn(&host, group.id, start + TimeDelta::minutes(minutes))
+            .await
+            .unwrap()
+    };
+    let saved = turn_state(group.id).await.0;
+    assert!(!look(5, 120).await);
+    // An edit at 10 minutes restarts the wait, and the turn has made progress: 30 minutes of silence are allowed.
+    assert!(!look(10, 121).await);
+    assert!(!look(36, 121).await);
+    assert!(look(41, 121).await);
+
+    // The same turn without the edit made none at all: 25 minutes.
+    store::save(group.id, &serde_json::from_value(saved).unwrap())
+        .await
+        .unwrap();
+    tasks_store::sql("UPDATE tasks SET attention_reason = NULL, status = 'running'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    assert!(!look(5, 120).await);
+    assert!(!look(24, 120).await);
+    assert!(look(26, 120).await);
 }
 
 /// The handoff ID a dispatched prompt names, checked against the exact command it prints.
@@ -5265,6 +6943,99 @@ async fn task_wake_takes_a_node_task_slot_and_a_full_node_refuses_it(_app: Appli
     assert_eq!(fake.calls(), ["instance_wake"], "a replay wakes nothing");
     assert_eq!(wake_operations(&fake), 1);
     assert_eq!(claimed_wakes().await, 0, "a replay reserves nothing");
+}
+
+#[laravel::test(app = app)]
+async fn task_wake_capacity_refusal_at_sleeping_gate_points_to_task_step_without_recording(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    tasks_store::sql(
+        "UPDATE tasks SET mode = 'interactive', owner_environment_id = 'env', owner_thread_id = 'a' WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(group.id)
+    .statement()
+    .await
+    .unwrap();
+    let group = tasks::find(group.id).await.unwrap();
+    published(&group).await;
+    let fake = fake("asleep").await;
+    *fake.node_task_slots.lock().unwrap() = Some(1);
+    *fake.used_task_slots.lock().unwrap() = 1;
+    let host = fake.host();
+
+    // Gate opened with an automatic wake already queued (`wake_requested == true`): task:wake
+    // refuses without falsely telling the caller to submit task:step while waking.
+    Box::pin(feedback_round(&host, &group)).await;
+    wake::settled_claims().await;
+    assert!(tasks_store::wake_requested(group.id).await.unwrap());
+    let while_waking = explicit_request(&host, group.id, Uuid::new_v4())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (while_waking.status, while_waking.code),
+        (409, orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
+    );
+    assert!(!while_waking.message.contains("submit task:step now"));
+
+    // Sleeping gate with no wake queued (`wake_waiting: null`): task:wake still records nothing,
+    // and points the caller to task:step so they can record the step and queue the wake.
+    tasks::transaction(async {
+        tasks_store::clear_wake(group.id).await?;
+        gate::clear_wake(group.id).await
+    })
+    .await
+    .unwrap();
+    let request = Uuid::new_v4();
+    let while_asleep = explicit_request(&host, group.id, request)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (while_asleep.status, while_asleep.code),
+        (409, orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
+    );
+    assert!(
+        while_asleep
+            .message
+            .contains("submit task:step now to record the step and queue the wake."),
+        "{}",
+        while_asleep.message
+    );
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+    assert_eq!(
+        tasks_store::wake_waiting_code(group.id).await.unwrap(),
+        None
+    );
+    assert!(
+        tasks_store::wake_request(&request.to_string())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(tasks_store::wake_operation(group.id).await.unwrap(), None);
+
+    // Unowned implement-only sleeping gate cannot call task:step, so task:wake does not suggest it.
+    tasks_store::sql(
+        "UPDATE tasks SET owner_environment_id = NULL, owner_thread_id = NULL WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(group.id)
+    .statement()
+    .await
+    .unwrap();
+    let unowned = explicit_request(&host, group.id, Uuid::new_v4())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (unowned.status, unowned.code),
+        (409, orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
+    );
+    assert!(
+        !unowned.message.contains("submit task:step now"),
+        "{}",
+        unowned.message
+    );
 }
 
 /// The slot a `task:wake` reserved is released when its admission rolls back (nothing was dispatched) and when the node
@@ -6013,6 +7784,7 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
             &commit(HEAD),
             task_checks::Run {
                 kind: task_checks::Kind::Command,
+                project: true,
                 refusal: None,
             },
             &Ok(Checked {

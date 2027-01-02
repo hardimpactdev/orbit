@@ -1,0 +1,35 @@
+---
+title: "deployment:list"
+sidebarTitle: "deployment:list"
+openapi: "/openapi.json GET /api/v1/deployments"
+description: "List the production deploys that finished in a span, over all Instances that the caller may read."
+---
+
+Lists the deploys of production Instances that succeeded or failed in a span of time. The [Dashboard](/api/insights/dashboard) leads here from its failed deploys.
+
+```bash
+curl -s "$HUB/api/v1/deployments?status=failed&finished_from=2026-12-29T11:00:00Z&finished_before=2026-12-30T10:42:05Z"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Access**: An Instance counts when the caller has a grant to its node and, if it has one, to its worker's node, exactly as for [`instance:show`](/api/instance/show). A node has no access to its own Instances without a grant to itself. With Hub access every Instance counts.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `deployment-list`.
+- **Span**: `finished_from` is included and `finished_before` is not. Both are RFC 3339 times, and both are required with `status`.
+- **Order**: The last one to finish comes first, and those that finished at the same time are ordered by `id`. `meta.next_cursor` holds that place, so no page repeats or misses one. Use a cursor only with the span it came from.
+- **Cancelled deploys**: A deploy that was cancelled is `failed` here, and its Operation is `cancelled`.
+- **Retention**: An Instance keeps its 50 newest finished deployments.
+- Rollbacks and the deploys of a Project's default Instance are not listed. Use [`instance:deployment:list`](/api/instance/deployment-list) for the whole history of one Instance, and [`instance:deployment:show`](/api/instance/deployment-show) for the phases of one deployment.
+
+## Flow
+
+<div className="flow-at" data-chart="deployment/list"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or no access to any node. |
+| `422` | `validation.failed` | `status`, `finished_from`, `finished_before`, `limit` or `cursor` is missing or invalid. |
+| `500` | `internal` | Internal database error. |

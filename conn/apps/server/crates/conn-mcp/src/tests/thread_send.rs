@@ -87,6 +87,92 @@ async fn a_send_to_a_starting_run_queues_its_own_run() {
     assert!(read.to_string().contains("echo: after"), "{read}");
 }
 
+/// A linked parent's stop that names a run is about that run: a queued one is taken back and an
+/// ended one is over, while the turn that runs goes on. Naming that turn stops it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stop_that_names_a_run_leaves_the_others() {
+    let f = fixture("stop-names-run");
+    let mut c = Client::open(&f.service, client(true)).await;
+    let launched = c
+        .ok(
+            "conn_thread_launch",
+            json!({
+                "projectId": project_id(), "title": "Worker", "message": "hang",
+                "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-5-5"},
+            }),
+        )
+        .await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    let first = launched["runId"].as_str().unwrap().to_owned();
+    super::until_provider_turn(&f, &thread).await;
+    let sent = c
+        .ok(
+            "conn_thread_send",
+            json!({"threadId": thread, "message": "after", "mode": "queue"}),
+        )
+        .await;
+    assert_eq!(sent["delivery"], "queued");
+    let second = sent["runId"].as_str().unwrap().to_owned();
+    for _ in 0..2 {
+        c.ok(
+            "conn_thread_interrupt",
+            json!({"threadId": thread, "stop": true, "runId": second}),
+        )
+        .await;
+        let p = projection(&f, &thread).await;
+        assert_eq!(view::run_by_id(&p, &second).unwrap()["status"], "cancelled");
+        assert_eq!(view::run_by_id(&p, &first).unwrap()["status"], "running");
+    }
+    c.ok(
+        "conn_thread_interrupt",
+        json!({"threadId": thread, "stop": true, "runId": first}),
+    )
+    .await;
+    for _ in 0..200 {
+        let p = projection(&f, &thread).await;
+        if view::run_by_id(&p, &first).unwrap()["status"] == "interrupted" {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the named turn did not stop");
+}
+
+/// A pending request names the run that waits on it, also with another run queued behind.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pending_request_names_its_run() {
+    let f = fixture("request-names-run");
+    let mut c = Client::open(&f.service, client(true)).await;
+    let launched = c
+        .ok(
+            "conn_thread_launch",
+            json!({
+                "projectId": project_id(), "title": "Asks", "message": "ask",
+                "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-5-5"},
+                "runtimeMode": "approval-required",
+            }),
+        )
+        .await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    c.ok(
+        "conn_thread_send",
+        json!({"threadId": thread, "message": "after", "mode": "queue"}),
+    )
+    .await;
+    for _ in 0..500 {
+        let read = c.ok("conn_thread_read", json!({"threadId": thread})).await;
+        let requests = read["thread"]["pendingRequests"].as_array().unwrap();
+        if let Some(request) = requests.first() {
+            assert_eq!(requests.len(), 1);
+            assert_eq!(request["runId"], launched["runId"], "{request}");
+            assert_eq!(read["thread"]["activeRunId"], launched["runId"]);
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the turn asked nothing");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_send_steers_a_running_turn() {
     let f = fixture("send-running");

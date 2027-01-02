@@ -1,5 +1,8 @@
 pub use orbit_hub_core::api::*;
 pub mod ci_inventory;
+pub mod ci_jobs;
+mod ci_machines;
+pub mod ci_repositories;
 pub mod ci_runner_lease;
 pub mod github;
 pub mod github_oauth;

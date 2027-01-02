@@ -64,6 +64,10 @@ pub struct EngineConfig {
     /// folder they ran in (`place_scratch`).
     pub scratch: Option<PathBuf>,
     pub projects: Vec<ProjectConfig>,
+    /// Folders that are links to the folder of a project, as `(link, folder)`. At open, before
+    /// `projects` are added, the project of a link moves to the folder with its settings and
+    /// threads (`projects::move_project`). The caller has checked that both are one directory.
+    pub linked_roots: Vec<(String, String)>,
     pub providers: Vec<Arc<dyn Provider>>,
     /// The server's shared, changing list of instances. When set, it replaces `providers`.
     pub provider_set: Option<conn_provider::ProviderSet>,
@@ -175,6 +179,7 @@ impl EngineConfig {
             home: None,
             scratch: None,
             projects: vec![],
+            linked_roots: vec![],
             providers: vec![],
             provider_set: None,
             idle_session: IdleTimeout::ProviderDefault,
@@ -323,6 +328,8 @@ pub(crate) struct Inner {
     pub(crate) shell_notify: Arc<watch::Sender<u64>>,
     /// Per-thread wakes: a thread stream wakes only when its own thread commits.
     pub(crate) thread_wakes: Arc<crate::store::ThreadWakes>,
+    /// The running voice calls, shared with the store. In memory only.
+    pub(crate) voice_calls: Arc<crate::runner::voice_call::VoiceCalls>,
     pub(crate) providers: conn_provider::ProviderSet,
     /// Threads with an open provider session. The only per-thread state kept in memory.
     pub(crate) live: Mutex<HashMap<String, Arc<LiveThread>>>,
@@ -341,7 +348,7 @@ pub(crate) struct Inner {
     pub(crate) host: Option<Arc<dyn crate::EngineHost>>,
     pub(crate) idle_max_hold: Duration,
     /// [`EngineConfig::launch_grace`].
-    launch_grace: Duration,
+    pub(crate) launch_grace: Duration,
     /// Threads whose launch is making a worktree now; shutdown cancels their setup.
     preparing: Mutex<std::collections::HashSet<String>>,
     /// Live output of running commands for `subscribeCommandOutput`; bounded, never stored.
@@ -385,7 +392,7 @@ pub(crate) struct Inner {
     pub(crate) idle_session: IdleTimeout,
     /// Raised when outbox rows may be claimable (`outbox.rs`); the effect worker waits on it.
     pub(crate) effects_wake: Arc<tokio::sync::Notify>,
-    /// Notified after each effect's row settles ([`Inner::schedules_disabled`]).
+    /// Notified after each effect that ran, once its row settled ([`Inner::schedules_disabled`]).
     pub(crate) effect_settled: tokio::sync::Notify,
     /// The effect worker started ([`Inner::ensure_effect_worker`]).
     pub(crate) effect_worker: std::sync::atomic::AtomicBool,
@@ -405,6 +412,10 @@ pub(crate) struct Inner {
     #[cfg(test)]
     pub(crate) worker_hooks: Mutex<crate::effect_worker::TestHooks>,
     thread_gates: crate::thread_locks::ThreadLocks,
+    /// Held while a voice call opens the thread's session and loads the thread in it. That may
+    /// outlast the call, so what uses the session next waits for it
+    /// ([`Inner::session_loaded`]).
+    pub(crate) voice_loads: crate::thread_locks::ThreadLocks,
     /// Each running launch holds a read guard; shutdown takes the write side, so it waits
     /// (up to `launch_grace`) for admitted launches to commit or remove what they made.
     launches: tokio::sync::RwLock<()>,
@@ -500,27 +511,36 @@ impl SqliteEngine {
             .take()
             .unwrap_or_else(|| std::mem::take(&mut config.providers).into());
         store.providers = providers.clone();
-        // Upstream's `reconcileAfterProcessLoss`: what the previous process left unsettled is
-        // cancelled when it was process-bound and runs again when it is replay-safe. An inert
-        // copy cancels everything.
-        store.reconcile_after_process_loss(config.recover_runs)?;
         let effects_wake = store.effects_wake.clone();
-        let (unfinished, pending_rollbacks, orphaned, rosters) = if config.recover_runs {
-            (
-                store.unfinished_runs()?,
-                store.unsettled_rollbacks()?,
-                store.threads_with_live_native_subagents()?,
-                store.threads_with_background_rosters()?,
-            )
-        } else {
-            Default::default()
-        };
         let scratch = config
             .scratch
             .clone()
             .unwrap_or_else(|| home.join("scratch"));
         let scratch_root = scratch.to_string_lossy().into_owned();
         let mut tx = store.tx()?;
+        // Upstream's `reconcileAfterProcessLoss`: what the previous process left unsettled is
+        // cancelled when it was process-bound and runs again when it is replay-safe. An inert
+        // copy cancels everything. Keeping it in the startup transaction makes outbox
+        // cancellation atomic with steer recovery and run recovery.
+        let pending_steers = if config.recover_runs {
+            crate::restart::pending_watch_steers(tx.sql())?
+        } else {
+            vec![]
+        };
+        tx.reconcile_after_process_loss(config.recover_runs)?;
+        let (unfinished, pending_rollbacks, orphaned, rosters) = if config.recover_runs {
+            (
+                tx.unfinished_runs()?,
+                tx.unsettled_rollbacks()?,
+                tx.threads_with_live_native_subagents()?,
+                tx.threads_with_background_rosters()?,
+            )
+        } else {
+            Default::default()
+        };
+        for (link, folder) in &config.linked_roots {
+            crate::projects::move_project(&mut tx, link, folder)?;
+        }
         for project in &config.projects {
             // A configured folder that is the scratch folder: a row there (deleted, or the No
             // project) settles it, and `place_scratch` refuses another live one. Without a row
@@ -566,14 +586,25 @@ impl SqliteEngine {
         let mut effects = vec![];
         // Upstream holds the prompts queued in a thread the previous process left unfinished, also
         // one whose only unfinished run is queued: the user decides when they go. Before any
-        // replayed effect runs, so a replayed capture cannot start one. A buffered provider
-        // notification is cancelled instead: its output went with the old process.
+        // replayed effect runs, so a replayed capture cannot start one. Only notices with
+        // no durable completion are lost with the old process.
         let mut held = std::collections::HashSet::new();
-        for (thread_id, _) in &unfinished {
+        for thread_id in unfinished
+            .iter()
+            .map(|(id, _)| id)
+            .chain(pending_steers.iter().map(|steer| &steer.thread_id))
+        {
             if held.insert(thread_id.as_str()) {
                 commands::cancel_buffered_notifications(&mut tx, thread_id)?;
-                commands::hold_queue(&mut tx, thread_id)?;
+                crate::pull_requests::reconcile_wakes(&mut tx, thread_id, None)?;
             }
+        }
+        effects.extend(crate::restart::recover_watch_steers(
+            &mut tx,
+            &pending_steers,
+        )?);
+        for thread_id in held {
+            commands::hold_queue(&mut tx, thread_id)?;
         }
         // The background tasks on a roster ended with the process: every roster is cleared,
         // and the agent hears which tasks the stopped process left unfinished.
@@ -637,6 +668,9 @@ impl SqliteEngine {
             effects.extend(crate::families::finalize_tasks(&mut tx, thread_id)?);
         }
         tx.enqueue(None, &effects)?;
+        if config.recover_runs {
+            crate::orbit_tasks::reconcile_failed_targets(tx.sql(), None)?;
+        }
         tx.commit(None)?;
         let readers = Arc::new(ReadPool::open(
             &config.database,
@@ -646,6 +680,7 @@ impl SqliteEngine {
         let notify = store.published.clone();
         let shell_notify = store.shell_published.clone();
         let thread_wakes = store.thread_wakes.clone();
+        let voice_calls = store.voice_calls.clone();
         let limit_recovery_wake = store.limit_recovery_wake.clone();
         let shutdown_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let steer_commit_gate = Arc::new(crate::runner::SteerFallbackCommitGate::new(
@@ -660,11 +695,13 @@ impl SqliteEngine {
                 notify,
                 shell_notify,
                 thread_wakes,
+                voice_calls,
                 providers,
                 live: Mutex::new(HashMap::new()),
                 detached: Mutex::new(Vec::new()),
                 kept_tools: Mutex::new(HashMap::new()),
                 thread_gates: Default::default(),
+                voice_loads: Default::default(),
                 command_output: crate::output::CommandOutputHub::default(),
                 live_preview: crate::live_preview::LivePreviewHub::default(),
                 turn_hub: std::sync::OnceLock::new(),
@@ -1017,12 +1054,11 @@ impl SqliteEngine {
     }
 }
 
-/// A launch that did not go through: its message, whether it is a defect rather than a
-/// refusal, and the part of its selection the provider admission hook refused, if that was why.
+/// A failed launch, with a machine-readable cause for selection and folder refusals.
 struct LaunchFailure {
     message: String,
     internal: bool,
-    refusal: Option<commands::SelectionRefusalKind>,
+    cause: Option<Value>,
 }
 
 impl From<(String, bool)> for LaunchFailure {
@@ -1030,7 +1066,7 @@ impl From<(String, bool)> for LaunchFailure {
         Self {
             message,
             internal,
-            refusal: None,
+            cause: None,
         }
     }
 }
@@ -1040,7 +1076,7 @@ impl From<commands::SelectionRefusal> for LaunchFailure {
         Self {
             message: refusal.message,
             internal: false,
-            refusal: Some(refusal.kind),
+            cause: Some(selection_refused_cause(refusal.kind)),
         }
     }
 }
@@ -1051,6 +1087,8 @@ pub(crate) enum DispatchError {
     ThreadArchived(String),
     /// [`CommandError::SelectionRefused`]: the public dispatch names its kind in the cause.
     SelectionRefused(commands::SelectionRefusal),
+    /// [`CommandError::InVoiceCall`]: the public dispatch names it in the cause, as retryable.
+    InVoiceCall(String),
     /// Transient SQLite `BUSY`/`LOCKED` contention; retryable by callers such as steer fallback.
     StoreBusy(String),
     Internal(String),
@@ -1060,6 +1098,7 @@ impl std::fmt::Display for DispatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (Self::Rejected(message)
         | Self::ThreadArchived(message)
+        | Self::InVoiceCall(message)
         | Self::SelectionRefused(commands::SelectionRefusal { message, .. })
         | Self::StoreBusy(message)
         | Self::Internal(message)) = self;
@@ -1074,7 +1113,7 @@ impl Inner {
 
     /// Runs `f` on the writer connection and classifies a failed `StoreResult` as
     /// [`DispatchError::StoreBusy`] when SQLite reported `BUSY` or `LOCKED`.
-    async fn db_store<T: Send + 'static>(
+    pub(crate) async fn db_store<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Store) -> Result<T, String> + Send + 'static,
     ) -> Result<T, DispatchError> {
@@ -1358,11 +1397,11 @@ impl Inner {
         let project = parent["projectId"].as_str().unwrap_or_default();
         self.refuse_other_owner(project, &folder)
             .await
-            .map_err(|(message, internal)| {
-                if internal {
-                    DispatchError::Internal(message)
+            .map_err(|e| {
+                if e.internal {
+                    DispatchError::Internal(e.message)
                 } else {
-                    DispatchError::Rejected(message)
+                    DispatchError::Rejected(e.message)
                 }
             })
     }
@@ -1759,6 +1798,10 @@ impl Inner {
             Some(crate::link_requests::record as commands::Handler)
         } else if command_type == "delegated_task.remote.attach_parent" {
             Some(crate::families::attach_remote_parent as commands::Handler)
+        } else if command_type == "delegated_task.remote.request"
+            && !command[crate::orbit_tasks::AGENT_TURN].is_null()
+        {
+            Some(crate::orbit_tasks::attach_agent as commands::Handler)
         } else if command_type == "delegated_task.remote.request" {
             Some(crate::families::remote_request as commands::Handler)
         } else if command_type == "delegated_task.remote.complete" {
@@ -1775,6 +1818,14 @@ impl Inner {
             Some(crate::families::cancel_task as commands::Handler)
         } else if command_type == "thread.pull-request-watch.sync" {
             Some(commands::pull_request_watch_sync as commands::Handler)
+        } else if command_type == crate::orbit_tasks::COMMAND {
+            Some(crate::orbit_tasks::sync as commands::Handler)
+        } else if command_type == crate::orbit_tasks::LINK_COMMAND {
+            Some(crate::orbit_tasks::link_pull_request as commands::Handler)
+        } else if command_type == "thread.auto-settle"
+            && !command[crate::orbit_tasks::COMPLETION].is_null()
+        {
+            Some(crate::orbit_tasks::settle_completion as commands::Handler)
         } else if command_type == "thread.pull-request-watch.checks-reopen" {
             Some(commands::pull_request_watch_checks_reopen as commands::Handler)
         } else {
@@ -1832,7 +1883,11 @@ impl Inner {
                     }
                     // A launch's admission, under the thread lock and before the decision: its
                     // refusal is not recorded, so the launch id stays usable.
-                    if let Err(error) = commands::admit_launch(&tx, &command) {
+                    // An Orbit delivery's wake or link is admitted here for the same reason.
+                    if let Err(error) = crate::orbit_tasks::admit(&tx, &command)
+                        .and_then(|()| commands::admit_launch(&tx, &command))
+                        .and_then(|()| commands::admit_beside_call(&tx, &command))
+                    {
                         tx.rollback();
                         return Err(error);
                     }
@@ -1919,6 +1974,7 @@ impl Inner {
             CommandError::Rejected(message) => DispatchError::Rejected(message),
             CommandError::ThreadArchived(message) => DispatchError::ThreadArchived(message),
             CommandError::SelectionRefused(refusal) => DispatchError::SelectionRefused(refusal),
+            CommandError::InVoiceCall(message) => DispatchError::InVoiceCall(message),
             CommandError::Store(message) if locked => DispatchError::StoreBusy(message),
             CommandError::Store(message) => DispatchError::Internal(message),
         })
@@ -2030,8 +2086,13 @@ impl Inner {
                 self.stop_background_work(thread_id, run_id).await;
             }
             Effect::Respond { thread_id, request } => self.respond(thread_id, request).await,
-            Effect::CloseSession { thread_id } => self.close_session(&thread_id).await,
+            // A session that still opens for a voice call is not there to close yet.
+            Effect::CloseSession { thread_id } => {
+                self.session_loaded(&thread_id).await;
+                self.close_session(&thread_id).await;
+            }
             Effect::CloseThreadSessions { thread_id } => {
+                self.session_loaded(&thread_id).await;
                 self.close_thread_sessions(&thread_id).await;
             }
             Effect::ApplyModelSelection {
@@ -2242,13 +2303,13 @@ impl Inner {
     /// anything is made: the switch is on, the path is an existing, readable directory, and no
     /// other registered project owns it. Returns the canonical path the thread stores. Nothing
     /// here creates, registers or falls back to anything.
-    pub(crate) async fn admit_launch_folder(
+    async fn admit_launch_folder(
         &self,
         project_id: &str,
         folder_path: &str,
-    ) -> Result<String, (String, bool)> {
+    ) -> Result<String, LaunchFailure> {
         if !self.folder_launch {
-            return Err((crate::directory::FOLDER_LAUNCH_OFF.to_owned(), false));
+            return Err((crate::directory::FOLDER_LAUNCH_OFF.to_owned(), false).into());
         }
         let folder = crate::directory::canonical_destination_async(folder_path.to_owned())
             .await
@@ -2264,7 +2325,7 @@ impl Inner {
         &self,
         project_id: &str,
         folder: &str,
-    ) -> Result<(), (String, bool)> {
+    ) -> Result<(), LaunchFailure> {
         let folder = folder.to_owned();
         let project = project_id.to_owned();
         let others = self
@@ -2292,13 +2353,14 @@ impl Inner {
         .await
         .map_err(|_| ("The project folder check stopped.".to_owned(), true))?;
         if let Some(owner) = owner {
-            return Err((
-                format!(
+            return Err(LaunchFailure {
+                message: format!(
                     "The folder {folder} is the folder of project {owner}. Launch the thread \
                      in that project instead; Conn starts no thread here."
                 ),
-                false,
-            ));
+                internal: false,
+                cause: Some(json!({"code": crate::FOLDER_OWNED_BY_OTHER_PROJECT})),
+            });
         }
         Ok(())
     }
@@ -2324,6 +2386,7 @@ impl Inner {
             Some(receipt) => replay(&key, receipt, false).map(drop).map_err(|e| match e {
                 CommandError::Rejected(message)
                 | CommandError::ThreadArchived(message)
+                | CommandError::InVoiceCall(message)
                 | CommandError::SelectionRefused(commands::SelectionRefusal { message, .. }) => {
                     (message, false)
                 }
@@ -2586,7 +2649,9 @@ impl Inner {
         let created_by = input["createdBy"].as_str().unwrap_or("user").to_owned();
         let to_err = |e: DispatchError| -> LaunchFailure {
             match e {
-                DispatchError::Rejected(message) | DispatchError::ThreadArchived(message) => {
+                DispatchError::Rejected(message)
+                | DispatchError::ThreadArchived(message)
+                | DispatchError::InVoiceCall(message) => {
                     let text = crate::families::MODE_REFUSALS
                         .iter()
                         .find_map(|code| message.strip_prefix(code)?.strip_prefix(": "));
@@ -3046,6 +3111,15 @@ fn dispatch_refusal(command: &Value, error: DispatchError) -> EngineError<Dispat
             body["cause"] = selection_refused_cause(refusal.kind);
             rejected(contract_error(body))
         }
+        DispatchError::InVoiceCall(message) => {
+            let mut body = body(&message);
+            body["cause"] = json!({
+                "_tag": crate::IN_VOICE_CALL_ERROR,
+                "threadId": command["threadId"],
+                "retryable": true,
+            });
+            rejected(contract_error(body))
+        }
         DispatchError::Internal(message) | DispatchError::StoreBusy(message) => {
             EngineError::Internal(message)
         }
@@ -3111,8 +3185,8 @@ impl Engine for SqliteEngine {
             let project = command["projectId"].as_str().unwrap_or_default().to_owned();
             let checked = match self.inner.admit_launch_folder(&project, &folder).await {
                 Ok(checked) => checked,
-                Err((message, true)) => return Err(EngineError::Internal(message)),
-                Err((message, false)) => return refuse(&command, message),
+                Err(e) if e.internal => return Err(EngineError::Internal(e.message)),
+                Err(e) => return refuse(&command, e.message),
             };
             // The child binds the parent's exact folder: one that now resolves elsewhere is
             // not followed.
@@ -3263,6 +3337,200 @@ impl Engine for SqliteEngine {
         })
     }
 
+    fn sync_orbit_task(
+        &self,
+        thread_id: &str,
+        sync: crate::OrbitTaskSync,
+    ) -> BoxFuture<'_, Result<Option<crate::OrbitTasksSynced>, String>> {
+        let thread_id = thread_id.to_owned();
+        Box::pin(async move {
+            let outcome = self.inner.dispatch_value(sync.command(&thread_id)).await;
+            let synced = self
+                .inner
+                .read(move |store| store.orbit_task_synced(&thread_id, &sync))
+                .await?;
+            match (synced, outcome) {
+                (None, _) => Ok(None),
+                (Some(_), Err(error)) => Err(error.to_string()),
+                (synced, Ok(_)) => Ok(synced),
+            }
+        })
+    }
+
+    fn link_orbit_pull_request(
+        &self,
+        thread_id: &str,
+        key: &conn_source_control_core::registry::thread_keys::ThreadPullRequestKey,
+        url: &str,
+        sync: &crate::OrbitTaskSync,
+    ) -> BoxFuture<'_, Result<bool, String>> {
+        let command = crate::orbit_tasks::link_command(thread_id, key, url, sync);
+        Box::pin(async move {
+            match self.inner.dispatch_value(command).await {
+                Ok(_) => Ok(true),
+                Err(DispatchError::Rejected(why)) if why == crate::orbit_tasks::SUPERSEDED => {
+                    Ok(false)
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        })
+    }
+
+    fn post_orbit_wake(
+        &self,
+        command: Command,
+        sync: &crate::OrbitTaskSync,
+        event_key: &str,
+        lasting: Option<&str>,
+    ) -> BoxFuture<'_, Result<crate::OrbitWakeOutcome, EngineError<DispatchCommandError>>> {
+        let is_message = matches!(command, Command::MessageDispatch(_));
+        let mut message = to_json(&command);
+        crate::orbit_tasks::mark_wake(&mut message, sync, event_key, lasting);
+        Box::pin(async move {
+            if !is_message {
+                return Err(EngineError::Internal("expected message.dispatch".into()));
+            }
+            match self.inner.dispatch_value(message.clone()).await {
+                Ok((_, false)) => Ok(crate::OrbitWakeOutcome::Posted),
+                Ok((_, true)) => Ok(crate::OrbitWakeOutcome::AlreadyDelivered),
+                Err(DispatchError::Rejected(why)) if why == crate::orbit_tasks::DELIVERED => {
+                    Ok(crate::OrbitWakeOutcome::AlreadyDelivered)
+                }
+                Err(DispatchError::Rejected(why)) if why == crate::orbit_tasks::SUPERSEDED => {
+                    Ok(crate::OrbitWakeOutcome::Superseded)
+                }
+                Err(error) => Err(dispatch_refusal(&message, error)),
+            }
+        })
+    }
+
+    fn attach_orbit_agent(
+        &self,
+        thread_id: &str,
+        sync: &crate::OrbitTaskSync,
+        turn: &crate::OrbitAgentTurn,
+        label: &str,
+        result: Option<&crate::OrbitResult>,
+    ) -> BoxFuture<'_, Result<Option<String>, String>> {
+        let command = turn.command(thread_id, sync, label, result);
+        let (thread_id, turn) = (thread_id.to_owned(), turn.clone());
+        Box::pin(async move {
+            match self.inner.dispatch_value(command).await {
+                Ok(_) => {}
+                Err(DispatchError::Rejected(why)) if why == crate::orbit_tasks::SUPERSEDED => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+            let rows = self.subagent_rows(&thread_id).await?;
+            Ok(turn
+                .followed(&rows)
+                .and_then(|row| row["id"].as_str().map(str::to_owned)))
+        })
+    }
+
+    fn pending_orbit_settlements(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<(crate::OrbitCompletion, String)>, String>> {
+        Box::pin(async move {
+            self.inner
+                .read(|store| store.pending_orbit_settlements())
+                .await
+        })
+    }
+
+    fn orbit_settle_target(
+        &self,
+        completion: &crate::OrbitCompletion,
+    ) -> BoxFuture<'_, Result<Option<crate::OrbitSettleTarget>, String>> {
+        let completion = completion.clone();
+        Box::pin(async move {
+            self.inner
+                .read(move |store| store.orbit_settle_target(&completion))
+                .await
+        })
+    }
+
+    fn orbit_wake_origin_run(
+        &self,
+        completion: &crate::OrbitCompletion,
+    ) -> BoxFuture<'_, Result<Option<String>, String>> {
+        let completion = completion.clone();
+        Box::pin(async move {
+            self.inner
+                .read(move |store| store.orbit_wake_origin_run(&completion))
+                .await
+        })
+    }
+
+    fn await_orbit_settle_target(
+        &self,
+        completion: &crate::OrbitCompletion,
+    ) -> BoxFuture<'_, Result<Option<crate::OrbitSettleTarget>, String>> {
+        let completion = completion.clone();
+        Box::pin(async move {
+            loop {
+                let mut settled = std::pin::pin!(self.inner.effect_settled.notified());
+                let mut shutdown = std::pin::pin!(self.inner.shutdown_wake.notified());
+                // Listen before reading, so a settlement or shutdown right after is not missed.
+                settled.as_mut().enable();
+                shutdown.as_mut().enable();
+                if self
+                    .inner
+                    .engine_dropped
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    || self
+                        .inner
+                        .shutting_down
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Ok(None);
+                }
+                let check = completion.clone();
+                let (target, steer_pending) = self
+                    .inner
+                    .read(move |store| store.orbit_settle_state(&check))
+                    .await?;
+                if !steer_pending {
+                    return Ok(target);
+                }
+                tokio::select! {
+                    () = settled => {}
+                    () = shutdown => return Ok(None),
+                }
+            }
+        })
+    }
+
+    fn keep_orbit_completion(
+        &self,
+        completion: &crate::OrbitCompletion,
+        run_id: &str,
+    ) -> BoxFuture<'_, Result<bool, String>> {
+        let completion = completion.clone();
+        let run_id = run_id.to_owned();
+        Box::pin(async move {
+            self.inner
+                .write(move |tx| crate::orbit_tasks::keep_completion(tx, &completion, &run_id))
+                .await
+        })
+    }
+
+    fn settle_orbit_completion(
+        &self,
+        completion: &crate::OrbitCompletion,
+        latest_run_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        let command = completion.command(latest_run_id);
+        Box::pin(async move {
+            self.inner
+                .dispatch_value(command)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+
     fn remote_task(&self, command: Value) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             if !matches!(
@@ -3302,6 +3570,7 @@ impl Engine for SqliteEngine {
                 .map_err(|e| match e {
                     DispatchError::Rejected(message)
                     | DispatchError::ThreadArchived(message)
+                    | DispatchError::InVoiceCall(message)
                     | DispatchError::SelectionRefused(commands::SelectionRefusal {
                         message, ..
                     }) => {
@@ -3333,6 +3602,7 @@ impl Engine for SqliteEngine {
                 .map_err(|e| match e {
                     DispatchError::Rejected(message)
                     | DispatchError::ThreadArchived(message)
+                    | DispatchError::InVoiceCall(message)
                     | DispatchError::SelectionRefused(commands::SelectionRefusal {
                         message, ..
                     }) => {
@@ -3466,6 +3736,7 @@ impl Engine for SqliteEngine {
                 Err(
                     DispatchError::Rejected(message)
                     | DispatchError::ThreadArchived(message)
+                    | DispatchError::InVoiceCall(message)
                     | DispatchError::SelectionRefused(commands::SelectionRefusal { message, .. }),
                 ) => {
                     let refusal = crate::families::MODE_REFUSALS.iter().find_map(|code| {
@@ -3669,8 +3940,8 @@ impl Engine for SqliteEngine {
                     "projectId": input["projectId"],
                     "message": failure.message,
                 });
-                if let Some(kind) = failure.refusal {
-                    error["cause"] = selection_refused_cause(kind);
+                if let Some(cause) = failure.cause {
+                    error["cause"] = cause;
                 }
                 EngineError::Rejected(error)
             })
@@ -3771,6 +4042,22 @@ impl Engine for SqliteEngine {
 
     fn methods(&self) -> &'static [&'static str] {
         crate::calls::METHODS
+    }
+
+    fn start_voice_call(
+        &self,
+        input: crate::StartVoiceCall,
+    ) -> Subscription<crate::VoiceCallEvent, crate::VoiceCallRefusal> {
+        self.inner.start_voice_call(input)
+    }
+
+    fn stop_voice_call(
+        &self,
+        owner: u64,
+        thread_id: &str,
+        call_id: &str,
+    ) -> Result<(), crate::VoiceCallRefusal> {
+        self.inner.stop_voice_call(owner, thread_id, call_id)
     }
 
     fn call(&self, method: &str, input: Value) -> BoxFuture<'_, Result<Value, EngineError<Value>>> {

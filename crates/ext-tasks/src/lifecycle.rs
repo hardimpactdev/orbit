@@ -12,6 +12,7 @@ use orbit_extension::{
     AgentHomeFile, Elsewhere, Host, HostLock, HostResult, INSTANCE_TASK_CAPACITY_REACHED,
     InstanceFacts, MacRunner, OperationFacts, OperationOutput, OperationStatus, ProjectFacts,
     Refusal, RestrictedClone, RouteFacts, TaskPageFacts,
+    counters::TaskResult,
     task_groups::{PreparedInstance, TaskEnd},
     task_merge::PullRequestState,
 };
@@ -25,7 +26,7 @@ use orbit_proto::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    SLUG, check, dependencies, failover,
+    SLUG, check, counts, dependencies, failover,
     model::{AttentionReason, TaskStatus},
     queue, runner,
     store::{self, Admission, Row},
@@ -34,10 +35,27 @@ use crate::{
     wake, workflow,
 };
 
+mod owner_thread;
+
+#[cfg(test)]
+pub(crate) async fn ensure_owner_for_test(
+    host: &Arc<dyn Host>,
+    task: &Row,
+    attempt: &store::Attempt,
+) -> HostResult<Option<&'static str>> {
+    match owner_thread::ensure_owner(host, task, attempt).await? {
+        Some(Provisioned::Waiting(wait)) => Ok(Some(wait.code)),
+        Some(Provisioned::Stopped(error)) => Err(error),
+        _ => Ok(None),
+    }
+}
+
 const INSTANCE_TIMEOUT: Duration = Duration::from_hours(2);
 const PROVISION: &str = "tasks.provision";
 const TURN: &str = "tasks.turn";
 const FINISH: &str = "tasks.finish";
+const STEP: &str = "tasks.step";
+const PARK: &str = "tasks.park";
 /// Core clone admission's refusal while the Project's default is creating, refreshing, failed or catching up.
 const SEED_IN_FLIGHT: &str = "instance.default_seed_in_flight";
 
@@ -149,12 +167,10 @@ pub(crate) fn judge_start(
         return crate::brief::assert_leaves_backlog(&task.brief, task.objectives.as_deref(), check);
     }
     if (matches!(status, TaskStatus::Running | TaskStatus::Reviewing) && instance.is_some())
-        // A step whose task instance could not be woken: the start wakes it again and resumes the step.
-        || (status == TaskStatus::WaitingForReview && instance.is_some() && wake::flagged(task))
-        // Hosted CI Orbit could not attribute: the start gives it to the implementer.
+        // Resume a failed wake, probe an offline turn, or give unattributed hosted CI to the implementer.
         || (status == TaskStatus::WaitingForReview
             && instance.is_some()
-            && crate::pulls::asked(task))
+            && (wake::flagged(task) || task.node_offline() || crate::pulls::asked(task)))
     {
         return Ok(());
     }
@@ -181,7 +197,7 @@ enum Trigger {
     /// The task entered `todo`, the Project's default finished refreshing, or the Hub started, while the start
     /// waited.
     Resumed,
-    /// The single Linux FIFO capacity drain worker (`queue::drain_linux`).
+    /// The Linux FIFO start worker (`queue::drain_linux`).
     LinuxDrain,
 }
 
@@ -222,15 +238,14 @@ struct WaitingView {
     message: String,
 }
 
-/// Where a task's Instance runs: on its macOS runner, or on a Linux copy of the Project's default. An interactive
-/// task with a macOS runner always starts on it; without one it starts on Linux only for a web-serving Project, with a
-/// private preview. Any other interactive task is refused and never falls back to a Linux Instance.
+/// Where a task's Instance runs: on its macOS runner, or on a Linux copy of the Project's default. A manual task's Linux
+/// copy of a web-serving Project has a private preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Target {
     Mac(runner::Runner),
     Linux {
-        /// An interactive web task: its copy serves a private preview.
-        interactive: bool,
+        /// The copy serves a private preview.
+        preview: bool,
     },
 }
 
@@ -242,22 +257,13 @@ impl Target {
         }
     }
 
-    fn interactive_web(&self) -> bool {
-        matches!(self, Self::Linux { interactive: true })
+    fn previews(&self) -> bool {
+        matches!(self, Self::Linux { preview: true })
     }
 }
 
-fn macos_runner_required() -> Refusal {
-    Refusal::new(
-        422,
-        "tasks.macos_runner_required",
-        "An interactive task needs a macOS runner (set runner on the task or task_runner on the Project), or a web-serving Project for a Linux copy with a private preview.",
-    )
-}
-
 /// Queues the start of top-level task `task` as it enters `todo`, in the caller's transaction, so no one has to press
-/// `task:start`. A move no wait fixes is refused: an interactive task with neither a macOS runner nor a web-serving
-/// Project, or a runner on an unknown or non-macOS node or in a Project without a `default_branch`. Only an undeclared
+/// `task:start`. A move no wait fixes is refused: a runner on an unknown or non-macOS node or in a Project without a `default_branch`. Only an undeclared
 /// Project can enter todo with an offline runner. The start begins once the transaction commits, as a resumed start: full slots, a full Linux
 /// fleet or a refreshing default make it wait, and any other failure flags `start_failed`.
 pub(crate) async fn enter_todo(task: &Row) -> HostResult<()> {
@@ -267,11 +273,11 @@ pub(crate) async fn enter_todo(task: &Row) -> HostResult<()> {
         .into();
     admit_start(&*host, task, StartAdmission::Todo).await?;
     record_start_request(task.id).await?;
-    // A task with a blocker that has not completed waits for it; its blockers' end starts it.
-    if let dependencies::Gate::Waiting { ids, ended } =
+    // A task with a blocker that has not resolved waits for it; its blockers' resolution starts it.
+    if let dependencies::Gate::Waiting { ids, ended, wait } =
         dependencies::gate(task.id, task.project_id).await?
     {
-        dependencies::hold(task, &ids, ended.as_deref()).await?;
+        dependencies::hold(task, &ids, ended.as_deref(), wait).await?;
         return Ok(());
     }
     let id = task.id;
@@ -308,7 +314,7 @@ pub(crate) async fn admit_start(
     Ok(())
 }
 
-/// Whether an automated task of Project `id` could enter todo with the runner `own`, or without one with the Project's.
+/// Whether an autopilot task of Project `id` could enter todo with the runner `own`, or without one with the Project's.
 /// It is judged long before the task exists, so an offline node, which may be back by then, is not refused.
 pub(crate) async fn admit_later(
     host: &dyn Host,
@@ -333,7 +339,7 @@ pub(crate) fn admits(
     let facts = fleet.projects.iter().find(|p| p.id == task.project_id);
     let admitted = project
         .resolve(task.runner.as_ref())
-        .and_then(|runner| target_of(runner, task, facts))
+        .map(|runner| target_of(runner, task, facts))
         .and_then(|target| match target {
             Target::Mac(runner) => {
                 let hint = fleet.nodes.iter().find(|node| runner.hints(node));
@@ -469,27 +475,21 @@ async fn project_target(
     project: &runner::Project,
 ) -> HostResult<Target> {
     let runner = project.resolve(task.runner.as_ref())?;
-    let facts = if runner.is_none() && task.mode.is_interactive() {
+    let facts = if runner.is_none() && task.mode.is_manual() {
         host.project_by_id(task.project_id).await?
     } else {
         None
     };
-    target_of(runner, task, facts.as_ref())
+    Ok(target_of(runner, task, facts.as_ref()))
 }
 
-/// `project` decides only for an interactive task without a runner.
-fn target_of(
-    runner: Option<runner::Runner>,
-    task: &Row,
-    project: Option<&ProjectFacts>,
-) -> HostResult<Target> {
-    let interactive = task.mode.is_interactive();
+/// `project` decides only whether a manual task's Linux copy has a preview.
+fn target_of(runner: Option<runner::Runner>, task: &Row, project: Option<&ProjectFacts>) -> Target {
     match runner {
-        Some(runner) => Ok(Target::Mac(runner)),
-        None if interactive && !project.is_some_and(|p| p.serves_web) => {
-            Err(macos_runner_required())
-        }
-        None => Ok(Target::Linux { interactive }),
+        Some(runner) => Target::Mac(runner),
+        None => Target::Linux {
+            preview: task.mode.is_manual() && project.is_some_and(|p| p.serves_web),
+        },
     }
 }
 
@@ -502,6 +502,8 @@ pub(crate) async fn start(
     let task = group(id).await?;
     let binding = store::start_record(id).await?;
     let instance = binding.as_ref().and_then(|i| i.instance_id);
+    // First, so a task at a gate is told about its gate, not about its status.
+    workflow::gate::refuse_start(&task).await?;
     check_start(&task, instance).await?;
     // Refused before anything below clears a retry or starts the Operation.
     workflow::check_guidance(&task, start.guidance.as_deref()).await?;
@@ -509,6 +511,8 @@ pub(crate) async fn start(
     if instance.is_none() {
         admit_start(&*host, &task, StartAdmission::Start).await?;
     }
+    // Keep any suppressed failure silent until this start hands off to a durable wait, wake, retry or stop.
+    let recovery = crate::deliveries::recovering(id).await;
     // The manual resume verb takes over from any automatic retry, with a fresh budget for a failure that follows.
     crate::retries::clear(id).await?;
     // Only a start request that ended is replaced: one that still waits keeps its failed node excluded.
@@ -516,13 +520,13 @@ pub(crate) async fn start(
         failover::clear(id).await?;
     }
     let worker = Arc::clone(&host);
-    host.start_operation_with_input(
-        PROVISION,
-        crate::operation_input(id),
-        lock,
-        Box::pin(async move {
-            OperationOutput::new(
-                attempt(
+    let result = host
+        .start_operation_with_input(
+            PROVISION,
+            crate::operation_input(id),
+            lock,
+            Box::pin(async move {
+                let outcome = attempt(
                     &worker,
                     id,
                     task.created_at,
@@ -530,11 +534,29 @@ pub(crate) async fn start(
                     Trigger::Requested,
                     None,
                 )
-                .await?,
-            )
-        }),
-    )
-    .await
+                .await;
+                drop(recovery);
+                if let Err(error) = tasks::transaction(crate::deliveries::observe(id)).await {
+                    tracing::warn!(
+                        task = id,
+                        code = error.code,
+                        "Could not observe task after start"
+                    );
+                }
+                OperationOutput::new(outcome?)
+            }),
+        )
+        .await;
+    if result.is_err()
+        && let Err(error) = tasks::transaction(crate::deliveries::observe(id)).await
+    {
+        tracing::warn!(
+            task = id,
+            code = error.code,
+            "Could not observe task after start refusal"
+        );
+    }
+    result
 }
 
 pub(crate) async fn turn(
@@ -577,6 +599,64 @@ pub(crate) async fn finish_interactive(
     .await
 }
 
+/// `task:step`: takes a manual task's next step from its gate.
+pub(crate) async fn step(
+    host: Arc<dyn Host>,
+    id: i64,
+    input: workflow::gate::StepInput,
+) -> HostResult<axum::response::Response> {
+    let lock = host.try_lock(SLUG, &id.to_string())?;
+    let task = group(id).await?;
+    workflow::gate::check_step(&*host, &task, &input).await?;
+    let worker = Arc::clone(&host);
+    host.start_operation_with_input(
+        STEP,
+        crate::operation_input(id),
+        lock,
+        Box::pin(
+            async move { OperationOutput::new(workflow::gate::step(&worker, id, input).await?) },
+        ),
+    )
+    .await
+}
+
+/// The output of a `tasks.park` Operation.
+#[derive(Debug, Serialize)]
+struct ParkOutcome {
+    task_id: i64,
+    instance_id: i64,
+}
+
+/// `task:park`: puts an idle manual task's awake task instance to sleep. The task lock goes before the Operation runs: a
+/// park takes it only to record the sleep, as nothing waits on a node with it.
+pub(crate) async fn park(
+    host: Arc<dyn Host>,
+    id: i64,
+    reason: Option<String>,
+) -> HostResult<axum::response::Response> {
+    let lock = host.try_lock(SLUG, &id.to_string())?;
+    let task = group(id).await?;
+    workflow::gate::check_park(&*host, &task).await?;
+    let parking = host.try_lock(SLUG, &format!("park:{id}"))?;
+    drop(lock);
+    let worker = Arc::clone(&host);
+    host.start_operation_with_input(
+        PARK,
+        crate::operation_input(id),
+        parking,
+        Box::pin(async move {
+            let instance = crate::park::asked(&worker, id).await?;
+            tasks::transaction(workflow::gate::record_park(id, reason.as_deref())).await?;
+            crate::owner::resume_free(&worker).await?;
+            OperationOutput::new(ParkOutcome {
+                task_id: id,
+                instance_id: instance,
+            })
+        }),
+    )
+    .await
+}
+
 /// How a resume claims its task's lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Claim {
@@ -593,6 +673,8 @@ pub(crate) struct Starts {
     workers: Mutex<HashMap<i64, bool>>,
     /// Queued starts spawned after their commit whose resume has not yet begun its Operation.
     spawned: tokio::sync::watch::Sender<usize>,
+    /// The starts that hold their owner's slot while core decides on their copy.
+    owner_claims: Arc<crate::owner::Claims>,
 }
 
 impl Default for Starts {
@@ -600,6 +682,7 @@ impl Default for Starts {
         Self {
             workers: Mutex::default(),
             spawned: tokio::sync::watch::Sender::new(0),
+            owner_claims: Arc::default(),
         }
     }
 }
@@ -618,6 +701,10 @@ async fn starts() -> Arc<Starts> {
     laravel::resolve::<Starts>()
         .await
         .map_or_else(|_| Arc::clone(&FALLBACK_STARTS), Into::into)
+}
+
+pub(crate) async fn owner_claims() -> Arc<crate::owner::Claims> {
+    Arc::clone(&starts().await.owner_claims)
 }
 
 /// A spawned start counted until its resume has begun, even when its future drops first.
@@ -736,8 +823,8 @@ async fn resume(host: Arc<dyn Host>, worker: &Worker, claim: Claim) -> HostResul
     if !requested || tasks::status_of(&task)? != TaskStatus::Todo {
         return Ok(());
     }
-    // A start whose blockers have not all completed waits for them, with no Operation.
-    if dependencies::held(&host, id).await? {
+    // A start whose blockers have not all completed, or whose owner runs another task, waits with no Operation.
+    if dependencies::held(&host, id).await? || crate::owner::held(&host, id).await? {
         return Ok(());
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -773,8 +860,8 @@ async fn start_resumed(
 /// the task, then reads the task again: a start cancelled meanwhile has no reservation any more and is skipped.
 pub(crate) async fn start_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
     let lock = host.lock(SLUG, &id.to_string()).await?;
-    // A start whose blockers have not all completed gives its slot back and waits for them.
-    if dependencies::held(host, id).await? {
+    // A start whose blockers have not all completed, or whose owner runs another task, gives its slot back and waits.
+    if dependencies::held(host, id).await? || crate::owner::held(host, id).await? {
         return Ok(());
     }
     let binding = store::start_record(id).await?;
@@ -829,11 +916,16 @@ pub(crate) async fn linux_start_waits(host: &Arc<dyn Host>, id: i64) -> HostResu
 
 /// Starts one waiting Linux task from the FIFO capacity queue ([`queue`]). Awaits only the core
 /// admission decision (never the container build) so the FIFO worker preserves strict admission
-/// order without head-of-line blocking later tasks. Answers whether the start keeps its place without an attempt.
+/// order without head-of-line blocking later tasks. Answers whether the start keeps its place without an attempt. A task
+/// whose holder removes its copy is left to that holder ([`queue::removing`]).
 pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<bool> {
-    let lock = host.lock(SLUG, &id.to_string()).await?;
-    // A start whose blockers have not all completed leaves the queue and waits for them.
-    if dependencies::held(host, id).await? {
+    let lock = tokio::select! {
+        biased;
+        () = queue::removal_begins(id) => return Ok(false),
+        lock = host.lock(SLUG, &id.to_string()) => lock?,
+    };
+    // A start whose blockers have not all completed, or whose owner runs another task, leaves the queue and waits.
+    if dependencies::held(host, id).await? || crate::owner::held(host, id).await? {
         return Ok(false);
     }
     let Some(task) = store::get(id).await? else {
@@ -858,17 +950,27 @@ pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostRes
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     start_resumed(host, lock, id, Trigger::LinuxDrain, Some(tx)).await?;
-    let _ = rx.await;
+    // The attempt goes on without the worker once it removes a failed copy, before core admitted another.
+    tokio::select! {
+        biased;
+        _ = rx => {}
+        () = queue::removal_begins(id) => {}
+    }
     Ok(false)
 }
 
 /// Releases the Linux FIFO drain handoff once core admission has either admitted the clone or
 /// committed the task's updated waiting/failed state.
-struct AdmissionSignal(Option<tokio::sync::oneshot::Sender<()>>);
+struct AdmissionSignal {
+    decided: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Holds the owner's slot until then.
+    owner: Option<crate::owner::Claim>,
+}
 
 impl AdmissionSignal {
     fn signal(&mut self) {
-        if let Some(tx) = self.0.take() {
+        self.owner = None;
+        if let Some(tx) = self.decided.take() {
             let _ = tx.send(());
         }
     }
@@ -880,9 +982,8 @@ impl Drop for AdmissionSignal {
     }
 }
 
-/// One provisioning attempt. A refusal because the default is not ready or Linux capacity is full
-/// records the wait; any other failure ends it. A resumed start's transient failure waits for an automatic retry
-/// ([`crate::retries`]); no other is retried.
+/// One provisioning attempt. One that ends without the task's Instance held its owner's slot in
+/// vain, or never took it, so the owner's other waiting tasks are looked at again.
 async fn attempt(
     host: &Arc<dyn Host>,
     id: i64,
@@ -891,7 +992,30 @@ async fn attempt(
     trigger: Trigger,
     admitted: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> HostResult<Outcome> {
-    let mut admitted = AdmissionSignal(admitted);
+    let outcome = Box::pin(attempt_admission(
+        host, id, created_at, guidance, trigger, admitted,
+    ))
+    .await;
+    if !matches!(outcome, Ok(Outcome::Started { .. })) {
+        crate::owner::released(host, id).await;
+    }
+    outcome
+}
+
+/// The work of [`attempt`]. A refusal because the default is not ready or Linux capacity is full records the wait; any other failure ends it. A resumed start's transient failure waits for an automatic retry
+/// ([`crate::retries`]); no other is retried.
+async fn attempt_admission(
+    host: &Arc<dyn Host>,
+    id: i64,
+    created_at: chrono::DateTime<Utc>,
+    guidance: Option<String>,
+    trigger: Trigger,
+    admitted: Option<tokio::sync::oneshot::Sender<()>>,
+) -> HostResult<Outcome> {
+    let mut admitted = AdmissionSignal {
+        decided: admitted,
+        owner: None,
+    };
     // Check identity before taking ownership (a deleted task's ID can be reused), then read
     // again inside admission so an edit or a withdrawn request cannot launch stale work.
     let current_start = async || {
@@ -927,25 +1051,38 @@ async fn attempt(
                 return Err(superseded());
             }
             check_start(&task, binding.as_ref().and_then(|b| b.instance_id)).await?;
+            let mut waited = false;
             // Blocker changes and content edits can commit until this very transaction.
             if tasks::status_of(&task)? == TaskStatus::Todo {
                 match dependencies::gate(id, task.project_id).await? {
-                    dependencies::Gate::Waiting { ids, ended } => {
-                        let wait = dependencies::hold(&task, &ids, ended.as_deref()).await?;
-                        return Ok((Some(wait), None));
+                    dependencies::Gate::Waiting { ids, ended, wait } => {
+                        let wait = dependencies::hold(&task, &ids, ended.as_deref(), wait).await?;
+                        return Ok((Some((dependencies::BLOCKED, wait)), None));
                     }
                     dependencies::Gate::Unverifiable(message) => {
                         return Err(dependencies::unverified(message));
                     }
                     dependencies::Gate::Clear => {}
                 }
-                if binding
+                if task.owner.is_some() {
+                    if binding.is_none() {
+                        record_start_request(id).await?;
+                    }
+                    if let Some(wait) = crate::owner::hold(&task).await? {
+                        return Ok((Some((crate::owner::BUSY, wait)), None));
+                    }
+                }
+                // Also without an owner: one can be bound while core decides.
+                admitted.owner = Some(crate::owner::claim(id).await);
+                let binding = store::start_record(id).await?;
+                waited = binding
                     .as_ref()
                     .and_then(|b| b.waiting.as_ref())
-                    .is_some_and(|w| w.code == dependencies::BLOCKED)
-                {
+                    .is_some_and(|w| {
+                        matches!(w.code.as_str(), dependencies::BLOCKED | crate::owner::BUSY)
+                    });
+                if waited {
                     store::clear_wait(id).await?;
-                    tasks::publish(tasks::UPDATED, id).await?;
                 }
                 if binding.is_none() {
                     store::reserve_instance(id, &instance_name(id)).await?;
@@ -959,17 +1096,20 @@ async fn attempt(
             } else {
                 None
             };
+            // Only the reservation and its claim take the start out of its owner's queue, so the owner is told after both.
+            if waited {
+                tasks::publish(tasks::UPDATED, id).await?;
+            } else {
+                crate::deliveries::observe(id).await?;
+            }
             Ok((None, new_claim))
         })
         .await?;
-        if let Some((message, freed)) = held {
+        if let Some((code, (message, freed))) = held {
             if freed.is_some() {
                 queue::wake(host).await;
             }
-            return Ok(Provisioned::Waiting(WaitingView {
-                code: dependencies::BLOCKED,
-                message,
-            }));
+            return Ok(Provisioned::Waiting(WaitingView { code, message }));
         }
         if let Some(claim) = new_claim {
             owner = Owner::Claimed(claim);
@@ -1144,7 +1284,9 @@ async fn turn_failed(
     trigger: Trigger,
     error: &Refusal,
 ) -> HostResult<()> {
-    if trigger == Trigger::Requested {
+    if trigger == Trigger::Requested
+        || matches!(error.code, "tasks.node_offline" | "tasks.instance_waking")
+    {
         return Ok(());
     }
     fenced(id, attempt, async {
@@ -1278,9 +1420,11 @@ async fn provision(
             Ok(
                 match crate::workflow::store::provisioned_runner(task.id).await? {
                     Some(runner) => Target::Mac(runner),
-                    None => Target::Linux {
-                        interactive: task.mode.is_interactive(),
-                    },
+                    None => target_of(
+                        None,
+                        &task,
+                        host.project_by_id(task.project_id).await?.as_ref(),
+                    ),
                 },
             )
         };
@@ -1350,6 +1494,9 @@ async fn provision(
     // A copy an interrupted or superseded attempt already made under the reserved name is recovered, not cloned again.
     let reserved = probe(&**host, &task, &binding, &target).await?;
     if let Reserved::Active(instance) = reserved {
+        if let Some(wait) = owner_thread::ensure_owner(host, &task, &attempt).await? {
+            return Ok(wait);
+        }
         fenced(id, &attempt, async {
             if store::clear_wait(id).await? {
                 tasks::publish(tasks::UPDATED, id).await?;
@@ -1421,7 +1568,7 @@ async fn provision(
         None
     };
     let name = binding.name;
-    // Preserve strict FIFO order when other Linux task starts are already queued: a requested or
+    // Preserve FIFO within each priority group when Linux task starts are already queued: a requested or
     // resumed start (such as one a task entering `todo` queued) enqueues behind existing waiters
     // and wakes the single drain worker immediately. The drain pass tries older
     // waiters first and, if they belong to full Projects, admits this start in the same pass
@@ -1438,7 +1585,7 @@ async fn provision(
             .filter(|wait| wait.code == INSTANCE_TASK_CAPACITY_REACHED)
             .map_or_else(
                 || {
-                    "Linux task starts are already waiting for capacity; this start queued in FIFO order."
+                    "Linux task starts are already waiting for capacity; this start joined the queue."
                         .to_owned()
                 },
                 |wait| wait.message.clone(),
@@ -1463,20 +1610,36 @@ async fn provision(
     } else {
         None
     };
+    // A read-only placement refusal goes through the same wait and failover paths as
+    // a refusal in the clone transaction. Core still makes the final capacity decision.
+    let mut placement_error = if runner.is_none() && task.mode.is_manual() && task.owner.is_none() {
+        host.check_linux_task_placement(project, &name, elsewhere.as_ref().map(|e| e.node.as_str()))
+            .await
+            .err()
+    } else {
+        None
+    };
+    if placement_error.is_none()
+        && let Some(wait) = owner_thread::ensure_owner(host, &task, &attempt).await?
+    {
+        return Ok(wait);
+    }
     let mut refused = Vec::new();
     let instance = loop {
-        // A stale attempt asks core for no copy.
         still_owns(id, &attempt).await?;
-        let cloned = host
-            .instance_clone(RestrictedClone {
+        let cloned = if let Some(error) = placement_error.take() {
+            Err(error)
+        } else {
+            host.instance_clone(RestrictedClone {
                 project,
                 name: name.clone(),
                 files: receipt_files(),
                 runner: placement.clone(),
-                preview: target.interactive_web(),
+                preview: target.previews(),
                 elsewhere: elsewhere.clone(),
             })
-            .await;
+            .await
+        };
         let finished = match cloned {
             Ok(cloned) => {
                 fenced(id, &attempt, async {
@@ -1738,7 +1901,8 @@ async fn fail_over(
         ))));
     }
     still_owns(id, attempt).await?;
-    if let Err(error) = remove_failed(&**host, project, name, copy.id).await {
+    let removed = queue::removing(host, id, remove_failed(&**host, project, name, copy.id)).await;
+    if let Err(error) = removed {
         return Ok(Some(Provisioned::Stopped(stopped(
             Some(&first),
             &format!(
@@ -1833,6 +1997,13 @@ async fn ready(
                 None => Err(refusal),
             };
         }
+        // A manual task whose owner was unbound while the copy was made: remove the copy and release its slot.
+        Err(refusal) if refusal.code == owner_thread::OWNER_REQUIRED => {
+            if refuse_base(host, id, copy.instance, copy.runner, &attempt, &refusal).await? {
+                *owner = Owner::Released;
+            }
+            return Err(refusal);
+        }
         Err(refusal) => return Err(refusal),
     }
     crate::relay::changed(&**host).await;
@@ -1854,11 +2025,12 @@ async fn check_blockers(
 ) -> HostResult<Option<Provisioned>> {
     let task = group(id).await?;
     let unknown = match dependencies::gate(id, task.project_id).await? {
-        dependencies::Gate::Waiting { ids, ended } => {
+        dependencies::Gate::Waiting { ids, ended, wait } => {
             let reason = "Another task must complete first, so Orbit removed it.";
             let outcome = park_copy(host, id, copy, attempt, reason, async {
                 let task = group(id).await?;
-                let (message, freed) = dependencies::hold(&task, &ids, ended.as_deref()).await?;
+                let (message, freed) =
+                    dependencies::hold(&task, &ids, ended.as_deref(), wait).await?;
                 Ok((dependencies::BLOCKED, message, freed))
             })
             .await?;
@@ -2221,7 +2393,7 @@ async fn linux_copy(
     copy: &orbit_extension::InstanceFacts,
 ) -> HostResult<bool> {
     let domain = target
-        .interactive_web()
+        .previews()
         .then(|| format!("{}.{}", binding.name, host.domain_suffix()));
     if copy.branch.as_deref() != Some(binding.name.as_str()) || copy.domain != domain {
         return Ok(false);
@@ -2250,6 +2422,10 @@ fn reserved_mismatch(name: &str) -> Refusal {
 /// and meets the complete todo contract ([`check_start`]).
 /// Only `attempt`, while it still owns the task's start, binds: a stale one fails with [`ATTEMPT_SUPERSEDED`] and
 /// binds, flags and queues nothing.
+pub(crate) fn require_owner(task: &Row) -> HostResult<()> {
+    owner_thread::require_owner(task)
+}
+
 pub(crate) async fn bind_base(
     id: i64,
     instance: i64,
@@ -2263,6 +2439,7 @@ pub(crate) async fn bind_base(
         if !dependencies::gate(id, task.project_id).await?.clear() {
             return Err(dependencies::blocked());
         }
+        owner_thread::require_owner(&task)?;
         store::provisioned(id, instance, Utc::now()).await?;
         store::record_actual_base(id, base.commit.as_deref(), base.vm_template.as_deref()).await?;
         clear_start_failed(id).await?;
@@ -2307,12 +2484,13 @@ pub(crate) async fn bind_prepared(id: i64, prepared: &PreparedInstance) -> HostR
     store::reserve_instance(id, &prepared.name).await?;
     let task = group(id).await?;
     let binding = store::task_instance(id).await?.ok_or_else(superseded)?;
-    let target = Target::Linux { interactive: false };
+    let target = Target::Linux { preview: false };
     if !wake::copy_of(&task, &binding, &copy)
         || !linux_copy(&*host, &binding, &target, &copy).await?
     {
         return Err(unavailable());
     }
+    owner_thread::require_owner(&task)?;
     store::provisioned(id, prepared.instance, Utc::now()).await?;
     store::record_actual_base(id, Some(&prepared.base_commit), None).await?;
     workflow::queue_first_turn(id, None).await?;
@@ -2337,7 +2515,7 @@ pub(crate) async fn bind_prepared(id: i64, prepared: &PreparedInstance) -> HostR
 async fn first_prepared_turn(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
     let _lock = host.lock(SLUG, &id.to_string()).await?;
     if !store::get(id).await?.is_some_and(|task| {
-        tasks::status_of(&task).is_ok_and(TaskStatus::active) && task.attention.is_none()
+        tasks::status_of(&task).is_ok_and(TaskStatus::active) && task.hold().is_none()
     }) {
         return Ok(());
     }
@@ -2348,7 +2526,7 @@ async fn first_prepared_turn(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
         // A turn Conn or the credential check refused is flagged already, with its retry.
         let flagged = store::get(id)
             .await?
-            .is_none_or(|task| task.attention.is_some());
+            .is_none_or(|task| task.hold().is_some());
         if !flagged {
             crate::flag_turn_failed(id, &error.message, &TurnFailure::dispatch(error)).await?;
         }
@@ -2401,7 +2579,7 @@ pub(crate) async fn flag_stranded(host: &dyn Host) -> HostResult<()> {
     Ok(())
 }
 
-/// The private preview of an interactive Linux task's copy: only once the copy is active and its own private Route
+/// The private preview of a manual Linux task's copy: only once the copy is active and its own private Route
 /// under the configured suffix is live, bound to this task's Instance and the node core placed it on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Preview {
@@ -2431,14 +2609,14 @@ pub(crate) async fn preview(
     ))
 }
 
-/// The private domain an interactive task's copy would serve its preview at; none for a task that has no preview.
+/// The private domain a manual task's copy would serve its preview at; none for a task that has no preview.
 pub(crate) fn preview_domain(
     host: &dyn Host,
     task: &Row,
     binding: &store::TaskInstance,
 ) -> Option<String> {
     let open = tasks::status_of(task).is_ok_and(|status| !status.ended());
-    (binding.instance_id.is_some() && task.mode.is_interactive() && open)
+    (binding.instance_id.is_some() && task.mode.is_manual() && open)
         .then(|| format!("{}.{}", binding.name, host.domain_suffix()))
 }
 
@@ -2704,22 +2882,45 @@ pub(crate) async fn end(
     end.check(&task)?;
     if matches!(end, End::Complete) {
         crate::merged::confirm(&host, &task).await?;
+    }
+    let recovery = crate::deliveries::recovering(id).await;
+    if matches!(end, End::Complete) {
         crate::retries::clear(id).await?;
     }
     let worker = Arc::clone(&host);
-    host.start_operation_with_input(
-        end.kind(),
-        input.operation_input(id),
-        lock,
-        Box::pin(async move {
-            run(&worker, id, end, input.check(), Asked::Request).await?;
-            if input.force {
-                tracing::warn!(task = id, "A forced end skipped the unsaved-work check");
-            }
-            crate::recovery::output(id, input.force.then_some(teardown::FORCED)).await
-        }),
-    )
-    .await
+    let result = host
+        .start_operation_with_input(
+            end.kind(),
+            input.operation_input(id),
+            lock,
+            Box::pin(async move {
+                let ended = run(&worker, id, end, input.check(), Asked::Request).await;
+                drop(recovery);
+                if let Err(error) = tasks::transaction(crate::deliveries::observe(id)).await {
+                    tracing::warn!(
+                        task = id,
+                        code = error.code,
+                        "Could not observe task after end"
+                    );
+                }
+                ended?;
+                if input.force {
+                    tracing::warn!(task = id, "A forced end skipped the unsaved-work check");
+                }
+                crate::recovery::output(id, input.force.then_some(teardown::FORCED)).await
+            }),
+        )
+        .await;
+    if result.is_err()
+        && let Err(error) = tasks::transaction(crate::deliveries::observe(id)).await
+    {
+        tracing::warn!(
+            task = id,
+            code = error.code,
+            "Could not observe task after end refusal"
+        );
+    }
+    result
 }
 
 /// The Operation of `task:cancel`, and of a cancel its safety wake resumes. Every end of a merged task runs as
@@ -2734,6 +2935,9 @@ enum Asked {
     Request,
     /// The Hub itself: a merge, a closed pull request, or a safety wake that resumes an end.
     Hub,
+    /// A node-return retry of a merged task whose automatic cleanup budget is already spent: runs once without
+    /// creating a new retry row if removal fails again.
+    ExhaustedCleanup,
 }
 
 /// Ends task `id` while the caller's Operation holds the task lock: `task:cancel`, `task:complete`, the end of a merged
@@ -2753,8 +2957,44 @@ pub(crate) async fn close(
     run(worker, id, end, check, Asked::Hub).await
 }
 
-/// [`close`], for whoever `asked`.
+/// One cleanup attempt for a merged task whose automatic cleanup budget already ran out, triggered when its hosting
+/// node returned. Leaves `task_retries` empty if removal fails again.
+pub(crate) async fn close_exhausted_cleanup(
+    worker: &Arc<dyn Host>,
+    id: i64,
+    check: teardown::Check,
+) -> HostResult<()> {
+    run(worker, id, End::Complete, check, Asked::ExhaustedCleanup).await
+}
+
+/// [`close`], for whoever `asked`. A queued start of the task is passed over from here on, and looked at again if the
+/// end is refused or fails ([`queue::removing`]).
 async fn run(
+    worker: &Arc<dyn Host>,
+    id: i64,
+    end: End,
+    check: teardown::Check,
+    asked: Asked,
+) -> HostResult<()> {
+    let end = Box::pin(end_held(worker, id, end, check, asked));
+    queue::removing(worker, id, end).await
+}
+
+/// Resolve the same Instance for removal and for a retry when its node returns.
+/// A Hub restart can interrupt a clone before its ID is recorded.
+pub(crate) async fn cleanup_instance(
+    host: &dyn Host,
+    project: i64,
+    binding: &store::TaskInstance,
+) -> HostResult<Option<i64>> {
+    match binding.instance_id {
+        Some(id) => Ok(Some(id)),
+        None => host.restricted_instance(project, &binding.name).await,
+    }
+}
+
+/// [`run`], while the Linux start worker passes the task over.
+async fn end_held(
     worker: &Arc<dyn Host>,
     id: i64,
     end: End,
@@ -2779,15 +3019,15 @@ async fn run(
     // No start attempt still running may bind, wait, retry or release the reservation once the task ends.
     tasks::transaction(async { Ok(store::invalidate_attempt(id).await?) }).await?;
     let merged = task.merged_at.is_some();
-    // Completion follows a confirmed merge only; nothing is ever published on the way out. An end recorded before
-    // admission needed one (a pending teardown its safety wake resumes) is refused here too.
-    if matches!(end, End::Complete) && !merged && tasks::status_of(&task)? != TaskStatus::Completed
+    let already_completed = tasks::status_of(&task)? == TaskStatus::Completed;
+    // Completion requires a confirmed merge (`auto_merge: on`) or a published ready pull request (`auto_merge: off`).
+    // Nothing is ever published on the way out.
+    if matches!(end, End::Complete)
+        && !already_completed
+        && !crate::merged::ready_to_complete(&task).await?
     {
-        return Err(crate::merged::not_merged());
+        return Err(crate::merged::not_completable_refusal(&task).await?);
     }
-    // Cancel any in-flight Project check before destroying the Instance (for example when `task:complete` runs on a
-    // held-merge task in `Step::Checking`).
-    check::cancel(&**worker, id).await?;
     let binding = store::task_instance(id).await?;
     // A task ending while it holds a slot frees it once its VM is gone; one that only queued holds none.
     let slot_host = binding
@@ -2795,16 +3035,83 @@ async fn run(
         .filter(|binding| binding.slot_held)
         .and_then(|binding| binding.host.clone());
     let instance = match &binding {
-        Some(binding) => match binding.instance_id {
-            Some(instance) => Some((binding, instance)),
-            // Recover a clone created just before a Hub restart, even if its ID was never recorded here.
-            None => worker
-                .restricted_instance(task.project_id, &binding.name)
-                .await?
-                .map(|instance| (binding, instance)),
-        },
+        Some(binding) => cleanup_instance(&**worker, task.project_id, binding)
+            .await?
+            .map(|instance| (binding, instance)),
         None => None,
     };
+
+    if matches!(end, End::Complete) {
+        if !already_completed {
+            // Cancel any in-flight Project check before completing (for example when `task:complete` runs on a
+            // held-merge task in `Step::Checking`).
+            check::cancel(&**worker, id).await?;
+            if let Some((binding, instance)) = instance
+                && check != teardown::Check::Skip
+            {
+                teardown::guard(worker, &task, binding, instance, end, check).await?;
+            }
+            if let Some((_, instance)) = instance {
+                snapshot_before_end(&**worker, &task, instance, end).await;
+            }
+            // Mark the task completed immediately before slow or offline Instance removal, keeping the
+            // `task_instances` row until `instance.destroy` confirms the Instance gone.
+            let instance_row = if instance.is_some() {
+                store::InstanceRow::Keep
+            } else {
+                store::InstanceRow::Remove
+            };
+            let first = commit_end(worker, &task, TaskStatus::Completed, instance_row).await?;
+            if first {
+                after_end_commit(worker, &task, TaskStatus::Completed).await;
+            }
+        }
+        if let Some((_, instance)) = instance {
+            if let Err(error) = destroy_instance(&**worker, instance).await {
+                let cause = if merged || merged_now(id).await? {
+                    CleanupCause::Merged
+                } else {
+                    CleanupCause::Completed
+                };
+                if asked == Asked::ExhaustedCleanup {
+                    cleanup_failed_exhausted(id, cause, &error).await?;
+                } else {
+                    let node = cleanup_node(&**worker, instance).await;
+                    cleanup_failed(id, cause, &error, node.as_deref()).await?;
+                }
+                return Err(error);
+            }
+            tasks::transaction(async {
+                store::finish_cleanup(id, Utc::now()).await?;
+                workflow::changed(id).await
+            })
+            .await?;
+            if slot_host.is_some() {
+                queue::wake(worker).await;
+            }
+        } else if already_completed
+            && (binding.is_some()
+                || task
+                    .attention
+                    .as_ref()
+                    .is_some_and(|a| a.reason == AttentionReason::CleanupFailed))
+        {
+            tasks::transaction(async {
+                store::finish_cleanup(id, Utc::now()).await?;
+                workflow::changed(id).await
+            })
+            .await?;
+            if slot_host.is_some() {
+                queue::wake(worker).await;
+            }
+        } else if !already_completed && slot_host.is_some() {
+            queue::wake(worker).await;
+        }
+        return Ok(());
+    }
+
+    // Cancel any in-flight Project check before destroying the Instance.
+    check::cancel(&**worker, id).await?;
     let guard = async |task: &Row| match instance {
         Some((binding, instance)) if check != teardown::Check::Skip => {
             teardown::guard(worker, task, binding, instance, end, check).await
@@ -2826,33 +3133,100 @@ async fn run(
         // Nothing can hold the end any more: the Project's reservation goes now, before the slow removal of the
         // Instance, and only if this task owns it. Without an Instance, `store::end` below gives it back.
         crate::reservation::release(id).await?;
-        let removed = remove(&**worker, &task, instance, end).await;
+        snapshot_before_end(&**worker, &task, instance, end).await;
+        let removed = destroy_instance(&**worker, instance).await;
         if let Err(error) = removed {
-            // A merge recorded while a cancel ran wins: its cleanup is retried as a completion.
+            // A merge recorded while a cancel ran wins: complete the task immediately and retry cleanup in background.
             if merged || merged_now(id).await? {
-                cleanup_failed(id, &error).await?;
+                let first = commit_end(
+                    worker,
+                    &task,
+                    TaskStatus::Completed,
+                    store::InstanceRow::Keep,
+                )
+                .await?;
+                if first {
+                    after_end_commit(worker, &task, TaskStatus::Completed).await;
+                }
+                if asked == Asked::ExhaustedCleanup {
+                    cleanup_failed_exhausted(id, CleanupCause::Merged, &error).await?;
+                } else {
+                    let node = cleanup_node(&**worker, instance).await;
+                    cleanup_failed(id, CleanupCause::Merged, &error, node.as_deref()).await?;
+                }
             }
             return Err(error);
         }
     }
-    tasks::transaction(async {
-        // A merge recorded while a cancel tore the task down wins: the task ends completed, with its merge evidence.
-        let (status, ended) = match end {
-            End::Cancel if !merged_now(id).await? => (TaskStatus::Cancelled, TaskEnd::Cancelled),
-            _ => (TaskStatus::Completed, TaskEnd::Completed),
-        };
-        store::end(id, status, Utc::now()).await?;
-        worker.task_ended(id, ended).await?;
-        workflow::stop(id).await?;
-        workflow::changed(id).await
-    })
-    .await?;
+    // A merge recorded while a cancel tore the task down wins: the task ends completed, with its merge evidence.
+    let status = if merged_now(id).await? {
+        TaskStatus::Completed
+    } else {
+        TaskStatus::Cancelled
+    };
+    let first = commit_end(worker, &task, status, store::InstanceRow::Remove).await?;
     if slot_host.is_some() {
         // The release committed with the end of the task; now the Mac FIFO may start the next start.
         queue::wake(worker).await;
     }
+    if first {
+        after_end_commit(worker, &task, status).await;
+    }
+    Ok(())
+}
+
+/// Commits the task's terminal status in one transaction. Returns whether the task was open until now.
+async fn commit_end(
+    worker: &Arc<dyn Host>,
+    task: &Row,
+    status: TaskStatus,
+    instance: store::InstanceRow,
+) -> HostResult<bool> {
+    let id = task.id;
+    let (ended, result) = match status {
+        TaskStatus::Cancelled => (TaskEnd::Cancelled, TaskResult::Cancelled),
+        _ => (TaskEnd::Completed, TaskResult::Completed),
+    };
+    tasks::transaction(async {
+        // A wake that waited for slots reserved its node: the end reopens it.
+        crate::wake::retire(worker, id).await?;
+        let first = store::end_keeping_instance(id, status, Utc::now(), instance).await?;
+        if first {
+            worker.task_ended(id, ended).await?;
+        }
+        workflow::stop(id).await?;
+        workflow::changed(id).await?;
+        if first {
+            let ended = counts::ended(id, task.project_id, result).await?;
+            worker.count_ended_task(&ended).await?;
+        }
+        Ok(first)
+    })
+    .await
+}
+
+/// Post-commit work once a task enters a terminal status for the first time.
+async fn after_end_commit(worker: &Arc<dyn Host>, task: &Row, status: TaskStatus) {
+    let id = task.id;
     // The task's final status committed: the tasks that wait for it are looked at again, oldest ready first.
     dependencies::released(worker, id).await;
+    if status == TaskStatus::Completed
+        && let Some(owner) = &task.owner
+    {
+        if let Err(error) = crate::owner::merged(worker, owner).await {
+            tracing::warn!(
+                task = id,
+                code = error.code,
+                "Could not advance the owner's next task after completion"
+            );
+        }
+    } else if let Err(error) = crate::owner::resume_free(worker).await {
+        tracing::warn!(
+            task = id,
+            code = error.code,
+            "Could not resume the owner's next task"
+        );
+    }
     crate::relay::changed(&**worker).await;
     // A shared repair of a red base branch ends with its task, so a later failure of the same check opens a new one.
     if let Err(error) = crate::PullRequestReactions
@@ -2877,7 +3251,6 @@ async fn run(
             "Task group end notification failed"
         );
     }
-    Ok(())
 }
 
 /// What a cancel does with the task's published pull request.
@@ -2918,7 +3291,7 @@ async fn settle_pull_request(
     if let PullRequestState::Merged(merged) = live
         && crate::merged::record_live(worker, task.project_id, task.id, &merged).await?
     {
-        crate::merged::schedule(task.id);
+        crate::merged::schedule(task.id).await;
         return Err(Refusal::conflict(
             "tasks.not_cancellable",
             "The task's pull request merged while it was being cancelled. The merge is the task's result; it ends with task:complete.",
@@ -2927,12 +3300,11 @@ async fn settle_pull_request(
     Ok(true)
 }
 
-/// Takes the last usage reading, captures the agents' histories and destroys the task's Instance, once
-/// [`teardown::guard`] found its work safe or the end was forced. Both the reading and the capture
-/// ([`crate::capture`]) run only on a task instance that is awake now: a sleeping one is woken only by the one safety
-/// wake of the unsaved-work check, never for them; it keeps the usage and history saved at park.
-/// Neither ever fails or holds up the destroy, on `task:complete`, `task:cancel` or a retry of either.
-async fn remove(host: &dyn Host, task: &Row, instance: i64, end: End) -> HostResult<()> {
+/// Takes the last usage reading and captures the agents' histories once [`teardown::guard`] found its work safe or the
+/// end was forced. Both run only on a task instance that is awake now: a sleeping one is woken only by the one safety
+/// wake of the unsaved-work check, never for them; it keeps the usage and history saved at park. Neither ever fails or
+/// holds up completion or destroy.
+async fn snapshot_before_end(host: &dyn Host, task: &Row, instance: i64, end: End) {
     if let Some(id) = awake(host, instance).await {
         if tasks::status_of(task).is_ok_and(|status| !status.ended())
             && let Err(error) = workflow::complete(host, task.id, id).await
@@ -2952,8 +3324,12 @@ async fn remove(host: &dyn Host, task: &Row, instance: i64, end: End) -> HostRes
         )
         .await;
     }
+}
+
+/// Destroys the task's Instance via core destroy (which runs extension teardown, including the AI Router key, before
+/// deleting the Instance row).
+async fn destroy_instance(host: &dyn Host, instance: i64) -> HostResult<()> {
     if let Some(operation) = host.instance_destroy(instance).await? {
-        // Core destroy runs extension teardown (including the AI Router key) before deleting the Instance row.
         wait(host, operation).await?;
     }
     Ok(())
@@ -2984,12 +3360,77 @@ async fn merged_now(id: i64) -> HostResult<bool> {
         .is_some_and(|row| row.merged_at.is_some()))
 }
 
-/// Flags a merged task whose Instance could not be removed; `task:complete`, the end of a park or wake that held the
-/// Instance, and the automatic retry ([`crate::retries`]), with its backoff and budget, retry it. Nothing else does.
-async fn cleanup_failed(id: i64, error: &Refusal) -> HostResult<()> {
+/// A metadata failure must never hide the removal failure or prevent other tasks from retrying.
+pub(crate) async fn cleanup_node(host: &dyn Host, instance: i64) -> Option<String> {
+    match host.instance(instance).await {
+        Ok(facts) => facts.map(|facts| facts.node),
+        Err(error) => {
+            tracing::warn!(
+                instance,
+                code = error.code,
+                "Could not read the task Instance's node for cleanup"
+            );
+            None
+        }
+    }
+}
+
+/// Why a completed task entered asynchronous Instance cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CleanupCause {
+    Merged,
+    Completed,
+}
+
+fn cleanup_message(cause: CleanupCause, error: &str) -> String {
+    let mut message = String::from(match cause {
+        CleanupCause::Merged => {
+            "The pull request merged, but the task Instance could not be removed"
+        }
+        CleanupCause::Completed => "The task completed, but the task Instance could not be removed",
+    });
+    let detail = error.trim_end();
+    if !detail.is_empty() {
+        message.push_str(": ");
+        message.push_str(detail);
+    }
+    if !detail.ends_with(['.', '!', '?']) {
+        message.push('.');
+    }
+    message.push_str(" Use task:complete to retry.");
+    message
+}
+
+/// Flags a completed task whose Instance could not be removed and records its automatic retry.
+async fn cleanup_failed(
+    id: i64,
+    cause: CleanupCause,
+    error: &Refusal,
+    node: Option<&str>,
+) -> HostResult<()> {
+    let message = cleanup_message(cause, &error.message);
+    tasks::transaction(async {
+        store::flag(
+            id,
+            AttentionReason::CleanupFailed,
+            Some(&message),
+            Utc::now(),
+        )
+        .await?;
+        crate::retries::record(id, crate::retries::RetryKind::Cleanup, &error.message, node)
+            .await?;
+        workflow::changed(id).await
+    })
+    .await
+}
+
+/// Keeps `cleanup_failed` flagged with the exhausted notice after a node-return attempt fails, without inserting a
+/// retry row that would re-arm backoff or flicker owner failure notifications.
+async fn cleanup_failed_exhausted(id: i64, cause: CleanupCause, error: &Refusal) -> HostResult<()> {
     let message = format!(
-        "The pull request merged, but the task Instance could not be removed: {} Use task:complete to retry.",
-        error.message.trim_end()
+        "{} {}",
+        cleanup_message(cause, &error.message),
+        crate::retries::EXHAUSTED
     );
     tasks::transaction(async {
         store::flag(
@@ -2999,8 +3440,6 @@ async fn cleanup_failed(id: i64, error: &Refusal) -> HostResult<()> {
             Utc::now(),
         )
         .await?;
-        crate::retries::record(id, crate::retries::RetryKind::Cleanup, &error.message, None)
-            .await?;
         workflow::changed(id).await
     })
     .await
@@ -3065,6 +3504,30 @@ mod base_recheck;
 #[cfg(test)]
 mod tests {
     use super::{Start, Trigger, should_rewake_linux_capacity};
+
+    #[test]
+    fn cleanup_message_ends_the_failure_sentence_once() {
+        for (detail, ending) in [
+            ("  ", "."),
+            ("Offline", ": Offline."),
+            ("Offline.  ", ": Offline."),
+            ("Offline!", ": Offline!"),
+            ("Offline?", ": Offline?"),
+        ] {
+            assert_eq!(
+                super::cleanup_message(super::CleanupCause::Merged, detail),
+                format!(
+                    "The pull request merged, but the task Instance could not be removed{ending} Use task:complete to retry."
+                )
+            );
+            assert_eq!(
+                super::cleanup_message(super::CleanupCause::Completed, detail),
+                format!(
+                    "The task completed, but the task Instance could not be removed{ending} Use task:complete to retry."
+                )
+            );
+        }
+    }
 
     #[test]
     fn a_start_names_no_node_core_places_every_linux_copy() {

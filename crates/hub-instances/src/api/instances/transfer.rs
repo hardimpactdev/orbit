@@ -92,8 +92,14 @@ async fn start(
         let i = settled(&id, "instance.lifecycle_conflict").await?;
         distinct(&i, &body.node)?;
         guard_private_routes(&i, &body.node).await?;
-        app_dev(&state, &i.node, "source").await?;
+        let source = app_dev(&state, &i.node, "source").await?;
         let destination = app_dev(&state, &body.node, "destination").await?;
+        if source.settings.linux_arch() != destination.settings.linux_arch() {
+            return Err(ApiError::conflict(
+                "instance.placement_conflict",
+                "A development container needs a destination with the same CPU architecture.",
+            ));
+        }
         crate::api::refuse_app_dev_relocation(&destination.name).await?;
         // Also a default a promotion replaced: its copies still start from its seed.
         if !i.is_production() && idb::copies(i.id).await? > 0 {
@@ -120,11 +126,13 @@ async fn start(
     Ok(accepted(op))
 }
 
-/// Whether `i` is a restricted Linux task copy: awake, it takes its Project's
-/// [weight](db::nested_fleets::slot_weight) in `task_slots` wherever it runs.
+/// Whether `i` is a Linux task Instance, the restricted copy of a task or a schedule run: awake, it takes its Project's
+/// [weight](db::nested_fleets::slot_weight) in `task_slots` wherever it runs. One that a caller created takes none.
 pub async fn is_task_copy(i: &idb::Instance) -> ApiResult<bool> {
-    Ok(!i.is_default()
-        && idb::restricted_guest(i.id).await?
+    Ok(!i.has_own_seed()
+        && idb::guest_owner(i.id)
+            .await?
+            .is_some_and(idb::RestrictedGuestOwner::is_task)
         && idb::vm_template(i.id).await?.is_none())
 }
 
@@ -202,7 +210,7 @@ pub async fn development_plan(
     let conn_to = match conn_from {
         None => None,
         Some(_) => {
-            crate::api::private_address(destination)?;
+            super::conn_address(destination)?;
             let node = &destination.name;
             let port = crate::db::conn::free_port(node, state.conn_ports)
                 .await?

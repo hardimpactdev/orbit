@@ -1,11 +1,13 @@
 use std::{collections::BTreeMap, time::Duration};
 
-use reqwest::{StatusCode, header};
+use orbit_extension::insights::Gap;
+use reqwest::{RequestBuilder, StatusCode, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::Plausible;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+const TIMED_OUT: &str = "analytics.stats_timeout";
 /// The most a Stats API answer may hold. Orbit asks for aggregates and at most a page of breakdown rows.
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 const METRICS: &str = "visitors,pageviews";
@@ -85,15 +87,32 @@ impl ReadError {
         message: "The Hub could not reach the Plausible Stats API.",
     };
 
-    const INVALID_RESPONSE: Self = Self {
+    pub(crate) const KEY_MISSING: Self = Self {
+        code: "analytics.stats_key_missing",
+        message: "Store a Plausible Stats API key with analytics:credentials:set.",
+    };
+
+    pub(super) const INVALID_RESPONSE: Self = Self {
         code: "analytics.stats_unreadable",
         message: "Plausible returned an invalid stats response.",
     };
 
+    /// The same reason as the Dashboard names it.
+    pub(crate) fn gap(&self) -> Gap {
+        match self.code {
+            TIMED_OUT => Gap::TimedOut,
+            "analytics.stats_key_missing" => Gap::KeyMissing,
+            "analytics.stats_unauthorized" => Gap::Unauthorized,
+            "analytics.stats_site_missing" => Gap::SiteMissing,
+            "analytics.stats_refused" => Gap::Refused,
+            _ => Gap::Unavailable,
+        }
+    }
+
     fn from_request(error: &reqwest::Error) -> Self {
         if error.is_timeout() {
             Self {
-                code: "analytics.stats_timeout",
+                code: TIMED_OUT,
                 message: "The Plausible Stats API did not answer within five seconds.",
             }
         } else if error.is_decode() {
@@ -181,10 +200,18 @@ impl Plausible {
         endpoint: &str,
         query: &[(&str, &str)],
     ) -> Result<T, ReadError> {
-        let response = self
+        let request = self
             .client
-            .get(format!("{}/api/v1/stats/{endpoint}", self.origin))
-            .query(query)
+            .get(format!("{}/api/v1/stats/{endpoint}", self.origin));
+        self.read(request.query(query)).await
+    }
+
+    /// Sends `request` with the stored key and reads its answer. No error holds anything that Plausible said.
+    pub(super) async fn read<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+    ) -> Result<T, ReadError> {
+        let response = request
             .header(header::ACCEPT, "application/json")
             .bearer_auth(self.key.expose())
             .timeout(TIMEOUT)

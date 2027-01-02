@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 
+import { Argument, FieldsList } from "../src/components/Arguments";
+import { JsonCode } from "../src/components/JsonCode";
 import { imageDataUrl, prettyJsonText, readCallResult } from "../src/results";
 import {
   argumentsFromFields,
@@ -548,5 +552,111 @@ describe("review regressions", () => {
       expect(embBudget.reason).toContain("budget");
       expect(embBudget.reason).toContain("9223372036854775807");
     }
+  });
+});
+
+describe("arguments on the page", () => {
+  const fields = fieldsFromSchema(schema);
+  const words = (html: string) =>
+    html
+      .replace(/<svg[^]*?<\/svg>/g, "")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  const label = (name: string, value = "") =>
+    renderToStaticMarkup(
+      createElement(Argument, {
+        field: fields.find((field) => field.name === name)!,
+        value,
+        onChange: () => {},
+      }),
+    );
+
+  test("the overview says each argument's type, and in words which are required", () => {
+    const html = renderToStaticMarkup(
+      createElement(FieldsList, {
+        fields: fields.map((field) => ({
+          ...field,
+          examples: field.name === "times" ? ["3"] : field.name === "ratio" ? ["1", "2"] : [],
+        })),
+      }),
+    );
+    expect(words(html)).toBe(
+      [
+        "Arguments 6",
+        "message * required string Text",
+        "times * required integer Example 3",
+        "ratio number Examples 1, 2",
+        "shout boolean",
+        "tone enum plain | warm",
+        "meta json",
+      ].join(" "),
+    );
+    // The type's colour only repeats its word
+    expect([...html.matchAll(/data-tone="(\w+)"/g)].map((match) => match[1])).toEqual([
+      "string",
+      "number",
+      "number",
+      "number",
+      "choice",
+      "object",
+    ]);
+  });
+
+  test("a label has the name, the type and the word required; its input has the name alone", () => {
+    expect(words(label("message"))).toBe("message * required string Text");
+    expect(label("message")).toContain('aria-label="message"');
+    expect(label("message")).toContain('aria-required="true"');
+    expect(words(label("ratio"))).toBe("ratio number");
+    expect(label("ratio")).not.toContain("aria-required");
+    // A checkbox stands before its label's words; every other input stands under them
+    const order = (html: string) => html.search(/<(input|textarea|button)/) < html.indexOf("<code>");
+    expect(["shout", "message", "tone", "meta"].map((name) => order(label(name)))).toEqual([
+      true,
+      false,
+      false,
+      false,
+    ]);
+    expect(label("tone", "warm")).toContain("<span>warm</span>");
+    expect(label("tone")).toContain("<span>Choose…</span>");
+  });
+
+  test("a required choice, which is a button, says so with its description", () => {
+    const [field] = fieldsFromSchema({
+      type: "object",
+      properties: { tone: { enum: ["plain"], description: "How" } },
+      required: ["tone"],
+    });
+    const html = renderToStaticMarkup(
+      createElement(Argument, { field: field!, value: "", onChange: () => {} }),
+    );
+    const described = html.match(/aria-describedby="([^"]+)"/)![1]!.split(" ");
+    expect(
+      described.map((id) => html.match(new RegExp(`id="${id}"[^>]*>([^<]*)<`))![1]),
+    ).toEqual(["required", "How"]);
+  });
+
+  test("JSON is coloured while it is typed, and never changed", () => {
+    const code = '{"a": 1.5e3, "b": [true, null], "c": "x 1", "open: 2\n  "next": 3';
+    const html = renderToStaticMarkup(createElement(JsonCode, { code }));
+    expect(
+      [...html.matchAll(/<span class="tok-(\w+)">([^<]*)<\/span>/g)].map((m) => [
+        m[1],
+        m[2]!.replaceAll("&quot;", '"'),
+      ]),
+    ).toEqual([
+      ["attr", '"a"'],
+      ["number", "1.5e3"],
+      ["attr", '"b"'],
+      ["literal", "true"],
+      ["literal", "null"],
+      ["attr", '"c"'],
+      ["string", '"x 1"'],
+      // A string without its end is one to the end of its line
+      ["string", '"open: 2'],
+      ["attr", '"next"'],
+      ["number", "3"],
+    ]);
+    expect(html.replace(/<[^>]+>/g, "").replaceAll("&quot;", '"')).toBe(code);
   });
 });

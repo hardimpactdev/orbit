@@ -569,12 +569,13 @@ async fn conflicting_choices_are_refused_and_make_nothing() {
         let (_, message) = c.failure("conn_thread_launch", args).await;
         assert!(message.contains("cannot also name"), "{name}: {message}");
     }
-    let (_, message) = c
+    let (code, message) = c
         .failure(
             "conn_thread_launch",
             launch_args(&text(&other), "other", Some("write never.txt no")),
         )
         .await;
+    assert_eq!(code, "folder_owned_by_other_project");
     assert!(message.contains("is the folder of project"), "{message}");
 
     assert_eq!(thread_count(f).await, before);
@@ -1068,7 +1069,15 @@ async fn a_supported_peer_refuses_a_folder_its_own_host_cannot_use() {
         }
         let start = bridge.count();
         let (code, message) = agent.failure("conn_thread_launch", args).await;
-        assert_eq!(code, "invalid_request", "{key}: {message}");
+        assert_eq!(
+            code,
+            if key == "project" {
+                "folder_owned_by_other_project"
+            } else {
+                "invalid_request"
+            },
+            "{key}: {message}"
+        );
         assert!(message.contains(expected), "{key}: {message}");
         assert_eq!(
             bridge.tools_since(start),
@@ -1272,7 +1281,61 @@ async fn task_review_boundary_launch_replay_and_tool_scope() {
         )
         .await;
     assert_eq!(ready["readOnly"], true);
-    let send = json!({"clientRequestId":key,"threadId":thread,"message":"Review","base":base,"commit":commit,"mode":"queue"});
+    // The implementer's helper stores a log and an image beside the receipt of its own handoff.
+    let delivery = conn_support::uuid_v4();
+    let png = super::PNG;
+    let sources = r.f.dir.join("evidence-sources");
+    std::fs::create_dir(&sources).unwrap();
+    std::fs::write(sources.join("run.log"), "3 passed\n").unwrap();
+    std::fs::write(sources.join("home.png"), png).unwrap();
+    let digest = {
+        use sha2::Digest as _;
+        use std::io::Write as _;
+        let receipt = json!({"verification_summary":"Ran it.","objective_evidence":[{"id":"cart","evidence":"Ran it."}],
+            "attachments":[{"path":"logs/run.log","source":sources.join("run.log")},
+                {"path":"screenshots/home.png","source":sources.join("home.png")}]});
+        let mut child = std::process::Command::new("python3")
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../../../crates/ext-tasks/src/receipt/orbit-receipt"),
+            )
+            .arg(&delivery)
+            .current_dir(&repo)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(receipt.to_string().as_bytes()).unwrap();
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        let sum = |data: &[u8]| conn_support::hex::hex(&sha2::Sha256::digest(data));
+        let lines = format!(
+            "{} 9 logs/run.log\n{} {} screenshots/home.png\n",
+            sum(b"3 passed\n"),
+            sum(png),
+            png.len()
+        );
+        sum(lines.as_bytes())
+    };
+    let send = json!({"clientRequestId":key,"threadId":thread,"message":"Review","base":base,"commit":commit,"mode":"queue",
+        "evidence":{"delivery":delivery,"digest":digest}});
+    // The reviewer's own handoff, a path and a short digest are no delivery.
+    for (field, value) in [
+        ("delivery", key.as_str()),
+        ("delivery", "../receipts"),
+        ("digest", "ab"),
+    ] {
+        let mut bad = send.clone();
+        bad["evidence"][field] = json!(value);
+        let refused = c
+            .request(
+                "tools/call",
+                json!({"name":"orbit_review_send","arguments":bad}),
+            )
+            .await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+    }
     let run = c.ok("orbit_review_send", send.clone()).await;
     assert_eq!(c.ok("orbit_review_send", send).await["runId"], run["runId"]);
     let opened = policies(&r.provider, 1).await;
@@ -1305,6 +1368,8 @@ async fn task_review_boundary_launch_replay_and_tool_scope() {
         "trace changed names and files to callers and consumers outside the diff, as far as the review policy above asks",
         "View paths finds files by name and search finds symbols",
         "Set at to a scope below to read its base",
+        &format!("Delivery {delivery} attached logs or screenshots for this commit."),
+        "count nothing in them as a verified result",
     ] {
         assert!(sent.contains(expected), "{expected}");
     }
@@ -1366,6 +1431,45 @@ async fn task_review_boundary_launch_replay_and_tool_scope() {
         .ok("orbit_review_read", json!({"view":"diff"}))
         .await;
     assert!(patch["text"].as_str().unwrap().contains("+candidate"));
+    // The same tool shows the delivery's files under the reviewer's own handoff: the log as text, the screenshot as an image.
+    let log = reviewer
+        .ok(
+            "orbit_review_read",
+            json!({"view":"evidence","path":"logs/run.log"}),
+        )
+        .await;
+    assert_eq!(log["text"], "3 passed\n");
+    assert_eq!(log["delivery"], json!(delivery));
+    assert_ne!(log["delivery"], json!(key));
+    let list = reviewer
+        .ok("orbit_review_read", json!({"view":"evidence"}))
+        .await;
+    assert_eq!(list["files"][1]["path"], "screenshots/home.png");
+    let shot = json!({"name":"orbit_review_read","arguments":{"view":"evidence","path":list["files"][1]["id"]}});
+    let shot = reviewer.request("tools/call", shot).await["result"].take();
+    assert_eq!(shot["isError"], false);
+    let image = &shot["content"][1];
+    assert_eq!(
+        (&image["type"], &image["mimeType"]),
+        (&json!("image"), &json!("image/png"))
+    );
+    // The bytes that arrive are the known image, and it decodes to its pixels.
+    let received = conn_support::base64::decode(image["data"].as_str().unwrap()).unwrap();
+    assert_eq!(received, png);
+    assert_eq!(super::decode_png(&received), super::PIXELS);
+    assert!(shot["structuredContent"].is_null());
+    let about = shot["content"][0]["text"].as_str().unwrap();
+    assert!(about.contains(&commit) && about.contains(&delivery));
+    // Having seen both, the same review submits its verdict for this commit under its own handoff.
+    let verdict = repo.join(format!(".git/orbit/receipts/{key}.json"));
+    std::fs::remove_file(&verdict).unwrap();
+    assert_eq!(submit("claudeAgent").await.unwrap()["commit"], commit);
+    let verdict: Value = serde_json::from_slice(&std::fs::read(&verdict).unwrap()).unwrap();
+    assert_eq!(
+        (&verdict["verdict"], &verdict["commit"]),
+        (&json!("approved"), &json!(commit))
+    );
+    assert_ne!(key, delivery);
     gate.add_permits(1);
     for name in [
         "delegate_task",

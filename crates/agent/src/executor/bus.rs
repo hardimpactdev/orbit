@@ -32,21 +32,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_nats::jetstream;
+use orbit_agent::Uplink;
 use orbit_agent_tools::agent_install;
 use orbit_incus::OutputCancel;
 use orbit_proto::jetstream::with_progress_ack;
 use orbit_proto::seal::SealKey;
-use orbit_proto::{ActionRequest, ActionResult, Order, Progress, rpc, subject};
+use orbit_proto::{ActionRequest, ActionResult, Order, Progress, ask, rpc};
 use uuid::Uuid;
 
 use super::{
     Context, cancellation, dispatch, dispatch_owned, journal::Journal, node_remove, progress,
 };
-use crate::orders::{
-    ACK_WAIT, ClaimBusy, JetStreamReceipts, OrderConsumer, OrderDelivery, OrderHandler,
-    should_stop_self,
-};
+use crate::orders::{ClaimBusy, OrderDelivery, OrderHandler, should_stop_self};
 
 /// How long a started swap may take to restart this agent. Must be at least as long as the swap's
 /// `systemctl` [`agent_install::swap::COMMAND_LIMIT`] so a slow restart never causes the old agent
@@ -78,7 +75,8 @@ pub type Runner = fn(&Context, &ActionRequest) -> ActionResult;
 /// Where this node reads orders and writes receipts.
 #[derive(Clone)]
 pub struct Bus {
-    pub client: async_nats::Client,
+    /// The connection that brings the orders, and takes their receipts and the phase reports of a running one.
+    pub uplink: Uplink,
     pub prefix: String,
     pub node: String,
     pub journal: Journal,
@@ -152,7 +150,7 @@ enum Drained {
 }
 
 impl Running {
-    fn claim(&self, order: &str) -> Result<RunningOrder, ClaimBusy> {
+    pub(super) fn claim(&self, order: &str) -> Result<RunningOrder, ClaimBusy> {
         let mut state = self.0.state.lock().expect("running orders");
         if state.running.contains_key(order) {
             return Err(ClaimBusy::Running);
@@ -347,6 +345,16 @@ impl Running {
         self.0.opened.notify_waiters();
     }
 
+    /// What became of the order `id` ([`Journal::outcome`]). No order ends while it looks.
+    pub(super) fn outcome(
+        &self,
+        journal: &Journal,
+        id: &str,
+    ) -> Result<rpc::OrderOutcomeReply, String> {
+        let state = self.0.state.lock().expect("running orders");
+        journal.outcome(id, state.running.contains_key(id))
+    }
+
     /// Signals work in flight or durably fences an order that has yet to start.
     pub(super) fn cancel(
         &self,
@@ -411,7 +419,7 @@ impl Drop for RelayHold {
     }
 }
 
-struct RunningOrder {
+pub(crate) struct RunningOrder {
     running: Running,
     order: String,
     signal: Arc<OutputCancel>,
@@ -431,7 +439,7 @@ impl Drop for RunningOrder {
 /// A prepared self-update swap paired with its exclusive swap token. If dropped without being
 /// handed to [`abandon_swap`] or [`start_swap`] (for example when writing the journal fails), its
 /// staged plan file and in-process guard are cleaned up.
-struct PreparedSwap {
+pub(crate) struct PreparedSwap {
     plan: Option<agent_install::swap::Plan>,
     token: Option<u64>,
 }
@@ -458,11 +466,24 @@ impl Drop for PreparedSwap {
     }
 }
 
-/// Platform hooks for Linux orders on the shared [`OrderConsumer`].
-struct LinuxOrderHandler {
-    bus: Bus,
-    ctx: Arc<Context>,
-    runner: Runner,
+/// Platform hooks for Linux orders, on the shared [`OrderConsumer`] and on the message bus
+/// ([`orbit_agent::bus_orders`]) alike. The handlers of one agent share its context and its running orders.
+#[derive(Clone)]
+pub(crate) struct LinuxOrderHandler {
+    pub(super) bus: Bus,
+    pub(super) ctx: Arc<Context>,
+    pub(super) runner: Runner,
+}
+
+impl LinuxOrderHandler {
+    /// Carries out the orders that come over the connection of `bus`, with `ctx` at hand.
+    pub(crate) fn new(bus: Bus, ctx: Arc<Context>) -> Self {
+        Self {
+            bus,
+            ctx,
+            runner: dispatch,
+        }
+    }
 }
 
 impl OrderHandler for LinuxOrderHandler {
@@ -540,10 +561,8 @@ impl OrderHandler for LinuxOrderHandler {
         if fresh {
             self.bus.changed.notify_one();
         }
-        // The switched broker takes this connection away, so the Hub needs the answer first.
-        if order.kind == orbit_proto::action::HUB_SWITCH_EXECUTE && result.ok {
-            super::hub_switch::follow(&self.ctx).await;
-        }
+        // Another broker takes the connection away that may have brought this order, so the Hub needs the answer first.
+        super::hub_switch::settled(&self.ctx, &order.kind).await;
         // Work that must happen after the Hub has the answer. Trigger on a journaled redelivery
         // too (`fresh == false`): if an earlier delivery journaled `node.remove` but failed to store
         // its receipt, the agent stayed running and must stop once the receipt finally lands.
@@ -551,7 +570,7 @@ impl OrderHandler for LinuxOrderHandler {
             if acked {
                 // Best-effort flush before stopping; never block forever if the Hub has
                 // already revoked this node's NATS key and kicked its connection.
-                let _ = tokio::time::timeout(Duration::from_secs(2), self.bus.client.flush()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), flush(&self.bus.uplink)).await;
             }
             let ctx = Arc::clone(&self.ctx);
             let firewall = node_remove::FirewallCleanup::from_result(result);
@@ -561,28 +580,11 @@ impl OrderHandler for LinuxOrderHandler {
     }
 }
 
-/// Pulls and runs orders until the connection ends.
-pub async fn run(bus: Bus, ctx: Arc<Context>) -> anyhow::Result<()> {
-    run_with(bus, ctx, dispatch, ACK_WAIT).await
-}
-
-/// [`run`] with `runner` carrying out each order, on a consumer whose acknowledgement wait is `ack_wait`.
-pub async fn run_with(
-    bus: Bus,
-    ctx: Arc<Context>,
-    runner: Runner,
-    ack_wait: Duration,
-) -> anyhow::Result<()> {
-    let js = jetstream::new(bus.client.clone());
-    let prefix = bus.prefix.clone();
-    let consumer = Arc::new(OrderConsumer {
-        node: bus.node.clone(),
-        journal: bus.journal.clone(),
-        seal: Arc::clone(&bus.seal),
-        receipts: JetStreamReceipts::new(js.clone(), prefix.clone(), bus.node.clone()),
-        handler: LinuxOrderHandler { bus, ctx, runner },
-    });
-    consumer.run(&js, &prefix, ack_wait).await
+/// Sends what the NATS connection still holds. An answer over the message bus does not wait in the client.
+async fn flush(uplink: &Uplink) {
+    if let Some(client) = uplink.nats() {
+        let _ = client.flush().await;
+    }
 }
 
 /// Gives up a swap whose order's receipt was never stored: the running version stays, the install
@@ -637,13 +639,11 @@ async fn start_swap(
     let plan_id = plan.id;
     let node = super::tools::install_node(ctx);
     let (launch_node, launch_plan) = (node.clone(), plan.clone());
-    let client = bus.client.clone();
+    let uplink = bus.uplink.clone();
     let swap = swap_when_drained(
         &bus.running,
         generation,
-        async move {
-            let _ = client.flush().await;
-        },
+        async move { flush(&uplink).await },
         move || agent_install::start(&launch_node, &launch_plan),
         move || agent_install::release_swap(plan_id),
         BACKGROUND_SETTLE,
@@ -810,14 +810,13 @@ impl LinuxOrderHandler {
             };
             (result, agent_install::take_pending().map(PreparedSwap::new))
         });
-        let subject = subject::progress(&self.bus.prefix, &self.bus.node);
         let forward = async {
             loop {
                 tokio::select! {
                     done = &mut work => {
                         // Phases reported just before the end still go out, in order.
                         while let Ok(p) = phases.try_recv() {
-                            publish_progress(&self.bus, &subject, &p).await;
+                            publish_progress(&self.bus.uplink, &p).await;
                         }
                         return done.unwrap_or_else(|err| {
                             (
@@ -829,7 +828,7 @@ impl LinuxOrderHandler {
                             )
                         });
                     }
-                    Some(p) = phases.recv() => publish_progress(&self.bus, &subject, &p).await,
+                    Some(p) = phases.recv() => publish_progress(&self.bus.uplink, &p).await,
                 }
             }
         };
@@ -837,11 +836,11 @@ impl LinuxOrderHandler {
     }
 }
 
-/// Sends one phase report. Plain NATS: a lost report changes nothing, the receipt names every phase.
-async fn publish_progress(bus: &Bus, subject: &str, p: &Progress) {
+/// Sends one phase report. A lost one changes nothing: the receipt names every phase.
+async fn publish_progress(uplink: &Uplink, p: &Progress) {
     tracing::info!(order = %p.order, phase = %p.phase, state = %p.state, seconds = ?p.seconds, "phase");
     if let Ok(body) = serde_json::to_vec(p)
-        && let Err(err) = bus.client.publish(subject.to_owned(), body.into()).await
+        && let Err(err) = uplink.tell(ask::PROGRESS, body).await
     {
         tracing::debug!(%err, order = %p.order, "progress not sent");
     }
@@ -849,12 +848,41 @@ async fn publish_progress(bus: &Bus, subject: &str, p: &Progress) {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
+    use async_nats::jetstream;
     use chrono::Utc;
     use futures::StreamExt as _;
-    use orbit_proto::{Receipt, action, stream};
+    use orbit_proto::{Receipt, action, stream, subject};
 
     use super::*;
+    use crate::orders::{ACK_WAIT, JetStreamReceipts, OrderConsumer};
     use crate::test_nats::Nats;
+
+    /// Pulls and runs orders until the connection ends, with `runner` carrying out each, on a consumer whose acknowledgement wait is
+    /// `ack_wait`.
+    async fn run_with(
+        bus: Bus,
+        ctx: Arc<Context>,
+        runner: Runner,
+        ack_wait: Duration,
+    ) -> anyhow::Result<()> {
+        let client = bus.uplink.nats();
+        let js =
+            jetstream::new(client.context("only a NATS connection brings orders from JetStream")?);
+        let prefix = bus.prefix.clone();
+        let consumer = Arc::new(OrderConsumer {
+            node: bus.node.clone(),
+            journal: bus.journal.clone(),
+            seal: Arc::clone(&bus.seal),
+            receipts: JetStreamReceipts::new(js.clone(), prefix.clone(), bus.node.clone()),
+            handler: LinuxOrderHandler { bus, ctx, runner },
+        });
+        consumer.run(&js, &prefix, ack_wait).await
+    }
+
+    async fn run(bus: Bus, ctx: Arc<Context>) -> anyhow::Result<()> {
+        run_with(bus, ctx, dispatch, ACK_WAIT).await
+    }
 
     static IMPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -866,6 +894,47 @@ mod tests {
             return ActionResult::success(req.id, serde_json::json!({"outcome": "ok"}));
         }
         ActionResult::success(req.id, serde_json::json!({"kind": req.kind}))
+    }
+
+    /// Phase reports go over the message bus in order. One that the Hub does not take, and a Hub that is away, hold up nothing.
+    #[tokio::test]
+    async fn progress_goes_over_the_bus_in_order_and_never_holds_up_the_order() {
+        use crate::test_bus::{Line, eventually};
+
+        let mut line = Line::start().await;
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&heard);
+        let answer = move |report: &[u8]| {
+            let report: Progress = serde_json::from_slice(report).unwrap();
+            let refused = report.phase == "refused";
+            told.lock().unwrap().push(report.phase);
+            if refused {
+                return Err(orbit_bus_proto::Refusal::new("hub.failed", "synthetic"));
+            }
+            Ok(b"null".to_vec())
+        };
+        line.answer(ask::PROGRESS, answer).await;
+        let report = |phase: &str| Progress {
+            order: "op.0".into(),
+            phase: phase.into(),
+            state: "running".into(),
+            seconds: None,
+            detail: None,
+        };
+        let uplink = line.uplink();
+        for phase in ["one", "refused", "two"] {
+            publish_progress(&uplink, &report(phase)).await;
+        }
+        assert_eq!(*heard.lock().unwrap(), ["one", "refused", "two"]);
+        line.cut().await;
+        let hub = line.node.hub();
+        eventually("the Hub is away", || {
+            *hub.borrow() == orbit_bus_proto::control::HubPresence::Offline
+        })
+        .await;
+        let began = std::time::Instant::now();
+        publish_progress(&uplink, &report("nobody")).await;
+        assert!(began.elapsed() < Duration::from_secs(1));
     }
 
     /// A broker relocation switches an agent through the broker it leaves. The Hub waits for that order's receipt there,
@@ -884,16 +953,18 @@ mod tests {
             .unwrap();
         let client = async_nats::connect(&old.url).await.unwrap();
         let mut ctx = crate::executor::tests::ctx();
-        ctx.nats_url.clone_from(&old.url);
-        ctx.nats = Some(crate::executor::Nats {
-            client: client.clone(),
-            runtime: tokio::runtime::Handle::current(),
-        });
+        ctx.broker = crate::executor::hub_switch::Broker::new(&old.url);
+        ctx.broker.connected(client.clone(), &old.url);
+        ctx.link = Some(crate::executor::Link::new(Uplink::over_nats(
+            client.clone(),
+            prefix,
+            node,
+        )));
         let state = ctx.roles.state.clone();
         let journal_dir = tempfile::tempdir().unwrap();
         let seal = Arc::new(SealKey::generate());
         let bus = Bus {
-            client: client.clone(),
+            uplink: Uplink::over_nats(client.clone(), prefix, node),
             prefix: prefix.into(),
             node: node.into(),
             journal: Journal::open(journal_dir.path()).unwrap(),
@@ -1018,7 +1089,7 @@ mod tests {
         let journal_dir = tempfile::tempdir().unwrap();
         let seal = Arc::new(SealKey::generate());
         let bus = Bus {
-            client: client.clone(),
+            uplink: Uplink::over_nats(client.clone(), prefix, node),
             prefix: prefix.into(),
             node: node.into(),
             journal: Journal::open(journal_dir.path()).unwrap(),

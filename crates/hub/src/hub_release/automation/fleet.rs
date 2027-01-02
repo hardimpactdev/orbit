@@ -871,7 +871,10 @@ async fn retry_targets(
         let Some(node) = db::get_node(&name).await? else {
             return Ok(None);
         };
-        if !eligible(app_state, &node) || !converges(&node) {
+        let Some(platform) = Platform::for_node(&node) else {
+            return Ok(None);
+        };
+        if !eligible(app_state, &node) || !platform.is_linux() {
             return Ok(None);
         }
         if let Some(sha) = agent_sha {
@@ -879,7 +882,7 @@ async fn retry_targets(
             else {
                 return Ok(None);
             };
-            if outdated(&tool, sha) {
+            if outdated(&tool, sha, platform) {
                 return Ok(None);
             }
         }
@@ -1583,14 +1586,12 @@ const MAC_INSTALL_FAILED: &str = "tool.agent_install_failed";
 
 /// Online Linux and macOS nodes with a managed agent take part in a rollout.
 pub(super) fn eligible(app_state: &AppState, node: &db::Node) -> bool {
-    node.agent
-        && Platform::for_node(&node.platform).is_some()
-        && app_state.presence.is_online(&node.name)
+    node.agent && Platform::for_node(node).is_some() && app_state.presence.is_online(&node.name)
 }
 
 /// Only Linux nodes run `node.converge`. A macOS node takes a new agent through `tool.update`.
 pub(super) fn converges(node: &db::Node) -> bool {
-    Platform::for_node(&node.platform) == Some(Platform::LinuxX86_64)
+    Platform::for_node(node).is_some_and(Platform::is_linux)
 }
 
 fn risk(node: &db::Node, serving_node: Option<&str>) -> u8 {
@@ -1615,6 +1616,10 @@ struct Batch {
     nodes: Vec<String>,
     /// Linux agent Tools the converge pins to the new commit.
     repin: Vec<Tool>,
+    /// Whether `repin` includes a Linux `x86_64` node.
+    repin_x86_64: bool,
+    /// Whether `repin` includes a Linux `aarch64` node.
+    repin_aarch64: bool,
     /// macOS agent Tools that each take the new commit through their own `tool.update`.
     macos: Vec<Tool>,
     behind: bool,
@@ -1662,11 +1667,16 @@ impl Batch {
         let mut batch = Self {
             nodes: Vec::with_capacity(nodes.len()),
             repin: Vec::new(),
+            repin_x86_64: false,
+            repin_aarch64: false,
             macos: Vec::new(),
             behind: false,
         };
         for node in nodes {
-            let linux = converges(&node);
+            let Some(platform) = Platform::for_node(&node) else {
+                continue;
+            };
+            let linux = platform.is_linux();
             if let Some(sha) = agent_sha
                 && let Some(tool) =
                     tools::find(&node.name, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE).await?
@@ -1677,7 +1687,7 @@ impl Batch {
                     }
                     continue;
                 }
-                if !outdated(&tool, sha) {
+                if !outdated(&tool, sha, platform) {
                     let heartbeat = app_state.presence.online_agent(&node.name);
                     let running = heartbeat
                         .as_ref()
@@ -1685,6 +1695,11 @@ impl Batch {
                         .or(tool.installed_version.as_deref());
                     batch.behind |= running != Some(sha);
                 } else {
+                    match platform {
+                        Platform::LinuxX86_64 => batch.repin_x86_64 = true,
+                        Platform::LinuxAarch64 => batch.repin_aarch64 = true,
+                        Platform::DarwinArm64 => {}
+                    }
                     batch.repin.push(tool);
                 }
             }
@@ -1744,8 +1759,16 @@ async fn macos_tool_settled_and_migrated(
     has_completed_fixed_path_migration(&tool.node).await
 }
 
-fn outdated(tool: &Tool, sha: &str) -> bool {
-    tool.desired_version.as_deref() != Some(sha) || tool.release.is_none()
+fn outdated(tool: &Tool, sha: &str, expected: Platform) -> bool {
+    tool.desired_version.as_deref() != Some(sha)
+        || tool.release.as_ref().is_none_or(|release| {
+            orbit_hub_core::release_assets::own_pin_target(&release.url)
+                .is_some_and(|(_, platform)| platform != expected)
+                || release
+                    .manifest
+                    .as_deref()
+                    .is_some_and(|manifest| manifest.platform != expected.as_str())
+        })
 }
 
 /// Starts a `tool.update` for eligible macOS agents using verified retained signed pins only.
@@ -2210,9 +2233,18 @@ where
     }
     let mut rollout =
         Rollout::new(hub_sha, agent_sha, batch.nodes).continuing(fleet.latest.as_ref());
-    let pin = if let Some(sha) = agent_sha.filter(|_| !batch.repin.is_empty()) {
+    let x86_pin = if let Some(sha) = agent_sha.filter(|_| batch.repin_x86_64) {
         Some(
             resolve_pin(sha.to_owned(), Platform::LinuxX86_64)
+                .await
+                .map(|resolved| resolved.release),
+        )
+    } else {
+        None
+    };
+    let arm_pin = if let Some(sha) = agent_sha.filter(|_| batch.repin_aarch64) {
+        Some(
+            resolve_pin(sha.to_owned(), Platform::LinuxAarch64)
                 .await
                 .map(|resolved| resolved.release),
         )
@@ -2228,31 +2260,42 @@ where
             return Ok(Work::Idle);
         }
         rollout.nodes = batch.nodes;
-        let pin = if batch.repin.is_empty() {
+        let x86_release = if !batch.repin_x86_64 {
             None
         } else {
-            let Some(pin) = pin else {
-                // A node joined or lost its pin after the prepare read.
+            let Some(pin) = x86_pin else {
+                // A Linux x86_64 node joined or lost its pin after the prepare read.
                 return Ok(Work::Recheck);
             };
-            Some(pin)
-        };
-        let resolved_pin = match pin {
-            Some(Ok(release)) => {
-                agent_sha.map(|sha| crate::operations::converge::DeferredAgentPin {
-                    sha: sha.to_owned(),
-                    release,
-                })
-            }
-            Some(Err(err)) => {
-                // Preserve `operation.target_busy` precedence before reporting a pin error.
-                crate::api::nodes::ensure_no_node_claim(app_state, &rollout.nodes).await?;
-                for node in &rollout.nodes {
-                    crate::api::nodes::ensure_no_running_node_operation(node).await?;
+            match pin {
+                Ok(release) => Some(release),
+                Err(err) => {
+                    return check_busy_before_error(app_state, &rollout.nodes, err).await;
                 }
-                return Err(err);
             }
-            None => None,
+        };
+        let arm_release = if !batch.repin_aarch64 {
+            None
+        } else {
+            let Some(pin) = arm_pin else {
+                // A Linux aarch64 node joined or lost its pin after the prepare read.
+                return Ok(Work::Recheck);
+            };
+            match pin {
+                Ok(release) => Some(release),
+                Err(err) => {
+                    return check_busy_before_error(app_state, &rollout.nodes, err).await;
+                }
+            }
+        };
+        let resolved_pin = if x86_release.is_some() || arm_release.is_some() {
+            agent_sha.map(|sha| crate::operations::converge::DeferredAgentPin {
+                sha: sha.to_owned(),
+                release: x86_release,
+                linux_aarch64: arm_release,
+            })
+        } else {
+            None
         };
         let admitted =
             converge::admit_fleet(app_state, &rollout.nodes, &batch.repin, resolved_pin).await?;
@@ -2287,6 +2330,19 @@ where
     })
     .await?;
     Ok(RolloutOutcome { work, macos_wait })
+}
+
+/// Preserves `operation.target_busy` precedence before reporting a pin resolution error.
+async fn check_busy_before_error<T>(
+    app_state: &AppState,
+    nodes: &[String],
+    err: api::ApiError,
+) -> api::ApiResult<T> {
+    crate::api::nodes::ensure_no_node_claim(app_state, nodes).await?;
+    for node in nodes {
+        crate::api::nodes::ensure_no_running_node_operation(node).await?;
+    }
+    Err(err)
 }
 
 #[cfg(test)]

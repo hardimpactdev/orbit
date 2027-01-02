@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use conn_client::ConnectionStatus;
 use conn_preview_driver::PagePolicy;
+use conn_state::thread_tabs::TabId;
 use conn_state::{BrowserTabId, PanelOwner, PanelSurface};
 use gpui_kit::Context;
 use tokio::sync::mpsc;
@@ -266,24 +267,44 @@ impl ConnMacApp {
             .right_panel
             .read(cx)
             .has_unsaved_work(owner, &surface, cx);
-        if unsaved {
-            let tabs = self
-                .thread_panels
-                .tabs_mut(owner, &mut self.right_panel_tabs);
-            if let Some(tabs) = tabs
-                && let Some(id) = tabs.id_of(&surface).cloned()
-            {
-                tabs.keep(&id);
-            }
-            self.close_kept_pull_request(owner, cx);
-        } else if self.thread_panels.owner() == Some(owner) {
-            self.close_right_panel_tab(&surface, cx);
+        let tabs = self
+            .thread_panels
+            .tabs_mut(owner, &mut self.right_panel_tabs);
+        let Some((tabs, id)) = tabs.and_then(|tabs| {
+            // A browser or an add-on has one tab in a thread.
+            let id = tabs.id_of(&surface).cloned()?;
+            Some((tabs, id))
+        }) else {
             return;
-        } else {
-            self.thread_panels.close_parked_tab(owner, &surface);
-            self.right_panel
-                .update(cx, |panel, cx| panel.close_followed(owner, &surface, cx));
+        };
+        if !unsaved {
+            self.close_tab_of(owner, &id, cx);
+            return;
         }
+        tabs.keep(&id);
+        self.save_thread_panels(cx);
+        self.sync_preview_host(cx);
+        cx.notify();
+    }
+
+    /// Closes tab `id` of thread `owner`, whether the thread shows or not.
+    pub(super) fn close_tab_of(
+        &mut self,
+        owner: &PanelOwner,
+        id: &TabId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let tabs = self.thread_panels.tabs(owner, &self.right_panel_tabs);
+        let Some(surface) = tabs.and_then(|tabs| tabs.surface(id)).cloned() else {
+            return;
+        };
+        if self.thread_panels.owner() == Some(owner) {
+            self.close_open_tab(id, cx);
+            return;
+        }
+        self.thread_panels.close_parked_tab(owner, id);
+        self.right_panel
+            .update(cx, |panel, cx| panel.close_followed(owner, &surface, cx));
         self.save_thread_panels(cx);
         self.sync_preview_host(cx);
         cx.notify();

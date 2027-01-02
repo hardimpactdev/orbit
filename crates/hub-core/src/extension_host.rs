@@ -7,23 +7,34 @@ use laravel::{
     crypt::Encrypted,
     db::{Connection, Row},
 };
+use orbit_extension::task_insights::{Cursor, FactsCall, Unavailable};
 use orbit_extension::{
-    CaddyMetricsListener, CaddyMetricsTargets, ConnEnvironmentAccess, DatabaseConnection,
-    DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget, DockerProcess,
-    ExporterConverge, ExporterConverged, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner,
-    Host, HostLock, HostResult, InstanceFacts, LinuxTaskNode, NodeFacts, OperationFacts,
-    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal,
-    RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, TaskPageAsk, TaskPageFacts,
-    TaskSlots, TaskTurnStatus, Transactions, live::PendingEvent, task_groups::TaskEnd,
+    BusMetrics, CaddyMetricsListener, CaddyMetricsTargets, ConnEnvironmentAccess,
+    DatabaseConnection, DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget,
+    DockerProcess, ExporterConverge, ExporterConverged, GitHubContentsAccess, GitHubQueueAccess,
+    GitHubRunner, Host, HostLock, HostResult, InstanceFacts, LinuxTaskNode, NodeFacts,
+    OperationFacts, OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts,
+    Refusal, RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, TaskPageAsk,
+    TaskPageFacts, TaskSlots, TaskTurnStatus, Transactions,
+    counters::{EndedTask, EventCounters, ModelLabel, ReviewVerdict},
+    live::PendingEvent,
+    task_groups::TaskEnd,
+};
+use orbit_proto::dashboard::{
+    Access, Query, Reach, Reason, Reply, Scope, databases as databases_insight,
+    processes as processes_insight, routes as routes_insight, runs,
 };
 use orbit_proto::instance::AgentHomeFile;
 use orbit_proto::instance_check::{Check, Checked, Commit};
+use orbit_proto::rpc::{Answer, Call, CallError};
 use uuid::Uuid;
 
 use crate::{
     AppState, api,
+    bus::Callee,
     db::{self, databases, instances, processes, routes},
     locks::{self, Key, ResourceKind},
+    node_id::NodeId,
     realtime,
 };
 
@@ -41,8 +52,7 @@ pub(crate) async fn node_facts(
     let templates = db::provider_approval::load()
         .await
         .map_err(db_error)?
-        .templates()
-        .map(orbit_proto::provider_cli::ApprovedSet::digest);
+        .template_digest();
     Ok(nodes
         .into_iter()
         .map(|node| {
@@ -159,25 +169,40 @@ impl<S> HubHost<S> {
         kind: &str,
         params: serde_json::Value,
     ) -> HostResult<serde_json::Value> {
+        self.metrics_receipt(node, kind, params)
+            .await?
+            .into_result()
+            .map_err(|error| metrics_refusal(&error))
+    }
+
+    /// The agent's answer to a Metrics order. An error means that there is none: nobody knows whether the agent did the order, or
+    /// still will.
+    async fn metrics_receipt(
+        &self,
+        node: &str,
+        kind: &str,
+        params: serde_json::Value,
+    ) -> HostResult<orbit_proto::ActionResult> {
         outside_transaction()?;
         // A resumed node lifecycle reads current Metrics placement again and sends fresh intent.
-        crate::operations::send_order(&self.state, node, kind, params, Uuid::new_v4().to_string())
+        let id = Uuid::new_v4().to_string();
+        crate::operations::send_order_receipt(&self.state, node, kind, params, id)
             .await
-            .map_err(|error| {
-                let code = match error.code() {
-                    "action.unknown" | "node.unsupported_platform" => {
-                        "metrics.agent_upgrade_required"
-                    }
-                    orbit_proto::rpc::CANCELLED => orbit_proto::rpc::CANCELLED,
-                    _ => "metrics.exporter_action_failed",
-                };
-                Refusal::conflict(code, orbit_redact::redact_credentials(error.message()))
-            })
+            .map_err(|error| metrics_refusal(&error))
     }
 
     pub fn new(state: Arc<AppState>, resources: S) -> Self {
         Self { state, resources }
     }
+}
+
+fn metrics_refusal(error: &orbit_proto::ActionError) -> Refusal {
+    let code = match error.code() {
+        "action.unknown" | "node.unsupported_platform" => "metrics.agent_upgrade_required",
+        orbit_proto::rpc::CANCELLED => orbit_proto::rpc::CANCELLED,
+        _ => "metrics.exporter_action_failed",
+    };
+    Refusal::conflict(code, orbit_redact::redact_credentials(error.message()))
 }
 
 pub fn db_error(error: laravel::Error) -> Refusal {
@@ -329,6 +354,91 @@ fn classify_metrics_reply(
     }
 }
 
+async fn task_turn_status(
+    state: &AppState,
+    instance_id: i64,
+    environment_id: &str,
+    thread_id: &str,
+    run_id: &str,
+    base_commit: Option<&str>,
+) -> HostResult<TaskTurnStatus> {
+    outside_transaction()?;
+    let Some(instance) = instances::get(instance_id).await.map_err(db_error)? else {
+        return Ok(TaskTurnStatus::Failed {
+            message: "The task Instance no longer exists.".into(),
+        });
+    };
+    if instance.is_production() || instance.status != instances::status::ACTIVE {
+        return Ok(TaskTurnStatus::Failed {
+            message: format!(
+                "The task Instance is no longer active (status: {}).",
+                instance.status
+            ),
+        });
+    }
+    if !instances::restricted_guest(instance_id)
+        .await
+        .map_err(db_error)?
+    {
+        return Ok(TaskTurnStatus::Failed {
+            message: "The task Instance is no longer a restricted guest.".into(),
+        });
+    }
+    // Relay errors and rejected metric bodies can contain credentials or provider text.
+    let unknown = |reason: &'static str, error: Option<&Refusal>| {
+        tracing::warn!(
+            instance_id,
+            node = %instance.node,
+            environment_id,
+            thread_id,
+            run_id,
+            reason,
+            code = error.map(|error| error.code),
+            http_status_class = error.map(|error| error.status / 100),
+            "Could not determine task turn status"
+        );
+        TaskTurnStatus::Unknown
+    };
+    if instance.power != instances::power::AWAKE {
+        return Ok(unknown("instance_not_awake", None));
+    }
+    if !state.presence.is_online(&instance.node) {
+        return Ok(unknown("node_offline", None));
+    }
+    let Some(env) = db::conn::get(instance_id).await.map_err(db_error)? else {
+        return Ok(TaskTurnStatus::Failed {
+            message: "The task Instance has no registered Conn environment.".into(),
+        });
+    };
+    if env.environment_id.as_deref() != Some(environment_id) {
+        return Ok(TaskTurnStatus::Failed {
+            message: "The task Instance's Conn environment changed while the turn was running."
+                .into(),
+        });
+    }
+    let Ok(uid) = u64::try_from(instance_id) else {
+        return Ok(unknown("invalid_instance_id", None));
+    };
+    match crate::conn_relay::metrics(
+        state,
+        environment_id,
+        &orbit_proto::rpc::TaskMetrics {
+            instance_id: uid,
+            thread_id: thread_id.to_owned(),
+            run_id: Some(run_id.to_owned()),
+            base_commit: base_commit.map(str::to_owned),
+        },
+    )
+    .await
+    {
+        Ok(reply) => Ok(match classify_metrics_reply(thread_id, run_id, reply) {
+            TaskTurnStatus::Unknown => unknown("metrics_rejected", None),
+            status => status,
+        }),
+        Err(error) => Ok(unknown("metrics_failed", Some(&error))),
+    }
+}
+
 /// The slots of its node that the wake of Linux task Instance `instance` needs, beside those taken without it.
 async fn wake_task_slots(instance: i64) -> HostResult<TaskSlots> {
     let copy = instances::get(instance)
@@ -343,6 +453,145 @@ async fn wake_task_slots(instance: i64) -> HostResult<TaskSlots> {
             .await
             .map_err(db_error)?,
     })
+}
+
+/// Whether node `consumer`, which is called `name` now, has access to node `serving`: it is that node, holds a grant to it or has
+/// Hub authority. No node has access to one that is gone.
+async fn reaches_node(
+    state: &AppState,
+    consumer: NodeId,
+    name: &str,
+    serving: NodeId,
+) -> laravel::Result<bool> {
+    Ok(db::node_ids::name(serving).await?.is_some()
+        && (consumer == serving
+            || db::access::holds_grant(consumer, serving).await?
+            || crate::access::has_hub_authority(state, name).await?))
+}
+
+/// What the node with the identity `id` is called now; none for a text that is no identity and for a node that is gone.
+async fn node_called(id: &str) -> HostResult<Option<String>> {
+    let Ok(id) = id.parse() else {
+        return Ok(None);
+    };
+    db::node_ids::name(id).await.map_err(db_error)
+}
+
+/// The answer of the node with the identity `node_id` to one call about the Tasks report.
+async fn task_insights<C: Call>(state: &AppState, node_id: &str, call: &C) -> HostResult<C::Reply> {
+    metrics_answer_or(state, node_id, call, || Unavailable::Node.refusal()).await
+}
+
+/// The answer of that node to one call about the public advisories.
+async fn advisories<C: Call>(state: &AppState, node_id: &str, call: &C) -> HostResult<C::Reply> {
+    metrics_answer_or(state, node_id, call, || {
+        Refusal::new(
+            502,
+            "dependencies.advisories_unavailable",
+            "The Metrics node could not read the vulnerability advisories. Check that it is online and that its agent is up to date.",
+        )
+    })
+    .await
+}
+
+/// The answer of the node with the identity `node_id` that runs Metrics to `call`, or `refusal`. The log names the code of a
+/// failure and nothing else that the node said.
+async fn metrics_answer_or<C: Call>(
+    state: &AppState,
+    node_id: &str,
+    call: &C,
+    refusal: impl Fn() -> Refusal,
+) -> HostResult<C::Reply> {
+    outside_transaction()?;
+    let unavailable = |code: &str| {
+        tracing::warn!(kind = C::KIND, code, "the Metrics node gave no answer");
+        Err(refusal())
+    };
+    let Some(node) = node_called(node_id).await? else {
+        return unavailable("node.gone");
+    };
+    let Some(callee) = Callee::find(state, &node).await.map_err(db_error)? else {
+        return unavailable("node.no_seal_key");
+    };
+    let retry = crate::operations::call_retry_window(state, &node)
+        .await
+        .map_err(db_error)?;
+    let wait = crate::operations::call_timeout(C::KIND);
+    match callee.answer(state, call, wait, retry).await {
+        Ok(Answer::Ok(reply)) => Ok(reply),
+        Ok(Answer::Error(error)) => unavailable(error.split(':').next().unwrap_or_default()),
+        Err(CallError::NoResponders) => unavailable("rpc.no_responders"),
+        Err(CallError::TimedOut) => unavailable("rpc.timed_out"),
+        Err(CallError::Failed(_)) => unavailable("rpc.failed"),
+    }
+}
+
+async fn scan_dependencies(
+    state: &AppState,
+    instance: &InstanceFacts,
+    branch: Option<&str>,
+) -> HostResult<orbit_proto::dependencies::Inventory> {
+    outside_transaction()?;
+    let request = orbit_proto::rpc::DependencyScan {
+        instance_id: u64::try_from(instance.id)
+            .map_err(|_| Refusal::new(500, "internal", "Invalid Instance ID."))?,
+        production: instance.production,
+        branch: branch.map(str::to_owned),
+    };
+    crate::operations::call(state, &instance.node, &request)
+        .await
+        .map_err(|error| {
+            let (kind, detail) = error.split_once(": ").unwrap_or(("", ""));
+            let (status, code) = match kind {
+                "dependencies.lockfile_invalid" => (422, "dependencies.lockfile_invalid"),
+                "dependencies.inventory_too_large" => (422, "dependencies.inventory_too_large"),
+                "dependencies.checkout_unusable" => (409, "dependencies.checkout_unusable"),
+                "instance.workspace_unavailable" => (409, "instance.workspace_unavailable"),
+                "dependencies.lockfile_unreadable" => (502, "dependencies.lockfile_unreadable"),
+                _ => {
+                    return Refusal::new(
+                        502,
+                        "dependencies.agent_unavailable",
+                        "The owning node could not scan the Instance workspace.",
+                    );
+                }
+            };
+            Refusal::new(status, code, detail.to_owned())
+        })
+}
+
+/// The answer of the node with the identity `node_id` to one question that its Metrics answers, unless `fault` finds that it is none,
+/// or why there is none. An agent that does not know the question yet refuses it, which is no answer either.
+async fn metrics_answer<C: Call>(
+    state: &AppState,
+    node_id: &str,
+    query: &C,
+    fault: fn(&C::Reply, &C) -> Option<Reason>,
+) -> HostResult<Result<C::Reply, Reason>> {
+    outside_transaction()?;
+    let gap = |reason| {
+        tracing::warn!(kind = C::KIND, ?reason, "the Metrics node gave no answer");
+        Ok(Err(reason))
+    };
+    let Some(node) = node_called(node_id).await? else {
+        return gap(Reason::Unavailable);
+    };
+    let callee = Callee::find(state, &node).await.map_err(db_error)?;
+    let Some(callee) = callee else {
+        return gap(Reason::Unavailable);
+    };
+    let retry = crate::operations::call_retry_window(state, &node)
+        .await
+        .map_err(db_error)?;
+    let wait = crate::operations::call_timeout(C::KIND);
+    match callee.answer(state, query, wait, retry).await {
+        Ok(Answer::Ok(reply)) => match fault(&reply, query) {
+            None => Ok(Ok(reply)),
+            Some(reason) => gap(reason),
+        },
+        Err(CallError::TimedOut) => gap(Reason::TimedOut),
+        Ok(Answer::Error(_)) | Err(_) => gap(Reason::Unavailable),
+    }
 }
 
 pub fn outside_transaction() -> HostResult<()> {
@@ -453,6 +702,13 @@ pub trait Resources: Send + Sync + 'static {
     fn projects_by_id<'a>(&'a self, ids: &'a [i64])
     -> BoxFuture<'a, HostResult<Vec<ProjectFacts>>>;
 
+    fn sync_task_head(
+        &self,
+        id: i64,
+        delivered: Commit,
+        published: Commit,
+    ) -> BoxFuture<'_, HostResult<()>>;
+
     fn prepare_task_merge(
         &self,
         id: i64,
@@ -530,6 +786,12 @@ pub trait Resources: Send + Sync + 'static {
         id: i64,
         process: DockerProcess,
     ) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
+
+    fn process_reconcile_starts<'a>(
+        &'a self,
+        id: i64,
+        process: &'a DockerProcess,
+    ) -> BoxFuture<'a, HostResult<bool>>;
 
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
 
@@ -690,6 +952,39 @@ impl<S: Resources> Host for HubHost<S> {
         Box::pin(async {
             outside_transaction()?;
             db::deployments::recent_settled().await.map_err(db_error)
+        })
+    }
+
+    fn deployed_instance(
+        &self,
+        id: i64,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::InstanceDeployed>>> {
+        Box::pin(async move {
+            db::deployments::deployed_instance(id)
+                .await
+                .map_err(db_error)
+        })
+    }
+
+    fn deployed_instances(
+        &self,
+    ) -> BoxFuture<'_, HostResult<Vec<orbit_extension::InstanceDeployed>>> {
+        Box::pin(async {
+            outside_transaction()?;
+            db::deployments::deployed_instances()
+                .await
+                .map_err(db_error)
+        })
+    }
+
+    fn production_releases(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ProductionReleases>> {
+        Box::pin(async move {
+            db::deployments::production_releases(project)
+                .await
+                .map_err(db_error)
         })
     }
 
@@ -1028,37 +1323,15 @@ impl<S: Resources> Host for HubHost<S> {
         &'a self,
         instance: &'a InstanceFacts,
     ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
-        Box::pin(async move {
-            outside_transaction()?;
-            let request = orbit_proto::rpc::DependencyScan {
-                instance_id: u64::try_from(instance.id)
-                    .map_err(|_| Refusal::new(500, "internal", "Invalid Instance ID."))?,
-                production: instance.production,
-            };
-            crate::operations::call(&self.state, &instance.node, &request)
-                .await
-                .map_err(|error| {
-                    let (kind, detail) = error.split_once(": ").unwrap_or(("", ""));
-                    let (status, code) = match kind {
-                        "dependencies.lockfile_invalid" => (422, "dependencies.lockfile_invalid"),
-                        "dependencies.inventory_too_large" => {
-                            (422, "dependencies.inventory_too_large")
-                        }
-                        "instance.workspace_unavailable" => (409, "instance.workspace_unavailable"),
-                        "dependencies.lockfile_unreadable" => {
-                            (502, "dependencies.lockfile_unreadable")
-                        }
-                        _ => {
-                            return Refusal::new(
-                                502,
-                                "dependencies.agent_unavailable",
-                                "The owning node could not scan the Instance workspace.",
-                            );
-                        }
-                    };
-                    Refusal::new(status, code, detail.to_owned())
-                })
-        })
+        Box::pin(scan_dependencies(&self.state, instance, None))
+    }
+
+    fn committed_dependencies<'a>(
+        &'a self,
+        instance: &'a InstanceFacts,
+        branch: &'a str,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
+        Box::pin(scan_dependencies(&self.state, instance, Some(branch)))
     }
 
     fn task_environment(&self, id: i64) -> BoxFuture<'_, HostResult<Option<String>>> {
@@ -1072,6 +1345,57 @@ impl<S: Resources> Host for HubHost<S> {
         Box::pin(async move {
             outside_transaction()?;
             crate::conn_relay::turn(&self.state, &call).await
+        })
+    }
+
+    fn task_owner_thread(
+        &self,
+        call: orbit_proto::rpc::TaskOwnerThread,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::rpc::TaskOwnerThreadReply>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::conn_relay::task_owner_thread(&self.state, call)
+                .await
+                .map_err(db_error)
+        })
+    }
+
+    fn host_conn_environment_exists<'a>(
+        &'a self,
+        environment_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(async move {
+            Ok(db::conn::node_env_by_environment(environment_id)
+                .await
+                .map_err(db_error)?
+                .is_some())
+        })
+    }
+
+    fn file_owner_thread<'a>(
+        &'a self,
+        environment_id: &'a str,
+        thread_id: &'a str,
+        project_id: i64,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            db::thread_filings::put(environment_id, thread_id, project_id, now)
+                .await
+                .map_err(db_error)?;
+            Ok(())
+        })
+    }
+
+    fn task_deliver(
+        &self,
+        event: orbit_proto::conn::TaskDelivery,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::rpc::TaskDeliverReply>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::conn_relay::task_deliver(&self.state, event)
+                .await
+                .map_err(db_error)
         })
     }
 
@@ -1170,6 +1494,15 @@ impl<S: Resources> Host for HubHost<S> {
         self.resources.prepare_task_merge(id, round)
     }
 
+    fn sync_task_head(
+        &self,
+        id: i64,
+        delivered: Commit,
+        published: Commit,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        self.resources.sync_task_head(id, delivered, published)
+    }
+
     fn task_metrics<'a>(
         &'a self,
         environment_id: &'a str,
@@ -1218,67 +1551,16 @@ impl<S: Resources> Host for HubHost<S> {
         environment_id: &'a str,
         thread_id: &'a str,
         run_id: &'a str,
+        base_commit: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<TaskTurnStatus>> {
-        Box::pin(async move {
-            outside_transaction()?;
-            let Some(instance) = instances::get(instance_id).await.map_err(db_error)? else {
-                return Ok(TaskTurnStatus::Failed {
-                    message: "The task Instance no longer exists.".into(),
-                });
-            };
-            if instance.is_production() || instance.status != instances::status::ACTIVE {
-                return Ok(TaskTurnStatus::Failed {
-                    message: format!(
-                        "The task Instance is no longer active (status: {}).",
-                        instance.status
-                    ),
-                });
-            }
-            if !instances::restricted_guest(instance_id)
-                .await
-                .map_err(db_error)?
-            {
-                return Ok(TaskTurnStatus::Failed {
-                    message: "The task Instance is no longer a restricted guest.".into(),
-                });
-            }
-            if instance.power != instances::power::AWAKE {
-                return Ok(TaskTurnStatus::Unknown);
-            }
-            if !self.state.presence.is_online(&instance.node) {
-                return Ok(TaskTurnStatus::Unknown);
-            }
-            let Some(env) = db::conn::get(instance_id).await.map_err(db_error)? else {
-                return Ok(TaskTurnStatus::Failed {
-                    message: "The task Instance has no registered Conn environment.".into(),
-                });
-            };
-            if env.environment_id.as_deref() != Some(environment_id) {
-                return Ok(TaskTurnStatus::Failed {
-                    message:
-                        "The task Instance's Conn environment changed while the turn was running."
-                            .into(),
-                });
-            }
-            let Ok(uid) = u64::try_from(instance_id) else {
-                return Ok(TaskTurnStatus::Unknown);
-            };
-            match crate::conn_relay::metrics(
-                &self.state,
-                environment_id,
-                &orbit_proto::rpc::TaskMetrics {
-                    instance_id: uid,
-                    thread_id: thread_id.to_owned(),
-                    run_id: Some(run_id.to_owned()),
-                    base_commit: None,
-                },
-            )
-            .await
-            {
-                Ok(reply) => Ok(classify_metrics_reply(thread_id, run_id, reply)),
-                Err(_) => Ok(TaskTurnStatus::Unknown),
-            }
-        })
+        Box::pin(task_turn_status(
+            &self.state,
+            instance_id,
+            environment_id,
+            thread_id,
+            run_id,
+            base_commit,
+        ))
     }
 
     fn wake_task_slots(&self, instance: i64) -> BoxFuture<'_, HostResult<TaskSlots>> {
@@ -1424,6 +1706,14 @@ impl<S: Resources> Host for HubHost<S> {
                     name: p.name,
                     status: p.status,
                     runtime_status: p.runtime_status,
+                    arguments: p
+                        .spec
+                        .get("startup")
+                        .and_then(|startup| startup["command"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|argument| argument.as_str().map(str::to_owned))
+                        .collect(),
                 }))
         })
     }
@@ -1454,6 +1744,14 @@ impl<S: Resources> Host for HubHost<S> {
         process: DockerProcess,
     ) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
         self.resources.process_reconcile_docker(id, process)
+    }
+
+    fn process_reconcile_starts<'a>(
+        &'a self,
+        id: i64,
+        process: &'a DockerProcess,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        self.resources.process_reconcile_starts(id, process)
     }
 
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>> {
@@ -1501,11 +1799,12 @@ impl<S: Resources> Host for HubHost<S> {
     fn open_node_exposures(
         &self,
         exposures: Vec<orbit_extension::NodeExposure>,
-    ) -> BoxFuture<'_, HostResult<()>> {
+    ) -> BoxFuture<'_, HostResult<orbit_extension::OpenPorts>> {
         Box::pin(async move {
             outside_transaction()?;
             crate::firewall::paths::open_extension(&self.state, &exposures)
                 .await
+                .map(orbit_extension::OpenPorts::new)
                 .map_err(path_refusal)
         })
     }
@@ -1528,6 +1827,9 @@ impl<S: Resources> Host for HubHost<S> {
         input: ExporterConverge,
     ) -> BoxFuture<'a, HostResult<ExporterConverged>> {
         Box::pin(async move {
+            let _admission = crate::firewall::paths::before_extension_order(&self.state, node)
+                .await
+                .map_err(path_refusal)?;
             let result = self
                 .metrics_order(
                     node,
@@ -1562,6 +1864,33 @@ impl<S: Resources> Host for HubHost<S> {
             };
             self.metrics_order(node, orbit_proto::action::METRICS_EXPORTER_REMOVE, params)
                 .await?;
+            Ok(())
+        })
+    }
+
+    fn metrics_cadvisor_converge<'a>(
+        &'a self,
+        node: &'a str,
+        input: orbit_extension::CadvisorConverge,
+    ) -> BoxFuture<'a, HostResult<Result<(), Refusal>>> {
+        Box::pin(async move {
+            let kind = orbit_proto::action::METRICS_CADVISOR_CONVERGE;
+            let receipt = self
+                .metrics_receipt(node, kind, serde_json::json!(input))
+                .await?;
+            let answer = receipt.into_result().map(drop);
+            Ok(answer.map_err(|error| metrics_refusal(&error)))
+        })
+    }
+
+    fn metrics_cadvisor_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            self.metrics_order(
+                node,
+                orbit_proto::action::METRICS_CADVISOR_REMOVE,
+                serde_json::json!({}),
+            )
+            .await?;
             Ok(())
         })
     }
@@ -1603,6 +1932,160 @@ impl<S: Resources> Host for HubHost<S> {
                         "The node's Caddy metrics paths are unavailable.",
                     )
                 })
+        })
+    }
+
+    fn dashboard_access<'a>(
+        &'a self,
+        caller: &'a orbit_extension::Caller,
+        scope: Scope,
+    ) -> BoxFuture<'a, HostResult<Option<Access>>> {
+        Box::pin(async move {
+            // The caller is its ID. The name it came with can be another node's by now.
+            let Some(consumer) = caller.node_id().and_then(|id| id.parse::<NodeId>().ok()) else {
+                return Ok(None);
+            };
+            let Some(name) = db::node_ids::name(consumer).await.map_err(db_error)? else {
+                return Ok(None);
+            };
+            let reach = match scope {
+                Scope::Project { id } => {
+                    let allowed = self.project_by_id(id).await?.is_some()
+                        && crate::access::allows_project(&self.state, &name, id)
+                            .await
+                            .map_err(db_error)?;
+                    allowed.then(|| Reach {
+                        projects: vec![id],
+                        ..Reach::default()
+                    })
+                }
+                Scope::Node { id } => match id.to_string().parse::<NodeId>() {
+                    Ok(serving)
+                        if reaches_node(&self.state, consumer, &name, serving)
+                            .await
+                            .map_err(db_error)? =>
+                    {
+                        let machine = db::access::machine(serving).await.map_err(db_error)?;
+                        machine.map(|machine| Reach {
+                            machines: vec![machine],
+                            ..Reach::default()
+                        })
+                    }
+                    _ => None,
+                },
+                Scope::Granted => {
+                    let fleet = crate::access::has_hub_authority(&self.state, &name)
+                        .await
+                        .map_err(db_error)?;
+                    let reach = db::access::reach(consumer, fleet).await;
+                    Some(reach.map_err(db_error)?)
+                }
+            };
+            let Some(reach) = reach else {
+                return Ok(None);
+            };
+            let epoch = db::counters::epoch().await.map_err(db_error)?;
+            Ok(Some(Access { epoch, reach }))
+        })
+    }
+
+    fn metrics_dashboard<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a Query,
+    ) -> BoxFuture<'a, HostResult<Reply>> {
+        Box::pin(async move {
+            let answer = metrics_answer(&self.state, node_id, query, Reply::fault).await?;
+            Ok(answer.unwrap_or_else(|reason| Reply::gap(query, reason)))
+        })
+    }
+
+    fn metrics_routes<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a routes_insight::Query,
+    ) -> BoxFuture<'a, HostResult<routes_insight::Reply>> {
+        Box::pin(async move {
+            let fault = routes_insight::Reply::fault;
+            let answer = metrics_answer(&self.state, node_id, query, fault).await?;
+            Ok(answer.unwrap_or_else(|reason| routes_insight::Reply::gap(query, reason)))
+        })
+    }
+
+    fn metrics_runs<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a runs::Query,
+    ) -> BoxFuture<'a, HostResult<runs::Reply>> {
+        Box::pin(async move {
+            let answer = metrics_answer(&self.state, node_id, query, runs::Reply::fault).await?;
+            Ok(answer.unwrap_or_else(|reason| runs::Reply::gap(query, reason)))
+        })
+    }
+
+    fn metrics_databases<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a databases_insight::Query,
+    ) -> BoxFuture<'a, HostResult<databases_insight::Reply>> {
+        Box::pin(async move {
+            let fault = databases_insight::Reply::fault;
+            let answer = metrics_answer(&self.state, node_id, query, fault).await?;
+            Ok(answer.unwrap_or_else(|reason| databases_insight::Reply::gap(query, reason)))
+        })
+    }
+
+    fn metrics_processes<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a processes_insight::Query,
+    ) -> BoxFuture<'a, HostResult<processes_insight::Reply>> {
+        Box::pin(async move {
+            let fault = processes_insight::Reply::fault;
+            let answer = metrics_answer(&self.state, node_id, query, fault).await?;
+            Ok(answer.unwrap_or_else(|reason| processes_insight::Reply::gap(query, reason)))
+        })
+    }
+
+    fn metrics_task_facts<'a>(
+        &'a self,
+        node_id: &'a str,
+        call: &'a FactsCall,
+    ) -> BoxFuture<'a, HostResult<Cursor>> {
+        Box::pin(task_insights(&self.state, node_id, call))
+    }
+
+    fn metrics_task_report<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_proto::task_insights::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::task_insights::Reply>> {
+        Box::pin(task_insights(&self.state, node_id, query))
+    }
+
+    fn metrics_task_rolling<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_proto::task_insights::RollingQuery,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::task_insights::RollingReply>> {
+        Box::pin(task_insights(&self.state, node_id, query))
+    }
+
+    fn metrics_advisories<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_proto::advisories::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::advisories::Reply>> {
+        Box::pin(advisories(&self.state, node_id, query))
+    }
+
+    fn metrics_advisories_refresh<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<Vec<orbit_proto::advisories::Feed>>> {
+        Box::pin(async move {
+            let call = orbit_proto::advisories::Refresh {};
+            advisories(&self.state, node_id, &call).await
         })
     }
 
@@ -1935,6 +2418,58 @@ impl<S: Resources> Host for HubHost<S> {
                 .map_err(db_error)
         })
     }
+
+    fn count_ended_task<'a>(&'a self, ended: &'a EndedTask) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move { db::counters::count_task(ended).await.map_err(db_error) })
+    }
+
+    fn count_delivered_merge(
+        &self,
+        project: i64,
+        delay: std::time::Duration,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            db::counters::count_delivery(project, delay)
+                .await
+                .map_err(db_error)
+        })
+    }
+
+    fn count_task_merge(
+        &self,
+        project: i64,
+        cycle_ms: Option<u64>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            db::counters::count_merge(project, cycle_ms)
+                .await
+                .map_err(db_error)
+        })
+    }
+
+    fn count_task_review(
+        &self,
+        project: i64,
+        verdict: ReviewVerdict,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            db::counters::count_review(project, verdict)
+                .await
+                .map_err(db_error)
+        })
+    }
+
+    fn expect_task_models<'a>(&'a self, models: &'a [ModelLabel]) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move { db::counters::expect_models(models).await.map_err(db_error) })
+    }
+
+    fn event_counters(&self) -> BoxFuture<'_, HostResult<EventCounters>> {
+        Box::pin(async move { db::counters::read().await.map_err(db_error) })
+    }
+
+    fn bus_metrics(&self, inspect_timeout: Duration) -> BoxFuture<'_, BusMetrics> {
+        Box::pin(self.state.bus_link.metrics(inspect_timeout))
+    }
 }
 
 #[cfg(test)]
@@ -2088,6 +2623,7 @@ mod tests {
                             error_class: None,
                             error_code: None,
                             error_reason: Some(orbit_proto::conn::TurnFailureReason::ServerError),
+                            work: None,
                         }),
                         ..Default::default()
                     }),
@@ -2119,6 +2655,103 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn task_turn_status_logs_unknown_probes_without_relay_text() {
+        const PRIVATE: &str = "synthetic-private-body";
+        let log = crate::operations::tests::Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let ran = crate::operations::tests::with_captured(
+            "extension_host::tests::task_turn_status_logs_unknown_probes_without_relay_text",
+            subscriber,
+            || {
+                let app = crate::testing::testing_with(|state| {
+                    let agent = crate::bus::fake::Agent::new(|_, params| {
+                        if params["thread_id"] == "rejected" {
+                            Ok(serde_json::json!(TaskMetricsReply {
+                                usage: Err(PRIVATE.into()),
+                                line_diff: Err(PRIVATE.into()),
+                                activity: None,
+                            }))
+                        } else {
+                            Err(orbit_proto::ActionError::coded(
+                                "conn.metrics_failed",
+                                PRIVATE,
+                            ))
+                        }
+                    });
+                    state.bus = Arc::new(
+                        crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
+                            .with_agent(agent),
+                    );
+                });
+                laravel::testing::__run(app.scope(async || {
+                    let state = crate::testing::state(&app).await;
+                    let now = chrono::Utc::now();
+                    db::insert_node("probe", "10.44.0.5", &[], now)
+                        .await
+                        .unwrap();
+                    let id = crate::testing::instance_on(
+                        "probe",
+                        "probe-test",
+                        "laravel-app",
+                        instances::status::ACTIVE,
+                    )
+                    .await;
+                    instances::restrict_guest(id, instances::RestrictedGuestOwner::Task)
+                        .await
+                        .unwrap();
+                    let probe = async |thread: &str| {
+                        assert!(matches!(
+                            task_turn_status(&state, id, "env", thread, "run", None)
+                                .await
+                                .unwrap(),
+                            TaskTurnStatus::Unknown
+                        ));
+                    };
+                    instances::set_power(id, instances::power::ASLEEP, now)
+                        .await
+                        .unwrap();
+                    probe("sleeping").await;
+                    instances::set_power(id, instances::power::AWAKE, now)
+                        .await
+                        .unwrap();
+                    probe("offline").await;
+                    db::record_seal_key("probe", &state.bus.agent().unwrap().seal_key("probe"))
+                        .await
+                        .unwrap();
+                    crate::presence::test_seen("probe", "0.1.0", now)
+                        .await
+                        .unwrap();
+                    db::conn::reserve(id, "probe", "10.44.0.5", (3800, 3999), now)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    db::conn::set_environment_id(id, "env", now).await.unwrap();
+                    probe("failed").await;
+                    probe("rejected").await;
+                }));
+            },
+        );
+        if ran {
+            let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            for reason in [
+                "instance_not_awake",
+                "node_offline",
+                "metrics_rejected",
+                "metrics_failed",
+                "conn.metrics_failed",
+                "http_status_class=5",
+            ] {
+                assert!(log.contains(reason), "{log}");
+            }
+            assert!(!log.contains(PRIVATE), "{log}");
+        }
+    }
+
     #[laravel::test(app = crate::testing::testing)]
     async fn taken_linux_task_slots_count_a_sleeping_copy_with_open_wake_operation(
         _app: laravel::Application,
@@ -2147,7 +2780,9 @@ mod tests {
         instances::set_status(copy.id, instances::status::ACTIVE, now)
             .await
             .unwrap();
-        instances::restrict_guest(copy.id).await.unwrap();
+        instances::restrict_guest(copy.id, instances::RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         assert_eq!(
             crate::extensions::taken_linux_task_slots("beast", None)
                 .await
@@ -2199,5 +2834,75 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    /// A wake records its copy as awake while it still runs, so the copy holds its slot at every moment of one wake after
+    /// another. A reader outside those writes' transactions must neither miss the copy nor count it twice.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_slot_count_reads_one_moment_of_a_running_wake(_app: laravel::Application) {
+        let now = chrono::Utc::now();
+        db::insert_node("beast", "10.0.0.1", &["app-dev".into()], now)
+            .await
+            .unwrap();
+        let project = instances::tests::project("slots-race").await;
+        let copy = instances::insert(
+            &instances::NewInstance {
+                project_id: project,
+                node: "beast".into(),
+                worker_node: None,
+                name: "task-1".into(),
+                branch: Some("task-1".into()),
+                root: None,
+                domain: None,
+                source_instance_id: None,
+                environment: serde_json::Map::new(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        instances::set_status(copy.id, instances::status::ACTIVE, now)
+            .await
+            .unwrap();
+        instances::restrict_guest(copy.id, instances::RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
+        let wakes = async {
+            for _ in 0..500 {
+                let mut wake = db::Operation {
+                    id: uuid::Uuid::new_v4(),
+                    node: "beast".into(),
+                    kind: crate::operations::kinds::INSTANCE_WAKE.into(),
+                    input: serde_json::json!({ "instance_id": copy.id }),
+                    status: db::Status::Running,
+                    result: None,
+                    error: None,
+                    error_code: None,
+                    created_at: now,
+                    finished_at: None,
+                };
+                // The next wake is recorded before the copy sleeps again: no moment is without a holder.
+                db::insert_operation(&wake).await.unwrap();
+                for power in [instances::power::ASLEEP, instances::power::AWAKE] {
+                    instances::set_power(copy.id, power, now).await.unwrap();
+                }
+                wake.status = db::Status::Succeeded;
+                wake.finished_at = Some(now);
+                db::finish_operation(&wake).await.unwrap();
+            }
+        };
+        let read = std::cell::Cell::new(0);
+        let reads = async {
+            loop {
+                let taken = crate::extensions::taken_linux_task_slots("beast", None).await;
+                assert_eq!(taken.unwrap(), 1);
+                read.set(read.get() + 1);
+            }
+        };
+        tokio::select! {
+            () = wakes => {}
+            () = reads => {}
+        }
+        assert!(read.get() > 0);
     }
 }

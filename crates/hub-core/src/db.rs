@@ -5,11 +5,23 @@ use chrono::{DateTime, Utc};
 use laravel::crypt::Encryptable;
 pub use laravel::crypt::Encrypted;
 use laravel::db::{Query, Row};
+use orbit_extension::insights::FinishedPlace;
 use serde::Serialize;
 use uuid::Uuid;
 
+pub use operation_list::OperationSummary;
+
 use crate::node_id::NodeId;
 use crate::realtime::{self, Record};
+
+/// The `end_recorded` of an end that is recorded now, in SQL. Every statement that gives an Operation its `finished_at` sets it:
+/// an end without one counts as recorded before any page of [`operation_list::Order::Longest`] was read.
+macro_rules! next_end {
+    () => {
+        "(SELECT COALESCE(MAX(end_recorded), 0) + 1 FROM operations)"
+    };
+}
+pub(crate) use next_end;
 
 pub mod access;
 pub mod actions;
@@ -20,8 +32,11 @@ pub mod annotations;
 pub mod broker;
 pub mod bus_access;
 pub mod capacity;
+pub mod certificates;
+pub mod ci_runners;
 pub mod clusters;
 pub mod conn;
+pub mod counters;
 pub mod create_failures;
 pub mod databases;
 pub mod deployments;
@@ -36,6 +51,7 @@ pub mod hub_names;
 pub mod hub_rename;
 pub mod idempotency;
 pub mod instances;
+pub mod job_reruns;
 pub(crate) mod kept_access;
 pub(crate) mod listener_history;
 pub mod nats_user;
@@ -45,6 +61,7 @@ pub mod node_removal;
 pub mod node_services;
 pub mod node_settings;
 pub mod node_wire;
+pub mod operation_list;
 pub mod order_transports;
 pub mod pki;
 pub mod processes;
@@ -58,6 +75,7 @@ pub mod scaleset;
 pub mod scaleset_macos;
 pub mod schedules;
 pub mod secrets;
+pub mod source_visibility;
 pub mod steps;
 pub mod thread_filings;
 pub mod tool_preferences;
@@ -161,6 +179,9 @@ pub struct Node {
     /// The node's private resolver when it is not the active `dns` holder's WireGuard address: that holder's
     /// WireGuard address or `lan_ip`. Null gives the default.
     pub dns_server_override: Option<String>,
+    /// The OS account the node's Remote Control Terminal runs as, never root. Null until setup, a Mac's enrollment or
+    /// `node:update` names one.
+    pub login_user: Option<String>,
     /// Whether this node runs a managed agent.
     pub agent: bool,
     /// Per-node role settings (Caddy ports, Incus project/pool, ZFS dataset/ARC cap).
@@ -193,6 +214,16 @@ pub struct Role {
 }
 
 impl Node {
+    pub fn is_linux_arm64(&self) -> bool {
+        self.platform == "linux"
+            && self.settings.linux_arch() == orbit_proto::role_settings::LinuxArchitecture::Aarch64
+    }
+
+    /// The node's WireGuard address, when it is an IPv4 one.
+    pub fn wireguard_ipv4(&self) -> Option<std::net::Ipv4Addr> {
+        self.wireguard_ip.as_deref()?.parse().ok()
+    }
+
     /// Whether this node's agent has ever checked in: a presence put recorded its seal key and version. New
     /// credentials clear the seal key; the version stays.
     pub fn has_checked_in(&self) -> bool {
@@ -444,6 +475,12 @@ fn numbered(r: &Row) -> Result<firewall::Numbered> {
             .map_err(|e| invalid(&e))?
             .filter(|of| of.revision == revision)
             .map(|of| of.addresses),
+        switch: r
+            .try_get::<Option<String>>(28)?
+            .map(|switch| serde_json::from_str(&switch))
+            .transpose()
+            .map_err(|e| invalid(&e))?,
+        highest: u64::try_from(r.try_get::<i64>(29)?).map_err(|e| invalid(&e))?,
     })
 }
 
@@ -464,6 +501,7 @@ fn node_row(r: &Row) -> Result<Node> {
         agent: r.try_get::<i64>(10)? != 0,
         lan_ip: r.try_get(11)?,
         dns_server_override: r.try_get(12)?,
+        login_user: r.try_get(27)?,
         offline_since: opt_time(r, 13)?,
         tags: json(r, 14)?,
         firewall: numbered(r)?,
@@ -472,7 +510,7 @@ fn node_row(r: &Row) -> Result<Node> {
 
 /// The node called `name` now, as [`node_ids::find`] finds it.
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, id, firewall_access, firewall_exposures, firewall_recorded, firewall_ahead, firewall_sources FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, id, firewall_access, firewall_exposures, firewall_recorded, firewall_ahead, firewall_sources, login_user, firewall_switch, firewall_highest FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -490,7 +528,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, id, firewall_access, firewall_exposures, firewall_recorded, firewall_ahead, firewall_sources FROM nodes
+        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, id, firewall_access, firewall_exposures, firewall_recorded, firewall_ahead, firewall_sources, login_user, firewall_switch, firewall_highest FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)
@@ -1187,6 +1225,9 @@ async fn insert_operation_in_tx(op: &mut Operation) -> Result<()> {
             .await?;
     }
     realtime::created(Record::Operation(op.id)).await?;
+    if !op.status.is_open() {
+        counters::count_operation(op).await?;
+    }
     Ok(())
 }
 
@@ -1201,14 +1242,16 @@ pub async fn insert_operation(op: &Operation) -> Result<()> {
 /// Returns the SQLite `rowid` assigned to this Operation (its stable Hub acceptance sequence).
 async fn store_operation(op: &Operation) -> Result<i64> {
     let (node, input) = node_ids::store(op).await?;
-    let rowid = sql(
+    let rowid = sql(concat!(
         "INSERT INTO operations (id, node, kind, params, status, result, error, created_at, finished_at, error_code,
-                                 orders_pinned, listeners_kept)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11)
+                                 orders_pinned, listeners_kept, end_recorded)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, CASE WHEN ?9 IS NOT NULL THEN ",
+        next_end!(),
+        " END)
          RETURNING rowid",
-    )?
+    ))?
     .bind(op.id.to_string())
-    .bind(node)
+    .bind(&node)
     .bind(&op.kind)
     .bind(input.to_string())
     .bind(op.status.as_str())
@@ -1222,6 +1265,9 @@ async fn store_operation(op: &Operation) -> Result<i64> {
     .await?
     .ok_or_else(|| laravel::Error::msg("insert operation returned no rowid"))?;
     idempotency::admit(op).await?;
+    if op.status.is_open() {
+        counters::expect_operation(&op.kind, &node).await?;
+    }
     Ok(rowid)
 }
 
@@ -1307,9 +1353,13 @@ pub async fn finish_operation(op: &Operation) -> Result<()> {
 
 /// Records an Operation's outcome in the caller's transaction.
 pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
-    let updated = sql("UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5, error_code = ?6,
-                           listeners_kept = ?7
-                       WHERE id = ?1 AND status IN ('queued', 'running')")?
+    let updated = sql(concat!(
+        "UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5, error_code = ?6,
+             listeners_kept = ?7, end_recorded = CASE WHEN ?5 IS NOT NULL THEN ",
+        next_end!(),
+        " END
+         WHERE id = ?1 AND status IN ('queued', 'running')"
+    ))?
         .bind(op.id.to_string())
         .bind(op.status.as_str())
         .bind(op.result.as_ref().map(|v| v.to_string()))
@@ -1391,6 +1441,11 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     // even if a later deployment step failed.
     let refresh_source = match op.kind.as_str() {
         crate::operations::kinds::instances::DEPLOY => seeded,
+        crate::operations::kinds::instances::CREATE
+            if op.status == Status::Succeeded && op.input["name"] == instances::ARM_DEFAULT =>
+        {
+            seeded
+        }
         orbit_proto::action::INSTANCE_REPLICA if op.input["enabled"] == true => {
             op.input["source_instance_id"].as_i64()
         }
@@ -1417,6 +1472,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         crate::operations::kinds::INSTANCE_TRANSFER | crate::operations::kinds::ROLE_RELOCATE
     );
     let deployment_settled = deployments::settled(&op.kind, &op.id.to_string()).await?;
+    let instance_deployed = deployments::deployed(&op.kind, &op.id.to_string()).await?;
     laravel::db::after_commit(move || async move {
         // The Operation ended: its holds go, and every waiter checks again.
         if let Ok(state) = laravel::container::resolve::<crate::AppState>().await {
@@ -1456,6 +1512,9 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         }
         if let Some(event) = deployment_settled {
             crate::extensions::spawn_deployment_settled(event).await;
+        }
+        if let Some(event) = instance_deployed {
+            crate::extensions::spawn_instance_deployed(event).await;
         }
         Ok(())
     })
@@ -1498,7 +1557,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         .bind(op.id.to_string())
         .delete()
         .await?;
-    Ok(())
+    counters::count_operation(op).await
 }
 
 /// The Instance whose ended create or deploy may have changed whether copies of its Project's default are admitted.
@@ -1635,63 +1694,73 @@ pub struct OperationFilter<'a> {
     pub before: Option<i64>,
 }
 
-/// One row of the Operation list: the record without its input and result, which can be large (a `database.read`
-/// result, a converge log), so a page stays within client reply limits. [`get_operation`] reads the whole record.
-#[derive(Debug, Clone, Serialize)]
-pub struct OperationSummary {
-    pub id: Uuid,
-    pub node: String,
-    pub kind: String,
-    pub status: Status,
-    pub error: Option<String>,
-    pub error_code: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub finished_at: Option<DateTime<Utc>>,
-}
-
-/// A filter by node finds what the node that has the name now did, and only that. When no node has it, it finds what the
-/// ones that are gone did under it.
+/// A filter by node finds what [`operation_list::nodes`] says of its name.
 ///
 /// Newest first, without input and result (see [`OperationSummary`]); the rowid backs list cursors.
 pub async fn list_operations(
     f: &OperationFilter<'_>,
     limit: usize,
 ) -> Result<Vec<(i64, OperationSummary)>> {
-    sql(
-        "SELECT rowid, id, COALESCE((SELECT name FROM node_names WHERE id = node), node), kind, status, error, created_at, finished_at, error_code
-         FROM operations
-         WHERE (?1 IS NULL
-             OR node = (SELECT id FROM nodes WHERE name = ?1)
-             OR (NOT EXISTS (SELECT 1 FROM nodes WHERE name = ?1)
-                 AND (node = ?1 OR node IN (SELECT id FROM former_nodes WHERE name = ?1)))) AND (?2 IS NULL OR kind = ?2)
-           AND (?3 IS NULL OR status = ?3) AND (?4 IS NULL OR rowid < ?4)
-         ORDER BY rowid DESC LIMIT ?5",
-    )?
-    .bind(f.node)
-    .bind(f.kind)
-    .bind(f.status.map(Status::as_str))
-    .bind(f.before)
-    .bind(limit as i64)
-    .select()
-    .await?
-    .iter()
-    .map(|r| {
-        let id: String = r.try_get(1)?;
-        Ok((
-            r.try_get(0)?,
-            OperationSummary {
-                id: id.parse().unwrap_or_default(),
-                node: r.try_get(2)?,
-                kind: r.try_get(3)?,
-                status: Status::parse(&r.try_get::<String>(4)?).unwrap_or(Status::Failed),
-                error: r.try_get(5)?,
-                created_at: time(r, 6)?,
-                finished_at: opt_time(r, 7)?,
-                error_code: r.try_get(8)?,
-            },
-        ))
-    })
-    .collect()
+    let filter = operation_list::Filter {
+        nodes: operation_list::nodes(None, f.node).await?,
+        kind: f.kind,
+        status: f.status,
+        ..Default::default()
+    };
+    let order = operation_list::Order::Newest(f.before);
+    let rows = operation_list::list(&filter, &order, limit).await?;
+    Ok(rows
+        .into_iter()
+        .map(|one| (one.rowid, one.operation))
+        .collect())
+}
+
+/// The nodes that run an Orbit Agent.
+pub async fn nodes_with_agent() -> Result<std::collections::HashSet<Uuid>> {
+    sql("SELECT id FROM nodes WHERE agent")?
+        .select()
+        .await?
+        .iter()
+        .map(|row| {
+            let id: String = row.try_get(0)?;
+            Uuid::parse_str(&id).map_err(|_| laravel::Error::msg("a node's ID is unreadable"))
+        })
+        .collect()
+}
+
+/// Which finished Operations [`finished_operations`] finds.
+#[derive(Debug, Clone)]
+pub struct FinishedFilter<'a> {
+    /// The final status.
+    pub status: Status,
+    /// When they finished, half-open.
+    pub window: std::ops::Range<DateTime<Utc>>,
+    /// The nodes whose Operations count. `None` is all of them, with those on several nodes.
+    pub nodes: Option<&'a [Uuid]>,
+    pub node: Option<&'a str>,
+    pub kind: Option<&'a str>,
+    /// Only those after this place.
+    pub after: Option<&'a FinishedPlace>,
+}
+
+/// The Operations that finished in a span, the last one first and by ID when several finished at once, each with its place.
+pub async fn finished_operations(
+    f: &FinishedFilter<'_>,
+    limit: usize,
+) -> Result<Vec<(FinishedPlace, OperationSummary)>> {
+    let filter = operation_list::Filter {
+        nodes: operation_list::nodes(f.nodes, f.node).await?,
+        kind: f.kind,
+        status: Some(f.status),
+        window: Some(f.window.clone()),
+        ..Default::default()
+    };
+    let order = operation_list::Order::Finished(f.after.cloned());
+    let rows = operation_list::list(&filter, &order, limit).await?;
+    Ok(rows
+        .into_iter()
+        .map(|one| (one.finished_place(), one.operation))
+        .collect())
 }
 
 /// Every open Operation, whole, in Hub acceptance order (`rowid ASC`): a resume rebuilds each job
@@ -1734,11 +1803,15 @@ pub async fn unreleased_restored_operations(code: &str) -> Result<Vec<Operation>
 /// held end here, as they do with every other Operation ([`finish_operation_in_tx`]).
 pub async fn mark_restored_operation_released(id: Uuid, now: DateTime<Utc>) -> Result<()> {
     crate::db::transaction(async |_| {
-        sql("UPDATE operations SET finished_at = ?2 WHERE id = ?1 AND finished_at IS NULL")?
-            .bind(id.to_string())
-            .bind(ts(now))
-            .update()
-            .await?;
+        sql(concat!(
+            "UPDATE operations SET finished_at = ?2, end_recorded = ",
+            next_end!(),
+            " WHERE id = ?1 AND finished_at IS NULL"
+        ))?
+        .bind(id.to_string())
+        .bind(ts(now))
+        .update()
+        .await?;
         held_paths::end(id).await
     })
     .await

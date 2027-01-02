@@ -2,9 +2,14 @@
 //! its Operation starts and filled in when it ends. Each Instance keeps its 50 newest finished rows and every running
 //! one. Rows hold no command output and no secret.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
-use orbit_extension::{DeploymentOutcome, DeploymentSettled, DeploymentSource};
+use orbit_extension::{
+    DeploymentOutcome, DeploymentSettled, DeploymentSource, InstanceDeployed, ProductionRelease,
+    ProductionReleases,
+};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -163,11 +168,12 @@ pub async fn rollback_blocks(instance_id: i64) -> Result<Vec<String>> {
         .collect()
 }
 
-/// Sets the commit a running deploy resolved (the branch head when the caller named none).
+/// Sets the commit a running deploy resolved (the branch head when the caller named none). A run that ended keeps its row.
 pub async fn set_commit(operation: &str, commit: &str) -> Result<()> {
-    sql("UPDATE deployments SET target_commit = ?2 WHERE operation = ?1")?
+    sql("UPDATE deployments SET target_commit = ?2 WHERE operation = ?1 AND status = ?3")?
         .bind(operation)
         .bind(commit)
+        .bind(status::RUNNING)
         .statement()
         .await?;
     Ok(())
@@ -195,16 +201,26 @@ pub struct Finish {
     pub best_effort_steps: Option<Value>,
 }
 
-/// Fills in a run when it ends, then drops the Instance's finished rows past the [`KEEP`] newest.
+/// Fills in a running run when it ends, drops the Instance's finished rows past the [`KEEP`] newest, and counts a deploy of
+/// a production Instance ([`super::counters`]). The first outcome stands: a run that ended already keeps its row.
 pub async fn finish(operation: &str, f: &Finish, now: DateTime<Utc>) -> Result<()> {
+    super::transaction(async |_| finish_in_tx(operation, f, now).await).await
+}
+
+async fn finish_in_tx(operation: &str, f: &Finish, now: DateTime<Utc>) -> Result<()> {
     let events = if f.events.is_null() {
         "[]".to_owned()
     } else {
         f.events.to_string()
     };
-    sql("UPDATE deployments SET status = ?2, failed_step = ?3, error_code = ?4, selected_release = ?5, events = ?6,
+    // The Project is read here, as the history may drop the row right away.
+    let ended = sql(
+        "UPDATE deployments SET status = ?2, failed_step = ?3, error_code = ?4, selected_release = ?5, events = ?6,
              best_effort_steps = ?7, finished_at = ?8
-         WHERE operation = ?1")?
+         WHERE operation = ?1 AND status = ?9
+         RETURNING (SELECT i.project_id FROM instances i
+                    WHERE i.id = instance_id AND i.kind = 'production' AND deployments.kind = ?10)",
+    )?
     .bind(operation)
     .bind(if f.succeeded {
         status::SUCCEEDED
@@ -217,8 +233,13 @@ pub async fn finish(operation: &str, f: &Finish, now: DateTime<Utc>) -> Result<(
     .bind(events)
     .bind(f.best_effort_steps.as_ref().map(Value::to_string))
     .bind(ts(now))
-    .statement()
+    .bind(status::RUNNING)
+    .bind(kind::DEPLOY)
+    .select_one()
     .await?;
+    let Some(ended) = ended else {
+        return Ok(());
+    };
     sql("DELETE FROM deployments WHERE status != ?2 AND instance_id = (SELECT instance_id FROM deployments WHERE operation = ?1)
          AND id NOT IN (SELECT id FROM deployments WHERE status != ?2
              AND instance_id = (SELECT instance_id FROM deployments WHERE operation = ?1) ORDER BY id DESC LIMIT ?3)")?
@@ -227,7 +248,10 @@ pub async fn finish(operation: &str, f: &Finish, now: DateTime<Utc>) -> Result<(
     .bind(KEEP)
     .delete()
     .await?;
-    Ok(())
+    match ended.try_get::<Option<i64>>(0)? {
+        Some(project) => super::counters::count_deploy(project, f.succeeded).await,
+        None => Ok(()),
+    }
 }
 
 /// The Instance's rows, newest first.
@@ -257,6 +281,132 @@ pub async fn get(id: i64) -> Result<Option<Deployment>> {
     .as_ref()
     .map(row)
     .transpose()
+}
+
+/// A finished deploy of a production Instance, named and without its phases.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProductionDeploy {
+    pub id: i64,
+    pub instance_id: i64,
+    pub instance: String,
+    /// The slug of its Project.
+    pub project: String,
+    /// Its Operation. A deploy that was cancelled failed, and its Operation is `cancelled`.
+    pub operation: String,
+    pub status: String,
+    pub failed_step: Option<String>,
+    pub error_code: Option<String>,
+    pub commit: Option<String>,
+    pub triggered_by: String,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+}
+
+/// Which finished deploys [`finished_production`] finds.
+#[derive(Debug, Clone)]
+pub struct ProductionFilter<'a> {
+    pub succeeded: bool,
+    /// When they finished, half-open.
+    pub window: std::ops::Range<DateTime<Utc>>,
+    /// The nodes whose Instances count, `None` for all: an Instance does when each node it is on does.
+    pub nodes: Option<&'a [uuid::Uuid]>,
+    /// Only those after this end and ID.
+    pub after: Option<(String, i64)>,
+}
+
+/// The finished deploys of production Instances, the last one first and by ID when several finished at once, each with its end
+/// exactly as it is stored, which a place in the list has to name. `deployments_finished` leads to them. An Instance keeps
+/// only its [`KEEP`] newest rows.
+pub async fn finished_production(
+    f: &ProductionFilter<'_>,
+    limit: usize,
+) -> Result<Vec<(String, ProductionDeploy)>> {
+    let nodes = f.nodes.map(super::json_list).transpose()?;
+    // The end of the window is outside it, and no ID is below 1.
+    let (at, id) = f.after.clone().unwrap_or_else(|| (ts(f.window.end), 0));
+    sql(
+        "SELECT d.finished_at, d.id, d.instance_id, i.name, p.slug, d.operation, d.status, d.failed_step, d.error_code,
+                d.target_commit, d.origin, d.started_at
+         FROM deployments d INDEXED BY deployments_finished
+         JOIN instances i ON i.id = d.instance_id JOIN projects p ON p.id = i.project_id
+         WHERE d.status = ?1 AND d.finished_at >= ?2 AND d.finished_at <= ?3 AND (d.finished_at < ?3 OR d.id < ?4)
+           AND d.kind = ?5 AND i.kind = 'production'
+           AND (?6 IS NULL OR (i.node IN (SELECT value FROM json_each(?6))
+               AND (i.worker_node IS NULL OR i.worker_node IN (SELECT value FROM json_each(?6)))))
+         ORDER BY d.finished_at DESC, d.id DESC LIMIT ?7",
+    )?
+    .bind(if f.succeeded {
+        status::SUCCEEDED
+    } else {
+        status::FAILED
+    })
+    .bind(ts(f.window.start))
+    .bind(at)
+    .bind(id)
+    .bind(kind::DEPLOY)
+    .bind(nodes)
+    .bind(limit as i64)
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        let deploy = ProductionDeploy {
+            id: r.try_get(1)?,
+            instance_id: r.try_get(2)?,
+            instance: r.try_get(3)?,
+            project: r.try_get(4)?,
+            operation: r.try_get(5)?,
+            status: r.try_get(6)?,
+            failed_step: r.try_get(7)?,
+            error_code: r.try_get(8)?,
+            commit: r.try_get(9)?,
+            triggered_by: r.try_get(10)?,
+            started_at: time(r, 11)?,
+            finished_at: time(r, 0)?,
+        };
+        Ok((r.try_get(0)?, deploy))
+    })
+    .collect()
+}
+
+/// The successful deploys of the production Instances of `project` that the history still has, the first one that finished
+/// first. An Instance that has [`KEEP`] finished rows can have lost earlier ones.
+pub async fn production_releases(project: i64) -> Result<ProductionReleases> {
+    let rows = sql(
+        "SELECT d.id, d.instance_id, d.kind, d.status, d.target_commit, d.finished_at
+         FROM instances i JOIN deployments d ON d.instance_id = i.id
+         WHERE i.project_id = ?1 AND i.kind = 'production' AND d.finished_at IS NOT NULL
+         ORDER BY d.finished_at, d.id",
+    )?
+    .bind(project)
+    .select()
+    .await?;
+    let mut releases = ProductionReleases::default();
+    // Of each Instance: when the oldest run it keeps finished, and how many it keeps.
+    let mut kept: HashMap<i64, (DateTime<Utc>, i64)> = HashMap::new();
+    for r in &rows {
+        let finished_at = time(r, 5)?;
+        kept.entry(r.try_get(1)?).or_insert((finished_at, 0)).1 += 1;
+        let of: (String, String) = (r.try_get(2)?, r.try_get(3)?);
+        if (of.0.as_str(), of.1.as_str()) == (kind::DEPLOY, status::SUCCEEDED) {
+            releases.found.push(ProductionRelease {
+                release_id: release_id(r.try_get(0)?),
+                commit: r.try_get(4)?,
+                finished_at,
+            });
+        }
+    }
+    let full = kept.into_values().filter(|(_, count)| *count >= KEEP);
+    releases.complete_since = full.map(|(oldest, _)| oldest).max();
+    Ok(releases)
+}
+
+/// The Instance that deployment `id` is of.
+pub async fn instance_of(id: i64) -> Result<Option<i64>> {
+    sql("SELECT instance_id FROM deployments WHERE id = ?1")?
+        .bind(id)
+        .scalar()
+        .await
 }
 
 /// The newest row's id, 0 when there is none: where automatic deployment resumes.
@@ -368,6 +518,71 @@ pub async fn recent_settled() -> Result<Vec<DeploymentSettled>> {
     Ok(out)
 }
 
+/// The deployments that succeeded of a production Instance or a Project's default, which [`InstanceDeployed`] tells of.
+macro_rules! deployed {
+    () => {
+        "SELECT d.instance_id, d.id, d.target_commit FROM deployments d JOIN instances i ON i.id = d.instance_id
+         WHERE d.status = 'succeeded' AND (i.kind = 'production' OR i.name = 'default')"
+    };
+}
+
+fn instance_deployed(r: &Row) -> Result<InstanceDeployed> {
+    Ok(InstanceDeployed {
+        instance_id: r.try_get(0)?,
+        deployment_id: r.try_get(1)?,
+        commit: r.try_get(2)?,
+    })
+}
+
+/// What Operation `operation` of kind `kind` deployed, once its record was filled in: `None` for any other Operation, one of a
+/// feature or task Instance, or one that failed.
+pub async fn deployed(kind: &str, operation: &str) -> Result<Option<InstanceDeployed>> {
+    use crate::operations::kinds::{INSTANCE_ROLLBACK, instances::DEPLOY};
+    if !matches!(kind, DEPLOY | INSTANCE_ROLLBACK) {
+        return Ok(None);
+    }
+    sql(concat!(deployed!(), " AND d.operation = ?1"))?
+        .bind(operation)
+        .select_one()
+        .await?
+        .as_ref()
+        .map(instance_deployed)
+        .transpose()
+}
+
+/// The last one that succeeded of Instance `id`.
+pub async fn deployed_instance(id: i64) -> Result<Option<InstanceDeployed>> {
+    sql(concat!(
+        deployed!(),
+        " AND d.instance_id = ?1 ORDER BY d.id DESC LIMIT 1"
+    ))?
+    .bind(id)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(instance_deployed)
+    .transpose()
+}
+
+/// The last one that succeeded of each Instance.
+pub async fn deployed_instances() -> Result<Vec<InstanceDeployed>> {
+    sql(concat!(
+        deployed!(),
+        " AND d.id = (SELECT MAX(x.id) FROM deployments x WHERE x.instance_id = i.id AND x.status = 'succeeded')
+         ORDER BY d.id"
+    ))?
+    .select()
+    .await?
+    .iter()
+    .map(instance_deployed)
+    .collect()
+}
+
+/// What a [`DeploymentSettled`] calls deployment `id`.
+fn release_id(id: i64) -> String {
+    format!("deployment:{id}")
+}
+
 fn instance_settled(r: &Row) -> Result<Option<DeploymentSettled>> {
     let id: i64 = r.try_get(0)?;
     let target: Option<String> = r.try_get(4)?;
@@ -384,7 +599,7 @@ fn instance_settled(r: &Row) -> Result<Option<DeploymentSettled>> {
     Ok(Some(DeploymentSettled {
         source: DeploymentSource::InstanceDeploy,
         project_id: Some(r.try_get(1)?),
-        release_id: format!("deployment:{id}"),
+        release_id: release_id(id),
         outcome,
         displaced_commit: (outcome != DeploymentOutcome::Verified)
             .then_some(from)
@@ -465,6 +680,105 @@ mod tests {
         assert_eq!(d.events[0]["phase"], "build");
         assert!(d.duration_seconds().is_some());
         assert_eq!(last_id(i).await.unwrap(), id);
+        let project = super::super::instances::get(i)
+            .await
+            .unwrap()
+            .unwrap()
+            .project_id
+            .to_string();
+        assert_eq!(counted(&project).await, [0, 1]);
+
+        // A run that is replayed before its Operation settles keeps its first outcome, whatever the second one is.
+        let succeeded = Finish {
+            succeeded: true,
+            ..Finish::default()
+        };
+        finish("op-1", &succeeded, Utc::now()).await.unwrap();
+        assert_eq!(get(id).await.unwrap().unwrap(), d);
+        assert_eq!(counted(&project).await, [0, 1]);
+
+        // Nor does a replay give the row the commit it finds: this run ended before it knew one. While it runs, it can.
+        let unresolved = open(&start(i, "op-unresolved"), Utc::now()).await.unwrap();
+        let failed = Finish {
+            error_code: Some("deployment_config.unavailable".into()),
+            ..Finish::default()
+        };
+        finish("op-unresolved", &failed, Utc::now()).await.unwrap();
+        let ended = get(unresolved).await.unwrap().unwrap();
+        assert_eq!(ended.commit, None);
+        set_commit("op-unresolved", &"c".repeat(40)).await.unwrap();
+        finish("op-unresolved", &succeeded, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(get(unresolved).await.unwrap().unwrap(), ended);
+        assert_eq!(counted(&project).await, [0, 2]);
+
+        // The count goes with the transaction that ends the run.
+        open(&start(i, "op-2"), Utc::now()).await.unwrap();
+        let rolled_back = crate::db::transaction(async |_| {
+            finish("op-2", &succeeded, Utc::now()).await?;
+            assert_eq!(counted(&project).await, [1, 2]);
+            Err::<(), _>(laravel::Error::msg("roll back"))
+        })
+        .await;
+        assert!(rolled_back.is_err());
+        assert_eq!(counted(&project).await, [0, 2]);
+        finish("op-2", &succeeded, Utc::now()).await.unwrap();
+        assert_eq!(counted(&project).await, [1, 2]);
+
+        // Neither a rollback nor a deploy of a development default is a production deploy.
+        let commit = "b".repeat(40);
+        run(i, "back", kind::ROLLBACK, true, &commit, None).await;
+        let default = sibling(i, "default").await;
+        run(default, "development", kind::DEPLOY, true, &commit, None).await;
+        assert_eq!(counted(&project).await, [1, 2]);
+
+        // None of these runs says that a merge went live. One that does counts apart from the deploys, with its transaction.
+        assert_eq!(delivered(&project).await, (0, 0));
+        let minutes = |minutes: u64| std::time::Duration::from_secs(minutes * 60);
+        let id = project.parse().unwrap();
+        let rolled_back = crate::db::transaction(async |_| {
+            crate::db::counters::count_delivery(id, minutes(4)).await?;
+            Err::<(), _>(laravel::Error::msg("roll back"))
+        })
+        .await;
+        assert!(rolled_back.is_err());
+        assert_eq!(delivered(&project).await, (0, 0));
+        for delay in [minutes(4), minutes(60 * 24 * 40)] {
+            crate::db::counters::count_delivery(id, delay)
+                .await
+                .unwrap();
+        }
+        assert_eq!(delivered(&project).await, (1, 2));
+        assert_eq!(counted(&project).await, [1, 2]);
+
+        // Only the succeeded deploy of the production Instance is a production release, at the time it finished.
+        let releases = production_releases(id).await.unwrap();
+        let [release] = &*releases.found else {
+            panic!("{releases:?}")
+        };
+        let run = for_instance(i).await.unwrap();
+        let run = run.iter().find(|run| run.operation == "op-2").unwrap();
+        assert_eq!(release.release_id, format!("deployment:{}", run.id));
+        assert_eq!(Some(release.finished_at), run.finished_at);
+        assert_eq!(releases.complete_since, None);
+    }
+
+    /// The counted merges of a Project: those that took five minutes at most, and all.
+    async fn delivered(project: &str) -> (u64, u64) {
+        let all = crate::db::counters::read().await.unwrap();
+        let own = all.deliveries.iter().find(|one| one.labels[0] == project);
+        own.map_or((0, 0), |own| (own.cumulative[2], own.cumulative[12]))
+    }
+
+    /// The counted production deploys of a Project: succeeded and failed.
+    async fn counted(project: &str) -> [u64; 2] {
+        let all = crate::db::counters::read().await.unwrap();
+        [status::SUCCEEDED, status::FAILED].map(|result| {
+            let mut found = all.deploys.iter();
+            let one = found.find(|one| one.labels == [project, result]);
+            one.map_or(0, |one| one.value)
+        })
     }
 
     #[laravel::test(app = crate::testing::testing)]
@@ -480,6 +794,17 @@ mod tests {
         assert_eq!(rows.len() as i64, KEEP + 1);
         assert!(rows.iter().any(|d| d.operation == "running"));
         assert!(!rows.iter().any(|d| d.operation == "op-0"));
+        // What the history dropped, it cannot tell of.
+        let project = super::super::instances::get(i).await.unwrap().unwrap();
+        let releases = production_releases(project.project_id).await.unwrap();
+        let oldest = rows.iter().filter_map(|run| run.finished_at).min();
+        assert_eq!((releases.found, releases.complete_since), (vec![], oldest));
+        // The counter keeps what the history dropped.
+        let all = crate::db::counters::read().await.unwrap();
+        let failed: Vec<_> = all.deploys.iter().filter(|one| one.value > 0).collect();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].labels[1], status::FAILED);
+        assert_eq!(failed[0].value as i64, KEEP + 3);
     }
 
     async fn run(
@@ -597,6 +922,58 @@ mod tests {
         let default = sibling(other, "default").await;
         run(default, "blog-default", kind::DEPLOY, true, &a, None).await;
         assert!(settled(DEPLOY, "blog-default").await.unwrap().is_some());
+    }
+
+    /// The default of a Project with a production Instance tells of its own success, which no merge follows.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn only_the_success_of_a_default_or_production_instance_is_deployed() {
+        use crate::operations::kinds::{INSTANCE_ROLLBACK, instances::DEPLOY};
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let production = instance("shop").await;
+        let default = sibling(production, "default").await;
+        let feature = sibling(production, "feature-x").await;
+        run(default, "default", kind::DEPLOY, true, &b, None).await;
+        run(feature, "feature", kind::DEPLOY, true, &a, None).await;
+        run(production, "first", kind::DEPLOY, true, &a, None).await;
+        run(production, "second", kind::DEPLOY, true, &b, Some(&a)).await;
+        run(production, "broken", kind::DEPLOY, false, &a, Some(&b)).await;
+        run(production, "back", kind::ROLLBACK, true, &a, Some(&b)).await;
+        run(production, "stuck", kind::ROLLBACK, false, &b, Some(&a)).await;
+        for (kind, operation) in [
+            (DEPLOY, "feature"),
+            (DEPLOY, "broken"),
+            (INSTANCE_ROLLBACK, "stuck"),
+            ("instance.create", "default"),
+        ] {
+            assert_eq!(
+                deployed(kind, operation).await.unwrap(),
+                None,
+                "{operation}"
+            );
+        }
+        let told = async |kind, operation| deployed(kind, operation).await.unwrap().unwrap();
+        let development = told(DEPLOY, "default").await;
+        assert_eq!(settled(DEPLOY, "default").await.unwrap(), None);
+        assert_eq!(
+            (development.instance_id, development.commit.as_ref()),
+            (default, Some(&b))
+        );
+        let second = told(DEPLOY, "second").await;
+        let back = told(INSTANCE_ROLLBACK, "back").await;
+        assert_eq!(
+            (back.instance_id, back.commit.as_ref()),
+            (production, Some(&a))
+        );
+        assert!(back.deployment_id > second.deployment_id);
+        // Only the last one of each counts, whatever failed since.
+        for (instance, last) in [
+            (default, Some(&development)),
+            (production, Some(&back)),
+            (feature, None),
+        ] {
+            assert_eq!(deployed_instance(instance).await.unwrap().as_ref(), last);
+        }
+        assert_eq!(deployed_instances().await.unwrap(), [development, back]);
     }
 
     /// Turns Instance `id` into a plain development Instance.

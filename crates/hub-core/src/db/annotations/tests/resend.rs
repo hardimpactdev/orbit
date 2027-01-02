@@ -128,6 +128,25 @@ async fn delivery_resend_on_offline_to_online() {
 }
 
 #[tokio::test]
+async fn delivery_resend_after_host_registration_commits() {
+    let (app, mut calls) = hub();
+    app.scope(async || {
+        let state = app.resolve::<AppState>().await;
+        let project = setup(&state).await;
+        let id = ready(project, "pending", "env-1").await;
+        db::transaction(async |_| {
+            node_registered("n1".into()).await;
+            assert!(calls.0.is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        calls.expect(id).await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn delivery_resend_on_instance_awake() {
     let (app, mut calls) = hub();
     app.scope(async || {

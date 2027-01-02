@@ -46,17 +46,21 @@ impl Vendors {
 
     /// `vendor` offers `version`: the approved one with its approved digests, or any other with digests of its own.
     fn offer(&self, vendor: Vendor, version: &str) {
-        let (approved, linux, digest, mac) = approved(vendor);
+        let (approved, linux, digest, linux_arm64, mac) = approved(vendor);
         let at = |url: &str| url.replace(&approved, version);
         let digest = if version == approved {
             digest
         } else {
             format!("sha256:{}", "a".repeat(64))
         };
-        let mac_digest = |fill: &str| match &mac {
+        let alt_digest = |pinned: &Option<(String, String)>, fill: &str| match pinned {
             Some((_, pinned)) if version == approved => pinned.clone(),
             _ => format!("sha256:{}", fill.repeat(64)),
         };
+        let arm64_url = linux_arm64
+            .as_ref()
+            .map(|(url, _)| at(url))
+            .unwrap_or_default();
         let mac_url = mac.as_ref().map(|(url, _)| at(url)).unwrap_or_default();
         let sri = |byte: u8| {
             use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -77,7 +81,11 @@ impl Vendors {
                 "/api.github.com/repos/openai/codex/releases/latest",
                 github(
                     format!("rust-v{version}"),
-                    vec![(at(&linux), digest), (mac_url, mac_digest("b"))],
+                    vec![
+                        (at(&linux), digest),
+                        (arm64_url, alt_digest(&linux_arm64, "e")),
+                        (mac_url, alt_digest(&mac, "b")),
+                    ],
                 ),
             ),
             Vendor::AiRouter => self.answer(
@@ -90,6 +98,12 @@ impl Vendors {
                     json!({"name": "@anthropic-ai/claude-code-linux-x64", "version": version, "description": PROSE,
                            "os": ["linux"], "cpu": ["x64"], "libc": ["glibc"],
                            "dist": {"tarball": at(&linux), "integrity": sri(1)}}),
+                );
+                self.answer(
+                    format!("{NPM}/claude-code-linux-arm64/latest"),
+                    json!({"name": "@anthropic-ai/claude-code-linux-arm64", "version": version,
+                           "os": ["linux"], "cpu": ["arm64"], "libc": ["glibc"],
+                           "dist": {"tarball": arm64_url, "integrity": sri(4)}}),
                 );
                 self.answer(
                     format!("{NPM}/claude-code-darwin-arm64/latest"),
@@ -108,7 +122,11 @@ impl Vendors {
             }
             Vendor::Grok => {
                 self.answer("/x.ai/cli/unified/latest", version);
-                for (url, digest) in [(at(&linux), digest), (mac_url, mac_digest("b"))] {
+                for (url, digest) in [
+                    (at(&linux), digest),
+                    (arm64_url, alt_digest(&linux_arm64, "e")),
+                    (mac_url, alt_digest(&mac, "b")),
+                ] {
                     let digest = digest.trim_start_matches("sha256:");
                     let file = name(&url);
                     self.answer(
@@ -120,6 +138,7 @@ impl Vendors {
             Vendor::Antigravity => {
                 for (file, url, fill) in [
                     ("linux_amd64", at(&linux), "c"),
+                    ("linux_arm64", arm64_url, "e"),
                     ("darwin_arm64", mac_url, "d"),
                 ] {
                     self.answer(
@@ -140,14 +159,22 @@ impl Vendors {
     }
 }
 
-/// The approved version, Linux URL and digest, and the macOS URL and digest of a CLI. Read from this build, so
-/// approving a release never edits a test.
-fn approved(vendor: Vendor) -> (String, String, String, Option<(String, String)>) {
+/// The approved version, Linux x64 URL and digest, and the Linux arm64 and macOS URLs and digests of a CLI. Read from
+/// this build, so approving a release never edits a test.
+type ApprovedPlatform = Option<(String, String)>;
+
+fn approved(vendor: Vendor) -> (String, String, String, ApprovedPlatform, ApprovedPlatform) {
     match vendor {
         Vendor::AiRouter => {
             let router = &recipe().approved.ai_router;
             let digest = format!("sha256:{}", router.sha256);
-            (router.version.clone(), router.url.clone(), digest, None)
+            (
+                router.version.clone(),
+                router.url.clone(),
+                digest,
+                None,
+                None,
+            )
         }
         Vendor::ClaudeAgentSdk => {
             let lock: Value = serde_json::from_str(include_str!(
@@ -156,7 +183,13 @@ fn approved(vendor: Vendor) -> (String, String, String, Option<(String, String)>
             .unwrap();
             let sdk = &lock["packages"]["node_modules/@anthropic-ai/claude-agent-sdk"];
             let text = |key: &str| sdk[key].as_str().unwrap().to_owned();
-            (text("version"), text("resolved"), text("integrity"), None)
+            (
+                text("version"),
+                text("resolved"),
+                text("integrity"),
+                None,
+                None,
+            )
         }
         cli => {
             let package = &recipe().packages[cli.name()];
@@ -166,8 +199,15 @@ fn approved(vendor: Vendor) -> (String, String, String, Option<(String, String)>
                 (artifact.url.clone(), format!("sha256:{}", artifact.sha256))
             };
             let (url, digest) = pin(key);
+            let arm64 = pin(&format!("{key}_LINUX_ARM64"));
             let mac = pin(&format!("{key}_DARWIN_ARM64"));
-            (package.version.clone().unwrap(), url, digest, Some(mac))
+            (
+                package.version.clone().unwrap(),
+                url,
+                digest,
+                Some(arm64),
+                Some(mac),
+            )
         }
     }
 }

@@ -15,11 +15,12 @@ use gpui_kit::{
 use super::super::color::{hsla, hsla_alpha};
 use super::super::icons;
 use super::footer::{
-    FOOTER_CONTROL_HEIGHT_PX, GIVES_WAY_FIRST, ICON_ONLY_CHIP_PX, popover_surface,
+    FOOTER_CONTROL_HEIGHT_PX, FOOTER_CONTROL_RADIUS_PX, GIVES_WAY_FIRST, ICON_ONLY_CHIP_PX,
+    popover_surface,
 };
 use super::{Composer, ComposerEvent};
 use crate::a11y::ConnA11yExt as _;
-use crate::panels::chrome::ConnTooltipExt as _;
+use crate::panels::chrome::{self, ConnTooltipExt as _, FloatingSurfaceExt as _};
 
 /// The most room a machine's name takes in the chip.
 const CHIP_LABEL_MAX_PX: f32 = 120.0;
@@ -144,7 +145,7 @@ impl Composer {
         let picker = self.machine_picker.as_ref()?;
         let fg = hsla(tokens.foreground);
         let muted = hsla(tokens.muted_foreground);
-        let hover_bg = hsla(tokens.shell_highlight);
+        let hover_bg = chrome::hover_fill(tokens);
         let available = picker.state.selectable();
         let label_color = if open {
             fg
@@ -171,7 +172,7 @@ impl Composer {
             .h(px(FOOTER_CONTROL_HEIGHT_PX))
             .pl(px(6.0))
             .pr(px(8.0))
-            .rounded_full()
+            .rounded(px(FOOTER_CONTROL_RADIUS_PX))
             .text_size(px(13.0))
             .line_height(px(20.0))
             .font_weight(FontWeight::MEDIUM)
@@ -220,6 +221,7 @@ impl Composer {
                                 cx.notify();
                             }
                         }))
+                        .dismissed_by_press_on_sheet(|_, _| {})
                         .child(render_menu(picker, tokens, cx)),
                 )
                 .with_priority(3),

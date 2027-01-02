@@ -163,6 +163,18 @@ fn replica_app() -> Application {
                     }
                     _ => json!({}),
                 },
+                action::INSTANCE_CREATE if p["instance_name"] == idb::ARM_DEFAULT => {
+                    let commit = p["build_commit"].as_str().unwrap();
+                    assert!(p["source"].is_null());
+                    assert_eq!(p["seed"], true);
+                    json!({"container":format!("instance-{}",p["instance_id"]),"address":"10.253.0.36",
+                        "branch":p["branch"],"commit":commit,"seed":{"snapshot":format!("seed-{commit}")},
+                        "conn":{"environment_id":format!("env-{}",p["instance_id"])},"started":[]})
+                }
+                action::INSTANCE_DEPLOY if p["instance_name"] == idb::ARM_DEFAULT => {
+                    let commit = p["commit"].as_str().unwrap();
+                    json!({"deployed":true,"commit":commit,"seed":format!("seed-{commit}"),"started":[]})
+                }
                 action::INSTANCE_CREATE if p["instance_name"] == "damaged" => {
                     return Err(orbit_proto::ActionError::coded(
                         "instance.replica_invalid",
@@ -285,6 +297,205 @@ fn assert_replica_timings(result: &Value, nested: bool) {
         assert!(phases[name]["seconds"].is_number(), "{name}");
         assert!(phases[name]["ms"].is_u64(), "{name}");
     }
+}
+
+async fn native_fixture(s: &TestState, node: &str) -> (i64, i64, i64) {
+    let (primary, _) = fixture(s).await;
+    let commit = "a".repeat(40);
+    idb::set_seed(primary, &format!("seed-{commit}"), &commit, Utc::now())
+        .await
+        .unwrap();
+    let project = idb::get(primary).await.unwrap().unwrap().project_id;
+    let mut settings = db::get_node(node).await.unwrap().unwrap().settings;
+    settings.linux_architecture = Some(orbit_proto::role_settings::LinuxArchitecture::Aarch64);
+    db::node_settings::set_settings(node, &settings)
+        .await
+        .unwrap();
+    set_task_settings("dev", Some(true), Some(8)).await;
+    set_task_settings(node, Some(true), Some(2)).await;
+    let (st, body) = create(
+        s,
+        json!({"project":"shop","node":node,"name":idb::ARM_DEFAULT}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let made = done(s, &body["data"]).await;
+    assert_eq!(made["status"], "succeeded", "{made}");
+    let arm = idb::by_name(project, idb::ARM_DEFAULT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(arm.seed_commit, Some(commit));
+    assert_eq!(arm.source_instance_id, None);
+    (project, primary, arm.id)
+}
+
+#[laravel::test(app=replica_app)]
+async fn native_web_default_publishes_to_another_arm_node(app: Application) {
+    let s = state(&app).await;
+    let (_, _, arm) = native_fixture(&s, "broken").await;
+    let mut settings = db::get_node("remote").await.unwrap().unwrap().settings;
+    settings.linux_architecture = Some(orbit_proto::role_settings::LinuxArchitecture::Aarch64);
+    db::node_settings::set_settings("remote", &settings)
+        .await
+        .unwrap();
+    db::node_settings::set_lan_ip("broken", Some("192.168.42.12".parse().unwrap()))
+        .await
+        .unwrap();
+    let op = set(&s, arm, "remote", true).await;
+    let result = done(&s, &op).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(list(&s, arm).await[0]["readiness"], "ready");
+    let (st, body) = create(&s, feature("remote")).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let made = done(&s, &body["data"]).await;
+    assert_eq!(made["status"], "succeeded", "{made}");
+}
+
+#[laravel::test(app=replica_app)]
+async fn native_web_default_is_preferred_only_with_room_and_the_same_revision(app: Application) {
+    let s = state(&app).await;
+    let (project, primary, arm) = native_fixture(&s, "remote").await;
+    idb::set_merge_check(primary, Some("Required checks"), Utc::now())
+        .await
+        .unwrap();
+    idb::set_auto_deploy(primary, true, 0, Utc::now())
+        .await
+        .unwrap();
+    let p = db::projects::get_project_by_id(project)
+        .await
+        .unwrap()
+        .unwrap();
+    let select = || {
+        super::super::linux_task_node(
+            &s,
+            &p,
+            crate::validation::instance::ProjectType::LaravelApp,
+            None,
+        )
+    };
+    let (node, seed, _) = select().await.unwrap();
+    assert_eq!((node.name.as_str(), seed.id), ("remote", arm));
+    let (task, op) = super::super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(project, "native-task"),
+    )
+    .await
+    .unwrap();
+    let made = finished(&s, &op.id.to_string()).await;
+    assert_eq!(made["status"], "succeeded", "{made}");
+    assert_eq!(
+        idb::get(task).await.unwrap().unwrap().source_instance_id,
+        Some(arm)
+    );
+    let order = s
+        .bus
+        .agent()
+        .unwrap()
+        .runs()
+        .into_iter()
+        .find(|r| r.kind == action::INSTANCE_CREATE && r.params["instance_id"] == task)
+        .unwrap();
+    assert_eq!(order.params["source"]["instance_id"], arm);
+    assert!(order.params["source"]["replica"].is_null());
+    assert!(order.params["base_branch"].is_null());
+    assert_eq!(select().await.unwrap().1.id, arm);
+    set_task_settings("remote", Some(true), Some(1)).await;
+    assert_eq!(select().await.unwrap().1.id, primary);
+    set_task_settings("remote", Some(false), Some(2)).await;
+    assert_eq!(select().await.unwrap().1.id, primary);
+    set_task_settings("remote", Some(true), Some(2)).await;
+    s.presence.forget("remote");
+    assert_eq!(select().await.unwrap().1.id, primary);
+    crate::presence::test_seen("remote", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let commit = shared(4);
+    idb::set_seed(primary, &format!("seed-{commit}"), &commit, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(select().await.unwrap().1.id, primary);
+    assert_eq!(
+        code(&create(&s, feature("remote")).await.1),
+        "instance.default_seed_in_flight"
+    );
+}
+
+#[laravel::test(app=replica_app)]
+async fn native_web_default_refresh_is_pinned_and_recovers_on_node_return(app: Application) {
+    let s = state(&app).await;
+    let (_, primary, arm) = native_fixture(&s, "remote").await;
+    let commit = shared(4);
+    s.presence.forget("remote");
+    idb::set_seed(primary, &format!("seed-{commit}"), &commit, Utc::now())
+        .await
+        .unwrap();
+    refresh_enabled(&s, primary).await.unwrap();
+    assert_ne!(
+        idb::get(arm).await.unwrap().unwrap().seed_commit.as_ref(),
+        Some(&commit)
+    );
+    crate::presence::test_seen("remote", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    super::super::replicas::retry(&s, Some("remote"))
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if idb::get(arm).await.unwrap().unwrap().seed_commit.as_ref() == Some(&commit) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        idb::get(arm).await.unwrap().unwrap().seed_commit.as_ref(),
+        Some(&commit)
+    );
+    refresh_enabled(&s, arm).await.unwrap();
+    let runs = s.bus.agent().unwrap().runs();
+    let deploys: Vec<_> = runs
+        .iter()
+        .filter(|r| r.kind == action::INSTANCE_DEPLOY)
+        .collect();
+    assert_eq!(deploys.len(), 1);
+    assert_eq!(deploys[0].params["commit"], commit);
+    let (_, response) = call(
+        &s,
+        Method::POST,
+        &format!("{I}/{arm}/deploy"),
+        Some(json!({"commit":shared(5)})),
+    )
+    .await;
+    assert_eq!(code(&response), "instance.placement_conflict");
+}
+
+#[laravel::test(app=replica_app)]
+async fn native_web_default_blocks_cross_arch_replication_and_transfers(app: Application) {
+    let s = state(&app).await;
+    let (_, primary, _) = native_fixture(&s, "remote").await;
+    for (path, body, expected) in [
+        (
+            "replicas",
+            json!({"destination":"remote","enabled":true}),
+            "instance.replica_ineligible",
+        ),
+        (
+            "transfer",
+            json!({"node":"remote"}),
+            "instance.placement_conflict",
+        ),
+    ] {
+        let (_, response) = call(
+            &s,
+            Method::POST,
+            &format!("{I}/{primary}/{path}"),
+            Some(body),
+        )
+        .await;
+        assert_eq!(code(&response), expected, "{response}");
+    }
+    assert_eq!(transfers(&s), 0);
 }
 
 fn feature(node: &str) -> Value {
@@ -1466,7 +1677,9 @@ async fn task_holder(project: i64, default_id: i64, node: &str, name: &str) -> i
     .await
     .unwrap()
     .id;
-    idb::restrict_guest(id).await.unwrap();
+    idb::restrict_guest(id, idb::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     idb::set_status(id, status::ACTIVE, now).await.unwrap();
     id
 }
@@ -1533,16 +1746,24 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
     set_task_settings("remote", Some(false), Some(2)).await;
     set_task_settings("sabre", None, None).await;
     set_task_settings("broken", Some(false), None).await;
-    let err = super::super::clone_restricted(&s, restricted(project, "task-none"))
-        .await
-        .unwrap_err();
+    let err = super::super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(project, "task-none"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.code, INSTANCE_NO_ELIGIBLE_TASK_NODE);
 
     // Opting in only `broken` (whose replica failed) never selects `broken`: returns retryable 429.
     set_task_settings("broken", Some(true), Some(2)).await;
-    let err = super::super::clone_restricted(&s, restricted(project, "task-broken-only"))
-        .await
-        .unwrap_err();
+    let err = super::super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(project, "task-broken-only"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.code, INSTANCE_TASK_CAPACITY_REACHED);
     assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
 
@@ -1561,9 +1782,13 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
         task_holder(project, default_id, "dev", name).await;
     }
     assert_eq!(idb::awake_linux_task_slots("dev").await.unwrap(), 2);
-    let (task1_id, task1_op) = super::super::clone_restricted(&s, restricted(project, "task-r1"))
-        .await
-        .unwrap();
+    let (task1_id, task1_op) = super::super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(project, "task-r1"),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         done(&s, &json!({"id": task1_op.id.to_string()})).await["status"],
         "succeeded"
@@ -1594,9 +1819,13 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
     // 3. Stale/disabled replica check: disable `remote` and make `dev` full (2/2) -> 429 (never selects `sabre`, `broken`, `nonlinux`).
     let dis = set(&s, default_id, "remote", false).await;
     assert_eq!(done(&s, &dis).await["status"], "succeeded");
-    let err = super::super::clone_restricted(&s, restricted(project, "task-full"))
-        .await
-        .unwrap_err();
+    let err = super::super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(project, "task-full"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.code, INSTANCE_TASK_CAPACITY_REACHED);
     assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
 
@@ -1616,28 +1845,39 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
         extra_ids.push(task_holder(project, default_id, "dev", name).await);
     }
     assert_eq!(idb::awake_linux_task_slots("dev").await.unwrap(), 4);
-    let err = super::super::clone_restricted(&s, restricted(project, "task-over"))
-        .await
-        .unwrap_err();
+    let err = super::super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(project, "task-over"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.code, INSTANCE_TASK_CAPACITY_REACHED);
     // Drop from 4/3 to 3/3: still strictly not below cap -> still refuses 429!
     idb::set_power(extra_ids[0], idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
     assert_eq!(idb::awake_linux_task_slots("dev").await.unwrap(), 3);
-    let err = super::super::clone_restricted(&s, restricted(project, "task-at-cap"))
-        .await
-        .unwrap_err();
+    let err = super::super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(project, "task-at-cap"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.code, INSTANCE_TASK_CAPACITY_REACHED);
     // Drop from 3/3 to 2/3: now admits!
     idb::set_power(extra_ids[1], idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
     assert_eq!(idb::awake_linux_task_slots("dev").await.unwrap(), 2);
-    let (admitted_id, admitted_op) =
-        super::super::clone_restricted(&s, restricted(project, "task-under-cap"))
-            .await
-            .unwrap();
+    let (admitted_id, admitted_op) = super::super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(project, "task-under-cap"),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         done(&s, &json!({"id": admitted_op.id.to_string()})).await["status"],
         "succeeded"
@@ -1648,10 +1888,13 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
     // `dev` is 3/4 (75%), `sabre` is opted in at 0/2 (0%) with ready replica -> picks `sabre` (lower ratio).
     set_task_settings("dev", Some(true), Some(4)).await;
     set_task_settings("sabre", Some(true), Some(2)).await;
-    let (spread_id, spread_op) =
-        super::super::clone_restricted(&s, restricted(project, "task-spread"))
-            .await
-            .unwrap();
+    let (spread_id, spread_op) = super::super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(project, "task-spread"),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         done(&s, &json!({"id": spread_op.id.to_string()})).await["status"],
         "succeeded"
@@ -1662,10 +1905,13 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
     for port in first_port..=last_port {
         let _ = crate::db::conn::hold_port(default_id, "sabre", port, Utc::now()).await;
     }
-    let (fallback_id, fallback_op) =
-        super::super::clone_restricted(&s, restricted(project, "task-skip-port"))
-            .await
-            .unwrap();
+    let (fallback_id, fallback_op) = super::super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(project, "task-skip-port"),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         done(&s, &json!({"id": fallback_op.id.to_string()})).await["status"],
         "succeeded"
@@ -1718,10 +1964,13 @@ async fn nested_task_copies_of_a_gated_default_start_at_the_default_branch(app: 
             s.node_states
                 .record(applied_report(name, &applied, true), Utc::now());
         }
-        let (id, op) =
-            super::super::clone_restricted(&s, restricted(project, &format!("task-{node}")))
-                .await
-                .unwrap();
+        let (id, op) = super::super::clone_restricted(
+            &s,
+            idb::RestrictedGuestOwner::Task,
+            restricted(project, &format!("task-{node}")),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             done(&s, &json!({"id": op.id.to_string()})).await["status"],
             "succeeded"
@@ -1765,10 +2014,13 @@ async fn replica_placed_restricted_clone_keeps_retry_pin_after_opt_out_and_promo
     set_task_settings("dev", Some(false), None).await;
     set_task_settings("remote", Some(true), Some(1)).await;
 
-    let (copy_id, created_op) =
-        super::super::clone_restricted(&s, restricted(project, "task-remote-pin"))
-            .await
-            .unwrap();
+    let (copy_id, created_op) = super::super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(project, "task-remote-pin"),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         done(&s, &json!({"id": created_op.id.to_string()})).await["status"],
         "succeeded"
@@ -1807,10 +2059,13 @@ async fn replica_placed_restricted_clone_keeps_retry_pin_after_opt_out_and_promo
     assert_eq!(st, StatusCode::OK, "{body}");
 
     // Retry of the same reserved name MUST keep its recorded placement on `remote` and replay its succeeded create!
-    let (replayed_id, replayed_op) =
-        super::super::clone_restricted(&s, restricted(project, "task-remote-pin"))
-            .await
-            .unwrap_or_else(|e| panic!("retry pin must not fail: {}: {}", e.code, e.message));
+    let (replayed_id, replayed_op) = super::super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(project, "task-remote-pin"),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("retry pin must not fail: {}: {}", e.code, e.message));
     assert_eq!(replayed_id, copy_id);
     assert_eq!(replayed_op.id, created_op.id);
     assert_eq!(replayed_op.status, db::Status::Succeeded);
@@ -1820,11 +2075,309 @@ async fn replica_placed_restricted_clone_keeps_retry_pin_after_opt_out_and_promo
     assert_eq!(kept.source_instance_id, Some(default_id));
 }
 
+/// The files are the only difference to the clone a caller's create asks for.
+fn callers(project: i64, name: &str) -> orbit_extension::RestrictedClone {
+    orbit_extension::RestrictedClone {
+        files: Vec::new(),
+        ..restricted(project, name)
+    }
+}
+
+/// Ends the relocation as the Hub does, so what waits for its locks goes on.
+async fn end_relocation(mut relocation: db::Operation) {
+    relocation.status = db::Status::Failed;
+    relocation.finished_at = Some(Utc::now());
+    db::finish_operation(&relocation).await.unwrap();
+}
+
+/// `POST /api/v1/instances` with `restricted: true` and a name, which leaves the node to the Hub.
+async fn create_restricted(s: &TestState, name: &str) -> (StatusCode, Value) {
+    create(
+        s,
+        json!({"project": "shop", "name": name, "restricted": true}),
+    )
+    .await
+}
+
+/// A caller's restricted create goes to the first node that can take it, the default's node first, whatever the nodes'
+/// task settings and slots are. When none can, it says why the default's node cannot.
+#[laravel::test(app = replica_app)]
+async fn a_callers_restricted_copy_is_placed_without_task_opt_in_or_slots(app: Application) {
+    use orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED;
+
+    let s = state(&app).await;
+    let (default_id, _) = fixture(&s).await;
+    let project = idb::get(default_id).await.unwrap().unwrap().project_id;
+    let replica = set(&s, default_id, "remote", true).await;
+    assert_eq!(done(&s, &replica).await["status"], "succeeded");
+    let replica = set(&s, default_id, "broken", true).await;
+    assert_eq!(done(&s, &replica).await["status"], "failed");
+    let placed = async |name: &str| {
+        let (status, body) = create_restricted(&s, name).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{name}: {body}");
+        assert_eq!(done(&s, &body["data"]).await["status"], "succeeded");
+        let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
+        let owner = idb::guest_owner(id).await.unwrap();
+        assert_eq!(owner, Some(idb::RestrictedGuestOwner::Caller));
+        assert!(
+            db::conn::get(id).await.unwrap().is_some(),
+            "a Conn port is reserved"
+        );
+        idb::get(id).await.unwrap().unwrap()
+    };
+    let refused = async |name: &str, code: &str| {
+        let before = instances().await;
+        let (status, body) = create_restricted(&s, name).await;
+        assert_eq!(body["error"]["code"], code, "{name}: {body}");
+        assert_eq!(status, StatusCode::CONFLICT, "{name}: {body}");
+        assert_eq!(instances().await, before, "{name}");
+    };
+
+    // Opted out, or opted in with every slot taken: a task waits, the caller's copy starts and takes no slot.
+    set_task_settings("dev", Some(false), None).await;
+    let copy = placed("opted-out").await;
+    assert_eq!(copy.node, "dev");
+    assert_eq!(copy.source_instance_id, Some(default_id));
+    set_task_settings("dev", Some(true), Some(1)).await;
+    set_task_settings("remote", Some(true), Some(1)).await;
+    task_holder(project, default_id, "dev", "held-dev").await;
+    task_holder(project, default_id, "remote", "held-remote").await;
+    for owner in [
+        idb::RestrictedGuestOwner::Task,
+        idb::RestrictedGuestOwner::ScheduleRun,
+    ] {
+        let error = super::super::clone_restricted(&s, owner, restricted(project, "waits"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, INSTANCE_TASK_CAPACITY_REACHED, "{owner:?}");
+    }
+    assert_eq!(placed("full").await.node, "dev");
+    assert_eq!(
+        idb::taken_linux_task_slots("dev", &[], None).await.unwrap(),
+        1
+    );
+
+    // The Hub still picks the node.
+    let (status, body) = create(
+        &s,
+        json!({"project": "shop", "name": "mine", "restricted": true, "node": "dev"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body["error"]["details"]["node"].is_array(), "{body}");
+
+    // While a relocation empties `dev`, it goes to the ready replica, never to the broken one.
+    db::insert_node("elsewhere", "h", &[], Utc::now())
+        .await
+        .unwrap();
+    let relocation = crate::operations::record(
+        "elsewhere",
+        "node.role_relocate",
+        json!({"role": "app-dev", "from": "dev"}),
+    )
+    .await
+    .unwrap();
+    let copy = placed("moved-on").await;
+    assert_eq!(copy.node, "remote");
+    crate::presence::test_go_offline(&s, "remote", Utc::now()).await;
+    refused("relocating", "operation.target_busy").await;
+    end_relocation(relocation).await;
+    crate::presence::test_go_offline(&s, "dev", Utc::now()).await;
+    refused("offline", "instance.host_unavailable").await;
+    crate::presence::test_seen("dev", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+
+    // Its Conn port and its seed are as any copy's.
+    for port in s.conn_ports.0..=s.conn_ports.1 {
+        let _ = db::conn::hold_port(default_id, "dev", port, Utc::now()).await;
+    }
+    refused("no-port", "conn.port_unavailable").await;
+    db::sql("UPDATE instances SET seed_snapshot = NULL WHERE id = ?1")
+        .unwrap()
+        .bind(default_id)
+        .statement()
+        .await
+        .unwrap();
+    refused("no-seed", "instance.default_seed_in_flight").await;
+    db::set_role("dev", "app-dev", "failed", Utc::now())
+        .await
+        .unwrap();
+    idb::set_seed(default_id, "seed-abc1234", "abc1234", Utc::now())
+        .await
+        .unwrap();
+    for node in ["remote", "broken"] {
+        db::set_role(node, "app-dev", "failed", Utc::now())
+            .await
+            .unwrap();
+    }
+    refused("no-node", "instance.no_eligible_task_node").await;
+}
+
+/// A caller's failed create is tried again on its own node without a free slot there. The node must still be able to take
+/// it, and only the owner it was made for may try.
+#[laravel::test(app = replica_app)]
+async fn a_callers_failed_create_retries_without_a_slot_on_its_healthy_node_only(app: Application) {
+    use idb::RestrictedGuestOwner::{Caller, ScheduleRun, Task};
+    use orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED;
+
+    let s = state(&app).await;
+    let (default_id, _) = fixture(&s).await;
+    let project = idb::get(default_id).await.unwrap().unwrap().project_id;
+    let retry = async |owner, name: &str| {
+        super::super::clone_restricted(&s, owner, callers(project, name))
+            .await
+            .map_err(|error| error.code)
+    };
+    let made = async |owner, name: &str| {
+        let (id, op) = retry(owner, name).await.unwrap();
+        done(&s, &json!({"id": op.id.to_string()})).await;
+        idb::set_status(id, status::FAILED, Utc::now())
+            .await
+            .unwrap();
+        id
+    };
+    let probe = made(Caller, "probe").await;
+    let task = made(Task, "task-1").await;
+    let run = made(ScheduleRun, "sched-1").await;
+    set_task_settings("dev", Some(true), Some(1)).await;
+    task_holder(project, default_id, "dev", "held").await;
+
+    // Each owner's record is only its own to retry.
+    for (id, name, owner) in [
+        (probe, "probe", Caller),
+        (task, "task-1", Task),
+        (run, "sched-1", ScheduleRun),
+    ] {
+        for other in [Caller, Task, ScheduleRun] {
+            if other != owner {
+                let refused = retry(other, name).await.unwrap_err();
+                assert_eq!(
+                    refused, "instance.placement_conflict",
+                    "{owner:?} {other:?}"
+                );
+            }
+        }
+        assert_eq!(idb::guest_owner(id).await.unwrap(), Some(owner));
+        assert_eq!(create_orders(&s, id), 1);
+    }
+
+    // The node must be able to take it.
+    crate::presence::test_go_offline(&s, "dev", Utc::now()).await;
+    let refused = retry(Caller, "probe").await.unwrap_err();
+    assert_eq!(refused, "instance.host_unavailable");
+    crate::presence::test_seen("dev", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    db::insert_node("elsewhere", "h", &[], Utc::now())
+        .await
+        .unwrap();
+    let relocation = crate::operations::record(
+        "elsewhere",
+        "node.role_relocate",
+        json!({"role": "app-dev", "from": "dev"}),
+    )
+    .await
+    .unwrap();
+    let refused = retry(Caller, "probe").await.unwrap_err();
+    assert_eq!(refused, "operation.target_busy");
+    end_relocation(relocation).await;
+    let settings = db::get_node("dev").await.unwrap().unwrap().settings;
+    let mut report = applied_report("dev", &settings, true);
+    report.provider_clis = serde_json::from_value(json!({
+        "approved": "synthetic", "failed": "provider_cli.install_failed", "active": {},
+    }))
+    .unwrap();
+    s.node_states.record(report, Utc::now());
+    let refused = retry(Caller, "probe").await.unwrap_err();
+    assert_eq!(refused, "instance.host_unavailable");
+    s.node_states
+        .record(applied_report("dev", &settings, true), Utc::now());
+    let failed = idb::get(probe).await.unwrap().unwrap();
+    assert_eq!(failed.status, status::FAILED);
+    assert_eq!(create_orders(&s, probe), 1);
+
+    // The one slot is taken: a task and a run wait for it, the caller's copy does not, opted in or out.
+    for (owner, name) in [(Task, "task-1"), (ScheduleRun, "sched-1")] {
+        let refused = retry(owner, name).await.unwrap_err();
+        assert_eq!(refused, INSTANCE_TASK_CAPACITY_REACHED, "{owner:?}");
+    }
+    for (enabled, slots, orders) in [(Some(true), Some(1), 2), (Some(false), None, 3)] {
+        set_task_settings("dev", enabled, slots).await;
+        idb::set_status(probe, status::FAILED, Utc::now())
+            .await
+            .unwrap();
+        let (id, op) = retry(Caller, "probe").await.unwrap();
+        assert_eq!(id, probe);
+        let ended = done(&s, &json!({"id": op.id.to_string()})).await;
+        assert_eq!(ended["status"], "succeeded", "{ended}");
+        assert_eq!(create_orders(&s, probe), orders);
+        let retried = idb::get(probe).await.unwrap().unwrap();
+        assert_eq!(
+            (retried.node.as_str(), retried.status.as_str()),
+            ("dev", status::ACTIVE)
+        );
+    }
+}
+
+/// A caller's copy of a nested default needs a node that is ready for nested fleets, when it is made and when it is tried
+/// again.
+#[laravel::test(app = replica_app)]
+async fn a_callers_nested_copy_needs_a_node_ready_for_nested_fleets(app: Application) {
+    let s = state(&app).await;
+    let (default_id, settings, _) = nested_fixture(&s).await;
+    let project = idb::get(default_id).await.unwrap().unwrap().project_id;
+    let ready = |node: &str, applied: bool| {
+        s.node_states
+            .record(applied_report(node, &settings, applied), Utc::now());
+    };
+    // Only `remote` hosts nested fleets, and no node takes tasks.
+    ready("remote", false);
+    let (status, body) = create_restricted(&s, "nested").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["error"]["code"], "instance.nested_fleet_unavailable",
+        "{body}"
+    );
+    ready("remote", true);
+    let (status, body) = create_restricted(&s, "nested").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    done(&s, &body["data"]).await;
+    let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
+    assert_eq!(idb::get(id).await.unwrap().unwrap().node, "remote");
+    assert_eq!(db::nested_fleets::instance(id).await.unwrap(), Some(false));
+
+    // The default's own node hosts them now too: ready for a new copy, then no longer when the copy is tried again.
+    db::node_settings::set_settings("dev", &settings)
+        .await
+        .unwrap();
+    ready("dev", true);
+    let (status, body) = create_restricted(&s, "nested-dev").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    done(&s, &body["data"]).await;
+    let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
+    assert_eq!(idb::get(id).await.unwrap().unwrap().node, "dev");
+    idb::set_status(id, status::FAILED, Utc::now())
+        .await
+        .unwrap();
+    ready("dev", false);
+    let retry = async || {
+        let owner = idb::RestrictedGuestOwner::Caller;
+        super::super::clone_restricted(&s, owner, callers(project, "nested-dev")).await
+    };
+    let refused = retry().await.unwrap_err();
+    assert_eq!(refused.code, "instance.nested_fleet_unavailable");
+    ready("dev", true);
+    let (again, op) = retry().await.unwrap();
+    assert_eq!(again, id);
+    done(&s, &json!({"id": op.id.to_string()})).await;
+}
+
 /// Core's refusal of a task copy, as its error envelope; a refused copy leaves no Instance.
 async fn refused(s: &TestState, clone: orbit_extension::RestrictedClone) -> Value {
     let name = clone.name.clone();
     let project = clone.project;
-    let error = super::super::clone_restricted(s, clone)
+    let error = super::super::clone_restricted(s, idb::RestrictedGuestOwner::Task, clone)
         .await
         .unwrap_err()
         .body();
@@ -1847,9 +2400,13 @@ async fn a_task_copy_preview_is_its_own_private_route_wherever_core_places_it(ap
         ..restricted(project, name)
     };
 
-    let (copy, op) = super::super::clone_restricted(&s, preview(project, "task-1-a"))
-        .await
-        .unwrap();
+    let (copy, op) = super::super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        preview(project, "task-1-a"),
+    )
+    .await
+    .unwrap();
     assert_eq!(done(&s, &json!({"id": op.id})).await["status"], "succeeded");
     let made = idb::get(copy).await.unwrap().unwrap();
     assert_eq!(made.node, "dev", "core placed it; the caller named no node");
@@ -1866,9 +2423,13 @@ async fn a_task_copy_preview_is_its_own_private_route_wherever_core_places_it(ap
         ("task-1-a.orbit", "private", "active")
     );
     // A retry replays the same copy; it never makes a second one.
-    let (again, _) = super::super::clone_restricted(&s, preview(project, "task-1-a"))
-        .await
-        .unwrap();
+    let (again, _) = super::super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        preview(project, "task-1-a"),
+    )
+    .await
+    .unwrap();
     assert_eq!(again, copy);
 
     // A preview domain another Route holds fails the copy: no Instance, no other name.
@@ -2913,9 +3474,13 @@ async fn an_app_dev_relocation_freezes_new_placements_on_its_nodes(app: Applicat
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["code"], "operation.target_busy");
-    let err = super::super::clone_restricted(&s, restricted(project, "task-frozen"))
-        .await
-        .unwrap_err();
+    let err = super::super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(project, "task-frozen"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.code, INSTANCE_TASK_CAPACITY_REACHED);
 
     db::sql("DELETE FROM operations WHERE id = ?1")

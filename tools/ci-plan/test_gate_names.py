@@ -63,8 +63,7 @@ class GateNames(unittest.TestCase):
             self.assertIn(name, names)
         self.assertEqual(len(want["mocks"]), 1)
         self.assertEqual({file for file, _ in want["anchors"]},
-                         {"conn/apps/server/crates/conn-hub-api/src/held_session.rs",
-                          "conn/crates/conn-orbit/src/fleet.rs", "contracts/hub-shared-operations/src/wire.rs"})
+                         {"conn/crates/conn-orbit/src/fleet.rs", "contracts/hub-shared-operations/src/wire.rs"})
         self.assertEqual(self.problems(), [])
 
     def test_a_renamed_or_removed_test_fails_in_the_hub_conn_orbit_and_conn_hub_api(self):
@@ -148,7 +147,7 @@ class GateNames(unittest.TestCase):
         run = subprocess.run([sys.executable, "-I", str(ROOT / "tools/ci-plan/gate_names.py"), "check"],
                              capture_output=True, text=True, cwd="/")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertRegex(run.stdout, r"^gate names: \d+ test names, 1 mock test, 3 source anchors, defined in \d+ files")
+        self.assertRegex(run.stdout, r"^gate names: \d+ test names, 1 mock test, 2 source anchors, defined in \d+ files")
 
 
 if __name__ == "__main__":

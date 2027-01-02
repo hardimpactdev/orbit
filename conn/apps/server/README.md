@@ -108,7 +108,7 @@ CI runs the same two groups (the monorepo root's `.github/workflows/conn-server-
 
 | Check               | Command                                                                                                                         | Proves                                                                                               |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| Timeout wrapper     | `bash tools/check-timeout.test.sh` | Each check stops at its time limit |
+| Timeout wrapper     | `bash tools/check-timeout.test.sh` | Each check stops at its time limit, and the compiler cache runs on an isolated per-run socket started in the caller environment |
 | Toolchain pin       | `rust-toolchain.toml` against `RUST_TOOLCHAIN` in the monorepo's `.github/workflows/conn-server-*.yml`                          | CI builds with the pinned toolchain                                                                  |
 | Format, lint, tests | `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace`           | All crates, offline, under the lint set (`CRATES.md`, "Lint set")                                    |
 | Recordings decode   | `cargo test --manifest-path fixtures/decode-check/Cargo.toml`                                                                   | Every recorded frame decodes with `conn_ws`                                                          |
@@ -502,7 +502,7 @@ lists what it serves.
 The server joins them in `src/host.rs`: each provider session gets a `/mcp` credential, messages
 claim their uploads, a `worktree` launch provisions a worktree, archive and delete close the
 thread's terminals, and a turn's end refreshes VCS status. One idle rule closes provider
-sessions (`--session-idle-timeout`). By default, resumable providers close after two idle minutes and other providers after thirty. Background work can hold a session for up to four hours.
+sessions (`--session-idle-timeout`). By default, resumable providers close after two idle minutes and other providers after thirty. Background work can hold a session for up to four hours. A [voice call](docs/voice-calls.md) holds its session until it ends.
 SIGTERM and SIGINT stop terminals and close every provider session before the server exits.
 
 **Proven with the real web client** (headless Chromium; `fixtures/README.md`): pairing, a turn,

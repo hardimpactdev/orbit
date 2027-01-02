@@ -121,17 +121,17 @@ pub async fn users(serving: Option<&str>) -> Result<BTreeMap<NodeId, User>> {
         .collect()
 }
 
-/// Notes that `node` gets a certificate for `nats_key`, if that is still its key and it is still at `address`. The
-/// certificate is worth nothing without this: the node changed while it was made.
+/// Notes that `node` gets a certificate for `nats_key`, if that is still its key and it is still at `address`, and nothing is left
+/// of a name that its agent had on NATS ([`super::node_wire`]): the agent finishes its move to the identity first. The certificate
+/// is worth nothing without this: the node changed while it was made.
 pub async fn certified(
     node: &str,
     nats_key: &str,
     address: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<bool> {
-    let noted = sql(
-        "UPDATE nodes SET bus_certified_at = ?4 WHERE name = ?1 AND nats_key = ?2 AND wireguard_ip IS ?3",
-    )?
+    let noted = sql("UPDATE nodes SET bus_certified_at = ?4
+         WHERE name = ?1 AND nats_key = ?2 AND wireguard_ip IS ?3 AND legacy_wire_name IS NULL")?
     .bind(node)
     .bind(nats_key)
     .bind(address)
@@ -250,7 +250,26 @@ mod tests {
             .await
             .unwrap();
         db::set_nats_key("mini", "its key").await.unwrap();
-        // The later columns of the same table, so that all come back in their order.
+        // The later columns of the same tables, so that all come back in their order.
+        run("DROP INDEX operations_end_recorded").await;
+        run("DROP INDEX operations_node_end_recorded").await;
+        run("ALTER TABLE operations DROP COLUMN end_recorded").await;
+        run("DELETE FROM migrations WHERE migration = '2027_01_01_160000_operation_end_order'")
+            .await;
+        run("DROP INDEX operations_duration").await;
+        run("DROP INDEX operations_target").await;
+        run("DROP INDEX operations_error").await;
+        run("DROP INDEX operations_node_accepted").await;
+        run("ALTER TABLE operations DROP COLUMN duration_ms").await;
+        run("ALTER TABLE operations DROP COLUMN target_id").await;
+        run("ALTER TABLE operations DROP COLUMN target_type").await;
+        run("DELETE FROM migrations WHERE migration = '2027_01_01_000000_operation_list'").await;
+        run("ALTER TABLE nodes DROP COLUMN firewall_highest").await;
+        run("ALTER TABLE nodes DROP COLUMN firewall_switch").await;
+        run("ALTER TABLE firewall_revisions DROP COLUMN access").await;
+        run("DELETE FROM migrations WHERE migration = '2026_12_30_140000_firewall_switches'").await;
+        run("ALTER TABLE nodes DROP COLUMN login_user").await;
+        run("DELETE FROM migrations WHERE migration = '2026_12_30_110000_node_login_user'").await;
         run("ALTER TABLE nodes DROP COLUMN firewall_ahead").await;
         run("ALTER TABLE nodes DROP COLUMN firewall_recorded").await;
         run("ALTER TABLE nodes DROP COLUMN firewall_sources").await;

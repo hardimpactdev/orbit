@@ -236,7 +236,10 @@ fn normalize(events: &[Value]) -> Vec<Value> {
     }
     let mut out: Vec<Value> = Vec::new();
     for mut event in serde_json::from_str::<Vec<Value>>(&text).unwrap() {
-        if event["type"] == "continuation.requested" {
+        if matches!(
+            event["type"].as_str(),
+            Some("continuation.requested" | "continuation.updated")
+        ) {
             continue;
         }
         let obj = event.as_object_mut().unwrap();
@@ -418,19 +421,14 @@ fn every_recording_replays_without_skips_or_panics() {
     }
 }
 
-#[test]
-fn ask_user_question_round_trip() {
+fn question_round_trip(request: Value, answers: Value) -> (Value, Value) {
     let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
     mapper.begin_turn(
         &turn_input(1, &provider_thread("n1"), "ask", "full-access"),
         "bypassPermissions",
     );
-    let input = json!({"questions": [{"question": "Pick one", "header": "Choice",
-        "options": [{"label": "A", "description": "first"}, {"label": "B"}], "multiSelect": false}]});
     let outs = mapper.handle(Inbound::from_value(json!({
-        "type": "control_request", "request_id": "cli-1",
-        "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": input,
-                    "tool_use_id": "toolu_q"},
+        "type": "control_request", "request_id": "cli-1", "request": request,
     })));
     let request = outs
         .iter()
@@ -450,13 +448,12 @@ fn ask_user_question_round_trip() {
         })
         .unwrap();
     assert_eq!(item["type"], "user_input_request");
-    assert_eq!(item["questions"][0]["options"][1]["description"], "B");
     let reply = mapper
         .respond(&RuntimeRequestResponse {
             request_id: request["id"].as_str().unwrap().into(),
             decision: None,
             feedback: None,
-            answers: Some(from_json(json!({"Pick one": ["A", "B"]})).unwrap()),
+            answers: Some(from_json(answers).unwrap()),
         })
         .unwrap();
     let Out::Write(line) = &reply[0] else {
@@ -464,11 +461,99 @@ fn ask_user_question_round_trip() {
     };
     let reply: Value = serde_json::from_str(line).unwrap();
     assert_eq!(reply["response"]["request_id"], "cli-1");
-    assert_eq!(reply["response"]["response"]["behavior"], "allow");
-    assert_eq!(
-        reply["response"]["response"]["updatedInput"]["answers"]["Pick one"],
-        "A, B"
+    (
+        item["questions"].clone(),
+        reply["response"]["response"].clone(),
+    )
+}
+
+fn ask_user_question(questions: Value, answers: Value) -> (Value, Value) {
+    let (shown, reply) = question_round_trip(
+        json!({"subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+               "input": {"questions": questions}, "tool_use_id": "toolu_q"}),
+        answers,
     );
+    assert_eq!(reply["behavior"], "allow");
+    assert_eq!(reply["updatedInput"]["questions"], questions);
+    (shown, reply["updatedInput"]["answers"].clone())
+}
+
+#[test]
+fn ask_user_question_round_trip() {
+    let (shown, answers) = ask_user_question(
+        json!([{"question": "Pick one", "header": "Choice",
+            "options": [{"label": "A", "description": "first"}, {"label": "B"}], "multiSelect": true}]),
+        json!({"q0": ["A", "B"]}),
+    );
+    assert_eq!(shown[0]["id"], "q0");
+    assert_eq!(shown[0]["question"], "Pick one");
+    assert_eq!(shown[0]["options"][1]["description"], "B");
+    assert_eq!(answers, json!({"Pick one": "A, B"}));
+}
+
+#[test]
+fn ask_user_question_numbers_only_emitted_questions_and_preserves_sdk_keys() {
+    let long = "Which option should we use? It's a choice: keep, replace, or defer. ".repeat(9);
+    assert!(long.len() > 500);
+    let (shown, answers) = ask_user_question(
+        json!([{"question": "  "}, {"question": "First?"}, {}, {"question": long},
+               {"question": "  Last?  "}]),
+        json!({"q0": "start", "q1": ["keep", "defer"], "q2": "end"}),
+    );
+    assert_eq!(shown.as_array().unwrap().len(), 3);
+    assert_eq!(shown[0]["id"], "q0");
+    assert_eq!(shown[0]["question"], "First?");
+    assert_eq!(shown[1]["id"], "q1");
+    assert_eq!(shown[1]["question"], long.trim());
+    assert_eq!(shown[2]["id"], "q2");
+    assert_eq!(shown[2]["question"], "Last?");
+    assert_eq!(
+        answers,
+        json!({"First?": "start", (long): "keep, defer", "  Last?  ": "end"})
+    );
+}
+
+#[test]
+fn ask_user_question_accepts_text_keys_and_prefers_short_ids() {
+    let (_, answers) = ask_user_question(
+        json!([{"question": "First?"}, {"question": " Second? "}, {"question": "Third?"}]),
+        json!({"First?": ["A", "B"], "Second?": "C", "Third?": "old", "q2": "new"}),
+    );
+    assert_eq!(
+        answers,
+        json!({"First?": "A, B", " Second? ": "C", "Third?": "new"})
+    );
+}
+
+#[test]
+fn ask_user_question_does_not_reuse_a_short_id_as_another_answer() {
+    let (_, answers) = ask_user_question(
+        json!([{"question": "First?"}, {"question": "q0"}]),
+        json!({"q0": "only the first"}),
+    );
+    assert_eq!(answers, json!({"First?": "only the first"}));
+}
+
+#[test]
+fn resume_dialog_accepts_short_and_legacy_keys() {
+    let question = "This session has been idle for 90 minutes and holds about 250000 tokens. Compact it before resuming?";
+    for (answers, result) in [
+        (json!({"resume": ["Compact and resume"]}), "compact"),
+        (json!({(question): "Don't ask again"}), "never"),
+        (
+            json!({"resume": "Keep full history", (question): "Compact and resume"}),
+            "continue",
+        ),
+    ] {
+        let (shown, reply) = question_round_trip(
+            json!({"subtype": "request_user_dialog", "dialog_kind": "resume_return",
+                   "payload": {"sessionAgeMinutes": 90, "estimatedTokens": 250000}}),
+            answers,
+        );
+        assert_eq!(shown[0]["id"], "resume");
+        assert_eq!(shown[0]["question"], question);
+        assert_eq!(reply, json!({"behavior": "completed", "result": result}));
+    }
 }
 
 #[test]
@@ -552,16 +637,6 @@ fn plan_dialog_and_withdrawn_requests() {
         })
         .unwrap();
     assert!(matches!(&reply[..], [Out::Write(w)] if w.contains("\"action\":\"accept\"")));
-    // The resume dialog upstream supports becomes a question.
-    let outs = mapper.handle(Inbound::from_value(json!({
-        "type": "control_request", "request_id": "cli-6",
-        "request": {"subtype": "request_user_dialog", "dialog_kind": "resume_return",
-                    "payload": {"sessionAgeMinutes": 90, "estimatedTokens": 250000}},
-    })));
-    assert!(outs.iter().any(
-        |o| matches!(o, Out::Event(ProviderEvent::TurnItemUpdated { turn_item })
-        if to_json(turn_item)["type"] == "user_input_request")
-    ));
 }
 
 /// A child thread launched for `sonnet`, by the `Agent` input or by the child's own assistant
@@ -2624,6 +2699,95 @@ fn roster_now(m: &mut Mapper<FixedEnv>, thread: &Value, live: &str) -> Value {
 
 fn task<'a>(roster: &'a Value, task_id: &str) -> Option<&'a Value> {
     roster.as_array()?.iter().find(|t| t["taskId"] == task_id)
+}
+
+#[test]
+fn a_background_result_during_publication_cannot_settle_the_registered_prompt() {
+    let mut m = Mapper::new(FixedEnv::default(), SESSION);
+    m.begin_prompt(
+        &turn_input(1, &provider_thread("s"), "next", "full-access"),
+        "default",
+        "next-prompt",
+    );
+    assert!(m.start_pending());
+    let out = m.handle(Inbound::from_value(final_result(
+        "background command completed",
+    )));
+    assert!(m.turn_active());
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Out::Event(ProviderEvent::TurnTerminal(_))))
+    );
+    let task_out = m.handle(Inbound::from_value(json!({
+        "type": "result",
+        "subtype": "success",
+        "num_turns": 1,
+        "result": "Stopped",
+        "origin": {"kind": "task-notification"},
+    })));
+    assert!(m.turn_active());
+    assert!(
+        !task_out
+            .iter()
+            .any(|o| matches!(o, Out::Event(ProviderEvent::TurnTerminal(_))))
+    );
+    m.submitting_prompt("other-prompt");
+    assert!(m.start_pending());
+    m.submitting_prompt("next-prompt");
+    assert!(!m.start_pending());
+    let out = m.handle(Inbound::from_value(final_result("real reply")));
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Out::Event(ProviderEvent::TurnTerminal(_))))
+    );
+}
+
+#[test]
+fn a_command_wake_keeps_evidence_but_loses_replay_ownership_on_exit() {
+    let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
+    let thread = provider_thread("s");
+    mapper.begin_turn(&turn_input(1, &thread, "run", "full-access"), "default");
+    launch(&mut mapper, "bg", Some("toolu-bg"), "Run tests");
+    launch(&mut mapper, "later", Some("toolu-later"), "Run more tests");
+    roster_now(&mut mapper, &thread, "later");
+    roster_now(&mut mapper, &thread, "bg");
+    mapper.handle(Inbound::from_value(final_result("waiting")));
+    mapper.handle(Inbound::from_value(finished(
+        "bg",
+        Some("toolu-bg"),
+        "failed",
+    )));
+    let wakes = wake_turn(&mut mapper);
+    let generation = wakes[0]["delivery"]["live_replay"]["generation"]
+        .as_str()
+        .unwrap();
+    assert!(mapper.owns_wake(generation));
+    let more = mapper.handle(Inbound::from_value(reply_text("next", " More output.")));
+    assert!(more.iter().any(
+        |o| matches!(o, Out::Event(ProviderEvent::ContinuationUpdated {
+        generation: g, output, ..
+    }) if g == generation && output == "Back to it. More output.")
+    ));
+    let late = mapper.handle(Inbound::from_value(finished(
+        "later",
+        Some("toolu-later"),
+        "completed",
+    )));
+    assert!(late.iter().any(|o| matches!(o, Out::Event(ProviderEvent::ContinuationUpdated {
+        generation: g, completions, ..
+    }) if g == generation && completions.iter().any(|c| c.task_id == "later" && c.outcome == "completed"))));
+    mapper.on_exit(false, "lost CLI");
+    mapper.new_process(2);
+    assert!(!mapper.owns_wake(generation));
+    assert_eq!(wakes[0]["detail"], "bg failed");
+    assert_eq!(wakes[0]["delivery"]["live_replay"]["output"], "Back to it.");
+    assert_eq!(
+        wakes[0]["delivery"]["live_replay"]["completions"],
+        json!([{"taskId":"bg","outcome":"failed","output":"bg failed"}])
+    );
+    let next = wake_turn(&mut mapper);
+    assert_ne!(next[0]["delivery"]["live_replay"]["generation"], generation);
+    assert!(!mapper.owns_wake(generation));
 }
 
 #[test]

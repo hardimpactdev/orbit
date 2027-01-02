@@ -230,7 +230,8 @@ fn target_provider_thread(
         .cloned())
 }
 
-/// A thread's turn items of the given runs (`None`: those without a run), in timeline order.
+/// A thread's turn items of the given runs, in timeline order; with `imported`, those without a
+/// run too. What was said in a voice call has no run and goes with the run it followed.
 fn items_of(
     tx: &Tx<'_>,
     thread_id: &str,
@@ -238,21 +239,24 @@ fn items_of(
     imported: bool,
 ) -> StoreResult<Vec<Value>> {
     let selected: std::collections::HashSet<_> = run_ids.iter().filter_map(Value::as_str).collect();
-    let mut items: Vec<Value> = tx
-        .entities(thread_id, "turnItems")?
-        .into_iter()
-        .filter(|item| {
-            if item["runId"].is_null() {
-                imported
-            } else {
-                item["runId"]
-                    .as_str()
-                    .is_some_and(|id| selected.contains(id))
-            }
-        })
-        .collect();
+    let mut items = tx.entities(thread_id, "turnItems")?;
     items.sort_by(|a, b| {
         (a["ordinal"].as_u64(), a["id"].as_str()).cmp(&(b["ordinal"].as_u64(), b["id"].as_str()))
+    });
+    let mut follows_selected = false;
+    items.retain(|item| {
+        let Some(run) = item["runId"].as_str() else {
+            let speech = item["id"]
+                .as_str()
+                .is_some_and(conn_provider_support::ids::is_speech);
+            return if speech { follows_selected } else { imported };
+        };
+        let kept = selected.contains(run);
+        // A message queued during a call stands before what is said after it.
+        if item["inputIntent"] != "queued_turn" {
+            follows_selected = kept;
+        }
+        kept
     });
     Ok(items)
 }

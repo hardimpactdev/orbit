@@ -90,7 +90,9 @@ pub(in crate::dependencies) fn parse(bytes: &[u8]) -> Option<Vec<Package>> {
             version.push('+');
             version.push_str(build);
         }
-        packages.push(super::package(name, &version)?);
+        // An address that is too long to read is as good as none.
+        let url = string(&resolution[8..8 + STRING_BYTES], strings);
+        packages.push(super::package(name, &version, super::public(url))?);
     }
     Some(packages)
 }

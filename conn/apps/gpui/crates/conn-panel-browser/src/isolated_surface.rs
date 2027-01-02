@@ -40,6 +40,7 @@ use gpui_kit::{
 use serde_json::Value;
 
 use crate::annotator_surfaces::{self, SurfaceHitTester};
+use crate::handover_observer::HandoverPage;
 use crate::input::{map_cursor_style, map_modifiers, map_mouse_button};
 use crate::local_page::{LocalPage, random_hex};
 use crate::runtime_warmup;
@@ -115,7 +116,7 @@ enum ViewOpen {
 }
 
 /// Whether Chromium can make views now (a test's stand-in counts).
-fn runtime_running(cx: &gpui_kit::App) -> bool {
+pub(crate) fn runtime_running(cx: &gpui_kit::App) -> bool {
     #[cfg(test)]
     if cx.has_global::<TestPageHost>() {
         return true;
@@ -160,6 +161,23 @@ fn surface_policy(
             .collect(),
         context_menu: false,
     }
+}
+
+/// The document `url` is in and the part (`#...`) of it that it names, if any. Parsed as Chromium
+/// does, so one document is the same however its address is written: `https://a.test#/tasks` is in
+/// `https://a.test/`. `None` for what is no URL, which is no document's.
+fn document_and_part(url: &str) -> Option<(url::Url, Option<String>)> {
+    let mut document = url::Url::parse(url).ok()?;
+    let part = document.fragment().map(str::to_owned);
+    document.set_fragment(None);
+    Some((document, part))
+}
+
+/// Whether `url` names a part of the document at `shown`, so going there loads no document.
+fn is_part_of(url: &str, shown: &str) -> bool {
+    document_and_part(url).is_some_and(|(document, part)| {
+        part.is_some() && document_and_part(shown).is_some_and(|(shown, _)| shown == document)
+    })
 }
 
 /// A signed URL: a secret, so it never prints.
@@ -240,6 +258,8 @@ pub struct IsolatedSurface {
     ax_id: SharedString,
     ax_label: SharedString,
     panel_clip: Option<conn_ui::chrome::CardClip>,
+    /// The page's own corners, without such a clip.
+    corner_radius_px: f32,
     prefix: Rc<RefCell<String>>,
     /// The loopback URL of the host page. Its path is a random token, so it stays out of logs;
     /// the page holds no signed URL.
@@ -256,6 +276,9 @@ pub struct IsolatedSurface {
     view: Rc<RefCell<Option<HostView>>>,
     /// The page of an earlier Conn to take over instead of making one, once.
     reattach: Rc<Cell<Option<RecordedPage>>>,
+    /// The page this surface stands in for in a test, which has no view.
+    #[cfg(any(test, feature = "test-support"))]
+    page_for_test: Option<conn_web_proto::PageId>,
     annotator_surface: Option<PanelSurface>,
     /// Cached CDP hit-tester for the live `HostView`.
     hit_tester: Rc<RefCell<Option<Arc<dyn SurfaceHitTester>>>>,
@@ -374,6 +397,12 @@ impl IsolatedSurface {
         self
     }
 
+    /// Corners of its own other than those of a timeline card's body.
+    pub fn with_corner_radius(mut self, radius_px: f32) -> Self {
+        self.corner_radius_px = radius_px;
+        self
+    }
+
     /// `page` builds the host page's HTML from the surface prefix, which the page's script must
     /// put in front of every line it writes to the console for the owner.
     pub fn new(
@@ -407,6 +436,7 @@ impl IsolatedSurface {
             ax_id: ax_id.into(),
             ax_label: ax_label.into(),
             panel_clip: None,
+            corner_radius_px: conn_ui::chrome::CARD_BODY_RADIUS_PX,
             prefix: Rc::new(RefCell::new(prefix)),
             page_url,
             page_server,
@@ -419,6 +449,8 @@ impl IsolatedSurface {
             sent_pointer: Vec::new(),
             view: Rc::new(RefCell::new(None)),
             reattach: Rc::new(Cell::new(None)),
+            #[cfg(any(test, feature = "test-support"))]
+            page_for_test: None,
             annotator_surface: None,
             hit_tester: Rc::new(RefCell::new(None)),
             rendered_frame: None,
@@ -513,6 +545,7 @@ impl IsolatedSurface {
             ax_id: ax_id.into(),
             ax_label: ax_label.into(),
             panel_clip: Some(card_clip),
+            corner_radius_px: conn_ui::chrome::CARD_BODY_RADIUS_PX,
             prefix: Rc::new(RefCell::new(String::new())),
             page_url,
             page_server: None,
@@ -525,6 +558,8 @@ impl IsolatedSurface {
             sent_pointer: Vec::new(),
             view: Rc::new(RefCell::new(None)),
             reattach: Rc::new(Cell::new(None)),
+            #[cfg(any(test, feature = "test-support"))]
+            page_for_test: None,
             annotator_surface: None,
             hit_tester: Rc::new(RefCell::new(None)),
             rendered_frame: None,
@@ -573,6 +608,18 @@ impl IsolatedSurface {
             annotator_surfaces::remove(&previous.id);
         }
         self.annotator_surface = Some(PanelSurface { id, label, state });
+    }
+
+    /// Takes the page out of the Annotator's reach.
+    pub(crate) fn withhold_from_annotator(&mut self) {
+        if let Some(surface) = self.annotator_surface.take() {
+            annotator_surfaces::remove(&surface.id);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn offers_annotator(&self) -> bool {
+        self.annotator_surface.is_some()
     }
 
     /// The same Web Panel can change serving tabs without loading another document.
@@ -694,10 +741,24 @@ impl IsolatedSurface {
 
     /// The page this surface controls and a handle on its commands, for an update handover.
     #[must_use]
-    pub fn handover_page(&self) -> Option<(conn_web_proto::PageId, conn_web::proxy::PageClient)> {
-        let view = self.view.borrow();
-        let view = view.as_ref()?;
-        Some((view.page_id(), view.client()))
+    pub fn handover_page(&self) -> Option<HandoverPage> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(page) = self.page_for_test {
+            return Some(HandoverPage { page, client: None });
+        }
+        self.view.borrow().as_ref().map(HandoverPage::of)
+    }
+
+    /// Whether the page has the keyboard.
+    #[must_use]
+    pub fn has_keyboard(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
+    }
+
+    /// Makes this surface stand in for one whose view shows `page`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_page_for_test(&mut self, page: Option<conn_web_proto::PageId>) {
+        self.page_for_test = page;
     }
 
     /// The frame on screen now, so a placeholder can stand in for this page elsewhere.
@@ -848,7 +909,12 @@ impl IsolatedSurface {
     pub fn reload_page(&mut self, cx: &mut Context<'_, Self>) {
         self.load_state.begin_attempt();
         if let Some(view) = self.view.borrow().as_ref() {
-            view.load_url(&self.page_url);
+            if is_part_of(&self.page_url, &view.url()) {
+                // Chromium only scrolls to a part of the document it shows: nothing would load.
+                view.reload();
+            } else {
+                view.load_url(&self.page_url);
+            }
             return;
         }
         // The page went with its host: make a new one.
@@ -858,8 +924,8 @@ impl IsolatedSurface {
     /// Loads `url` in place of the host page's address, which it becomes, now or when the page is
     /// first made. Whether a new document loads: another part of the shown one loads none.
     pub fn open_address(&mut self, url: String) -> bool {
-        let document = |url: &str| url.split('#').next().map(str::to_owned);
-        let within = document(&url) == document(&self.page_url);
+        let document = |url: &str| document_and_part(url).map(|(document, _)| document);
+        let within = document(&url).is_some_and(|new| document(&self.page_url) == Some(new));
         self.page_url = url;
         let view = self.view.borrow();
         let Some(view) = view.as_ref() else {
@@ -960,7 +1026,6 @@ impl IsolatedSurface {
         }
 
         self.creating_view.set(true);
-        let page_url = self.page_url.clone();
         let prefix = self.prefix.clone();
         let view_slot = self.view.clone();
         let hit_tester_slot = self.hit_tester.clone();
@@ -994,6 +1059,11 @@ impl IsolatedSurface {
                 creating_flag.set(false);
                 return;
             }
+            // Read now, not when the view was asked for: the owner may send it elsewhere after.
+            let page_url = entity
+                .upgrade()
+                .map(|surface| surface.read(cx).page_url.clone())
+                .unwrap_or_default();
             // Only consume the record once the deferred open can actually run.
             let reattach = reattach.take();
             if reattach.is_some() {
@@ -1128,6 +1198,9 @@ impl IsolatedSurface {
                         // Load milestones reach CDP listeners (the agent driver waits on them).
                         browser_view.cdp_subscribe(&["Page"]);
                         browser_view.resume_events();
+                        if reattached {
+                            crate::handover_queue::deliver_held(&browser_view);
+                        }
                         let record = PageRecord {
                             page: browser_view.page_id(),
                             document: browser_view.navigation().and_then(|(document, _)| document),
@@ -1214,6 +1287,13 @@ impl IsolatedSurface {
                     None => ViewOpen::TestEvent(SurfaceEvent::PageLoaded { url: page_url }),
                 };
                 finish(opened, cx);
+                return;
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(view) = reattach.and_then(|(incarnation, page)| {
+                crate::handover_observer::take_promoted_view(incarnation, page)
+            }) {
+                finish(ViewOpen::Reattached(Ok(view)), cx);
                 return;
             }
             #[cfg(any(test, feature = "test-support"))]
@@ -1495,7 +1575,6 @@ impl IsolatedSurface {
         if !self.focus_handle.is_focused(window) {
             return;
         }
-        conn_ui::activity::note_user_input();
         cx.emit(SurfaceEvent::UserInput {
             typed: crate::web_keyboard::edits_text(&event.keystroke),
         });
@@ -1569,6 +1648,7 @@ impl Render for IsolatedSurface {
         let applied_size = self.applied_size.clone();
         let applied_hidden = self.applied_hidden.clone();
         let panel_clip = self.panel_clip.clone();
+        let corner_radius_px = self.corner_radius_px;
 
         let pointer_target = cx.entity().downgrade();
         let pinch_target = self.pinch_wheel.is_some().then(|| pointer_target.clone());
@@ -1629,7 +1709,7 @@ impl Render for IsolatedSurface {
             },
             move |bounds, hitbox, window, cx| {
                 let corners = panel_clip.as_ref().map_or_else(
-                    || Corners::all(px(conn_ui::chrome::CARD_BODY_RADIUS_PX)),
+                    || Corners::all(px(corner_radius_px)),
                     |clip| clip.frame_corners(bounds),
                 );
                 if let Some(target) = pinch_target {
@@ -1776,8 +1856,8 @@ mod tests {
         ctx.update_window(window, |_, w, cx| {
             w.render_frame(cx);
             let end = w.viewport_size();
-            // 11px corners: 3.2px on the diagonal.
-            for (inset, inside) in [(2.5, false), (3.5, true)] {
+            // 7px corners, those of the card's body: 2.05px on the diagonal.
+            for (inset, inside) in [(1.5, false), (2.5, true)] {
                 for corner in [
                     point(px(inset), px(inset)),
                     point(end.width - px(inset), end.height - px(inset)),

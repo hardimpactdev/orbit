@@ -344,6 +344,9 @@ pub struct Operation {
     ///Result payload once finished, or null. Its shape depends on the kind: an object for most kinds, while a `node.action` (such as `instance.destroy`'s teardown report, an array) may answer any JSON value.
     pub result: ::serde_json::Value,
     pub status: OperationStatus,
+    ///Shown by `operation:show` when the Operation is about a task, and absent for every other.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub target: ::std::option::Option<TaskTarget>,
 }
 ///`OperationCancelResponse`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
@@ -495,6 +498,9 @@ pub struct Project {
     ///The Project's declared task placement while Tasks is enabled. null means a task uses its own runner, then the Project's runner, otherwise Linux.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub task_execution: ::std::option::Option<ProjectTaskExecution>,
+    ///Present while Tasks is enabled. The mode of the Project's new tasks that name none: `manual` pauses at a gate after each step, `autopilot` does not. `manual` until it is set.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub task_mode: ::std::option::Option<ProjectTaskMode>,
     ///Present on project:show and project:update while the Tasks extension is enabled.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub task_models: ::std::option::Option<TaskModels>,
@@ -766,6 +772,61 @@ pub struct ProjectTaskInsightsUnblockedQueueWaitSeconds {
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub p95: ::std::option::Option<f64>,
     pub samples: i64,
+}
+///Present while Tasks is enabled. The mode of the Project's new tasks that name none: `manual` pauses at a gate after each step, `autopilot` does not. `manual` until it is set.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum ProjectTaskMode {
+    #[serde(rename = "manual")]
+    Manual,
+    #[serde(rename = "autopilot")]
+    Autopilot,
+}
+impl ::std::fmt::Display for ProjectTaskMode {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Manual => f.write_str("manual"),
+            Self::Autopilot => f.write_str("autopilot"),
+        }
+    }
+}
+impl ::std::str::FromStr for ProjectTaskMode {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "manual" => Ok(Self::Manual),
+            "autopilot" => Ok(Self::Autopilot),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for ProjectTaskMode {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for ProjectTaskMode {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
 }
 ///Project type.
 #[derive(
@@ -1067,6 +1128,9 @@ pub struct TaskInsights {
     pub from: ::std::string::String,
     ///Each UTC interval of a period of hours, oldest first, including empty ones: 12 of 5 minutes for 1h, 12 of 15 minutes for 3h, 24 of 15 minutes for 6h, 24 of 30 minutes for 12h, and 24 of 1 hour for 24h. Empty for 7d and 30d.
     pub hourly: ::std::vec::Vec<TaskInsightsHourlyItem>,
+    ///What callers changed on the manual tasks that ended or merged in the window, by Project. A Project whose tasks are mostly untouched is ready for autopilot. Older Hubs omit it.
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub interventions: ::std::vec::Vec<TaskInsightsInterventionsItem>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub open: ::std::option::Option<TaskInsightsOpen>,
     pub period: TaskInsightsPeriod,
@@ -1129,7 +1193,7 @@ pub struct TaskInsightsDailyItem {
     ///Median time with at least one unresolved blocked_by task in the same waits. A blocker resolves when it completes (ended_at). A task that never waited for one counts as 0. Null when no task that started has a tracked wait; absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub blocked_by_wait_ms: ::std::option::Option<i64>,
-    ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
+    ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed, unconfigured or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub checks_reruns: ::std::option::Option<f64>,
     ///Rows whose task completed.
@@ -1210,7 +1274,7 @@ pub struct TaskInsightsHourlyItem {
     ///Median time with at least one unresolved blocked_by task in the same waits. A blocker resolves when it completes (ended_at). A task that never waited for one counts as 0. Null when no task that started has a tracked wait; absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub blocked_by_wait_ms: ::std::option::Option<i64>,
-    ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
+    ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed, unconfigured or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub checks_reruns: ::std::option::Option<f64>,
     ///Rows whose task completed.
@@ -1284,6 +1348,18 @@ pub struct TaskInsightsHourlyItem {
     ///Share of known tokens that went to waste: every token of a failed or cancelled row that did not merge, and on a merged row the tokens of the agents of its feedback fixup subtasks. A completed row that did not merge wasted nothing.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub wasted_share: ::std::option::Option<f64>,
+}
+///`TaskInsightsInterventionsItem`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct TaskInsightsInterventionsItem {
+    ///Interventions by kind (TaskIntervention).
+    pub by_kind: ::std::collections::HashMap<::std::string::String, i64>,
+    pub manual_tasks: i64,
+    pub project_id: i64,
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub untouched_share: ::std::option::Option<f64>,
+    ///Those without any intervention.
+    pub untouched_tasks: i64,
 }
 ///The top-level tasks that have not ended and are out of the backlog, as they are at the time of the read, whatever the period. Absent from older Hubs.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
@@ -1399,7 +1475,7 @@ pub struct TaskInsightsSummary {
     ///Median time with at least one unresolved blocked_by task in the same waits. A blocker resolves when it completes (ended_at). A task that never waited for one counts as 0. Null when no task that started has a tracked wait; absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub blocked_by_wait_ms: ::std::option::Option<i64>,
-    ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
+    ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed, unconfigured or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub checks_reruns: ::std::option::Option<f64>,
     ///Rows whose task completed.
@@ -1728,6 +1804,72 @@ impl<'de> ::serde::Deserialize<'de> for TaskRunnerVmTemplate {
     {
         Self::try_from(<::std::string::String>::deserialize(deserializer)?)
             .map_err(|e| { <D::Error as ::serde::de::Error>::custom(e.to_string()) })
+    }
+}
+///A task that an Operation or an Activity record is about.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct TaskTarget {
+    ///The number that `task:show` takes.
+    pub id: i64,
+    ///The task's identifier, its Project's code and its own number, such as `ABC-12`. Null when the task was deleted or has no number of its own, when the caller may not read it, or while the `tasks` extension is off.
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub name: ::std::option::Option<::std::string::String>,
+    ///The task's title. Absent when `name` is null.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub title: ::std::option::Option<::std::string::String>,
+    ///The kind of target.
+    #[serde(rename = "type")]
+    pub type_: TaskTargetType,
+}
+///The kind of target.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum TaskTargetType {
+    #[serde(rename = "task")]
+    Task,
+}
+impl ::std::fmt::Display for TaskTargetType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Task => f.write_str("task"),
+        }
+    }
+}
+impl ::std::str::FromStr for TaskTargetType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "task" => Ok(Self::Task),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for TaskTargetType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for TaskTargetType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
     }
 }
 ///`TaskTurnFailure`

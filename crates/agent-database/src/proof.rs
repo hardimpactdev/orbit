@@ -4,7 +4,7 @@ use std::time::Duration;
 use super::*;
 use orbit_docker::reconcile as docker;
 
-struct Throwaway(database::Server);
+pub(crate) struct Throwaway(pub(crate) database::Server);
 
 impl Drop for Throwaway {
     fn drop(&mut self) {
@@ -15,7 +15,7 @@ impl Drop for Throwaway {
     }
 }
 
-fn server(ctx: &Settings<'_>, driver: Driver, address: Ipv4Addr) -> Throwaway {
+pub(crate) fn server(ctx: &Settings<'_>, driver: Driver, address: Ipv4Addr) -> Throwaway {
     let port = TcpListener::bind((address, 0))
         .expect("proof bind")
         .local_addr()
@@ -24,7 +24,11 @@ fn server(ctx: &Settings<'_>, driver: Driver, address: Ipv4Addr) -> Throwaway {
     Throwaway(database::server(ctx.prefix, driver, driver.as_str(), port))
 }
 
-fn init_server(server: &database::Server, address: Ipv4Addr, password: &str) -> (bool, String) {
+pub(crate) fn init_server(
+    server: &database::Server,
+    address: Ipv4Addr,
+    password: &str,
+) -> (bool, String) {
     match server.driver {
         Driver::Pgsql => init::postgres(server, &[address], password),
         Driver::Mysql => init::mysql(server, &[address], password),
@@ -33,7 +37,7 @@ fn init_server(server: &database::Server, address: Ipv4Addr, password: &str) -> 
     .expect("initialize managed SQL server")
 }
 
-fn inspect(server: &database::Server) -> orbit_docker::ContainerMeta {
+pub(crate) fn inspect(server: &database::Server) -> orbit_docker::ContainerMeta {
     docker::run(Duration::from_secs(30), async |client| {
         client.inspect(&server.container).await
     })
@@ -41,7 +45,7 @@ fn inspect(server: &database::Server) -> orbit_docker::ContainerMeta {
     .expect("server container")
 }
 
-fn restart(server: &database::Server, address: Ipv4Addr) {
+pub(crate) fn restart(server: &database::Server, address: Ipv4Addr) {
     let meta = inspect(server);
     let at = SocketAddr::from((address, server.port));
     docker::run(Duration::from_secs(60), async |client| {

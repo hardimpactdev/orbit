@@ -2,10 +2,10 @@
 title: "task:finish"
 sidebarTitle: "task:finish"
 openapi: "/openapi.json POST /api/v1/tasks/{task}/finish"
-description: "Hand an idle interactive task's verified candidate commit to the normal check, review, and publication flow."
+description: "Hand an idle annotation task's verified candidate commit to the normal check, review, and publication flow."
 ---
 
-Finish an active interactive task (`mode: interactive`) once edits are ready. The Hub locks the latest verified delivery receipt commit and hands it once to the [delivery check](/concepts/tasks#checks-before-review) (`tasks.check`), independent reviewer, and pull request publication flow.
+Finish a task that an [annotation batch](/concepts/annotations) created once edits are ready. The Hub locks the latest verified delivery receipt commit and hands it once to the [delivery check](/concepts/tasks#checks-before-review) (`tasks.check`), independent reviewer, and pull request publication flow.
 
 ```bash
 curl -s -X POST "$HUB/api/v1/tasks/1/finish"
@@ -18,14 +18,14 @@ Send no body or `{}` for a normal Finish. The latest delivery must include [evid
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-finish` when `tasks` is enabled.
-- **Idle with a delivery receipt**: Requires the interactive task to be `running`, idle (`interactive.phase` is `idle`), free of unanswered questions or failures, and holding a valid delivery receipt commit (`interactive.ready_to_finish` is `true`).
-- **Guards against unsafe states**: Refuses automated tasks (`409 tasks.not_interactive`), unstarted or ended tasks (`409 tasks.not_finishable`), unacknowledged dispatches (`409 tasks.dispatch_unacknowledged`), active turns (`409 tasks.turn_in_progress`), unanswered input or approval requests (`409 tasks.awaiting_input`), failed turns (`409 tasks.turn_failed`), and idle turns without a delivery receipt (`409 tasks.candidate_missing`).
+- **Idle with a delivery receipt**: Requires the task to be `running`, idle (`interactive.phase` is `idle`), free of unanswered questions or failures, and holding a valid delivery receipt commit (`interactive.ready_to_finish` is `true`).
+- **Guards against unsafe states**: Refuses every task no annotation batch created (`409 tasks.not_interactive`), unstarted or ended tasks (`409 tasks.not_finishable`), unacknowledged dispatches (`409 tasks.dispatch_unacknowledged`), active turns (`409 tasks.turn_in_progress`), unanswered input or approval requests (`409 tasks.awaiting_input`), failed turns (`409 tasks.turn_failed`), and idle turns without a delivery receipt (`409 tasks.candidate_missing`).
 
 ### After Finish
 
 - **One guarded handoff.** Finish pins the latest delivery’s `candidate_commit` and marks the implementer done. [task:turn](/api/task/turn) then refuses further edits with `409 tasks.already_finishing`.
 - **Publication.** A passing check sends that commit to an independent read-only reviewer. Final approval triggers [publication](/concepts/tasks#while-the-pull-request-is-open). Finish has no publication option. With `auto_merge` off, a person merges.
-- **Preview after Finish**: An interactive Linux task keeps its copy and private preview through check, review and an open pull request. They go with the Instance on [`task:complete`](/api/task/complete) or [`task:cancel`](/api/task/cancel).
+- **Preview after Finish**: A Linux task keeps its copy and private preview through check, review and an open pull request. They go with the Instance on [`task:complete`](/api/task/complete) or [`task:cancel`](/api/task/cancel).
 - **Safe retries**: Pass `Idempotency-Key` or repeat `task:finish` after a disconnect or Hub restart. An in-progress finish confirms the existing `candidate_commit` (`already_finishing: true`) without starting a second check, review, or publication, and resumes a check if a restart interrupted it before `tasks.check` started.
 - **Asynchronous**: Returns HTTP `202 Accepted` with a `tasks.finish` Operation. On success its result names `task_id`, `candidate_commit`, `check_operation_id`, and `already_finishing`.
 
@@ -54,14 +54,14 @@ The restricted Instance must be awake and idle on its reserved branch. Orbit ver
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `extension.busy` | Another start, turn, finish, cancel, or complete Operation holds the task. |
-| `409` | `tasks.subtask_lifecycle` | The record is a subtask; finish belongs to the top-level interactive task. |
-| `409` | `tasks.not_interactive` | The task uses `mode: automated`. |
+| `409` | `tasks.subtask_lifecycle` | The record is a subtask; finish belongs to the top-level task. |
+| `409` | `tasks.not_interactive` | No annotation batch created the task. A manual task goes on with [`task:step`](/api/task/step). |
 | `409` | `tasks.not_finishable` | The task is in `backlog`, `todo`, `completed`, `failed`, or `cancelled`. |
 | `409` | `tasks.dispatch_unacknowledged` | The latest turn dispatch was not acknowledged by Conn; reconcile it before finishing. |
-| `409` | `tasks.turn_in_progress` | An interactive turn is still running. |
+| `409` | `tasks.turn_in_progress` | An edit turn is still running. |
 | `409` | `tasks.awaiting_input` | The agent has an unanswered question or approval request in Conn. |
-| `409` | `tasks.turn_failed` | The latest interactive turn failed. |
-| `409` | `tasks.candidate_missing` | The latest interactive turn ended without a valid delivery receipt. |
+| `409` | `tasks.turn_failed` | The latest edit turn failed. |
+| `409` | `tasks.candidate_missing` | The latest edit turn ended without a valid delivery receipt. |
 | `409` | `tasks.recovery_not_applicable`, `tasks.pending_request_mismatch`, `tasks.already_finishing` | The task or request does not match the initial failure or recorded recovery. |
 | `409` | `tasks.instance_unavailable`, `tasks.instance_waking` | The Instance cannot be verified or has a pending wake. |
 | `409` | `tasks.recovery_conflict`, `tasks.recovery_empty_candidate` | The evidence conflicts, a required receipt is missing or the candidate equals the starting commit. |

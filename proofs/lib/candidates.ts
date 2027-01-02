@@ -8,7 +8,15 @@ export const manifest = "proof-build.json";
 export const sha = () => command(["git", "rev-parse", "HEAD"]);
 export const hash = (file: string) => command(["sha256sum", file]).split(" ")[0];
 
-export const candidateNames = ["orbit-hub", "orbit-agent", "orbit-dns"];
+// The proof itself is no part of a build, so a receipt names it apart: the tree of `proofs/` in HEAD, and every file of the
+// checkout that is not the commit's, with files under `proofs/` that Git does not know.
+export function proofSources() {
+  const lines = (...args: string[]) => command(["git", ...args]).split("\n").filter(Boolean);
+  const changed = [...lines("diff", "--name-only", "HEAD", "--"), ...lines("ls-files", "--others", "--exclude-standard", "--full-name", "--", "proofs")];
+  return { tree: command(["git", "rev-parse", "HEAD:proofs"]), changed };
+}
+
+export const candidateNames = ["orbit-hub", "orbit-agent", "orbit-dns", "orbit-bus"];
 const binaryHashes = (dir: string) => Object.fromEntries(candidateNames.map((name) => [name, hash(dir + "/" + name)]));
 
 // Only stamp executables Cargo identified in this invocation. An existing

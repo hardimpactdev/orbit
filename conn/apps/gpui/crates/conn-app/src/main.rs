@@ -46,6 +46,7 @@ mod turning;
 mod ui_tests;
 mod update_check;
 mod vibrancy;
+mod window_buttons;
 
 use std::sync::Arc;
 use std::time::Duration;

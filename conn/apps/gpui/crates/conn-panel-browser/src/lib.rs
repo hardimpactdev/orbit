@@ -3,7 +3,7 @@
 //! preview-host driver wiring, and Annotator surface hit-testing for Conn Desktop.
 
 pub mod addons;
-mod address;
+pub mod address;
 mod address_completion;
 pub mod agent_calls;
 pub mod annotator_surfaces;

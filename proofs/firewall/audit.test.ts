@@ -12,7 +12,7 @@ const path = (name: string) => `/nodes/${name}/firewall-audit`;
 const host = 19500;
 const published = 19501;
 const denied = 19502;
-const sections = ["rules", "flows", "listeners", "docker_ports", "ufw_rules"] as const;
+const sections = ["rules", "flows", "listeners", "docker_ports", "ufw_rules", "grants"] as const;
 
 test(
   "a firewall audit names the peers that reached a Node over WireGuard and changes nothing there",
@@ -40,6 +40,8 @@ test(
         script(w, peer, `timeout 2 bash -c 'exec 3<>/dev/tcp/${w.ips[node]}/${port}' 2>/dev/null && echo yes || echo no`) === "yes";
       const flow = (flows: any, port: number) =>
         flows.items.filter((f: any) => f.source === w.ips[peer] && f.destination === w.ips[node] && f.port === port);
+
+      const preview = (name = node) => quiet(() => ok("GET", `/nodes/${name}/firewall-access`)).data;
 
       async function observes() {
         const before = { policy: policy(node), grants: grants(), reached: [host, published].map(reach) };
@@ -76,9 +78,44 @@ test(
           protocol: "tcp",
         });
         expect(JSON.stringify(first)).not.toContain("synthetic-secret");
+        // No record names either port, so strict access would close both. The preview says so and closes nothing.
+        const { access, closed_flows, unresolved_listeners } = preview();
+        expect(access.current).toBe("legacy");
+        expect(closed_flows).toMatchObject({ status: "ok", error_code: null });
+        for (const port of [host, published])
+          expect(flow(closed_flows, port).map((f: any) => f.source_node)).toEqual([peer]);
+        // The preview needs no flow to know the listeners that nobody can tell. This world has none.
+        expect(unresolved_listeners).toEqual([]);
         // Reading it changed neither the table, nor who may read the Node, nor what a peer reaches.
         expect({ policy: policy(node), grants: grants(), reached: [host, published].map(reach) }).toEqual(before);
         outcomes.push({ id: "observed", lane: "N", status: "ok", code: "flows" });
+      }
+
+      // The grants are those of the kernel, so one put there by hand shows like the agent's own, until its time is over. It keeps
+      // the flow of its own tuple alone. Only a VPN hub admits WireGuard's port.
+      async function temporary() {
+        const before = audit();
+        expect(before.wireguard_ports).toEqual([]);
+        const mine = (found: any) => found.grants.items.filter((g: any) => g.source === w.ips[peer] && g.port === host);
+        const closes = () => flow(preview().closed_flows, host).length;
+        expect([mine(before).length, closes()]).toEqual([0, 1]);
+        const element = (port: number, timeout: string) =>
+          `{ "orbit" . ${w.ips[peer]} . ${w.ips[node]} . ${port}${timeout} }`;
+        const change = (action: string, value: string) => exec(w, node, ["nft", action, "element", "inet", "orbit_firewall", "grants", value]);
+        const asked = Date.now();
+        change("add", element(host, " timeout 60s"));
+        const [open, ...more] = mine(audit());
+        expect(more).toEqual([]);
+        expect(open).toMatchObject({ interface: "orbit", destination: w.ips[node] });
+        expect(Math.abs(Date.parse(open.until) - asked - 60000)).toBeLessThan(10000);
+        expect(closes()).toBe(0);
+        change("delete", element(host, ""));
+        expect([mine(audit()).length, closes()]).toEqual([0, 1]);
+        change("add", element(host, " timeout 1s"));
+        await Bun.sleep(2000);
+        expect([mine(audit()).length, closes()]).toEqual([0, 1]);
+        facts.push({ grant: open });
+        outcomes.push({ id: "grant", lane: "N", status: "ok", code: "grants" });
       }
 
       // A rule replaces the policy table, twice. The flows stay, and what it drops is no flow.
@@ -117,6 +154,11 @@ test(
         const { data } = call("GET", path("app-b"));
         expect(data.audit.flows).toMatchObject({ status: "error", error_code: "firewall_audit.observation_missing", items: null });
         expect(data.audit.rules.status).toBe("ok");
+        expect(preview("app-b").closed_flows).toMatchObject({
+          status: "unknown",
+          error_code: "firewall_audit.observation_missing",
+          items: null,
+        });
         outcomes.push({ id: "unread", lane: "N", status: "error", code: "firewall_audit.observation_missing" });
       }
 
@@ -160,7 +202,7 @@ docker run -d --restart always --name proof-audit -p 0.0.0.0:${published}:80 pro
       );
       await withCleanup(
         async () => {
-          for (const step of [observes, survives, sectionsApart, dockerStopped]) await section(observations, step.name, step);
+          for (const step of [observes, temporary, survives, sectionsApart, dockerStopped]) await section(observations, step.name, step);
         },
         () =>
           script(

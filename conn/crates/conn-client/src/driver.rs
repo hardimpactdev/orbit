@@ -8,13 +8,13 @@ use conn_contract::{
     AnnotationList, AnnotationProjectInput, OrchestrationV2ShellStreamItem,
     OrchestrationV2SubscribeShellInput, OrchestrationV2SubscribeThreadInput,
     OrchestrationV2ThreadStreamItem, ServerConfigStreamEvent, SubscribeServerConfigPayload,
-    source::DesktopPanelSubscription,
+    source::PanelSubscriptionFrame,
 };
 use conn_ws::{Exit, FromClient, FromServer, Request, RequestId, frame_parts};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use serde_json::value::RawValue;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, warn};
 use yawc::close::CloseCode;
@@ -74,6 +74,17 @@ const PROBE_DEADLINE: Duration = Duration::from_millis(1500);
 /// How many sessions a retry-safe call may be sent on before it fails with the session's error.
 const MAX_CALL_ATTEMPTS: u8 = 3;
 
+/// A payload its caller can take back while the command waits in the queue.
+pub(crate) type SharedPayload = Arc<std::sync::Mutex<Option<Value>>>;
+
+/// Takes what is left in `payload`.
+pub(crate) fn take_payload(payload: &SharedPayload) -> Option<Value> {
+    payload
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
 pub(crate) enum Command {
     SubscribeShell {
         include_idle_subagents: bool,
@@ -100,7 +111,7 @@ pub(crate) enum Command {
         after: i64,
     },
     UnsubscribeThread(String),
-    SubscribePanelRequests(DesktopPanelSubscription),
+    SubscribePanelRequests(PanelSubscriptionFrame),
     UnsubscribePanelRequests,
     SubscribeAnnotations(String),
     UnsubscribeAnnotations(String),
@@ -116,6 +127,25 @@ pub(crate) enum Command {
         tx: mpsc::Sender<Value>,
     },
     CancelStream(StreamId),
+    /// A stream of the session `session` only: refused on any other, never sent again, and
+    /// `exit` hears how it ended. Without an answer to `exit`, the session was lost. Its caller
+    /// takes `payload` back when it gives up, and then nothing is sent.
+    StartSessionStream {
+        session: u64,
+        stream_id: StreamId,
+        tag: String,
+        payload: SharedPayload,
+        tx: mpsc::Sender<Value>,
+        exit: oneshot::Sender<Result<(), ClientError>>,
+    },
+    /// A call about the stream `stream_id`, for the session that carries it. Without that
+    /// stream there is nothing to do: it answers `null` at once and sends nothing.
+    CallOnStream {
+        stream_id: StreamId,
+        tag: String,
+        payload: Value,
+        reply: oneshot::Sender<Result<Value, ClientError>>,
+    },
     /// Bounded liveness probe (wake, iOS foreground, network path change).
     /// When online: optionally rebinds QUIC onto a fresh ephemeral UDP socket, sends one
     /// coalesced Ping, and forces an immediate 0-backoff reconnect only if no server frame
@@ -214,6 +244,7 @@ enum ActiveStream {
     Generic {
         stream_id: StreamId,
         tx: mpsc::Sender<Value>,
+        exit: Option<oneshot::Sender<Result<(), ClientError>>>,
     },
 }
 
@@ -265,7 +296,7 @@ struct DriverState {
     /// Last observed stream sequence per thread, preserved across `UnsubscribeThread` ->
     /// `SubscribeThread` so switching back replays deltas instead of re-downloading a snapshot.
     thread_last_sequences: HashMap<String, i64>,
-    panel_subscription: Option<DesktopPanelSubscription>,
+    panel_subscription: Option<PanelSubscriptionFrame>,
     panel_request_id: Option<RequestId>,
     annotation_subs: HashMap<String, Option<RequestId>>,
     pending_calls: Vec<PendingCall>,
@@ -282,6 +313,8 @@ struct DriverState {
     access_revoked: bool,
     paused: bool,
     closed: bool,
+    /// The session that is up, as [`Guards::session`] tells it; 0 for none.
+    session: u64,
 }
 
 impl DriverState {
@@ -319,6 +352,7 @@ impl DriverState {
             access_revoked: false,
             paused: false,
             closed: false,
+            session: 0,
         }
     }
 
@@ -648,6 +682,12 @@ impl DriverState {
             Command::CancelStream(stream_id) => {
                 self.pending_streams.retain(|s| s.stream_id != stream_id);
             }
+            Command::StartSessionStream { exit, .. } => {
+                let _ = exit.send(Err(ClientError::Connection("not connected".to_owned())));
+            }
+            Command::CallOnStream { reply, .. } => {
+                let _ = reply.send(Ok(Value::Null));
+            }
             Command::Pause(done) => {
                 self.paused = true;
                 let _ = done.send(());
@@ -690,6 +730,23 @@ pub(crate) struct Guards {
     pub(crate) protocol: ProtocolPreference,
     /// Active transport updated on each successful connect.
     pub(crate) active_transport: Arc<AtomicU8>,
+    /// The session that is up, by a number of its own, or 0 while there is none: before the
+    /// first handshake is through, and from a session's end to the next one.
+    pub(crate) session: watch::Sender<u64>,
+}
+
+impl Guards {
+    fn begin_session(&self, state: &mut DriverState) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        state.session = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.session.send_replace(state.session);
+    }
+
+    /// The session is over and its streams are cleared.
+    fn end_session(&self, state: &mut DriverState) {
+        state.session = 0;
+        self.session.send_replace(0);
+    }
 }
 
 /// The message [`ConnectionStatus::Failed`] carries after an auth rejection.
@@ -1225,6 +1282,7 @@ pub(crate) async fn run(
 
         if let Some(quic_transport) = quic_session {
             state.connected();
+            guards.begin_session(&mut state);
             guards
                 .active_transport
                 .store(transport_to_u8(TransportKind::QuicV3), Ordering::Release);
@@ -1244,6 +1302,7 @@ pub(crate) async fn run(
             .await;
             state.requeue_or_fail_in_flight_calls("connection closed");
             state.clear_active_streams();
+            guards.end_session(&mut state);
             match outcome {
                 SessionOutcome::Closed => break,
                 SessionOutcome::Paused(done) => {
@@ -1373,6 +1432,7 @@ pub(crate) async fn run(
         match ws_result {
             Ok(ws_stream) => {
                 state.connected();
+                guards.begin_session(&mut state);
                 guards
                     .active_transport
                     .store(transport_to_u8(active_kind), Ordering::Release);
@@ -1400,6 +1460,7 @@ pub(crate) async fn run(
                 };
                 state.requeue_or_fail_in_flight_calls("connection closed");
                 state.clear_active_streams();
+                guards.end_session(&mut state);
 
                 match outcome {
                     SessionOutcome::Closed => break,
@@ -2075,6 +2136,7 @@ where
             stream.tag,
             stream.payload,
             stream.tx,
+            None,
             ws_write,
         )
         .await?;
@@ -2231,12 +2293,47 @@ where
             payload,
             tx,
         } => {
-            send_generic_stream(state, stream_id, tag, payload, tx, ws_write).await?;
+            send_generic_stream(state, stream_id, tag, payload, tx, None, ws_write).await?;
+        }
+        Command::StartSessionStream {
+            session,
+            stream_id,
+            tag,
+            payload,
+            tx,
+            exit,
+        } => {
+            if session != state.session {
+                let _ = exit.send(Err(ClientError::Connection("connection closed".to_owned())));
+                return Ok(());
+            }
+            let Some(payload) = take_payload(&payload) else {
+                return Ok(());
+            };
+            send_generic_stream(state, stream_id, tag, payload, tx, Some(exit), ws_write).await?;
         }
         Command::CancelStream(stream_id) => {
             if let Some(request_id) = state.generic_stream_ids.remove(&stream_id) {
                 state.in_flight_streams.remove(&request_id);
                 send_client_frame(ws_write, &FromClient::Interrupt { request_id }).await?;
+            }
+        }
+        Command::CallOnStream {
+            stream_id,
+            tag,
+            payload,
+            reply,
+        } => {
+            if state.generic_stream_ids.contains_key(&stream_id) {
+                let call = PendingCall {
+                    tag,
+                    payload,
+                    reply,
+                    attempts: 0,
+                };
+                send_unary_call(state, call, ws_write).await?;
+            } else {
+                let _ = reply.send(Ok(Value::Null));
             }
         }
         Command::Probe { .. } | Command::Reconnect | Command::Resume => {}
@@ -2470,6 +2567,7 @@ async fn send_generic_stream<S>(
     tag: String,
     payload: Value,
     tx: mpsc::Sender<Value>,
+    exit: Option<oneshot::Sender<Result<(), ClientError>>>,
     ws_write: &mut S,
 ) -> Result<(), String>
 where
@@ -2479,9 +2577,14 @@ where
     state
         .generic_stream_ids
         .insert(stream_id, request_id.clone());
-    state
-        .in_flight_streams
-        .insert(request_id.clone(), ActiveStream::Generic { stream_id, tx });
+    state.in_flight_streams.insert(
+        request_id.clone(),
+        ActiveStream::Generic {
+            stream_id,
+            tx,
+            exit,
+        },
+    );
     send_request(ws_write, request_id, &tag, payload).await
 }
 
@@ -2848,8 +2951,7 @@ where
         }
         Some(ActiveStream::PanelRequests) => {
             for raw in values {
-                match serde_json::from_str::<conn_contract::source::DesktopPanelRequest>(raw.get())
-                {
+                match serde_json::from_str::<conn_contract::source::PanelRequestFrame>(raw.get()) {
                     Ok(request) => {
                         if events_tx
                             .send(ClientEvent::PanelRequest(request))
@@ -2887,7 +2989,7 @@ where
                 }
             }
         }
-        Some(ActiveStream::Generic { stream_id, tx }) => {
+        Some(ActiveStream::Generic { stream_id, tx, .. }) => {
             let stream_id = *stream_id;
             let tx = tx.clone();
             for raw in values {
@@ -2959,6 +3061,23 @@ async fn handle_exit(
     }
 
     if let Some(stream) = state.in_flight_streams.remove(&request_id) {
+        if let ActiveStream::Generic {
+            stream_id,
+            exit: listener,
+            ..
+        } = stream
+        {
+            state.generic_stream_ids.remove(&stream_id);
+            if let Some(listener) = listener {
+                let _ = listener.send(match exit {
+                    Exit::Success { .. } => Ok(()),
+                    Exit::Failure { cause } => Err(ClientError::Rpc(
+                        serde_json::to_value(&cause).unwrap_or(Value::Null),
+                    )),
+                });
+            }
+            return Ok(());
+        }
         let error = match exit {
             Exit::Success { .. } => None,
             Exit::Failure { cause } => Some(
@@ -3062,9 +3181,7 @@ async fn handle_exit(
                     return Err(SessionOutcome::Closed);
                 }
             }
-            ActiveStream::Generic { stream_id, .. } => {
-                state.generic_stream_ids.remove(&stream_id);
-            }
+            ActiveStream::Generic { .. } => {}
         }
     }
 

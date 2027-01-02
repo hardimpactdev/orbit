@@ -177,8 +177,23 @@ fn copy_releases(staged: &Path, database: &Path) -> Result<()> {
     copy_webhook_events(&tx)?;
     copy_nats_user(&tx)?;
     copy_firewall_numbers(&tx)?;
+    start_counter_epoch(&tx)?;
     tx.commit()?;
     conn.close().map_err(|(_, err)| err)?;
+    Ok(())
+}
+
+/// The restored event counters are behind the ones Prometheus read, so they start another epoch at zero. A database from before
+/// them gets its first epoch from the migration.
+pub(crate) fn start_counter_epoch(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let counts = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = 'counter_epoch')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if counts {
+        tx.execute_batch(orbit_hub_core::db::counters::ROTATE)?;
+    }
     Ok(())
 }
 
@@ -281,6 +296,13 @@ fn copy_firewall_numbers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             |row| row.get::<_, bool>(0),
         )
     };
+    // A number that the stopped Hub gave out or reserved since is another snapshot's, whatever became of it.
+    if has("live", "nodes", "firewall_highest")? && has("main", "nodes", "firewall_highest")? {
+        tx.execute_batch(
+            "UPDATE main.nodes SET firewall_highest = max(nodes.firewall_highest, l.firewall_highest, l.firewall_revision)
+             FROM live.nodes l WHERE l.id = nodes.id;",
+        )?;
+    }
     let numbers = |schema| has(schema, "nodes", "firewall_ahead");
     let doubts = |schema| has(schema, "instance_unfinished_environments", "side");
     if !numbers("live")? || !numbers("main")? {
@@ -935,6 +957,163 @@ mod tests {
         }
     }
 
+    /// What becomes of a switch of the node's access around the backup.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Switched {
+        /// It begins and is confirmed since.
+        Since,
+        /// The backup has it under way, and it is confirmed since.
+        During,
+        /// It begins since, and the node puts it back.
+        PutBack,
+    }
+
+    /// The node says which access it confirmed, whatever the backup has, and no number since the backup is given out again.
+    #[tokio::test]
+    async fn a_restore_keeps_the_access_that_a_node_confirmed_and_reuses_no_number() {
+        for switched in [Switched::Since, Switched::During, Switched::PutBack] {
+            access_restored(switched).await;
+        }
+    }
+
+    async fn access_restored(switched: Switched) {
+        use orbit_hub_core::db::Status;
+        use orbit_hub_core::firewall::{fake, snapshot};
+        use orbit_hub_core::operations::interrupt;
+        use orbit_proto::firewall::exposure::Access;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.db");
+        let target = dir.path().join("backup");
+        let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(serde_json::json!({})));
+        let hub = || app::testing_on(&path, &key, std::sync::Arc::clone(&agent));
+        let held = || agent.firewall("data", |f| f.held.clone()).unwrap();
+        let starts = async |state: &crate::AppState| {
+            fake::announce_access(state, "data");
+            let now = chrono::Utc::now();
+            let online = crate::presence::test_come_online(state, "data", now).await;
+            online.unwrap();
+        };
+        let app = hub();
+        let (operation, switch, highest) = app
+            .scope(async || {
+                let state = app.resolve::<crate::AppState>().await;
+                let now = chrono::Utc::now();
+                let settings = orbit_proto::RoleSettings::default();
+                let at = Some("10.44.0.10");
+                db::insert_node_with_settings("data", "10.44.0.10", &[], &settings, at, now)
+                    .await?;
+                db::set_nats_key("data", "synthetic-data").await?;
+                db::record_seal_key("data", &agent.seal_key("data")).await?;
+                let node = fake::Node {
+                    tells_access: true,
+                    reverts: (switched == Switched::PutBack)
+                        .then_some(("firewall.unconfirmed", "no answer")),
+                    ..fake::Node::default()
+                };
+                agent.keep_firewall("data", node);
+                starts(&state).await;
+                snapshot::deliver(&state, "data").await.unwrap();
+                let backs_up = async || {
+                    snapshot_with_keys(&target, ["test app key", "test seed"])
+                        .await
+                        .unwrap();
+                };
+                let begins = async || {
+                    let begun = fake::switch(&state, "data", Access::Strict).await;
+                    begun.unwrap().unwrap()
+                };
+                let switch = if switched == Switched::During {
+                    agent.hold(true);
+                    let switch = begins().await;
+                    agent.wait_for_held_receipt().await;
+                    backs_up().await;
+                    agent.hold(false);
+                    for (node, receipt) in agent.drain_pending() {
+                        assert!(state.bus.deliver_receipt(&node, receipt));
+                    }
+                    switch
+                } else {
+                    backs_up().await;
+                    begins().await
+                };
+                let limit = Duration::from_secs(10);
+                let ended = operations::wait_settled(&state, switch.id, limit).await;
+                let ended = ended.map_err(|_| laravel::Error::msg("still open"))?;
+                let kept = switched != Switched::PutBack;
+                assert_eq!(ended.status == Status::Succeeded, kept, "{switched:?}");
+                let highest = db::get_node("data").await?.unwrap().firewall.highest;
+                assert_eq!(highest, 2, "{switched:?}");
+                let admission = Admission {
+                    commit: FIRST,
+                    trigger: Trigger::Rollback,
+                    previous: SECOND,
+                    restore_from: Some(target.clone()),
+                };
+                let (op, _) = records::admit("data", admission).await?;
+                laravel::db::default_connection()?.close().await;
+                Ok::<_, laravel::Error>((op.id, switch.id, highest))
+            })
+            .await
+            .unwrap();
+        drop(app);
+        let before = held();
+        restore(&path, &target, operation).await.unwrap();
+
+        let app = hub();
+        app.scope(async || {
+            let state = app.resolve::<crate::AppState>().await;
+            starts(&state).await;
+            interrupt::release_restored(&state).await?;
+            operations::resume(&state).await?;
+            let node = db::get_node("data").await?.unwrap();
+            assert_eq!(node.firewall.access, Access::Legacy, "as the backup has it");
+            assert_eq!(node.firewall.switch, None, "{switched:?}");
+            assert_eq!(node.firewall.highest, highest, "{switched:?}");
+            if switched == Switched::During {
+                let ended = db::get_operation(switch).await?.unwrap();
+                assert_eq!(ended.status, Status::Failed);
+            }
+            let _ = snapshot::deliver(&state, "data").await.unwrap();
+            assert_eq!(held(), before, "nothing goes to the node, {switched:?}");
+            let node = db::get_node("data").await?.unwrap();
+            let kept = switched != Switched::PutBack;
+            assert_eq!(node.firewall.conflict, kept, "{switched:?}");
+            assert_eq!(node.firewall.access == Access::Strict, kept, "{switched:?}");
+            snapshot::overrule(&state, "data").await.unwrap();
+            assert_eq!(held().access, before.access, "{switched:?}");
+            // The next number is one that nobody ever got.
+            let rule = db::firewall::NewRule {
+                node: "data",
+                action: "deny",
+                port: "25",
+                protocol: "tcp",
+                source: "any",
+                label: None,
+            };
+            let rule = db::firewall::insert(&rule, chrono::Utc::now()).await?;
+            let deny = operations::record(
+                "data",
+                "firewall.deny",
+                serde_json::json!({"rule_id": rule}),
+            );
+            let change = db::firewall::Change {
+                operation: deny.await?.id,
+                rule,
+                removes: false,
+                held: false,
+            };
+            snapshot::change(&state, "data", &change).await.unwrap();
+            assert!(held().revision > highest, "{switched:?}");
+            assert_eq!(held().access, before.access, "{switched:?}");
+            laravel::db::default_connection()?.close().await;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
     /// What happens to the listener of a worker between the backup and the restore.
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Listener {
@@ -1196,6 +1375,7 @@ mod tests {
                     .statement()
                     .await?;
                 operations::record("hub", "node.add", serde_json::json!({})).await?;
+                ended("test.before").await?;
                 let (old_op, _) = records::admit(
                     "hub",
                     Admission {
@@ -1233,6 +1413,8 @@ mod tests {
                     .bind(FIRST).bind(SECOND).bind(fleet.id.to_string()).update().await?;
                 db::github::observe_webhook_events(77, Some(&["release".into()])).await?;
                 db::sql("UPDATE sample SET n = 2")?.statement().await?;
+                ended("test.before").await?;
+                ended("test.after").await?;
                 let (op, _) = records::admit(
                     "hub",
                     Admission {
@@ -1250,8 +1432,42 @@ mod tests {
             .await
             .unwrap();
         drop(app);
+        let live = counters(&path);
+        let saved = counters(&target.join(DATABASE));
+        assert_eq!(saved.0, live.0, "the snapshot is of the live epoch");
+        assert_eq!([total(&saved), total(&live)], [1, 3]);
+        let commands = |of: &Counters| {
+            let mut commands = of.1.iter();
+            let labels = "commands node:update test failed";
+            commands.find(|one| one.0 == labels).map(|one| one.1)
+        };
+        assert_eq!([commands(&saved), commands(&live)], [Some(1), Some(3)]);
+
+        // A restore that fails before it replaced the database leaves the live epoch and its counts.
+        let broken = dir.path().join("broken");
+        fs::create_dir(&broken).unwrap();
+        fs::copy(target.join(DATABASE), broken.join(DATABASE)).unwrap();
+        open_database(&broken.join(DATABASE))
+            .unwrap()
+            .execute_batch("DROP TABLE hub_fleet_rollout")
+            .unwrap();
+        assert!(restore(&path, &broken, operation).await.is_err());
+        assert_eq!(counters(&path), live);
 
         restore(&path, &target, operation).await.unwrap();
+        // The older counts do not go on as if they were the live ones: every known series is at zero in another epoch.
+        let restored = counters(&path);
+        assert_ne!(restored.0, live.0);
+        assert_eq!(total(&restored), 0);
+        assert_eq!(commands(&restored), Some(0));
+        assert!(restored.1.iter().all(|(_, value, _)| *value == 0));
+        let labels = |of: &Counters| -> Vec<String> {
+            of.1.iter().map(|(labels, ..)| labels.clone()).collect()
+        };
+        assert_eq!(labels(&restored), labels(&saved));
+        assert!(restored.1.iter().all(|(_, _, from_zero)| *from_zero));
+        assert_eq!(counters(&target.join(DATABASE)), saved);
+
         let db = open_database(&path).unwrap();
         let sample: i64 = db
             .query_row("SELECT n FROM sample", [], |row| row.get(0))
@@ -1326,6 +1542,85 @@ mod tests {
             .query_row("SELECT n FROM sample", [], |row| row.get(0))
             .unwrap();
         assert_eq!(sample, 2);
+        db.close().unwrap();
+        assert_eq!(counters(&path), live, "the live epoch goes on");
+
+        // A snapshot from before the counters gets its first epoch from the migration, with the release that runs then.
+        open_database(&target.join(DATABASE))
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE counters; DROP TABLE counter_labels; DROP TABLE counter_epoch;
+                 DELETE FROM migrations WHERE migration = '2026_12_30_130000_event_counters';",
+            )
+            .unwrap();
+        restore(&path, &target, operation).await.unwrap();
+        let network = orbit_hub_core::access::WireGuardNetwork::testing();
+        let app = app::tool(path.to_str().unwrap(), network);
+        app.scope(async || {
+            app::migrate().await?;
+            laravel::db::default_connection()?.close().await;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
+        let first = counters(&path);
+        assert!(![&live.0, &restored.0].contains(&&first.0));
+        assert_eq!(total(&first), 0);
+        let release = |(labels, _, from_zero): &(String, i64, bool)| {
+            *from_zero && labels.starts_with("operations hub.release ")
+        };
+        assert_eq!(first.1.iter().filter(|one| release(one)).count(), 3);
+    }
+
+    /// Records an Operation of `kind` on the Hub's node and ends it, and a command that failed.
+    async fn ended(kind: &str) -> laravel::Result<()> {
+        db::activities::insert(&db::activities::NewActivity {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            command: "node:update".into(),
+            method: "PATCH".into(),
+            path: "/api/v1/nodes/test".into(),
+            status: "failed",
+            http_status: Some(409),
+            error_code: Some("node.unreachable".into()),
+            message: None,
+            caller_node: Some("test".into()),
+            caller_ip: None,
+            target_node: None,
+            target_type: None,
+            target_id: None,
+            operation_id: None,
+            duration_ms: 2,
+            properties: serde_json::json!({}),
+            created_at: chrono::Utc::now(),
+        })
+        .await?;
+        let mut op = operations::record("hub", kind, serde_json::json!({})).await?;
+        op.status = db::Status::Succeeded;
+        op.finished_at = Some(chrono::Utc::now());
+        db::finish_operation(&op).await
+    }
+
+    /// The epoch in a database file, and each series with its labels, its count and whether it stood at zero first.
+    type Counters = (String, Vec<(String, i64, bool)>);
+
+    fn counters(path: &Path) -> Counters {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let epoch = conn.query_row("SELECT epoch FROM counter_epoch", [], |row| row.get(0));
+        let mut rows = conn
+            .prepare(
+                "SELECT concat_ws(' ', series, label_1, label_2, label_3), value, from_zero FROM counters ORDER BY 1",
+            )
+            .unwrap();
+        let rows = rows
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap();
+        (epoch.unwrap(), rows.map(Result::unwrap).collect())
+    }
+
+    /// How many Operations the counters hold.
+    fn total((_, series): &Counters) -> i64 {
+        let operations = series.iter().filter(|(l, ..)| l.starts_with("operations "));
+        operations.map(|(_, value, _)| value).sum()
     }
 
     #[tokio::test]

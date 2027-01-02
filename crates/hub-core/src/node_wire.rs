@@ -82,6 +82,8 @@ pub struct Wires {
     changed: watch::Sender<u64>,
     /// The nodes whose objects are on their way from the name to the identity ([`carry`]).
     carried: Mutex<HashSet<NodeId>>,
+    /// The nodes whose order consumer is being made ([`crate::nats_auth`]).
+    provided: Mutex<HashSet<NodeId>>,
     /// Tests: each object waits here while this is true.
     #[cfg(test)]
     pub(crate) test_slow: watch::Sender<bool>,
@@ -136,6 +138,14 @@ impl Wires {
 
     fn carried(&self) -> std::sync::MutexGuard<'_, HashSet<NodeId>> {
         self.carried.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes that `node` is about to get its order consumer. None while somebody sees to that already.
+    pub(crate) fn provides(self: &Arc<Self>, node: NodeId) -> Option<Providing> {
+        let mut provided = self.provided.lock().unwrap_or_else(PoisonError::into_inner);
+        provided
+            .insert(node)
+            .then(|| Providing(Arc::clone(self), node))
     }
 
     /// Waits until nobody else admits or ends connections of `node`, and keeps it so.
@@ -459,6 +469,20 @@ fn carry(state: &AppState, wire: &Wire) {
             tracing::warn!(%node, %error, "what is stored for a node stays under its name for now");
         }
     });
+}
+
+/// A node that gets its order consumer.
+pub(crate) struct Providing(Arc<Wires>, NodeId);
+
+impl Drop for Providing {
+    fn drop(&mut self) {
+        let mut provided = self
+            .0
+            .provided
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        provided.remove(&self.1);
+    }
 }
 
 /// A [`carry`] under way.

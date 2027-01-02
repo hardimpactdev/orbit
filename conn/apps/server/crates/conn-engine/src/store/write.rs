@@ -152,6 +152,10 @@ impl Tx<'_> {
         &self.tx
     }
 
+    pub(crate) fn owner(&self) -> Option<&crate::store::Owner> {
+        self.owner.as_ref()
+    }
+
     /// Outbox rows were written: the commit wakes the effect worker.
     pub(crate) fn mark_effects_written(&mut self) {
         self.effects_written = true;
@@ -190,6 +194,30 @@ impl Tx<'_> {
         self.host
             .as_ref()
             .is_none_or(|host| host.queue_instance_enabled(project, instance))
+    }
+
+    /// Whether `instance` is on for `project` (all, without a host).
+    pub(crate) fn provider_enabled(&self, project: Option<&str>, instance: &str) -> bool {
+        self.host
+            .as_ref()
+            .is_none_or(|host| host.provider_instance_enabled(project, instance))
+    }
+
+    /// Whether the thread is in a voice call.
+    pub(crate) fn in_voice_call(&self, thread_id: &str) -> bool {
+        self.voice_calls.holds(thread_id)
+    }
+
+    /// Whether the provider may still start a turn for the thread's voice call: it runs, or is not
+    /// closed yet, however long that takes.
+    pub(crate) fn voice_call_may_start_turns(&self, thread_id: &str) -> bool {
+        self.voice_calls.may_start_turns(thread_id)
+    }
+
+    /// Whether no turn starts on the thread yet: it is in a voice call, or the provider still
+    /// completes what was said in one.
+    pub(crate) fn voice_call_withholds(&self, thread_id: &str) -> bool {
+        self.voice_calls.withholds(thread_id)
     }
 
     /// Milliseconds since the epoch of a command's time string, as upstream's `DateTime.make`.
@@ -532,6 +560,11 @@ impl Tx<'_> {
                 None => None,
             },
         };
+        self.unsuccessful_run |= event_type == "run.updated"
+            && matches!(
+                payload["status"].as_str(),
+                Some("cancelled" | "failed" | "interrupted")
+            );
         let collection = collection_of(event_type);
         let mut inserted = false;
         let payload_sets_updated_at =
@@ -665,6 +698,19 @@ impl Tx<'_> {
                         [&thread_id],
                     )
                     .map_err(err)?;
+                for table in [
+                    "orbit_tasks",
+                    "orbit_task_completions",
+                    "orbit_task_pr_links",
+                    "orbit_task_wake_deliveries",
+                ] {
+                    self.tx
+                        .execute(
+                            &format!("DELETE FROM {table} WHERE thread_id = ?1"),
+                            [&thread_id],
+                        )
+                        .map_err(err)?;
+                }
                 self.tx
                     .execute(
                         "DELETE FROM mcp_app_model_context WHERE thread_id=?1",
@@ -909,6 +955,9 @@ impl Tx<'_> {
     pub(crate) fn commit(mut self, receipt: Option<&ReceiptKey<'_>>) -> StoreResult<u64> {
         let mut limited_thread_changed = false;
         for (thread_id, seq) in std::mem::take(&mut self.touched) {
+            if self.unsuccessful_run {
+                crate::orbit_tasks::reconcile_failed_targets(&self.tx, Some(&thread_id))?;
+            }
             let previous: Option<(Option<String>, bool)> = self
                 .tx
                 .query_row(

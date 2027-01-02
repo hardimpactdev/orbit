@@ -1,0 +1,129 @@
+---
+title: "node:ufw:retire"
+sidebarTitle: "node:ufw:retire"
+openapi: "/openapi.json POST /api/v1/nodes/{node}/ufw/retire"
+description: "Let Orbit's own firewall decide on a shared host in place of an active ufw."
+---
+
+On a shared host, an active `ufw` decides who gets in and Orbit's firewall only sits beside it. This switches `ufw` off on one node and lets Orbit's table decide. The node ends in `enforce` mode with legacy access. [Strict access](/architecture/firewall-access) is a separate step.
+
+<Warning>
+**Don't send any request yet, not even one without a digest.** It isn't a preview: when `ufw` holds no rules that Orbit didn't create, it starts the retirement at once. Orbit's table with legacy access opens the whole WireGuard interface and **doesn't block public SSH**.
+
+First complete the first two steps of [Retire UFW on a node](/guides/retire-ufw):
+
+- Every configured SSH port, custom ones included, is [closed to the public](/guides/retire-ufw#protect-ssh-and-your-way-in) on IPv4 and IPv6, without `ufw` and without Orbit's table.
+- A fresh private SSH login works, and so does the node's console.
+- You [reviewed what the node exposes](/guides/retire-ufw#review-what-the-node-exposes).
+
+If you can't verify one of these, stop.
+</Warning>
+
+Then ask for the retirement:
+
+```bash
+curl -s -X POST "$HUB/api/v1/nodes/node-a/ufw/retire"
+```
+
+The MCP tool is `node-ufw-retire`, and the same applies to it. You need Hub authority: a grant to the node isn't enough.
+
+## Accept the rules you lose
+
+`ufw` may hold rules that Orbit didn't create. They stop applying, and Orbit doesn't translate them. A request without their digest then changes nothing and answers `409 firewall.ufw_rules_unowned` with all of them:
+
+```json
+{
+  "error": {
+    "code": "firewall.ufw_rules_unowned",
+    "message": "ufw on node node-a has rules that Orbit did not create (1), and they stop applying; send ufw_rules_sha256 back to accept that",
+    "details": {
+      "rules": ["8096/tcp                   ALLOW IN    192.0.2.10                 # media player"],
+      "ufw_rules_sha256": "6f1ed002ab5595859014ebf0951522d96f1ed002ab5595859014ebf0951522d9"
+    }
+  }
+}
+```
+
+Send the digest back to accept exactly this list:
+
+```bash
+curl -s -X POST -H 'Content-Type: application/json' \
+  -d '{"ufw_rules_sha256":"6f1ed002ab5595859014ebf0951522d96f1ed002ab5595859014ebf0951522d9"}' \
+  "$HUB/api/v1/nodes/node-a/ufw/retire"
+```
+
+The digest covers the lines as `ufw` prints them. Credentials in comments are redacted in `rules` only. When a rule changes, the digest no longer matches. The Hub compares it again when the retirement has its turn, and the node does so right before it switches `ufw` off. A list without foreign rules needs no digest, so the first request already retires `ufw`.
+
+### Which rules count as Orbit's
+
+Only an exact comment makes a rule Orbit's own. `{prefix}` is the prefix of this installation, `orbit` by default, and `{bridge}` is the name of its Instance bridge, which follows from the prefix.
+
+| Comment | Rule |
+| --- | --- |
+| `{prefix}:…` | A rule in this installation's namespace. |
+| `{prefix}-cluster-lan:{source}:{proto}:{port}` | A Cluster LAN rule with a valid source, protocol and port. |
+| `{bridge}-in`, `{bridge}-docker`, `{bridge}-wireguard` | The three rules of the Instance bridge. |
+
+Every other rule is in the list, also one without a comment. A comment that only begins like the prefix, such as `orbit-proxy`, counts as foreign. So does a rule of a second installation on the same host: with the prefix `orbit-alt`, a rule `orbit:web` is foreign, and with `orbit`, a rule `orbit-alt:web` is.
+
+## Behavior
+
+- **Checked before anything changes.** A node that isn't ready is refused with a [code](#error-codes). Nothing is recorded or sent then.
+- **Waiting allows apply with it.** Every allow that [waits](/api/firewall-rule/create#keep-an-allow-for-a-shared-host) is part of the new table. It becomes `active` once `ufw` is retired. After an undo it still waits.
+- **`ufw` comes back when the node loses the Hub.** The node has to reach the Hub over a new connection twice: with Orbit's table beside `ufw`, and again with `ufw` switched off. If either fails, or the agent or node restarts before the end, the node [starts `ufw` again](/architecture/node-firewall#retire-ufw-on-a-shared-host) and the Operation fails.
+- **Only the node ends it.** The Operation stays `running` until the node says what became of this order and its mode and revision agree. A timeout or a Hub restart decides nothing, and the order is never sent twice. While it's `queued` you can [cancel](/api/operation/cancel) it. After that, a cancel has no effect.
+- **The firewall is locked meanwhile.** Creating or destroying a rule, switching the access and another retirement answer `409 operation.target_busy`, from the request until the end.
+- **An UpCloud profile follows.** The Hub checks a selected [UpCloud profile](/concepts/upcloud#retire-ufw-on-a-selected-node) as it is and as it will be, and refuses when either check fails. The profile changes to `enforce` only once `ufw` is retired.
+- **There is no way back over the API.** `ufw` stays installed with its rules, switched off.
+
+## Result
+
+| Field | Meaning |
+| --- | --- |
+| `mode` | `enforce` when it succeeded, `coexist` when the retirement was undone. |
+| `access` | Always `legacy`. |
+| `revision` | The firewall revision the node confirmed. Only on success. |
+
+## Flow
+
+<div className="flow-at" data-chart="node/ufw-retire"></div>
+
+## Error codes
+
+These refuse the request:
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or no Hub authority. |
+| `404` | `not_found` | No node has this name. |
+| `409` | `firewall.ufw_rules_unowned` | `ufw` has rules that Orbit did not create. `details` has `rules` and `ufw_rules_sha256`. |
+| `409` | `firewall.ufw_rules_changed` | You sent a digest, and `ufw` has no such rule any more. |
+| `409` | `node.offline` | The node's agent is not connected. |
+| `409` | `operation.target_busy` | Another firewall Operation of the node is open. |
+| `409` | `firewall.ufw_retire_unsupported` | The node's agent can't retire `ufw`. Update it. |
+| `409` | `firewall.coexist_required` | `ufw` doesn't decide on this node. |
+| `409` | `firewall.legacy_required` | The node has strict access. [Switch it](/api/node/firewall-access-set) to legacy access first. |
+| `409` | `firewall.rules_unfinished` | `details.firewall_rules` lists the rules that failed or are still changing. Create each one again, or [delete](/api/firewall-rule/destroy) it. |
+| `409` | `firewall.access_unknown` | The node hasn't reported its firewall or its access yet. |
+| `409` | `firewall.revision_mismatch`, `firewall.revision_conflict`, `firewall.table_drifted`, `firewall.table_unknown`, `firewall.mode_mismatch`, `firewall.mode_unknown`, `firewall.transport_ports_mismatch`, `firewall.unconfirmed`, `firewall.revoking`, `firewall.emergency_open` | The node's firewall [isn't settled](/api/node/firewall-access-set#error-codes). |
+| `409` | `firewall.ufw_inactive`, `firewall.ufw_unreadable`, `firewall.ufw_rules_too_large`, `firewall.ufw_manages_builtins` | The node can't give [the whole list](/architecture/node-firewall#retire-ufw-on-a-shared-host), or `ufw` would flush Docker's rules. |
+| `409` | `upcloud.*` | The [UpCloud profile](/concepts/upcloud#retire-ufw-on-a-selected-node) isn't sound now or wouldn't be in `enforce` mode. |
+| `409` | `operation.idempotency_conflict` | The `Idempotency-Key` belongs to another request. |
+| `422` | `validation.failed` | `ufw_rules_sha256` isn't 64 lowercase hex digits, or there is another field. |
+| `422` | `firewall_rule.platform_unsupported` | The node does not run Linux. |
+| `422` | `node.agent_required` | The node runs no agent, so Orbit keeps no firewall there. |
+| `500` | `internal` | The Hub could not read its records. |
+
+A failed Operation has one of the codes above, or one of these. `ufw` decides on the node as before.
+
+| Code | Meaning |
+| --- | --- |
+| `firewall.ufw_rules_changed` | The rules in `ufw` changed after the request. `details` has the current list and digest when the Hub noticed it. |
+| `firewall.unconfirmed` | The node did not reach the Hub, or an earlier change of the node isn't settled. |
+| `firewall.boot_unit_failed` | The node couldn't install the unit that loads the table at boot. |
+| `firewall.ufw_disable_failed` | `ufw` did not stop. |
+| `firewall.ufw_retire_interrupted` | The agent stopped before the end. |
+| `firewall.protected_port` | A rule conflicts with a port that Orbit protects on the node. |
+| `firewall.busy` | Another firewall change on the node is under way, or did not end within 60 seconds. |
+| `firewall.switch_unsettled` | The node has yet to say what became of an earlier switch. |
+| `operation.interrupted` | The order never reached the node. |

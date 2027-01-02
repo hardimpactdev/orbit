@@ -9,7 +9,7 @@ const PREFIX = "__CONN_OVERLAY_RPC__:";
 const bridgeSource = readFileSync(new URL("./browser_overlay_bridge.js", import.meta.url), "utf8");
 const hitTestSource = readFileSync(new URL("./annotator_hit_test.js", import.meta.url), "utf8");
 
-function runBridge({ origin = "https://app.test", toolbarData = null } = {}) {
+function runBridge({ origin = "https://app.test", toolbarData = null, documentId } = {}) {
   const messages = [];
   const listeners = new Map();
   const elementsById = new Map();
@@ -110,6 +110,7 @@ function runBridge({ origin = "https://app.test", toolbarData = null } = {}) {
       listeners.set(`window:${type}`, list);
     },
   };
+  sandbox.__CONN_DOCUMENT__ = documentId;
   if (toolbarData) sandbox.__LARAVEL_TOOLBAR_DATA__ = toolbarData;
   sandbox.window = sandbox;
   vm.createContext(sandbox);
@@ -136,6 +137,7 @@ test("bridge installs no in-page annotation UI or RPC hooks while preserving too
   const { sandbox, emitted, emailInput, headChildren, listeners } = runBridge({
     origin: "https://app.test",
     toolbarData: { requestId: "req-1" },
+    documentId: 7,
   });
 
   assert.deepEqual(Object.keys(sandbox.__CONN_GPUI_OVERLAY_BRIDGE__).sort(), [
@@ -163,6 +165,8 @@ test("bridge installs no in-page annotation UI or RPC hooks while preserving too
     fn({ detail: { data: { requestId: "req-2" } } });
   }
   assert.ok(emitted().some((m) => m.type === "laravelToolbar" && m.kind === "update" && m.data.requestId === "req-2"));
+  const toolbar = emitted().filter((m) => m.type === "laravelToolbar");
+  assert.deepEqual(toolbar.map((m) => m.document), [7, 7], "each report names the document it is from");
 
   // Vault credentials never pass through the page: the host fills them.
   assert.equal("fillCredential" in sandbox.__CONN_GPUI_OVERLAY_BRIDGE__, false);

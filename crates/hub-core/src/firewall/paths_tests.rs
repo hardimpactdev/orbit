@@ -262,9 +262,9 @@ async fn outside_an_operation_only_a_strict_node_refuses(app: Application) {
     let strict = || vec![way("legacy", "dev", 3000), way("strict", "dev", 3000)];
     let access = json!({"endpoints": [{"address": "10.44.0.10", "port": 3000}]});
     for refused in [
-        open(&state, strict()).await,
+        open(&state, strict()).await.map(drop),
         keep(&state, strict()).await,
-        open_access(&state, "dev", &access, &[]).await,
+        open_access(&state, "dev", &access, &[]).await.map(drop),
     ] {
         assert_eq!(refused.unwrap_err().code(), NO_OPERATION);
     }
@@ -398,13 +398,13 @@ async fn a_recorded_path_on_a_settled_node_is_judged_while_it_is_away(app: Appli
             let access = json!({"endpoints": [{"address": "10.44.0.10", "port": 5432}]});
             let used = open_access(&state, consumer, &access, &[]).await;
             assert_eq!(paths().await, []);
-            used.map(|()| json!({}))
+            used.map(|_| json!({}))
         })
         .await;
         let opened = run(&state, move |state| async move {
             let used = open(&state, vec![server(consumer)]).await;
             assert_eq!(paths().await, []);
-            used.map(|()| json!({}))
+            used.map(|_| json!({}))
         })
         .await;
         assert_eq!(
@@ -901,6 +901,51 @@ async fn public_web_ports_open_on_the_public_serving_node_alone(app: Application
     assert_eq!(held_paths::list().await.unwrap(), []);
 }
 
+/// The former proxy keeps a way that another record gave it, also when that record goes meanwhile. The new one opens no such way. While
+/// nobody knows how the new one dials, it gets no site.
+#[laravel::test(app = app)]
+async fn a_former_proxy_keeps_every_recorded_way_and_a_stale_router_takes_over_none(
+    app: Application,
+) {
+    let state = fleet(&app).await;
+    let now = chrono::Utc::now();
+    db::set_role("strict", "app-prod", "active", now)
+        .await
+        .unwrap();
+    refresh(&state).await;
+    let op = run(&state, |state| async move {
+        let route = draft("dev", "public", "https://10.44.0.10").await;
+        open_moving_routes(&state, "dev", "other", &[route]).await?;
+        db::delete_role("strict", "app-prod")
+            .await
+            .map_err(db_err)?;
+        refresh(&state).await;
+        assert_eq!(admitted(&state, "strict", DEV), [443]);
+        assert_eq!(admitted(&state, "strict", OTHER), NONE);
+        Ok(json!({}))
+    })
+    .await;
+    succeeded(&op, "the record goes meanwhile");
+    assert_eq!(held_paths::list().await.unwrap(), []);
+    refresh(&state).await;
+    assert_eq!(admitted(&state, "strict", DEV), NONE);
+
+    private_names().await;
+    let cluster = cluster_of("production", &["other", "strict"]).await;
+    active_route("shop.prod", "strict", "private").await;
+    db::clusters::record_departure(cluster, "other", now)
+        .await
+        .unwrap();
+    let op = run(&state, |state| async move {
+        let route = draft("dev", "public", "https://shop.prod").await;
+        open_moving_routes(&state, "dev", "other", &[route]).await?;
+        Ok(json!({}))
+    })
+    .await;
+    failed(&op, NOT_OPEN, "may hold an earlier Cluster configuration");
+    assert_eq!(held_paths::list().await.unwrap(), []);
+}
+
 /// What stays on its node, leaves the fleet, or ends on a legacy node asks for nothing, within an Operation or without.
 #[laravel::test(app = app)]
 async fn a_private_local_or_legacy_proxy_asks_for_nothing(app: Application) {
@@ -1207,6 +1252,105 @@ async fn a_public_backend_is_asked_for_its_own_port_alone(app: Application) {
     }
 }
 
+/// A site is checked as a change would leave its dial, and nothing of the change stays. One that the private DNS would not
+/// answer keeps its proxy, whatever the access of the member.
+#[laravel::test(app = app)]
+async fn a_planned_change_is_checked_and_never_kept(app: Application) {
+    let state = fleet(&app).await;
+    private_names().await;
+    let now = chrono::Utc::now();
+    let cluster = cluster_of("production", &["dev", "strict"]).await;
+    routes_through(cluster, "dev", "active", None, State::Active).await;
+    active_route("shop.prod", "strict", "private").await;
+    db::set_role("strict", "app-prod", "active", now)
+        .await
+        .unwrap();
+    for (name, last) in [("strict", 40), ("dev", 30)] {
+        lan(name, last).await;
+    }
+    answers(cluster, "shop.prod", DEV).await;
+    route(
+        "front.example.test",
+        "dev",
+        "public",
+        Some("https://shop.prod"),
+    )
+    .await;
+    db::sql("UPDATE routes SET status = 'active'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    refresh(&state).await;
+    let detach = async || {
+        run(&state, move |state| async move {
+            open_planned_routes(&state, "dev", None, async || {
+                db::clusters::remove_member(cluster, "strict", chrono::Utc::now()).await?;
+                db::vpn::delete_cluster_answer(cluster).await?;
+                Ok(())
+            })
+            .await?;
+            Ok(json!({}))
+        })
+        .await
+    };
+    succeeded(&detach().await, "its own address is open");
+    let members = async || db::clusters::get(cluster).await.unwrap().unwrap().nodes;
+    assert_eq!(members().await, ["dev", "strict"]);
+    assert_eq!(db::vpn::cluster_answers().await.unwrap().len(), 1);
+    // The way that the site uses now is unaffected.
+    rule("strict", "deny", "443", "192.168.6.30").await;
+    succeeded(&detach().await, "the LAN is not used afterwards");
+    let denied = rule("strict", "deny", "443", "10.44.0.12").await;
+    failed(&detach().await, NOT_OPEN, "denies 443/tcp to 10.44.0.12");
+    db::firewall::delete(denied).await.unwrap();
+    refresh(&state).await;
+
+    statement("UPDATE nodes SET wireguard_ip = NULL WHERE name = 'strict'").await;
+    db::firewall::set_access("strict", Access::Legacy)
+        .await
+        .unwrap();
+    let op = detach().await;
+    assert_eq!(op.error_code.as_deref(), Some(NOT_OPEN), "{op:?}");
+    let error = op.error.unwrap();
+    assert!(error.contains("the private DNS does not lead"), "{error}");
+    assert_eq!(members().await, ["dev", "strict"]);
+
+    // The Cluster's suffix answers the name of a member without an address with the Router itself. That is no way to the member,
+    // for the Router's site or for anyone else.
+    let suffix = crate::vpn_zone::ClusterAnswer {
+        cluster_id: cluster,
+        tld: Some("prod".into()),
+        names: Vec::new(),
+        router_address: DEV.into(),
+    };
+    let leaves = async || {
+        let change = async || {
+            db::clusters::remove_member(cluster, "strict", now).await?;
+            db::vpn::set_cluster_answer(&suffix, now).await
+        };
+        open_planned_routes(&state, "dev", Some("strict"), change).await
+    };
+    for site in ["active", "failed"] {
+        db::sql("UPDATE routes SET status = ?1 WHERE domain = 'front.example.test'")
+            .unwrap()
+            .bind(site)
+            .statement()
+            .await
+            .unwrap();
+        let refused = leaves().await.unwrap_err();
+        assert_eq!(refused.code(), NOT_OPEN, "{refused}");
+    }
+    db::clusters::remove_member(cluster, "strict", now)
+        .await
+        .unwrap();
+    db::vpn::set_cluster_answer(&suffix, now).await.unwrap();
+    let kept = open_kept_routes(&state, "dev").await.unwrap_err();
+    assert_eq!(kept.code(), NOT_OPEN, "{kept}");
+    statement("UPDATE nodes SET wireguard_ip = '10.44.0.10' WHERE name = 'strict'").await;
+    open_kept_routes(&state, "dev").await.unwrap();
+}
+
 /// Each consumer of a server that moves gets in on the network of its attachment, and only there. One that no record could let in at
 /// the destination stops the move to a strict node. A legacy node admits it as it always did, and nothing waits for it.
 #[laravel::test(app = app)]
@@ -1227,7 +1371,7 @@ async fn a_moved_server_admits_each_consumer_on_its_own_network(app: Application
     refresh(&state).await;
     let moves = async |to: &'static str, address: &'static str| {
         run(&state, move |state| async move {
-            open_moving_server(&state, server, to, address).await?;
+            open_moving_server(&state, "moving", server, (to, address)).await?;
             let lan = admitted(&state, "strict", [192, 168, 6, 12]);
             let wireguard = [DEV, OTHER].map(|ip| admitted(&state, "strict", ip));
             Ok(json!([lan, wireguard]))
@@ -1255,3 +1399,6 @@ async fn a_moved_server_admits_each_consumer_on_its_own_network(app: Application
     succeeded(&moves("strict", "10.44.0.10").await, "legacy");
     assert_eq!(orders(&state), sent);
 }
+
+#[path = "paths_order_tests.rs"]
+mod order;

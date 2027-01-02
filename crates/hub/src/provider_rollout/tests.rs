@@ -40,6 +40,8 @@ struct World {
     unreleased: Vec<ApprovedModel>,
     /// Machines whose Conn Server cannot send a message.
     unable: BTreeSet<String>,
+    /// Specific `(node, cli)` pairs whose Conn Server cannot send a message.
+    unable_clis: BTreeSet<(String, String)>,
     /// Agents from before the reports carried the whole set.
     digest_only: BTreeSet<String>,
     /// Updated Agents that never got a set. They name only the versions an earlier build installed.
@@ -150,7 +152,12 @@ fn act(world: &Mutex<World>, node: &str, kind: &str, params: &Value) -> Result<V
         action::CONN_MESSAGE => {
             assert_eq!(params["environment_id"], format!("env-{node}"));
             assert_eq!(params["router"], ROUTER_URL);
-            if world.unable.contains(node) {
+            let cli = params["cli"].as_str().unwrap();
+            if world.unable.contains(node)
+                || world
+                    .unable_clis
+                    .contains(&(node.to_owned(), cli.to_owned()))
+            {
                 world.log.push(format!("unable {node}"));
                 return Err(ActionError::coded(
                     MESSAGE_UNAVAILABLE,
@@ -177,7 +184,7 @@ fn act(world: &Mutex<World>, node: &str, kind: &str, params: &Value) -> Result<V
 const EARLIER: &str = "0.0.1";
 
 fn earlier() -> ApprovedSet {
-    let mut set = ApprovedSet::core();
+    let mut set = ApprovedSet::core().without_linux_arm64();
     set.claude.version = EARLIER.into();
     set
 }
@@ -409,6 +416,39 @@ fn whole() -> Vec<String> {
 }
 
 #[test]
+fn adding_arm_downloads_keeps_existing_orders_and_template_digests_stable() {
+    let fleet = Fleet::new();
+    fleet.hub(async |s| {
+        fleet.enroll(s).await;
+        // An older version must go through the ordinary rollout.
+        assert!(baseline(s).await.unwrap());
+        assert_eq!(approval::load().await.unwrap().clis, Some(earlier()));
+
+        let full = ApprovedSet::core();
+        let pair = full.clone().without_linux_arm64();
+        approval::store(&Approval {
+            clis: Some(pair.clone()),
+            rolled_out: true,
+            ..Approval::default()
+        })
+        .await
+        .unwrap();
+        assert!(baseline(s).await.unwrap());
+        let approved = approval::load().await.unwrap();
+        assert_eq!(approved.clis.as_ref(), Some(&full));
+        assert_eq!(approved.template_digest(), Some(pair.digest()));
+        let mut node = db::get_node(FIRST).await.unwrap().unwrap();
+        assert_eq!(approved.of(&node).as_ref(), Some(&pair));
+        node.settings.linux_architecture =
+            Some(orbit_proto::role_settings::LinuxArchitecture::Aarch64);
+        assert_eq!(approved.of(&node).as_ref(), Some(&full));
+        node.platform = "macos".into();
+        assert_eq!(approved.of(&node).as_ref(), Some(&pair));
+        assert!(fleet.log().is_empty());
+    });
+}
+
+#[test]
 fn a_rollout_goes_router_first_machine_messages_fleet_models() {
     let fleet = Fleet::new();
     fleet.world.lock().unwrap().unreleased = vec![model("gpt-9-sol")];
@@ -637,25 +677,182 @@ fn versions_no_machine_can_prove_wait_and_ask_for_a_person_once() {
     fleet.hub(async |s| {
         fleet.enroll(s).await;
         let id = rollout(s).await;
-        eventually("a second round", async || {
+        eventually("a second round on the pinned canary", async || {
             let log = fleet.log();
             let tries = |node| {
                 log.iter()
                     .filter(|e| **e == format!("unable {node}"))
                     .count()
             };
-            tries(FIRST) > 1 && tries(SERVICES) > 1
+            tries(FIRST) == 1 && tries(SERVICES) > 1 && fleet.held(FIRST) == EARLIER
         })
         .await;
+        let log = fleet.log();
+        let tries = |node| {
+            log.iter()
+                .filter(|e| **e == format!("unable {node}"))
+                .count()
+        };
+        assert_eq!(tries(FIRST), 1, "{log:?}");
+        assert!(tries(SERVICES) > 1, "{log:?}");
+        // Only the initial round converges the canary (`alpha` up, then `alpha` back and
+        // `services` up concurrently); retries stay pinned on `services` with no further converges.
+        let mut converges: Vec<_> = log
+            .iter()
+            .filter(|e| e.starts_with("clis "))
+            .cloned()
+            .collect();
+        assert_eq!(converges.len(), 3, "{log:?}");
+        converges[1..].sort();
+        let mut expected = [
+            format!("clis {FIRST} {}", now_versions().0),
+            format!("clis {FIRST} {EARLIER}"),
+            format!("clis {SERVICES} {}", now_versions().0),
+        ];
+        expected[1..].sort();
+        assert_eq!(converges, expected, "{log:?}");
         let raised = alerts().await;
         assert_eq!(raised.len(), 1, "{raised:?}");
         assert!(
-            raised[0].starts_with("provider_rollout_no_sender") && raised[0].contains("turned off")
+            raised[0].starts_with("provider_rollout_no_sender")
+                && raised[0].contains("turned off")
+                && raised[0].contains(SERVICES),
+            "{raised:?}"
         );
-        assert!(!fleet.log().iter().any(|e| e.contains(OTHER)));
+        assert!(!log.iter().any(|e| e.contains(OTHER)));
         // The versions are not to blame: they go on once a machine can send.
         fleet.world.lock().unwrap().unable.clear();
         assert_eq!(finished(s, &id.to_string()).await["status"], "succeeded");
+    });
+}
+
+#[test]
+fn no_sender_persists_across_hub_restarts_without_re_converging_the_fleet() {
+    let fleet = Fleet::new();
+    fleet.world.lock().unwrap().unable = [FIRST, SERVICES].map(Into::into).into();
+    let id = fleet.hub(async |s| {
+        fleet.enroll(s).await;
+        let id = rollout(s).await;
+        eventually("persisted no-sender state after round 1", async || {
+            let Some(recorded) = db::operation_step(id, STEP_NO_SENDER).await.unwrap() else {
+                return false;
+            };
+            let saved: NoSender = serde_json::from_value(recorded.result).unwrap();
+            saved.round >= 2 && !alerts().await.is_empty() && fleet.held(FIRST) == EARLIER
+        })
+        .await;
+        id
+    });
+    let converges_before: usize = fleet
+        .log()
+        .iter()
+        .filter(|e| e.starts_with("clis "))
+        .count();
+    let service_tries_before: usize = fleet
+        .log()
+        .iter()
+        .filter(|e| **e == format!("unable {SERVICES}"))
+        .count();
+    let first_tries_before: usize = fleet
+        .log()
+        .iter()
+        .filter(|e| **e == format!("unable {FIRST}"))
+        .count();
+    assert_eq!(first_tries_before, 1);
+    fleet.hub(async |s| {
+        let recorded = db::operation_step(id, STEP_NO_SENDER)
+            .await
+            .unwrap()
+            .expect("no-sender state persisted");
+        let saved: NoSender = serde_json::from_value(recorded.result).unwrap();
+        assert!(saved.round >= 2, "{saved:?}");
+        assert!(saved.unable.contains(FIRST) && saved.unable.contains(SERVICES));
+
+        operations::resume(s).await.unwrap();
+        eventually(
+            "another retry on the pinned canary after restart",
+            async || {
+                let logged = fleet
+                    .log()
+                    .iter()
+                    .filter(|e| **e == format!("unable {SERVICES}"))
+                    .count()
+                    > service_tries_before;
+                if !logged {
+                    return false;
+                }
+                let Some(recorded) = db::operation_step(id, STEP_NO_SENDER).await.unwrap() else {
+                    return false;
+                };
+                let after: NoSender = serde_json::from_value(recorded.result).unwrap();
+                after.round > saved.round
+            },
+        )
+        .await;
+        let log = fleet.log();
+        assert_eq!(
+            log.iter().filter(|e| e.starts_with("clis ")).count(),
+            converges_before,
+            "Hub restart must not rotate or re-converge canaries: {log:?}"
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|e| **e == format!("unable {FIRST}"))
+                .count(),
+            1,
+            "Hub restart must not re-try already-unable candidates: {log:?}"
+        );
+        let after: NoSender = serde_json::from_value(
+            db::operation_step(id, STEP_NO_SENDER)
+                .await
+                .unwrap()
+                .unwrap()
+                .result,
+        )
+        .unwrap();
+        assert!(after.round > saved.round, "{saved:?} -> {after:?}");
+        assert_eq!(alerts().await.len(), 1);
+
+        // Bringing a newly available untried candidate online wakes the rollout immediately.
+        fleet.online(s, LAPTOP).await;
+        assert_eq!(finished(s, &id.to_string()).await["status"], "succeeded");
+        assert!(
+            fleet
+                .log()
+                .iter()
+                .any(|e| e == &format!("clis {LAPTOP} {}", now_versions().0)),
+            "{:?}",
+            fleet.log()
+        );
+    });
+}
+
+#[test]
+fn advancing_past_one_probe_resets_unable_for_the_next_probe() {
+    let fleet = Fleet::new();
+    {
+        let mut world = fleet.world.lock().unwrap();
+        world.unreleased = vec![model("gpt-9-sol")];
+        // `alpha` cannot send `claude` (probe 0) but CAN send `codex` (probe 1);
+        // `services` can send `claude` (probe 0) but CANNOT send `codex` (probe 1).
+        world.unable_clis.insert((FIRST.into(), "claude".into()));
+        world.unable_clis.insert((SERVICES.into(), "codex".into()));
+    }
+    fleet.hub(async |s| {
+        fleet.enroll(s).await;
+        let done = finished(s, &rollout(s).await.to_string()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(alerts().await.is_empty());
+        let log = fleet.log();
+        assert!(
+            log.iter().any(|e| e.starts_with("message claude ")),
+            "{log:?}"
+        );
+        assert!(
+            log.iter().any(|e| e == "message codex gpt-9-sol"),
+            "{log:?}"
+        );
+        assert_eq!(log.last().unwrap(), "release gpt-9-sol");
     });
 }
 
@@ -1111,7 +1308,7 @@ mod keeping_machines_on_their_set {
         app: Application,
     ) {
         let state = state(&app).await;
-        let mut earlier = ApprovedSet::core();
+        let mut earlier = ApprovedSet::core().without_linux_arm64();
         earlier.claude.version = "0.0.1".into();
         let earlier = Report {
             approved: Some(earlier.digest()),

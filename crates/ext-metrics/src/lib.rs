@@ -1,25 +1,32 @@
 //! Orbit’s Prometheus and Grafana stack and exporter discovery.
 
 mod api;
+mod counters;
+pub mod dashboard;
 mod exporters;
 mod grafana;
+mod scrape;
 mod stack;
 mod store;
 mod task_insights;
 mod workload;
 
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use futures::future::BoxFuture;
-use laravel::{container::Inject, db::Migrations};
+use laravel::{
+    container::{Inject, Registrar},
+    db::Migrations,
+};
 use orbit_extension::{
     Api, EncryptedColumn, EncryptedTable, Extension, Host, HostResult, NodeExposure, NodeFacts,
-    Refusal, Registry,
+    Refusal, Registry, insights::MetricsSource, task_insights::MetricsNode,
 };
 
 const SLUG: &str = "metrics";
 const DISCOVERY_PATH: &str = "/metrics/discovery";
 const TASK_INSIGHTS_PATH: &str = "/metrics/task-insights";
+const COUNTERS_PATH: &str = "/metrics/counters";
 const AUTHORIZE_PATH: &str = "/metrics/grafana/authorize";
 
 laravel::db::migrations!(fn metrics_migrations = "database/migrations");
@@ -45,6 +52,11 @@ impl Extension for Metrics {
         "Metrics manages Prometheus, Grafana, and exporter discovery."
     }
 
+    fn services(&self, services: &mut Registrar) {
+        services.instance_as::<dyn MetricsNode>(Arc::new(dashboard::Placement));
+        services.instance_as::<dyn MetricsSource>(Arc::new(dashboard::Source));
+    }
+
     fn routes(&self, route: &mut Api<'_>) {
         route.post("metrics:enable", "/metrics", api::enable);
         route.delete("metrics:disable", "/metrics", api::disable);
@@ -65,6 +77,7 @@ impl Extension for Metrics {
             TASK_INSIGHTS_PATH,
             api::task_insights,
         );
+        route.peer_get("metrics:counters", COUNTERS_PATH, api::counters);
         route.get(
             "metrics:credentials",
             "/metrics/credentials",

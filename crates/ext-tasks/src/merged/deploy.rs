@@ -28,6 +28,9 @@
 //! merges that changed no shipped runtime, such as docs or tests, through the second with `deploy_commit = V`, and pure
 //! non-Hub merges are marked `untracked` through the second.
 //!
+//! What a release of a live Instance tells about a merge also decides the first production release of it, whose time is
+//! counted once ([`super::production`]). That asks GitHub nothing and changes nothing on the task.
+//!
 //! A compare GitHub could not answer changes nothing. A Project on the Hub's release repository (Orbit itself)
 //! deploys through `hub.release`, so only Hub releases verify its tasks, never its default Instance; every
 //! other Project follows its production Instance, or its default when it has none. A task merged before
@@ -47,6 +50,7 @@ use orbit_extension::{
     DeploymentOutcome, DeploymentSettled, DeploymentSource, Host, HostResult, HubReleaseRollout,
 };
 
+use super::production;
 use crate::{SLUG, store, tasks, workflow};
 
 /// One release applies at a time, so an older one never interleaves with a newer one.
@@ -81,6 +85,16 @@ pub(crate) async fn after_merge(host: &dyn Host, project: i64) -> HostResult<()>
         apply(host, &event, Some(project)).await?;
     }
     Ok(())
+}
+
+/// GitHub's time of a merge of `project` arrived, and nothing else: what is known already can tell now how long the merge took
+/// to production. No release applies again, so nothing is compared and no task changes.
+pub(super) async fn after_time(host: &dyn Host, project: i64) -> HostResult<()> {
+    let _serial = APPLY.lock().await;
+    if host.hub_release_projects().await?.contains(&project) {
+        return Ok(());
+    }
+    production::decide(host, project, |_, _| None).await
 }
 
 async fn apply(host: &dyn Host, event: &DeploymentSettled, only: Option<i64>) -> HostResult<()> {
@@ -123,6 +137,10 @@ async fn apply_paged(
                 rollouts: HashMap::new(),
             };
             apply_to(&mut compare, event, page).await?;
+            if event.source == DeploymentSource::InstanceDeploy {
+                let known = |commit: &str, release: &str| compare.known(commit, release);
+                production::decide(host, project, known).await?;
+            }
         }
     }
     Ok(())
@@ -188,6 +206,12 @@ impl Compare<'_> {
         };
         self.answers.insert(key, answer);
         answer
+    }
+
+    /// What GitHub answered in this event about whether `release` contains `commit`. Asks nothing.
+    fn known(&self, commit: &str, release: &str) -> Option<bool> {
+        let key = (commit.to_owned(), release.to_owned());
+        self.answers.get(&key).copied().flatten()
     }
 
     /// Whether nothing `commit` needs besides the released commit itself is still to come, or whether `commit` changed
@@ -470,6 +494,11 @@ mod tests {
         assert!(!superseded(Some("hub_release:7"), "hub_release:8"));
         assert!(!superseded(Some("deployment:9"), "hub_release:8"));
         assert!(!superseded(None, "deployment:1"));
+        // A production release: a replay of it or of an earlier one, and a later one.
+        assert!(superseded(Some("deployment:9"), "deployment:8"));
+        assert!(!superseded(Some("deployment:8"), "deployment:8"));
+        assert!(!superseded(Some("deployment:8"), "deployment:9"));
+        assert!(!superseded(Some("hub_release:9"), "deployment:8"));
         assert!(!superseded(Some("nonsense"), "deployment:1"));
     }
 }

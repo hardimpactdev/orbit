@@ -54,11 +54,14 @@ export function tagVersion(name) {
 export function names(version) {
   if (!isReleaseVersion(version)) refuse(`not a release version: ${JSON.stringify(version)}`);
   const linux = `conn-server-${version}-linux-x64`;
+  const linuxArm64 = `conn-server-${version}-linux-arm64`;
   const macos = `conn-server-${version}-macos-arm64`;
   return {
     tag: `${TAG_PREFIX}${version}`,
     linuxFolder: linux,
     linuxTarball: `${linux}.tar.gz`,
+    linuxArm64Folder: linuxArm64,
+    linuxArm64Tarball: `${linuxArm64}.tar.gz`,
     macosFolder: macos,
     macosZip: `${macos}.zip`,
     unsignedZip: `${macos}-unsigned.zip`,
@@ -66,6 +69,7 @@ export function names(version) {
     unsignedArtifact: `${macos}-unsigned`,
     signedArtifact: `${macos}-signed`,
     linuxArtifact: linux,
+    linuxArm64Artifact: linuxArm64,
     // The four public files of a release, in this order. The pin and download paths are the
     // same as before the move: /releases/download/<tag>/<one of these>.
     releaseAssets: [`${linux}.tar.gz`, `${linux}.tar.gz.sha256`, `${macos}.zip`, `${macos}.zip.sha256`],
@@ -263,8 +267,9 @@ export function layout(kind, version) {
   const n = names(version);
   switch (kind) {
     case "linux":
+    case "linux-arm64":
       return {
-        top: n.linuxFolder,
+        top: kind === "linux-arm64" ? n.linuxArm64Folder : n.linuxFolder,
         required: ["conn-server", "chrome.json", "sdk-host/index.mjs", "sdk-host/package.json", "sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json"],
         executables: ["conn-server"],
         forbidden: [],
@@ -379,13 +384,38 @@ export function checksumLine(text, name) {
 // The same checks run on the build's output and, after upload, on the anonymous download.
 
 export const CONN_SERVER_PLATFORM = "linux-x86_64";
+export const CONN_SERVER_PLATFORMS = Object.freeze({
+  "linux-x86_64": Object.freeze({
+    platform: "linux-x86_64",
+    releasePlatform: "linux-x64",
+    layoutKind: "linux",
+    machine: 62,
+    machineName: "x86-64",
+  }),
+  "linux-aarch64": Object.freeze({
+    platform: "linux-aarch64",
+    releasePlatform: "linux-arm64",
+    layoutKind: "linux-arm64",
+    machine: 183,
+    machineName: "aarch64",
+  }),
+});
 /** The only package the SDK host ships (release-tarball.mjs). */
 export const CONN_SERVER_SDK_PACKAGE = "@anthropic-ai/claude-agent-sdk";
 
-/** The archive and sidecar names for a full lowercase main commit. */
-export function connServerNames(sha) {
+export function connServerPlatform(platform = CONN_SERVER_PLATFORM) {
+  const spec = CONN_SERVER_PLATFORMS[platform];
+  if (spec === undefined) {
+    refuse(`unsupported Conn Server platform ${JSON.stringify(platform)}; expected one of ${Object.keys(CONN_SERVER_PLATFORMS).join(", ")}`);
+  }
+  return spec;
+}
+
+/** The archive and sidecar names for a full lowercase main commit and Linux platform. */
+export function connServerNames(sha, platform = CONN_SERVER_PLATFORM) {
   if (!/^[0-9a-f]{40}$/.test(sha ?? "")) refuse(`not a full lowercase commit: ${JSON.stringify(sha)}`);
-  const archive = `conn-server-${sha}-${CONN_SERVER_PLATFORM}.tar.gz`;
+  const spec = connServerPlatform(platform);
+  const archive = `conn-server-${sha}-${spec.platform}.tar.gz`;
   return { archive, sidecar: `${archive}.sha256` };
 }
 
@@ -396,14 +426,21 @@ export function connServerSidecar(digest, name) {
 
 const PT_INTERP = 3;
 
-/** Problems of an executable that must be a static x86-64 Linux ELF (no program interpreter). */
-export function staticElfProblems(bytes) {
+function elfTarget(target) {
+  if (target === 62 || target === "linux-x64" || target === "linux-x86_64") return { machine: 62, machineName: "x86-64" };
+  if (target === 183 || target === "linux-arm64" || target === "linux-aarch64") return { machine: 183, machineName: "aarch64" };
+  refuse(`unsupported ELF target ${JSON.stringify(target)}`);
+}
+
+/** Problems of an executable that must be a static 64-bit little-endian Linux ELF for `target` (no program interpreter). */
+export function staticElfProblems(bytes, target = 62) {
+  const { machine, machineName } = elfTarget(target);
   if (!bytes || bytes.length < 64 || bytes.readUInt32BE(0) !== 0x7f454c46) return ["not an ELF executable"];
   if (bytes[4] !== 2 || bytes[5] !== 1) return ["not a 64-bit little-endian ELF"];
   const problems = [];
   const type = bytes.readUInt16LE(16);
   if (type !== 2 && type !== 3) problems.push(`ELF type ${type} is not an executable`);
-  if (bytes.readUInt16LE(18) !== 62) problems.push(`ELF machine ${bytes.readUInt16LE(18)} is not x86-64`);
+  if (bytes.readUInt16LE(18) !== machine) problems.push(`ELF machine ${bytes.readUInt16LE(18)} is not ${machineName}`);
   const phoff = Number(bytes.readBigUInt64LE(32));
   const phentsize = bytes.readUInt16LE(54);
   const phnum = bytes.readUInt16LE(56);
@@ -416,30 +453,32 @@ export function staticElfProblems(bytes) {
 
 /**
  * Problems of the `conn-server` that release-tarball.mjs is about to run and package for
- * `platform`. linux-x64 must be a static x86-64 ELF (no program interpreter), so a glibc build
- * never ships; other platforms have no check here. The file is read only for linux-x64. An empty
- * list is a pass.
+ * `platform`. linux-x64 must be a static x86-64 ELF and linux-arm64 must be a static aarch64 ELF
+ * (no program interpreter), so a glibc or wrong-architecture build never ships; macOS has no check
+ * here. The file is read only for Linux platforms. An empty list is a pass.
  */
 export function releaseBinaryProblems(platform, path) {
-  if (platform !== "linux-x64") return [];
+  if (platform !== "linux-x64" && platform !== "linux-arm64") return [];
   let bytes;
   try {
     bytes = NodeFS.readFileSync(path);
   } catch (error) {
     return [`${path}: unreadable: ${error.message}`];
   }
-  return staticElfProblems(bytes).map((p) => `${path}: ${p}`);
+  return staticElfProblems(bytes, platform).map((p) => `${path}: ${p}`);
 }
 
 /**
  * Problems of a staged or downloaded Conn Server pair. `files` maps each name in the folder to its
- * bytes. It must hold exactly this commit's archive and sidecar. The sidecar must be exactly the
- * archive's line, and the archive must match `expectSha256` when one is given. Its layout must be
- * the versioned linux folder with a static x86-64 `conn-server`, `chrome.json` and an SDK host whose
- * node_modules hold only the Claude Agent SDK. An empty list is a pass.
+ * bytes. It must hold exactly this commit's archive and sidecar for `platform`. The sidecar must be
+ * exactly the archive's line, and the archive must match `expectSha256` when one is given. Its
+ * layout must be the versioned linux folder for `platform` with a matching static `conn-server`,
+ * `chrome.json` and an SDK host whose node_modules hold only the Claude Agent SDK. An empty list
+ * is a pass.
  */
-export function connServerProblems(files, { sha, version, expectSha256 }) {
-  const { archive, sidecar } = connServerNames(sha);
+export function connServerProblems(files, { sha, version, expectSha256, platform = CONN_SERVER_PLATFORM }) {
+  const spec = connServerPlatform(platform);
+  const { archive, sidecar } = connServerNames(sha, spec.platform);
   const names = [...files.keys()].sort();
   if (JSON.stringify(names) !== JSON.stringify([archive, sidecar].sort())) {
     return [`the folder must hold exactly ${archive} and ${sidecar}, not ${JSON.stringify(names)}`];
@@ -457,11 +496,11 @@ export function connServerProblems(files, { sha, version, expectSha256 }) {
   } catch (error) {
     return [...problems, `${archive}: unreadable archive: ${error.message}`];
   }
-  const policy = layout("linux", version);
+  const policy = layout(spec.layoutKind, version);
   problems.push(...archiveProblems(members, policy));
   const at = (rel) => members.find((m) => m.path === `${policy.top}/${rel}` && m.type === "file");
   const exe = at("conn-server");
-  if (exe) problems.push(...staticElfProblems(exe.data).map((p) => `${policy.top}/conn-server: ${p}`));
+  if (exe) problems.push(...staticElfProblems(exe.data, spec.machine).map((p) => `${policy.top}/conn-server: ${p}`));
   const chrome = at("chrome.json");
   if (chrome) {
     try {

@@ -6,6 +6,7 @@
 //! at a Markdown boundary or after it was idle. What is stored stays in the log.
 
 mod native_history;
+pub(crate) mod voice_call;
 
 use std::{
     sync::{Arc, Mutex, atomic::Ordering},
@@ -53,8 +54,9 @@ pub(crate) struct LiveThread {
     /// Ends the event pump. The pump holds this thread, whose session may hold the event
     /// sender, so a closed channel alone would never end it.
     closed: tokio::sync::Notify,
-    /// Waiters for the pump to store the events already sent ([`Inner::events_stored`]).
-    stored_waiters: Mutex<Vec<oneshot::Sender<()>>>,
+    /// Waiters for the pump to store the events already sent ([`Inner::events_stored`]); `None`
+    /// once the pump ended.
+    stored_waiters: Mutex<Option<Vec<oneshot::Sender<()>>>>,
     stored_wanted: tokio::sync::Notify,
     /// How the session's close ended, set before [`Self::closed`] is notified
     /// ([`Inner::close_session`]).
@@ -110,6 +112,10 @@ struct LiveState {
     background_turns: std::collections::HashSet<String>,
     /// Per-server identity and expiry for an MCP browser sign-in on this native session.
     mcp_sign_ins: std::collections::HashMap<String, (Arc<()>, u64)>,
+    /// A voice call runs on the session, or is about to ([`voice_call`]).
+    voice_call: bool,
+    /// A voice call was on the session, so what was said may still come.
+    had_voice_call: bool,
     /// `responseStreamingMode` of the run's project, read at each turn start, as upstream's
     /// `RunExecutionService` reads it per run.
     streaming_mode: crate::ResponseStreamingMode,
@@ -230,7 +236,7 @@ impl LiveThread {
         let elapsed = |since: u64| Duration::from_millis(now.saturating_sub(since));
         let state = lock(&self.state);
         let has_sign_in = state.mcp_sign_ins.values().any(|(_, until)| *until > now);
-        let active = state.active.is_some();
+        let active = state.active.is_some() || state.voice_call;
         drop(state);
         if active || has_sign_in || elapsed(*lock(&self.last_used)) < idle {
             return false;
@@ -261,6 +267,7 @@ impl LiveThread {
     pub(crate) fn is_busy(&self) -> bool {
         let state = lock(&self.state);
         state.active.is_some()
+            || state.voice_call
             || !state.background_turns.is_empty()
             || !state.mcp_sign_ins.is_empty()
             || self.session.has_pending_background_work()
@@ -272,12 +279,64 @@ impl LiveThread {
     fn take_active(&self) -> Option<ActiveRun> {
         lock(&self.state).active.take()
     }
+    /// Whether someone waits for the pump to store what the session sent ([`Inner::stored`]).
+    #[cfg(test)]
+    pub(crate) fn has_stored_waiter(&self) -> bool {
+        lock(&self.stored_waiters)
+            .as_ref()
+            .is_some_and(|waiters| !waiters.is_empty())
+    }
+}
+
+/// Whether a `LiveReplay` continuation carries durable completion evidence (visible output,
+/// command completions, or a provider notification) that warrants sending a prompt if its
+/// originating live process exits before replay. Permission-only ACP wakes carry none.
+pub(crate) fn continuation_has_evidence(message: &Value) -> bool {
+    let origin = &message["providerContinuation"];
+    if !origin["generation"].is_string() {
+        return true;
+    }
+    origin["hasEvidence"].as_bool().unwrap_or(true)
+        || origin["output"].as_str().is_some_and(|o| !o.is_empty())
+        || origin["completions"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty())
 }
 
 /// A stored user message as every provider reads it: chips expanded into a context envelope,
 /// citations expanded (`ProviderTurnStartService`, `ProviderTurnControlService.steer`), and
 /// which parts of it the user did not type.
 fn provider_text(message: &Value) -> (String, conn_provider::InjectedText) {
+    let origin = &message["providerContinuation"];
+    if origin["generation"].is_string() {
+        let notice = &message["notification"];
+        let text = message["text"].as_str().unwrap_or_default();
+        let mut evidence = format!(
+            "Background activity ({})",
+            notice["outcome"].as_str().unwrap_or("updated")
+        );
+        if let Some(summary) = notice["summary"].as_str().filter(|s| *s != text) {
+            evidence.push_str(&format!("\n{summary}"));
+        }
+        if origin["completions"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty())
+        {
+            evidence.push_str(&format!("\n{}", origin["completions"]));
+        }
+        let output = origin["output"].as_str().unwrap_or_default();
+        if !output.is_empty() {
+            evidence.push_str(&format!("\n{output}"));
+        }
+        if !output.starts_with(text)
+            && !origin["completions"]
+                .as_array()
+                .is_some_and(|reports| reports.iter().any(|r| r["output"] == text))
+        {
+            evidence.push_str(&format!("\n{text}"));
+        }
+        return (evidence, conn_provider::InjectedText::default());
+    }
     let records = message["context"]["records"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
@@ -445,6 +504,10 @@ impl Inner {
         // commits later sees the start accepted and interrupts the provider turn instead.
         let accepted = result.is_ok();
         let (tid, rid) = (thread_id.clone(), run_id.clone());
+        // Before anything else can start on the thread.
+        if matches!(&result, Err(e) if !matches!(e, StartError::ShuttingDown)) {
+            self.refuse_voice_run(&thread_id, &run_id).await;
+        }
         let abandoned = self
             .write(move |tx| {
                 let abandoned = tx.start_abandoned(&rid, true);
@@ -511,6 +574,8 @@ impl Inner {
                 run_id: run_id.into(),
             })
             .await;
+        // Its start may never have begun. A turn the run took already is interrupted instead.
+        self.refuse_voice_run(thread_id, run_id).await;
     }
 
     /// The start of a run Stop ended returned. A turn the provider accepted anyway gets
@@ -597,9 +662,12 @@ impl Inner {
     /// Waits until `live`'s pump stored the events already sent.
     async fn stored(&self, live: &LiveThread) {
         let (done, stored) = oneshot::channel();
-        lock(&live.stored_waiters).push(done);
+        // A pump that ended stores nothing more, and one that ends drops the sender.
+        match &mut *lock(&live.stored_waiters) {
+            Some(waiters) => waiters.push(done),
+            None => return,
+        }
         live.stored_wanted.notify_one();
-        // A pump that ended drops the sender.
         let _ = stored.await;
     }
 
@@ -618,14 +686,9 @@ impl Inner {
     ) {
         let (thread, run) = (thread_id.to_owned(), run_id.to_owned());
         let (thread_id, run_id) = (thread_id.to_owned(), run_id.to_owned());
-        // A usage limit writes no hold: starting checks the limited provider instead
-        // (`usageLimitHoldsQueue`), so work on another provider can still start.
-        let held_on_failure = failure.as_ref().is_some_and(|f| {
-            !matches!(
-                f.detail["class"].as_str(),
-                Some("validation_error" | "usage_limit")
-            )
-        });
+        let held_on_failure = failure
+            .as_ref()
+            .is_some_and(|f| crate::commands::failure_holds_queue(&f.detail));
         let checkpointing = self.checkpoints.is_some();
         let next = self
             .write(move |tx| {
@@ -648,16 +711,15 @@ impl Inner {
                 let mut unread_steers = Vec::new();
                 let now = tx.now().to_owned();
                 for mut item in tx.entities_where(&thread_id, "turnItems", "runId", &run_id)? {
-                    if item["type"] == "user_message"
-                        && item["status"] == "pending"
-                        && matches!(
-                            item["inputIntent"].as_str(),
-                            Some("steer" | "promoted_queued_to_steer")
-                        )
+                    // Claude cancels unread steers before it reports a failed turn.
+                    if is_steer_item(&item)
+                        && (item["status"] == "pending"
+                            || (status == "failed" && item["status"] == "cancelled"))
                     {
-                        if status == "completed" {
+                        if matches!(status, "completed" | "failed") {
                             if let Some(message_id) = item["messageId"].as_str() {
-                                unread_steers.push(message_id.to_owned());
+                                let ordinal = item["ordinal"].as_u64().unwrap_or(u64::MAX);
+                                unread_steers.push((ordinal, message_id.to_owned()));
                             }
                         } else if matches!(status, "interrupted" | "cancelled") {
                             item["status"] = json!("cancelled");
@@ -672,6 +734,24 @@ impl Inner {
                         }
                     }
                 }
+                unread_steers.sort_unstable();
+                // Queue unread wakes while the failing run still owns the turn. They then
+                // participate in the same provider hold and queue selection as other work.
+                let mut effects = vec![];
+                if status == "failed"
+                    && !unread_steers.is_empty()
+                    && tx
+                        .entity(&thread_id, "runs", &run_id)?
+                        .is_some_and(|run| crate::commands::is_active(&run))
+                {
+                    effects.extend(requeue_unread_steers(
+                        tx,
+                        &thread_id,
+                        &run_id,
+                        &unread_steers,
+                        status,
+                    )?);
+                }
                 let ended = finish_run_as(
                     tx,
                     &thread_id,
@@ -683,9 +763,6 @@ impl Inner {
                     crate::commands::IdleWrite::TurnEnd,
                     end,
                 )?;
-                if !ended {
-                    unread_steers.clear();
-                }
                 if ended
                     && status == "completed"
                     && let Some(reason) = &stop_reason
@@ -706,36 +783,37 @@ impl Inner {
                 // `checkpoint.capture` waits in the thread's lane, as upstream's effect: a rollback
                 // admitted meanwhile runs after it and sees the run completed. The capture ends
                 // the run's end.
-                let effects = if captured {
-                    let mut effects = vec![crate::commands::Effect::CaptureCheckpoint {
+                if captured {
+                    effects.push(crate::commands::Effect::CaptureCheckpoint {
                         thread_id: thread_id.clone(),
                         run_id: run_id.clone(),
-                    }];
+                    });
                     // A stopped run is over now, so the next message can start its run before
                     // the capture ends: a settled thread's sessions close ahead of that start.
                     effects.extend(crate::families::close_settled(tx, &thread_id)?);
-                    effects
                 } else {
-                    let mut effects = crate::families::on_run_end(tx, &thread_id, &run_id)?;
+                    effects.extend(crate::families::on_run_end(tx, &thread_id, &run_id)?);
                     if status == "completed" {
                         crate::commands::release_unattended_holds(tx, &thread_id, &run_id)?;
                     }
                     effects.extend(start_next_queued(tx, &thread_id, None)?);
-                    effects
-                };
+                }
+                if ended && status == "completed" {
+                    effects.extend(requeue_unread_steers(
+                        tx,
+                        &thread_id,
+                        &run_id,
+                        &unread_steers,
+                        status,
+                    )?);
+                }
                 tx.enqueue(None, &effects)?;
-                Ok((captured, unread_steers))
+                Ok(captured)
             })
             .await;
         match next {
-            Ok((captured, unread_steers)) => {
-                for message_id in unread_steers {
-                    self.steer_declined(&thread, run.clone(), message_id).await;
-                }
-                if captured {
-                    return;
-                }
-            }
+            Ok(true) => return,
+            Ok(false) => {}
             Err(e) => eprintln!("conn-engine: could not end run: {e}"),
         }
         if let Some(observer) = &self.observer {
@@ -1137,7 +1215,7 @@ impl Inner {
                 state: Mutex::new(LiveState::default()),
                 last_used: Mutex::new(self.clock.now_millis()),
                 closed: tokio::sync::Notify::new(),
-                stored_waiters: Mutex::new(Vec::new()),
+                stored_waiters: Mutex::new(Some(Vec::new())),
                 stored_wanted: tokio::sync::Notify::new(),
                 release: Mutex::new(None),
                 held_since: Mutex::new(None),
@@ -1403,6 +1481,39 @@ impl Inner {
         if context.run["status"] != "starting" {
             return Err(StartError::Abandoned);
         }
+        let origin = &context.message["providerContinuation"];
+        if origin.is_object()
+            && (context.recover_history
+                || context.run["providerInstanceId"] != origin["providerInstanceId"]
+                || context
+                    .provider_thread
+                    .as_ref()
+                    .is_none_or(|pt| pt["id"] != origin["providerThreadId"]))
+        {
+            self.end_run(thread_id, run_id, "cancelled", None, None, RunEnd::Settled)
+                .await;
+            return Err(StartError::Abandoned);
+        }
+        let voice = crate::commands::is_voice_request(&context.message);
+        if voice {
+            // The turn works in the call's session already, on the native thread loaded there.
+            // Another session, another load or text would end it or miss it. What waits for the
+            // thread's next text stays for that.
+            let here = self
+                .live_thread(thread_id)
+                .is_some_and(|live| context.run["providerInstanceId"] == live.instance.as_str());
+            if !here {
+                return Err(StartError::Failed(
+                    "The session of the spoken request ended before its run started.".into(),
+                ));
+            }
+            context.recover_history = false;
+            context.leaves_side_conversation = false;
+            context.fork = None;
+            context.side_note = None;
+            context.ready.clear();
+        }
+        self.session_loaded(thread_id).await;
         // Upstream starts a turn under the checkout's lease, which worktree cleanup removes it under:
         // a start waits out a removal, and cleanup's last read sees a started run.
         let lease = match (&self.checkpoints, &context.cwd) {
@@ -1548,7 +1659,7 @@ impl Inner {
         // A fresh run releases the session too: each holds one native conversation
         // (`sessionsReleasedByFreshContext`). One still running background work stays open
         // beside the new session, as closing it would end that work.
-        if let Some(live) = self.live_thread(thread_id) {
+        if let Some(live) = self.live_thread(thread_id).filter(|_| !voice) {
             let changed_policy = live
                 .grok_launch_mode
                 .as_ref()
@@ -1584,6 +1695,24 @@ impl Inner {
                 // still works in the old one, so it ends and a new session opens at the path.
                 // A session with no identity recorded at open is treated the same way.
                 self.close_session(thread_id).await;
+            }
+        }
+        let origin = &context.message["providerContinuation"];
+        let replay_only = context.run["replayOnly"] == true;
+        let matching_live = self.live_thread(thread_id).is_some_and(|live| {
+            origin["generation"].is_string()
+                && origin["providerInstanceId"] == live.instance
+                && origin["providerSessionId"] == live.provider_session_id
+        });
+        if origin["generation"].is_string() && !matching_live {
+            if !continuation_has_evidence(&context.message) {
+                self.end_run(thread_id, run_id, "cancelled", None, None, RunEnd::Settled)
+                    .await;
+                return Err(StartError::Abandoned);
+            }
+            if replay_only {
+                self.hold_replay_only(thread_id, run_id).await?;
+                return Err(StartError::Abandoned);
             }
         }
         let mut live = match self.live_thread(thread_id) {
@@ -1629,6 +1758,7 @@ impl Inner {
         // start; its session manager skips the load when the session already loaded that
         // native thread with this selection and policy. A rollback's own resume does not
         // count, so a send after a rollback on a new process resumes again.
+        let mut reopened = false;
         let provider_thread = match stored {
             Some(stored) if stored.native_thread_ref.is_some() => {
                 let key = thread_load_key(
@@ -1649,7 +1779,7 @@ impl Inner {
                         })
                         .await;
                 }
-                if lock(&live.loaded_key).as_deref() == Some(key.as_str()) {
+                if voice || lock(&live.loaded_key).as_deref() == Some(key.as_str()) {
                     stored
                 } else {
                     let resume_input = ResumeThreadInput {
@@ -1662,8 +1792,32 @@ impl Inner {
                         live.session
                             .resume_restart_thread(resume_input, run_id.into())
                             .await
+                    } else if replay_only {
+                        match live.session.resume_thread(resume_input).await {
+                            Ok(resumed) => Ok(resumed),
+                            Err(_) => {
+                                self.hold_replay_only(thread_id, run_id).await?;
+                                return Err(StartError::Abandoned);
+                            }
+                        }
                     } else {
-                        live.session.resume_thread(resume_input).await
+                        // This RPC loads the conversation only. No turn has been submitted.
+                        match live.session.resume_thread(resume_input.clone()).await {
+                            Err(conn_provider::ProviderError::SessionStopped) => {
+                                live = self
+                                    .reopen_before_prompt(
+                                        thread_id,
+                                        run_id,
+                                        &live,
+                                        &model_selection,
+                                        &runtime_policy,
+                                    )
+                                    .await?;
+                                reopened = true;
+                                live.session.resume_thread(resume_input).await
+                            }
+                            result => result,
+                        }
                     };
                     match resumed {
                         Ok(resumed) => {
@@ -1678,6 +1832,7 @@ impl Inner {
                         Err(err)
                             if !context.recover_history
                                 && !self.shutting_down()
+                                && !context.message["providerContinuation"].is_object()
                                 && native_history::native_session_load_failed(&err) =>
                         {
                             let old_json = to_json(&stored);
@@ -2244,8 +2399,8 @@ impl Inner {
             .db(move |store| store.tx().map(|mut tx| tx.start_abandoned(&rid, false)))
             .await
             .unwrap_or(false);
-        // A run the provider asked for (`continuation.requested`) is an agent message with
-        // `creationSource: provider`; the provider shows the output it holds for it.
+        // Check the queue's owner first. The adapter checks and consumes the exact buffer
+        // generation under its own lock, even if its process restarted inside this session.
         let mut active_delivery = delivery;
         let mut active_running_json = running_json;
         let started = if abandoned {
@@ -2253,11 +2408,82 @@ impl Inner {
         } else if self.shutting_down() {
             Err(StartError::ShuttingDown)
         } else {
-            match live.session.start_turn(input.clone()).await {
+            let mut input = input;
+            let origin = &context.message["providerContinuation"];
+            if origin.is_object()
+                && (origin["providerInstanceId"] != live.instance
+                    || origin["providerThreadId"] != input.provider_thread.id.as_str())
+            {
+                live.take_active();
+                self.end_run(thread_id, run_id, "cancelled", None, None, RunEnd::Settled)
+                    .await;
+                return Err(StartError::Abandoned);
+            }
+            let replay = origin["generation"].as_str().filter(|_| {
+                input.message.is_provider_continuation()
+                    && origin["providerSessionId"] == live.provider_session_id
+            });
+            let replayed = match replay {
+                Some(generation) => {
+                    live.session
+                        .replay_continuation(input.clone(), generation.to_owned())
+                        .await
+                }
+                None => Ok(false),
+            };
+            let result = match replayed {
+                Ok(false) if replay_only => {
+                    live.take_active();
+                    self.hold_replay_only(thread_id, run_id).await?;
+                    return Err(StartError::Abandoned);
+                }
+                Ok(false) => {
+                    if origin["generation"].is_string() {
+                        // The process may have produced more output while this start waited.
+                        self.stored(&live).await;
+                        let tid = thread_id.to_owned();
+                        let mid = input.message.message_id.as_str().to_owned();
+                        let latest = self
+                            .db(move |store| store.tx()?.entity(&tid, "messages", &mid))
+                            .await?
+                            .ok_or(StartError::Abandoned)?;
+                        if !continuation_has_evidence(&latest) {
+                            live.take_active();
+                            self.end_run(
+                                thread_id,
+                                run_id,
+                                "cancelled",
+                                None,
+                                None,
+                                RunEnd::Settled,
+                            )
+                            .await;
+                            return Err(StartError::Abandoned);
+                        }
+                        let (text, _) = provider_text(&latest);
+                        input.message.text = crate::handoff::with_inline_context(&intro, &text);
+                        self.check_unsent_start(thread_id, run_id, None).await?;
+                        input.message.creation_source =
+                            conn_contract::OrchestrationV2CreationSource::Server;
+                    }
+                    live.session.start_turn(input.clone()).await
+                }
+                other => other.map(|_| ()),
+            };
+            match result {
                 Ok(()) => Ok(()),
+                Err(conn_provider::ProviderError::TurnNotSent)
+                    if !reopened
+                        && !voice
+                        && input.restart_continuation_of_run_id.is_none()
+                        && input.provider_thread.native_thread_ref.is_some() =>
+                {
+                    self.resume_unsent_turn(&live, input).await
+                }
                 Err(err)
                     if !context.recover_history
                         && !self.shutting_down()
+                        && !origin.is_object()
                         && native_history::native_session_load_failed(&err) =>
                 {
                     // Restore pending handoff markers for the lost native session before recovering.
@@ -2321,6 +2547,176 @@ impl Inner {
             }
         }
         started
+    }
+
+    async fn hold_replay_only(&self, thread_id: &str, run_id: &str) -> Result<(), StartError> {
+        let (tid, rid) = (thread_id.to_owned(), run_id.to_owned());
+        self.write(move |tx| {
+            if let Some(run) = tx.active_run(&tid)?.filter(|r| r["id"] == rid) {
+                crate::commands::settle_provider_thread(
+                    tx,
+                    &tid,
+                    &run,
+                    "idle",
+                    crate::commands::IdleWrite::WhileActive,
+                )?;
+                crate::restart::hold(tx, &tid, &run)?;
+                tx.cancel_replay_start(&rid)?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Replace the session, never the native conversation. Check Stop both before
+    /// reopening and at the final send boundary, since loading the provider can block.
+    async fn reopen_before_prompt(
+        self: &Arc<Self>,
+        thread_id: &str,
+        run_id: &str,
+        previous: &Arc<LiveThread>,
+        selection: &conn_contract::ModelSelection,
+        policy: &RuntimePolicy,
+    ) -> Result<Arc<LiveThread>, StartError> {
+        self.check_unsent_start(thread_id, run_id, None).await?;
+        if self
+            .live_thread(thread_id)
+            .is_some_and(|live| Arc::ptr_eq(&live, previous))
+        {
+            self.close_session(thread_id).await;
+        }
+        self.check_unsent_start(thread_id, run_id, None).await?;
+        let live = self
+            .open_live(
+                thread_id,
+                &previous.instance,
+                &format!("provider-session:{thread_id}:{run_id}:reopen"),
+                selection,
+                policy,
+            )
+            .await?;
+        match live {
+            Some(live)
+                if live.folder_identity == previous.folder_identity && live.cwd == previous.cwd =>
+            {
+                Ok(live)
+            }
+            Some(_) => Err(StartError::Failed(
+                "The provider session's folder changed before delivery.".into(),
+            )),
+            None if self.shutting_down() => Err(StartError::ShuttingDown),
+            None => Err(StartError::Abandoned),
+        }
+    }
+
+    async fn check_unsent_start(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+        rebind: Option<(String, String)>,
+    ) -> Result<(), StartError> {
+        let (tid, rid) = (thread_id.to_owned(), run_id.to_owned());
+        let current = self
+            .write(move |tx| {
+                if tx.start_abandoned(&rid, false) || tx.start_accepted(&rid) {
+                    return Ok(false);
+                }
+                let Some(run) = tx.active_run(&tid)?.filter(|run| run["id"] == rid) else {
+                    return Ok(false);
+                };
+                if let Some((provider_thread, session)) = rebind {
+                    // Preserve roster and goal changes made while the old session closed.
+                    let mut row = tx
+                        .entity(&tid, "providerThreads", &provider_thread)?
+                        .ok_or("Missing provider thread during resume")?;
+                    row["providerSessionId"] = json!(session);
+                    row["updatedAt"] = json!(tx.now());
+                    tx.append(Draft::new(&tid, "provider-thread.updated", row).instance_of(&run))?;
+                }
+                Ok(true)
+            })
+            .await?;
+        if self.shutting_down() {
+            Err(StartError::ShuttingDown)
+        } else if current {
+            Ok(())
+        } else {
+            Err(StartError::Abandoned)
+        }
+    }
+
+    /// The adapter proved the writer never took the request. Move the existing attempt
+    /// off the dead session before its release pump can detach the run. A lost reply
+    /// (SessionStopped) is never sufficient evidence to enter this path.
+    async fn resume_unsent_turn(
+        self: &Arc<Self>,
+        previous: &Arc<LiveThread>,
+        mut input: TurnInput,
+    ) -> Result<(), StartError> {
+        let tid = input.thread_id.as_str();
+        let rid = input.run_id.as_str();
+        let (active, streaming_mode) = {
+            let mut state = lock(&previous.state);
+            if state.active.as_ref().is_none_or(|a| a.run_id != rid) {
+                return Err(StartError::Abandoned);
+            }
+            (state.active.take(), state.streaming_mode)
+        };
+        let live = self
+            .reopen_before_prompt(
+                tid,
+                rid,
+                previous,
+                &input.model_selection,
+                &input.runtime_policy,
+            )
+            .await?;
+        let mut resumed = live
+            .session
+            .resume_thread(ResumeThreadInput {
+                provider_thread: input.provider_thread.clone(),
+                thread_id: Some(input.thread_id.clone()),
+                model_selection: Some(input.model_selection.clone()),
+                runtime_policy: Some(input.runtime_policy.clone()),
+            })
+            .await
+            .map_err(|e| self.provider_start_error(e))?;
+        if resumed.id != input.provider_thread.id
+            || resumed.native_thread_ref != input.provider_thread.native_thread_ref
+        {
+            return Err(StartError::Failed(
+                "The provider resumed a different conversation.".into(),
+            ));
+        }
+        resumed.status = input.provider_thread.status;
+        resumed.provider_session_id = Some(live.provider_session_id.clone());
+        *lock(&live.loaded_key) = Some(thread_load_key(
+            live.session.as_ref(),
+            &resumed,
+            &input.model_selection,
+            &input.runtime_policy,
+        ));
+        {
+            let mut state = lock(&live.state);
+            state.provider_thread = Some(resumed.clone());
+            state.streaming_mode = streaming_mode;
+            state.active = active;
+        }
+        input.provider_thread = resumed;
+        self.check_unsent_start(
+            tid,
+            rid,
+            Some((
+                input.provider_thread.id.as_str().to_owned(),
+                live.provider_session_id.clone(),
+            )),
+        )
+        .await?;
+        live.session
+            .start_turn(input)
+            .await
+            .map_err(|e| self.provider_start_error(e))
     }
 
     async fn has_pending_background_work(
@@ -2775,7 +3171,8 @@ impl Inner {
         // Held turn items whose position is taken (upstream's `reservedHeldTurnItemIds`), with ordinal.
         let mut reserved: Vec<(String, String, Option<i64>)> = Vec::new();
         // Events read ahead of the one being stored, to find continuation requests among them.
-        let mut ahead: std::collections::VecDeque<ProviderEvent> =
+        // `None`: dealt with ahead of its turn. It still counts as taken in its place.
+        let mut ahead: std::collections::VecDeque<Option<ProviderEvent>> =
             std::collections::VecDeque::new();
         // Events taken so far, and who waits for the count to reach a mark.
         let mut taken: u64 = 0;
@@ -2795,10 +3192,10 @@ impl Inner {
             let drain = ahead.is_empty() || marks.iter().any(|(mark, _)| *mark <= taken);
             let output_next = matches!(
                 ahead.front(),
-                Some(
+                Some(Some(
                     ProviderEvent::CommandOutputDelta { .. }
                         | ProviderEvent::BackgroundTaskProgress
-                )
+                ))
             );
             // An output batch needs the membership and roster published just before it.
             if !pending_drafts.is_empty() && (drain || output_next) {
@@ -2824,7 +3221,11 @@ impl Inner {
                 let _ = waiter.send(());
             }
             let next = match (ahead.pop_front(), wake, closing) {
-                (Some(event), _, _) => Next::Event(Some(event)),
+                (Some(Some(event)), _, _) => Next::Event(Some(event)),
+                (Some(None), _, _) => {
+                    taken += 1;
+                    continue;
+                }
                 (None, _, Some(closed)) => match events.try_recv() {
                     Ok(event) => Next::Event(Some(redactor.event(event))),
                     Err(_) if closed == conn_provider::Closed::RuntimeShared => Next::Drained,
@@ -2868,7 +3269,8 @@ impl Inner {
                     continue;
                 }
                 Next::Stored(waiting) => {
-                    let new = std::mem::take(&mut *lock(&live.stored_waiters));
+                    let new = lock(&live.stored_waiters).as_mut().map(std::mem::take);
+                    let new = new.unwrap_or_default();
                     marks.extend(new.into_iter().map(|w| (taken + waiting, w)));
                     continue;
                 }
@@ -2894,6 +3296,18 @@ impl Inner {
             }
             let event = self.capture_app_event(&live, event).await;
             taken += 1;
+            // Belongs to no run, so it is stored during a shutdown too: the next start could not
+            // recover it.
+            let event = match event {
+                ProviderEvent::Speech { message, turn_item } => {
+                    self.commit(std::mem::take(&mut pending_drafts)).await;
+                    live.touch(self.clock.now_millis());
+                    self.store_speech(&thread_id, &live.instance, &message, &turn_item)
+                        .await;
+                    continue;
+                }
+                event => event,
+            };
             // Upstream's adapters offer a continuation to `ProviderContinuationRequests`, a queue apart
             // from their event stream, and `ProviderContinuationService` dispatches it at once:
             // ahead of the events the adapter sent before it that are not stored yet. Those
@@ -2901,35 +3315,70 @@ impl Inner {
             while ahead.len() < LOOKAHEAD
                 && let Ok(next) = events.try_recv()
             {
-                ahead.push_back(redactor.event(next));
+                ahead.push_back(Some(redactor.event(next)));
+            }
+            if let ProviderEvent::ContinuationUpdated {
+                generation,
+                output,
+                completions,
+            } = event
+            {
+                // A burst of streamed text only needs its newest cumulative snapshot.
+                if !completions.is_empty()
+                    || !matches!(ahead.front(),
+                    Some(Some(ProviderEvent::ContinuationUpdated { generation: next, .. })) if next == &generation)
+                {
+                    self.refresh_continuation(&thread_id, &live, generation, output, completions)
+                        .await;
+                }
+                continue;
             }
             if !self.shutting_down() {
-                let mut kept = std::collections::VecDeque::with_capacity(ahead.len());
-                for next in ahead.drain(..) {
-                    match next {
-                        ProviderEvent::ContinuationRequested(request) => {
-                            if !pending_drafts.is_empty() {
-                                self.commit(std::mem::take(&mut pending_drafts)).await;
-                            }
-                            self.request_continuation(
-                                &thread_id,
-                                request.detail,
-                                request.notification,
-                                request.delivery,
-                            )
-                            .await;
+                let mut ends = matches!(event, ProviderEvent::TurnTerminal(_));
+                for at in 0..ahead.len() {
+                    let request = match ahead.get_mut(at) {
+                        Some(Some(ProviderEvent::TurnTerminal(_))) => {
+                            ends = true;
+                            continue;
                         }
-                        other => kept.push_back(other),
+                        // A voice turn's run keeps its place behind what was said, unless a turn
+                        // ends before it: then a queued message would start between the two.
+                        Some(Some(ProviderEvent::ContinuationRequested(request)))
+                            if request.voice_turn.is_some() && !ends =>
+                        {
+                            continue;
+                        }
+                        Some(slot @ Some(ProviderEvent::ContinuationRequested(_))) => slot.take(),
+                        _ => continue,
+                    };
+                    let Some(ProviderEvent::ContinuationRequested(request)) = request else {
+                        continue;
+                    };
+                    if !pending_drafts.is_empty() {
+                        self.commit(std::mem::take(&mut pending_drafts)).await;
                     }
+                    let said = ahead.iter_mut().take(at).filter_map(|slot| match slot {
+                        Some(ProviderEvent::Speech { .. }) if request.voice_turn.is_some() => {
+                            slot.take()
+                        }
+                        _ => None,
+                    });
+                    for speech in said.collect::<Vec<_>>() {
+                        if let ProviderEvent::Speech { message, turn_item } = speech {
+                            self.store_speech(&thread_id, &live.instance, &message, &turn_item)
+                                .await;
+                        }
+                    }
+                    self.request_continuation(&thread_id, &live, request).await;
                 }
-                ahead = kept;
             }
-            // Once shutdown began, nothing a closing session reports is stored: upstream writes
-            // nothing after its runtime is interrupted, and the next start recovers the live
-            // run (`restart.rs`). Stored, the close's turn end would end the run here.
+            // Once shutdown began, nothing else a closing session reports is stored: upstream
+            // writes nothing after its runtime is interrupted, and the next start recovers the
+            // live run (`restart.rs`). Stored, the close's turn end would end the run here.
             if self.shutting_down() {
-                if !pending_drafts.is_empty() {
-                    self.commit(std::mem::take(&mut pending_drafts)).await;
+                self.commit(std::mem::take(&mut pending_drafts)).await;
+                if lock(&live.state).had_voice_call {
+                    continue;
                 }
                 break;
             }
@@ -3287,12 +3736,17 @@ impl Inner {
                     }
                     self.steer_declined(&thread_id, run_id, message_id).await;
                 }
-                Translated::Continuation(detail, notification, delivery) => {
+                Translated::Continuation(request) => {
                     if !pending_drafts.is_empty() {
                         self.commit(std::mem::take(&mut pending_drafts)).await;
                     }
-                    self.request_continuation(&thread_id, detail, notification, delivery)
-                        .await;
+                    self.request_continuation(&thread_id, &live, *request).await;
+                }
+                Translated::VoiceTurnTaken(turn) => {
+                    if !pending_drafts.is_empty() {
+                        self.commit(std::mem::take(&mut pending_drafts)).await;
+                    }
+                    self.drop_voice_run(&thread_id, turn).await;
                 }
                 Translated::Terminal {
                     status,
@@ -3310,6 +3764,14 @@ impl Inner {
                     reserved.retain(|(tid, _, _)| *tid != thread_id);
                     if let Some(run_id) = run_id {
                         live.take_active();
+                        #[cfg(test)]
+                        {
+                            let pause = lock(&self.worker_hooks).terminal_pause.take();
+                            if let Some((paused, release)) = pause {
+                                let _ = paused.send(());
+                                let _ = release.await;
+                            }
+                        }
                         let failure = oom_failure(&thread_id, status, failure).await;
                         let failure = failure.map(|detail| RunFailure { detail, retry });
                         self.end_run(&thread_id, &run_id, status, failure, reason, end)
@@ -3335,6 +3797,8 @@ impl Inner {
                 }
             }
         }
+        drop(marks);
+        lock(&live.stored_waiters).take();
         // A session that ended on its own (its process exited), still the thread's current
         // one or one a fresh run moved aside: its native subagents died with it. A closed or
         // replaced session is handled by `release`, which knows whether the process ended.
@@ -3514,7 +3978,7 @@ impl Inner {
                 let Some(mut item) = tx.entity(&tid, "turnItems", &item_id)? else {
                     return Ok(());
                 };
-                if item["type"] != "user_message"
+                if !is_steer_item(&item)
                     || !(item["status"] == "pending" || item["status"] == "completed")
                     || (item["status"] == status && !(at_prompt_start && status == "completed"))
                 {
@@ -3548,18 +4012,26 @@ impl Inner {
     /// `Ok`. The message is queued after the run it targeted, as [`Self::steer`] does when
     /// `steer_turn` fails, so it is delivered on the next turn instead of being lost.
     async fn steer_declined(self: &Arc<Self>, thread_id: &str, run_id: String, message_id: String) {
-        let (tid, mid) = (thread_id.to_owned(), message_id.clone());
-        let message = self
+        let (tid, rid, mid) = (thread_id.to_owned(), run_id.clone(), message_id.clone());
+        let state = self
             .db(move |store| {
-                store
+                let message = store
                     .read_steer_state(&tid, &mid, "")
                     .map(|(message, _)| message)
-                    .map_err(|(e, _)| e)
+                    .map_err(|(e, _)| e)?;
+                let item_id = format!("turn-item:{mid}");
+                let still_on_run = store
+                    .reader()
+                    .entity(&tid, "turnItems", &item_id)?
+                    .is_none_or(|item| item["runId"].as_str() == Some(rid.as_str()));
+                let attempt =
+                    crate::store::Store::latest_steer_attempt(store.raw(), &tid, &rid, &mid)?;
+                Ok::<_, String>((message, still_on_run, attempt))
             })
             .await;
-        let message = match message {
-            Ok(Some(message)) => message,
-            Ok(None) => {
+        let (message, still_on_run, (attempt_id, model_selection)) = match state {
+            Ok((Some(message), still_on_run, attempt)) => (message, still_on_run, attempt),
+            Ok((None, _, _)) => {
                 eprintln!(
                     "conn-engine: declined steer message does not exist (thread_id={thread_id}, run_id={run_id}, message_id={message_id})"
                 );
@@ -3572,20 +4044,77 @@ impl Inner {
                 return;
             }
         };
+        if !still_on_run {
+            return;
+        }
         let fallback_command_id =
-            format!("command:steer-declined:{}", crate::time::unique_suffix());
+            steer_fallback_command_id(&run_id, &message_id, attempt_id.as_deref());
         let command = steer_follow_up_command(
             thread_id,
             &run_id,
             &message_id,
             &fallback_command_id,
             &message,
-            None,
+            model_selection,
         );
         if let Err(e) = self.dispatch_value(command).await {
             eprintln!(
                 "conn-engine: could not queue declined steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}): {e}"
             );
+        }
+    }
+
+    /// Only the original session can update its offer. An edit detaches it.
+    async fn refresh_continuation(
+        &self,
+        thread_id: &str,
+        live: &LiveThread,
+        generation: String,
+        output: String,
+        completions: Vec<conn_provider::BackgroundCompletion>,
+    ) {
+        let tid = thread_id.to_owned();
+        let session = live.provider_session_id.clone();
+        let id = format!("message:provider-continuation:{generation}");
+        let result = self
+            .write(move |tx| {
+                let Some(mut message) = tx.entity(&tid, "messages", &id)? else {
+                    return Ok(());
+                };
+                let origin = &mut message["providerContinuation"];
+                if origin["generation"] != generation || origin["providerSessionId"] != session {
+                    return Ok(());
+                }
+                if !output.is_empty() || !completions.is_empty() {
+                    origin["hasEvidence"] = json!(true);
+                }
+                if !output.is_empty() {
+                    origin["output"] = json!(output);
+                }
+                if let Some(reports) = origin["completions"].as_array_mut() {
+                    for report in completions {
+                        reports.retain(|r| r["taskId"] != report.task_id);
+                        if reports.len() >= 256 {
+                            reports.remove(0);
+                        }
+                        reports.push(json!(report));
+                    }
+                }
+                let rid = message["runId"].as_str().unwrap_or_default().to_owned();
+                if tx.entity(&tid, "runs", &rid)?.is_some_and(|run| {
+                    matches!(
+                        run["status"].as_str(),
+                        Some("queued" | "starting" | "running")
+                    )
+                }) {
+                    message["updatedAt"] = json!(tx.now());
+                    tx.append(Draft::new(&tid, "message.updated", message).run(Some(&rid)))?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(e) = result {
+            eprintln!("conn-engine: could not refresh a queued wake: {e}");
         }
     }
 
@@ -3595,33 +4124,74 @@ impl Inner {
     async fn request_continuation(
         self: &Arc<Self>,
         thread_id: &str,
-        detail: Option<String>,
-        notification: Option<Value>,
-        delivery: Option<String>,
+        live: &LiveThread,
+        request: conn_provider::ContinuationRequest,
     ) {
+        if let Some(turn) = request.voice_turn {
+            return self.request_voice_turn(thread_id, live, turn).await;
+        }
+        let conn_provider::ContinuationRequest {
+            provider_thread_id,
+            detail,
+            notification,
+            delivery,
+            ..
+        } = request;
         let id = thread_id.to_owned();
         match self.read(move |store| store.thread(&id)).await {
             Ok(Some(thread)) if crate::is_settled(&thread) => return,
             // The dispatch below decides, and reports what is wrong.
             _ => {}
         }
-        // Only buffered wakes come from the provider; a wake whose text is the whole message
-        // (`delivery: "message_text"`, Codex) is the server's.
-        let creation_source = if delivery.as_deref() == Some("message_text") {
-            "server"
-        } else {
-            "provider"
+        // Save the notice, the provider's visible output and the command results together.
+        // Never reconstruct a wake by reading another process's current buffer.
+        let mut text = detail.unwrap_or_default();
+        let mut origin = json!({
+            "providerInstanceId": live.instance,
+            "providerThreadId": provider_thread_id,
+            "providerSessionId": live.provider_session_id,
+        });
+        let has_delivery = delivery.is_some();
+        let creation_source = match delivery {
+            Some(conn_provider::ContinuationDelivery::MessageText) => "server",
+            Some(conn_provider::ContinuationDelivery::LiveReplay {
+                generation,
+                output,
+                completions,
+            }) => {
+                let has_evidence = !text.is_empty()
+                    || output.as_deref().is_some_and(|o| !o.is_empty())
+                    || !completions.is_empty()
+                    || notification.is_some();
+                origin["generation"] = json!(generation);
+                origin["hasEvidence"] = json!(has_evidence);
+                if let Some(output) = output {
+                    origin["output"] = json!(output);
+                }
+                origin["completions"] = json!(completions);
+                if text.is_empty() {
+                    text = notification
+                        .as_ref()
+                        .and_then(|n| n["summary"].as_str())
+                        .unwrap_or("Background activity updated.")
+                        .to_owned();
+                }
+                "provider"
+            }
+            None => "provider",
         };
-        let message_id = format!(
-            "message:provider-continuation:{}",
-            crate::time::unique_suffix()
-        );
+        let suffix = origin["generation"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(crate::time::unique_suffix);
+        let message_id = format!("message:provider-continuation:{suffix}");
         let command = json!({
             "type": "message.dispatch",
             "commandId": format!("provider-continuation:{message_id}"),
             "threadId": thread_id,
             "messageId": message_id,
-            "text": detail.unwrap_or_else(|| "Background task completed.".to_owned()),
+            "text": if text.is_empty() { "Background task completed." } else { &text },
+            "providerContinuation": has_delivery.then_some(origin),
             // The provider's notice, else `ProviderContinuationService`'s default.
             "notification": notification.unwrap_or_else(|| json!({
                 "source": {"kind": "background_task"},
@@ -3817,6 +4387,11 @@ impl Inner {
                 }
                 Err(_) => {}
             }
+        }
+        // The provider may have ended the turn already: the pump takes the active turn before it
+        // stores that end. What the provider reported decides, so it is stored first.
+        if let Some(live) = &live {
+            self.stored(live).await;
         }
         // No provider turn to stop: end the run here, and drop a session that may still run it.
         if let Some(live) = live
@@ -4159,7 +4734,7 @@ impl Inner {
             };
         }
 
-        let Some(message) = message else {
+        let Some(mut message) = message else {
             let detail = format!(
                 "steer message does not exist (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command})"
             );
@@ -4210,6 +4785,46 @@ impl Inner {
         });
         let delivered = match (live, target) {
             (Some(live), Some((provider_thread, provider_turn_id))) => {
+                // A newer delivery can arrive after this worker claimed its row.
+                // Recheck after resolving app context and the live provider turn.
+                if message["activeWake"] == true || message["creationSource"] == "server" {
+                    let mut failures = 0;
+                    loop {
+                        let (tid, rid, mid) =
+                            (thread_id.clone(), run_id.clone(), message_id.clone());
+                        let original = message.clone();
+                        let check = self
+                            .db_store(move |store| {
+                                let mut tx = store.tx()?;
+                                let current =
+                                    if crate::orbit_tasks::skip_stale_steer(&tx, &tid, &rid, &mid)?
+                                    {
+                                        None
+                                    } else {
+                                        crate::pull_requests::for_delivery(&mut tx, &tid, original)?
+                                    };
+                                tx.commit(None)?;
+                                Ok(current)
+                            })
+                            .await;
+                        match check {
+                            Ok(None) => return Ok(()),
+                            Ok(Some(current)) => {
+                                message = current;
+                                break;
+                            }
+                            Err(crate::engine::DispatchError::StoreBusy(error)) => {
+                                failures += 1;
+                                if !self.wait_steer_retry(failures).await {
+                                    return Err(format!(
+                                        "steer aborted during shutdown or ownership loss while checking wake: {error}"
+                                    ));
+                                }
+                            }
+                            Err(error) => return Err(error.to_string()),
+                        }
+                    }
+                }
                 let (text, injected) = provider_text(&message);
                 let input = SteerInput {
                     thread_id: thread_id.as_str().into(),
@@ -4635,7 +5250,7 @@ impl Inner {
 
     /// Closes every provider session, side by side, ending its process and what the process
     /// started. The server calls this before it exits. No session opens after it began.
-    pub(crate) async fn close_all_sessions(&self) {
+    pub(crate) async fn close_all_sessions(self: &Arc<Self>) {
         self.shutting_down.store(true, Ordering::SeqCst);
         let mut closing: Vec<(String, Arc<LiveThread>)> = lock(&self.live).drain().collect();
         closing.append(&mut lock(&self.detached));
@@ -4645,9 +5260,15 @@ impl Inner {
             self.command_output.finish_thread(&thread_id);
             self.live_preview.retire_thread(&thread_id);
             self.revoke_tools(live.tools.as_ref().map(|t| t.key.as_str()));
+            let inner = Arc::clone(self);
             closes.push(tokio::spawn(async move {
                 live.session.close().await;
                 live.closed.notify_one();
+                // What was said in a call is stored before the store closes.
+                if lock(&live.state).had_voice_call {
+                    let stored = inner.stored(&live);
+                    let _ = tokio::time::timeout(inner.launch_grace, stored).await;
+                }
             }));
         }
         for close in closes {
@@ -4916,6 +5537,112 @@ fn session_ended() -> Value {
     )
 }
 
+/// Rebind unread steers in the run-end transaction. A late provider rejection and
+/// this recovery share one receipt per attempt.
+fn requeue_unread_steers(
+    tx: &mut crate::store::Tx<'_>,
+    thread_id: &str,
+    run_id: &str,
+    unread_steers: &[(u64, String)],
+    status: &str,
+) -> crate::store::StoreResult<Vec<crate::commands::Effect>> {
+    let mut effects = vec![];
+    for (_, message_id) in unread_steers {
+        let Some(message) = tx.entity(thread_id, "messages", message_id)? else {
+            continue;
+        };
+        // The watcher has advanced and Orbit already recorded delivery. Neither will
+        // resend an unread wake. Keep the existing failure policy for other steers.
+        if status == "failed" && message["activeWake"] != true {
+            continue;
+        }
+        effects.extend(requeue_steer(
+            tx,
+            thread_id,
+            run_id,
+            message_id,
+            &message,
+            crate::commands::message_dispatch,
+        )?);
+    }
+    Ok(effects)
+}
+
+/// Normal turn completion and startup recovery share the same attempt receipt.
+pub(crate) fn requeue_steer(
+    tx: &mut crate::store::Tx<'_>,
+    thread_id: &str,
+    run_id: &str,
+    message_id: &str,
+    message: &Value,
+    dispatch: crate::commands::Handler,
+) -> crate::store::StoreResult<Vec<crate::commands::Effect>> {
+    let (attempt_id, model_selection) =
+        crate::store::Store::latest_steer_attempt(tx.sql(), thread_id, run_id, message_id)?;
+    let fallback_command_id = steer_fallback_command_id(run_id, message_id, attempt_id.as_deref());
+    if tx.outcome(&fallback_command_id)?.is_some() {
+        return Ok(vec![]);
+    }
+    let command = steer_follow_up_command(
+        thread_id,
+        run_id,
+        message_id,
+        &fallback_command_id,
+        message,
+        model_selection,
+    );
+    let key = crate::store::ReceiptKey {
+        command_id: &fallback_command_id,
+        command_type: "message.dispatch",
+        owner: crate::store::ReceiptOwner::Thread(thread_id),
+    };
+    match dispatch(tx, command) {
+        Ok(follow_effects) => {
+            tx.record_accepted_receipt(&key)?;
+            return Ok(follow_effects);
+        }
+        Err(
+            crate::commands::CommandError::Rejected(reason)
+            | crate::commands::CommandError::ThreadArchived(reason),
+        ) => {
+            tx.record_refusal(&key, &reason)?;
+            eprintln!(
+                "conn-engine: could not queue unread steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}): {reason}"
+            );
+        }
+        Err(crate::commands::CommandError::SelectionRefused(refusal)) => {
+            eprintln!(
+                "conn-engine: could not queue unread steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}): {}",
+                refusal.message
+            );
+        }
+        Err(crate::commands::CommandError::InVoiceCall(reason)) => {
+            eprintln!(
+                "conn-engine: could not queue unread steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}): {reason}"
+            );
+        }
+        Err(crate::commands::CommandError::Store(e)) => return Err(e),
+    }
+    Ok(vec![])
+}
+
+fn is_steer_item(item: &Value) -> bool {
+    matches!(item["type"].as_str(), Some("user_message" | "notification"))
+        && matches!(
+            item["inputIntent"].as_str(),
+            Some("steer" | "promoted_queued_to_steer")
+        )
+}
+
+/// Shared fallback command id for a steer attempt so `end_run`, `steer_declined`, and
+/// `Inner::steer` deduplicate on one receipt instead of creating duplicate follow-up runs.
+fn steer_fallback_command_id(run_id: &str, message_id: &str, attempt_id: Option<&str>) -> String {
+    match attempt_id.filter(|id| !id.is_empty()) {
+        Some(attempt_id) => format!("command:steer-follow-up-attempt:{attempt_id}"),
+        None => format!("command:steer-declined:{run_id}:{message_id}"),
+    }
+}
+
 /// The `message.dispatch` that queues a declined steer after the run it targeted.
 fn steer_follow_up_command(
     thread_id: &str,
@@ -4934,6 +5661,7 @@ fn steer_follow_up_command(
         "attachments": message["attachments"],
         "dispatchMode": {"type": "queue_after_active"},
         "steerFollowUpOfRunId": run_id,
+        "activeWake": message["activeWake"] == true,
         "createdBy": message["createdBy"],
         "creationSource": message["creationSource"],
     });
@@ -4945,6 +5673,7 @@ fn steer_follow_up_command(
     for field in [
         "context",
         "notification",
+        "providerContinuation",
         "delegatedCompletion",
         "scheduledTaskId",
         "senderThreadId",
@@ -5010,7 +5739,8 @@ enum Translated {
         message_id: String,
     },
     /// The provider has output with no turn running and asks for one.
-    Continuation(Option<String>, Option<Value>, Option<String>),
+    Continuation(Box<conn_provider::ContinuationRequest>),
+    VoiceTurnTaken(String),
     /// `subagent.updated`, then the child thread follows the subagent's model.
     Subagent(Draft, Value),
 }
@@ -5235,10 +5965,10 @@ fn translate(thread_id: &str, active: Option<&ActiveRun>, event: ProviderEvent) 
         ProviderEvent::PlanUpdated { plan } => {
             Translated::Event(scoped("plan.updated", to_json(&plan)))
         }
-        // The pump sends live command output to the hub before it translates.
-        ProviderEvent::CommandOutputDelta { .. } | ProviderEvent::BackgroundTaskProgress => {
-            Translated::Ignore
-        }
+        // The pump sends live command output to the hub, and stores speech, before it translates.
+        ProviderEvent::CommandOutputDelta { .. }
+        | ProviderEvent::BackgroundTaskProgress
+        | ProviderEvent::Speech { .. } => Translated::Ignore,
         // An earlier run's terminal that comes late (an abandoned start's) ends that turn only:
         // Upstream routes a terminal to the run whose turn it ends, never to the next one.
         ProviderEvent::TurnTerminal(terminal)
@@ -5314,10 +6044,13 @@ fn translate(thread_id: &str, active: Option<&ActiveRun>, event: ProviderEvent) 
             message_id: message_id.as_str().to_owned(),
         },
         ProviderEvent::ContinuationRequested(request) => {
-            Translated::Continuation(request.detail, request.notification, request.delivery)
+            Translated::Continuation(Box::new(request))
         }
+        ProviderEvent::VoiceTurnTaken { voice_turn, .. } => Translated::VoiceTurnTaken(voice_turn),
         // Handled before translation.
-        ProviderEvent::BackgroundWorkUpdated { .. } => Translated::Ignore,
+        ProviderEvent::BackgroundWorkUpdated { .. } | ProviderEvent::ContinuationUpdated { .. } => {
+            Translated::Ignore
+        }
     }
 }
 

@@ -10,11 +10,14 @@ use orbit_extension::{
 };
 use orbit_proto::instance_check::Commit;
 
-use crate::{conflict, database_error, publish, receipt, store, workflow};
+use crate::{
+    conflict, database_error, interventions, publish, receipt, store, task_checks, workflow,
+};
 
 /// The latest task reviewer receipt for this commit must belong to the parent or
 /// exactly match the migrated verdict. Check scope after selecting the latest
-/// receipt so an unrelated review never exposes a superseded approval.
+/// receipt so an unrelated review never exposes a superseded approval. Either way it stands only for the objectives it
+/// was given for.
 /// Only admission needs the repair and CI checks, since a fix must publish before its CI can run.
 pub(crate) async fn approval(
     task: i64,
@@ -22,7 +25,7 @@ pub(crate) async fn approval(
 ) -> HostResult<Option<ReviewedPullRequest>> {
     let Some(row) = store::sql(
         "SELECT coalesce(json_extract(w.state,'$.review.migrated')=json_array(h.work_id,h.id), h.work_id=h.task_id),
-                h.receipt FROM task_handoffs h
+                h.receipt, h.objectives_sha256 FROM task_handoffs h
          LEFT JOIN task_workflows w ON w.task_id=h.task_id
          JOIN task_agents a ON a.id = h.agent_id AND a.task_id = h.task_id
          WHERE h.task_id = ?1 AND h.kind = 'review' AND h.commit_sha = ?2
@@ -46,8 +49,56 @@ pub(crate) async fn approval(
     let Ok(review) = serde_json::from_str::<receipt::Review>(&json) else {
         return Ok(None);
     };
+    let assessed: Option<String> = row.try_get(2).map_err(database_error)?;
     let group = crate::tasks::find(task).await?;
+    // An override covers a review's findings, never objectives nobody reviewed.
+    if !assessed_now(&group, assessed.as_deref())? {
+        return Ok(None);
+    }
+    if overrides(&group, commit).await? {
+        return Ok(Some(overridden(&group, commit).await?));
+    }
     Ok(verified_review(&group, commit, review))
+}
+
+/// Whether the caller of manual task `group` published `commit` over its review, for the objectives it has now.
+async fn overrides(group: &store::Row, commit: &Commit) -> HostResult<bool> {
+    match group.objectives.as_deref() {
+        Some(items) if group.mode.is_manual() => {
+            interventions::overrides_review(group.id, commit, &workflow::carry::digest(items)?)
+                .await
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Whether a review that assessed the objectives with digest `assessed` covers those `group` has now. A review without
+/// one is from before reviews recorded it, when the objectives of a started task never changed.
+fn assessed_now(group: &store::Row, assessed: Option<&str>) -> HostResult<bool> {
+    let (Some(assessed), Some(items)) = (assessed, group.objectives.as_deref()) else {
+        return Ok(true);
+    };
+    Ok(assessed == workflow::carry::digest(items)?)
+}
+
+/// The pull request of a commit the caller of a manual task publishes over its review. The public text names the
+/// decision, never the caller's reason.
+async fn overridden(group: &store::Row, commit: &Commit) -> HostResult<ReviewedPullRequest> {
+    let checked = task_checks::observation(group.id, group.id, commit)
+        .await?
+        .filter(|check| check.admits(group.objectives.as_deref()))
+        .map_or_default(|check| format!(" {}", check.statement()));
+    Ok(ReviewedPullRequest {
+        draft: false,
+        preserve_body: false,
+        commit: commit.clone(),
+        title: group.title.clone(),
+        body: format!(
+            "Orbit task {}.{checked} The task's caller published this commit over the findings of its independent review.",
+            group.key().await?
+        ),
+        pull_request: None,
+    })
 }
 
 pub(crate) fn verified_review(
@@ -70,6 +121,7 @@ pub(crate) fn verified_review(
             ..
         } if reviewed == *commit => Some(ReviewedPullRequest {
             draft: false,
+            preserve_body: false,
             commit: reviewed,
             title,
             body,
@@ -123,11 +175,13 @@ pub(crate) async fn correction_approvals(
         };
         let json: String = row.try_get(1).map_err(database_error)?;
         let reviewed: String = row.try_get(2).map_err(database_error)?;
+        let assessed: Option<String> = row.try_get(3).map_err(database_error)?;
         let approved = if reviewed == approval.commit.as_str() {
-            serde_json::from_str(&json)
-                .is_ok_and(|review| verified_review(task, &approval.commit, review).is_some())
+            assessed_now(task, assessed.as_deref())?
+                && (serde_json::from_str(&json)
+                    .is_ok_and(|review| verified_review(task, &approval.commit, review).is_some())
+                    || overrides(task, &approval.commit).await?)
         } else {
-            let assessed: Option<String> = row.try_get(3).map_err(database_error)?;
             workflow::carry::verified(task, &reviewed, assessed.as_deref(), &json)?.is_some()
         };
         if approved {
@@ -135,6 +189,40 @@ pub(crate) async fn correction_approvals(
         }
     }
     Ok(verified)
+}
+
+const CONFLICT: &str = "tasks.pr_merge.conflict";
+
+/// Publication can advance between the GitHub read and the refusal. Check the
+/// commit in the same transaction that stamps it.
+pub(crate) async fn record_conflict(task: i64, head: &Commit) -> HostResult<()> {
+    crate::tasks::transaction(async {
+        if publish::already_published(task, head).await? {
+            Reviews
+                .set_admission_refusal(task, Some(CONFLICT.to_owned()))
+                .await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// A clean managed successor can wait for CI while the original repair stays open.
+/// Leave refusals from other decisions, including spent queue re-entry, alone.
+pub(crate) async fn clear_successor_conflict(task: i64, head: &Commit) -> HostResult<()> {
+    crate::tasks::transaction(async {
+        if Reviews.admission_refusal(task).await?.as_deref() == Some(CONFLICT)
+            && publish::already_published(task, head).await?
+            && workflow::conflict_view(task)
+                .await?
+                .and_then(|view| view.round)
+                .is_some_and(|round| round.head != *head)
+        {
+            Reviews.set_admission_refusal(task, None).await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 pub(super) struct Reviews;

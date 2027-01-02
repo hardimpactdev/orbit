@@ -1,4 +1,5 @@
 import { prettyJson } from "@/lib/jsonFormat";
+import { contentType, type Language, textLanguage } from "@/lib/syntax";
 import { formatBytes, formatMs } from "@/lib/utils";
 import type { ApiResponsePayload } from "@/types";
 
@@ -42,6 +43,15 @@ export function responseNotices(response: ApiResponsePayload): string[] {
   return notices;
 }
 
+const looksJson = (text: string) => /^\s*[[{]/.test(text);
+
+/** What the shown text of a response is coloured as. A response can be JSON without saying so. */
+export function responseLanguage(response: ApiResponsePayload, shown: string): Language | null {
+  if (response.bodyEncoding === "base64") return null;
+  const type = contentType(response.headers);
+  return textLanguage(!/html|xml/.test(type) && looksJson(shown) ? "json" : type, shown);
+}
+
 /** Re-indented JSON (values and key order exactly as received) when the body is JSON, the
  * text as sent otherwise. */
 export function formatResponseBody(response: ApiResponsePayload): string {
@@ -49,11 +59,7 @@ export function formatResponseBody(response: ApiResponsePayload): string {
     return `Binary response (${formatBytes(response.size)}). The panel shows text bodies only.`;
   }
   const text = response.body;
-  const contentType = response.headers.find(
-    (header) => header.name.toLowerCase() === "content-type",
-  );
-  const looksJson = contentType?.value.includes("json") || /^\s*[[{]/.test(text);
-  if (!looksJson) return text;
+  if (!contentType(response.headers).includes("json") && !looksJson(text)) return text;
   return prettyJson(text) ?? text;
 }
 

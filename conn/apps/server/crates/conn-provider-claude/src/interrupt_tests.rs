@@ -53,6 +53,16 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         setTimeout(() => write({ ch: "reply", id: cmd.id, ok: false, error: { message: "the turn ended" } }), 100);
         break;
       }
+      // A background task-notification result emitted before the host accepts the next prompt
+      // must not settle the new turn; the turn's own result after the reply settles it instead.
+      if (cmd.message.message.content === "bg-before-reply") {
+        const session = sessions.get(cmd.sessionId);
+        write({ch:"sdk",t:"msg",...session,m:{type:"result",subtype:"success",is_error:false,result:"background done",origin:{kind:"task-notification"},duration_ms:1,duration_api_ms:1,num_turns:1,total_cost_usd:0,usage:{},modelUsage:{},session_id:cmd.message.session_id}});
+        reply(cmd.id, null);
+        write({ch:"sdk",t:"msg",...session,m:{type:"assistant",parent_tool_use_id:null,message:{id:"msg-real",model:"claude-sonnet-4-6",content:[{type:"text",text:"real answer"}]}}});
+        write({ch:"sdk",t:"msg",...session,m:{type:"result",subtype:"success",is_error:false,result:"real answer",duration_ms:1,duration_api_ms:1,num_turns:1,total_cost_usd:0,usage:{},modelUsage:{},session_id:cmd.message.session_id}});
+        break;
+      }
       // A full prompt queue: the SDK refuses the message.
       if (JSON.stringify(cmd.message).includes("refuse me")) {
         write({ ch: "reply", id: cmd.id, ok: false, error: { message: "prompt queue is full" } });
@@ -3162,6 +3172,40 @@ async fn adopted_session_id_keeps_live_cli_reusable_for_stale_thread_snapshot() 
     assert_eq!(
         open_count, 1,
         "stale native id after session_id adoption should reuse the live CLI:\n{transcript}"
+    );
+
+    session.close().await;
+    helper.stop_if_idle().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_background_result_before_input_reply_does_not_settle_the_new_turn() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let dir = Scratch::new("bg-before-reply");
+    let (helper, _log) = fake_host(&dir.0, true);
+    let (session, mut events) = session(&helper);
+    let cwd = dir.cwd();
+    let thread = new_thread(&session, "full-access", &cwd).await;
+    session
+        .start_turn(turn(1, &thread, "bg-before-reply", "full-access", &cwd))
+        .await
+        .unwrap();
+    let received = until(&mut events, is_terminal).await;
+    assert_eq!(received.last().unwrap()["status"], "completed");
+    let assistant_text = received
+        .iter()
+        .filter(|e| {
+            e["type"] == "turn_item.updated" && e["turnItem"]["type"] == "assistant_message"
+        })
+        .filter_map(|e| e["turnItem"]["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(
+        assistant_text.contains("real answer"),
+        "expected the turn to settle on its own post-reply result, not the pre-reply background result: {received:?}"
     );
 
     session.close().await;

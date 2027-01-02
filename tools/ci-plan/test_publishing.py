@@ -71,6 +71,15 @@ def simulate_ci(outputs, *, event="push", ref="refs/heads/main", repo="hardimpac
                **{f"needs.plan.outputs.{k}": (json.dumps(v) if isinstance(v, bool) else str(v))
                   for k, v in enriched.items()}}
     workflow = jobs("ci.yml")
+    context["needs.plan.result"] = "success"
+    admitted = evaluate(workflow[gate.ADMISSION_JOB]["if"], context)
+    needs[gate.ADMISSION_JOB] = {"result": "success" if admitted else "skipped"}
+    if admitted:
+        # The plan's `outputs` are what an admitted push builds. A superseded one gives no other output.
+        superseded_by = outputs.get("superseded_by", "")
+        context["needs.admission.outputs.superseded_by"] = superseded_by
+        for key in () if superseded_by else ("hub_changed", "agent_changed", "dns_changed", "bus_changed", "apple_sign_agent"):
+            context[f"needs.admission.outputs.{key}"] = json.dumps(enriched.get(key, False))
     for job in (*gate.RELEASE_JOBS, *gate.APPLE_SIGNING_JOBS):
         for dependency, entry in needs.items():
             context[f"needs.{dependency}.result"] = entry["result"]
@@ -80,12 +89,15 @@ def simulate_ci(outputs, *, event="push", ref="refs/heads/main", repo="hardimpac
 
 
 def required(needs, outputs, *, event="push", ref="refs/heads/main", repo="hardimpactdev/orbit"):
+    superseded_by = outputs.get("superseded_by", "")
+    built = {} if superseded_by else outputs
     return gate.verdict(needs, json.loads(outputs["selected"]), proved=False, event=event, ref=ref, repo=repo,
-                        hub_changed=outputs["hub_changed"], agent_changed=outputs["agent_changed"],
-                        dns_changed=outputs.get("dns_changed", False),
-                        bus_changed=outputs.get("bus_changed", False), publish=outputs["publish"],
+                        hub_changed=built.get("hub_changed", False), agent_changed=built.get("agent_changed", False),
+                        dns_changed=built.get("dns_changed", False),
+                        bus_changed=built.get("bus_changed", False), publish=outputs["publish"],
+                        admission="superseded" if superseded_by else "admitted", superseded_by=superseded_by,
                         apple_sign_conn_server=outputs.get("apple_sign_conn_server", False),
-                        apple_sign_agent=outputs.get("apple_sign_agent", False),
+                        apple_sign_agent=built.get("apple_sign_agent", False),
                         apple_sign_conn=outputs.get("apple_sign_conn", False),
                         apple_sign_remote_control=outputs.get("apple_sign_remote_control", False),
                         apple_sign_orbit=outputs.get("apple_sign_orbit", False),
@@ -95,8 +107,8 @@ def required(needs, outputs, *, event="push", ref="refs/heads/main", repo="hardi
 class PublishingSwitchTests(unittest.TestCase):
     def test_the_checked_in_switches(self):
         # builds-main keeps Orbit's existing main builds (the Hub and Agent release pipeline);
-        # builds-rehearsal, static-php and core-yaml-nightly stay off until their own reviewed opt-in.
-        self.assertEqual(publishing.load(), {"builds-main": True, "builds-rehearsal": False, "static-php": False, "core-yaml-nightly": False})
+        # static-php publishes proven native builds. builds-rehearsal and core-yaml-nightly stay off until their own reviewed opt-in.
+        self.assertEqual(publishing.load(), {"builds-main": True, "builds-rehearsal": False, "static-php": True, "core-yaml-nightly": False})
 
     def test_the_switch_file_is_strict(self):
         for text in ("", "[]", '{"builds-main": false}', '{"builds-main": "true", "static-php": false, '
@@ -177,6 +189,19 @@ class WorkflowPublicationTests(unittest.TestCase):
         needs = simulate_ci(out)
         self.assertTrue(required(dict(needs, **{"release-binaries": {"result": "skipped"}}), out))
 
+    def test_a_superseded_push_builds_no_binary_and_keeps_its_own_signing_inputs(self):
+        out = self.outputs(True) | {"apple_sign_agent": True, "apple_sign_conn": True, "superseded_by": "b" * 40}
+        needs = simulate_ci(out)
+        self.assertEqual({job: needs[job]["result"] for job in gate.RELEASE_JOBS},
+                         {job: "skipped" for job in gate.RELEASE_JOBS})
+        self.assertEqual(needs["apple-signing-inputs"]["result"], "success")
+        self.assertEqual(required(needs, out), [])
+        # The agent is signed from the build of its own run, so alone it asks for no signing input.
+        agent = out | {"apple_sign_conn": False}
+        needs = simulate_ci(agent)
+        self.assertEqual(needs["apple-signing-inputs"]["result"], "skipped")
+        self.assertEqual(required(needs, agent), [])
+
     def test_every_ci_release_job_reads_the_switch(self):
         workflow = jobs("ci.yml")
         for job in gate.RELEASE_JOBS:
@@ -222,6 +247,11 @@ class WorkflowPublicationTests(unittest.TestCase):
         self.assertIn("python3 tools/ci-plan/publishing.py --require static-php",
                       [step.get("run") for step in publish["steps"]])
         base = {"github.event_name": "push", "github.ref": "refs/heads/main", "github.repository": "hardimpactdev/orbit"}
+        base.update({f"needs.{job}.result": "success" for job in publish["needs"]})
+        self.assertIn("always()", publish["if"])
+        for result in ("skipped", "failure", "cancelled"):
+            self.assertFalse(evaluate(publish["if"], base | {"needs.verified.result": result,
+                                                             "needs.publishing.outputs.enabled": "true"}))
         for enabled, runs in (("false", False), ("true", True)):
             self.assertEqual(evaluate(publish["if"], base | {"needs.publishing.outputs.enabled": enabled}), runs)
         self.assertFalse(evaluate(publish["if"], base | {"needs.publishing.outputs.enabled": ""}))

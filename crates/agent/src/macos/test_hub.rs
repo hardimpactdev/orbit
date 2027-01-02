@@ -122,12 +122,19 @@ impl TestHub {
 
     /// The end of the Mac `node`, which pinned `hub_key`, with its files under `state`.
     pub(super) fn lane(&self, node: &str, hub_key: HubKey, state: &Path) -> Arc<Lane> {
+        let desk = self.desk(node);
+        let ask: Ask = Box::new(move |request| Box::pin(std::future::ready(Ok(desk(request)))));
+        Lane::new(node, ask, hub_key, state)
+    }
+
+    /// Answers what the Mac `node` asks about the bulk lane, whatever brings it.
+    pub(super) fn desk(&self, node: &str) -> impl Fn(Request) -> Reply + Send + Sync + 'static {
         let (authority, store) = (Arc::clone(&self.authority), self.store.clone());
         let (address, asked) = (self.address, Arc::clone(&self.asked));
         let me = Principal::Node(node.to_owned());
-        let ask: Ask = Box::new(move |request| {
+        move |request| {
             asked.fetch_add(1, Ordering::SeqCst);
-            let reply = match request {
+            match request {
                 Request::Certify { public_key } => {
                     let (certificate, root) = authority.certify(&me, &public_key);
                     Reply::Certificate { certificate, root }
@@ -144,7 +151,7 @@ impl TestHub {
                     let now = orbit_bulk::now();
                     let ticket = Ticket {
                         v: Ticket::version(),
-                        ticket_id: format!("ticket-{artifact}"),
+                        ticket_id: uuid::Uuid::new_v4().simple().to_string(),
                         artifact_id: artifact,
                         kind: Kind::MacosSigning,
                         mode,
@@ -161,9 +168,7 @@ impl TestHub {
                         ticket: SignedTicket(ticket.sign(&authority.signing)),
                     }
                 }
-            };
-            Box::pin(std::future::ready(Ok(reply)))
-        });
-        Lane::new(node, ask, hub_key, state)
+            }
+        }
     }
 }

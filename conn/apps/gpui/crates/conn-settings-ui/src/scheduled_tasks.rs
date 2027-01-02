@@ -30,7 +30,9 @@ use gpui_kit::{
 };
 
 use conn_ui::a11y::ConnA11yExt as _;
-use conn_ui::controls::{pill_switch, settings_row, settings_section};
+use conn_ui::controls::{
+    pill_switch, round_group_row, settings_group, settings_row, settings_section,
+};
 use conn_ui::icons;
 use conn_ui::theme::hsla;
 
@@ -778,13 +780,9 @@ impl ScheduledTasksView {
 
         if let Some(notice) = &self.notice {
             col = col.child(
-                div()
+                settings_group(&self.tokens)
                     .px(px(12.0))
                     .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(hsla(self.tokens.shell_settings_card))
-                    .border_1()
-                    .border_color(hsla(self.tokens.shell_settings_card_border))
                     .text_size(px(12.0))
                     .text_color(ok_color)
                     .child(notice.clone()),
@@ -793,12 +791,9 @@ impl ScheduledTasksView {
 
         if let Some(error) = &self.error {
             col = col.child(
-                div()
+                settings_group(&self.tokens)
                     .px(px(12.0))
                     .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(hsla(self.tokens.shell_settings_card))
-                    .border_1()
                     .border_color(err_color)
                     .text_size(px(12.0))
                     .text_color(err_color)
@@ -1131,8 +1126,6 @@ impl ScheduledTasksView {
         let fg = hsla(self.tokens.foreground);
         let muted = hsla(self.tokens.muted_foreground_raised);
         let err_color = hsla(self.tokens.destructive);
-        let card_bg = hsla(self.tokens.shell_settings_card);
-        let card_border = hsla(self.tokens.shell_settings_card_border);
 
         let heading = if editor.draft.editing_id.is_some() {
             "Edit scheduled task"
@@ -1227,16 +1220,7 @@ impl ScheduledTasksView {
                 .into_any_element()
         };
 
-        let mut form = div()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .w_full()
-            .p(px(16.0))
-            .rounded(px(8.0))
-            .bg(card_bg)
-            .border_1()
-            .border_color(card_border);
+        let mut form = settings_group(&self.tokens).gap(px(14.0)).p(px(16.0));
 
         if let Some(error) = &editor.error {
             form = form.child(
@@ -1627,8 +1611,6 @@ impl ScheduledTasksView {
         let err_color = hsla(self.tokens.destructive);
         let ok_color = hsla(self.tokens.success);
         let warn_color = hsla(self.tokens.warning);
-        let card_bg = hsla(self.tokens.shell_settings_card);
-        let card_border = hsla(self.tokens.shell_settings_card_border);
 
         let header = div()
             .flex()
@@ -1716,12 +1698,9 @@ impl ScheduledTasksView {
 
         if let Some(error) = &state.error {
             col = col.child(
-                div()
+                settings_group(&self.tokens)
                     .px(px(12.0))
                     .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(card_bg)
-                    .border_1()
                     .border_color(err_color)
                     .text_size(px(12.0))
                     .text_color(err_color)
@@ -1773,15 +1752,9 @@ impl ScheduledTasksView {
                 }
             });
 
-            let mut card = div()
-                .flex()
-                .flex_col()
+            let mut card = settings_group(&self.tokens)
                 .gap(px(12.0))
                 .p(px(14.0))
-                .rounded(px(8.0))
-                .bg(card_bg)
-                .border_1()
-                .border_color(card_border)
                 .child(
                     div()
                         .flex()
@@ -1886,15 +1859,17 @@ impl ScheduledTasksView {
                 &self.geometry,
             )]
         } else {
-            let hover = hsla(self.tokens.sidebar_row_hover);
+            let hover = conn_ui::chrome::hover_fill(&self.tokens);
+            let count = state.deliveries.len();
             state
                 .deliveries
                 .iter()
-                .map(|d| {
+                .enumerate()
+                .map(|(index, d)| {
                     let badge_color = outcome_color(&d.outcome, d.pending_window);
                     let label = webhook_delivery_label(&d.outcome, d.pending_window);
                     let id = d.id.clone();
-                    div()
+                    let row = div()
                         .id(SharedString::from(format!("scheduled-deliv-{}", d.id)))
                         .a11y_button(
                             SharedString::from(format!("settings.scheduled.delivery.{}", d.id)),
@@ -1951,8 +1926,8 @@ impl ScheduledTasksView {
                                 .text_size(px(12.0))
                                 .text_color(muted)
                                 .child(format!("{} B", d.body_bytes)),
-                        )
-                        .into_any_element()
+                        );
+                    round_group_row(row, index, count).into_any_element()
                 })
                 .collect()
         };

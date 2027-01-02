@@ -317,7 +317,7 @@ pub fn decide(live: &str, facts: &Facts, h: &History, now: DateTime<Utc>) -> Dec
 /// automatic deployment is on and not paused, the seed is behind a commit the policy is deploying or waiting to deploy.
 /// `None` lets copies start from the current seed. `rows` are the default's deployments in any order.
 pub fn seed_wait(default: &Instance, rows: &[Deployment]) -> Option<(&'static str, Value)> {
-    if !default.is_default() {
+    if !default.has_own_seed() {
         return None;
     }
     let newest = rows

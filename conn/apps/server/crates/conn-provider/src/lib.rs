@@ -23,6 +23,7 @@ pub mod goal;
 pub mod manifest;
 pub mod mcp_apps;
 pub mod mcp_results;
+pub mod realtime;
 mod retention;
 mod set;
 pub mod tool_output;
@@ -353,6 +354,16 @@ pub trait Session: Send + Sync {
         self.resume_thread(input)
     }
 
+    /// Loads an existing native thread for a voice call. The provider starts that call's turns itself
+    /// and some start one as they load, so the load takes the thread's permissions along. Defaults to
+    /// [`Session::resume_thread`].
+    fn resume_call_thread(
+        &self,
+        input: ResumeThreadInput,
+    ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
+        self.resume_thread(input)
+    }
+
     /// Stops what a restart load keeps running for `run_id`, once that run ended for good before
     /// its turn started (`endRestartLoad`). A load for another run is left alone.
     fn end_restart_load(&self, _input: RestartLoadInput) -> BoxFuture<'_, ()> {
@@ -367,6 +378,16 @@ pub trait Session: Send + Sync {
 
     /// Sends one user message and starts a turn. Ends with [`ProviderEvent::TurnTerminal`].
     fn start_turn(&self, input: TurnInput) -> BoxFuture<'_, ProviderResult<()>>;
+
+    /// Atomically take this generation's buffered wake without sending a prompt. False
+    /// means no turn was started and the engine must deliver the saved completion as text.
+    fn replay_continuation(
+        &self,
+        _input: TurnInput,
+        _generation: String,
+    ) -> BoxFuture<'_, ProviderResult<bool>> {
+        Box::pin(async { Ok(false) })
+    }
 
     /// Adds a message to the running turn.
     fn steer_turn(&self, _input: SteerInput) -> BoxFuture<'_, ProviderResult<()>> {
@@ -521,6 +542,31 @@ pub trait Session: Send + Sync {
         unsupported("await_background_tasks")
     }
 
+    /// Starts a voice call on the native thread and waits for its answer. One call at a time.
+    /// When it fails, the provider holds nothing of the call any more. To give up, call
+    /// [`Session::stop_call`] and keep polling this future: dropping it leaves the call behind.
+    /// The stop finds the call from this future's first poll on, also while the thread loads,
+    /// and a call stopped before its offer went out is never sent.
+    fn start_call(
+        &self,
+        _input: realtime::StartCallInput,
+    ) -> BoxFuture<'_, Result<realtime::StartedCall, realtime::CallFailure>> {
+        Box::pin(async { Err(realtime::CallFailure::Unsupported) })
+    }
+
+    /// Ends the call `call`, also while it starts, and returns once the provider let go of it.
+    /// Any other id, such as one that ended already, changes nothing.
+    fn stop_call(&self, _call: u64) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    /// No run takes the voice turn `native_turn` ([`ContinuationRequest::voice_turn`]): the
+    /// provider stops it and drops what it held for it. A turn that has its run, or that is
+    /// unknown, stays as it is.
+    fn refuse_voice_turn(&self, _native_turn: String) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
     /// `uploadFeedback`: sends this provider thread and the provider's logs to the vendor
     /// through the official binary, and answers the vendor's feedback id. Only Codex has it in
     /// Upstream; `Unsupported` means "does not support feedback uploads".
@@ -642,6 +688,67 @@ pub struct ThreadSnapshot {
     pub runtime_requests: Vec<RuntimeRequest>,
 }
 
+/// A live replay is a single offer, invalidated even if the same session later buffers
+/// another wake. Its evidence travels through the same redaction path as message text.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinuationDelivery {
+    MessageText,
+    LiveReplay {
+        generation: String,
+        /// Visible output when the notification summary occupies the message text.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        completions: Vec<BackgroundCompletion>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundCompletion {
+    pub task_id: String,
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+/// One outstanding replay. Publish bounded, cumulative visible text so redaction
+/// sees credentials even when the provider splits them across chunks.
+#[derive(Debug)]
+pub struct LiveWake {
+    pub generation: String,
+    pub output: String,
+}
+
+impl LiveWake {
+    pub fn new(generation: String) -> Self {
+        Self {
+            generation,
+            output: String::new(),
+        }
+    }
+
+    pub fn append(&mut self, text: &str) -> bool {
+        let room = 8192usize.saturating_sub(self.output.len());
+        let end = text.floor_char_boundary(room.min(text.len()));
+        if end == 0 {
+            return false;
+        }
+        self.output.push_str(text.get(..end).unwrap_or_default());
+        true
+    }
+
+    pub fn update(&self, completions: Vec<BackgroundCompletion>) -> ProviderEvent {
+        ProviderEvent::ContinuationUpdated {
+            generation: self.generation.clone(),
+            output: self.output.clone(),
+            completions,
+        }
+    }
+}
+
 /// What [`ProviderEvent::ContinuationRequested`] carries (`ProviderContinuationRequest`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -653,11 +760,14 @@ pub struct ContinuationRequest {
     /// `source`, `outcome`, `summary`). Absent: the engine's default notice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notification: Option<serde_json::Value>,
-    /// `delivery`: `Some("message_text")` when the detail is the whole wake and the provider
-    /// buffered nothing for it (Codex). The continuation message is then created by the
-    /// server (`creationSource: "server"`), else by the provider.
+    /// Voice turns already run and have no message delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivery: Option<String>,
+    pub delivery: Option<ContinuationDelivery>,
+    /// The native turn the provider already runs for something said in a voice call. The engine
+    /// gives it a run at once, also during the call, and [`Session::start_turn`] takes that turn
+    /// ([`TurnMessage::voice_turn`]) without a request to the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_turn: Option<String>,
 }
 
 /// Evidence from a registered native command's structured completion.
@@ -968,6 +1078,13 @@ impl TurnMessage {
         self.created_by == OrchestrationV2Actor::Agent
             && self.creation_source == OrchestrationV2CreationSource::Provider
     }
+
+    /// The running native turn this message's run takes ([`ContinuationRequest::voice_turn`]).
+    pub fn voice_turn(&self) -> Option<&str> {
+        self.is_provider_continuation()
+            .then(|| realtime::message_turn(self.message_id.as_str()))
+            .flatten()
+    }
 }
 
 /// An `appContext` entry: text an MCP app wrote for the model, keyed by its item.
@@ -1083,6 +1200,15 @@ pub enum ProviderEvent {
         turn_item: TurnItem,
         source: mcp_apps::Source,
     },
+    /// Something said in a voice call outside every turn: its message and its turn item, both
+    /// without a run. The ids name the native thread, call and item, so a repeat has the same
+    /// ones and is stored once.
+    #[serde(rename = "speech")]
+    Speech {
+        /// Boxed: the two together would be the largest payload, and this event is rare.
+        message: Box<ConversationMessage>,
+        turn_item: TurnItem,
+    },
     /// Not persisted; goes only to clients that show the row.
     #[serde(rename = "command_output.delta")]
     CommandOutputDelta {
@@ -1146,6 +1272,21 @@ pub enum ProviderEvent {
     /// shows the held output instead of sending a prompt.
     #[serde(rename = "continuation.requested")]
     ContinuationRequested(ContinuationRequest),
+    /// Refresh an existing offer. This never requests another run.
+    #[serde(rename = "continuation.updated")]
+    ContinuationUpdated {
+        generation: String,
+        output: String,
+        completions: Vec<BackgroundCompletion>,
+    },
+    /// The voice turn of an earlier [`ContinuationRequest::voice_turn`] became the turn of a text's
+    /// run: the provider put the text into it. The run queued for it has nothing to take, and is
+    /// dropped before it starts.
+    #[serde(rename = "voice_turn.taken")]
+    VoiceTurnTaken {
+        thread_id: ThreadId,
+        voice_turn: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1238,6 +1379,8 @@ pub enum ProviderError {
     Unsupported { operation: &'static str },
     /// No running session owns the thread.
     SessionStopped,
+    /// The session ended before submitting the prompt. Never use for a lost reply.
+    TurnNotSent,
     /// The provider needs the user to sign in.
     SignInRequired,
     /// The native protocol sent something unexpected.
@@ -1258,11 +1401,23 @@ pub enum ProviderError {
     },
 }
 
+impl ProviderError {
+    /// Only for operations known to precede prompt submission.
+    pub fn before_prompt(self) -> Self {
+        match self {
+            Self::SessionStopped => Self::TurnNotSent,
+            other => other,
+        }
+    }
+}
+
 impl std::fmt::Display for ProviderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unsupported { operation } => write!(f, "provider does not support {operation}"),
-            Self::SessionStopped => f.write_str("no running provider session owns this thread"),
+            Self::SessionStopped | Self::TurnNotSent => {
+                f.write_str("no running provider session owns this thread")
+            }
             Self::SignInRequired => f.write_str("provider requires sign-in"),
             Self::Protocol { detail } => write!(f, "provider protocol error: {detail}"),
             Self::ThreadInUse { detail } => f.write_str(detail),
@@ -1283,6 +1438,11 @@ impl std::error::Error for ProviderError {}
 #[doc(hidden)]
 pub mod testing {
     use serde_json::{Value, json};
+
+    /// How many hold this SDP, `sdp` itself included.
+    pub fn sdp_holders(sdp: &crate::realtime::Sdp) -> usize {
+        std::sync::Arc::strong_count(&sdp.0)
+    }
 
     /// A received Hub catalog that has `model` for `provider`, for a test whose CLI is not
     /// probed.
@@ -1412,6 +1572,13 @@ mod tests {
         for stale in ["conn-environment-session", "conn-environment-list"] {
             assert!(!AGENT_INSTRUCTIONS.contains(stale), "{stale}");
         }
+    }
+
+    /// A monitor becomes a Conn scheduled task, never a provider's own timer.
+    #[test]
+    fn orchestration_text_schedules_monitors_with_conn() {
+        assert!(AGENT_INSTRUCTIONS.lines().any(|line| line
+            == "- Asked for a monitor, reminder or recurring check, other than watching a pull request: use Conn's `schedule_task`, not a provider-native schedule, cron or timer tool."));
     }
 
     /// The polling rule names both thread tools, and a running delegate is no thread to read.

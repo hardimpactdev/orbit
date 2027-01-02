@@ -13,7 +13,9 @@ sequenceDiagram
   participant N as Other machines<br/>and Mac templates
   O->>G: Compare the approved versions with what runs
   %%> - looks at start and then every minute: the AI Router, CLI and model versions of `crates/core-yaml/core.yaml` against the AI Router Tool's confirmed version, the recorded approved CLI set and the released model versions
-  %%> - `core.yaml` is the only source of these versions. The recorded set (`provider_approval`) is what every converge, role install, template refresh and task start uses, and only this Operation changes it
+  %%> - `core.yaml` is the only source of these versions. The recorded set (`provider_approval`) is what every converge, role install, template refresh and task start uses, and only this Operation changes its versions
+  %%> - the Hub keeps the full catalog. Only ARM64 Linux nodes receive the ARM64 Linux artifacts. Linux x86-64 nodes, Macs and their templates keep their existing two-platform orders and digests. During normal operation the Hub adds ARM64 downloads to a recorded set only when all existing versions, URLs and checksums match Core YAML.
+  %%> - a one-time migration also adds the verified Linux ARM64 downloads to the last two-platform approval before the rollout. It checks every version, URL and checksum independently for the fleet, the first machine and the saved restore set. It never advances a version or clears a stopped rollout.
   %%> - a Hub that has no record yet for an existing fleet first reads what the machines hold: the set most online machines report. Until that is known, no order carries CLIs, every machine keeps its own, and no rollout starts. An older Agent names only the digest or nothing, so the Hub waits for its update when it cannot read that. A new fleet, or one that runs no provider CLI yet, starts from `core.yaml`
   %%> - machines that never got a set (they skipped the first build that sent one) name only the versions they run. When those are the versions of `core.yaml`, that is the baseline. When they are others, no report names their downloads, so there is nothing to go back to: the Hub keeps waiting and raises one alert, `provider_rollout_unknown_baseline`, that names the machines and versions. A build whose `core.yaml` names those versions settles it, and the next one rolls out
   %%> - there is no route or MCP tool to start one. Follow it with `operation:show` and stop it with `operation:cancel`
@@ -50,9 +52,10 @@ sequenceDiagram
         %%> - a new model is sent through its provider's CLI. That also proves the CLI. A changed CLI without a new model sends an approved model of its provider
         %%> - the order keeps its ID, so a restarted Hub gets the journaled answer and sends nothing twice
         F-->>G: Receipt: answered
+        %%> - adding a first ARM64 Linux download to an otherwise unchanged CLI needs no message. Replacing an existing download still needs proof.
         %%> - no answer, a refusal or more than 120 seconds: `provider.message_failed`
         %%> - an answer that got lost, or that a lost connection or a timeout leaves open, is a failure too: the message may have gone out, and it is never sent again
-        %%> - only the Agent's own answer that nothing was sent (`conn.message_unavailable`, or an Agent without this action), or a machine that is offline before the order, says nothing about the versions. The next machine takes over. When none can send, alert `provider_rollout_no_sender` says why, and the Hub asks again up to an hour apart
+        %%> - only the Agent's own answer that nothing was sent (`conn.message_unavailable`, or an Agent without this action), or a machine that is offline before the order, says nothing about the versions. The next untried machine takes over. When none can send, alert `provider_rollout_no_sender` says why, and the Hub keeps that canary and retries on it (or any newly available candidate) with persisted backoff up to an hour apart instead of rotating across the fleet
       end
     end
     Note over G,N: 4. Every other machine and the Mac templates

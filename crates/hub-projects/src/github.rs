@@ -29,6 +29,8 @@ pub use token::{Access, source_token};
 #[cfg(test)]
 pub mod tests;
 
+use std::collections::BTreeMap;
+
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -147,9 +149,18 @@ impl Credentials {
         Ok(Self::new(app.identity.app_id, app.private_key.into_inner()))
     }
 
-    /// A fresh App JWT, valid for nine minutes and backdated one for clock skew.
-    pub fn jwt(&self) -> Result<String> {
-        app_jwt(self.app_id, &self.private_key, Utc::now().timestamp())
+    /// A fresh App JWT, valid for nine minutes and backdated one for clock skew, explicitly bound
+    /// to this App's quota scope in the shared [`orbit_github_api::GitHubApi`] ledger.
+    pub async fn jwt(&self) -> Result<String> {
+        self.jwt_at(Utc::now().timestamp()).await
+    }
+
+    async fn jwt_at(&self, now: i64) -> Result<String> {
+        let jwt = app_jwt(self.app_id, &self.private_key, now)?;
+        orbit_github_api::GitHubApi::resolve_current()
+            .await
+            .bind_token_app(&jwt, self.app_id);
+        Ok(jwt)
     }
 }
 
@@ -683,7 +694,7 @@ fn app_events(data: &Value) -> Result<Option<Vec<String>>> {
 
 /// Reads the App signed for by `credentials` using GitHub's `GET /app`.
 pub async fn app_identity(api: &str, credentials: &Credentials) -> Result<AppIdentity> {
-    let jwt = credentials.jwt()?;
+    let jwt = credentials.jwt().await?;
     let response = send(request(client::reqwest::Method::GET, api, "/app").token(&jwt)).await?;
     let data = ok_json(&response)?;
     let identity = identity(&data)?;
@@ -699,7 +710,7 @@ pub async fn app_identity(api: &str, credentials: &Credentials) -> Result<AppIde
 /// Every installation of the App (`GET /app/installations`), up to [`PAGES`] pages. A row of another App, a repeated
 /// installation or a malformed row fails the whole read, so a partial list is never stored.
 pub async fn installations(api: &str, credentials: &Credentials) -> Result<Vec<Installation>> {
-    let jwt = credentials.jwt()?;
+    let jwt = credentials.jwt().await?;
     let mut rows_seen = std::collections::HashSet::new();
     let mut installations = Vec::new();
     for page in 1..=PAGES {
@@ -726,6 +737,61 @@ pub async fn installations(api: &str, credentials: &Credentials) -> Result<Vec<I
         }
     }
     Err(GitHubError::Unavailable)
+}
+
+/// Whether GitHub says now that `repository` is public. It is asked for the repositories that the App has on the account of the
+/// owner, always for all of them, so no request names the one that is meant. One that is not among them is not known to be public.
+pub async fn is_public(
+    api: &str,
+    credentials: &Credentials,
+    repository: &Repository,
+) -> Result<bool> {
+    let owner = |installation: &&Installation| {
+        !installation.suspended && installation.account.eq_ignore_ascii_case(&repository.owner)
+    };
+    let installations = installations(api, credentials).await?;
+    let Some(installation) = installations.iter().find(owner) else {
+        return Ok(false);
+    };
+    let wanted = BTreeMap::from([("metadata".to_owned(), "read".to_owned())]);
+    let path = format!("/app/installations/{}/access_tokens", installation.id);
+    let response = send(
+        request(client::reqwest::Method::POST, api, &path)
+            .token(&credentials.jwt().await?)
+            .json(json!({"permissions": wanted})),
+    )
+    .await?;
+    let (token, _) = token::checked(&token_json(&response)?, &wanted, Utc::now())
+        .ok_or(GitHubError::Unavailable)?;
+    let name = format!("{}/{}", repository.owner, repository.name);
+    let mut public = false;
+    for page in 1_usize.. {
+        let response = send(
+            request(
+                client::reqwest::Method::GET,
+                api,
+                "/installation/repositories",
+            )
+            .token(&token)
+            .query([("per_page", PAGE_SIZE), ("page", page)]),
+        )
+        .await?;
+        let data = ok_json(&response)?;
+        let rows = data["repositories"]
+            .as_array()
+            .ok_or(GitHubError::Unavailable)?;
+        public |= rows.iter().any(|row| {
+            let named = row["full_name"].as_str();
+            named.is_some_and(|named| named.eq_ignore_ascii_case(&name))
+                && row["private"] == false
+                // An internal repository is not private either.
+                && row["visibility"].as_str().is_none_or(|of| of == "public")
+        });
+        if rows.len() < PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(public)
 }
 
 fn installation(row: &Value, app_id: i64) -> Result<Installation> {

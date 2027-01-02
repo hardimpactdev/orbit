@@ -9,8 +9,14 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
+use super::build::{EDGE_CACHE_ORIGIN, SITE_HANDLER};
+
 /// The metric Caddy counts every request in, once per handler the request passes.
 const REQUESTS: &str = "caddy_http_requests_total";
+/// The metric Caddy counts every answer in, by its code too.
+const DURATIONS: &str = "caddy_http_request_duration_seconds_count";
 
 /// The request count of each host in Caddy's metrics text, summed over its series (servers and handlers). Hosts
 /// Caddy does not know are counted under its own `_other` label, which names no site.
@@ -26,24 +32,99 @@ pub fn requests_per_host(text: &str) -> BTreeMap<String, u64> {
         let Some(host) = label(labels, "host") else {
             continue;
         };
-        // Prometheus writes counters as floats (`2`, `1.5e+06`); a count is whole.
-        let Some(count) = value
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v >= 0.0)
-        else {
+        let Some(count) = count(value) else {
             continue;
         };
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "a finite, non-negative request count"
-        )]
-        let count = count as u64;
         *hosts.entry(host).or_insert(0) += count;
     }
     hosts
+}
+
+/// How many requests there were, and how many of them got a code from 500.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answers {
+    pub requests: u64,
+    pub failures: u64,
+}
+
+impl Answers {
+    pub fn add(&mut self, more: Self) {
+        self.requests += more.requests;
+        self.failures += more.failures;
+    }
+}
+
+/// What Caddy counted since it loaded the configuration that it has.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Sites {
+    /// When it loaded that, as it says it. It forgets every counter then.
+    pub loaded: Option<String>,
+    /// By server and host, with a space between. Each request is in it once: by the one handler of a site ([`SITE_HANDLER`]), and
+    /// behind an edge cache by the proxy that asks the origin.
+    pub counts: BTreeMap<String, Answers>,
+}
+
+/// The requests that each site got, from Caddy's metrics `text`.
+pub fn sites(text: &str) -> Sites {
+    let mut sites = Sites::default();
+    for line in text.lines() {
+        if let Some(loaded) =
+            line.strip_prefix("caddy_config_last_reload_success_timestamp_seconds ")
+        {
+            sites.loaded = Some(loaded.trim().to_owned());
+            continue;
+        }
+        let (rest, failed) = if let Some(rest) = line.strip_prefix(REQUESTS) {
+            (rest, false)
+        } else if let Some(rest) = line.strip_prefix(DURATIONS) {
+            (rest, true)
+        } else {
+            continue;
+        };
+        let Some((labels, value)) = rest
+            .strip_prefix('{')
+            .and_then(|rest| rest.rsplit_once('}'))
+        else {
+            continue;
+        };
+        let code = || label(labels, "code").and_then(|code| code.parse::<u16>().ok());
+        if failed && code().is_none_or(|code| code < 500) {
+            continue;
+        }
+        let (Some(server), Some(host), Some(count)) =
+            (label(labels, "server"), label(labels, "host"), count(value))
+        else {
+            continue;
+        };
+        let handler = if server == EDGE_CACHE_ORIGIN {
+            "reverse_proxy"
+        } else {
+            SITE_HANDLER
+        };
+        if label(labels, "handler").as_deref() != Some(handler) {
+            continue;
+        }
+        let own = sites.counts.entry(format!("{server} {host}")).or_default();
+        if failed {
+            own.failures += count;
+        } else {
+            own.requests += count;
+        }
+    }
+    sites
+}
+
+/// Prometheus writes counters as floats (`2`, `1.5e+06`); a count is whole.
+fn count(value: &str) -> Option<u64> {
+    let count = value.trim().parse::<f64>().ok();
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a finite, non-negative request count"
+    )]
+    count
+        .filter(|count| count.is_finite() && *count >= 0.0)
+        .map(|count| count as u64)
 }
 
 /// The value of label `name` in a Prometheus label set (`a="x",host="shop.orbit"`).
@@ -188,6 +269,31 @@ caddy_http_requests_in_flight{handler="reverse_proxy",host="a.test",server="s"} 
         );
         assert!(requests_per_host("caddy_http_requests_total{server=\"s\"} 3").is_empty());
         assert!(requests_per_host("caddy_http_requests_total{host=\"a\"} NaN").is_empty());
+    }
+
+    /// Each request once, with the failures of the same site, and nothing of the other handlers.
+    #[test]
+    fn a_site_counts_by_its_one_handler() {
+        let text = format!(
+            r#"{TEXT}caddy_config_last_reload_success_timestamp_seconds 1.7987426566524057e+09
+caddy_http_requests_total{{handler="subroute",host="a.test",server="edge_cache_origin"}} 9
+caddy_http_requests_total{{handler="reverse_proxy",host="a.test",server="edge_cache_origin"}} 1
+caddy_http_request_duration_seconds_count{{code="499",handler="subroute",host="a.test",method="GET",server="s"}} 8
+caddy_http_request_duration_seconds_count{{code="500",handler="subroute",host="a.test",method="GET",server="s"}} 1
+caddy_http_request_duration_seconds_count{{code="502",handler="subroute",host="a.test",method="POST",server="s"}} 1
+caddy_http_request_duration_seconds_bucket{{code="502",handler="subroute",host="a.test",method="POST",server="s",le="5"}} 7
+"#
+        );
+        let found = sites(&text);
+        assert_eq!(found.loaded.as_deref(), Some("1.7987426566524057e+09"));
+        let of = |requests, failures| Answers { requests, failures };
+        assert_eq!(
+            found.counts,
+            BTreeMap::from([
+                ("s a.test".to_owned(), of(2, 2)),
+                ("edge_cache_origin a.test".to_owned(), of(1, 0)),
+            ])
+        );
     }
 
     fn counts(pairs: &[(&str, u64)]) -> BTreeMap<String, u64> {

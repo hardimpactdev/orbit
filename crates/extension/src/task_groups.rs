@@ -47,8 +47,13 @@ pub struct ScheduledTask {
     /// Changes the work must not make.
     #[serde(default)]
     pub excluded_changes: Vec<String>,
-    /// Always `automated`.
+    /// Always `autopilot`, whatever a saved Project schedule says.
+    #[serde(skip_deserializing, default = "autopilot")]
     pub mode: String,
+}
+
+fn autopilot() -> String {
+    "autopilot".to_owned()
 }
 
 /// How a task ended.
@@ -73,7 +78,7 @@ pub trait TaskGroups: Send + Sync + 'static {
     /// Creates a todo task group inside the caller's SQLite transaction.
     fn create_ready(&self, project: i64, draft: ReadyTaskGroup) -> BoxFuture<'_, HostResult<i64>>;
 
-    /// Creates the automated task that goes on in `prepared`, inside the caller's SQLite transaction: it is bound to that
+    /// Creates the autopilot task that goes on in `prepared`, inside the caller's SQLite transaction: it is bound to that
     /// Instance, with its first turn queued, so nothing clones, resets or cleans the checkout. The turn goes out once the
     /// transaction commits. The task names Project schedule run `run` in its source link, and owns the Instance from then
     /// on: its end destroys it. Refuses an Instance that is no such copy, or that another task names.

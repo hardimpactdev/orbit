@@ -25,6 +25,7 @@ pub mod preview;
 pub mod quic;
 pub mod screen;
 pub mod uploads;
+pub mod voice_calls;
 mod wire;
 mod wire_v3;
 
@@ -44,7 +45,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::driver::Command;
 
@@ -251,7 +252,7 @@ pub enum ClientEvent {
     },
     /// Server→desktop agent panel request (`panels.requests`: `panel_open`, `database_query`,
     /// `mcp_connect`, `mcp_call`). Auto-resubscribed on WebSocket reconnect.
-    PanelRequest(conn_contract::source::DesktopPanelRequest),
+    PanelRequest(conn_contract::source::PanelRequestFrame),
     /// Live project annotation queue snapshot (`annotations.subscribe`). Auto-resubscribed on
     /// WebSocket reconnect.
     Annotations {
@@ -271,6 +272,88 @@ pub enum ClientEvent {
 /// Opaque identifier for a generic RPC stream created by [`Connection::stream_json`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StreamId(u64);
+
+/// A stream bound to one session ([`Connection::session_stream`]). Dropping it ends it: a
+/// start that still waits in the driver's queue is not sent, and its payload is gone.
+struct SessionStream {
+    connection: Connection,
+    /// `None`: there was no session to start it on, or the stream has ended.
+    session: Option<u64>,
+    stream_id: StreamId,
+    /// Until the driver sends it.
+    payload: driver::SharedPayload,
+    items: mpsc::Receiver<Value>,
+    /// How the server ended the stream; nothing when the session was lost first.
+    exit: Option<oneshot::Receiver<Result<(), ClientError>>>,
+}
+
+impl SessionStream {
+    /// The next item, then how the stream ended, in place of an item. The loss of the session
+    /// ends it at once, whatever the driver does meanwhile.
+    async fn next(&mut self) -> Result<Value, Result<(), ClientError>> {
+        let lost = || Err(ClientError::Connection("connection closed".to_owned()));
+        let Some(session) = self.session else {
+            return Err(lost());
+        };
+        // What the server sent before the session ended comes first.
+        tokio::select! {
+            biased;
+            item = self.items.recv() => if let Some(item) = item {
+                return Ok(item);
+            },
+            () = self.connection.session_over(session) => {
+                self.session = None;
+                return Err(lost());
+            }
+        }
+        self.session = None;
+        Err(match self.exit.take() {
+            Some(exit) => exit.await.unwrap_or_else(|_| lost()),
+            None => lost(),
+        })
+    }
+
+    /// The server said that it ends the stream: there is nothing to cancel.
+    fn ended(mut self) {
+        self.session = None;
+    }
+
+    /// A unary call about the stream, on its own session. `null` at once when that is over or
+    /// the stream has ended.
+    async fn call(&self, tag: &str, payload: Value) -> Result<Value, ClientError> {
+        let over = Ok(Value::Null);
+        let Some(session) = self.session else {
+            return over;
+        };
+        if self.connection.current_session() != Some(session) {
+            return over;
+        }
+        let (reply, answer) = oneshot::channel();
+        let command = Command::CallOnStream {
+            stream_id: self.stream_id,
+            tag: tag.to_owned(),
+            payload,
+            reply,
+        };
+        if self.connection.cmd_tx.send(command).is_err() {
+            return over;
+        }
+        tokio::select! {
+            biased;
+            answer = answer => answer.unwrap_or(over),
+            () = self.connection.session_over(session) => over,
+        }
+    }
+}
+
+impl Drop for SessionStream {
+    fn drop(&mut self) {
+        let unsent = driver::take_payload(&self.payload).is_some();
+        if self.session.is_some() && !unsent {
+            self.connection.cancel_stream(self.stream_id);
+        }
+    }
+}
 
 /// Transport protocol preference for [`StartOptions::protocol`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -338,23 +421,41 @@ pub struct Connection {
     identity_mismatch: Arc<std::sync::Mutex<Option<String>>>,
     expected_environment: Arc<std::sync::Mutex<Option<String>>>,
     active_transport: Arc<AtomicU8>,
+    /// The session that is up ([`driver::Guards::session`]).
+    session: watch::Receiver<u64>,
     panels: Arc<std::sync::Mutex<PanelSubscriptionState>>,
 }
 
 /// What this connection's `panels.requests` subscription says, kept so a change of
-/// [`Connection::set_hosts_agent_tabs`] can subscribe again with the same input.
+/// [`Connection::set_hosts_agent_tabs`] or [`Connection::set_hosts_panel_groups`] can subscribe
+/// again with the same input.
 #[derive(Debug)]
 struct PanelSubscriptionState {
     hosts_agent_tabs: bool,
-    current: Option<conn_contract::source::DesktopPanelSubscription>,
+    hosts_panel_groups: bool,
+    current: Option<conn_contract::source::PanelSubscriptionFrame>,
 }
 
 impl Default for PanelSubscriptionState {
     fn default() -> Self {
         Self {
             hosts_agent_tabs: true,
+            hosts_panel_groups: false,
             current: None,
         }
+    }
+}
+
+impl PanelSubscriptionState {
+    /// Puts what this client hosts into the current subscription, if there is one. Returns it
+    /// when that changed it. A subscription for Files alone hosts nothing.
+    fn renewed(&mut self) -> Option<conn_contract::source::PanelSubscriptionFrame> {
+        let current = self.current.as_mut()?;
+        let before = current.clone();
+        let hosts = !current.subscription.files_only;
+        current.subscription.hosts_agent_tabs = hosts && self.hosts_agent_tabs;
+        current.hosts_panel_groups = hosts && self.hosts_panel_groups;
+        (*current != before).then(|| current.clone())
     }
 }
 
@@ -421,6 +522,7 @@ impl Connection {
         let active_transport = Arc::new(AtomicU8::new(transport_to_u8(
             TransportKind::WebSocketJsonV2,
         )));
+        let (session_tx, session) = watch::channel(0);
         rt.spawn(driver::run(
             config,
             Arc::clone(&bearer),
@@ -435,6 +537,7 @@ impl Connection {
                 mismatch: Arc::clone(&identity_mismatch),
                 protocol: options.protocol,
                 active_transport: Arc::clone(&active_transport),
+                session: session_tx,
             },
         ));
         let conn = Self {
@@ -450,6 +553,7 @@ impl Connection {
             identity_mismatch,
             expected_environment,
             active_transport,
+            session,
             panels: Arc::default(),
         };
         (conn, events_rx)
@@ -1248,7 +1352,7 @@ impl Connection {
             .panels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let input = conn_contract::source::DesktopPanelSubscription {
+        let subscription = conn_contract::source::DesktopPanelSubscription {
             panel: conn_contract::AgentPanelSubscribeInput { device_name },
             files_thread,
             files_only,
@@ -1257,6 +1361,10 @@ impl Connection {
             // desktop sends no such flag, and the server never asks it. An app whose browser
             // cannot run says so with [`Self::set_hosts_agent_tabs`].
             hosts_agent_tabs: !files_only && panels.hosts_agent_tabs,
+        };
+        let input = conn_contract::source::PanelSubscriptionFrame {
+            subscription,
+            hosts_panel_groups: !files_only && panels.hosts_panel_groups,
         };
         panels.current = Some(input.clone());
         let _ = self.cmd_tx.send(Command::SubscribePanelRequests(input));
@@ -1267,20 +1375,34 @@ impl Connection {
     /// it to open Browser tabs for agents. A live `panels.requests` subscription is renewed with
     /// the new value.
     pub fn set_hosts_agent_tabs(&self, hosts: bool) {
+        self.change_panels(|panels| panels.hosts_agent_tabs = hosts);
+    }
+
+    /// Whether this client answers the actions on open panels and their windows
+    /// ([`conn_contract::source::PanelGroupAction`]). A server sends none before it says so. A
+    /// live `panels.requests` subscription is renewed with the new value.
+    pub fn set_hosts_panel_groups(&self, hosts: bool) {
+        self.change_panels(|panels| panels.hosts_panel_groups = hosts);
+    }
+
+    fn change_panels(&self, change: impl FnOnce(&mut PanelSubscriptionState)) {
         let mut panels = self
             .panels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if panels.hosts_agent_tabs == hosts {
-            return;
+        change(&mut panels);
+        if let Some(input) = panels.renewed() {
+            let _ = self.cmd_tx.send(Command::SubscribePanelRequests(input));
         }
-        panels.hosts_agent_tabs = hosts;
-        if let Some(input) = panels.current.as_mut() {
-            input.hosts_agent_tabs = hosts && !input.files_only;
-            let _ = self
-                .cmd_tx
-                .send(Command::SubscribePanelRequests(input.clone()));
-        }
+    }
+
+    /// What this connection subscribes to `panels.requests` with, now and after each reconnect.
+    /// `None` while it listens to none.
+    #[must_use]
+    pub fn panel_subscription(&self) -> Option<conn_contract::source::PanelSubscriptionFrame> {
+        let panels = self.panels.lock();
+        let panels = panels.unwrap_or_else(std::sync::PoisonError::into_inner);
+        panels.current.clone()
     }
 
     pub fn same_connection(&self, other: &Self) -> bool {
@@ -1442,6 +1564,51 @@ impl Connection {
             tx,
         });
         (stream_id, rx)
+    }
+
+    /// The session that is up now. `None` while the driver connects, waits or has stopped.
+    fn current_session(&self) -> Option<u64> {
+        self.session.has_changed().ok()?;
+        Some(*self.session.borrow()).filter(|session| *session != 0)
+    }
+
+    /// Resolves once `session` is no longer the one that is up.
+    async fn session_over(&self, session: u64) {
+        // An error means that the driver has stopped.
+        let _ = self
+            .session
+            .clone()
+            .wait_for(|current| *current != session)
+            .await;
+    }
+
+    /// [`Self::stream_json`] for a stream that only means something on the session that is up
+    /// now. Without one nothing is queued, and the stream has ended. It is never sent on another
+    /// session.
+    fn session_stream(&self, tag: &str, payload: Value) -> SessionStream {
+        let stream_id = StreamId(self.next_stream_id.fetch_add(1, Ordering::Relaxed));
+        let (tx, items) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let (exit, exited) = oneshot::channel();
+        let session = self.current_session();
+        let payload = Arc::new(std::sync::Mutex::new(session.map(|_| payload)));
+        if let Some(session) = session {
+            let _ = self.cmd_tx.send(Command::StartSessionStream {
+                session,
+                stream_id,
+                tag: tag.to_owned(),
+                payload: Arc::clone(&payload),
+                tx,
+                exit,
+            });
+        }
+        SessionStream {
+            connection: self.clone(),
+            session,
+            stream_id,
+            payload,
+            items,
+            exit: Some(exited),
+        }
     }
 
     /// Cancels an active stream started by [`Self::stream_json`].

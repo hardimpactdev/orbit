@@ -20,8 +20,8 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as
 use std::path::{Component, Path, PathBuf};
 
 use orbit_proto::ios_delivery::{
-    MACOS_IOS_DELIVERY_CAPABILITY, is_valid_device_alias as is_valid_ios_device_alias,
-    is_valid_repository,
+    IOS_DELIVERY_BULK_INPUT_CAPABILITY, MACOS_IOS_DELIVERY_CAPABILITY,
+    is_valid_device_alias as is_valid_ios_device_alias, is_valid_repository,
 };
 use orbit_proto::macos_app_install::{ApprovedMacApp, MacAppInstallScope};
 use orbit_proto::macos_signing::{
@@ -966,8 +966,13 @@ pub(crate) fn discover_local_capabilities_with_security(
 
     match load_ios_delivery_with_security(state_dir, enforce_root_ownership) {
         Ok(Some(policy)) => {
-            caps.capabilities
-                .push(MACOS_IOS_DELIVERY_CAPABILITY.to_owned());
+            caps.capabilities.extend(
+                [
+                    MACOS_IOS_DELIVERY_CAPABILITY,
+                    IOS_DELIVERY_BULK_INPUT_CAPABILITY,
+                ]
+                .map(str::to_owned),
+            );
             caps.ios_delivery_targets = policy.advertised_targets();
         }
         Ok(None) => {}
@@ -3434,10 +3439,12 @@ allowed_safari_js = ["background.js", "content.js"]
 
         // Capability discovery exposes ONLY opaque app.id -> sorted device_aliases.
         let caps = discover_local_capabilities_with_security(dir.path(), false);
-        assert!(
-            caps.capabilities
-                .contains(&MACOS_IOS_DELIVERY_CAPABILITY.to_owned())
-        );
+        for capability in [
+            MACOS_IOS_DELIVERY_CAPABILITY,
+            IOS_DELIVERY_BULK_INPUT_CAPABILITY,
+        ] {
+            assert!(caps.capabilities.iter().any(|c| c == capability));
+        }
         assert_eq!(
             caps.ios_delivery_targets,
             BTreeMap::from([

@@ -52,7 +52,7 @@ pub(super) fn unscaled(quad: &Quad, scale: f32) -> Bounds<Pixels> {
 }
 
 /// The cards in the last frame, from left to right, found by their fill alone.
-fn cards(window: &gpui_kit::Window, tokens: &Tokens) -> Vec<(Bounds<Pixels>, Quad)> {
+pub(super) fn cards(window: &gpui_kit::Window, tokens: &Tokens) -> Vec<(Bounds<Pixels>, Quad)> {
     let scale = window.scale_factor();
     let end = window.viewport_size().height - px(4.0);
     let mut cards: Vec<_> = window
@@ -586,7 +586,9 @@ impl Shown {
         match self {
             Self::Tab("diff") => RightPanelTab::Diff,
             Self::Tab("device") => RightPanelTab::Device,
-            Self::Tab("pull-requests") => RightPanelTab::PullRequests,
+            Self::Tab("mission-control") => {
+                RightPanelTab::Addon(conn_state::MISSION_CONTROL_ADDON_ID.to_owned())
+            }
             Self::Tab("browser") => RightPanelTab::Browser,
             Self::Tab(other) => panic!("no tab {other}"),
             Self::FileTree | Self::FileSource | Self::FileTable => RightPanelTab::Files,
@@ -712,7 +714,7 @@ fn what_a_card_shows_leaves_its_corners_to_the_outer_shell() {
         Shown::Tab("device"),
         #[cfg(feature = "panel-database")]
         Shown::DatabaseRows,
-        Shown::Tab("pull-requests"),
+        Shown::Tab("mission-control"),
         #[cfg(feature = "panel-web-toolbar")]
         Shown::DockedPage,
     ];

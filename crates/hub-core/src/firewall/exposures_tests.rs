@@ -1498,7 +1498,7 @@ async fn an_enabled_extension_declares_the_ports_of_its_services(app: Applicatio
     let uses = EXPORTER.lock().unwrap().exposures.clone();
     let op = crate::operations::record("watched", "proof.path", json!({})).await;
     let replaced = crate::operations::run_and_wait(&state, op.unwrap(), move |state| async move {
-        crate::firewall::paths::open_extension(&state, &uses).await?;
+        drop(crate::firewall::paths::open_extension(&state, &uses).await?);
         declare(Some(&[]));
         assert_eq!(only(open(&state, "watched").await, "exporter"), host);
         Ok(json!({}))
@@ -2316,6 +2316,9 @@ async fn a_number_from_an_earlier_release_carries_no_exposures(app: Application)
     let node = async || db::get_node("data").await.unwrap().unwrap().firewall;
     let first = node().await;
     assert!(first.exposures.is_some());
+    // As that release does, it keeps the former number.
+    let kept = "INSERT INTO firewall_revisions (node, revision, digest) SELECT id, firewall_revision, firewall_digest FROM nodes WHERE name = 'data'";
+    sql(kept).unwrap().statement().await.unwrap();
     let number = "UPDATE nodes SET firewall_revision = firewall_revision + 1 WHERE name = 'data'";
     sql(number).unwrap().statement().await.unwrap();
     assert_eq!(node().await.exposures, None);
@@ -2664,4 +2667,122 @@ async fn an_upstream_leads_where_its_own_node_resolves_it(app: Application) {
     }
     assert_eq!(dials("http://203.0.113.9:3000"), ["bare public:3000"]);
     assert_eq!(dials("https://silent.example.test"), ["silent public:443"]);
+}
+
+/// A Router that may still hold an earlier configuration is no holder of the fleet Mailpit. Its record opens nothing, except the
+/// way that a site of its own still takes to a strict node which left the Cluster.
+#[laravel::test(app = app)]
+async fn a_kept_router_configuration_opens_only_the_way_of_its_own_sites(app: Application) {
+    let state = crate::testing::state(&app).await;
+    for (name, last) in [("router", 10), ("former", 11), ("member", 12)] {
+        node(name, last, &["app-prod"]).await;
+        lan(name, last).await;
+    }
+    let cluster = cluster_of("production", &["router", "member"]).await;
+    routes_through(cluster, "router", "active", None, State::Active).await;
+    active_route("shop.prod", "former", "private").await;
+    let over_lan = async || {
+        let web = only(open(&state, "former").await, "web").into_iter();
+        web.filter(|(name, _)| name == "web-443-tcp-lan")
+            .map(|(_, who)| who)
+            .collect::<Vec<_>>()
+    };
+    let now = chrono::Utc::now();
+    db::clusters::router_pending(cluster, "router", now)
+        .await
+        .unwrap();
+    db::clusters::router_pending(cluster, "former", now)
+        .await
+        .unwrap();
+    let strict = async |access| db::firewall::set_access("former", access).await.unwrap();
+    strict(Access::Strict).await;
+    assert_eq!(over_lan().await, [""; 0]);
+    assert_eq!(db::clusters::departing_mail_holders().await.unwrap(), []);
+    assert_eq!(db::clusters::departing_nodes().await.unwrap().len(), 2);
+
+    let site = active_route("live.example.test", "router", "public").await;
+    db::sql("UPDATE routes SET upstream = 'https://shop.prod' WHERE id = ?1")
+        .unwrap()
+        .bind(site)
+        .statement()
+        .await
+        .unwrap();
+    assert_eq!(over_lan().await, ["router"]);
+    let given = derived(&state, "former").await;
+    // A node with legacy access keeps the firewall it has. What strict access would give it is the same all the same.
+    strict(Access::Legacy).await;
+    assert_eq!(over_lan().await, [""; 0]);
+    let as_if = async || {
+        let records = Records::load(&state, None).await.unwrap();
+        let as_if = records.derive_strict("former").unwrap();
+        let former = records.node("former").unwrap();
+        assert_eq!(former.firewall.access, Access::Legacy);
+        (as_if, records.derive(former))
+    };
+    let (strictly, now_held) = as_if().await;
+    assert_eq!(strictly, given);
+    assert_ne!(strictly, now_held);
+    db::clusters::router_settled(cluster, "router")
+        .await
+        .unwrap();
+    let (strictly, now_held) = as_if().await;
+    assert_eq!(strictly, now_held);
+    strict(Access::Strict).await;
+    assert_eq!(over_lan().await, [""; 0]);
+
+    // A node that owes its access rule is no Router, whatever its sites proxy to: nothing opens for it, nobody doubts where it
+    // dials, and no other record of it begins or ends with that one.
+    for node in ["router", "former"] {
+        db::clusters::rule_owed(cluster, node, now).await.unwrap();
+    }
+    assert_eq!(over_lan().await, [""; 0]);
+    let records = Records::load(&state, None).await.unwrap();
+    assert!(!records.is_pending("router"));
+    assert!(db::clusters::departures("router").await.unwrap().is_empty());
+    let routers = db::clusters::departing_nodes().await.unwrap();
+    assert_eq!(routers, [("former".to_owned(), cluster)]);
+    let owed = db::clusters::owed_rules().await.unwrap();
+    let both = ["former", "router"].map(|node| (node.to_owned(), cluster));
+    assert_eq!(owed, both);
+    db::clusters::rule_confirmed(cluster, "former")
+        .await
+        .unwrap();
+    assert_eq!(db::clusters::departing_nodes().await.unwrap(), routers);
+
+    // That a node is closed is no more than a memory: nothing is due for it, it opens nothing, and it is this Cluster's alone.
+    let owed = db::clusters::owed_rules().await.unwrap();
+    let closed = async |id| db::clusters::is_site_closed(id, "former").await.unwrap();
+    assert!(!closed(cluster).await);
+    db::clusters::site_closed(cluster, "former", now)
+        .await
+        .unwrap();
+    db::clusters::rule_confirmed(cluster, "former")
+        .await
+        .unwrap();
+    assert!(closed(cluster).await && !closed(cluster + 1).await);
+    assert!(
+        !db::clusters::is_site_closed(cluster, "router")
+            .await
+            .unwrap()
+    );
+    assert_eq!(db::clusters::owed_rules().await.unwrap(), owed);
+    assert_eq!(db::clusters::departing_nodes().await.unwrap(), routers);
+    assert_eq!(over_lan().await, [""; 0]);
+    db::clusters::site_opened(cluster, "former").await.unwrap();
+    assert!(!closed(cluster).await);
+    assert_eq!(db::clusters::departing_nodes().await.unwrap(), routers);
+
+    // The holder of the fleet Mailpit is the one that a Router still brings visitors, and only while it is no member.
+    db::sql("UPDATE routes SET fleet_mailpit = 1 WHERE domain = 'shop.prod'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let holders = db::clusters::departing_mail_holders().await.unwrap();
+    assert_eq!(holders, [("former".to_owned(), cluster)]);
+    assert_eq!(over_lan().await, ["router"]);
+    db::clusters::add_member(cluster, "former", now)
+        .await
+        .unwrap();
+    assert_eq!(db::clusters::departing_mail_holders().await.unwrap(), []);
 }

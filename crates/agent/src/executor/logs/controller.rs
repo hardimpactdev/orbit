@@ -1,4 +1,5 @@
-//! Starts and stops log streams to match the Hub's list, and publishes their events on NATS.
+//! Starts and stops log streams to match the Hub's list, and publishes their events on NATS. Over the message bus each log has a
+//! stream of its own ([`Hub::open`]).
 //!
 //! Ported from the old Orbit agent's `apps/agent/src/logs/controller.rs` (ADR 0153): the same reconcile, the same
 //! re-sent end for a stream the list still names, and the same fail-closed stop after 60 seconds without a list. The
@@ -7,24 +8,28 @@
 //! (its observer's supervisor restarted it); here a reader that panics only ends its stream with
 //! `source_unavailable`.
 use super::{
-    Source, StreamSpec, docker, journal, laravel,
+    MAX_STREAMS, Source, StreamSpec, docker,
+    events::Frame,
+    journal, laravel,
     laravel::{LaravelTail, Unavailable},
     limits::{
         AgentBucket, LIST_UNAVAILABLE, LineSink, SOURCE_UNAVAILABLE, StreamQueue, agent_bucket,
     },
 };
 use futures::FutureExt as _;
+use orbit_agent::hub_calls::{LOG_LIMIT, Log};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::JoinHandle,
     time::Instant,
 };
+use tokio_util::task::AbortOnDropHandle;
 
 /// Without a list for this long, every stream stops.
 pub const FAIL_CLOSED: Duration = Duration::from_secs(60);
@@ -46,6 +51,8 @@ type Apply = (Vec<StreamSpec>, oneshot::Sender<Value>);
 pub struct Hub {
     registry: Arc<Mutex<Registry>>,
     agent: AgentBucket,
+    /// Room for the streams that their readers opened one by one.
+    slots: Arc<Semaphore>,
     lists: Option<mpsc::UnboundedSender<Apply>>,
 }
 
@@ -62,24 +69,27 @@ impl Hub {
         Self {
             registry: Arc::default(),
             agent: agent_bucket(),
+            slots: Arc::new(Semaphore::new(MAX_STREAMS)),
             lists: None,
         }
     }
 
-    /// Starts the controller and the publisher. Each stream's events go to `subject(stream)`.
-    pub fn start(
-        client: async_nats::Client,
-        subject: impl Fn(&str) -> String + Send + 'static,
-    ) -> Self {
+    /// Starts the controller. The events of the streams on its list wait for [`Self::publish`].
+    pub fn start() -> Self {
         let (lists, receiver) = mpsc::unbounded_channel();
         let hub = Self {
             registry: Arc::default(),
             agent: agent_bucket(),
+            slots: Arc::new(Semaphore::new(MAX_STREAMS)),
             lists: Some(lists),
         };
         tokio::spawn(run_controller(hub.clone(), receiver, spawn_stream));
-        tokio::spawn(publish(hub.clone(), client, subject));
         hub
+    }
+
+    /// Publishes each listed stream's events on NATS, to `subject(stream)`, for as long as it is polled.
+    pub async fn publish(self, client: async_nats::Client, subject: impl Fn(&str) -> String) {
+        publish(self, client, subject).await;
     }
 
     /// Locks the registry. Holders only update its maps, so it is never poisoned by a panic while held.
@@ -104,9 +114,33 @@ impl Hub {
             .map_err(|_| "the log stream controller stopped".into())
     }
 
+    /// Opens the stream `spec` for one reader of its own, beside those of the list. It ends with the answer.
+    pub fn open(&self, spec: StreamSpec) -> Result<Stream, String> {
+        self.open_with(spec, spawn_stream)
+    }
+
+    fn open_with(
+        &self,
+        spec: StreamSpec,
+        start: impl FnOnce(StreamSpec, Arc<StreamQueue>) -> JoinHandle<()>,
+    ) -> Result<Stream, String> {
+        let slot = Arc::clone(&self.slots).try_acquire_owned();
+        let slot = slot
+            .map_err(|_| format!("{LOG_LIMIT}: the node serves {MAX_STREAMS} live logs already"))?;
+        let queue = Arc::new(StreamQueue::new(spec.id.clone(), Arc::clone(&self.agent)));
+        let source = AbortOnDropHandle::new(start(spec, Arc::clone(&queue)));
+        Ok(Stream {
+            queue,
+            source,
+            due: VecDeque::new(),
+            finished: false,
+            _slot: slot,
+        })
+    }
+
     /// The events that are due at `now`, by stream, at most one batch per stream every 250 ms. A stream whose end goes
     /// out leaves the registry and is remembered as ended.
-    fn flush(&self, now: Instant) -> Vec<(String, Vec<super::events::Frame>)> {
+    fn flush(&self, now: Instant) -> Vec<(String, Vec<Frame>)> {
         let streams: Vec<_> = self.registry().streams.values().cloned().collect();
         let mut out = Vec::new();
         for queue in streams {
@@ -151,6 +185,42 @@ impl Hub {
             )
             .collect();
         Value::Array(states)
+    }
+}
+
+/// One stream with a reader of its own. While the reader takes nothing the source goes on, and lines past the stream's queue
+/// count as dropped. Dropped, it ends the source.
+pub struct Stream {
+    queue: Arc<StreamQueue>,
+    source: AbortOnDropHandle<()>,
+    due: VecDeque<Frame>,
+    finished: bool,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl Log for Stream {
+    async fn next(&mut self) -> Option<Vec<u8>> {
+        loop {
+            while let Some(frame) = self.due.pop_front() {
+                if let Ok(body) = serde_json::to_vec(&frame) {
+                    return Some(body);
+                }
+            }
+            if self.finished {
+                return None;
+            }
+            // Before the queue is read, so that nothing the source left there is missed.
+            if self.source.is_finished() {
+                self.queue.end(SOURCE_UNAVAILABLE);
+            }
+            if let Ok(flush) = self.queue.flush(Instant::now()) {
+                self.finished = flush.finished;
+                self.due = flush.frames.into();
+            }
+            if self.due.is_empty() && !self.finished {
+                tokio::time::sleep(FLUSH_TICK).await;
+            }
+        }
     }
 }
 
@@ -422,6 +492,98 @@ mod tests {
             h.registry().streams[&id].end_reason(),
             Some(LIST_UNAVAILABLE)
         );
+    }
+
+    /// What a stream of its own sends until `last`, as the Hub reads it.
+    async fn read(stream: &mut Stream, last: &str) -> Vec<Value> {
+        let mut frames = Vec::new();
+        let read = async {
+            loop {
+                let frame = stream.next().await.expect("the stream goes on");
+                let frame: Value = serde_json::from_slice(&frame).unwrap();
+                let ended = frame["data"]["lines"]
+                    .as_array()
+                    .is_some_and(|lines| lines.iter().any(|line| line == last))
+                    || frame["event"] == last;
+                frames.push(frame);
+                if ended {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), read)
+            .await
+            .unwrap();
+        frames
+    }
+
+    /// A real source, an application's log, read by one reader: the newest lines, those that follow, redacted, and the end when
+    /// the log goes away.
+    #[tokio::test]
+    async fn a_stream_of_its_own_follows_a_log_and_says_when_it_went_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = root.join("srv/shop/storage/logs");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("laravel.log");
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        let spec = StreamSpec {
+            id: "c".repeat(32),
+            lines: 2,
+            source: Source::Laravel {
+                root: root.display().to_string(),
+                mount: None,
+                application: "/srv/shop".into(),
+                forbidden: Vec::new(),
+            },
+        };
+        let mut stream = hub().open(spec).unwrap();
+        let first = read(&mut stream, "three").await;
+        assert_eq!(first[0]["event"], "log.lines");
+        assert_eq!(first[0]["data"]["stream"], "c".repeat(32));
+        assert_eq!(first[0]["data"]["lines"], json!(["two", "three"]));
+        use std::io::Write as _;
+        let mut log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        writeln!(log, "DB_PASSWORD=synthetic-hunter2\nfour").unwrap();
+        let next = read(&mut stream, "four").await;
+        assert!(!json!(next).to_string().contains("hunter2"), "{next:?}");
+    }
+
+    /// Dropping the stream ends its source, and leaves room for another one. A source that ended is told last.
+    #[tokio::test]
+    async fn a_dropped_stream_ends_its_source_and_a_node_serves_only_so_many() {
+        let hub = hub();
+        let source = Arc::new(());
+        let start = |_: StreamSpec, _: Arc<StreamQueue>| {
+            let held = Arc::clone(&source);
+            tokio::spawn(async move {
+                let _held = held;
+                std::future::pending().await
+            })
+        };
+        let mut streams: Vec<_> = (0..MAX_STREAMS)
+            .map(|_| hub.open_with(spec("a"), start).unwrap())
+            .collect();
+        let refused = hub.open_with(spec("a"), start).err().unwrap();
+        assert!(refused.starts_with("log.limit: "), "{refused}");
+        assert_eq!(Arc::strong_count(&source), MAX_STREAMS + 1);
+        streams.pop();
+        while Arc::strong_count(&source) > MAX_STREAMS {
+            tokio::task::yield_now().await;
+        }
+        let gone = |_: StreamSpec, queue: Arc<StreamQueue>| {
+            tokio::spawn(async move {
+                queue.push("last words".into());
+            })
+        };
+        let mut stream = hub.open_with(spec("b"), gone).unwrap();
+        let frames = read(&mut stream, "log.ended").await;
+        assert_eq!(frames[0]["data"]["lines"], json!(["last words"]));
+        assert_eq!(frames[1]["data"]["reason"], SOURCE_UNAVAILABLE);
+        assert_eq!(stream.next().await, None);
     }
 
     #[test]

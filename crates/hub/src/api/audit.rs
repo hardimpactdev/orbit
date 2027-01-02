@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::db::{self, activities::NewActivity};
 
-use super::ApiError;
+use super::{ApiError, Recorded};
 
 /// The header that carries a request's id, both ways.
 #[derive(Clone)]
@@ -128,6 +128,8 @@ async fn target_node(kind: &str, id: &str) -> db::Result<Option<String>> {
 pub(crate) struct Call<'a> {
     pub request_id: &'a str,
     pub command: &'a str,
+    /// Which calls of the command are recorded.
+    pub activity: Recorded,
     pub method: &'a Method,
     pub path: &'a str,
     pub caller_node: Option<String>,
@@ -152,7 +154,7 @@ impl Call<'_> {
         let failed = status.as_u16() >= 400;
         if !failed
             && matches!(*self.method, Method::GET | Method::HEAD)
-            && (self.command.starts_with("activity:")
+            && (self.activity == Recorded::Failures
                 || db::activities::read_sampled(
                     self.command,
                     self.caller_ip.as_deref(),
@@ -178,7 +180,7 @@ impl Call<'_> {
         });
         let error = &body["error"];
         let method = self.method.as_str();
-        db::activities::insert(&NewActivity {
+        db::activities::insert_request(&NewActivity {
             request_id: self.request_id.to_owned(),
             command: self.command.to_owned(),
             method: method.to_owned(),
@@ -218,8 +220,9 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
     let command = route
         .as_ref()
         .and_then(|(uri, _)| super::operation(&method, uri))
-        .filter(|op| op.audit)
-        .map(|op| op.name);
+        .filter(|op| op.audit());
+    let activity = command.map_or(Recorded::Nothing, |op| op.activity);
+    let command = command.map(|op| op.name);
     let mut input = Value::Null;
     let mut query = Value::Null;
     let mut body_error = None;
@@ -285,6 +288,7 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
     Call {
         request_id: &request_id,
         command,
+        activity,
         method: &method,
         path: &path,
         caller_node,

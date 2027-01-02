@@ -11,6 +11,8 @@ Deploys a Project's `default` development Instance: moves the default's Incus co
 curl -X POST https://hub.example/api/v1/instances/12/deploy
 ```
 
+A configured `default-aarch64` follows the primary default's seed commit. Its deployment runs the same development steps locally and queues behind copies that are using the seed. A failed build stays out of placement. To retry, deploy the ARM64 default by ID without a commit. An explicit commit must match the primary seed.
+
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).

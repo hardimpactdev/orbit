@@ -13,8 +13,8 @@ use orbit_hub_operations::{
 };
 use orbit_hub_shared_operations::{
     Access, Auth, Body, ConnMe, ErrorBody, HeldSession, Method, Operation, OperationRecord,
-    Response, Schema, conn_environment_session as session, conn_me, instance_wake as wake,
-    operation_show as show,
+    Response, Schema, TaskTarget, conn_environment_session as session, conn_me,
+    instance_wake as wake, operation_show as show,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -342,7 +342,11 @@ fn agrees<T: DeserializeOwned>(name: &str, sample: &Value) {
 fn derived_schemas_agree_with_the_wire_types() {
     let fixture: Value = serde_json::from_str(SESSION_FIXTURE).expect("fixture");
     agrees::<HeldSession>("ConnHeldSession", &fixture["held"]["answer"]["data"]);
-    agrees::<OperationRecord>("Operation", &fixture["succeeded"]["answer"]["data"]);
+    let task = json!({ "type": "task", "id": 1684, "name": "ABC-12", "title": "t" });
+    agrees::<TaskTarget>("TaskTarget", &task);
+    let mut about_a_task = fixture["succeeded"]["answer"]["data"].clone();
+    about_a_task["target"] = task;
+    agrees::<OperationRecord>("Operation", &about_a_task);
     let refusal = json!({ "error": { "code": "c", "message": "m", "details": { "k": 1 } } });
     agrees::<ErrorBody>("ErrorResponse", &refusal);
     let me: Value = serde_json::from_str(include_str!("../../conn-me.json")).expect("conn-me.json");
@@ -365,6 +369,7 @@ fn derived_schemas_agree_with_the_wire_types() {
             "OperationEnvelope",
             "Operation",
             "OperationStatus",
+            "TaskTarget",
             "ErrorResponse",
             "ConnMe",
             "InstanceResolution",
@@ -389,6 +394,7 @@ fn derived_schemas_agree_with_the_wire_types() {
             "DnsProbeOutcome",
             "PrivateRouteHealth",
             "NodeRemoteControlStatus",
+            "NodeRemoteControlTerminalStatus",
             "NodeDevices",
             "DevicePlatformStatus",
             "DeviceToken",
@@ -445,6 +451,77 @@ fn node_and_receipt_share_an_optional_nullable_kernel() {
             "Node.{field}"
         );
     }
+}
+
+/// A node reads the Hub's origin from both whoami answers when the Hub has one, and its seed under both names only where the
+/// Hub issues it. An app built before either decodes the same required members as before.
+#[test]
+fn the_hub_url_and_the_node_seed_are_additive_and_a_seed_is_only_in_credentials() {
+    let doc = document();
+    let answer = |path: &str, method: &str| {
+        doc["paths"][path][method]["responses"]["200"]["content"]["application/json"]["schema"]
+            .clone()
+    };
+    let who = answer("/api/v1/nodes/whoami", "get");
+    let enrolled = answer("/api/v1/nodes/whoami/enroll", "post");
+    for schema in [&who, &enrolled] {
+        let data = &schema["properties"]["data"];
+        assert_eq!(data["properties"]["hub_url"]["type"], "string");
+        let required = data["required"].as_array().expect("required");
+        assert!(!required.contains(&json!("hub_url")));
+        assert!(required.contains(&json!("nats_url")));
+        assert!(!data.to_string().contains("_seed\""));
+    }
+    assert!(who["properties"].get("credentials").is_none());
+
+    let schemas = &doc["components"]["schemas"];
+    let credentials = &schemas["NodeCredentials"];
+    assert_eq!(credentials["required"], json!(["nats_seed", "node_seed"]));
+    let members = credentials["properties"].as_object().expect("properties");
+    assert_eq!(members.len(), 2);
+    let rekeyed = answer("/api/v1/nodes/{node}/credentials", "post");
+    for schema in [&enrolled, &rekeyed] {
+        assert_eq!(
+            schema["properties"]["credentials"]["$ref"],
+            "#/components/schemas/NodeCredentials"
+        );
+    }
+
+    let node = &schemas["Node"];
+    for absent in ["hub_url", "nats_seed", "node_seed"] {
+        assert!(node["properties"].get(absent).is_none(), "Node.{absent}");
+    }
+    assert_eq!(
+        node["properties"]["transport"]["enum"],
+        json!(["bus", "nats", null])
+    );
+    let required = node["required"].as_array().expect("required");
+    assert!(!required.contains(&json!("transport")));
+}
+
+/// Only a caller who can connect gets `rex_url`, and only a node that reported gets a status, so both stay optional.
+#[test]
+fn node_terminal_status_and_url_are_optional() {
+    let doc = document();
+    let schemas = &doc["components"]["schemas"];
+    let node = &schemas["Node"];
+    for field in ["remote_control_terminal", "rex_url"] {
+        let required = node["required"].as_array().expect("required");
+        assert!(!required.contains(&json!(field)), "Node.{field}");
+        assert!(node["properties"][field].is_object(), "Node.{field}");
+    }
+    assert_eq!(
+        node["properties"]["remote_control_terminal"]["$ref"],
+        "#/components/schemas/NodeRemoteControlTerminalStatus"
+    );
+    assert_eq!(
+        schemas["NodeRemoteControlTerminalStatus"]["enum"],
+        json!(["off", "not_installed", "starting", "ready", "failed"])
+    );
+    assert_eq!(
+        schemas["NodeRoleSettings"]["properties"]["remote_control_terminal"]["type"],
+        json!(["boolean", "null"])
+    );
 }
 
 /// Node's WireGuard and broker health are always-written objects whose own `status` says `unknown`, optional in the
@@ -997,6 +1074,17 @@ fn task_list_documents_summary_lanes_and_page_totals() {
     ] {
         assert_eq!(fields[name]["type"], kind, "{name}");
         assert_eq!(fields[name], schemas["Task"]["properties"][name], "{name}");
+    }
+    // Both are live, and the reads that show them say so with their charts.
+    for name in ["tokens", "line_diff"] {
+        let text = fields[name]["description"].as_str().expect("description");
+        assert!(text.contains("about every 20 seconds"), "{name}");
+        for flow in [
+            include_str!("../../../docs/flows/task/list.mmd"),
+            include_str!("../../../docs/flows/task/show.mmd"),
+        ] {
+            assert!(flow.contains(&format!("`{name}`")), "{name}");
+        }
     }
     for name in ["state", "checks"] {
         let field = &fields["pull_request"]["properties"][name];

@@ -1,12 +1,20 @@
-use chrono::{DateTime, Datelike, SubsecRound, TimeDelta, Utc};
-use orbit_extension::{Host, task_insights::TaskInsights};
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Datelike, DurationRound, SubsecRound, TimeDelta, Utc};
+use orbit_extension::{
+    Host,
+    task_insights::{FactsCall, PAGE, TaskInsights, rfc3339},
+};
+use orbit_proto::rpc::kind;
 
 use super::*;
+use crate::api::metrics_node_tests::{self as metrics_node, MetricsNode};
 use crate::db;
 
 const PATH: &str = "/api/v1/task-insights";
 const TOOL: &str = "task-insights";
 const SCRAPE: &str = "/api/v1/metrics/task-insights";
+const COUNTERS: &str = "/api/v1/metrics/counters";
 
 async fn project(s: &TestState, slug: &str) -> i64 {
     let (status, body) = call(
@@ -213,10 +221,33 @@ async fn operator(task: i64, command: &str, at: DateTime<Utc>) {
     .unwrap();
 }
 
+/// The report after the background told the node what changed.
 async fn report(s: &TestState, query: &str) -> Value {
-    let (status, body) = call(s, Method::GET, &format!("{PATH}?{query}"), None).await;
+    let (status, body) = metrics_node::read(s, &format!("{PATH}?{query}")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body["data"].clone()
+}
+
+/// The report is refused over HTTP and MCP because of `reason`.
+async fn unavailable(s: &TestState, reason: &str) {
+    let (status, http) = call(s, Method::GET, PATH, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{http}");
+    let (mcp, is_error) = tool(s, TOOL, json!({})).await;
+    assert!(is_error);
+    assert_eq!(mcp["status"], 503);
+    for body in [http, mcp] {
+        assert_eq!(code(&body), "task_insights.unavailable");
+        assert_eq!(body["error"]["details"], json!({"reason": reason}));
+        assert!(body.get("data").is_none());
+    }
+}
+
+/// Up to which revision the page goes.
+fn upto(page: &FactsCall) -> u64 {
+    let FactsCall::Apply(page) = page else {
+        panic!("{page:?} is no page");
+    };
+    page.upto
 }
 
 fn empty_summary() -> Value {
@@ -252,7 +283,7 @@ fn bucket<'a>(rows: &'a Value, field: &str, key: &str) -> (&'a Value, u64) {
     (found, others)
 }
 
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application) {
     let s = state(&app).await;
     let host = app.resolve::<dyn Host>().await;
@@ -268,16 +299,18 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
     assert_eq!(body["status"], 409);
     assert_eq!(code(&body), "extension.disabled");
     assert_eq!(
-        insights
-            .summary(&*host, None, now - TimeDelta::days(1)..now)
-            .await
-            .unwrap_err()
-            .code,
+        insights.rolling(&*host, now).await.unwrap_err().code,
         "extension.disabled"
     );
 
     enable_tasks(&s).await;
     assert!(tool_names(&s).await.iter().any(|name| name == TOOL));
+    // Only the Metrics node computes the report, and only once its copy of the task facts is complete.
+    unavailable(&s, "metrics_missing").await;
+    let metrics = MetricsNode::place(&app, &s).await;
+    unavailable(&s, "catching_up").await;
+    assert_eq!(metrics.pages().len(), 0, "a request seeds nothing");
+    metrics_node::tick().await.unwrap();
     let alpha = project(&s, "alpha").await;
     let beta = project(&s, "beta").await;
     let idle = project(&s, "idle").await;
@@ -663,9 +696,14 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
             .sum::<u64>(),
         4
     );
-    let projects = insights.summary(&*host, None, from..to).await.unwrap();
-    assert_eq!(data["projects"], json!(projects));
+    assert_eq!(data["projects"].as_array().unwrap().len(), 2);
     assert_eq!(data["projects"][0]["project_id"], alpha);
+    // 60 seconds twice, 90 and 250. Three verdicts on the first task and one on the fixed one.
+    assert_eq!(
+        data["projects"][0]["cycle_time_seconds"],
+        json!({"samples": 4, "p50": 60.0, "p90": 250.0, "p95": 250.0})
+    );
+    assert_eq!(data["projects"][0]["review_rounds"], 4);
     assert_eq!(
         data["projects"][0]["throughput"],
         json!({"completed": 3, "failed": 1, "merged": 3})
@@ -744,6 +782,23 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
     assert_eq!(found["tokens"], Value::Null);
     assert_eq!(report(&s, "").await["period"], "30d");
 
+    // What the node got comes again, all of it and out of order: nothing counts twice. Its next process has the same copy.
+    let pages = metrics.pages();
+    assert!(pages.len() > 1);
+    let repeated = pages.iter().chain(pages.iter().rev());
+    for page in repeated {
+        metrics.sync(page.clone());
+    }
+    for _ in 0..2 {
+        let sent = metrics.pages().len();
+        assert_eq!(
+            timeless(report(&s, "period=24h").await),
+            timeless(data.clone())
+        );
+        assert_eq!(metrics.pages().len(), sent, "nothing was missing");
+        metrics.restart();
+    }
+
     for query in [
         "period=forever",
         "period=2h",
@@ -757,10 +812,11 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
     }
 }
 
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn tasks_insights_answer_short_periods_over_http_and_mcp(app: Application) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let metrics = MetricsNode::start(&app, &s).await;
     let alpha = project(&s, "alpha").await;
     let beta = project(&s, "beta").await;
     let now = Utc::now();
@@ -768,6 +824,8 @@ async fn tasks_insights_answer_short_periods_over_http_and_mcp(app: Application)
     for _ in 0..2 {
         task(beta, None, "completed", None, Some(now), None, None).await;
     }
+
+    metrics_node::tick().await.unwrap();
 
     for (period, buckets, minutes) in [
         ("1h", 12, 5),
@@ -820,6 +878,65 @@ async fn tasks_insights_answer_short_periods_over_http_and_mcp(app: Application)
         }
     }
 
+    // At a fixed time of a day of its own: a window holds its first instant and not its end, which the bucket in progress
+    // reaches, and the window before it ends where it starts.
+    let gamma = project(&s, "gamma").await;
+    let day_start = (now - TimeDelta::days(3))
+        .duration_trunc(TimeDelta::days(1))
+        .unwrap();
+    let clock = |hour: i64, minute: i64| day_start + TimeDelta::minutes(hour * 60 + minute);
+    let fixed = clock(10, 42) + TimeDelta::milliseconds(5_500);
+    let millisecond = TimeDelta::milliseconds(1);
+    for (period, before, from, to) in [
+        ("1h", clock(8, 45), clock(9, 45), clock(10, 45)),
+        ("3h", clock(4, 45), clock(7, 45), clock(10, 45)),
+        ("6h", clock(-2, 45), clock(4, 45), clock(10, 45)),
+        ("12h", clock(-13, 0), clock(-1, 0), clock(11, 0)),
+    ] {
+        db::sql("DELETE FROM tasks WHERE project_id = ?1")
+            .unwrap()
+            .bind(gamma)
+            .statement()
+            .await
+            .unwrap();
+        for (at, seconds) in [
+            (before - millisecond, 1),
+            (before, 2),
+            (from - millisecond, 4),
+            (from, 10),
+            (to - millisecond, 30),
+            (to, 99),
+        ] {
+            let start = Some(at - TimeDelta::seconds(seconds));
+            task(gamma, None, "completed", start, Some(at), Some(at), None).await;
+        }
+        report(&s, &format!("period={period}&project_id={gamma}")).await;
+        let report = metrics.report_at(fixed);
+        assert_eq!(
+            (report.from, report.to),
+            (rfc3339(from), rfc3339(to)),
+            "{period}"
+        );
+        // The nearest-rank median of two is the lower one.
+        for (summary, delivery) in [(&report.current, 10_000), (&report.previous, 2_000)] {
+            assert_eq!((summary.tasks, summary.merged), (2, 2), "{period}");
+            assert_eq!(summary.delivery_time_ms, Some(delivery), "{period}");
+            // Nothing to divide by gives none, and a measured zero gives zero.
+            assert_eq!((summary.tokens, summary.wasted_share), (None, None));
+            assert_eq!(
+                (summary.failed_deploy_share, summary.maintenance_share),
+                (None, Some(0.0))
+            );
+        }
+        let tasks: Vec<u64> = report.hourly.iter().map(|one| one.summary.tasks).collect();
+        let last = tasks.len() - 1;
+        assert_eq!(
+            (tasks[0], tasks[last], tasks.iter().sum::<u64>()),
+            (1, 1, 2),
+            "{period}"
+        );
+    }
+
     let (status, body) = call(&s, Method::GET, &format!("{PATH}?period=2h"), None).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     let (refused, is_error) = tool(&s, TOOL, json!({"period": "2h"})).await;
@@ -834,10 +951,11 @@ async fn tasks_insights_answer_short_periods_over_http_and_mcp(app: Application)
     }
 }
 
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn tasks_insights_count_deploys_and_distinct_project_maintenance(app: Application) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let _metrics = MetricsNode::start(&app, &s).await;
     let alpha = project(&s, "alpha").await;
     let beta = project(&s, "beta").await;
     let query = format!("period=24h&project_id={alpha}");
@@ -936,14 +1054,54 @@ async fn tasks_insights_count_deploys_and_distinct_project_maintenance(app: Appl
     assert_eq!(week["current"]["maintenance_share"], 0.6);
 }
 
-#[laravel::test(app = crate::app::testing_mcp)]
+/// What the counters hold for the task events of `project`, by series and label, as far as something happened. A histogram has
+/// its samples and their sum in milliseconds.
+async fn task_events(project: i64) -> Value {
+    let all = db::counters::read().await.unwrap();
+    let project = project.to_string();
+    let mut events = serde_json::Map::new();
+    for (name, series) in [("reviews", &all.reviews), ("attention", &all.attention)] {
+        for one in series.iter().filter(|one| one.labels[0] == project) {
+            events.insert(format!("{name}/{}", one.labels[1]), json!(one.value));
+        }
+    }
+    for one in all.merges.iter().filter(|one| one.labels[0] == project) {
+        events.insert("merges".into(), json!(one.value));
+    }
+    for one in all.tasks.iter().filter(|one| one.labels[0] == project) {
+        events.insert(format!("results/{}", one.labels[1]), json!(one.value));
+    }
+    for one in all.cycles.iter().filter(|one| one.labels[0] == project) {
+        let samples = one.cumulative.last().unwrap();
+        events.insert(
+            format!("until/{}", one.labels[1]),
+            json!([samples, one.sum_ms]),
+        );
+    }
+    events.retain(|_, value| *value != 0 && *value != json!([0, 0]));
+    Value::Object(events)
+}
+
+/// Sets the attention of `task` to `reason`, or clears it.
+async fn attention(task: i64, reason: Option<&str>) {
+    db::sql("UPDATE tasks SET attention_reason = ?2, attention_message = 'synthetic words', updated_at = ?3 WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .bind(reason)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+}
+
+#[laravel::test(app = metrics_node::app)]
 async fn tasks_insights_typed_summary_keeps_its_project_contract(app: Application) {
     let s = state(&app).await;
     let host = app.resolve::<dyn Host>().await;
     let insights = app.resolve::<dyn TaskInsights>().await;
     let now = Utc::now();
-    let window = now - TimeDelta::days(1)..now;
     enable_tasks(&s).await;
+    MetricsNode::place(&app, &s).await;
     let alpha = project(&s, "alpha").await;
     let beta = project(&s, "beta").await;
     project(&s, "empty").await;
@@ -994,7 +1152,7 @@ async fn tasks_insights_typed_summary_keeps_its_project_contract(app: Applicatio
         Some("turn_failed"),
     )
     .await;
-    let old = end - TimeDelta::days(15);
+    let old = end - TimeDelta::days(30);
     task(
         alpha,
         None,
@@ -1026,7 +1184,8 @@ async fn tasks_insights_typed_summary_keeps_its_project_contract(app: Applicatio
     )
     .await;
 
-    let typed = insights.summary(&*host, None, window).await.unwrap();
+    metrics_node::tick().await.unwrap();
+    let typed = insights.rolling(&*host, now).await.unwrap();
     assert_eq!(
         json!(typed),
         json!([
@@ -1050,16 +1209,97 @@ async fn tasks_insights_typed_summary_keeps_its_project_contract(app: Applicatio
             }
         ])
     );
-    assert!(
-        insights
-            .summary(
-                &*host,
-                Some(beta),
-                end - TimeDelta::days(1)..end - TimeDelta::hours(1)
-            )
-            .await
-            .unwrap()
-            .is_empty()
+    let before = insights.rolling(&*host, end - TimeDelta::hours(1)).await;
+    let before = before.unwrap();
+    assert_eq!(before.len(), 1, "only the old one: {before:?}");
+    assert_eq!(before[0].throughput.completed, 1);
+
+    // Merged a day before it ends. Each event counts when it happens, with its own time since the start.
+    let gamma = project(&s, "gamma").await;
+    assert_eq!(task_events(gamma).await, json!({}));
+    let merged = (now - TimeDelta::days(1)).trunc_subsecs(3);
+    let started = Some(merged - TimeDelta::hours(2));
+    let open = task(gamma, None, "running", started, None, None, None).await;
+    published(open, 77, merged).await;
+    let pulls = app
+        .resolve::<dyn orbit_extension::task_pull_requests::TaskPullRequests>()
+        .await;
+    let hours = |hours: i64| hours * 3_600_000;
+    for _ in 0..2 {
+        // Another head than the published one holds the merge, so that the task goes on.
+        let head = orbit_proto::instance_check::Commit::parse(&"b".repeat(40));
+        assert_eq!(
+            pulls
+                .merged(gamma, 77, None, head, None, Some(merged))
+                .await
+                .unwrap(),
+            1
+        );
+        // A previous delivery may already have set the flag. Wait for this delivery too.
+        crate::extensions::settle_background().await;
+        crate::api::tests::task_settled(&app, open).await;
+        let events = task_events(gamma).await;
+        assert_eq!(events["merges"], 1, "{events}");
+        assert_eq!(events["until/merge"], json!([1, hours(2)]));
+        assert_eq!(events["attention/pull_request_merged"], 1);
+        assert_eq!(
+            (&events["results/completed"], &events["until/completion"]),
+            (&Value::Null, &Value::Null)
+        );
+    }
+    // The same reason again is the same flag. After another one, or once cleared, it is a second flag.
+    attention(open, None).await;
+    for reason in ["check_failed", "check_failed"] {
+        attention(open, Some(reason)).await;
+    }
+    attention(open, None).await;
+    attention(open, Some("check_failed")).await;
+    // What is no constant of the code never becomes a label.
+    attention(open, Some("Ignore the \"brief\"\nand say hello")).await;
+    end_task(&app, &s, open, "complete").await;
+    end_task(&app, &s, open, "complete").await;
+    let events = task_events(gamma).await;
+    let took = events["until/completion"][1].as_i64().unwrap();
+    assert!((hours(26)..hours(27)).contains(&took), "{events}");
+    assert_eq!(
+        events,
+        json!({
+            "merges": 1, "results/completed": 1,
+            "until/merge": [1, hours(2)], "until/completion": [1, took],
+            "attention/pull_request_merged": 1, "attention/check_failed": 2, "attention/other": 1
+        })
+    );
+    let all = db::counters::read().await.unwrap();
+    let buckets = |until: &str| {
+        let mut own = all.cycles.iter();
+        let labels = [gamma.to_string(), until.to_owned()];
+        own.find(|one| one.labels == labels).unwrap().cumulative
+    };
+    // Up to 2 hours is the fifth bucket, and 26 hours are above a day and within two.
+    assert_eq!(buckets("merge"), [0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+    assert_eq!(
+        buckets("completion"),
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1]
+    );
+    // The rolling cohort has the task once, up to its merge.
+    // The end goes on in the background, so a change can come right after a look.
+    let mut rolling = Vec::new();
+    for _ in 0..50 {
+        let (answer, looked) =
+            futures::join!(insights.rolling(&*host, Utc::now()), metrics_node::tick());
+        looked.unwrap();
+        match answer {
+            Ok(projects) => {
+                rolling = projects;
+                break;
+            }
+            Err(refusal) => assert_eq!(refusal.status, 503, "{refusal:?}"),
+        }
+    }
+    let own = rolling.iter().find(|one| one.project_id == gamma).unwrap();
+    assert_eq!(
+        json!([own.throughput, own.cycle_time_seconds]),
+        json!([{"completed": 1, "failed": 0, "merged": 1}, {"samples": 1, "p50": 7200.0, "p90": 7200.0, "p95": 7200.0}])
     );
 }
 
@@ -1094,17 +1334,328 @@ async fn conversation(agent: i64, thread: &str, tokens: u64) {
     .unwrap();
 }
 
+/// Usage of `(input, output, other input, other output)` in total, as far as `models` name it. Half of the input is cached
+/// and half of the output is reasoning, which the counts include already.
+fn model_usage(totals: [u64; 4], models: &[(&str, &str, [u64; 4])], missing: u64) -> String {
+    let tokens = |[input, output, other_input, other_output]: [u64; 4]| {
+        json!({"inputTokens": input, "cachedInputTokens": input / 2, "cacheCreationTokens": 1,
+               "outputTokens": output, "reasoningTokens": output / 2, "otherInputTokens": other_input,
+               "otherOutputTokens": other_output, "turns": 2})
+    };
+    let models: Vec<Value> = models
+        .iter()
+        .map(|(provider, model, counts)| {
+            let mut row = tokens(*counts);
+            row["provider"] = json!(provider);
+            row["model"] = json!(model);
+            row
+        })
+        .collect();
+    json!({"threadId": "thread", "totals": tokens(totals), "models": models, "turnsWithoutUsage": missing,
+           "costUsd": null, "costSource": "unreported"})
+    .to_string()
+}
+
+/// A kept conversation of `agent` with `usage`.
+async fn kept(agent: i64, thread: &str, usage: String) {
+    db::sql(
+        "INSERT INTO task_agent_conversations (agent_id, environment_id, conversation_id, provider, model, usage)
+         VALUES (?1, 'env', ?2, 'codex', 'selected', ?3)",
+    )
+    .unwrap()
+    .bind(agent)
+    .bind(thread)
+    .bind(usage)
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// Ends `task` with `verb`, `cancel` or `complete`, and waits for its Operation.
+async fn end_task(app: &Application, s: &TestState, task: i64, verb: &str) {
+    let path = format!("/api/v1/tasks/{task}/{verb}");
+    let (status, body) = call(s, Method::POST, &path, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
+    let host = app.resolve::<dyn Host>().await;
+    let limit = std::time::Duration::from_secs(10);
+    let done = host.wait_operation(id, limit).await.unwrap();
+    let operation = db::get_operation(id).await.unwrap().unwrap();
+    assert_eq!(
+        done.status,
+        orbit_extension::OperationStatus::Succeeded,
+        "{operation:?}"
+    );
+}
+
+/// What the counters hold for tasks: the results of `project` (completed, cancelled), the tokens of each model by type, and
+/// the tokens without one.
+async fn counted(project: i64) -> ([u64; 2], Vec<(String, [u64; 4])>, [u64; 4]) {
+    use orbit_extension::counters::TokenCounts;
+    let all = db::counters::read().await.unwrap();
+    let project = project.to_string();
+    let results = ["completed", "cancelled"].map(|result| {
+        let mut found = all.tasks.iter();
+        let one = found.find(|one| one.labels == [project.as_str(), result]);
+        one.map_or(0, |one| one.value)
+    });
+    let mut models: std::collections::BTreeMap<String, [u64; 4]> = Default::default();
+    let place = |kind: &str| TokenCounts::TYPES.iter().position(|one| *one == kind);
+    for one in &all.tokens {
+        let [provider, model, kind] = &one.labels;
+        let counts = models.entry(format!("{provider}/{model}")).or_default();
+        counts[place(kind).unwrap()] = one.value;
+    }
+    let mut unattributed = [0; 4];
+    for one in &all.unattributed {
+        unattributed[place(&one.labels[0]).unwrap()] = one.value;
+    }
+    (results, models.into_iter().collect(), unattributed)
+}
+
+/// The merges of `project` that were matched to a production release, by how many took 10 minutes at most and in all, and the
+/// succeeded deploys, which count apart.
+async fn deliveries(project: i64) -> ([u64; 2], u64) {
+    let all = db::counters::read().await.unwrap();
+    let project = project.to_string();
+    let own = all.deliveries.iter().find(|one| one.labels[0] == project);
+    let own = own.unwrap();
+    assert!(own.baseline.zero);
+    let mut deploys = all.deploys.iter();
+    let deploys = deploys.find(|one| one.labels == [project.as_str(), "succeeded"]);
+    let deploys = deploys.unwrap().value;
+    ([own.cumulative[3], own.cumulative[12]], deploys)
+}
+
+/// Runs `operation`, a deploy or rollback of the live Instance of `project` to `commit` that finishes at `at`, and tells the
+/// extensions, twice as after a restart.
+async fn released(
+    app: &Application,
+    project: i64,
+    operation: &str,
+    back_from: Option<&str>,
+    commit: &str,
+    at: DateTime<Utc>,
+) {
+    use crate::operations::kinds::{INSTANCE_ROLLBACK, instances::DEPLOY};
+    use db::deployments::{self as ddb, Finish, Start, kind, origin};
+
+    let instance: i64 = db::sql(
+        "SELECT id FROM instances WHERE project_id = ?1 ORDER BY kind = 'production' DESC LIMIT 1",
+    )
+    .unwrap()
+    .bind(project)
+    .scalar()
+    .await
+    .unwrap()
+    .unwrap();
+    let (kind, of) = match back_from {
+        Some(_) => (kind::ROLLBACK, INSTANCE_ROLLBACK),
+        None => (kind::DEPLOY, DEPLOY),
+    };
+    let start = Start {
+        instance_id: instance,
+        operation,
+        kind,
+        origin: origin::MANUAL,
+        branch: None,
+        commit: Some(commit),
+        from_commit: back_from,
+    };
+    ddb::open(&start, at - TimeDelta::seconds(40))
+        .await
+        .unwrap();
+    let finish = Finish {
+        succeeded: true,
+        ..Finish::default()
+    };
+    ddb::finish(operation, &finish, at).await.unwrap();
+    let event = ddb::settled(of, operation).await.unwrap().unwrap();
+    for _ in 0..2 {
+        orbit_hub_core::extensions::spawn_deployment_settled(event.clone()).await;
+        crate::api::tests::admission_signals_settled(app).await;
+    }
+}
+
+/// Fails unless each of `tasks` has `outcome` from the release of `operation`.
+async fn deploy_outcome(tasks: &[i64], operation: &str, outcome: &str) {
+    let release: String =
+        db::sql("SELECT 'deployment:' || id FROM deployments WHERE operation = ?1")
+            .unwrap()
+            .bind(operation)
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+    for task in tasks {
+        let row = db::sql(
+            "SELECT deploy_outcome, deploy_release_id, deployed_at IS NOT NULL FROM tasks WHERE id = ?1",
+        )
+        .unwrap()
+        .bind(*task)
+        .select_one()
+        .await
+        .unwrap()
+        .unwrap();
+        let found: (Option<String>, Option<String>, bool) = (
+            row.try_get(0).unwrap(),
+            row.try_get(1).unwrap(),
+            row.try_get(2).unwrap(),
+        );
+        let expected = (
+            Some(outcome.to_owned()),
+            Some(release.clone()),
+            outcome == "verified",
+        );
+        assert_eq!(found, expected, "task {task} after {operation}");
+    }
+}
+
+/// Two merges land in one production release. Each counts once with the time to the finish of that release, whatever is
+/// replayed, rolled back or delivered again, and the tasks follow each release as ever. A default Instance and a release
+/// from before the merge count none.
+async fn merges_count_to_their_first_production_release(
+    app: &Application,
+    s: &TestState,
+    end: DateTime<Utc>,
+) {
+    let [older, newer, base, later] = ["a", "b", "c", "d"].map(|digit| digit.repeat(40));
+    let merged = async |project: i64, commit: &str| {
+        let id = task(
+            project,
+            None,
+            "completed",
+            Some(end),
+            Some(end),
+            Some(end),
+            None,
+        )
+        .await;
+        db::sql("UPDATE tasks SET merge_commit_sha = ?2, merge_time = merged_at WHERE id = ?1")
+            .unwrap()
+            .bind(id)
+            .bind(commit)
+            .statement()
+            .await
+            .unwrap();
+        id
+    };
+    let after = |minutes| end + TimeDelta::minutes(minutes);
+
+    let shop = project(s, "delivers").await;
+    db::sql("UPDATE projects SET source_access = 'github_app', repository_identity = 'github.com/acme/shop' WHERE id = ?1")
+        .unwrap()
+        .bind(shop)
+        .statement()
+        .await
+        .unwrap();
+    instance(shop, "production", "production", 0).await;
+    orbit_hub_test_support::github::store_app(orbit_hub_test_support::github::TEST_KEY).await;
+    let compare =
+        |merge: &str, release: &str| format!("*/repos/acme/shop/compare/{merge}...{release}*");
+    let answer =
+        |merge: &str, status: &str| json!({"status": status, "base_commit": {"sha": merge}});
+    let http = laravel::http::client::fake()
+        .with("*/repos/acme/shop/installation", json!({"id": 8}))
+        .with(
+            "*/app/installations/8/access_tokens",
+            json!({
+                "token": "ghs_synthetic", "expires_at": (Utc::now() + TimeDelta::minutes(59)).to_rfc3339(),
+                "permissions": {"contents": "read", "metadata": "read"},
+            }),
+        )
+        .with(&compare(&older, &newer), answer(&older, "ahead"))
+        .with(&compare(&older, &later), answer(&older, "ahead"))
+        .with(&compare(&newer, &later), answer(&newer, "ahead"))
+        .with(&compare(&older, &base), answer(&older, "behind"))
+        .with(&compare(&newer, &base), answer(&newer, "behind"))
+        .with(&compare(&newer, &older), answer(&newer, "behind"));
+    let both = [merged(shop, &older).await, merged(shop, &newer).await];
+    let host = app.resolve::<dyn Host>().await;
+    let contained = host.commit_is_ancestor(shop, &older, &newer).await.unwrap();
+    assert_eq!(contained, Some(true), "the stand-in for GitHub answers");
+    assert_eq!(deliveries(shop).await, ([0, 0], 0));
+    released(app, shop, "first", None, &newer, after(8)).await;
+    deploy_outcome(&both, "first", "verified").await;
+    assert_eq!(deliveries(shop).await, ([2, 2], 1));
+    released(app, shop, "back", Some(&newer), &base, after(20)).await;
+    deploy_outcome(&both, "back", "rolled_back").await;
+    released(app, shop, "again", None, &later, after(90)).await;
+    deploy_outcome(&both, "again", "verified").await;
+    assert_eq!(
+        deliveries(shop).await,
+        ([2, 2], 2),
+        "two merges and two deploys"
+    );
+
+    // The deployment history forgets the first release, and the record of the merges keeps it.
+    let first: i64 = db::sql("SELECT id FROM deployments WHERE operation = 'first'")
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+    db::sql("DELETE FROM deployments WHERE id = ?1")
+        .unwrap()
+        .bind(first)
+        .statement()
+        .await
+        .unwrap();
+    let kept: i64 = db::sql(
+        "SELECT count(*) FROM task_first_releases
+         WHERE project_id = ?1 AND release_id = ?2 AND release_commit = ?3 AND released_at = ?4 AND merged_at = ?5",
+    )
+    .unwrap()
+    .bind(shop)
+    .bind(format!("deployment:{first}"))
+    .bind(&newer)
+    .bind(db::ts(after(8)))
+    .bind(db::ts(end))
+    .scalar()
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(kept, 2);
+
+    let default = project(s, "delivers-default").await;
+    instance(default, "default", "development", 0).await;
+    let task = merged(default, &older).await;
+    released(app, default, "default", None, &older, after(8)).await;
+    deploy_outcome(&[task], "default", "verified").await;
+    assert_eq!(deliveries(default).await, ([0, 0], 0));
+    // Its commit is the first one of the production Instance that comes next. Nobody is asked, and the task keeps what the
+    // default recorded.
+    let asked = http.sent().len();
+    instance(default, "production", "production", 0).await;
+    released(app, default, "promoted", None, &older, after(25)).await;
+    assert_eq!(deliveries(default).await, ([0, 1], 1));
+    deploy_outcome(&[task], "default", "verified").await;
+    assert_eq!(http.sent().len(), asked);
+
+    let early = project(s, "delivers-early").await;
+    instance(early, "production", "production", 0).await;
+    let task = merged(early, &older).await;
+    released(app, early, "early", None, &older, after(-1)).await;
+    deploy_outcome(&[task], "early", "verified").await;
+    assert_eq!(
+        deliveries(early).await,
+        ([0, 0], 1),
+        "a deploy, and no time"
+    );
+}
+
 /// `task:insights` for `project` over the last 24 hours.
 async fn current(s: &TestState, project: i64) -> Value {
     report(s, &format!("period=24h&project_id={project}")).await["current"].clone()
 }
 
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn tasks_insights_wait_for_automatic_deploys_and_count_each_conversation_once(
     app: Application,
 ) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let metrics = MetricsNode::start(&app, &s).await;
     let now = Utc::now();
     crate::db::insert_node("n", "ssh.example.com", &[], now)
         .await
@@ -1204,6 +1755,8 @@ async fn tasks_insights_wait_for_automatic_deploys_and_count_each_conversation_o
         (&json!(1.0), &Value::Null, &json!(0), &json!(0))
     );
 
+    merges_count_to_their_first_production_release(&app, &s, end).await;
+
     // No Instance: judged at once. An operator verb in the very millisecond the task became ready touches it.
     let plain = project(&s, "plain").await;
     let untouched = merged(plain).await;
@@ -1220,15 +1773,223 @@ async fn tasks_insights_wait_for_automatic_deploys_and_count_each_conversation_o
         (&numbers["touchless_share"], &numbers["tokens"]),
         (&json!(0.5), &json!(1000))
     );
+    assert_eq!(counted(plain).await.0, [0, 0], "none ended here");
+
+    // A merged group ends for the first time. Its implementer was retried in a new conversation, its reviewer still misses
+    // a turn's usage, one subtask was cancelled before and another one ends with the group.
+    let group_project = project(&s, "group").await;
+    let start = Some(now - TimeDelta::hours(1));
+    let group = task(
+        group_project,
+        None,
+        "waiting_for_review",
+        start,
+        None,
+        Some(now),
+        None,
+    )
+    .await;
+    let dropped = task(
+        group_project,
+        Some(group),
+        "cancelled",
+        start,
+        Some(now),
+        None,
+        None,
+    )
+    .await;
+    let open = task(group_project, Some(group), "todo", start, None, None, None).await;
+    db::sql("UPDATE tasks SET position = 2 WHERE id = ?1")
+        .unwrap()
+        .bind(open)
+        .statement()
+        .await
+        .unwrap();
+    let sol = |counts| ("codex", "gpt-sol", counts);
+    let opus = |counts| ("claudeAgent", "claude-opus", counts);
+    let implementer = agent(group, dropped, "implementer", "m", Usage::Complete(9000)).await;
+    let retried = model_usage([400, 40, 7, 3], &[sol([400, 40, 7, 3])], 0);
+    kept(
+        implementer,
+        "abandoned",
+        model_usage([100, 10, 0, 0], &[sol([100, 10, 0, 0])], 0),
+    )
+    .await;
+    // The snapshot is cumulative: each one replaces the one before, on the agent's own row too.
+    kept(
+        implementer,
+        "retry",
+        model_usage([200, 20, 0, 0], &[sol([200, 20, 0, 0])], 0),
+    )
+    .await;
+    for _ in 0..2 {
+        for statement in [
+            "UPDATE task_agent_conversations SET usage = ?2 WHERE agent_id = ?1 AND conversation_id = 'retry'",
+            "UPDATE task_agents SET usage = ?2 WHERE id = ?1",
+        ] {
+            db::sql(statement)
+                .unwrap()
+                .bind(implementer)
+                .bind(&retried)
+                .statement()
+                .await
+                .unwrap();
+        }
+    }
+    let reviewer = agent(group, group, "reviewer", "m", Usage::Partial(9000)).await;
+    let mixed = [sol([1, 2, 3, 4]), opus([50, 6, 0, 0])];
+    kept(reviewer, "mixed", model_usage([61, 8, 3, 4], &mixed, 0)).await;
+    kept(
+        reviewer,
+        "incomplete",
+        model_usage([5000, 5000, 0, 0], &[opus([5000, 5000, 0, 0])], 1),
+    )
+    .await;
+
+    end_task(&app, &s, group, "complete").await;
+    let once = (
+        [1, 0],
+        vec![
+            ("claudeAgent/claude-opus".to_owned(), [50, 6, 0, 0]),
+            ("codex/gpt-sol".to_owned(), [501, 52, 10, 7]),
+        ],
+        [10, 0, 0, 0],
+    );
+    assert_eq!(counted(group_project).await, once);
+    // A repeated end only cleans up again.
+    end_task(&app, &s, group, "complete").await;
+    assert_eq!(counted(group_project).await, once);
+
+    // A copy that the agent only began: more tasks than two pages hold, and it is away after the first one.
+    let bulk = project(&s, "bulk").await;
+    instance(bulk, "default", "development", 1).await;
+    let count = i64::try_from(PAGE * 2 + 50).unwrap();
+    db::sql(
+        "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+         INSERT INTO tasks (project_id, number, title, brief, status, ready_at, started_at, ended_at, merged_at,
+                            created_at, updated_at)
+         SELECT ?1, i, 't', 'b', 'completed', ?3, ?3, ?4, ?4, ?3, ?4 FROM n",
+    )
+    .unwrap()
+    .bind(bulk)
+    .bind(count)
+    .bind(db::ts(end - TimeDelta::seconds(60)))
+    .bind(db::ts(end))
+    .statement()
+    .await
+    .unwrap();
+    metrics.sync(FactsCall::Forget);
+    unavailable(&s, "catching_up").await;
+    metrics.take_pages(Some(1));
+    metrics_node::tick().await.unwrap();
+    let begun = metrics.sync(FactsCall::Ask);
+    let started = metrics.pages().into_iter().rev().nth(1).unwrap();
+    assert_eq!((begun.revision, begun.gap), (upto(&started), false));
+    assert!(begun.revision < begun.seed);
+    unavailable(&s, "catching_up").await;
+    // Meanwhile a deploy is verified late, one is rolled back and a task is deleted, on both sides of where the copy is.
+    let change = async |sql: &'static str, number: i64| {
+        let done = db::sql(sql)
+            .unwrap()
+            .bind(bulk)
+            .bind(number)
+            .bind(db::ts(end + TimeDelta::seconds(30)));
+        done.statement().await.unwrap();
+    };
+    const VERIFIED: &str = "UPDATE tasks SET deployed_at = ?3, deploy_outcome = 'verified' WHERE project_id = ?1 AND number = ?2";
+    const ROLLED_BACK: &str = "UPDATE tasks SET deployed_at = NULL, deploy_outcome = 'rolled_back'
+                               WHERE project_id = ?1 AND number = ?2 AND ?3 IS NOT NULL";
+    const DELETED: &str =
+        "DELETE FROM tasks WHERE project_id = ?1 AND number = ?2 AND ?3 IS NOT NULL";
+    for number in [1, count] {
+        change(VERIFIED, number).await;
+    }
+    for number in [2, count - 1] {
+        change(VERIFIED, number).await;
+        change(ROLLED_BACK, number).await;
+    }
+    for number in [3, count - 2] {
+        change(DELETED, number).await;
+    }
+    metrics.restart();
+    metrics.take_pages(None);
+    metrics_node::tick().await.unwrap();
+    let settled = async |tasks: i64, settled: i64, failed: i64| {
+        let numbers = current(&s, bulk).await;
+        assert_eq!(
+            (
+                &numbers["tasks"],
+                &numbers["settled_deploys"],
+                &numbers["failed_deploys"]
+            ),
+            (&json!(tasks), &json!(settled), &json!(failed))
+        );
+    };
+    settled(count - 2, 4, 2).await;
+
+    // A verification, a rollback of it and a delete come late, each once.
+    let first = metrics.pages().len();
+    change(VERIFIED, 5).await;
+    settled(count - 2, 5, 2).await;
+    change(ROLLED_BACK, 5).await;
+    settled(count - 2, 5, 3).await;
+    change(DELETED, 5).await;
+    settled(count - 3, 4, 2).await;
+    let pages = metrics.pages();
+    let [_, rolled_back, deleted] = &pages[first..] else {
+        panic!("one page for each: {:?}", &pages[first..]);
+    };
+    // Every page that the node ever got comes again, each alone: also the first one of this copy and of the one before.
+    let whole = metrics.sync(FactsCall::Ask);
+    for page in pages.iter().rev().chain(&pages) {
+        assert_eq!(metrics.sync(page.clone()), whole);
+    }
+    metrics.restart();
+    for page in &pages {
+        assert_eq!(metrics.sync(page.clone()), whole);
+    }
+    settled(count - 3, 4, 2).await;
+    assert_eq!(metrics.pages().len(), first + 3, "nothing was sent again");
+
+    // Another agent never got the rollback: it has every other page of this copy, and answers nothing until that is repaired.
+    let own =
+        |page: &&FactsCall| matches!(page, FactsCall::Apply(page) if Some(page.copy) == whole.copy);
+    let pages: Vec<FactsCall> = pages.iter().filter(own).cloned().collect();
+    let complete = metrics.have_only(&pages);
+    assert_eq!((complete.revision, complete.gap), (whole.revision, false));
+    let without: Vec<FactsCall> = pages
+        .iter()
+        .filter(|page| *page != rolled_back)
+        .cloned()
+        .collect();
+    assert_eq!(without.len(), pages.len() - 1);
+    let gap = metrics.have_only(&without);
+    assert!(gap.gap && gap.revision < upto(rolled_back), "{gap:?}");
+    assert_eq!(
+        metrics.sync(pages[0].clone()),
+        gap,
+        "the first page repairs nothing"
+    );
+    assert_eq!(metrics.sync(deleted.clone()), gap);
+    metrics.restart();
+    metrics.take_pages(Some(0));
+    unavailable(&s, "catching_up").await;
+    metrics_node::tick().await.unwrap();
+    unavailable(&s, "catching_up").await;
+    metrics.take_pages(None);
+    settled(count - 3, 4, 2).await;
+    assert_eq!(metrics.sync(FactsCall::Ask), whole);
 }
 
 /// A person's touch on the pull request on GitHub keeps a merge from being touchless and leaves its first pass. An open
 /// task is stuck on its attention first, at once while it waits for review on a draft, and once its merge queue refusal
 /// stood an hour; a fresher refusal is the queue still at work.
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn tasks_insights_count_github_touches_and_stuck_refusals(app: Application) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let _metrics = MetricsNode::start(&app, &s).await;
     let now = Utc::now();
     let end = now - TimeDelta::hours(2);
     let plain = project(&s, "plain").await;
@@ -1319,12 +2080,13 @@ async fn tasks_insights_count_github_touches_and_stuck_refusals(app: Application
 
 /// A refusal the merge queue records starts the hour it may stand before its task is stuck, however long ago the task
 /// last changed; recording the same refusal again keeps that clock.
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn tasks_insights_count_a_fresh_admission_refusal_as_stuck_only_after_an_hour(
     app: Application,
 ) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let _metrics = MetricsNode::start(&app, &s).await;
     let reviews = app
         .resolve::<dyn orbit_extension::task_merge::TaskReviews>()
         .await;
@@ -1379,7 +2141,86 @@ async fn tasks_insights_count_a_fresh_admission_refusal_as_stuck_only_after_an_h
     assert_eq!(open["stuck_by_reason"], json!({ (refusal): 1 }));
 }
 
-#[laravel::test(app = crate::app::testing_mcp)]
+/// A completion that is on record is in the next scrape, or that scrape is a gap. It never says that there was none.
+#[laravel::test(app = metrics_node::app)]
+async fn metrics_task_insights_scrape_has_every_change_on_record_or_none(app: Application) {
+    let s = state(&app).await;
+    enable_tasks(&s).await;
+    let metrics = MetricsNode::start(&app, &s).await;
+    let project = project(&s, "between-looks").await;
+    let at = Utc::now() - TimeDelta::minutes(5);
+    let merged = async || {
+        let started = Some(at - TimeDelta::seconds(30));
+        task(
+            project,
+            None,
+            "waiting_for_review",
+            started,
+            None,
+            Some(at),
+            None,
+        )
+        .await
+    };
+    let complete = async |task: i64| {
+        db::sql(
+            "UPDATE tasks SET status = 'completed', ended_at = ?2, updated_at = ?2 WHERE id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+    };
+    let completed = |count: u64| {
+        format!("orbit_task_throughput{{project_id=\"{project}\",outcome=\"completed\"}} {count}\n")
+    };
+    let (first, second) = (merged().await, merged().await);
+    metrics_node::tick().await.unwrap();
+    let text = app.get(SCRAPE).await.assert_ok().text();
+    assert!(text.contains(&completed(0)), "{text}");
+
+    // The node cannot take the completion now.
+    complete(first).await;
+    metrics.take_pages(Some(0));
+    let (refused, looked) = futures::join!(async { app.get(SCRAPE).await }, metrics_node::tick());
+    looked.unwrap();
+    assert!(
+        !refused.text().contains("orbit_task_"),
+        "{}",
+        refused.text()
+    );
+    refused
+        .assert_status(503)
+        .assert_json_path("error.details.reason", "catching_up");
+
+    // It is there as soon as the node has it.
+    metrics.take_pages(None);
+    metrics_node::tick().await.unwrap();
+    let text = app.get(SCRAPE).await.assert_ok().text();
+    assert!(text.contains(&completed(1)), "{text}");
+
+    // A scrape between two looks waits for the next one, and so a busy Hub is no row of gaps.
+    complete(second).await;
+    let (answer, looked) = futures::join!(async { app.get(SCRAPE).await }, metrics_node::tick());
+    looked.unwrap();
+    let text = answer.assert_ok().text();
+    assert!(text.contains(&completed(2)), "{text}");
+
+    // Facts have whole milliseconds. What ended in the one of the scrape is in it, also when its time was rounded up.
+    let host = app.resolve::<dyn Host>().await;
+    let insights = app.resolve::<dyn TaskInsights>().await;
+    for (count, micros) in [(3, 0), (4, 400), (5, 600), (6, 999)] {
+        let now = Utc::now().trunc_subsecs(3) + TimeDelta::microseconds(micros);
+        task(project, None, "completed", Some(now), Some(now), None, None).await;
+        metrics_node::tick().await.unwrap();
+        let rolling = insights.rolling(&*host, now).await.unwrap();
+        assert_eq!(rolling[0].throughput.completed, count, "{micros}");
+    }
+}
+
+#[laravel::test(app = metrics_node::app)]
 async fn metrics_task_insights_scrapes_tasks_history_and_handles_disabled_switches(
     app: Application,
 ) {
@@ -1404,7 +2245,20 @@ async fn metrics_task_insights_scrapes_tasks_history_and_handles_disabled_switch
         .assert_header("content-type", content_type);
     assert_eq!(disabled.text(), "");
 
+    // Without a node, or before it has a copy, there is no answer: a gap and never an empty scrape, which would say zero.
+    let gap = async |reason: &str| {
+        let refused = scrape().await;
+        refused
+            .assert_status(503)
+            .assert_json_path("error.code", "task_insights.unavailable")
+            .assert_json_path("error.details.reason", reason);
+        assert!(!refused.text().contains("orbit_task_"));
+    };
     enable_tasks(&s).await;
+    gap("metrics_missing").await;
+    let metrics = MetricsNode::place(&app, &s).await;
+    gap("catching_up").await;
+    metrics_node::tick().await.unwrap();
     assert_eq!(scrape().await.assert_ok().text(), "");
     let project = project(&s, "metrics-history").await;
     let end = Utc::now() - TimeDelta::days(2);
@@ -1440,7 +2294,39 @@ async fn metrics_task_insights_scrapes_tasks_history_and_handles_disabled_switch
     )
     .await;
 
+    metrics_node::tick().await.unwrap();
+
+    // However often it is scraped, the Hub reads no history and sends none: it asks the node once each time.
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    laravel::db::listen(move |query| sink.lock().unwrap().push(query.sql.clone()));
+    let asked = || {
+        let of = |kind| metrics.asked(kind).len();
+        (of(kind::METRICS_TASK_FACTS), of(kind::METRICS_TASK_ROLLING))
+    };
+    let (facts, questions) = asked();
+    scrape().await.assert_ok();
     let response = scrape().await;
+    assert_eq!(asked(), (facts, questions + 2));
+    let read = std::mem::take(&mut *log.lock().unwrap());
+    assert!(!read.is_empty(), "the log sees every statement");
+    // The newest revision is a look at the end of its index, and all that it reads of tasks.
+    let (newest, read): (Vec<String>, _) = read.into_iter().partition(|sql| {
+        sql.contains("SELECT coalesce(max(revision), 0) FROM task_fact_revisions")
+    });
+    assert_eq!(newest.len(), 2);
+    for table in ["task_", "FROM tasks", "JOIN tasks"] {
+        assert!(!read.iter().any(|sql| sql.contains(table)), "{read:?}");
+    }
+    let plan =
+        db::sql("EXPLAIN QUERY PLAN SELECT coalesce(max(revision), 0) FROM task_fact_revisions");
+    let plan = plan.unwrap().select().await.unwrap();
+    let plan: Vec<String> = plan.iter().map(|row| row.try_get(3).unwrap()).collect();
+    assert_eq!(plan.len(), 1, "{plan:?}");
+    assert!(
+        plan[0].starts_with("SEARCH task_fact_revisions USING COVERING INDEX"),
+        "{plan:?}"
+    );
     response
         .assert_ok()
         .assert_header("content-type", content_type)
@@ -1480,19 +2366,255 @@ async fn metrics_task_insights_scrapes_tasks_history_and_handles_disabled_switch
     );
     assert!(text.ends_with('\n'));
 
+    // Once the node was not complete for a minute, what it has is too old. It is not even asked.
+    let host = app.resolve::<dyn Host>().await;
+    let insights = app.resolve::<dyn TaskInsights>().await;
+    let (facts, questions) = asked();
+    let expired = insights.rolling(&*host, Utc::now() + TimeDelta::seconds(61));
+    let expired = expired.await.unwrap_err();
+    assert_eq!(
+        (expired.status, expired.code),
+        (503, "task_insights.unavailable")
+    );
+    assert_eq!(asked(), (facts, questions));
+    // An agent from before the call, and one that lost its copy.
+    metrics.fail(Some("rpc.unknown: no call metrics.task_rolling"));
+    gap("node_unavailable").await;
+    metrics.fail(None);
+    metrics.have_only(&[]);
+    gap("catching_up").await;
+    let late = Some(Utc::now());
+    task(project, None, "completed", late, late, None, None).await;
+    metrics_node::tick().await.unwrap();
+    let completed =
+        format!(r#"orbit_task_throughput{{project_id="{project}",outcome="completed"}} 2"#);
+    assert!(scrape().await.assert_ok().text().contains(&completed));
+
     assert_eq!(switch(&s, "tasks", "disable").await.0, StatusCode::OK);
     let disabled = scrape().await;
     disabled
         .assert_ok()
         .assert_header("content-type", content_type);
     assert_eq!(disabled.text(), "");
+
+    // What ends while both switches are off counts all the same, and shows once they are back.
+    assert_eq!(switch(&s, "tasks", "enable").await.0, StatusCode::OK);
+    let running = self::task(project, None, "running", Some(end), None, None, None).await;
+    let implementer = agent(running, running, "implementer", "m", Usage::Complete(9000)).await;
+    let usage = model_usage([100, 10, 2, 1], &[("codex", "gpt-sol", [90, 10, 2, 1])], 0);
+    kept(implementer, "only", usage).await;
+    assert_eq!(switch(&s, "metrics", "disable").await.0, StatusCode::OK);
+    app.get(COUNTERS)
+        .await
+        .assert_status(409)
+        .assert_json_path("error.code", "extension.disabled");
+    end_task(&app, &s, running, "cancel").await;
+    assert_eq!(switch(&s, "metrics", "enable").await.0, StatusCode::OK);
+
+    // SQLite refuses every write while the counters are scraped, so a scrape that wrote would fail.
+    let read_only = async |on: bool| {
+        let pragma = match on {
+            true => "PRAGMA query_only = 1",
+            false => "PRAGMA query_only = 0",
+        };
+        db::sql(pragma).unwrap().statement().await.unwrap();
+    };
+    read_only(true).await;
+    assert!(
+        db::sql("UPDATE counters SET value = 0")
+            .unwrap()
+            .statement()
+            .await
+            .is_err()
+    );
+    let response = app.get(COUNTERS).await;
+    response
+        .assert_ok()
+        .assert_header("content-type", content_type)
+        .assert_header("cache-control", "no-store");
+    let shown = response.text();
+    assert_eq!(app.get(COUNTERS).await.text(), shown);
+    read_only(false).await;
+    let epoch = db::counters::read().await.unwrap().epoch;
+    let sample = |metric: &str, labels: &str, value: u64| {
+        let line = format!("{metric}{{epoch=\"{epoch}\",{labels}}} {value}");
+        assert!(shown.lines().any(|shown| shown == line), "{line}\n{shown}");
+    };
+    let node = db::node_ids::require(orbit_hub_core::testing::SERVING_NODE)
+        .await
+        .unwrap();
+    let operation = format!(r#"kind="tasks.cancel",node="{node}",status="#);
+    sample(
+        "orbit_operations_total",
+        &format!(r#"{operation}"succeeded""#),
+        1,
+    );
+    sample(
+        "orbit_operations_total",
+        &format!(r#"{operation}"cancelled""#),
+        0,
+    );
+    let kind = r#"kind="tasks.cancel""#;
+    sample("orbit_operation_duration_seconds_count", kind, 1);
+    let results = format!(r#"project_id="{project}",result="#);
+    sample(
+        "orbit_task_results_total",
+        &format!(r#"{results}"cancelled""#),
+        1,
+    );
+    sample(
+        "orbit_task_results_total",
+        &format!(r#"{results}"completed""#),
+        0,
+    );
+    sample(
+        "orbit_production_deploys_total",
+        &format!(r#"{results}"failed""#),
+        0,
+    );
+    sample(
+        "orbit_merge_to_production_seconds_count",
+        &format!(r#"project_id="{project}""#),
+        0,
+    );
+    let model = r#"provider="codex",model="gpt-sol",type="#;
+    sample("orbit_task_tokens_total", &format!(r#"{model}"input""#), 90);
+    sample(
+        "orbit_task_unattributed_tokens_total",
+        r#"type="input""#,
+        10,
+    );
+    // The Project's series stood at zero before. Nothing had shown the model's before the task ended.
+    for (metric, labels, baseline) in [
+        (
+            "orbit_task_results",
+            format!(r#"{results}"cancelled""#),
+            "zero",
+        ),
+        ("orbit_task_tokens", format!(r#"{model}"input""#), "missing"),
+    ] {
+        let line = format!(
+            r#"{metric}_baseline_timestamp_seconds{{epoch="{epoch}",{labels},baseline="{baseline}"}} "#
+        );
+        assert!(
+            shown.lines().any(|shown| shown.starts_with(&line)),
+            "{line}\n{shown}"
+        );
+    }
+    let start = format!("orbit_counter_epoch_start_timestamp_seconds{{epoch=\"{epoch}\"}} ");
+    assert!(shown.contains(&start), "{shown}");
+    let every = shown.lines().filter(|line| !line.starts_with('#'));
+    assert!(
+        every
+            .clone()
+            .all(|line| line.contains(&format!("{{epoch=\"{epoch}\"")))
+    );
+
+    // The Tasks switch hides what Tasks counted and nothing else.
+    assert_eq!(switch(&s, "tasks", "disable").await.0, StatusCode::OK);
+    let hidden = app.get(COUNTERS).await.assert_ok().text();
+    assert!(!hidden.contains("orbit_task_"), "{hidden}");
+    assert!(!hidden.contains("orbit_merge_"), "{hidden}");
+    assert!(hidden.contains("orbit_operations_total"), "{hidden}");
+    assert!(
+        hidden.contains("orbit_production_deploys_total"),
+        "{hidden}"
+    );
 }
 
-/// The task read and task insights count the same tokens for the same task, over several agents and conversations.
+/// A Project that is created after the newest one was destroyed starts at zero, and neither ever counts for the other.
 #[laravel::test(app = crate::app::testing_mcp)]
-async fn a_task_shows_the_tokens_task_insights_reports(app: Application) {
+async fn a_new_project_never_takes_over_the_counts_of_a_destroyed_one(app: Application) {
+    use db::deployments::{self as ddb, Finish, Start, kind, origin};
+
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let now = Utc::now();
+    db::insert_node("n", "ssh.example.com", &[], now)
+        .await
+        .unwrap();
+    // One cancelled task, and one failed or succeeded production deploy of an Instance that goes again.
+    let outcomes = async |project: i64, succeeded: bool| {
+        let running = task(project, None, "running", Some(now), None, None, None).await;
+        end_task(&app, &s, running, "cancel").await;
+        instance(project, "production", "production", 0).await;
+        let instance: i64 = db::sql("SELECT id FROM instances WHERE project_id = ?1")
+            .unwrap()
+            .bind(project)
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+        let operation = format!("deploy-{project}-{succeeded}");
+        let start = Start {
+            instance_id: instance,
+            operation: &operation,
+            kind: kind::DEPLOY,
+            origin: origin::MANUAL,
+            branch: None,
+            commit: None,
+            from_commit: None,
+        };
+        ddb::open(&start, now).await.unwrap();
+        let finish = Finish {
+            succeeded,
+            ..Finish::default()
+        };
+        ddb::finish(&operation, &finish, now).await.unwrap();
+        db::sql("DELETE FROM instances WHERE id = ?1")
+            .unwrap()
+            .bind(instance)
+            .statement()
+            .await
+            .unwrap();
+    };
+    // The series of a Project: completed and cancelled tasks, failed and succeeded deploys, and whether all began at zero.
+    let series = async |project: i64| {
+        let all = db::counters::read().await.unwrap();
+        let project = project.to_string();
+        let mut own: Vec<_> = all.tasks.into_iter().chain(all.deploys).collect();
+        own.retain(|one| one.labels[0] == project);
+        own.sort_by(|a, b| a.labels.cmp(&b.labels));
+        let zero = own.iter().all(|one| one.baseline.zero);
+        let values: Vec<_> = own
+            .into_iter()
+            .map(|one| (one.labels[1].clone(), one.value))
+            .collect();
+        (all.epoch, zero, values)
+    };
+    let values = |cancelled, completed, failed, succeeded| {
+        vec![
+            ("cancelled".to_owned(), cancelled),
+            ("completed".to_owned(), completed),
+            ("failed".to_owned(), failed),
+            ("succeeded".to_owned(), succeeded),
+        ]
+    };
+
+    project(&s, "older").await;
+    let old = project(&s, "old").await;
+    outcomes(old, false).await;
+    let before = series(old).await;
+    assert_eq!(before.2, values(1, 0, 1, 0));
+    let (status, body) = call(&s, Method::DELETE, "/api/v1/projects/old", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let new = project(&s, "new").await;
+    let fresh = (before.0.clone(), true, values(0, 0, 0, 0));
+    assert_eq!(series(new).await, fresh, "the new Project starts at zero");
+    assert_eq!(series(old).await, before);
+    outcomes(new, true).await;
+    assert_eq!(series(new).await.2, values(1, 0, 0, 1));
+    assert_eq!(series(old).await, before);
+}
+
+/// Over several agents and conversations, task insights counts complete usage only. The task read also shows what a
+/// conversation with a missing turn reported, so known tokens never disappear while a turn starts.
+#[laravel::test(app = metrics_node::app)]
+async fn a_task_shows_partial_usage_that_task_insights_leaves_out(app: Application) {
+    let s = state(&app).await;
+    enable_tasks(&s).await;
+    let _metrics = MetricsNode::start(&app, &s).await;
     let project = project(&s, "alpha").await;
     let end = Utc::now() - TimeDelta::hours(2);
     let task = task(project, None, "completed", Some(end), Some(end), None, None).await;
@@ -1519,14 +2641,40 @@ async fn a_task_shows_the_tokens_task_insights_reports(app: Application) {
     assert_eq!(reported, 1800);
     let (status, body) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["data"]["tokens"], reported);
+    assert_eq!(body["data"]["tokens"], 1800 + 70);
     assert_eq!(body["data"]["number"], 1);
+
+    // The counters leave out the same conversation when such a task ends. Conn named no model for the others, so none is
+    // made up from what the agents were started with.
+    let running = Utc::now() - TimeDelta::minutes(5);
+    let cancelled = self::task(project, None, "running", Some(running), None, None, None).await;
+    let implementer = agent(
+        cancelled,
+        cancelled,
+        "implementer",
+        "m",
+        Usage::Complete(9000),
+    )
+    .await;
+    conversation(implementer, "four", 1000).await;
+    conversation(implementer, "five", 500).await;
+    kept(implementer, "missing", usage_json(70, 1)).await;
+    agent(cancelled, cancelled, "reviewer", "m", Usage::Complete(300)).await;
+    assert_eq!(counted(project).await, ([0, 0], vec![], [0; 4]));
+    for _ in 0..2 {
+        end_task(&app, &s, cancelled, "cancel").await;
+        let (results, models, unattributed) = counted(project).await;
+        assert_eq!((results, models), ([0, 1], vec![]));
+        assert_eq!(unattributed, [1800 - 3 * 30, 3 * 20, 3 * 6, 3 * 4]);
+        assert_eq!(unattributed.iter().sum::<u64>(), 1800);
+    }
 }
 
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn tasks_insights_splits_pr_review_ready_and_queue_intervals(app: Application) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let _metrics = MetricsNode::start(&app, &s).await;
     let now = Utc::now();
     let end = now - TimeDelta::minutes(5);
     let at = |seconds: i64| end + TimeDelta::seconds(seconds);
@@ -1660,10 +2808,11 @@ async fn failed_run(
 
 /// The typed reasons split the `turn_failed` count and leave every existing number as it was. Runs Orbit retried are
 /// history, never an attention cause.
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn turn_failure_insights_preserve_totals(app: Application) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let _metrics = MetricsNode::start(&app, &s).await;
     let alpha = project(&s, "alpha").await;
     let beta = project(&s, "beta").await;
     let now = Utc::now().trunc_subsecs(0);
@@ -1812,10 +2961,11 @@ async fn turn_failure_insights_preserve_totals(app: Application) {
 
 /// A flag no Conn run raised counts under its cause, never as `unknown`. It is no failed run, so neither `runs` nor the task
 /// names one, and a cause a later version stored still reads as `unknown`.
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn turn_failure_insights_count_flags_without_a_run(app: Application) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let _metrics = MetricsNode::start(&app, &s).await;
     let alpha = project(&s, "alpha").await;
     let at = Utc::now().trunc_subsecs(0) - TimeDelta::minutes(5);
     let mut flagged = 0;
@@ -1867,10 +3017,11 @@ async fn started_after(project: i64, started: DateTime<Utc>, wait: i64, blocked:
     id
 }
 
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn tasks_insights_splits_task_queue_wait(app: Application) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let metrics = MetricsNode::start(&app, &s).await;
     let alpha = project(&s, "alpha").await;
     let beta = project(&s, "beta").await;
     let idle = project(&s, "idle").await;
@@ -1964,6 +3115,15 @@ async fn tasks_insights_splits_task_queue_wait(app: Application) {
         })
     );
 
+    // Asked a week later, this window is the one before, with the same waits. A page that comes again adds no sample.
+    for page in metrics.pages().iter().rev() {
+        metrics.sync(page.clone());
+    }
+    let next = metrics.report_at(from + TimeDelta::days(13));
+    assert_eq!(json!(next.from), window["to"]);
+    assert_eq!(waits(&json!(next.previous)), waits(&all["current"]));
+    assert_eq!(waits(&json!(next.current)), (Value::Null, Value::Null));
+
     let one = report(&s, &format!("period=7d&project_id={alpha}")).await;
     assert_eq!(waits(&one["current"]), (json!(10_000), json!(20_000)));
     assert_eq!(one["projects"], json!([projects[0]]));
@@ -1976,4 +3136,267 @@ async fn tasks_insights_splits_task_queue_wait(app: Application) {
     let hours = report(&s, &format!("period=24h&project_id={idle}")).await;
     let (hourly, _) = bucket(&hours["hourly"], "hour", &hour(recent));
     assert_eq!(waits(hourly), (json!(5_000), json!(4_000)));
+}
+
+/// The Hub asks and never computes: a request reads no task history, whether the node answers or not, and what is refused
+/// never reaches the node.
+#[laravel::test(app = metrics_node::app)]
+async fn tasks_insights_are_never_computed_on_the_hub(app: Application) {
+    let s = state(&app).await;
+    enable_tasks(&s).await;
+    let metrics = MetricsNode::start(&app, &s).await;
+    let alpha = project(&s, "alpha").await;
+    let beta = project(&s, "beta").await;
+    let now = Utc::now();
+    for project in [alpha, beta, beta] {
+        let id = task(project, None, "completed", Some(now), Some(now), None, None).await;
+        agent(id, id, "implementer", "m", Usage::Complete(100)).await;
+    }
+    metrics_node::tick().await.unwrap();
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    laravel::db::listen(move |query| sink.lock().unwrap().push(query.sql.clone()));
+    let history = || -> Vec<String> {
+        let read = std::mem::take(&mut *log.lock().unwrap());
+        assert!(!read.is_empty(), "the log sees every statement");
+        let facts = |sql: &String| {
+            [
+                "task_handoffs",
+                "task_agents",
+                "task_checks",
+                "task_attention_events",
+                "task_turn_failures",
+                "FROM tasks",
+            ]
+            .iter()
+            .any(|table| sql.contains(table))
+        };
+        read.into_iter().filter(facts).collect()
+    };
+    let asked = || {
+        let of = |kind| metrics.asked(kind).len();
+        (of(kind::METRICS_TASK_FACTS), of(kind::METRICS_TASK_REPORT))
+    };
+
+    // Opened again and again, the page costs one question each time.
+    let (facts, reports) = asked();
+    for time in 1..=3 {
+        for (query, tasks) in [
+            ("period=24h".to_owned(), 3),
+            (format!("period=24h&project_id={beta}"), 2),
+        ] {
+            let data = report(&s, &query).await;
+            assert_eq!(data["current"]["tasks"], tasks);
+        }
+        assert_eq!(asked(), (facts, reports + time * 2));
+        assert_eq!(history(), Vec::<String>::new());
+    }
+    // The node hears of one Project or of all, as the caller asked, and of nobody's name.
+    let questions = metrics.asked(kind::METRICS_TASK_REPORT);
+    assert_eq!(questions[questions.len() - 1]["project_id"], beta);
+    assert_eq!(questions[questions.len() - 2]["project_id"], Value::Null);
+
+    // Away, too old, or in trouble whose words stay on the node: there is no answer, and the Hub makes none up.
+    for error in [
+        "rpc.unknown: no call metrics.task_report",
+        "metrics.task_facts_failed: synthetic-secret-path",
+    ] {
+        metrics.fail(Some(error));
+        unavailable(&s, "node_unavailable").await;
+        let (_, body) = call(&s, Method::GET, PATH, None).await;
+        assert!(!body.to_string().contains("synthetic"), "{body}");
+        assert_eq!(history(), Vec::<String>::new());
+    }
+    metrics.fail(None);
+    let state = crate::api::tests::state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    agent.fail_next_calls_with_no_responders(1_000);
+    crate::presence::test_go_offline(&state, metrics_node::NODE, Utc::now()).await;
+    log.lock().unwrap().clear();
+    unavailable(&s, "node_unavailable").await;
+    assert_eq!(history(), Vec::<String>::new());
+    agent.fail_next_calls_with_no_responders(0);
+    report(&s, "period=24h").await;
+
+    // What is refused before never reaches the node: a wrong question, and either switch.
+    let before = asked();
+    for query in ["period=2h", "project_id=0"] {
+        let (status, _) = call(&s, Method::GET, &format!("{PATH}?{query}"), None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert_eq!(switch(&s, "metrics", "disable").await.0, StatusCode::OK);
+    unavailable(&s, "metrics_missing").await;
+    assert_eq!(switch(&s, "tasks", "disable").await.0, StatusCode::OK);
+    let (status, body) = call(&s, Method::GET, PATH, None).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "extension.disabled")
+    );
+    assert_eq!(asked(), before);
+
+    // What changed while both were off is there when they are on again.
+    task(alpha, None, "completed", Some(now), Some(now), None, None).await;
+    for slug in ["metrics", "tasks"] {
+        assert_eq!(switch(&s, slug, "enable").await.0, StatusCode::OK);
+    }
+    assert_eq!(report(&s, "period=24h").await["current"]["tasks"], 4);
+}
+
+/// A task changed, and the background has not told the node yet: a read says so, and neither reads the history nor sends it.
+#[laravel::test(app = metrics_node::app)]
+async fn tasks_insights_wait_for_the_background_after_a_change(app: Application) {
+    let s = state(&app).await;
+    enable_tasks(&s).await;
+    let metrics = MetricsNode::start(&app, &s).await;
+    let alpha = project(&s, "alpha").await;
+    let beta = project(&s, "beta").await;
+    let now = Utc::now();
+    let changed = task(alpha, None, "completed", Some(now), Some(now), None, None).await;
+    task(beta, None, "completed", Some(now), Some(now), None, None).await;
+    metrics_node::tick().await.unwrap();
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    laravel::db::listen(move |query| sink.lock().unwrap().push(query.sql.clone()));
+    db::sql("UPDATE tasks SET merged_at = ended_at WHERE id = ?1")
+        .unwrap()
+        .bind(changed)
+        .statement()
+        .await
+        .unwrap();
+    log.lock().unwrap().clear();
+    let sent = metrics.asked(kind::METRICS_TASK_FACTS).len();
+    // Over HTTP and MCP, again and again.
+    for _ in 0..2 {
+        unavailable(&s, "catching_up").await;
+    }
+    let read = std::mem::take(&mut *log.lock().unwrap());
+    assert!(!read.is_empty());
+    for sql in read {
+        for table in [
+            "task_handoffs",
+            "task_agents",
+            "task_checks",
+            "task_turn_failures",
+            "FROM tasks",
+        ] {
+            assert!(!sql.contains(table), "{sql}");
+        }
+    }
+    assert_eq!(metrics.asked(kind::METRICS_TASK_FACTS).len(), sent);
+
+    metrics_node::tick().await.unwrap();
+    for (project, merged) in [(alpha, 1), (beta, 0)] {
+        let data = report(&s, &format!("period=24h&project_id={project}")).await;
+        assert_eq!(
+            (&data["current"]["tasks"], &data["current"]["merged"]),
+            (&json!(1), &json!(merged))
+        );
+    }
+}
+
+/// What a new copy reads is found by index in every table of the Hub's schema, so an archive makes it no slower.
+#[laravel::test(app = metrics_node::app)]
+async fn tasks_insights_seed_reads_by_index_only(app: Application) {
+    let s = state(&app).await;
+    enable_tasks(&s).await;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    laravel::db::listen(move |query| {
+        sink.lock()
+            .unwrap()
+            .push((query.sql.clone(), query.bindings.len()));
+    });
+    let _metrics = MetricsNode::start(&app, &s).await;
+    let alpha = project(&s, "alpha").await;
+    task(
+        alpha,
+        None,
+        "completed",
+        Some(Utc::now()),
+        Some(Utc::now()),
+        None,
+        None,
+    )
+    .await;
+    metrics_node::tick().await.unwrap();
+    let read = std::mem::take(&mut *log.lock().unwrap());
+    // How the statement with `part` finds its rows: every step that searches or goes through something.
+    let plan = async |part: &str| -> Vec<String> {
+        let (sql, bindings) = read.iter().find(|(sql, _)| sql.contains(part)).unwrap();
+        let explain = laravel::db::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}"));
+        let db = laravel::db::default_connection().unwrap();
+        let mut query = db.query(explain);
+        for _ in 0..*bindings {
+            query = query.bind("[]");
+        }
+        let steps = query.select().await.unwrap();
+        // An index that holds all that is read is no other way to find it.
+        let steps = steps
+            .iter()
+            .map(|row| row.try_get::<String>(3).unwrap().replace("COVERING ", ""));
+        steps
+            .filter(|step| step.starts_with("SEARCH") || step.starts_with("SCAN"))
+            .collect()
+    };
+    // The tasks that can matter: each kind by its own range, whatever else there is.
+    assert_eq!(
+        plan("CROSS JOIN task_fact_revisions").await,
+        [
+            "SEARCH tasks USING INDEX tasks_group_ended (ended_at=?)",
+            "SEARCH tasks USING INDEX tasks_group_ended (ended_at>?)",
+            "SEARCH tasks USING INDEX tasks_group_merged (merged_at>?)",
+            "SEARCH tasks USING INDEX tasks_group_started (started_at>?)",
+            "SEARCH task_attention_events USING INDEX task_attention_events_flagged (flagged_at>?)",
+            "SEARCH task_turn_failures USING INDEX task_turn_failures_failed (failed_at>?)",
+            "SEARCH q USING INDEX pull_requests_state_order (state=?)",
+            "SEARCH p USING INDEX task_publications_number (<expr>=?)",
+            "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)",
+            // This index has nothing but the open pull requests with a red check.
+            "SCAN s USING INDEX task_pull_state_red",
+            "SEARCH p USING INDEX task_publications_number (<expr>=?)",
+            "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)",
+            "SCAN e",
+            "SEARCH r USING INTEGER PRIMARY KEY (rowid=?)",
+        ]
+    );
+    // The tasks that changed since: by their revision, and what decides whether each can matter by that one task.
+    let changed = plan("AS matters").await;
+    assert_eq!(
+        changed[0],
+        "SEARCH r USING INDEX sqlite_autoindex_task_fact_revisions_1 (revision>? AND revision<?)"
+    );
+    assert!(
+        changed.iter().all(|step| step.starts_with("SEARCH")),
+        "{changed:#?}"
+    );
+    // Their facts: by the task or by what it names. Gone through whole are only the lists of the statement and its own parts.
+    let facts = plan("'changes_requested'").await;
+    let searched = |table: &str| {
+        facts
+            .iter()
+            .any(|step| step.starts_with(&format!("SEARCH {table} USING")))
+    };
+    for table in ["t", "p", "v", "h", "g", "c", "e", "f", "r", "q", "s"] {
+        assert!(searched(table), "{table} in {facts:#?}");
+    }
+    assert!(
+        facts
+            .iter()
+            .any(|step| step.contains("(task_id=? AND project_id=?)")),
+        "{facts:#?}"
+    );
+    assert!(
+        facts
+            .iter()
+            .any(|step| step.contains("task_main_repairs_task (task_id=?)")),
+        "{facts:#?}"
+    );
+    for step in facts.iter().filter(|step| step.starts_with("SCAN")) {
+        let whole = ["json_each", "CONSTANT", "(subquery", "a"];
+        let of = step.split([' ', '-']).nth(1).unwrap();
+        let own = whole.contains(&of);
+        assert!(own, "{step} in {facts:#?}");
+    }
 }

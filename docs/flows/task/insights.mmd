@@ -3,10 +3,10 @@ sequenceDiagram
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=hub pill=report tone=blue
-  %% lane D icon=database pill=records tone=purple
+  %% lane A icon=server pill=copy tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Hub<br/>Tasks
-  participant D as Database<br/>task and Project records
+  participant A as Metrics node<br/>orbit-agent
   C->>G: GET /api/v1/task-insights<br/>period · project_id
   alt unknown peer, forbidden origin or missing Hub access
     G--xC: 403 peer.identity_unknown · peer.origin_forbidden · node_access.required
@@ -14,25 +14,32 @@ sequenceDiagram
     G--xC: 422 validation_failed
   else Tasks is disabled
     G--xC: 409 extension.disabled
+  else Metrics is disabled, on no node, or its node is gone
+    G--xC: 503 task_insights.unavailable · metrics_missing
   else admitted
-    Note over G: Select the interval: 1h = 12 × 5 min · 3h = 12 × 15 min · 6h = 24 × 15 min · 12h = 24 × 30 min<br/>24h = 24 × 1 hour · 7d = 7 × 1 day · 30d (default) = 30 × 1 day<br/>End at the next UTC interval boundary, including the interval in progress<br/>Compare with the preceding equal window
-    G->>D: Read stored facts for one Project or all Projects<br/>top-level tasks · deploys · maintenance · usage · reviews · open work · attention
-    alt read fails
-      G--xC: 500 internal
-    else read succeeds
-      D-->>G: Count each task at merge or, without a merge, when completed, failed or cancelled
+    G->>A: metrics.task_report<br/>one Project or all · period · now · the newest revision of the task facts · Projects that deploy by themselves
+    %%> - the Hub decides who may ask and for what. It reads no task history for a request, computes nothing and has no answer of its own
+    %%> - the node's copy of the facts is kept up to date in the background only, every 2 seconds. See `metrics/task-facts`
+    alt no answer in 10 seconds, the agent is offline or too old, or its answer is for another question
+      G--xC: 503 task_insights.unavailable · node_unavailable
+    else the copy lacks a change, is of a database from before a restore or has a gap
+      G--xC: 503 task_insights.unavailable · catching_up
+    else the copy has every change
+      Note over A: Select the interval: 1h = 12 × 5 min · 3h = 12 × 15 min · 6h = 24 × 15 min · 12h = 24 × 30 min<br/>24h = 24 × 1 hour · 7d = 7 × 1 day · 30d (default) = 30 × 1 day<br/>End at the next UTC interval boundary, including the interval in progress<br/>Compare with the preceding equal window
+      Note over A: Count each task at merge or, without a merge, when completed, failed or cancelled
       loop Current, previous and each daily or hourly (intraday) bucket, empty ones included, start inclusive and end exclusive
         alt Merged with a verified, failed or rolled-back deploy
-          Note over G: Count one settled_deploys sample<br/>Count failed or rolled-back outcomes in failed_deploys
+          Note over A: Count one settled_deploys sample<br/>Count failed or rolled-back outcomes in failed_deploys
         else Unmerged, pending or untracked
-          Note over G: Exclude from both deploy counts
+          Note over A: Exclude from both deploy counts
         end
         opt Same Project's dependency round (including finished rounds) or shared base CI repair
-          Note over G: Count the task once in maintenance_tasks even if both match
+          Note over A: Count the task once in maintenance_tasks even if both match
         end
-        Note over G: failed_deploy_share = failed_deploys / settled_deploys<br/>maintenance_share = maintenance_tasks / tasks<br/>Zero denominator gives null, measured zero gives 0
+        Note over A: failed_deploy_share = failed_deploys / settled_deploys<br/>maintenance_share = maintenance_tasks / tasks<br/>Zero denominator gives null, measured zero gives 0
       end
-      Note over G: Queue wait, apart from those rows: each top-level task that started in the window counts once<br/>last todo_since to started_at = blocked_by wait + unblocked wait (provisioning included)<br/>Leave out both for an untracked, incomplete or reversed wait
+      Note over A: Queue wait, apart from those rows: each top-level task that started in the window counts once<br/>last todo_since to started_at = blocked_by wait + unblocked wait (provisioning included)<br/>Leave out both for an untracked, incomplete or reversed wait
+      A-->>G: The report
       G-->>C: 200 OK · summaries and trends<br/>weekly · model · Projects · open work · attention causes · turn failures
       %%> Result:
       %%> - `unblocked_queue_wait_ms` and `blocked_by_wait_ms` are medians in `current`, `previous` and every bucket. Each Project has the same split as `unblocked_queue_wait_seconds` and `blocked_by_wait_seconds` with samples, p50, p90 and p95. A task that never waited for a blocker is a blocked sample of 0; no sample gives null. `pr_queue_wait_ms` still measures the merge queue

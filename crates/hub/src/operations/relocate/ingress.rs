@@ -1,9 +1,11 @@
-//! The `ingress` playbook. The target publishes the moving public Routes and watches their DNS before the cutover moves
-//! the Routes to it; after the cutover the target drops its marks and the source withdraws the moved sites while its
-//! role is still active, so a failed withdrawal leaves a removable source.
+//! The `ingress` playbook. The target gets its way to the upstreams and its web ports open, publishes the moving public
+//! Routes and watches their DNS before the cutover moves the Routes to it; after the cutover the target drops its marks
+//! and the source withdraws the moved sites while its role is still active, so a failed withdrawal leaves a removable
+//! source.
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
+use orbit_hub_core::firewall::paths;
 use orbit_proto::action;
 use serde_json::{Map, Value, json};
 
@@ -46,15 +48,46 @@ impl Playbook for Ingress {
         })
     }
 
+    /// `role.add` already makes the target a way in, and it stays one through the switch of the visitors. That order brings its firewall,
+    /// so what it lets through is checked after it ([`Self::transfer`]).
+    fn open<'a>(
+        &'a self,
+        m: &'a Movement,
+    ) -> BoxFuture<'a, Result<Option<paths::Admission>, JobError>> {
+        Box::pin(async move {
+            let routes = moving(m, &m.from).await?;
+            let turn = paths::before_moving_routes(&m.state, &m.from, &m.to, &routes);
+            Ok(Some(turn.await?))
+        })
+    }
+
+    /// `role.add` brings the target its firewall as an ingress node. A strict target that refuses it opens no web port.
+    fn install<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, JobResult> {
+        Box::pin(async move {
+            match m.add_role().await {
+                Ok(installed) => Ok(installed),
+                Err(error) => Err(paths::refused_beside(&m.to, error).await?),
+            }
+        })
+    }
+
     fn transfer<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, JobResult> {
         Box::pin(async move {
-            if m.route_ids.is_empty() {
+            let routes = moving(m, &m.from).await?;
+            let staged = routes.as_slice();
+            let _held = paths::unlocked(&m.state, move || async move {
+                // A previously computed full projection must reach Caddy before we stage new sites.
+                let send = route_api::claim_send(&m.state, &m.to).await?;
+                // The target is about to be the way in, also when its first Route comes later.
+                let opened = paths::open_moving_routes(&m.state, &m.from, &m.to, staged);
+                Ok((send, opened.await?))
+            })
+            .await?;
+            if routes.is_empty() {
                 return Ok(Value::Null);
             }
             let (sites, _) = sites(m, &m.from).await?;
             let check = current_operation().ok_or("ingress relocation has no Operation")?;
-            // A previously computed full projection must reach Caddy before we stage new sites.
-            let _send = route_api::claim_send(&m.state, &m.to).await?;
             record_step(PUBLISHING, &json!({})).await?;
             send_step(
                 &m.state,
@@ -141,10 +174,9 @@ async fn withdraw(m: &Movement, node: &str, step: &str) -> JobResult {
     .await
 }
 
-/// The Caddy sites and domains of the moving Routes, each still an active upstream-only public Route on `owner`.
-async fn sites(m: &Movement, owner: &str) -> Result<(Vec<Value>, Vec<String>), JobError> {
-    let mut sites = Vec::with_capacity(m.route_ids.len());
-    let mut names = Vec::with_capacity(m.route_ids.len());
+/// The moving Routes, each still an active upstream-only public Route on `owner`.
+async fn moving(m: &Movement, owner: &str) -> Result<Vec<routes::Route>, JobError> {
+    let mut moving = Vec::with_capacity(m.route_ids.len());
     for &id in &m.route_ids {
         let route = routes::get(id)
             .await
@@ -157,6 +189,15 @@ async fn sites(m: &Movement, owner: &str) -> Result<(Vec<Value>, Vec<String>), J
                     && r.upstream.is_some()
             })
             .ok_or_else(|| format!("public Route {id} changed during relocation"))?;
+        moving.push(route);
+    }
+    Ok(moving)
+}
+
+/// The Caddy sites and domains of the [`moving`] Routes.
+async fn sites(m: &Movement, owner: &str) -> Result<(Vec<Value>, Vec<String>), JobError> {
+    let (mut sites, mut names) = (Vec::new(), Vec::new());
+    for route in moving(m, owner).await? {
         sites.extend(route_api::site(&route, None)?);
         names.push(route.domain);
     }

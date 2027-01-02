@@ -108,10 +108,7 @@ async fn report(host: &dyn Host, id: i64, period: Option<Period>) -> HostResult<
             Err(error) => Err(error),
         }
     } else {
-        Err(ReadError {
-            code: "analytics.stats_key_missing",
-            message: "Store a Plausible Stats API key with analytics:credentials:set.",
-        })
+        Err(ReadError::KEY_MISSING)
     };
     let read = match result {
         Ok(stats) => Read::Metrics {

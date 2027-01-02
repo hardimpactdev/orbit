@@ -5,7 +5,7 @@ openapi: "/openapi.json GET /api/v1/projects/{project}/dependencies"
 description: "Show a Project's locked dependencies."
 ---
 
-Inspect locked dependencies observed for a Project.
+Inspect the locked dependencies that Orbit recorded of a Project.
 
 ```bash
 curl -s "$HUB/api/v1/projects/acme/dependencies"
@@ -15,6 +15,12 @@ curl -s "$HUB/api/v1/projects/acme/dependencies"
 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the [`tasks`](/concepts/tasks) extension to be enabled (`409 extension.disabled` when off).
+- **Recorded**: A read answers from the last [observation](/concepts/tasks#dependency-scanning-and-maintenance-rounds) of the default branch. It asks neither GitHub nor a node that has an Instance, and starts no Operation.
+- **Checkout first**: The observation takes the lockfiles that are committed in the Project's `default` Instance, while it is on the default branch. Local edits there do not count. Only without such a checkout does it read GitHub, and only for a repository that GitHub lists as public.
+- **Refused lockfiles**: When the source cannot be read or a lockfile is refused, the last inventory stays, with its own commit.
+- **Commit**: `source.commit` is the commit that every lockfile was read from.
+- **Advisories**: The node that runs [Metrics](/concepts/metrics#public-advisories) matches the packages in public feeds that it downloads whole. No package name or version leaves the fleet.
+- **Unknown is not clean**: `advisory_ids` is `[]` only when a current feed has no advisory for the version. It is `null` when the version cannot be compared, such as `dev-main`, when the lockfile does not prove that the package comes from the [public registry](/concepts/metrics#public-advisories), when the feed is missing, or when a stale feed names none. `advisory_feeds` gives the state, revision and licences of each feed.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `project-dependencies-show` when `tasks` is enabled.
 
 ## Error codes
@@ -24,5 +30,7 @@ curl -s "$HUB/api/v1/projects/acme/dependencies"
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | Project not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
+| `409` | `dependencies.checkout_required` | No inventory is recorded for the configured repository and branch, and the Project has no `default` Instance. |
+| `409` | `dependencies.checkout_unusable` | No inventory is recorded for the configured repository and branch yet. Orbit could not read the `default` Instance or GitHub so far. |
 | `422` | `validation.failed` | Invalid identifier. |
-| `502` | `bad_gateway` | Upstream dependency lookup failed. |
+| `502` | `dependencies.advisories_unavailable` | Metrics is off or on no node, or its node did not answer. |

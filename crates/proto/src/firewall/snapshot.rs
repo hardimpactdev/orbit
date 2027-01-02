@@ -159,9 +159,17 @@ impl Snapshot {
     }
 }
 
-/// The SHA-256 of a snapshot's content, lowercase hex on the wire.
+/// The SHA-256 of a snapshot's content or of the rules in `ufw`, lowercase hex on the wire.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Digest([u8; 32]);
+
+impl Digest {
+    /// The digest of `bytes`.
+    #[must_use]
+    pub fn of(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
+    }
+}
 
 impl fmt::Display for Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -237,6 +245,30 @@ pub struct Apply {
     /// snapshot when that refuses the rule. A rule the node held before is never checked again, so it blocks no other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adds: Option<u64>,
+    /// The id of this order when it switches the node's access. The node keeps under it what became of the switch
+    /// ([`super::switch::Progress`]). The Hub names it only to an agent that announces
+    /// [`crate::FIREWALL_ACCESS_CAPABILITY`]; any other refuses the member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<String>,
+}
+
+/// The input of [`crate::action::FIREWALL_UFW_RETIRE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Retire {
+    /// The id of this order. The node keeps under it what became of the retirement ([`super::switch::Retirement`]), and
+    /// answers the same order again from there.
+    pub order: String,
+    /// The snapshot the node enforces once `ufw` is off. Its revision is higher than any the node has seen, with the access
+    /// the node has.
+    pub snapshot: Snapshot,
+    /// The operator allows in the snapshot that the node does not hold yet: they waited, since `ufw` decides about inbound
+    /// access until then. An allow that is new and not named here is refused.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub allows: BTreeSet<u64>,
+    /// The digest of the rules in `ufw` that somebody accepted to lose ([`super::ufw::Preflight::ufw_rules_sha256`]), also
+    /// when there are none.
+    pub ufw_rules_sha256: Digest,
 }
 
 #[cfg(test)]
@@ -272,6 +304,61 @@ mod tests {
             TransportPorts::bootstrap(NonZeroU16::new(4223).unwrap()),
             vec![allow(12), allow(11), allow(12)],
         )
+    }
+
+    #[test]
+    fn only_an_order_that_switches_the_access_names_itself() {
+        let ports = TransportPorts::bootstrap(NonZeroU16::new(4253).unwrap());
+        let apply = Apply {
+            snapshot: Snapshot::new(1, Vec::new(), ports, Vec::new()),
+            adds: None,
+            switch: None,
+        };
+        // An agent from before the member refuses one it does not know.
+        let encoded = serde_json::to_value(&apply).unwrap();
+        assert_eq!(encoded.as_object().unwrap().len(), 1);
+        assert_eq!(serde_json::from_value::<Apply>(encoded).unwrap(), apply);
+        let switch = Apply {
+            switch: Some("firewall-switch-1".into()),
+            ..apply
+        };
+        let encoded = serde_json::to_value(&switch).unwrap();
+        assert_eq!(encoded["switch"], "firewall-switch-1");
+        assert_eq!(serde_json::from_value::<Apply>(encoded).unwrap(), switch);
+    }
+
+    #[test]
+    fn an_order_to_retire_ufw_names_itself_and_what_was_accepted() {
+        let retire = Retire {
+            order: "ufw-retire-1".into(),
+            snapshot: snapshot(),
+            allows: BTreeSet::from([2]),
+            ufw_rules_sha256: Digest::of(b""),
+        };
+        let encoded = serde_json::to_value(&retire).unwrap();
+        assert_eq!(
+            encoded["ufw_rules_sha256"],
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "no rule at all"
+        );
+        assert_eq!(encoded["allows"], json!([2]));
+        assert_eq!(
+            serde_json::from_value::<Retire>(encoded.clone()).unwrap(),
+            retire
+        );
+        for member in ["order", "snapshot", "ufw_rules_sha256"] {
+            let mut short = encoded.clone();
+            short.as_object_mut().unwrap().remove(member).unwrap();
+            assert!(serde_json::from_value::<Retire>(short).is_err(), "{member}");
+        }
+        for (member, value) in [
+            ("added_later", json!(true)),
+            ("ufw_rules_sha256", json!("AB".repeat(32))),
+        ] {
+            let mut other = encoded.clone();
+            other[member] = value;
+            assert!(serde_json::from_value::<Retire>(other).is_err(), "{member}");
+        }
     }
 
     #[test]

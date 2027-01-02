@@ -20,12 +20,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hmac::{Hmac, Mac};
+use orbit_agent::Uplink;
 use orbit_agent_vpn::health::Tunnel;
 use orbit_proto::{
     HEARTBEAT_INTERVAL_SECS,
     state::{
         BrokerConnectionState, BrokerObservation, DnsObservation, DnsResolutionObservation,
-        KernelObservation, NodeState, RoleState, STATE_INTERVAL_SECS, TimeObservation,
+        KernelObservation, NodeState, RoleState, STATE_INTERVAL_SECS, Sequence, TimeObservation,
         WireGuardInterfaceState, WireGuardObservation, WireGuardPeerObservation,
     },
 };
@@ -33,12 +34,14 @@ use sha2::{Digest, Sha256};
 
 use orbit_proto::conn_server::{ConnServerInstall, ConnServerObservation};
 
+use crate::executor::hub_switch;
 use crate::executor::roles::runtime::ActiveConnServer;
 use crate::executor::roles::{self, Settings, check};
 use crate::executor::{
     firewall,
     node_setup::{Files, fleet_root_ca},
     role,
+    terminal::Terminal,
 };
 use orbit_agent_tools::agent_install::runtime;
 
@@ -104,6 +107,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
     let host = crate::executor::providers::Host::live(s);
     conn_server_observation.provider_cli_pending = host.needs_work();
     conn_server_observation.host = host.observe_conn_server();
+    conn_server_observation.problem = orbit_agent::conn_guest::register::problem();
     // A run can stop after writing the role mark but before reclaiming downloads.
     // Without a host Conn service only an app role can request that cleanup.
     let apps = ["app-dev", "app-prod"];
@@ -139,6 +143,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         tool_names: BTreeMap::new(),
         tool_updates: BTreeMap::new(),
         tool_updates_checked_at: None,
+        packages: Default::default(),
         settings: key.mark(&format!("{s:?}")),
         reserved: crate::executor::tools::reserved(s)
             .into_iter()
@@ -178,7 +183,11 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         vm_observations: BTreeMap::new(),
         devices: None,
         device_settings: None,
+        // Only the running agent knows them ([`with_terminal`]).
+        remote_control_terminal: None,
+        remote_control_terminal_digest: None,
         vm_templates: Vec::new(),
+        database_sizes: crate::database_metrics::sizes(&s.state),
         running_vm_templates: Vec::new(),
         vm_template_clis: None,
         lan_addresses: Vec::new(),
@@ -186,7 +195,14 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         agent: None,
         boot_id: None,
         seq: 0,
-        extra_capabilities: Vec::new(),
+        // Every Linux agent also carries out `remote_control.drop_peer`: no node serves a Terminal it cannot revoke.
+        extra_capabilities: vec![
+            orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY.to_owned(),
+            orbit_proto::FIREWALL_UFW_RETIRE_CAPABILITY.to_owned(),
+            // `node.converge` and `role.add` keep the origin. A Mac's agent cannot yet.
+            orbit_proto::HUB_URL_CAPABILITY.to_owned(),
+            orbit_proto::process_states::CAPABILITY.to_owned(),
+        ],
         apple_signing_team_id: None,
         apple_signing_targets: Vec::new(),
         app_install_targets: Vec::new(),
@@ -245,52 +261,48 @@ fn wireguard(
     }
 }
 
-/// The broker the agent connects to, without credentials, and its client's live connection state.
+/// The broker the agent uses, without credentials, and its client's live connection state.
 ///
-/// The target is worked out on each read: a hub switch moves the running client to another broker
-/// (`executor::hub_switch`) without a restart, so the URL the agent started with is not enough.
+/// The target is asked for on each read: a hub switch moves the running client to another broker
+/// ([`hub_switch::Broker`]) without a restart, so the URL the agent started with is not enough.
 #[derive(Clone)]
 pub struct Broker {
-    /// `ORBIT_NATS_URL` as the agent read it at start, before any hub switch decided the broker.
-    bootstrap: String,
+    active: hub_switch::Broker,
     switch: crate::hub_switch::Store,
-    state: Arc<dyn Fn() -> BrokerConnectionState + Send + Sync>,
+    /// None while the agent has no such connection.
+    state: Arc<dyn Fn() -> Option<BrokerConnectionState> + Send + Sync>,
 }
 
 impl Broker {
-    /// The broker of `client`: `bootstrap` unless the hub switch in `switch` decides another.
-    pub fn new(
-        bootstrap: &str,
-        switch: crate::hub_switch::Store,
-        client: async_nats::Client,
-    ) -> Self {
-        Self::with_state(bootstrap, switch, move || match client.connection_state() {
-            async_nats::connection::State::Connected => BrokerConnectionState::Connected,
-            async_nats::connection::State::Disconnected => BrokerConnectionState::Disconnected,
-            async_nats::connection::State::Pending => BrokerConnectionState::Pending,
+    /// The broker that `active` has in effect, and the agent's connection there. `switch` is the saved hub switch.
+    pub fn new(active: hub_switch::Broker, switch: crate::hub_switch::Store) -> Self {
+        let connection = active.clone();
+        Self::with_state(active, switch, move || {
+            Some(match connection.state()? {
+                async_nats::connection::State::Connected => BrokerConnectionState::Connected,
+                async_nats::connection::State::Disconnected => BrokerConnectionState::Disconnected,
+                async_nats::connection::State::Pending => BrokerConnectionState::Pending,
+            })
         })
     }
 
-    fn with_state(
-        bootstrap: &str,
+    pub(crate) fn with_state(
+        active: hub_switch::Broker,
         switch: crate::hub_switch::Store,
-        state: impl Fn() -> BrokerConnectionState + Send + Sync + 'static,
+        state: impl Fn() -> Option<BrokerConnectionState> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            bootstrap: bootstrap.to_owned(),
+            active,
             switch,
             state: Arc::new(state),
         }
     }
 
-    /// The effective broker now, as the hub switch decides it at start and while the agent runs. An unreadable
-    /// switch state leaves the target unknown rather than naming a broker that may be retired.
+    /// The broker in effect now. An unreadable switch state leaves the target unknown: the agent cannot tell then
+    /// whether its broker is about to change, or was retired.
     fn target(&self) -> Option<String> {
         match self.switch.load() {
-            Ok(switch) => broker_target(crate::hub_switch::effective_nats_url(
-                &self.bootstrap,
-                switch.as_ref(),
-            )),
+            Ok(_) => broker_target(&self.active.url()),
             Err(error) => {
                 tracing::debug!(
                     error = format!("{error:#}"),
@@ -301,13 +313,14 @@ impl Broker {
         }
     }
 
-    /// The connection as it is now. Reads the hub switch file, so it runs off the async runtime.
-    fn observe(&self, at: chrono::DateTime<chrono::Utc>) -> BrokerObservation {
-        BrokerObservation {
-            state: Some((self.state)()),
+    /// The connection as it is now; none for an agent that left NATS, which has nothing to say about a broker. Reads the hub switch
+    /// file, so it runs off the async runtime.
+    pub(crate) fn observe(&self, at: chrono::DateTime<chrono::Utc>) -> Option<BrokerObservation> {
+        Some(BrokerObservation {
+            state: Some((self.state)()?),
             target: self.target(),
             observed_at: Some(timestamp(at)),
-        }
+        })
     }
 }
 
@@ -372,6 +385,7 @@ fn observe_conn_server_at(
         digest,
         ConnServerObservation {
             host: None,
+            problem: None,
             provider_cli_pending: false,
             install,
             active,
@@ -401,6 +415,14 @@ pub(crate) fn with_instance_conn_servers_using(
     if let Some(observation) = state.conn_server_observation.as_mut() {
         observation.instances = conn_servers.observations(running_since);
     }
+    state
+}
+
+/// Adds how the Remote Control Terminal stands now, and the order in force, to `state`.
+pub(crate) fn with_terminal(mut state: NodeState, terminal: &Terminal) -> NodeState {
+    let report = terminal.report();
+    state.remote_control_terminal = report.status;
+    state.remote_control_terminal_digest = report.digest;
     state
 }
 
@@ -466,34 +488,17 @@ fn tools_with_root(
     ])
 }
 
-/// Decides when to read and publish: a state whose content changed, a new NATS connection generation, or any state
+/// Decides when to read and publish: a state whose content changed, a new connection generation, or any state
 /// when [`KEEPALIVE`] passed since the read of the last one published. Only a publish moves that time and records the
 /// digest and generation: a read that sends nothing, or a publish that fails, never puts the next one off.
+#[derive(Default)]
 struct Sender {
-    /// The content of the last state published, when its read started, and the connected NATS generation it went out on.
+    /// The content of the last state published, when its read started, and the connected generation it went out on.
     last: Option<(String, Instant, Option<u64>)>,
-    /// Random UUID generated once per agent process start.
-    boot_id: uuid::Uuid,
-    /// Monotonic counter starting at 1 on the first put within this boot.
-    seq: u64,
-}
-
-impl Default for Sender {
-    fn default() -> Self {
-        Self::new(uuid::Uuid::new_v4())
-    }
 }
 
 impl Sender {
-    fn new(boot_id: uuid::Uuid) -> Self {
-        Self {
-            last: None,
-            boot_id,
-            seq: 0,
-        }
-    }
-
-    /// Whether a read at `now` is due without a change or a wake: nothing was published yet, the NATS connection moved
+    /// Whether a read at `now` is due without a change or a wake: nothing was published yet, the connection moved
     /// to a new connected generation, or [`KEEPALIVE`] passed.
     fn stale(&self, now: Instant, connected_generation: Option<u64>) -> bool {
         self.last.as_ref().is_none_or(|(_, at, generation)| {
@@ -510,13 +515,6 @@ impl Sender {
             }
             None => true,
         }
-    }
-
-    /// Stamps `state` with this boot's identity and the next monotonic sequence number before a put.
-    fn prepare(&mut self, state: &mut NodeState) {
-        self.seq += 1;
-        state.boot_id = Some(self.boot_id);
-        state.seq = self.seq;
     }
 
     fn sent(&mut self, state: &NodeState, read_at: Instant, connected_generation: Option<u64>) {
@@ -550,7 +548,12 @@ fn content(state: &NodeState) -> String {
                 .as_ref()
                 .map(DnsResolutionObservation::facts),
         ),
-        (&state.instance_power, &state.agent),
+        (
+            &state.instance_power,
+            &state.agent,
+            &state.remote_control_terminal,
+            &state.remote_control_terminal_digest,
+        ),
     ))
     .expect("state serializes");
     check::hex(&Sha256::digest(body))
@@ -676,20 +679,22 @@ impl DriftBackoff {
     }
 }
 
-/// Puts the node's state on its key subject `subject` on change and every [`STATE_INTERVAL`]. `changed`
+/// Reports the node's state to the Hub over `uplink` on change and every [`STATE_INTERVAL`], and at once whenever `connection` is
+/// back. `sequence` numbers the reports of the whole process, over every transport. `changed`
 /// wakes it after an action; `broker` adds the agent's live NATS connection to each read. `conn_servers` holds the Conn Server
-/// reconciliation outcome of each running Instance. The DNS resolution probes run every
+/// reconciliation outcome of each running Instance, and `terminal` how the Terminal stands. The DNS resolution probes run every
 /// [`super::dns::PROBE_INTERVAL`] on a heartbeat tick, and a probe whose facts changed wakes a read.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
-    js: async_nats::jetstream::Context,
-    subject: String,
+    uplink: Uplink,
+    sequence: Sequence,
     settings: Settings,
     node: String,
     key: SessionKey,
     changed: Arc<tokio::sync::Notify>,
     running: crate::executor::bus::Running,
     conn_servers: Arc<orbit_agent::conn_guest::DeferredConnServerSet>,
+    terminal: Arc<Terminal>,
     broker: Broker,
     facts: super::Facts,
     mut connection: orbit_ai_forwarder::Connection,
@@ -762,14 +767,16 @@ pub async fn run(
         );
         let probed = probes.latest();
         let st = conn_servers.clone();
+        let terminal = Arc::clone(&terminal);
         let mut state = match tokio::task::spawn_blocking(move || {
             let mut state = with_instance_conn_servers(observe(&s, &n, &k), &st);
-            state.broker = Some(b.observe(chrono::Utc::now()));
+            state.broker = b.observe(chrono::Utc::now());
             if let Some(probed) = probed {
                 probed.report(&mut state);
             }
             state.agent = Some(f.agent_state());
-            state
+            // Last: a change from here on asks for another read.
+            with_terminal(state, &terminal)
         })
         .await
         {
@@ -799,20 +806,16 @@ pub async fn run(
         if !sender.due(&state, read_at, connected_generation) {
             continue;
         }
-        sender.prepare(&mut state);
-        let payload = match serde_json::to_vec(&state) {
-            Ok(payload) => payload,
-            Err(err) => {
-                tracing::warn!(%err, "encode node state");
-                continue;
-            }
-        };
-        match orbit_proto::kv::put(&js, subject.clone(), payload).await {
+        sequence.stamp(&mut state);
+        let over = uplink.now();
+        match over.report_state(&state).await {
+            // The Hub has to hear it the way that the agent goes now, and only that proves the agent's health.
+            Ok(()) if over.is_bus() != uplink.is_bus() => {}
             Ok(()) => {
                 sender.sent(&state, read_at, connected_generation);
                 facts.write_health(state.observed_at);
             }
-            Err(err) => tracing::warn!(%err, "state put failed"),
+            Err(err) => tracing::warn!(%err, "the Hub did not confirm the node state"),
         }
     }
 }
@@ -941,6 +944,16 @@ mod tests {
         fs::write(format!("{}/hub", s.role_marks()), b"0000").unwrap();
         assert!(!observe(&s, "n1", &key).roles["hub"].in_sync());
         fs::remove_dir_all(&s.state).unwrap();
+    }
+
+    /// This agent carries out the order and the call that the capability stands for.
+    #[test]
+    fn a_linux_report_announces_that_the_agent_retires_ufw() {
+        let s = settings("ufw");
+        let report = serde_json::to_value(observe(&s, "n1", &SessionKey::new().unwrap())).unwrap();
+        let known: orbit_proto::state::KnownRoles = serde_json::from_value(report).unwrap();
+        assert!(known.supports(orbit_proto::FIREWALL_UFW_RETIRE_CAPABILITY));
+        assert!(known.supports(orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY));
     }
 
     #[test]
@@ -1376,12 +1389,12 @@ mod tests {
         let switch = tempfile::tempdir().unwrap();
         let store = crate::hub_switch::Store::in_state_dir(switch.path());
         let broker = Broker::with_state(
-            "nats://node:SUAsekretseed@10.6.0.1:4222",
+            hub_switch::Broker::new("nats://node:SUAsekretseed@10.6.0.1:4222"),
             store,
-            move || *shared.lock().unwrap(),
+            move || Some(*shared.lock().unwrap()),
         );
         let now = at("2026-12-18T00:00:30Z");
-        let observed = broker.observe(now);
+        let observed = broker.observe(now).unwrap();
         assert_eq!(observed.state, Some(BrokerConnectionState::Connected));
         assert_eq!(observed.target.as_deref(), Some("nats://10.6.0.1:4222"));
         assert_eq!(
@@ -1395,7 +1408,7 @@ mod tests {
         );
         *state.lock().unwrap() = BrokerConnectionState::Disconnected;
         assert_eq!(
-            broker.observe(now).state,
+            broker.observe(now).unwrap().state,
             Some(BrokerConnectionState::Disconnected)
         );
     }
@@ -1424,18 +1437,18 @@ mod tests {
             )
         };
         let broker = Broker::with_state(
-            "nats://10.6.0.1:4222",
+            hub_switch::Broker::new("nats://10.6.0.1:4222"),
             crate::hub_switch::Store::new(switch.path().join("none")),
-            || BrokerConnectionState::Connected,
+            || Some(BrokerConnectionState::Connected),
         );
         state.wireguard = Some(read(Some(1_797_552_000), 100, 0));
-        state.broker = Some(broker.observe(at("2026-12-18T00:00:00Z")));
+        state.broker = broker.observe(at("2026-12-18T00:00:00Z"));
         sender.sent(&state, now, Some(1));
 
         // Newer handshakes, more traffic, later samples: the same facts.
         state.observed_at += chrono::TimeDelta::seconds(10);
         state.wireguard = Some(read(Some(1_797_552_120), 9_000_000, 10));
-        state.broker = Some(broker.observe(at("2026-12-18T00:00:10Z")));
+        state.broker = broker.observe(at("2026-12-18T00:00:10Z"));
         assert!(!sender.due(&state, now, Some(1)));
 
         // A changed broker state, a peer's first handshake or a downed interface is published.
@@ -1530,20 +1543,24 @@ mod tests {
         assert!(sender.due(&changed, now, Some(1)));
     }
 
-    /// A hub switch moves the running client to another broker without a restart: the target follows the switch
-    /// file on each read, and a rollback or an unreadable file never leaves the retired broker reported.
+    /// A hub switch moves the running client to another broker without a restart: the target follows the broker in effect
+    /// on each read, and a rollback or an unreadable file never leaves the retired broker reported.
     #[test]
     fn broker_target_follows_a_live_hub_switch() {
+        use crate::hub_switch::Side;
         use orbit_proto::hub_switch::{
-            HubEndpoints, HubSwitchPhase, HubSwitchPrepare, HubSwitchState,
+            HubEndpoints, HubSwitchPhase, HubSwitchPrepare, HubSwitchState, RollbackReason,
         };
 
         let dir = tempfile::tempdir().unwrap();
         let store = crate::hub_switch::Store::in_state_dir(dir.path());
         const PRIOR: &str = "nats://10.9.0.1:4222";
-        let broker = Broker::with_state(PRIOR, store.clone(), || BrokerConnectionState::Connected);
+        let active = hub_switch::Broker::new(PRIOR);
+        let broker = Broker::with_state(active.clone(), store.clone(), || {
+            Some(BrokerConnectionState::Connected)
+        });
         let now = chrono::Utc::now();
-        assert_eq!(broker.observe(now).target.as_deref(), Some(PRIOR));
+        assert_eq!(broker.observe(now).unwrap().target.as_deref(), Some(PRIOR));
 
         let mut switch = HubSwitchState::new(
             HubSwitchPrepare {
@@ -1561,11 +1578,12 @@ mod tests {
         };
         // Prepared moves nothing yet.
         write(&switch);
-        assert_eq!(broker.observe(now).target.as_deref(), Some(PRIOR));
+        assert_eq!(broker.observe(now).unwrap().target.as_deref(), Some(PRIOR));
         for phase in [HubSwitchPhase::Switched, HubSwitchPhase::Confirmed] {
             switch.phase = phase;
             write(&switch);
-            let observed = broker.observe(now);
+            active.put(Side::Destination, &switch.effective().nats_url);
+            let observed = broker.observe(now).unwrap();
             assert_eq!(
                 observed.target.as_deref(),
                 Some("nats://10.9.0.2:4222"),
@@ -1573,11 +1591,23 @@ mod tests {
             );
             assert!(!serde_json::to_string(&observed).unwrap().contains("sekret"));
         }
+        // The next switch starts there, and goes back there. The broker before that is not named again.
+        let mut next = HubSwitchState::new(
+            switch.prepare.clone(),
+            switch.prepare.destination.clone(),
+            now,
+        );
+        next.phase = HubSwitchPhase::RolledBack;
+        next.rollback_reason = Some(RollbackReason::Requested);
+        write(&next);
+        active.put(Side::Prior, &next.effective().nats_url);
+        let observed = broker.observe(now).unwrap();
+        assert_eq!(observed.target.as_deref(), Some("nats://10.9.0.2:4222"));
         // A state file that cannot be read leaves the target unknown.
         std::fs::write(store.path(), b"not json").unwrap();
-        assert_eq!(broker.observe(now).target, None);
+        assert_eq!(broker.observe(now).unwrap().target, None);
         assert_eq!(
-            broker.observe(now).state,
+            broker.observe(now).unwrap().state,
             Some(BrokerConnectionState::Connected)
         );
     }
@@ -1618,16 +1648,319 @@ mod tests {
         assert!(!sender.due(&state, now, Some(3)));
     }
 
+    fn terminal_off() -> orbit_proto::remote_control::RemoteControlTerminalOrder {
+        orbit_proto::remote_control::RemoteControlTerminalOrder::disabled()
+    }
+
+    #[tokio::test]
+    async fn terminal_status_and_digest_publish_and_a_reconnect_asks_for_the_order_again() {
+        use crate::executor::terminal::tests::Machine;
+        use async_nats::Event;
+        use futures::FutureExt as _;
+        use orbit_agent::remote_control_terminal::on_bus_event;
+        use orbit_proto::state::NodeRemoteControlTerminalStatus as Status;
+
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let woken = || changed.notified().now_or_never().is_some();
+        let terminal = Machine::new().terminal_reporting(Arc::clone(&changed));
+        let read = || with_terminal(empty_state(), &terminal);
+        let (order, digest) = (terminal_off(), terminal_off().digest());
+        let mut sender = Sender::default();
+        let now = Instant::now();
+        let first = read();
+        assert_eq!(first.remote_control_terminal, None);
+        assert_eq!(first.remote_control_terminal_digest, None);
+        sender.sent(&first, now, Some(1));
+        assert!(!sender.due(&read(), now, Some(1)));
+
+        // An applied order alone publishes.
+        terminal.apply(order.clone()).await;
+        let applied = read();
+        assert_eq!(applied.remote_control_terminal, Some(Status::Off));
+        assert_eq!(applied.remote_control_terminal_digest, Some(digest.clone()));
+        assert!(sender.due(&applied, now, Some(1)));
+        sender.sent(&applied, now, Some(1));
+        assert!(!sender.due(&read(), now, Some(1)));
+
+        on_bus_event(&terminal, &Event::Disconnected);
+        assert_eq!(read().remote_control_terminal, Some(Status::Off));
+        assert_eq!(read().remote_control_terminal_digest, None);
+        assert!(!woken(), "nobody hears a report now");
+
+        on_bus_event(&terminal, &Event::Connected);
+        assert!(woken());
+        let back = read();
+        assert_eq!(back.remote_control_terminal_digest, None);
+        assert!(sender.due(&back, now, Some(3)));
+        sender.sent(&back, now, Some(3));
+
+        terminal.apply(order).await;
+        assert!(sender.due(&read(), now, Some(3)));
+        assert_eq!(read().remote_control_terminal_digest, Some(digest));
+    }
+
+    /// The agent's own connection and report loop on a real broker: what the Hub reads before the first order, after it,
+    /// and when the connection comes back.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn terminal_reports_follow_a_real_bus_connection() {
+        use futures::StreamExt as _;
+
+        let nats = crate::test_nats::Nats::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("nats.nkey");
+        fs::write(&seed, nkeys::KeyPair::new_user().seed().unwrap()).unwrap();
+        fs::set_permissions(&seed, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let mut roles = settings("terminal-bus");
+        roles.state = dir.path().join("state").display().to_string();
+        fs::create_dir_all(roles.role_marks()).unwrap();
+        let (url, seed_path) = (nats.url.clone(), seed.display().to_string());
+        let mut config = crate::Config::from_env_with(move |name| match name {
+            "ORBIT_NODE" => Some("n1".into()),
+            "ORBIT_NATS_URL" => Some(url.clone()),
+            "ORBIT_NATS_CREDENTIALS" => Some(seed_path.clone()),
+            _ => None,
+        })
+        .unwrap();
+        config.roles = roles.clone();
+
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let terminal = crate::executor::terminal::tests::Machine::new()
+            .terminal_reporting(Arc::clone(&changed));
+        let (connection, connected) = tokio::sync::watch::channel((0, false));
+        let budget = Duration::from_secs(10);
+        let client = crate::connect_nats(
+            &config,
+            &config.nats_url,
+            connection,
+            crate::ways::TerminalLink::new(Arc::clone(&terminal)),
+            budget,
+        )
+        .await
+        .unwrap();
+        let hub = async_nats::connect(&nats.url).await.unwrap();
+        let subject = orbit_proto::kv::node_state_subject("orbit", "n1");
+        let js = async_nats::jetstream::new(hub.clone());
+        js.create_key_value(async_nats::jetstream::kv::Config {
+            bucket: "orbit_node_state".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut reports = hub.subscribe(subject.clone()).await.unwrap();
+        hub.flush().await.unwrap();
+        let facts = super::super::Facts::read(
+            "n1",
+            chrono::Utc::now(),
+            &roles,
+            String::new(),
+            crate::ai_forwarder::DirectReady::new(Arc::default()),
+            Default::default(),
+            Default::default(),
+        );
+        let running = tokio::spawn(run(
+            Uplink::over_nats(client.clone(), "orbit", "n1"),
+            Sequence::default(),
+            roles.clone(),
+            "n1".into(),
+            SessionKey::new().unwrap(),
+            Arc::clone(&changed),
+            Default::default(),
+            Arc::default(),
+            Arc::clone(&terminal),
+            Broker::new(
+                hub_switch::Broker::new(&nats.url),
+                crate::hub_switch::Store::in_state_dir(&roles.state),
+            ),
+            facts,
+            connected,
+        ));
+        let mut until = async |what: &str, wanted: Option<String>| {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let report = reports.next().await.unwrap();
+                    let known: orbit_proto::state::KnownRoles =
+                        serde_json::from_slice(&report.payload).unwrap();
+                    assert!(
+                        known.supports(orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY)
+                    );
+                    let state: NodeState = serde_json::from_slice(&report.payload).unwrap();
+                    if state.remote_control_terminal_digest == wanted {
+                        return state;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no report {what}"))
+        };
+        let first = until("before the first order", None).await;
+        assert_eq!(first.remote_control_terminal, None);
+        terminal.apply(terminal_off()).await;
+        changed.notify_one();
+        until("of the order", Some(terminal_off().digest())).await;
+
+        client.force_reconnect().await.unwrap();
+        let back = until("after the reconnect", None).await;
+        assert!(back.remote_control_terminal.is_some());
+        assert!(back.seq > first.seq);
+        terminal.apply(terminal_off()).await;
+        changed.notify_one();
+        until("of the order sent again", Some(terminal_off().digest())).await;
+        running.abort();
+    }
+
+    /// Over the message bus: the whole state goes out at each connect and at each other Hub, over the connection that the node has
+    /// then. It is newer than everything the Hub had of this run, so the Hub takes what it says, and not only the message.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn state_goes_over_the_bus_whole_at_each_connect_above_all_that_came_before() {
+        use crate::executor::terminal::tests::Machine;
+        use crate::test_bus::{Line, eventually};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Hub {
+            /// The newest report it took, by the Hub's own rule, and over which connection that came.
+            newest: Option<(NodeState, String)>,
+            stale: usize,
+        }
+        let mut line = Line::start().await;
+        let hub = Arc::new(Mutex::new(Hub::default()));
+        let taking = Arc::clone(&hub);
+        let take = move |report: &[u8]| {
+            let state: NodeState = serde_json::from_slice(report).unwrap();
+            let over = orbit_proto::ask::state_connection(report).unwrap();
+            let mut hub = taking.lock().unwrap();
+            let newer = hub
+                .newest
+                .as_ref()
+                .is_none_or(|(held, _)| state.boot_id != held.boot_id || state.seq > held.seq);
+            if newer {
+                hub.newest = Some((state, over));
+            } else {
+                hub.stale += 1;
+            }
+            // It answers either way: that it does says nothing of what it took.
+            Ok(b"null".to_vec())
+        };
+        line.answer(orbit_proto::ask::STATE, take).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut roles = settings("state-bus");
+        roles.state = dir.path().join("state").display().to_string();
+        fs::create_dir_all(roles.role_marks()).unwrap();
+        let mark = |digest: &str| {
+            fs::write(format!("{}/websocket", roles.role_marks()), digest).unwrap();
+        };
+        mark("");
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let facts = super::super::Facts::read(
+            "n1",
+            chrono::Utc::now(),
+            &roles,
+            "seal-pub".into(),
+            crate::ai_forwarder::DirectReady::new(Arc::default()),
+            Default::default(),
+            Default::default(),
+        );
+        let sequence = Sequence::default();
+        // The reports that this run sent over the other transport before.
+        let mut before = empty_state();
+        for _ in 0..40 {
+            sequence.stamp(&mut before);
+        }
+        let running = tokio::spawn(run(
+            line.uplink(),
+            sequence,
+            roles.clone(),
+            "n1".into(),
+            SessionKey::new().unwrap(),
+            Arc::clone(&changed),
+            Default::default(),
+            Arc::default(),
+            Machine::new().terminal_reporting(Arc::clone(&changed)),
+            Broker::with_state(
+                hub_switch::Broker::new("nats://127.0.0.1:1"),
+                crate::hub_switch::Store::in_state_dir(&roles.state),
+                || None,
+            ),
+            facts,
+            line.reach(),
+        ));
+        let newest = || hub.lock().unwrap().newest.clone();
+        let over = |line: &Line| {
+            let status = line.node.status();
+            let connected = status.borrow().connected.clone().unwrap();
+            connected.connection_id.to_string()
+        };
+        let own = over(&line);
+        eventually("the first report", || {
+            newest().is_some_and(|(_, id)| id == own)
+        })
+        .await;
+        let (first, _) = newest().unwrap();
+        assert_eq!(first.boot_id, before.boot_id);
+        assert!(first.seq > 40);
+        assert_eq!(first.agent.as_ref().unwrap().seal_key, "seal-pub");
+        assert_eq!(first.roles["websocket"].applied, None);
+
+        // The first report over the next connection has a number above the highest before, and what changed meanwhile.
+        line.cut().await;
+        let high = newest().unwrap().0.seq;
+        mark("0000");
+        line.mend().await;
+        let next = over(&line);
+        assert_ne!(next, own);
+        eventually("the report over the next connection", || {
+            newest().is_some_and(|(_, id)| id == next)
+        })
+        .await;
+        let (second, _) = newest().unwrap();
+        assert_eq!(second.boot_id, first.boot_id);
+        assert!(second.seq > high, "{} after {high}", second.seq);
+        assert!(second.roles["websocket"].applied.is_some(), "what changed");
+        assert_eq!(second.agent, first.agent);
+        assert_eq!(second.tools, first.tools);
+
+        // Another Hub on the same connection knows nothing yet, and hears it all.
+        hub.lock().unwrap().newest = None;
+        line.replace_hub().await;
+        let taking = Arc::clone(&hub);
+        let take = move |report: &[u8]| {
+            let state: NodeState = serde_json::from_slice(report).unwrap();
+            let over = orbit_proto::ask::state_connection(report).unwrap();
+            taking.lock().unwrap().newest = Some((state, over));
+            Ok(b"null".to_vec())
+        };
+        line.answer(orbit_proto::ask::STATE, take).await;
+        eventually("the report to the next Hub", || newest().is_some()).await;
+        let (third, id) = newest().unwrap();
+        assert_eq!((id, third.boot_id), (next, first.boot_id));
+        assert!(third.seq > second.seq);
+        assert_eq!(hub.lock().unwrap().stale, 0);
+        assert!(
+            fs::read(orbit_agent_tools::agent_install::health_path(Path::new(
+                &roles.state
+            )))
+            .is_ok(),
+            "a report that the Hub took proves the agent's health"
+        );
+        running.abort();
+    }
+
     #[test]
     fn seq_is_monotonic_within_one_boot() {
-        let boot_id = uuid::Uuid::new_v4();
-        let mut sender = Sender::new(boot_id);
+        let sequence = Sequence::default();
         let mut state = empty_state();
-
-        for expected in 1..=4 {
-            sender.prepare(&mut state);
-            assert_eq!(state.boot_id, Some(boot_id));
-            assert_eq!(state.seq, expected);
+        sequence.stamp(&mut state);
+        let boot_id = state.boot_id.unwrap();
+        // The reports of another transport take their numbers from the same row.
+        let other = sequence.clone();
+        for expected in (2..=8).step_by(2) {
+            for (sequence, expected) in [(&sequence, expected), (&other, expected + 1)] {
+                sequence.stamp(&mut state);
+                assert_eq!(state.boot_id, Some(boot_id));
+                assert_eq!(state.seq, expected);
+            }
         }
     }
 
@@ -1644,6 +1977,7 @@ mod tests {
             seal_key: "seal-pub".into(),
             ai_router_direct_ready: false,
             hub_public_key: None,
+            hub_url: None,
         });
         let baseline = content(&state);
 

@@ -43,8 +43,8 @@ the generated `src/` or `operations.txt` disagrees with it, so an edit to an ope
 not use changes nothing here. Orbit's Hub
 embeds the same file and serves it at `GET /api/v1/openapi.json` with `X-Orbit-OpenAPI-SHA256`.
 `contracts/check-hub-api.sh` at the monorepo root exports that served body from the
-candidate Hub, checks it equals the file and its `X-Orbit-OpenAPI-SHA256` header, checks the
-generation from it, and proves an unrelated edit passes while an incompatible schema edit fails.
+candidate Hub, checks it equals the file and its `X-Orbit-OpenAPI-SHA256` header, and checks the
+generation from it. `monorepo/task-check.sh` runs it when a Hub API file changed.
 
 To take a Hub change: review the `docs/openapi.json` diff, regenerate, and commit `src/`.
 `dev/regenerate-hub-api-pins.sh` does this and regenerates the TypeScript export too ([Hub API pins](../../../../../AGENTS.md#hub-api-pins)). `--check` fails until then when a generated operation changed. The generator

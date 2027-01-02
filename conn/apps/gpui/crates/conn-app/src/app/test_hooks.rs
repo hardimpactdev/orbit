@@ -33,9 +33,28 @@ impl ConnMacApp {
             std::sync::Arc::from(addons);
         self.panel_addons = std::sync::Arc::clone(&shared);
         self.right_panel
-            .update(cx, |panel, _| panel.set_addons_for_test(shared));
+            .update(cx, |panel, _| panel.set_addons_for_test(shared.clone()));
+        self.update_panel_windows(cx, |view, cx| view.set_addons(shared.clone(), cx));
         self.schedule_recovered_panel_retry(cx);
         cx.notify();
+    }
+
+    /// The primary threads run on the machine whose Orbit server is `server` now.
+    pub(crate) fn show_threads_of_for_test(&mut self, server: &str) {
+        self.orbit.active_server_id = Some(server.to_owned());
+    }
+
+    pub(crate) fn right_panel_menu_for_test(&mut self, open: bool, cx: &mut Context<'_, Self>) {
+        self.right_panel_add_menu_open = open;
+        cx.notify();
+    }
+
+    /// The quit hook's saves, as `cx.quit()` runs them.
+    pub(crate) fn quit_saves_for_test(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+    ) -> impl std::future::Future<Output = ()> + use<> {
+        self.quit_saves(cx)
     }
 
     pub(crate) fn pending_recovered_panel_owners_for_test(
@@ -174,7 +193,21 @@ impl ConnMacApp {
             panel: request,
             files_action,
         };
-        self.dispatch_agent_panel_request(request, origin, PanelReply::Test(tx), cx);
+        self.dispatch_agent_panel_request(request.into(), origin, PanelReply::Test(tx), cx);
+        rx
+    }
+
+    /// As `dispatch_agent_panel_request_for_test`, for an action on open panels by id.
+    pub(crate) fn dispatch_group_action_for_test(
+        &self,
+        frame: conn_contract::source::PanelRequestFrame,
+        environment: Option<&str>,
+        cx: &mut Context<'_, Self>,
+    ) -> tokio::sync::oneshot::Receiver<conn_contract::source::PanelResponseFrame> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let origin =
+            environment.map_or(PanelOrigin::Primary, |e| PanelOrigin::Linked(e.to_owned()));
+        self.dispatch_agent_panel_request(frame, origin, PanelReply::TestFrame(tx), cx);
         rx
     }
 
@@ -494,6 +527,15 @@ impl ConnMacApp {
 
     pub(crate) fn tokens_for_test(&self) -> &Tokens {
         &self.tokens
+    }
+
+    /// Turns Reduce Transparency on or off, as its switch in Settings does.
+    pub(crate) fn set_reduce_transparency_for_test(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.set_reduce_transparency(enabled, cx);
     }
 
     pub(crate) fn theme_changes_for_test(&self) -> u64 {

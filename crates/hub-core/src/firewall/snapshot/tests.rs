@@ -12,7 +12,7 @@ use crate::firewall::fake::{self, Node, announce};
 use crate::operations::kinds::firewall::{ALLOW, REMOVE};
 use crate::presence;
 
-fn app() -> Application {
+pub(super) fn app() -> Application {
     crate::testing::testing_with(|state| {
         let agent = Agent::new(|_, _| Ok(json!({})));
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
@@ -36,7 +36,7 @@ async fn node(state: &AppState, name: &str, firewall: Node) {
 }
 
 /// A rule as the API records it, with the Operation that adds it.
-async fn adds(node: &str, action: &str, port: &str) -> Change {
+pub(super) async fn adds(node: &str, action: &str, port: &str) -> Change {
     let rule = fdb::insert(
         &NewRule {
             node,
@@ -80,14 +80,14 @@ async fn removed(state: &AppState, node: &str, added: &Change) {
     ended(&gone).await;
 }
 
-async fn ended(change: &Change) {
+pub(super) async fn ended(change: &Change) {
     let mut op = db::get_operation(change.operation).await.unwrap().unwrap();
     operations::conclude(&mut op, Ok(Value::Null));
     db::finish_operation(&op).await.unwrap();
 }
 
 /// Adds a rule the node takes.
-async fn held(state: &AppState, node: &str, action: &str, port: &str) -> Change {
+pub(super) async fn held(state: &AppState, node: &str, action: &str, port: &str) -> Change {
     let added = adds(node, action, port).await;
     change(state, node, &added).await.unwrap();
     ended(&added).await;
@@ -98,15 +98,15 @@ async fn rule(node: &str, change: &Change) -> Option<Rule> {
     fdb::get(node, change.rule).await.unwrap()
 }
 
-async fn numbered(node: &str) -> fdb::Numbered {
+pub(super) async fn numbered(node: &str) -> fdb::Numbered {
     db::get_node(node).await.unwrap().unwrap().firewall
 }
 
-async fn revision(node: &str) -> u64 {
+pub(super) async fn revision(node: &str) -> u64 {
     numbered(node).await.wanted.unwrap().revision
 }
 
-fn orders(state: &AppState) -> usize {
+pub(super) fn orders(state: &AppState) -> usize {
     let runs = state.bus.agent().unwrap().runs();
     runs.iter()
         .filter(|run| run.kind == action::FIREWALL_APPLY)
@@ -114,7 +114,7 @@ fn orders(state: &AppState) -> usize {
 }
 
 /// Reports what the node holds, and waits for the work that starts.
-async fn reports(state: &AppState, node: &str) {
+pub(super) async fn reports(state: &AppState, node: &str) {
     let report = fake::report(state, node);
     presence::test_report(state, report, Utc::now())
         .await
@@ -123,7 +123,7 @@ async fn reports(state: &AppState, node: &str) {
 }
 
 /// The Hub after a restart: the same records, nothing in memory.
-fn restarted(state: &AppState) -> AppState {
+pub(super) fn restarted(state: &AppState) -> AppState {
     AppState {
         firewall_attempts: Attempts::default(),
         locks: Default::default(),
@@ -153,7 +153,7 @@ async fn revision_rises_only_when_content_changes(app: Application) {
         .unwrap();
     state
         .firewall_ports
-        .configure_order(action::NODE_CONVERGE, &mut params, Some(&snapshot))
+        .configure_order(action::NODE_CONVERGE, &mut params, snapshot.as_ref())
         .unwrap();
     drop(queue);
     assert_eq!(params["firewall_snapshot"]["revision"], 2);
@@ -612,7 +612,7 @@ async fn unanswered(
     task
 }
 
-fn lose_answer(state: &AppState) {
+pub(super) fn lose_answer(state: &AppState) {
     let runs = state.bus.agent().unwrap().runs();
     let order = runs
         .iter()

@@ -7,15 +7,18 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
 pub use orbit_hub_operations::{
     BrokerConnectionState, BrokerHealth, BrokerObservation, DevicePlatformStatus, DnsObservation,
     DnsProbeHealth, DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth,
     DnsResolutionObservation, DnsResolverSource, HealthReason, HealthStatus, KernelObservation,
-    MAX_HEALTHY_OFFSET_MICROS, NodeDevices, NodeRemoteControlStatus, ObservedUdpEndpoint,
-    PrivateRouteHealth, TimeObservation, TimeSourceKind, WireGuardHealth, WireGuardInterfaceState,
-    WireGuardObservation, WireGuardPeerHealth, WireGuardPeerObservation, WireGuardPeerPath,
+    MAX_HEALTHY_OFFSET_MICROS, NodeDevices, NodeRemoteControlStatus,
+    NodeRemoteControlTerminalStatus, ObservedUdpEndpoint, PrivateRouteHealth, TimeObservation,
+    TimeSourceKind, WireGuardHealth, WireGuardInterfaceState, WireGuardObservation,
+    WireGuardPeerHealth, WireGuardPeerObservation, WireGuardPeerPath,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -86,10 +89,16 @@ pub struct NodeState {
     pub tool_names: BTreeMap<String, BTreeMap<String, String>>,
     /// Observed upstream update availability per checked Tool Manager (`manager` → `package` → state).
     ///
-    /// A manager key is present only when that manager's update check succeeded; an empty inner map
-    /// means the manager was checked and had no outdated packages.
+    /// A manager key is present only when that manager's update check succeeded. Each package that the check covered has
+    /// an entry with [`ToolUpdateState::checked_version`]; a package without one was not checked. An agent from before that
+    /// field names outdated packages only, and an empty inner map then means that none was outdated ([`covers`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tool_updates: BTreeMap<String, BTreeMap<String, ToolUpdateState>>,
+    /// Every installed version of each package of an observed Tool Manager, the one in use first (`manager` → `package` →
+    /// versions), from a macOS agent that reports them. [`Self::tools`] holds what a Tool can be; this also holds what came
+    /// along, such as Homebrew's dependencies and older kegs. An observation only, never converge evidence.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub packages: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     /// UTC timestamp of the node's latest upstream Tool update availability check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_updates_checked_at: Option<DateTime<Utc>>,
@@ -167,6 +176,17 @@ pub struct NodeState {
     /// applied: its settings, and the identity its device relay serves under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_settings: Option<String>,
+    /// How this node's Remote Control Terminal stands, from an agent that reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_control_terminal: Option<NodeRemoteControlTerminalStatus>,
+    /// The [`crate::remote_control::RemoteControlTerminalOrder::digest`] of the
+    /// [`crate::action::REMOTE_CONTROL_TERMINAL_CONVERGE`] order the node last applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_control_terminal_digest: Option<String>,
+    /// How large the databases on this node are, by the Hub's ID of each: what its servers last said. `None` from an agent that does
+    /// not measure them, and before it did so the first time. An observation only, never converge evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_sizes: Option<BTreeMap<i64, crate::database_servers::Size>>,
     /// A macOS node's sealed VM templates: the names of the stopped VMPal VMs that are not Orbit's ephemeral clones,
     /// sorted. Linux nodes and older macOS agents report none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -245,6 +265,10 @@ pub struct AgentState {
     /// The Hub's ed25519 public key the agent pinned, unpadded base64url ([`crate::Heartbeat::hub_public_key`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_public_key: Option<String>,
+    /// The Hub's HTTP origin the agent checked and keeps, as [`crate::hub_url::parse`] writes it. `None` from an agent
+    /// that keeps none yet, or cannot ([`crate::HUB_URL_CAPABILITY`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_url: Option<String>,
 }
 
 impl Serialize for NodeState {
@@ -280,6 +304,32 @@ impl Serialize for NodeState {
 impl<'de> Deserialize<'de> for NodeState {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         NodeState::deserialize(deserializer)
+    }
+}
+
+/// Numbers the reports of one run of an agent, by which the Hub tells a newer one from an older one. Clones share the numbers:
+/// a node that reports over another transport, or over a new connection, goes on where it was, and never begins anew.
+#[derive(Debug, Clone)]
+pub struct Sequence {
+    boot_id: Uuid,
+    last: Arc<AtomicU64>,
+}
+
+impl Default for Sequence {
+    fn default() -> Self {
+        Self {
+            boot_id: Uuid::new_v4(),
+            last: Arc::default(),
+        }
+    }
+}
+
+impl Sequence {
+    /// Makes `state` the newest report of this run. Each send takes a number of its own, also one that fails: the Hub may have
+    /// taken a report whose answer was lost.
+    pub fn stamp(&self, state: &mut NodeState) {
+        state.boot_id = Some(self.boot_id);
+        state.seq = self.last.fetch_add(1, Ordering::SeqCst) + 1;
     }
 }
 
@@ -325,12 +375,50 @@ impl KnownRoles {
 }
 
 /// Observed upstream update availability for one installed package.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolUpdateState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_version: Option<String>,
     #[serde(default)]
     pub needs_quit: bool,
+    /// The installed version that the check looked at, from an agent that reports it. Without an
+    /// [`Self::available_version`] the check confirmed it as the newest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_version: Option<String>,
+}
+
+impl ToolUpdateState {
+    /// What this check, made at `at`, says of the package now that `installed` is installed. Nothing when the package
+    /// changed since to a version that the check neither looked at nor offered.
+    #[must_use]
+    pub fn candidate(
+        &self,
+        installed: &str,
+        at: DateTime<Utc>,
+    ) -> Option<crate::packages::Candidate> {
+        let offered = self.available_version.as_deref();
+        let version = match self.checked_version.as_deref() {
+            Some(checked) if checked == installed => offered.unwrap_or(installed),
+            None => offered?,
+            Some(_) => offered.filter(|offered| *offered == installed)?,
+        };
+        Some(crate::packages::Candidate {
+            version: version.to_owned(),
+            checked_at: Some(at),
+            provenance: Vec::new(),
+        })
+    }
+}
+
+/// Whether a manager's successful check says anything of `package`, installed at `installed`.
+#[must_use]
+pub fn covers(updates: &BTreeMap<String, ToolUpdateState>, package: &str, installed: &str) -> bool {
+    match updates.get(package) {
+        Some(update) => update.candidate(installed, DateTime::UNIX_EPOCH).is_some(),
+        None => updates
+            .values()
+            .all(|update| update.checked_version.is_none()),
+    }
 }
 
 /// Evidence that this node is running the WireGuard peer input it last applied.
@@ -441,6 +529,7 @@ mod tests {
             tool_names: BTreeMap::new(),
             tool_updates: BTreeMap::new(),
             tool_updates_checked_at: None,
+            packages: Default::default(),
             tools: BTreeMap::from([(
                 "apt".into(),
                 BTreeMap::from([("jq".into(), "1.7.1-3".into())]),
@@ -461,7 +550,10 @@ mod tests {
             vm_observations: Default::default(),
             devices: None,
             device_settings: None,
+            remote_control_terminal: None,
+            remote_control_terminal_digest: None,
             vm_templates: Vec::new(),
+            database_sizes: None,
             running_vm_templates: Vec::new(),
             vm_template_clis: None,
             lan_addresses: Vec::new(),
@@ -495,6 +587,72 @@ mod tests {
             serde_json::to_value(&observed).unwrap()["devices"],
             report["devices"]
         );
+    }
+
+    #[test]
+    fn terminal_reports_are_optional_and_round_trip() {
+        const CAPABILITY: &str = crate::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY;
+        assert_eq!(CAPABILITY, "remote_control_terminal.converge");
+        assert_eq!(crate::action::REMOTE_CONTROL_TERMINAL_CONVERGE, CAPABILITY);
+        assert!(crate::action::ALL.contains(&crate::action::REMOTE_CONTROL_TERMINAL_CONVERGE));
+        assert!(!crate::CAPABILITIES.contains(&CAPABILITY));
+
+        // An agent that knows no Terminal says nothing of it, and its report reads as before.
+        let without = state();
+        let plain = serde_json::to_value(&without).unwrap();
+        assert!(plain.get("remote_control_terminal").is_none());
+        assert!(plain.get("remote_control_terminal_digest").is_none());
+        assert_eq!(
+            serde_json::from_value::<NodeState>(plain.clone()).unwrap(),
+            without
+        );
+        let supports = |report: &serde_json::Value| {
+            let known: KnownRoles = serde_json::from_value(report.clone()).unwrap();
+            known.supports(CAPABILITY)
+        };
+        assert!(!supports(&plain));
+
+        // The capability alone changes nothing else in the report.
+        let mut able = without.clone();
+        able.extra_capabilities = vec![CAPABILITY.into()];
+        let mut announced = serde_json::to_value(&able).unwrap();
+        assert!(supports(&announced));
+        let capabilities = announced["capabilities"].as_array_mut().unwrap();
+        assert_eq!(capabilities.pop(), Some(serde_json::json!(CAPABILITY)));
+        assert_eq!(announced, plain);
+
+        use NodeRemoteControlTerminalStatus as Status;
+        let digest = crate::remote_control::RemoteControlTerminalOrder::disabled().digest();
+        for (status, name) in [
+            (Status::Off, "off"),
+            (Status::NotInstalled, "not_installed"),
+            (Status::Starting, "starting"),
+            (Status::Ready, "ready"),
+            (Status::Failed, "failed"),
+        ] {
+            let mut reported = without.clone();
+            reported.remote_control_terminal = Some(status);
+            reported.remote_control_terminal_digest = Some(digest.clone());
+            let json = serde_json::to_value(&reported).unwrap();
+            assert_eq!(json["remote_control_terminal"], name);
+            assert_eq!(json["remote_control_terminal_digest"], digest);
+            assert_eq!(serde_json::from_value::<NodeState>(json).unwrap(), reported);
+        }
+    }
+
+    /// Only a Linux agent has the two handlers. Every agent reports the shared list, a Mac's too.
+    #[test]
+    fn only_an_agent_that_adds_it_announces_that_it_retires_ufw() {
+        const CAPABILITY: &str = crate::FIREWALL_UFW_RETIRE_CAPABILITY;
+        let supports = |state: &NodeState| {
+            let report = serde_json::to_value(state).unwrap();
+            let known: KnownRoles = serde_json::from_value(report).unwrap();
+            known.supports(CAPABILITY)
+        };
+        let mut report = state();
+        assert!(!supports(&report));
+        report.extra_capabilities = vec![CAPABILITY.into()];
+        assert!(supports(&report));
     }
 
     #[test]
@@ -748,6 +906,7 @@ mod tests {
                 ToolUpdateState {
                     available_version: Some("1.4.0".into()),
                     needs_quit: true,
+                    ..Default::default()
                 },
             )]),
         );
@@ -830,6 +989,7 @@ mod tests {
         let mut s = state();
         s.conn_server_observation = Some(ConnServerObservation {
             host: None,
+            problem: Some(crate::conn_server::HostConnServerProblem::PermissionDenied),
             provider_cli_pending: false,
             install: ConnServerInstall::Mismatched,
             active: Some("0.7.7".into()),
@@ -852,6 +1012,10 @@ mod tests {
         });
         let mut report = serde_json::to_value(&s).unwrap();
         assert_eq!(report["conn_server_observation"]["install"], "mismatched");
+        assert_eq!(
+            report["conn_server_observation"]["problem"],
+            "permission_denied"
+        );
         assert_eq!(
             report["conn_server_observation"]["instances"]["7"],
             serde_json::json!({"state": "deferred_busy", "target": "0.7.7"})
@@ -1052,6 +1216,7 @@ mod tests {
             seal_key: "base64-seal-key".into(),
             ai_router_direct_ready: true,
             hub_public_key: Some("A".repeat(43)),
+            hub_url: Some("https://hub.example.com:8443".into()),
         });
         s.boot_id = Some(boot_id);
         s.seq = 7;
@@ -1063,13 +1228,16 @@ mod tests {
         assert_eq!(report["agent"]["runtime_version"], "v42");
         assert_eq!(report["agent"]["seal_key"], "base64-seal-key");
         assert_eq!(report["agent"]["hub_public_key"], "A".repeat(43));
-        let mut unpinned = report.clone();
-        unpinned["agent"]
-            .as_object_mut()
-            .unwrap()
-            .remove("hub_public_key");
-        let unpinned: NodeState = serde_json::from_value(unpinned).unwrap();
-        assert_eq!(unpinned.agent.unwrap().hub_public_key, None);
+        assert_eq!(report["agent"]["hub_url"], "https://hub.example.com:8443");
+        let mut older = report.clone();
+        let facts = older["agent"].as_object_mut().unwrap();
+        facts.remove("hub_public_key");
+        facts.remove("hub_url");
+        let older: NodeState = serde_json::from_value(older).unwrap();
+        let facts = older.agent.unwrap();
+        assert_eq!((&facts.hub_public_key, &facts.hub_url), (&None, &None));
+        let again = serde_json::to_value(facts).unwrap();
+        assert!(again.get("hub_url").is_none(), "{again}");
         assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), s);
     }
 

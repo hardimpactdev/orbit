@@ -1,6 +1,7 @@
 //! What each read shows as `problem`: rows and saved workflows as the workflow, the retries and the merge queue leave them.
 //! The refusals and repairs that record a hold are tested where they are decided.
 
+use chrono::TimeDelta;
 use std::sync::Arc;
 
 use laravel::Application;
@@ -50,6 +51,7 @@ async fn task(status: &str) -> i64 {
             issue: None,
             runner: None,
             mode: None,
+            owner: None,
             ready_at: None,
         },
         Utc::now(),
@@ -248,8 +250,8 @@ async fn attention_is_a_problem_once_no_retry_and_no_agent_is_left(_app: Applica
             for (attempts, error, waits) in [
                 (0, Some("refused"), true),
                 (budget - 1, Some("refused"), true),
-                // The last attempt runs, then it failed too.
-                (budget, None, true),
+                // A claimed stall resend retains only the spent budget, even without an error.
+                (budget, None, *kind != RetryKind::StalledTurn),
                 (budget, Some("refused"), false),
             ] {
                 store::sql(

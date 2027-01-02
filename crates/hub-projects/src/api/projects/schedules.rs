@@ -14,7 +14,7 @@
 //! native Operation itself ([`orbit_hub_schedules::scheduler`]), for a Project that may schedule it.
 //!
 //! A `task` names no environment either. Its spec is `{calendar, title, brief, objectives, runner, excluded_changes,
-//! mode}`: the Hub's scheduler creates one automated task for each run. The Tasks extension owns the rules of those fields
+//! mode}`: the Hub's scheduler creates one autopilot task for each run. The Tasks extension owns the rules of those fields
 //! and which Project may have tasks ([`TaskGroups::check_scheduled`]).
 //!
 //! A `workflow` names no environment either. Its spec is `{calendar, workflow, inputs, publish_branch, timeout_seconds}`.

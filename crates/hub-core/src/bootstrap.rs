@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
-use zeroize::Zeroizing;
 
 use crate::node_id::NodeId;
 use crate::ssh::{self, Endpoint, Identity, Payload};
@@ -103,6 +102,8 @@ pub struct Settings {
     pub wireguard_interface: Option<String>,
     /// The NATS URL agents connect to.
     pub agent_nats_url: String,
+    /// The Hub's HTTP origin (`ORBIT_HUB_URL`), when it is configured.
+    pub hub_url: Option<String>,
     /// Hub transport ports used before a node receives its first configuration order.
     pub firewall_ports: orbit_proto::firewall::TransportPorts,
     pub subject_prefix: String,
@@ -126,42 +127,20 @@ pub fn valid_key_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-/// The names of the Hub's own key in the key folder, and in a request's `ssh_key`: both name the same key.
-const HUB_KEYS: [&str; 2] = ["hub", "gateway"];
-
-/// `<key_dir>/hub`, else `<key_dir>/gateway`. Two different keys are refused: nodes trust only one of them.
-async fn hub_key(key_dir: &Path) -> Result<PathBuf, String> {
-    let [hub, former] = HUB_KEYS.map(|name| key_dir.join(name));
-    match (key_bytes(&hub).await?, key_bytes(&former).await?) {
-        (Some(new), Some(old)) if *new != *old => Err(format!(
-            "{} and {} hold different SSH keys; keep the one the nodes trust",
-            hub.display(),
-            former.display()
-        )),
-        (Some(_), _) => Ok(hub),
-        (None, _) => Ok(former),
-    }
-}
-
-async fn key_bytes(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
-    match tokio::fs::read(path).await {
-        Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("read SSH key {}: {e}", path.display())),
-    }
-}
+/// The Hub's own key in the key folder, and in a request's `ssh_key`.
+const HUB_KEY: &str = "hub";
 
 /// The Hub's own SSH bootstrap.
 pub struct SshBootstrap {
     settings: Settings,
-    /// The Hub's key (one of [`HUB_KEYS`] in `key_dir`); the login user gets its public half.
-    former: Identity,
+    /// [`HUB_KEY`] in `key_dir`; the login user gets its public half.
+    hub: Identity,
 }
 
 impl SshBootstrap {
     pub async fn new(settings: Settings) -> Result<Self, String> {
-        let former = Identity::load(&hub_key(&settings.key_dir).await?).await?;
-        Ok(Self { settings, former })
+        let hub = Identity::load(&settings.key_dir.join(HUB_KEY)).await?;
+        Ok(Self { settings, hub })
     }
 
     async fn bootstrap(
@@ -173,8 +152,8 @@ impl SshBootstrap {
     ) -> Result<Value, String> {
         let deadline = Instant::now() + BUDGET;
         let endpoint = Endpoint::new(&target.host, target.ssh_port, &target.ssh_user)?;
-        let identity = if HUB_KEYS.contains(&target.ssh_key.as_str()) {
-            self.former.clone()
+        let identity = if target.ssh_key == HUB_KEY {
+            self.hub.clone()
         } else {
             Identity::load(&self.settings.key_dir.join(&target.ssh_key)).await?
         };
@@ -201,7 +180,7 @@ impl SshBootstrap {
             settings: &self.settings,
             target,
             node_id,
-            login_key: self.former.public_key(),
+            login_key: self.hub.public_key(),
             agent,
             seed_len: nats_seed.len(),
             wireguard_len: wg_bytes.as_ref().map(Vec::len),
@@ -296,7 +275,7 @@ impl Bootstrap for SshBootstrap {
     }
 
     fn login_key(&self) -> &str {
-        self.former.public_key()
+        self.hub.public_key()
     }
 }
 
@@ -555,6 +534,9 @@ pub fn script(s: &Script) -> String {
         key_var = orbit_proto::bulk::HUB_KEY_VAR,
         hub_key = s.hub_public_key,
     );
+    if let Some(url) = &s.settings.hub_url {
+        env.push_str(&format!("\n{}={url}", orbit_proto::hub_url::VAR));
+    }
     if let Some(iface) = &s.settings.wireguard_interface {
         env.push_str(&format!("\nORBIT_WIREGUARD_INTERFACE={iface}"));
     }
@@ -621,6 +603,7 @@ put() {{
 
 # Verify supported Ubuntu release and host clock before any host mutation.
 check_ubuntu /etc/os-release
+if [ "$(uname -m)" != "{machine}" ]; then echo 'Linux CPU architecture differs from enrollment' >&2; exit 1; fi
 check_clock {hub_epoch} {max_skew}
 
 # An agent stores who its node is once and for good. A host that still has another node's agent keeps it as it is, with its
@@ -706,6 +689,7 @@ systemctl is-active -q "$p-agent.service"
 echo {done}
 "#,
         guards = BOOTSTRAP_GUARDS,
+        machine = s.target.settings.linux_arch().machine(),
         user = s.target.login_user,
         key = quote(s.login_key),
         ver = quote(&s.agent.version),
@@ -797,6 +781,7 @@ mod tests {
             prefix: "orbit-alt".into(),
             wireguard_interface: None,
             agent_nats_url: "nats://10.232.2.11:4222".into(),
+            hub_url: None,
             firewall_ports: crate::firewall::HubPorts::default().transport(),
             subject_prefix: "alt".into(),
             key_dir: "/etc/orbit/ssh".into(),
@@ -824,7 +809,7 @@ mod tests {
             host: "10.232.2.12".into(),
             ssh_port: 22,
             ssh_user: "root".into(),
-            ssh_key: "gateway".into(),
+            ssh_key: HUB_KEY.into(),
             ssh_host_fingerprint: "SHA256:x".into(),
             login_user: "orbit".into(),
             http_port: 8080,
@@ -858,21 +843,41 @@ mod tests {
         })
     }
 
+    /// Nodes trust the Hub's own key, so a Hub without it neither takes another one from the folder nor makes one.
     #[tokio::test]
-    async fn the_hub_key_falls_back_to_the_hub_key_and_refuses_two_keys() {
+    async fn a_hub_starts_only_with_its_own_key() {
         let dir = tempfile::tempdir().unwrap();
-        let [hub, former] = HUB_KEYS.map(|name| dir.path().join(name));
-        assert_eq!(hub_key(dir.path()).await.unwrap(), former);
-        std::fs::write(&former, "synthetic-key-a").unwrap();
-        assert_eq!(hub_key(dir.path()).await.unwrap(), former);
-        std::fs::write(&hub, "synthetic-key-b").unwrap();
-        let error = hub_key(dir.path()).await.unwrap_err();
-        assert!(error.contains("different SSH keys"), "{error}");
-        assert!(!error.contains("synthetic-key"), "{error}");
-        std::fs::write(&hub, "synthetic-key-a").unwrap();
-        assert_eq!(hub_key(dir.path()).await.unwrap(), hub);
-        std::fs::remove_file(&former).unwrap();
-        assert_eq!(hub_key(dir.path()).await.unwrap(), hub);
+        let make = |name: &str| {
+            let made = std::process::Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(dir.path().join(name))
+                .status()
+                .unwrap();
+            assert!(made.success());
+        };
+        let start = || {
+            SshBootstrap::new(Settings {
+                key_dir: dir.path().into(),
+                ..settings()
+            })
+        };
+        let files = || std::fs::read_dir(dir.path()).unwrap().count();
+        let refused = async || {
+            let before = files();
+            let error = start().await.err().unwrap();
+            assert!(error.contains("read SSH key"), "{error}");
+            assert!(
+                error.contains(dir.path().join(HUB_KEY).to_str().unwrap()),
+                "{error}"
+            );
+            assert_eq!(files(), before);
+        };
+        refused().await;
+        make("other");
+        refused().await;
+        make(HUB_KEY);
+        let public = std::fs::read_to_string(dir.path().join("hub.pub")).unwrap();
+        assert!(public.starts_with(start().await.unwrap().hub.public_key()));
     }
 
     #[test]
@@ -910,6 +915,33 @@ mod tests {
         assert!(s.contains(r#""nats":4322,"agent_nats":4323"#));
     }
 
+    /// The agent's environment names the origin exactly as the Hub is configured, or not at all: the broker address the
+    /// script does carry never stands in for it.
+    #[test]
+    fn script_gives_the_node_the_configured_hub_url_or_none() {
+        assert!(!render().contains(orbit_proto::hub_url::VAR));
+        for url in ["https://hub.example.com:8443", "http://[fd00::1]:8080"] {
+            let settings = Settings {
+                hub_url: Some(url.into()),
+                ..settings()
+            };
+            let s = script(&Script {
+                settings: &settings,
+                target: &target(),
+                node_id: node_id(),
+                login_key: "ssh-ed25519 AAAA",
+                agent: &agent(),
+                seed_len: 58,
+                wireguard_len: None,
+                hub_epoch: 1_765_800_000,
+                hub_public_key: "HUB-KEY",
+            });
+            assert!(s.contains(&format!(
+                "\nORBIT_HUB_PUBLIC_KEY=HUB-KEY\nORBIT_HUB_URL={url}'"
+            )));
+        }
+    }
+
     #[test]
     fn quotes_for_the_shell() {
         assert_eq!(quote("a b"), "'a b'");
@@ -925,6 +957,21 @@ mod tests {
     fn root_runs_the_script_and_others_use_sudo() {
         assert_eq!(command("root", "echo hi"), "sh -c 'echo hi'");
         assert_eq!(command("ubuntu", "echo hi"), "sudo -n sh -c 'echo hi'");
+    }
+
+    #[test]
+    fn checks_machine_before_creating_the_account_or_writing_files() {
+        use orbit_proto::role_settings::LinuxArchitecture;
+        let mut t = target();
+        for arch in [LinuxArchitecture::X86_64, LinuxArchitecture::Aarch64] {
+            t.settings.linux_architecture = Some(arch);
+            let script = render_for(&t);
+            let check = script
+                .find(&format!(r#""$(uname -m)" != "{}""#, arch.machine()))
+                .unwrap();
+            assert!(check < script.find("useradd --create-home").unwrap());
+            assert!(check < script.find("check_identity \"/var/lib/").unwrap());
+        }
     }
 
     #[test]
@@ -1353,6 +1400,7 @@ mod tests {
             let _ = std::fs::remove_file(&reached);
             let script = render()
                 .replace("check_ubuntu /etc/os-release", ":")
+                .replace("$(uname -m)", "x86_64")
                 .replace("check_clock 1765800000 15", ":")
                 .replace("u=orbit\n", "u=orbit-test-nobody\n")
                 .replace("/var/lib/", &format!("{root}/var/lib/"))

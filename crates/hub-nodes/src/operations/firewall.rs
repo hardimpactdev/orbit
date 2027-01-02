@@ -5,25 +5,28 @@
 //! The outcome is the rule's own: `changed: false` on an allow or deny is `rule_exists` (the node already held the rule),
 //! a remove of a rule the node did not hold is `rule_absent` (a success). A refusal or failure marks the rule `failed`
 //! with its `firewall_rule.*` code ([`crate::firewall::error`]).
+//!
+//! An allow for a node where an active `ufw` decides waits ([`wait`], [`forget`]): its Operations are over as soon as they are on
+//! record, so there is nothing to carry out, to cancel or to resume.
 
 use crate::operations::JobError;
 
 use chrono::Utc;
 use orbit_proto::{
-    firewall::{Report, audit::Audit},
+    firewall::{PolicyMode, Report, audit::Audit},
     rpc::{Call, FirewallAudit, FirewallList},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{JobResult, call, db_err, node_liveness};
 use crate::{
     AppState,
     db::{
-        Operation,
+        self, Operation,
         firewall::{self as fdb, Change, Ended, Outcome, drift},
     },
     firewall::{self, snapshot},
-    operations::interrupt,
+    operations::{self, interrupt},
     presence::Liveness,
 };
 
@@ -34,6 +37,37 @@ pub use orbit_hub_core::operations::kinds::firewall::REMOVE;
 /// The kind of a rule's create: `firewall.allow` or `firewall.deny`.
 pub fn create_kind(rule_action: &str) -> &'static str {
     if rule_action == "deny" { DENY } else { ALLOW }
+}
+
+/// Whether an active `ufw` decides who gets in on `node`, as it last reported. Its agent refuses every allow then. A node that has not
+/// said so since the Hub started is not known to.
+pub fn ufw_decides(state: &AppState, node: &str) -> bool {
+    let reported = state.node_states.latest(node);
+    reported
+        .and_then(|report| report.firewall)
+        .is_some_and(|firewall| firewall.mode == PolicyMode::Coexist)
+}
+
+/// Has the allow `rule` of `node` wait, in the caller's transaction, and records the Operation that did.
+pub async fn wait(node: &str, rule: i64, input: Value) -> db::Result<Operation> {
+    fdb::wait(rule, Utc::now()).await?;
+    let result = json!({"rule_id": rule, "outcome": "waiting"});
+    done(node, ALLOW, input, result).await
+}
+
+/// Deletes the waiting `rule` of `node`, in the caller's transaction, and records the Operation that did.
+pub async fn forget(node: &str, rule: i64, input: Value) -> db::Result<Operation> {
+    fdb::delete(rule).await?;
+    let result = json!({"rule_id": rule, "outcome": "rule_absent"});
+    done(node, REMOVE, input, result).await
+}
+
+/// Records an Operation of `node` that succeeded with `result`.
+async fn done(node: &str, kind: &str, input: Value, result: Value) -> db::Result<Operation> {
+    let mut op = operations::record(node, kind, input).await?;
+    operations::conclude(&mut op, Ok(result));
+    db::finish_operation_in_tx(&op).await?;
+    Ok(op)
 }
 
 /// The job of the firewall Operation `op`.
@@ -134,13 +168,13 @@ async fn answer(state: &AppState, op: &Operation, change: &Change, ended: Ended)
 /// What a read of the node's table found.
 pub enum Read {
     /// The table as `firewall.list` answered it.
-    Listed(Report),
+    Listed(Box<Report>),
     /// The node could not be read: the code of why.
     Unverifiable(String),
 }
 
 /// Reads the node's table with `firewall.list` and records each rule's drift. Answers the drift by rule id; a node that
-/// cannot be read keeps the drift it had.
+/// cannot be read keeps the drift it had, and so does a waiting rule, which is not meant to be there.
 pub async fn refresh(state: &AppState, node: &str) -> std::collections::HashMap<i64, &'static str> {
     match read_and_record(state, node).await {
         Ok((drifts, _)) => drifts,
@@ -178,13 +212,14 @@ pub async fn read_and_record(
     node: &str,
 ) -> Result<(std::collections::HashMap<i64, &'static str>, Read), String> {
     let read = match ask(state, node, &FirewallList {}).await? {
-        Ok(report) => Read::Listed(report),
+        Ok(report) => Read::Listed(Box::new(report)),
         Err(code) => Read::Unverifiable(code),
     };
     let mut drifts = std::collections::HashMap::new();
     if let Read::Listed(listed) = &read {
         let now = Utc::now();
-        for rule in fdb::list(Some(node)).await.map_err(db_err)? {
+        let rules = fdb::list(Some(node)).await.map_err(db_err)?;
+        for rule in rules.into_iter().filter(|rule| !rule.waiting) {
             let d = firewall::drift(&rule, listed);
             fdb::set_drift(rule.id, d, now).await.map_err(db_err)?;
             drifts.insert(rule.id, d);

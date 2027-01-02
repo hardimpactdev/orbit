@@ -336,7 +336,7 @@ typedef void (*UniffiCallbackInterfaceOrbitListenerMethod1)(uint64_t, RustBuffer
 #endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_ORBIT_LISTENER_METHOD2
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_ORBIT_LISTENER_METHOD2
-typedef void (*UniffiCallbackInterfaceOrbitListenerMethod2)(uint64_t, void* _Nonnull, 
+typedef void (*UniffiCallbackInterfaceOrbitListenerMethod2)(uint64_t, RustBuffer, void* _Nonnull, 
         RustCallStatus *_Nonnull uniffiCallStatus
     );
 
@@ -351,6 +351,13 @@ typedef void (*UniffiCallbackInterfaceOrbitListenerMethod3)(uint64_t, void* _Non
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_ORBIT_LISTENER_METHOD4
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_ORBIT_LISTENER_METHOD4
 typedef void (*UniffiCallbackInterfaceOrbitListenerMethod4)(uint64_t, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_ORBIT_LISTENER_METHOD5
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_ORBIT_LISTENER_METHOD5
+typedef void (*UniffiCallbackInterfaceOrbitListenerMethod5)(uint64_t, void* _Nonnull, 
         RustCallStatus *_Nonnull uniffiCallStatus
     );
 
@@ -460,9 +467,10 @@ typedef struct UniffiVTableCallbackInterfaceOrbitListener {
     UniffiCallbackInterfaceClone _Nonnull uniffiClone;
     UniffiCallbackInterfaceOrbitListenerMethod0 _Nonnull onTasksChanged;
     UniffiCallbackInterfaceOrbitListenerMethod1 _Nonnull onRealtimeStatus;
-    UniffiCallbackInterfaceOrbitListenerMethod2 _Nonnull onFleetChanged;
-    UniffiCallbackInterfaceOrbitListenerMethod3 _Nonnull onProfileChanged;
-    UniffiCallbackInterfaceOrbitListenerMethod4 _Nonnull onPullRequestsChanged;
+    UniffiCallbackInterfaceOrbitListenerMethod2 _Nonnull onRefused;
+    UniffiCallbackInterfaceOrbitListenerMethod3 _Nonnull onFleetChanged;
+    UniffiCallbackInterfaceOrbitListenerMethod4 _Nonnull onProfileChanged;
+    UniffiCallbackInterfaceOrbitListenerMethod5 _Nonnull onPullRequestsChanged;
 } UniffiVTableCallbackInterfaceOrbitListener;
 
 #endif
@@ -786,6 +794,11 @@ void uniffi_conn_ffi_fn_method_conncore_set_history_anchor(uint64_t ptr, RustBuf
 uint64_t uniffi_conn_ffi_fn_method_conncore_settle_thread(uint64_t ptr, RustBuffer thread_id, int8_t settled
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_START_VOICE_CALL
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_START_VOICE_CALL
+uint64_t uniffi_conn_ffi_fn_method_conncore_start_voice_call(uint64_t ptr, RustBuffer thread_id, RustBuffer sdp, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_STOP_THREAD
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_STOP_THREAD
 uint64_t uniffi_conn_ffi_fn_method_conncore_stop_thread(uint64_t ptr, RustBuffer thread_id
@@ -1091,6 +1104,11 @@ uint64_t uniffi_conn_ffi_fn_method_orbitcore_release_reservation(uint64_t ptr, R
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_reserve_project(uint64_t ptr, int64_t project_id
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_RETRY_AFTER_ACCESS_REFRESH
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_RETRY_AFTER_ACCESS_REFRESH
+void uniffi_conn_ffi_fn_method_orbitcore_retry_after_access_refresh(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_SHOW_PULL_REQUEST_VIEW_JSON
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_SHOW_PULL_REQUEST_VIEW_JSON
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_show_pull_request_view_json(uint64_t ptr, RustBuffer project, int64_t number, RustBuffer view, RustBuffer commit, RustBuffer cursor, RustBuffer old_path, RustBuffer new_path, RustBuffer change_type
@@ -1219,6 +1237,11 @@ void uniffi_conn_ffi_fn_method_orbitlistener_on_tasks_changed(uint64_t ptr, Rust
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITLISTENER_ON_REALTIME_STATUS
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITLISTENER_ON_REALTIME_STATUS
 void uniffi_conn_ffi_fn_method_orbitlistener_on_realtime_status(uint64_t ptr, RustBuffer status, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITLISTENER_ON_REFUSED
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITLISTENER_ON_REFUSED
+void uniffi_conn_ffi_fn_method_orbitlistener_on_refused(uint64_t ptr, RustBuffer reason, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITLISTENER_ON_FLEET_CHANGED
@@ -1469,6 +1492,26 @@ void uniffi_conn_ffi_fn_method_sessionlistener_on_providers_changed(uint64_t ptr
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_SESSIONLISTENER_ON_THREAD_DELETED
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_SESSIONLISTENER_ON_THREAD_DELETED
 void uniffi_conn_ffi_fn_method_sessionlistener_on_thread_deleted(uint64_t ptr, uint64_t connection_id, RustBuffer thread_id, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_CLONE_VOICECALL
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_CLONE_VOICECALL
+uint64_t uniffi_conn_ffi_fn_clone_voicecall(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FREE_VOICECALL
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FREE_VOICECALL
+void uniffi_conn_ffi_fn_free_voicecall(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_VOICECALL_NEXT
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_VOICECALL_NEXT
+uint64_t uniffi_conn_ffi_fn_method_voicecall_next(uint64_t ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_VOICECALL_STOP
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_VOICECALL_STOP
+void uniffi_conn_ffi_fn_method_voicecall_stop(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_PERF_MARK
@@ -2395,6 +2438,12 @@ uint16_t uniffi_conn_ffi_checksum_method_conncore_settle_thread(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_START_VOICE_CALL
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_START_VOICE_CALL
+uint16_t uniffi_conn_ffi_checksum_method_conncore_start_voice_call(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_STOP_THREAD
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_STOP_THREAD
 uint16_t uniffi_conn_ffi_checksum_method_conncore_stop_thread(void
@@ -2689,6 +2738,12 @@ uint16_t uniffi_conn_ffi_checksum_method_orbitcore_reserve_project(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_RETRY_AFTER_ACCESS_REFRESH
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_RETRY_AFTER_ACCESS_REFRESH
+uint16_t uniffi_conn_ffi_checksum_method_orbitcore_retry_after_access_refresh(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_SHOW_PULL_REQUEST_VIEW_JSON
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_SHOW_PULL_REQUEST_VIEW_JSON
 uint16_t uniffi_conn_ffi_checksum_method_orbitcore_show_pull_request_view_json(void
@@ -2824,6 +2879,12 @@ uint16_t uniffi_conn_ffi_checksum_method_orbitlistener_on_tasks_changed(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITLISTENER_ON_REALTIME_STATUS
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITLISTENER_ON_REALTIME_STATUS
 uint16_t uniffi_conn_ffi_checksum_method_orbitlistener_on_realtime_status(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITLISTENER_ON_REFUSED
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITLISTENER_ON_REFUSED
+uint16_t uniffi_conn_ffi_checksum_method_orbitlistener_on_refused(void
     
 );
 #endif
@@ -3070,6 +3131,18 @@ uint16_t uniffi_conn_ffi_checksum_method_sessionlistener_on_providers_changed(vo
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_SESSIONLISTENER_ON_THREAD_DELETED
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_SESSIONLISTENER_ON_THREAD_DELETED
 uint16_t uniffi_conn_ffi_checksum_method_sessionlistener_on_thread_deleted(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_VOICECALL_NEXT
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_VOICECALL_NEXT
+uint16_t uniffi_conn_ffi_checksum_method_voicecall_next(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_VOICECALL_STOP
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_VOICECALL_STOP
+uint16_t uniffi_conn_ffi_checksum_method_voicecall_stop(void
     
 );
 #endif

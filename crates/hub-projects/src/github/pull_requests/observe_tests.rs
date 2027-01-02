@@ -15,7 +15,10 @@ use super::{PERIOD, PrObserver, QUEUE_PAGES};
 use crate::api::github::pr_hints;
 use crate::db::{
     projects::{self, ProjectFields},
-    pull_requests::{self as store, Change, ListFilter, SourceState},
+    pull_requests::{
+        self as store, Change, ListFilter, SourceState,
+        over_time::{self, Reading},
+    },
 };
 use crate::github::Repository;
 use crate::github::pull_requests::{
@@ -55,6 +58,7 @@ enum TokenStep {
 /// `client/app`, a private repository with open pull requests #1 and #2.
 struct GitHub {
     reads: Vec<(Instant, Read)>,
+    lookups: usize,
     /// The body of every token request.
     mints: Vec<Value>,
     /// What the installation lets a token hold.
@@ -110,6 +114,7 @@ impl GitHub {
     }
 
     fn installation(&mut self) -> FakeResponse {
+        self.lookups += 1;
         self.limited(TokenStep::Lookup)
             .unwrap_or_else(|| FakeResponse::default().json(json!({"id": 42})))
     }
@@ -355,6 +360,7 @@ impl Loop {
         .unwrap();
         let github = Arc::new(Mutex::new(GitHub {
             reads: Vec::new(),
+            lookups: 0,
             mints: Vec::new(),
             grants: vec![
                 "pull_requests",
@@ -650,7 +656,8 @@ async fn a_rollup_github_cannot_resolve_keeps_the_checks_of_its_head_commit(_app
     assert_eq!((run.published, run.rows().await), (1, 2));
 
     let logs = logs.snapshot();
-    assert!(logs.contains("partial errors") && logs.contains("may lack a permission"));
+    assert!(logs.contains("partial errors"));
+    assert_eq!(logs.matches("may lack a permission").count(), 1);
     assert!(!logs.contains("ghs_") && !logs.contains("raw-github-body"));
 }
 
@@ -893,9 +900,27 @@ async fn a_secondary_limit_without_a_header_keeps_the_rows(_app: Application) {
     lock(&run.github).refuse = Some((403, "You have exceeded a secondary rate limit."));
     run.observer
         .hint_pr(REPOSITORY, "client/app", 1, Change::Checks, None);
+    let Reading::Stored { since, last, .. } = reading(run.project).await else {
+        panic!("it was read")
+    };
+    assert!(last.is_some());
     run.run(Duration::from_secs(30)).await;
     assert!(run.paused().await);
     assert_eq!(run.rows().await, 2);
+    // Since when it is connected and when it was last read completely outlast the limit.
+    let limited = Reading::Stored {
+        since,
+        last,
+        state: SourceState::RateLimited,
+        withheld: false,
+    };
+    assert_eq!(reading(run.project).await, limited);
+}
+
+/// How the repository of `project` is read, for `insights:pull-requests`.
+async fn reading(project: i64) -> Reading {
+    let connected = over_time::connected(&[project]).await.unwrap();
+    connected.into_iter().next().unwrap().reading
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -903,12 +928,27 @@ async fn a_refused_token_removes_the_projects_rows(_app: Application) {
     let mut run = Loop::start().await;
     run.run(MINUTE).await;
     run.published = 0;
+    let Reading::Stored { last, .. } = reading(run.project).await else {
+        panic!("it was read")
+    };
+    assert!(last.is_some());
     lock(&run.github).refuse = Some((401, "Bad credentials"));
     run.observer
         .hint_pr(REPOSITORY, "client/app", 1, Change::Checks, None);
     run.run(MINUTE).await;
     assert_eq!((run.rows().await, run.published), (0, 1));
     assert!(store::list_sources().await.unwrap().is_empty());
+    // The next safety sync is refused too, and the last good read is still known. One that gets through ends the refusal.
+    assert_eq!(reading(run.project).await, Reading::Refused { last });
+    run.run(PERIOD + MINUTE).await;
+    assert_eq!(reading(run.project).await, Reading::Refused { last });
+    lock(&run.github).refuse = None;
+    run.run(PERIOD + MINUTE).await;
+    let again = reading(run.project).await;
+    assert!(
+        matches!(again, Reading::Stored { last: Some(_), .. }),
+        "{again:?}"
+    );
 }
 
 /// Every event that can change an open pull request wakes its reader within the hint window, and the reader then gets
@@ -2358,4 +2398,35 @@ async fn a_rejected_first_list_is_told(_app: Application) {
     lock(&run.github).rejected = false;
     run.run(PERIOD).await;
     assert_eq!((notice().await, run.rows().await), (None, 2));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn refused_grants_are_tried_once_per_installation(_app: Application) {
+    use crate::github::{pull_requests::read_token, read_cache::Permission};
+
+    let run = Loop::start().await;
+    let repo = Repository::parse("client/app").unwrap();
+    lock(&run.github)
+        .grants
+        .retain(|grant| *grant != "merge_queues");
+    for _ in 0..2 {
+        for permission in [Permission::Contents, Permission::Checks] {
+            run.cache.token(API, &repo, permission).await.unwrap();
+        }
+        let (_, _, permission) = read_token(&run.cache, API, &repo, Permission::PullRequests)
+            .await
+            .unwrap();
+        assert_eq!(permission, Permission::PullRequestsUnqueued);
+        let github = lock(&run.github);
+        assert_eq!(github.lookups, 1);
+        // Contents, checks, two refused grants and the unqueued grant.
+        assert_eq!(github.mints.len(), 5);
+    }
+    run.cache.forget(&repo);
+    lock(&run.github).grants.push("merge_queues");
+    let (_, _, permission) = read_token(&run.cache, API, &repo, Permission::PullRequests)
+        .await
+        .unwrap();
+    assert_eq!(permission, Permission::PullRequests);
+    assert_eq!(lock(&run.github).lookups, 2);
 }
