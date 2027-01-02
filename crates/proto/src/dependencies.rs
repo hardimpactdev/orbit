@@ -49,6 +49,16 @@ impl Lockfile {
         }
     }
 
+    pub fn ecosystem(self) -> Ecosystem {
+        match self {
+            Self::Composer => Ecosystem::Composer,
+            Self::NpmShrinkwrap | Self::Npm | Self::Pnpm | Self::Bun | Self::BunBinary => {
+                Ecosystem::Npm
+            }
+            Self::Cargo => Ecosystem::Cargo,
+        }
+    }
+
     /// The authoritative file when both formats for the same manager exist.
     pub fn preferred(self) -> Option<Self> {
         match self {

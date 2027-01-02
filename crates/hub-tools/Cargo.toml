@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 orbit-hub-core = { path = "../hub-core" }
+orbit-extension = { path = "../extension" }
 orbit-http = { path = "../http" }
 orbit-proto = { path = "../proto" }
 orbit-redact = { path = "../redact" }

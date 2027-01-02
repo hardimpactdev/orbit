@@ -1425,7 +1425,7 @@ async fn task_webhook_reactions_run_once_with_auto_merge_off() {
         github.lock().unwrap().known.insert(HEAD, "pending");
         // One schedule for the pull request reconciliation, observation, maintenance and idle gates alike.
         let tasks = crate::extensions::registry().find("tasks").unwrap();
-        assert_eq!(tasks.scheduled_work().len(), 8);
+        assert_eq!(tasks.scheduled_work().len(), 9);
         task_reactions_run_once(&app, &s, &github, task).await;
         // The `/fix` turn clears transient `tasks.pr_merge.ci_not_green` on the task.
         assert_eq!(admission_refusal(&s, task).await, Value::Null);

@@ -6,6 +6,7 @@
 //! - Dependencies: `GET /projects/{project}/dependencies` (`project:dependencies:show`) and
 //!   `GET /instances/{instance}/dependencies` (`instance:dependencies:show`); see [`dependencies`].
 //! - Public advisories: the Metrics node downloads them whole and matches locked packages in its copy; see [`advisories`].
+//! - The advisory findings of every Project, deployed Instance and node, with who can reach them; see [`findings`].
 //! - The inventory of every Project and what the feeds say about it ([`observe`]), that of every deployed production or default Instance
 //!   ([`observe::deployed`]), and the weekly maintenance round of each one with
 //!   `maintenance` on ([`routine`]).
@@ -15,6 +16,7 @@ pub(crate) mod advisories;
 mod dependencies;
 mod dependency;
 pub(crate) mod facts;
+pub(crate) mod findings;
 pub(crate) mod insights;
 pub(super) mod observe;
 pub(super) mod routine;
@@ -27,8 +29,8 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use laravel::container::Registrar;
 use orbit_extension::{
-    Api, Host, HostResult, Refusal, ci_places::CiPlaces, task_groups::TaskGroupFinished,
-    task_insights::TaskInsights, task_merge::TaskMergePolicy,
+    Api, Host, HostResult, Refusal, advisory_findings::AdvisoryFindings, ci_places::CiPlaces,
+    task_groups::TaskGroupFinished, task_insights::TaskInsights, task_merge::TaskMergePolicy,
 };
 
 pub(super) fn routes(route: &mut Api<'_>) {
@@ -54,6 +56,7 @@ pub(super) fn routes(route: &mut Api<'_>) {
 pub(super) fn services(services: &mut Registrar) {
     services.instance(facts::Follower::default());
     services.instance(observe::Refreshes::default());
+    services.instance_as::<dyn AdvisoryFindings>(Arc::new(findings::OfTools));
     services.instance_as::<dyn CiPlaces>(Arc::new(runners::Pool));
     services.instance_as::<dyn TaskInsights>(Arc::new(insights::Rolling));
     services.instance_as::<dyn TaskMergePolicy>(Arc::new(settings::Policy));

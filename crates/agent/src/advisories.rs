@@ -1,8 +1,9 @@
 //! The public vulnerability advisories on the node that runs Metrics ([`orbit_proto::advisories`]).
 //!
-//! [`Store::refresh`] downloads the whole feed of every ecosystem, and is the only part that talks to anybody outside the fleet.
-//! It knows nothing about what is installed: the address, the headers and the time of a request are the same for every fleet.
-//! [`Store::answer`] matches packages in the copies and sends nothing. What it was asked is neither kept nor logged.
+//! [`Store::refresh`] downloads every public catalog whole, and is the only part that talks to anybody outside the fleet. It knows
+//! nothing about what is installed: the address, the headers and the time of a request are the same for every fleet.
+//! [`Store::answer`] and [`Store::assess`] match packages in the copies and send nothing. What they were asked is neither kept nor
+//! logged.
 //!
 //! A new copy takes the place of the old one only as a whole. After a failed or interrupted check the last good copy stays, and
 //! counts as stale. A copy belongs to the address it came from: at another one it is none.
@@ -24,20 +25,29 @@ use std::{
 use chrono::{DateTime, TimeDelta, Utc};
 use orbit_atomic_file::publish_file;
 use orbit_proto::{
-    advisories::{Feed, FeedState, Match, Query, Reply},
+    advisories::{
+        ASSESSMENT_BYTES, Assess, Assessment, Catalog, CatalogState, Feed, FeedState, Match, Query,
+        Reply, Ruling, Verdict,
+    },
     dependencies::{Ecosystem, Package},
 };
 use reqwest::{StatusCode, header};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use catalog::Header;
+use catalog::{Copy, Dates, Found, Header};
 
 /// The public export of OSV, with one archive of every advisory for each ecosystem.
 pub const ORIGIN: &str = "https://osv-vulnerabilities.storage.googleapis.com";
+/// Canonical's own export, which is what OSV has of Ubuntu in a tenth of the size.
+const UBUNTU: &str = "https://security-metadata.canonical.com/osv/osv-all.tar.xz";
+const KNOWN_EXPLOITED: &str =
+    "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
 
 /// A copy is checked every six hours. That is a clock of its own: no read of a Project or an Instance moves it.
 const PERIOD: TimeDelta = TimeDelta::hours(6);
+/// What is known to be exploited is checked every hour. It is small, and nobody waits for it longer than that.
+const EXPLOITED_PERIOD: TimeDelta = TimeDelta::hours(1);
 /// After a failure the next try waits this long.
 const RETRY: TimeDelta = TimeDelta::hours(1);
 /// A copy that nobody confirmed for this long is stale, although no check failed.
@@ -66,11 +76,11 @@ struct Checks {
 
 impl Checks {
     /// `running` says whether this process is at the check that began.
-    fn due(&self, now: DateTime<Utc>, running: bool) -> bool {
+    fn due(&self, now: DateTime<Utc>, running: bool, period: TimeDelta) -> bool {
         match (self.started_at, self.failed_at, self.checked_at) {
             (Some(_), _, _) => !running,
             (None, Some(failed), _) => now - failed >= RETRY,
-            (None, None, Some(checked)) => now - checked >= PERIOD,
+            (None, None, Some(checked)) => now - checked >= period,
             (None, None, None) => true,
         }
     }
@@ -89,7 +99,7 @@ impl Checks {
 }
 
 /// The check that this process is at. It ends also when the refresh is dropped or panics.
-struct Running<'a>(&'a Mutex<Option<Ecosystem>>);
+struct Running<'a>(&'a Mutex<Option<Catalog>>);
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
@@ -106,11 +116,12 @@ pub struct Store {
     /// Held by the one refresh that runs.
     refreshing: tokio::sync::Mutex<()>,
     /// The feed whose check this process is at.
-    running: Mutex<Option<Ecosystem>>,
+    running: Mutex<Option<Catalog>>,
 }
 
 impl Store {
-    /// The copies in `folder`, which need not exist, of the feeds under `origin`.
+    /// The copies in `folder`, which need not exist, of the feeds under `origin`. At any other than [`ORIGIN`] those of Ubuntu and
+    /// of what is exploited are there too.
     #[must_use]
     pub fn at(folder: PathBuf, origin: &str) -> Self {
         Self {
@@ -127,7 +138,10 @@ impl Store {
         let checks = self.checks();
         Ecosystem::ALL
             .into_iter()
-            .map(|ecosystem| self.feed(ecosystem, self.header(ecosystem).as_ref(), &checks, now))
+            .map(|ecosystem| {
+                let header = self.header(ecosystem.into());
+                self.feed(ecosystem, header.as_ref(), &checks, now)
+            })
             .collect()
     }
 
@@ -141,25 +155,25 @@ impl Store {
         let Ok(_running) = self.refreshing.try_lock() else {
             return;
         };
-        for ecosystem in self.overdue(now) {
+        for catalog in self.overdue(now) {
             // Nobody would know of a check that is not on record when it is interrupted.
-            let running = match self.begin(ecosystem, now) {
+            let running = match self.begin(catalog, now) {
                 Ok(running) => running,
                 Err(error) => {
                     tracing::warn!(%error, "the check of an advisory feed could not begin");
                     continue;
                 }
             };
-            let done = self.check(ecosystem).await;
+            let done = self.check(catalog).await;
             if let Err(error) = &done {
                 // A feed's own error can hold nothing about this fleet: the request had nothing about it either.
                 tracing::warn!(
-                    feed = catalog::osv_name(ecosystem),
+                    feed = catalog::osv_name(catalog),
                     %error,
                     "an advisory feed could not be refreshed; the last good copy stays"
                 );
             }
-            if let Err(error) = self.record(ecosystem, done.is_ok(), now) {
+            if let Err(error) = self.record(catalog, done.is_ok(), now) {
                 tracing::warn!(%error, "the check of an advisory feed could not be recorded");
             }
             drop(running);
@@ -191,14 +205,11 @@ impl Store {
             if asked.is_empty() {
                 continue;
             }
-            let copy = catalog::open(&self.path(ecosystem), &self.source(ecosystem))?;
-            let (header, lines) = copy.unzip();
-            let feed = self.feed(ecosystem, header.as_ref(), &checks, now);
-            if let Some(lines) = lines {
-                for (index, mut known) in indices
-                    .into_iter()
-                    .zip(catalog::matches(ecosystem, lines, &asked)?)
-                {
+            let mut copy = self.copy(ecosystem.into())?;
+            let header = copy.as_ref().map(|copy| &copy.header);
+            let feed = self.feed(ecosystem, header, &checks, now);
+            if let Some(copy) = &mut copy {
+                for (index, mut known) in indices.into_iter().zip(copy.matches(&asked)?) {
                     // Newer advisories may be missing, so only what is found is known.
                     if feed.state != FeedState::Current {
                         known.advisory_ids = known.advisory_ids.filter(|ids| !ids.is_empty());
@@ -214,6 +225,78 @@ impl Store {
         })
     }
 
+    /// Rules on each subject of `call` at `now`, as far as that fits in one answer.
+    ///
+    /// # Errors
+    /// `metrics.advisories_failed` when a copy cannot be read. It names no package.
+    pub fn assess(&self, call: &Assess, now: DateTime<Utc>) -> Result<Assessment, String> {
+        self.rule(call, now).map_err(|error| {
+            format!(
+                "metrics.advisories_failed: the advisories on this node cannot be used: {error}"
+            )
+        })
+    }
+
+    fn rule(&self, call: &Assess, now: DateTime<Utc>) -> io::Result<Assessment> {
+        let checks = self.checks();
+        let mut catalogs = Vec::new();
+        let mut copies = BTreeMap::new();
+        let mut exploited = Dates::new();
+        let mut comparable = vec![false; call.subjects.len()];
+        let mut found: BTreeMap<(usize, String), Option<Found>> = BTreeMap::new();
+        for catalog in Catalog::ALL {
+            let copy = self.copy(catalog)?;
+            let header = copy.as_ref().map(|copy| &copy.header);
+            catalogs.push(self.state(catalog, header, &checks, now));
+            let Some(mut copy) = copy.filter(|_| !call.subjects.is_empty()) else {
+                continue;
+            };
+            if catalog == Catalog::KnownExploited {
+                exploited = copy.dates()?;
+                continue;
+            }
+            let mut rulings = BTreeMap::new();
+            copy.rule(call, &mut comparable, &mut rulings)?;
+            found.extend(rulings.into_iter().map(|(of, found)| (of, Some(found))));
+            copies.insert(catalog, copy);
+        }
+        for (index, subject) in call.subjects.iter().enumerate() {
+            for id in &subject.ids {
+                found.entry((index, id.clone())).or_insert(None);
+            }
+        }
+        let mut rulings = Vec::new();
+        let mut size = 0;
+        let mut found = found.into_iter().skip(call.skip).peekable();
+        while let Some(((subject, id), found)) =
+            found.next_if(|_| rulings.is_empty() || size < ASSESSMENT_BYTES)
+        {
+            let copy = copies.get_mut(&call.subjects[subject].catalog);
+            let ruling = match found.zip(copy) {
+                Some((found, copy)) => copy.record(subject, found, &exploited)?,
+                None => Ruling {
+                    subject,
+                    id,
+                    verdict: if comparable[subject] {
+                        Verdict::Unlisted
+                    } else {
+                        Verdict::Unknown
+                    },
+                    fixed_version: None,
+                    record: None,
+                },
+            };
+            size += serde_json::to_vec(&ruling)?.len();
+            rulings.push(ruling);
+        }
+        Ok(Assessment {
+            catalogs,
+            comparable,
+            rulings,
+            more: found.peek().is_some(),
+        })
+    }
+
     fn feed(
         &self,
         ecosystem: Ecosystem,
@@ -221,41 +304,59 @@ impl Store {
         checks: &BTreeMap<String, Checks>,
         now: DateTime<Utc>,
     ) -> Feed {
-        let checks = self.of(checks, ecosystem);
-        let running = self.running(ecosystem);
+        let state = self.state(ecosystem.into(), header, checks, now);
         Feed {
             ecosystem,
-            state: header.map_or(FeedState::Missing, |_| checks.state(now, running)),
-            source: self.source(ecosystem),
-            revision: header.map(|header| header.origin.revision.clone()),
-            published_at: header.and_then(|header| header.origin.published_at),
-            checked_at: header.and(checks.checked_at),
+            state: state.state,
+            source: state.source,
+            revision: state.revision,
+            published_at: state.published_at,
+            checked_at: state.checked_at,
             databases: header.map_or_else(Vec::new, |header| header.databases.clone()),
         }
     }
 
-    fn overdue(&self, now: DateTime<Utc>) -> Vec<Ecosystem> {
+    fn state(
+        &self,
+        catalog: Catalog,
+        header: Option<&Header>,
+        checks: &BTreeMap<String, Checks>,
+        now: DateTime<Utc>,
+    ) -> CatalogState {
+        let checks = self.of(checks, catalog);
+        let running = self.running(catalog);
+        CatalogState {
+            catalog,
+            state: header.map_or(FeedState::Missing, |_| checks.state(now, running)),
+            source: self.source(catalog),
+            revision: header.map(|header| header.origin.revision.clone()),
+            published_at: header.and_then(|header| header.origin.published_at),
+            checked_at: header.and(checks.checked_at),
+        }
+    }
+
+    fn overdue(&self, now: DateTime<Utc>) -> Vec<Catalog> {
         let checks = self.checks();
-        Ecosystem::ALL
+        Catalog::ALL
             .into_iter()
-            .filter(|ecosystem| {
-                let checks = self.of(&checks, *ecosystem);
+            .filter(|catalog| {
+                let checks = self.of(&checks, *catalog);
                 // Without a copy there is nothing that an earlier check confirmed.
-                checks.due(now, self.running(*ecosystem))
-                    || (checks.failed_at.is_none() && self.header(*ecosystem).is_none())
+                checks.due(now, self.running(*catalog), period(*catalog))
+                    || (checks.failed_at.is_none() && self.header(*catalog).is_none())
             })
             .collect()
     }
 
-    /// Gets the published archive of `ecosystem`, unless the copy is made from it.
-    async fn check(&self, ecosystem: Ecosystem) -> io::Result<()> {
+    /// Gets the published archive of `catalog`, unless the copy is made from it.
+    async fn check(&self, catalog: Catalog) -> io::Result<()> {
         let client = orbit_http::hardened_client(CONNECT, READ)
             .user_agent("orbit-agent")
             .timeout(DOWNLOAD)
             .build()
             .map_err(io::Error::other)?;
-        let mut request = client.get(self.source(ecosystem));
-        if let Some(etag) = self.header(ecosystem).and_then(|header| header.origin.etag) {
+        let mut request = client.get(self.source(catalog));
+        if let Some(etag) = self.header(catalog).and_then(|header| header.origin.etag) {
             request = request.header(header::IF_NONE_MATCH, etag);
         }
         let mut answer = request.send().await.map_err(io::Error::other)?;
@@ -288,36 +389,36 @@ impl Store {
         }
         archive.rewind()?;
         let revision = format!("{:x}", digest.finalize());
-        let path = self.path(ecosystem);
+        let path = self.path(catalog);
         let origin = catalog::Origin {
-            source: self.source(ecosystem),
+            source: self.source(catalog),
             etag,
             revision,
             published_at,
         };
         tokio::task::spawn_blocking(move || {
-            let lines = catalog::import(ecosystem, archive, origin)?;
+            let lines = catalog::import(catalog, archive, origin)?;
             publish_file(&path, &lines, MODE)
         })
         .await
         .map_err(io::Error::other)?
     }
 
-    /// Records that a check of `ecosystem` begins at `now`, before anybody is asked.
-    fn begin(&self, ecosystem: Ecosystem, now: DateTime<Utc>) -> io::Result<Running<'_>> {
-        self.change(ecosystem, |checks| {
+    /// Records that a check of `catalog` begins at `now`, before anybody is asked.
+    fn begin(&self, catalog: Catalog, now: DateTime<Utc>) -> io::Result<Running<'_>> {
+        self.change(catalog, |checks| {
             // One that was interrupted counts as failed until there is a good one.
             checks.failed_at = checks.started_at.or(checks.failed_at);
             checks.started_at = Some(now);
         })?;
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        *running = Some(ecosystem);
+        *running = Some(catalog);
         Ok(Running(&self.running))
     }
 
-    /// Records how the check of `ecosystem` that began at `now` went.
-    fn record(&self, ecosystem: Ecosystem, succeeded: bool, now: DateTime<Utc>) -> io::Result<()> {
-        self.change(ecosystem, |checks| {
+    /// Records how the check of `catalog` that began at `now` went.
+    fn record(&self, catalog: Catalog, succeeded: bool, now: DateTime<Utc>) -> io::Result<()> {
+        self.change(catalog, |checks| {
             checks.started_at = None;
             if succeeded {
                 checks.checked_at = Some(now);
@@ -328,24 +429,24 @@ impl Store {
         })
     }
 
-    fn change(&self, ecosystem: Ecosystem, run: impl FnOnce(&mut Checks)) -> io::Result<()> {
+    fn change(&self, catalog: Catalog, run: impl FnOnce(&mut Checks)) -> io::Result<()> {
         let _held = self.checks.lock().unwrap_or_else(PoisonError::into_inner);
         let mut all = self.checks();
-        let mut checks = self.of(&all, ecosystem);
+        let mut checks = self.of(&all, catalog);
         run(&mut checks);
-        all.insert(name(ecosystem), checks);
+        all.insert(name(catalog), checks);
         publish_file(&self.checks_path(), &serde_json::to_vec(&all)?, MODE)
     }
 
-    fn running(&self, ecosystem: Ecosystem) -> bool {
+    fn running(&self, catalog: Catalog) -> bool {
         let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        *running == Some(ecosystem)
+        *running == Some(catalog)
     }
 
-    /// The checks of `ecosystem` at the address of now.
-    fn of(&self, all: &BTreeMap<String, Checks>, ecosystem: Ecosystem) -> Checks {
-        let source = self.source(ecosystem);
-        let known = all.get(&name(ecosystem));
+    /// The checks of `catalog` at the address of now.
+    fn of(&self, all: &BTreeMap<String, Checks>, catalog: Catalog) -> Checks {
+        let source = self.source(catalog);
+        let known = all.get(&name(catalog));
         known
             .filter(|checks| checks.source == source)
             .cloned()
@@ -363,17 +464,30 @@ impl Store {
             .unwrap_or_default()
     }
 
-    fn header(&self, ecosystem: Ecosystem) -> Option<Header> {
-        let opened = catalog::open(&self.path(ecosystem), &self.source(ecosystem));
-        opened.ok().flatten().map(|(header, _)| header)
+    fn header(&self, catalog: Catalog) -> Option<Header> {
+        let opened = self.copy(catalog);
+        opened.ok().flatten().map(|copy| copy.header)
     }
 
-    fn source(&self, ecosystem: Ecosystem) -> String {
-        format!("{}/{}/all.zip", self.origin, catalog::osv_name(ecosystem))
+    fn copy(&self, catalog: Catalog) -> io::Result<Option<Copy>> {
+        Copy::open(catalog, &self.path(catalog), &self.source(catalog))
     }
 
-    fn path(&self, ecosystem: Ecosystem) -> PathBuf {
-        self.folder.join(format!("{}.jsonl", name(ecosystem)))
+    fn source(&self, catalog: Catalog) -> String {
+        let public = self.origin == ORIGIN;
+        match catalog {
+            Catalog::Ubuntu if public => UBUNTU.to_owned(),
+            Catalog::Ubuntu => format!("{}/Ubuntu/osv-all.tar.xz", self.origin),
+            Catalog::KnownExploited if public => KNOWN_EXPLOITED.to_owned(),
+            Catalog::KnownExploited => {
+                format!("{}/known_exploited_vulnerabilities.json", self.origin)
+            }
+            _ => format!("{}/{}/all.zip", self.origin, catalog::osv_name(catalog)),
+        }
+    }
+
+    fn path(&self, catalog: Catalog) -> PathBuf {
+        self.folder.join(format!("{}.jsonl", name(catalog)))
     }
 
     fn checks_path(&self) -> PathBuf {
@@ -381,11 +495,21 @@ impl Store {
     }
 }
 
-fn name(ecosystem: Ecosystem) -> String {
-    match ecosystem {
-        Ecosystem::Composer => "composer",
-        Ecosystem::Npm => "npm",
-        Ecosystem::Cargo => "cargo",
+fn period(catalog: Catalog) -> TimeDelta {
+    match catalog {
+        Catalog::KnownExploited => EXPLOITED_PERIOD,
+        _ => PERIOD,
+    }
+}
+
+fn name(catalog: Catalog) -> String {
+    match catalog {
+        Catalog::Composer => "composer",
+        Catalog::Npm => "npm",
+        Catalog::Cargo => "cargo",
+        Catalog::Debian => "debian",
+        Catalog::Ubuntu => "ubuntu",
+        Catalog::KnownExploited => "known-exploited",
     }
     .to_owned()
 }

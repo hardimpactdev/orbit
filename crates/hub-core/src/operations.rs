@@ -269,9 +269,9 @@ pub fn call_timeout(kind: &str) -> Duration {
         rpc::kind::METRICS_TASK_FACTS
         | rpc::kind::METRICS_TASK_REPORT
         | rpc::kind::METRICS_TASK_ROLLING => orbit_proto::task_insights::TIMEOUT,
-        rpc::kind::METRICS_ADVISORIES | rpc::kind::METRICS_ADVISORIES_REFRESH => {
-            orbit_proto::advisories::TIMEOUT
-        }
+        rpc::kind::METRICS_ADVISORIES
+        | rpc::kind::METRICS_ADVISORIES_ASSESS
+        | rpc::kind::METRICS_ADVISORIES_REFRESH => orbit_proto::advisories::TIMEOUT,
         // The agent asks Docker for up to three seconds.
         rpc::kind::DOCKER_AVAILABLE | <rpc::DependencyScan as rpc::Call>::KIND => {
             Duration::from_secs(10)

@@ -106,25 +106,42 @@ fn revision(read: impl Fn(&str) -> Option<Vec<u8>>) -> Option<String> {
 }
 
 /// Has `scan` read the lockfiles of a workspace, and adds what else it tells of the Instance: its commit, the `release` that it is,
-/// and what is installed. What cannot be read of that stays unknown and refuses nothing.
+/// and what is installed. What cannot be read of that stays unknown and refuses nothing. `read` tells a file that is not there with
+/// [`std::io::ErrorKind::NotFound`], and any other error means that it can be.
 ///
 /// A workspace that goes to another commit meanwhile is refused, as its files can be of both.
 pub fn observe(
     release: Option<String>,
-    read: impl Fn(&str) -> Option<Vec<u8>>,
+    read: impl Fn(&str) -> std::io::Result<Vec<u8>>,
     scan: impl FnOnce() -> Result<Inventory, String>,
 ) -> Result<Inventory, String> {
-    let commit = revision(&read);
+    let text = |path: &str| read(path).ok();
+    let commit = revision(text);
     let mut inventory = scan()?;
     // Also of one without its lockfile: a deployment can remove that and keep what was installed.
-    let installed = Manifest::ALL
-        .into_iter()
-        .filter_map(|manifest| {
-            let packages = manifest.parse(&read(manifest.path())?)?;
-            Some(Installed::of(manifest, &inventory, packages))
-        })
-        .collect();
-    if revision(&read) != commit {
+    let mut installed = Vec::new();
+    let mut absent = Vec::new();
+    let mut gone: Vec<String> = Vec::new();
+    let is_missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    for manifest in Manifest::ALL {
+        match read(manifest.path()) {
+            Ok(record) => {
+                let packages = manifest.parse(&record);
+                installed.extend(packages.map(|all| Installed::of(manifest, &inventory, all)));
+            }
+            Err(error) if is_missing(&error) => {
+                absent.push(manifest.path().to_owned());
+                // A folder is no file, so one that is there cannot be read either.
+                let folder = manifest.folder();
+                let is_gone = read(folder).is_err_and(|error| is_missing(&error));
+                if is_gone && !gone.iter().any(|known| known == folder) {
+                    gone.push(folder.to_owned());
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    if revision(text) != commit {
         return Err(
             "dependencies.checkout_unusable: the workspace went to another commit during the scan"
                 .into(),
@@ -134,6 +151,8 @@ pub fn observe(
         commit,
         release,
         installed,
+        absent,
+        gone,
     });
     Ok(inventory.bounded())
 }
@@ -355,8 +374,8 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         };
-        let read = |path: &str| std::fs::read(root.join(path)).ok();
-        let lockfiles = || scan(|file| Ok(read(file.name())));
+        let read = |path: &str| std::fs::read(root.join(path));
+        let lockfiles = || scan(|file| Ok(read(file.name()).ok()));
         let scanned =
             |release: Option<&str>| observe(release.map(str::to_owned), read, lockfiles).unwrap();
         write("Cargo.lock", &cargo("locked"));
@@ -364,7 +383,13 @@ mod tests {
 
         // Nothing tells the commit or what is installed, and the lockfiles do not stand in for it.
         let observed = scanned(None).observed.unwrap();
-        assert_eq!(observed, Observed::default());
+        let absent = Manifest::ALL.map(|manifest| manifest.path().to_owned());
+        let nothing = Observed {
+            absent: absent.into(),
+            gone: vec!["vendor".into(), "node_modules".into()],
+            ..Observed::default()
+        };
+        assert_eq!(observed, nothing);
 
         // A release without a checkout has a stamp, and its npm left a record of something else.
         let (stamped, commit) = ("1".repeat(40), "a".repeat(40));
@@ -383,6 +408,11 @@ mod tests {
         };
         assert_eq!(installed.missing[0].name, "locked");
         assert_eq!(installed.extra[0].name, "installed");
+        let others = [
+            "vendor/composer/installed.json",
+            "node_modules/.pnpm/lock.yaml",
+        ];
+        assert_eq!(observed.absent, others);
 
         // A checkout counts before a stamp. A record that cannot be read tells nothing.
         write(".git/HEAD", &format!("{commit}\n"));
@@ -392,6 +422,28 @@ mod tests {
             (observed.commit, observed.installed),
             (Some(commit), vec![])
         );
+        // It is there all the same, and so is one that the node could not get.
+        assert_eq!(observed.absent, others);
+        // Its folder can be there without any record, and then has packages that nobody tells of.
+        assert_eq!(observed.gone, ["vendor"]);
+        std::fs::remove_file(root.join("node_modules/.package-lock.json")).unwrap();
+        write("node_modules/installed/package.json", "{}");
+        let unrecorded = scanned(None).observed.unwrap();
+        assert_eq!(
+            unrecorded.absent,
+            Manifest::ALL.map(|manifest| manifest.path().to_owned())
+        );
+        assert_eq!(unrecorded.gone, ["vendor"]);
+        write("node_modules/.package-lock.json", "synthetic-secret");
+        let failing = |path: &str| {
+            if path == Manifest::Pnpm.path() || path == "vendor" {
+                return Err(std::io::Error::other("synthetic: no answer"));
+            }
+            read(path)
+        };
+        let observed = observe(None, failing, lockfiles).unwrap().observed.unwrap();
+        assert_eq!(observed.absent, [Manifest::Composer.path()]);
+        assert!(observed.gone.is_empty());
 
         // Files from before and after a deployment are of neither.
         let moved = observe(None, read, || {
@@ -415,8 +467,8 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         };
-        let read = |path: &str| std::fs::read(root.join(path)).ok();
-        let observe = || observe(None, read, || scan(|file| Ok(read(file.name())))).unwrap();
+        let read = |path: &str| std::fs::read(root.join(path));
+        let observe = || observe(None, read, || scan(|file| Ok(read(file.name()).ok()))).unwrap();
         write("Cargo.lock", &cargo("locked"));
         write(
             "vendor/composer/installed.json",

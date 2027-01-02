@@ -9,6 +9,7 @@
 //! The switch only shows or hides a feature. Routes and MCP tools always register, so the schema does not depend on
 //! the switch, and turning an extension off keeps its data.
 
+pub mod advisory_findings;
 pub mod ci;
 pub mod counters;
 mod host;
@@ -142,11 +143,11 @@ pub use host::{
     CreateFailure, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
     DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart, DockerVolume, Elsewhere,
     ExporterUnit, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner, Host, HostLock,
-    HostResult, InstanceFacts, LinuxTaskNode, MacRunner, NodeFacts, OpenPorts, OperationFacts,
-    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts,
-    PublishedPullRequest, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts,
-    RoutePublication, RouteTarget, Secret, StartProcess, TaskBranchBundle, TaskPageAsk,
-    TaskPageFacts, TaskPullRequest, TaskSlots, TaskTurnStatus, Transactions,
+    HostResult, InstanceFacts, InstanceReach, LinuxTaskNode, MacRunner, NodeFacts, ObservedPackage,
+    OpenPorts, OperationFacts, OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts,
+    ProjectFacts, PublicRoute, PublishedPullRequest, RestrictedClone, ReviewedPullRequest,
+    RouteCreate, RouteFacts, RoutePublication, RouteTarget, Secret, StartProcess, TaskBranchBundle,
+    TaskPageAsk, TaskPageFacts, TaskPullRequest, TaskSlots, TaskTurnStatus, Transactions,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 #[cfg(feature = "testing")]

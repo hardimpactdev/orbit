@@ -1,7 +1,7 @@
 //! The order of versions as each ecosystem defines it.
 
 use orbit_proto::{
-    dependencies::Ecosystem,
+    advisories::Catalog,
     version::{self, normalize_semver},
 };
 
@@ -12,23 +12,26 @@ pub(super) enum Version {
     First,
     Semver(version::Version),
     Composer(Composer),
+    Debian(Debian),
 }
 
 impl Version {
     /// `None` for what has no place in the order, such as the branch `dev-main`.
-    pub(super) fn parse(ecosystem: Ecosystem, raw: &str) -> Option<Self> {
-        match ecosystem {
-            Ecosystem::Composer => Composer::parse(raw).map(Self::Composer),
-            Ecosystem::Npm | Ecosystem::Cargo => semver(raw).map(Self::Semver),
+    pub(super) fn parse(catalog: impl Into<Catalog>, raw: &str) -> Option<Self> {
+        match catalog.into() {
+            Catalog::Composer => Composer::parse(raw).map(Self::Composer),
+            Catalog::Npm | Catalog::Cargo => semver(raw).map(Self::Semver),
+            Catalog::Debian | Catalog::Ubuntu => Debian::parse(raw).map(Self::Debian),
+            Catalog::KnownExploited => None,
         }
     }
 
     /// A bound of a range, where `0` stands for the beginning.
-    pub(super) fn bound(ecosystem: Ecosystem, raw: &str) -> Option<Self> {
+    pub(super) fn bound(catalog: Catalog, raw: &str) -> Option<Self> {
         if raw == "0" {
             return Some(Self::First);
         }
-        Self::parse(ecosystem, raw)
+        Self::parse(catalog, raw)
     }
 
     /// Whether `raw`, which parses, is no prerelease.
@@ -37,6 +40,7 @@ impl Version {
             Self::First => false,
             Self::Semver(_) => !raw.split('+').next().unwrap_or(raw).contains('-'),
             Self::Composer(version) => version.stage >= Stage::Stable,
+            Self::Debian(_) => true,
         }
     }
 }
@@ -132,9 +136,110 @@ impl Composer {
     }
 }
 
+/// The version of a Debian or Ubuntu package, in the order of `dpkg --compare-versions`. Its last part has the changes of the
+/// distribution, so a fix that it ported back is above the upstream version that lacks it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct Debian {
+    epoch: u64,
+    upstream: Vec<Part>,
+    revision: Vec<Part>,
+}
+
+/// Some characters that are no digits, each with its weight and then a zero, and the number after them as its length and digits.
+type Part = (Vec<i32>, usize, String);
+
+impl Debian {
+    fn parse(raw: &str) -> Option<Self> {
+        let allowed = |c: char| c.is_ascii_alphanumeric() || ".+-~:".contains(c);
+        if raw.is_empty() || !raw.chars().all(allowed) {
+            return None;
+        }
+        let (epoch, rest) = match raw.split_once(':') {
+            Some((epoch, rest)) => (epoch.parse().ok()?, rest),
+            None => (0, raw),
+        };
+        let (upstream, revision) = rest.rsplit_once('-').unwrap_or((rest, ""));
+        if !upstream.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        Some(Self {
+            epoch,
+            upstream: parts(upstream),
+            revision: parts(revision),
+        })
+    }
+}
+
+/// `text` as dpkg compares it. An end is as nothing and then the number zero, which comes before a letter and after a `~`.
+fn parts(mut text: &str) -> Vec<Part> {
+    let end = || (vec![0], 0, String::new());
+    let mut parts = Vec::new();
+    while !text.is_empty() {
+        let digits = text
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(text.len());
+        let (signs, rest) = text.split_at(digits);
+        let after = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let (number, rest) = rest.split_at(after);
+        let number = number.trim_start_matches('0');
+        let weight = |sign: u8| match sign {
+            b'~' => -1,
+            letter if letter.is_ascii_alphabetic() => i32::from(letter),
+            other => i32::from(other) + 256,
+        };
+        let signs = signs.bytes().map(weight).chain([0]).collect();
+        parts.push((signs, number.len(), number.to_owned()));
+        text = rest;
+    }
+    while parts.last() == Some(&end()) {
+        parts.pop();
+    }
+    parts.push(end());
+    parts
+}
+
 #[cfg(test)]
 mod tests {
+    use orbit_proto::dependencies::Ecosystem;
+
     use super::*;
+
+    #[test]
+    fn debian_orders_epochs_tildes_and_changes_of_the_distribution_as_dpkg_does() {
+        let ordered = [
+            "0~rc1",
+            "1.0~beta1-1",
+            "1.0~beta1-1ubuntu1",
+            "1.0",
+            "1.0-1~deb12u1",
+            "1.0-1",
+            "1.0-1ubuntu0.9",
+            "1.0-1ubuntu0.10",
+            "1.0-1+deb12u3",
+            "1.0-1+deb12u10",
+            "1.0a-1",
+            "1.0+git20240101-1",
+            "1.0.1-1",
+            "1.10-1",
+            "1:0.9-1",
+        ];
+        let parsed: Vec<_> = ordered
+            .iter()
+            .map(|raw| Version::parse(Catalog::Debian, raw).expect(raw))
+            .collect();
+        for pair in parsed.windows(2) {
+            assert!(pair[0] < pair[1], "{pair:?}");
+        }
+        for (one, same) in [("1.0", "1.00-0"), ("0:1.0-1", "1.0-01")] {
+            let [one, same] = [one, same].map(|raw| Version::parse(Catalog::Ubuntu, raw).unwrap());
+            assert_eq!(one, same);
+        }
+        for raw in ["", "main", "x:1.0", "1.0 ", "-1"] {
+            assert_eq!(Version::parse(Catalog::Debian, raw), None, "{raw}");
+        }
+    }
 
     #[test]
     fn composer_orders_stages_patches_and_four_numbers() {

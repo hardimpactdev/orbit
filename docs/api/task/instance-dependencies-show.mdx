@@ -20,6 +20,7 @@ curl -s "$HUB/api/v1/instances/12/dependencies"
 - **Stale is not clean**: When the inventory of the last deployment could not be read, the one of the deployment before stays while Orbit retries. Its advisories still count, and a package without one has `null`. The same holds when the node's agent is too old to tell which commit it read.
 - **Advisories**: The node that runs [Metrics](/concepts/metrics#public-advisories) matches the packages in public feeds that it downloads whole. No package name or version leaves the fleet.
 - **Unknown is not clean**: `advisory_ids` is `[]` only when a current feed has no advisory for the version. It is `null` when the version cannot be compared, such as `dev-main`, when the lockfile does not prove that the package comes from the [public registry](/concepts/metrics#public-advisories), when the feed is missing, or when a stale feed names none. `advisory_feeds` gives the state, revision and licences of each feed.
+- **Findings**: `advisory_findings` has what Orbit keeps of each advisory that affects the Instance: its IDs, components, evidence, changes, closure and exposure. Each tells whether an active public [Route](/concepts/routes) reaches the component in the live release. See [Advisory findings](/concepts/tasks#advisory-findings).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `instance-dependencies-show` when `tasks` is enabled.
 
 ## Error codes

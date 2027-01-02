@@ -22,11 +22,11 @@ use chrono::{TimeDelta, Utc};
 use laravel::{foundation::ApplicationBuilder, testing::*};
 use orbit_agent::advisories::{
     Store,
-    fixture::{Failure, Feeds, Request, advisory},
+    fixture::{self, Failure, Feeds, Request, advisory},
 };
 use orbit_extension::{Host, OperationStatus};
 use orbit_proto::{
-    advisories,
+    advisories::{self, Catalog},
     dependencies::{Ecosystem, Inventory, Lockfile},
     rpc,
 };
@@ -57,6 +57,8 @@ const NPM: &str = r#"{"lockfileVersion":3,"packages":{
     "node_modules/@acme/tool":{"version":"1.3.0","resolved":"https://registry.npmjs.org/@acme/tool/-/tool-1.3.0.tgz"}
 }}"#;
 const WEBHOOK_SECRET: &str = "synthetic-webhook-secret";
+
+mod tasks_advisory_findings;
 
 #[derive(Deserialize)]
 struct GitRef {
@@ -767,6 +769,7 @@ async fn tasks_project_dependencies_read_github_and_advisories_over_http_and_mcp
         // Only the feed of an ecosystem that the Project has.
         assert_eq!(http["data"]["advisory_feeds"].as_array().unwrap().len(), 1);
         http["data"].as_object_mut().unwrap().remove("advisory_feeds");
+        http["data"].as_object_mut().unwrap().remove("advisory_findings").unwrap();
         assert_eq!(http, json!({"data":{
             "source":{"type":"project","project_id":project_id,"branch":"main","commit":COMMIT},
             "lockfiles":["composer.lock"],
@@ -1398,8 +1401,8 @@ async fn tasks_dependencies_leave_no_trace_of_the_inventory_outside_the_fleet() 
     }
     // Nobody outside could tell the two apart: each destination, path, header and body is the same.
     assert_eq!(public.feeds, private.feeds);
-    // Three feeds at 0, 25, 27 and 29 hours.
-    assert_eq!(private.feeds.len(), 12);
+    // Six catalogs at 0, 25, 27 and 29 hours.
+    assert_eq!(private.feeds.len(), 24);
     assert!(
         private
             .feeds
@@ -3017,6 +3020,9 @@ async fn tasks_instance_dependencies_follow_successful_deployments_and_nothing_e
         assert_eq!(status, StatusCode::OK, "{body}");
         credit(&body, &feeds, "cargo", "current");
         body["data"].as_object_mut().unwrap().remove("advisory_feeds");
+        // Nothing was matched for the findings yet.
+        let none = json!({"state":"unknown","matched_at":null,"open":0,"closed":0,"uncovered":null,"items":[]});
+        assert_eq!(body["data"].as_object_mut().unwrap().remove("advisory_findings"), Some(none));
         assert_eq!(body, json!({"data":{
             "source":{"type":"instance","project_id":d.project,"instance_id":d.default,"branch":"main"},
             "lockfiles":["Cargo.lock"],
@@ -3384,11 +3390,13 @@ async fn tasks_dependencies_are_matched_again_in_a_feed_that_is_checked_every_si
         let ryu = advisory("RUSTSEC-2000-0009", Ecosystem::Cargo, "ryu", &json!([{"introduced":"0"}]));
         feeds.publish(Ecosystem::Cargo, &[ryu]);
         d.metrics.refresh(checked + TimeDelta::minutes(5 * 60 + 58)).await;
-        assert!(feeds.requests().is_empty(), "it is not due yet");
+        let asked: Vec<_> = feeds.requests().into_iter().map(|request| request.uri).collect();
+        assert_eq!(asked, [fixture::path(Catalog::KnownExploited)], "only what is exploited is due before");
         d.metrics.refresh(checked + TimeDelta::hours(6)).await;
         let asked: Vec<_> = feeds.requests().into_iter().map(|request| (request.uri, request.body)).collect();
-        let whole = ["/Packagist/all.zip", "/npm/all.zip", "/crates.io/all.zip"];
-        assert_eq!(asked, whole.map(|uri| (uri.to_owned(), Vec::new())));
+        let whole = Catalog::ALL.into_iter().filter(|of| *of != Catalog::KnownExploited);
+        let whole: Vec<_> = whole.map(|of| (fixture::path(of).to_owned(), Vec::new())).collect();
+        assert_eq!(asked, whole);
         assert_eq!(advisories().await, of(json!([]), json!(["RUSTSEC-2000-0009"]), json!([])));
 
         assert_eq!(agent_scans(&app).await, calls);
@@ -3496,6 +3504,13 @@ impl rpc::Handler for Workspaces {
         self.feeds.answer(&query, Utc::now())
     }
 
+    fn metrics_advisories_assess(
+        &self,
+        call: advisories::Assess,
+    ) -> Result<advisories::Assessment, String> {
+        self.feeds.assess(&call, Utc::now())
+    }
+
     async fn metrics_advisories_refresh(
         &self,
         _: advisories::Refresh,
@@ -3509,11 +3524,11 @@ impl rpc::Handler for Workspaces {
             return Err("dependencies.checkout_unusable: synthetic".into());
         }
         let root = self.root.join(call.instance_id.to_string());
-        let read = |path: &str| std::fs::read(root.join(path)).ok();
+        let read = |path: &str| std::fs::read(root.join(path));
         let release = call
             .production
             .then(|| format!("instance-{}-fixture", call.instance_id));
-        let scan = || orbit_agent::dependencies::scan(|file| Ok(read(file.name())));
+        let scan = || orbit_agent::dependencies::scan(|file| Ok(read(file.name()).ok()));
         let found = orbit_agent::dependencies::observe(release, read, scan);
         self.scans.lock().unwrap().push(call.instance_id);
         let held = self.held.lock().unwrap().take();
@@ -3629,13 +3644,15 @@ async fn live_nats_tasks_instance_dependencies_round_trip_through_the_agent_rpc(
         end(&app, default, "deploy", COMMIT, true).await;
         assert_eq!(agent.scans(), [id(default)]);
         let first = evidence(default).await.unwrap();
-        assert_eq!(first["observed"], json!({"commit":COMMIT,"release":null,"installed":[]}));
+        let (composer, npm, pnpm) = ("vendor/composer/installed.json", "node_modules/.package-lock.json", "node_modules/.pnpm/lock.yaml");
+        assert_eq!(first["observed"], json!({"commit":COMMIT,"release":null,"installed":[],"absent":[composer, npm, pnpm],"gone":["node_modules"]}));
         assert_eq!(first["inventory"]["lockfiles"], json!(["Cargo.lock"]));
         let released = evidence(production).await.unwrap();
         assert_eq!(released["inventory"]["lockfiles"], json!(["composer.lock"]));
         assert_eq!(released["observed"], json!({
             "commit":COMMIT, "release":format!("instance-{production}-fixture"),
             "installed":[{"manifest":"vendor/composer/installed.json","ecosystem":"composer","missing":[{"ecosystem":"composer","name":"psr/container","version":"2.0.2"}],"extra":[]}],
+            "absent":[npm, pnpm], "gone":["node_modules"],
         }));
 
         minute().await;
@@ -3643,6 +3660,7 @@ async fn live_nats_tasks_instance_dependencies_round_trip_through_the_agent_rpc(
         assert_eq!(status, StatusCode::OK, "{http}");
         credit(&http, &feeds, "cargo", "current");
         http["data"].as_object_mut().unwrap().remove("advisory_feeds");
+        http["data"].as_object_mut().unwrap().remove("advisory_findings").unwrap();
         assert_eq!(http, json!({"data":{
             "source":{"type":"instance","project_id":project,"instance_id":default,"branch":"main"},
             "lockfiles":["Cargo.lock"],
@@ -3652,8 +3670,7 @@ async fn live_nats_tasks_instance_dependencies_round_trip_through_the_agent_rpc(
             ]
         }}));
         let asked: Vec<_> = feeds.requests().into_iter().map(|request| (request.uri, request.body)).collect();
-        let archives = ["/Packagist/all.zip", "/npm/all.zip", "/crates.io/all.zip"];
-        assert_eq!(asked, archives.map(|uri| (uri.to_owned(), Vec::new())));
+        assert_eq!(asked, Catalog::ALL.map(|of| (fixture::path(of).to_owned(), Vec::new())));
 
         // What failed, other Instances, the time and a success that comes twice have nothing read.
         end(&app, production, "deploy", NEXT_COMMIT, false).await;

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use orbit_proto::advisories::{SeverityBasis, Subject};
 use serde_json::{Value, json};
 
 use super::{
@@ -354,13 +355,13 @@ async fn a_check_sends_the_same_whatever_is_asked_and_keeps_no_question() {
             }
         }
     }
-    // Each of the three feeds at 0, 25, 50, 52 and 54 hours.
-    assert_eq!(sent[0].len(), 15);
+    // Each of the six catalogs at 0, 25, 50, 52 and 54 hours, and what is exploited also at 1.
+    assert_eq!(sent[0].len(), 31);
     assert_eq!(sent[0], sent[1]);
     for request in &sent[0] {
         assert_eq!(request.method, "GET");
         assert!(request.body.is_empty());
-        let paths = ["/Packagist/all.zip", "/npm/all.zip", "/crates.io/all.zip"];
+        let paths = Catalog::ALL.map(fixture::path);
         assert!(paths.contains(&request.uri.as_str()), "{}", request.uri);
         for (name, _) in &request.headers {
             let expected = ["accept", "host", "if-none-match", "user-agent"];
@@ -386,14 +387,22 @@ async fn a_good_copy_is_checked_again_after_six_hours() {
     for _ in 0..2 {
         assert_eq!(states(&store, now), [FeedState::Current; 3]);
         feeds.requests();
-        let early = now + TimeDelta::minutes(6 * 60 - 1);
-        assert!(!store.due(early));
-        store.refresh(early).await;
-        assert!(feeds.requests().is_empty());
+        // Only what is exploited has a shorter clock of its own.
+        let signal = fixture::path(Catalog::KnownExploited);
+        let asked = || {
+            let asked = feeds.requests().into_iter();
+            asked.map(|request| request.uri).collect::<Vec<_>>()
+        };
+        for hour in 1..6 {
+            let at = now + TimeDelta::hours(hour);
+            assert!(!store.due(at - TimeDelta::minutes(1)), "{hour}");
+            store.refresh(at).await;
+            assert_eq!(asked(), [signal]);
+        }
         now += TimeDelta::hours(6);
-        assert!(store.due(now));
+        assert!(!store.due(now - TimeDelta::minutes(1)));
         store.refresh(now).await;
-        assert_eq!(feeds.requests().len(), 3);
+        assert_eq!(asked(), Catalog::ALL.map(fixture::path));
     }
 }
 
@@ -710,64 +719,492 @@ async fn a_copy_belongs_to_the_address_it_came_from() {
     assert_eq!(states(&store, later), [FeedState::Missing; 3]);
 }
 
-/// The published feeds of today: every record can be read, and nearly all can be compared. Needs the three archives as
-/// `<folder>/<ecosystem>/all.zip`.
+fn subject(catalog: Catalog, release: Option<&str>, name: &str, version: &str) -> Subject {
+    Subject {
+        catalog,
+        release: release.map(str::to_owned),
+        name: name.to_owned(),
+        version: version.to_owned(),
+        ids: BTreeSet::new(),
+    }
+}
+
+/// Everything that `store` rules on `subjects`, in as many answers as it takes.
+fn rulings(store: &Store, subjects: &[Subject], now: DateTime<Utc>) -> (Vec<bool>, Vec<Ruling>) {
+    let mut all = Vec::new();
+    loop {
+        let call = Assess {
+            subjects: subjects.to_vec(),
+            skip: all.len(),
+        };
+        let answer = store.assess(&call, now).unwrap();
+        assert!(serde_json::to_vec(&answer).unwrap().len() < 900 * 1024);
+        all.extend(answer.rulings);
+        if !answer.more {
+            return (answer.comparable, all);
+        }
+    }
+}
+
+fn verdicts(rulings: &[Ruling]) -> Vec<(usize, &str, Verdict, Option<&str>)> {
+    rulings
+        .iter()
+        .map(|ruling| {
+            let fixed = ruling.fixed_version.as_deref();
+            (ruling.subject, ruling.id.as_str(), ruling.verdict, fixed)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_distribution_rules_on_each_release_with_the_fixes_that_it_ported_back() {
+    let feeds = Feeds::start().await;
+    let until = |fixed: &str| json!([{"introduced": "0"}, {"fixed": fixed}]);
+    // Upstream fixed it in 9.8. Each release has the fix in its own older version.
+    let mut ssh = advisory(
+        "DEBIAN-CVE-1",
+        Catalog::Debian,
+        "openssh",
+        &until("1:9.2p1-2+deb12u3"),
+    );
+    let mut next = ssh["affected"][0].clone();
+    next["package"]["ecosystem"] = json!("Debian:13");
+    next["ranges"][0]["events"] = until("1:9.7p1-7");
+    ssh["affected"].as_array_mut().unwrap().push(next);
+    ssh["affected"][0]["ecosystem_specific"] = json!({"urgency": "high"});
+    ssh["affected"][1]["ecosystem_specific"] = json!({"urgency": "not yet assigned"});
+    ssh["upstream"] = json!(["CVE-1"]);
+    ssh["severity"] = json!([{"type": "CVSS_V3", "score": "CVSS:3.1/synthetic"}]);
+    feeds.publish(Catalog::Debian, &[ssh]);
+    let mut noble = advisory(
+        "UBUNTU-CVE-1",
+        Catalog::Ubuntu,
+        "openssh",
+        &until("1:9.6p1-3ubuntu13.3"),
+    );
+    noble["severity"] = json!([
+        {"type": "CVSS_V3", "score": "CVSS:3.1/synthetic"}, {"type": "Ubuntu", "score": "medium"},
+    ]);
+    // Only subscribers get this fix, and a kernel of its own is no package of the release.
+    let mut paid = advisory(
+        "UBUNTU-CVE-2",
+        Catalog::Ubuntu,
+        "ffmpeg",
+        &until("7:6.1-1ubuntu1+esm1"),
+    );
+    paid["affected"][0]["package"]["ecosystem"] = json!("Ubuntu:Pro:24.04:LTS");
+    let mut kernel = advisory("UBUNTU-CVE-3", Catalog::Ubuntu, "openssh", &until("9:9"));
+    kernel["affected"][0]["package"]["ecosystem"] = json!("Ubuntu:Pro:FIPS-updates:24.04:LTS");
+    feeds.publish(Catalog::Ubuntu, &[noble, paid, kernel]);
+    feeds.publish(
+        Catalog::KnownExploited,
+        &[fixture::exploited("CVE-1", "2026-12-30")],
+    );
+    let folder = tempfile::tempdir().unwrap();
+    let store = feeds.store(folder.path());
+    let now = Utc::now();
+    store.refresh(now).await;
+
+    let (debian, ubuntu) = (Catalog::Debian, Catalog::Ubuntu);
+    let asked = [
+        subject(debian, Some("12"), "openssh", "1:9.2p1-2+deb12u2"),
+        subject(debian, Some("12"), "openssh", "1:9.2p1-2+deb12u3"),
+        subject(debian, Some("13"), "openssh", "1:9.2p1-2+deb12u3"),
+        subject(debian, Some("11"), "openssh", "1:8.4p1-5"),
+        subject(debian, None, "openssh", "1:8.4p1-5"),
+        subject(ubuntu, Some("24.04"), "openssh", "1:9.6p1-3ubuntu13.3"),
+        subject(ubuntu, Some("24.04"), "openssh", "1:9.6p1-3ubuntu13"),
+        Subject {
+            ids: BTreeSet::from(["UBUNTU-CVE-2".to_owned()]),
+            ..subject(ubuntu, Some("24.04"), "ffmpeg", "7:6.1-1ubuntu1")
+        },
+    ];
+    let (comparable, found) = rulings(&store, &asked, now);
+    assert_eq!(
+        comparable,
+        [true, true, true, false, false, true, true, true]
+    );
+    assert_eq!(
+        verdicts(&found),
+        [
+            (
+                0,
+                "DEBIAN-CVE-1",
+                Verdict::Affected,
+                Some("1:9.2p1-2+deb12u3")
+            ),
+            (2, "DEBIAN-CVE-1", Verdict::Affected, Some("1:9.7p1-7")),
+            (
+                6,
+                "UBUNTU-CVE-1",
+                Verdict::Affected,
+                Some("1:9.6p1-3ubuntu13.3")
+            ),
+            (7, "UBUNTU-CVE-2", Verdict::Unknown, None),
+        ]
+    );
+    let records: Vec<_> = found
+        .iter()
+        .map(|one| one.record.as_ref().unwrap())
+        .collect();
+    let severity = |index: usize| {
+        let severity = records[index].severity.as_ref().unwrap();
+        (
+            severity.basis,
+            severity.kind.as_str(),
+            severity.score.as_str(),
+        )
+    };
+    // The vendor's word for the release counts first, then that for all of them, and then the vector.
+    assert_eq!(severity(0), (SeverityBasis::Release, "Debian", "high"));
+    assert_eq!(
+        severity(1),
+        (SeverityBasis::Cvss, "CVSS_V3", "CVSS:3.1/synthetic")
+    );
+    assert_eq!(severity(2), (SeverityBasis::Vendor, "Ubuntu", "medium"));
+    // What it is about is no alias, and tells all the same that it is exploited. Nothing is said of the others.
+    assert!(records[0].aliases.is_empty());
+    let exploited = records[0].known_exploited.as_ref().unwrap();
+    assert_eq!(
+        (
+            exploited.cve.as_str(),
+            exploited.added_on.to_string().as_str()
+        ),
+        ("CVE-1", "2026-12-30")
+    );
+    assert_eq!(records[2].known_exploited, None);
+    assert_eq!(records[2].database.licence.as_deref(), Some("CC-BY-SA-4.0"));
+}
+
+#[tokio::test]
+async fn an_assessment_rules_on_what_it_is_asked_for_in_as_many_answers_as_it_takes() {
+    let feeds = Feeds::start().await;
+    let fixed = |id: &str, version: &str| {
+        let events = json!([{"introduced": "1.0.0"}, {"fixed": version}]);
+        advisory(id, Ecosystem::Npm, "example", &events)
+    };
+    let mut two = fixed("GHSA-two", "1.5.0");
+    // The same advisory has the other branch in an entry of its own.
+    let branch = fixed("GHSA-two", "2.3.0")["affected"][0].clone();
+    two["affected"].as_array_mut().unwrap().push(branch);
+    two["affected"][1]["ranges"][0]["events"] =
+        json!([{"introduced": "2.0.0"}, {"fixed": "2.3.0"}]);
+    two["aliases"] = json!(["CVE-two"]);
+    two["database_specific"] = json!({"severity": "HIGH"});
+    let mut withdrawn = fixed("GHSA-withdrawn", "9.0.0");
+    withdrawn["withdrawn"] = json!("2026-12-31T00:00:00Z");
+    let many = (0..3000).map(|index| fixed(&format!("GHSA-many-{index:04}"), "1.1.0"));
+    let all: Vec<_> = [two, withdrawn].into_iter().chain(many).collect();
+    feeds.publish(Ecosystem::Npm, &all);
+    let folder = tempfile::tempdir().unwrap();
+    let store = feeds.store(folder.path());
+    let now = Utc::now();
+    store.refresh(now).await;
+
+    let ids = ["GHSA-two", "GHSA-withdrawn", "GHSA-many-0007", "GHSA-gone"];
+    let ids: BTreeSet<_> = ids.map(str::to_owned).into();
+    let asked = ["1.2.0", "2.1.0", "1.0.5", "dev-main"].map(|version| Subject {
+        ids: ids.clone(),
+        ..subject(Catalog::Npm, None, "example", version)
+    });
+    let (comparable, found) = rulings(&store, &asked, now);
+    assert_eq!(comparable, [true, true, true, false]);
+    let of = |subject: usize| {
+        let all = verdicts(&found).into_iter();
+        all.filter(|(of, ..)| *of == subject)
+            .map(|(_, id, verdict, fixed)| (id, verdict, fixed))
+            .collect::<Vec<_>>()
+    };
+    let others = [
+        ("GHSA-gone", Verdict::Unlisted, None),
+        ("GHSA-many-0007", Verdict::NotAffected, None),
+    ];
+    let withdrawn = ("GHSA-withdrawn", Verdict::Withdrawn, None);
+    for (subject, fixed) in [(0, "1.5.0"), (1, "2.3.0")] {
+        let two = ("GHSA-two", Verdict::Affected, Some(fixed));
+        assert_eq!(of(subject), [others[0], others[1], two, withdrawn]);
+    }
+    assert_eq!(of(2).len(), 3003);
+    // Nothing can be compared with a branch. That an advisory is withdrawn holds for it all the same.
+    let unknown = |id| (id, Verdict::Unknown, None);
+    assert_eq!(
+        of(3),
+        [
+            unknown("GHSA-gone"),
+            unknown("GHSA-many-0007"),
+            unknown("GHSA-two"),
+            withdrawn
+        ]
+    );
+    let record = found[2].record.as_ref().unwrap();
+    assert_eq!(record.aliases, BTreeSet::from(["CVE-two".to_owned()]));
+    assert_eq!(record.fixed_versions, ["1.5.0", "2.3.0"]);
+    assert_eq!(record.affected_ranges.len(), 2);
+    let severity = record.severity.as_ref().unwrap();
+    assert_eq!(
+        (severity.basis, severity.score.as_str()),
+        (SeverityBasis::Database, "high")
+    );
+    assert!(found[3].record.as_ref().unwrap().withdrawn_at.is_some());
+}
+
+/// What a record says of a package is told as it is published: where a range ends without a fix, and the versions that it names beside
+/// its ranges.
+#[tokio::test]
+async fn an_assessment_tells_limits_and_listed_versions_as_they_are_published() {
+    let feeds = Feeds::start().await;
+    let folder = tempfile::tempdir().unwrap();
+    let store = feeds.store(folder.path());
+    let mut now = Utc::now();
+    let mut told = async |catalog: Catalog, affected: Value, version: &str| {
+        let mut record = advisory("GHSA-1", catalog, "example", &json!([]));
+        for key in ["ranges", "versions"] {
+            record["affected"][0][key] = affected[0][key].clone();
+        }
+        feeds.publish(catalog, &[record]);
+        now += TimeDelta::hours(7);
+        store.refresh(now).await;
+        let release = (catalog == Catalog::Debian).then_some("12");
+        let (_, found) = rulings(
+            &store,
+            &[subject(catalog, release, "example", version)],
+            now,
+        );
+        assert_eq!(verdicts(&found), [(0, "GHSA-1", Verdict::Affected, None)]);
+        let record = serde_json::to_value(found[0].record.as_ref().unwrap()).unwrap();
+        assert_eq!(record["fixed_versions"], json!([]));
+        (
+            record["affected_ranges"].clone(),
+            record["affected_versions"].clone(),
+        )
+    };
+    let range = |introduced: &str, limits: Value| json!([{"introduced": introduced, "fixed": null, "last_affected": null, "limits": limits}]);
+    // It ends before 2.0.0, and nobody says that this has a fix.
+    let limited = example(
+        &semver(&json!([{"introduced": "1.0.0"}, {"limit": "2.0.0"}])),
+        &json!([]),
+    );
+    assert_eq!(
+        told(Catalog::Npm, limited, "1.9.9").await,
+        (range("1.0.0", json!(["2.0.0"])), json!([]))
+    );
+    let wider = example(
+        &semver(&json!([{"introduced": "1.0.0"}, {"limit": "2.0.0"}, {"limit": "*"}])),
+        &json!([]),
+    );
+    assert_eq!(
+        told(Catalog::Npm, wider, "1.9.9").await,
+        (range("1.0.0", json!(["2.0.0", "*"])), json!([]))
+    );
+    // The version is affected because the list names it. What the range has too is not said twice.
+    let mixed = || {
+        example(
+            &semver(&json!([{"introduced": "3.0.0"}])),
+            &json!(["1.0.1", "3.0.0", "3.1.0"]),
+        )
+    };
+    for catalog in [Catalog::Npm, Catalog::Debian] {
+        assert_eq!(
+            told(catalog, mixed(), "1.0.1").await,
+            (range("3.0.0", json!([])), json!(["1.0.1"]))
+        );
+    }
+    // Every one counts where there is no range, however many there are.
+    let many: Vec<_> = (0..200).map(|patch| format!("1.0.{patch}")).collect();
+    let listed = example(&json!([]), &json!(many));
+    assert_eq!(
+        told(Catalog::Npm, listed, "1.0.199").await,
+        (json!([]), json!(many))
+    );
+}
+
+/// A publisher can take back an advisory and what it named with it. It says so all the same, which an ID that is simply gone does not.
+#[tokio::test]
+async fn a_withdrawal_that_names_no_package_is_no_missing_record() {
+    let feeds = Feeds::start().await;
+    let folder = tempfile::tempdir().unwrap();
+    let store = feeds.store(folder.path());
+    let events = json!([{"introduced": "0"}]);
+    let mut now = Utc::now();
+    for (catalog, release) in [(Catalog::Npm, None), (Catalog::Ubuntu, Some("24.04"))] {
+        let one = |id: &str| advisory(id, catalog, "example", &events);
+        let asked = Subject {
+            ids: ["GHSA-1", "GHSA-2", "GHSA-3"].map(str::to_owned).into(),
+            ..subject(catalog, release, "example", "1.0.0")
+        };
+        let mut retracted = one("GHSA-1");
+        retracted.as_object_mut().unwrap().remove("affected");
+        retracted["withdrawn"] = json!("2026-12-31T00:00:00Z");
+        retracted["aliases"] = json!(["CVE-1"]);
+        // One names another package by now.
+        let mut elsewhere = advisory("GHSA-2", catalog, "other", &events);
+        elsewhere["withdrawn"] = json!("2026-12-30T00:00:00Z");
+        feeds.publish(catalog, &[retracted, elsewhere, one("GHSA-4")]);
+        now += TimeDelta::hours(7);
+        store.refresh(now).await;
+        // Also of a version that nobody can compare.
+        let odd = Subject {
+            version: "main".into(),
+            ..asked.clone()
+        };
+        let (_, found) = rulings(&store, &[asked, odd], now);
+        assert_eq!(
+            verdicts(&found),
+            [
+                (0, "GHSA-1", Verdict::Withdrawn, None),
+                (0, "GHSA-2", Verdict::Withdrawn, None),
+                (0, "GHSA-3", Verdict::Unlisted, None),
+                (0, "GHSA-4", Verdict::Affected, None),
+                (1, "GHSA-1", Verdict::Withdrawn, None),
+                (1, "GHSA-2", Verdict::Withdrawn, None),
+                (1, "GHSA-3", Verdict::Unknown, None),
+            ]
+        );
+        let record = found[0].record.as_ref().unwrap();
+        assert_eq!(
+            record.withdrawn_at.unwrap().to_rfc3339(),
+            "2026-12-31T00:00:00+00:00"
+        );
+        assert_eq!(record.aliases, BTreeSet::from(["CVE-1".to_owned()]));
+        assert!(found[2].record.is_none());
+    }
+}
+
+/// The published feeds of today: every record can be read, and nearly all can be compared. Needs each archive at its place in a
+/// mirror ([`fixture::path`]) under the folder, and fails without one.
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_ADVISORY_FEEDS"]
 async fn the_published_feeds_can_be_imported_and_compared() {
-    let source = PathBuf::from(std::env::var("ORBIT_TEST_ADVISORY_FEEDS").unwrap());
-    let folder = tempfile::tempdir().unwrap();
-    for (ecosystem, packages) in [
-        (
-            Ecosystem::Composer,
-            [
-                ("guzzlehttp/guzzle", "7.4.0"),
-                ("orbit-fixture/none", "1.0.0"),
-            ],
-        ),
-        (
-            Ecosystem::Npm,
-            [("lodash", "4.17.20"), ("@orbit-fixture/none", "1.0.0")],
-        ),
-        (
-            Ecosystem::Cargo,
-            [("time", "0.1.43"), ("orbit-fixture-none", "1.0.0")],
-        ),
+    let source = std::env::var("ORBIT_TEST_ADVISORY_FEEDS").unwrap();
+    import_and_compare(std::path::Path::new(&source));
+}
+
+/// That proof cannot pass without having compared something of each feed.
+#[tokio::test]
+async fn the_proof_of_the_published_feeds_needs_every_archive() {
+    let feeds = Feeds::start().await;
+    let fixed = |version: &str| json!([{"introduced": "0"}, {"fixed": version}]);
+    for (catalog, name, version) in [
+        (Catalog::Composer, "guzzlehttp/guzzle", "7.4.5"),
+        (Catalog::Npm, "lodash", "4.17.21"),
+        (Catalog::Cargo, "time", "0.2.23"),
+        (Catalog::Debian, "openssh", "1:9.2p1-2+deb12u3"),
+        (Catalog::Ubuntu, "openssh", "1:9.6p1-3ubuntu13.3"),
     ] {
-        let archive = source.join(catalog::osv_name(ecosystem)).join("all.zip");
-        let archive = File::open(archive).unwrap();
+        feeds.publish(
+            catalog,
+            &[advisory("GHSA-1", catalog, name, &fixed(version))],
+        );
+    }
+    let exploited =
+        (0..1001).map(|index| fixture::exploited(&format!("CVE-{index}"), "2026-12-30"));
+    feeds.publish(Catalog::KnownExploited, &exploited.collect::<Vec<_>>());
+    let passes =
+        |folder: &std::path::Path| std::panic::catch_unwind(|| import_and_compare(folder)).is_ok();
+    let folder = tempfile::tempdir().unwrap();
+    assert!(!passes(folder.path()), "nothing is there");
+    feeds.save(folder.path());
+    assert!(passes(folder.path()));
+    for catalog in Catalog::ALL {
+        let archive = folder.path().join(&fixture::path(catalog)[1..]);
+        std::fs::write(&archive, "no archive").unwrap();
+        assert!(!passes(folder.path()), "{catalog:?} cannot be read");
+        std::fs::remove_file(&archive).unwrap();
+        assert!(!passes(folder.path()), "{catalog:?} is missing");
+        feeds.save(folder.path());
+    }
+    // One that can be read and lacks what is compared does not pass either.
+    feeds.publish(Catalog::Npm, &[]);
+    feeds.save(folder.path());
+    assert!(!passes(folder.path()));
+}
+
+fn import_and_compare(source: &std::path::Path) {
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::at(folder.path().to_owned(), "http://127.0.0.1:9");
+    let now = Utc::now();
+    let origin = |catalog| catalog::Origin {
+        source: store.source(catalog),
+        etag: None,
+        revision: String::new(),
+        published_at: None,
+    };
+    for catalog in Catalog::ALL {
+        let archive = source.join(&fixture::path(catalog)[1..]);
+        let archive = File::open(&archive)
+            .unwrap_or_else(|error| panic!("{catalog:?} at {}: {error}", archive.display()));
         let started = std::time::Instant::now();
-        let lines = catalog::import(
-            ecosystem,
-            archive,
-            catalog::Origin {
-                source: String::new(),
-                etag: None,
-                revision: String::new(),
-                published_at: None,
-            },
-        )
-        .unwrap();
-        let path = folder.path().join(name(ecosystem));
-        std::fs::write(&path, &lines).unwrap();
+        let lines = catalog::import(catalog, archive, origin(catalog)).unwrap();
+        std::fs::write(store.path(catalog), &lines).unwrap();
         println!(
-            "{ecosystem:?}: {} bytes in {:?}",
+            "{catalog:?}: {} bytes in {:?}",
             lines.len(),
             started.elapsed()
         );
-        let started = std::time::Instant::now();
-        let asked = packages.map(|(name, version)| package(ecosystem, name, version));
-        let (_, lines) = catalog::open(&path, "").unwrap().unwrap();
-        let known = catalog::matches(ecosystem, lines, &asked.each_ref()).unwrap();
-        println!("{known:?} in {:?}", started.elapsed());
-        assert!(!known[0].advisory_ids.as_ref().unwrap().is_empty());
-        assert!(known[0].update.is_some());
-        assert_eq!(
-            known[1],
-            Match {
-                advisory_ids: ids([]),
-                update: None
+        let (affected, clean) = match catalog {
+            Catalog::Composer => (
+                ("guzzlehttp/guzzle", "7.4.0"),
+                ("orbit-fixture/none", "1.0.0"),
+            ),
+            Catalog::Npm => (("lodash", "4.17.20"), ("@orbit-fixture/none", "1.0.0")),
+            Catalog::Cargo => (("time", "0.1.43"), ("orbit-fixture-none", "1.0.0")),
+            Catalog::Debian => (
+                ("openssh", "1:9.2p1-2+deb12u2"),
+                ("orbit-fixture-none", "1"),
+            ),
+            Catalog::Ubuntu => (
+                ("openssh", "1:9.6p1-3ubuntu13"),
+                ("orbit-fixture-none", "1"),
+            ),
+            Catalog::KnownExploited => {
+                let dates = store.copy(catalog).unwrap().unwrap().dates().unwrap();
+                assert!(dates.len() > 1000);
+                continue;
             }
+        };
+        let release = match catalog {
+            Catalog::Debian => Some("12"),
+            Catalog::Ubuntu => Some("24.04"),
+            _ => None,
+        };
+        let asked =
+            [affected, clean].map(|(name, version)| subject(catalog, release, name, version));
+        let started = std::time::Instant::now();
+        let (comparable, found) = rulings(&store, &asked, now);
+        println!(
+            "{} rulings in {:?}: {:?}",
+            found.len(),
+            started.elapsed(),
+            found[0]
         );
+        assert_eq!(comparable, [true, true]);
+        assert!(
+            found
+                .iter()
+                .all(|ruling| ruling.subject == 0 && ruling.verdict == Verdict::Affected)
+        );
+        assert!(found.iter().any(|ruling| ruling.fixed_version.is_some()));
+        if let Some(ecosystem) = Ecosystem::ALL
+            .into_iter()
+            .find(|of| Catalog::from(*of) == catalog)
+        {
+            let asked = [affected, clean].map(|(name, version)| package(ecosystem, name, version));
+            let known = store
+                .copy(catalog)
+                .unwrap()
+                .unwrap()
+                .matches(&asked.each_ref())
+                .unwrap();
+            let all: BTreeSet<_> = found.into_iter().map(|ruling| ruling.id).collect();
+            assert_eq!(known[0].advisory_ids, Some(all));
+            assert!(known[0].update.is_some());
+            assert_eq!(
+                known[1],
+                Match {
+                    advisory_ids: ids([]),
+                    update: None
+                }
+            );
+        }
     }
 }

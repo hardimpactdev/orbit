@@ -17,13 +17,14 @@ sequenceDiagram
   %%> - requires WireGuard peer identity and node access (`403`)
   %%> - `tool` must be a positive integer (`422 validation_failed`)
   alt allowed
-    G->>D: Read the record<br/>tools · processes
+    G->>D: Read the record<br/>tools · processes · advisory findings
     %%> What it does:
     %%> - reads the Tool (`404 not_found`) and the IDs of the Processes that run it
     %%> - also reads a package that was only observed (`managed: false`). `tool:pin`, `tool:update` and `tool:remove` refuse it with `404 not_found` until it is installed or adopted.
+    %%> - while Tasks is enabled, also the findings on its node that name the package. They come from the last match in the public catalogs (`metrics.advisories`)
     %%> Not included:
     %%> - no node contact, no Operation, no NATS order
-    G-->>C: 200 Tool<br/>Tool fields · processes
+    G-->>C: 200 Tool<br/>Tool fields · processes · advisory_findings
   else refused
     G--xC: Error reply<br/>403 · 404 · 422 · 500
   end

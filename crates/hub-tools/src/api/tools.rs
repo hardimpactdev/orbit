@@ -18,6 +18,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use laravel::container::Inject;
+use orbit_extension::{Host, advisory_findings::AdvisoryFindings};
 use orbit_proto::{
     action,
     state::{NodeState, PROTECTED, ROLE_OWNED, covers},
@@ -695,8 +696,19 @@ async fn list(
 async fn show(Path(raw): Path<String>) -> ApiResult {
     let tool = find_record(&raw).await?;
     let mut out = view(&tool);
+    out["advisory_findings"] = advisory_findings(tool.id).await?;
     out["processes"] = json!(tdb::dependents(tool.id).await?);
     Ok(data(out))
+}
+
+/// What Tasks keeps of the advisories that name the package `tool`. Without Tasks nobody keeps any, which is no reason to refuse the
+/// Tool itself.
+async fn advisory_findings(tool: i64) -> ApiResult<Value> {
+    let Ok(findings) = laravel::resolve::<dyn AdvisoryFindings>().await else {
+        return Ok(Value::Null);
+    };
+    let host = laravel::resolve::<dyn Host>().await?;
+    Ok(json!(findings.of_tool(&*host, tool).await?))
 }
 
 #[derive(Deserialize)]

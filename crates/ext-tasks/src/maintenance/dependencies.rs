@@ -15,6 +15,7 @@ use serde::Serialize;
 
 use super::{
     advisories::{self, Matches},
+    findings::{self, Findings},
     observe::{self, Snapshot, deployed},
 };
 use crate::github::{Error, RepositoryClient};
@@ -39,6 +40,8 @@ struct Report {
     packages: Vec<PackageReport>,
     // The copies of the public feeds that the packages were matched in.
     advisory_feeds: Vec<Feed>,
+    // What Tasks keeps of the advisories that affect this source, and nothing of any other place.
+    advisory_findings: Findings,
 }
 
 #[derive(Serialize)]
@@ -101,12 +104,14 @@ pub(super) async fn project(
             ),
         });
     };
+    let standing = observe::standing(project.id, &source, &inventory).await?;
+    let findings = findings::of_project(&*host, project.id, standing).await?;
     let source = Source::Project {
         project_id: project.id,
         branch: source.branch,
         commit: source.commit,
     };
-    report(&*host, source, inventory, Standing::Confirmed).await
+    report(&*host, source, inventory, Standing::Confirmed, findings).await
 }
 
 /// What is recorded of the Instance itself. The inventory of its Project is never given for it: that proves nothing of what runs.
@@ -124,12 +129,13 @@ pub(super) async fn instance(
             "No dependency inventory of the Instance is recorded. Orbit records one after a successful deployment of a production Instance or a Project's default.",
         )
     })?;
+    let findings = findings::of_instance(&*host, id, standing).await?;
     let source = Source::Instance {
         project_id: instance.project_id,
         instance_id: instance.id,
         branch: instance.branch,
     };
-    report(&*host, source, inventory, standing).await
+    report(&*host, source, inventory, standing, findings).await
 }
 
 /// The lockfiles that are committed on the default branch of `project`, and the commit.
@@ -278,6 +284,7 @@ async fn report(
     source: Source,
     inventory: Inventory,
     standing: Standing,
+    advisory_findings: Findings,
 ) -> HostResult<Json<Response>> {
     let matches = advisory_matches(host, &inventory).await?;
     let packages = inventory
@@ -301,6 +308,7 @@ async fn report(
             lockfiles: inventory.lockfiles,
             packages,
             advisory_feeds: matches.feeds,
+            advisory_findings,
         },
     }))
 }

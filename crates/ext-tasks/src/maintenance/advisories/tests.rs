@@ -5,7 +5,13 @@ use orbit_agent::advisories::{
     Store,
     fixture::{Failure, Feeds, advisory},
 };
-use orbit_proto::dependencies::Ecosystem;
+use orbit_proto::{
+    advisories::{
+        Catalog,
+        Verdict::{Affected, NotAffected, Unknown, Unlisted, Withdrawn},
+    },
+    dependencies::Ecosystem,
+};
 use serde_json::json;
 
 use super::*;
@@ -32,6 +38,19 @@ pub(in crate::maintenance) async fn answered(
     .await
 }
 
+/// What the Hub gets from that node for subjects.
+pub(in crate::maintenance) async fn assessed(
+    store: &Store,
+    subjects: &[Subject],
+    now: DateTime<Utc>,
+) -> HostResult<Assessed> {
+    assess_with(subjects, |call| {
+        let answer = store.assess(&call, now).map_err(|_| unavailable());
+        Box::pin(ready(answer))
+    })
+    .await
+}
+
 fn ids(matches: &Matches) -> Vec<Option<BTreeSet<String>>> {
     let packages = matches.packages.iter();
     packages.map(|known| known.advisory_ids.clone()).collect()
@@ -45,6 +64,8 @@ async fn matches_advisories_to_exact_versions_across_pages() {
         advisory(id, Ecosystem::Npm, name, &events)
     };
     let mut first = fixed("GHSA-1", "example", "1.5.0");
+    first["aliases"] = json!(["CVE-1"]);
+    first["related"] = json!(["CVE-2"]);
     let second = fixed("GHSA-2", "example", "2.0.0");
     let last = fixed("GHSA-3", "zz-last", "1.5.0");
     feeds.publish(
@@ -88,6 +109,50 @@ async fn matches_advisories_to_exact_versions_across_pages() {
     );
     assert_eq!(found[4003..], [Some(BTreeSet::from(["GHSA-3".into()]))]);
 
+    // An assessment rules on the same versions across its pages, and tells the names of each advisory and nothing that is only
+    // related.
+    let subjects: Vec<_> = packages
+        .iter()
+        .map(|package| Subject {
+            catalog: package.ecosystem.into(),
+            release: None,
+            name: package.name.clone(),
+            version: package.version.clone(),
+            ids: BTreeSet::from(["GHSA-1".to_owned()]),
+        })
+        .collect();
+    assert!(super::pages(&subjects).len() > 1);
+    let rules = |assessed: &Assessed, of: usize| {
+        let rulings = assessed.rulings.iter();
+        let rulings = rulings.filter(|ruling| ruling.subject == of);
+        rulings
+            .map(|ruling| (ruling.id.clone(), ruling.verdict))
+            .collect::<Vec<_>>()
+    };
+    let rulings = async |store: &Store, now| {
+        let assessed = assessed(store, &subjects, now).await.unwrap();
+        let last = subjects.len() - 1;
+        let of = [0, 1, 2, last].map(|of| rules(&assessed, of));
+        (assessed, of)
+    };
+    let (one, two, three) = (
+        "GHSA-1".to_owned(),
+        "GHSA-2".to_owned(),
+        "GHSA-3".to_owned(),
+    );
+    let (assessment, of) = rulings(&store, now).await;
+    assert_eq!(
+        of,
+        [
+            vec![(one.clone(), Affected), (two.clone(), Affected)],
+            vec![(one.clone(), Unknown)],
+            vec![(one.clone(), NotAffected)],
+            vec![(one.clone(), Unlisted), (three, Affected)],
+        ]
+    );
+    let record = assessment.rulings[0].record.as_ref().unwrap();
+    assert_eq!(record.aliases, BTreeSet::from(["CVE-1".to_owned()]));
+
     // A failed or cut off download leaves the last good copy: what it names holds, and nothing is clean.
     let later = now + TimeDelta::hours(25);
     for failure in [Failure::Refused, Failure::Interrupted] {
@@ -115,6 +180,8 @@ async fn matches_advisories_to_exact_versions_across_pages() {
             Some(BTreeSet::new())
         ]
     );
+    let (_, of) = rulings(&store, later).await;
+    assert_eq!(of[0], [(one.clone(), Withdrawn), (two, Affected)]);
 
     // Without any copy everything is unknown.
     let folder = tempfile::tempdir().unwrap();
@@ -123,6 +190,9 @@ async fn matches_advisories_to_exact_versions_across_pages() {
         .unwrap();
     assert!(matches.evidence().is_none());
     assert!(ids(&matches).iter().all(Option::is_none));
+    let (assessment, of) = rulings(&feeds.store(folder.path()), later).await;
+    assert!(assessment.comparable.iter().all(|comparable| !comparable));
+    assert_eq!(of, [(); 4].map(|()| vec![(one.clone(), Unknown)]));
 }
 
 #[tokio::test]
@@ -156,6 +226,61 @@ async fn pages_of_different_copies_are_never_mixed() {
     let refused = run(&["1", "2", "3", "4", "5", "6"]).await.unwrap_err();
     assert_eq!(refused.code, "dependencies.advisories_unavailable");
     assert_eq!(refused.status, 502);
+}
+
+#[tokio::test]
+async fn an_assessment_of_different_copies_is_made_again_or_refused() {
+    let subjects = ["a", "b"].map(|name| Subject {
+        catalog: Catalog::Npm,
+        release: None,
+        name: format!("{name}{}", "x".repeat(PAGE_BYTES / 2)),
+        version: "1.0.0".into(),
+        ids: BTreeSet::new(),
+    });
+    let run = async |revisions: &[&str]| {
+        let asked = RefCell::new(revisions.iter());
+        let assessed = assess_with(&subjects, |call| {
+            let state = CatalogState {
+                catalog: Catalog::Npm,
+                state: FeedState::Current,
+                source: "https://feeds.example/npm/all.zip".into(),
+                revision: Some((*asked.borrow_mut().next().unwrap()).into()),
+                published_at: None,
+                checked_at: None,
+            };
+            let ruling = Ruling {
+                subject: 0,
+                id: format!("GHSA-{}", call.skip),
+                verdict: Affected,
+                fixed_version: None,
+                record: None,
+            };
+            Box::pin(ready(Ok(Assessment {
+                catalogs: vec![state],
+                comparable: vec![true; call.subjects.len()],
+                rulings: vec![ruling],
+                more: call.skip == 0,
+            })))
+        });
+        assessed.await.map(|assessed| {
+            let rulings = assessed.rulings.iter();
+            let rulings = rulings.map(|ruling| (ruling.subject, ruling.id.clone()));
+            let revision = assessed.catalogs[0].revision.clone().unwrap();
+            (
+                revision,
+                assessed.comparable.len(),
+                rulings.collect::<Vec<_>>(),
+            )
+        })
+    };
+    // Two subjects, each in a question of its own with two answers.
+    let all = [(0, "GHSA-0"), (0, "GHSA-1"), (1, "GHSA-0"), (1, "GHSA-1")];
+    let all: Vec<_> = all.map(|(of, id)| (of, id.to_owned())).into();
+    assert_eq!(run(&["1"; 4]).await.unwrap(), ("1".into(), 2, all.clone()));
+    let again = ["1", "1", "2", "2", "2", "2", "2"];
+    assert_eq!(run(&again).await.unwrap(), ("2".into(), 2, all));
+    let refused = run(&["1", "2", "3", "4", "5", "6"]).await.unwrap_err();
+    assert_eq!(refused.code, "dependencies.advisories_unavailable");
 }
 
 #[tokio::test]

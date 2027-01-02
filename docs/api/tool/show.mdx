@@ -18,6 +18,7 @@ curl https://hub.example/api/v1/tools/7
 | Field | Description |
 | --- | --- |
 | `processes` | The IDs of the [Processes](/concepts/processes) that name this Tool as the program they run. While this list is not empty, [`tool:remove`](/api/tool/remove) refuses the Tool (`tool.in_use`). |
+| `advisory_findings` | The [advisory findings](/concepts/tasks#advisory-findings) on the Tool's node that name this package. `state` is `unknown` when no catalog can be compared with its version or release. `null` while the [`tasks`](/concepts/tasks) extension is off. |
 
 ## Flow
 

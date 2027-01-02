@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
+use orbit_extension::ObservedPackage;
 use orbit_proto::packages::{Installed, unpack};
 use orbit_proto::rpc::{ManagerScan, ScanState};
 use orbit_proto::state::ToolUpdateState;
@@ -340,6 +341,49 @@ fn keep_unchecked(before: &[Installed], now: &mut [Installed]) {
             one.provenance.clone_from(&old.provenance);
         }
     }
+}
+
+/// Each node whose managers told of their packages, by its identity, with a text that changes whenever that does.
+///
+/// # Errors
+/// The database could not be read.
+pub async fn revisions() -> Result<Vec<(String, String)>> {
+    let rows = sql(
+        "SELECT node, max(observed_at) || ' ' || count(*) FROM tools WHERE observation IS NOT NULL GROUP BY node",
+    )?;
+    let rows = rows.select().await?;
+    rows.iter()
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+        .collect()
+}
+
+/// What is observed of every package on the node with the identity `node`, or of the one whose record is `id`.
+///
+/// # Errors
+/// The database could not be read.
+pub async fn packages(node: Option<&str>, id: Option<i64>) -> Result<Vec<ObservedPackage>> {
+    let rows = sql(
+        "SELECT id, node, manager, package, observed_at, observation FROM tools
+         WHERE observation IS NOT NULL AND observed_at IS NOT NULL
+           AND (?1 IS NULL OR node = ?1) AND (?2 IS NULL OR id = ?2)
+         ORDER BY id",
+    )?
+    .bind(node)
+    .bind(id)
+    .select()
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(ObservedPackage {
+                tool_id: row.try_get(0)?,
+                node_id: row.try_get(1)?,
+                manager: row.try_get(2)?,
+                name: row.try_get(3)?,
+                observed_at: db::time(row, 4)?,
+                installed: db::json(row, 5)?,
+            })
+        })
+        .collect()
 }
 
 async fn stored(node: &str, manager: &str) -> Result<BTreeMap<String, Seen>> {

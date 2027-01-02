@@ -198,7 +198,13 @@ The Hub keeps the task history, and the node only has a copy of these facts. The
 
 ## Public advisories
 
-The Metrics node also matches locked packages with public vulnerability advisories, for [`project:dependencies:show`](/api/task/project-dependencies-show), [`instance:dependencies:show`](/api/task/instance-dependencies-show) and [maintenance](/concepts/tasks#dependency-scanning-and-maintenance-rounds). It downloads the whole [OSV export](https://google.github.io/osv.dev/data/#data-dumps) for Packagist, npm and crates.io, about 250 MB together, and keeps about 35 MB of it in the agent's state folder.
+The Metrics node also matches packages with public vulnerability advisories, for [`project:dependencies:show`](/api/task/project-dependencies-show), [`instance:dependencies:show`](/api/task/instance-dependencies-show), [`tool:show`](/api/tool/show), [maintenance](/concepts/tasks#dependency-scanning-and-maintenance-rounds) and the [findings](/concepts/tasks#advisory-findings) that Tasks keeps. It downloads whole catalogs, about 420 MB together, and keeps about 290 MB of them in the agent's state folder:
+
+| Catalog | Source | Checked |
+| --- | --- | --- |
+| Packagist, npm, crates.io and Debian | [OSV export](https://google.github.io/osv.dev/data/#data-dumps) | Every six hours |
+| Ubuntu | [Canonical's OSV export](https://github.com/canonical/ubuntu-security-notices) | Every six hours |
+| Known exploited vulnerabilities | [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | Every hour |
 
 What it downloads is the same for every fleet. The Hub sends it the packages to match over the fleet's own connection, and the node keeps and logs none of them.
 
@@ -208,7 +214,7 @@ What it downloads is the same for every fleet. The Hub sends it the packages to 
 | `stale` | The last good copy, after a failed, interrupted or overdue check. Advisories it names still count. A package it does not name is unknown, not clean. |
 | `missing` | There is no copy yet, so every package is unknown. |
 
-The node checks each feed every six hours, and an hour after a failure. That does not depend on when Orbit reads a Project or an Instance. It downloads only an archive that changed. A new copy replaces the old one only when every record in it can be read. The first download starts within a minute after Tasks and Metrics are both on. The node must reach `osv-vulnerabilities.storage.googleapis.com` over HTTPS. To use a mirror with the same layout, set `ORBIT_ADVISORY_FEEDS_URL` for its `orbit-agent`. A copy belongs to the address it came from, so after a change every feed is `missing` until the new address was read.
+A catalog is checked again an hour after a failure. None of that depends on when Orbit reads a Project or an Instance. The node downloads only an archive that changed. A new copy replaces the old one only when every record in it can be read. The first download starts within a minute after Tasks and Metrics are both on. The node must reach `osv-vulnerabilities.storage.googleapis.com`, `security-metadata.canonical.com` and `www.cisa.gov` over HTTPS. To use a mirror with the layout of OSV, set `ORBIT_ADVISORY_FEEDS_URL` for its `orbit-agent`. It serves the other two as `/Ubuntu/osv-all.tar.xz` and `/known_exploited_vulnerabilities.json`. Reading the Ubuntu archive takes about a minute and a half of one core and 550 MB of memory each time it changed. A copy belongs to the address it came from, so after a change every feed is `missing` until the new address was read.
 
 A public feed says nothing about a package of another registry, even one with the same name and version. So a package is matched only when its lockfile proves where it comes from, and is unknown otherwise:
 
@@ -220,7 +226,15 @@ A public feed says nothing about a package of another registry, even one with th
 | `Cargo.lock` | `source` is crates.io |
 | `pnpm-lock.yaml` | `tarball` is at `registry.npmjs.org`. pnpm writes it only with its setting `lockfileIncludeTarballUrl`, so without that every package is unknown |
 
-Each read names the source, revision and licences of the feeds it used. The databases are the GitHub Advisory Database (CC-BY 4.0), RustSec (CC0 1.0), OpenSSF Malicious Packages (Apache 2.0), the Drupal Advisory Database (MIT), the Erlang Ecosystem Foundation CNA (CC-BY 4.0) and the Global Security Database (CC0 1.0).
+A package of a node is matched only when it is proven what the advisories call it:
+
+| Package | Proof |
+| --- | --- |
+| apt | The archive of Debian or Ubuntu itself has the version or offers a newer one. The source package and its version are compared for the release of the node, so a fix that the distribution ported back counts |
+| Homebrew | The formula comes from `homebrew/core`, and Orbit knows which Packagist, npm or crates.io package it is built from: `bat`, `composer`, `eslint`, `fd`, `php-cs-fixer`, `pnpm`, `prettier`, `ripgrep`, `typescript` and `yarn` |
+| Anything else | None, so it is unknown. This covers casks, App Store apps and macOS, where only a documented fixed build would prove anything |
+
+Each read names the source, revision and licences of the feeds it used. The databases are the GitHub Advisory Database (CC-BY 4.0), RustSec (CC0 1.0), OpenSSF Malicious Packages (Apache 2.0), the Drupal Advisory Database (MIT), the Erlang Ecosystem Foundation CNA (CC-BY 4.0), the Global Security Database (CC0 1.0), the Debian Security Tracker (CC-BY 4.0), Ubuntu Security Notices (CC-BY-SA 4.0) and CISA KEV (CC0 1.0).
 
 <div className="flow-at" data-chart="metrics/advisories"></div>
 
