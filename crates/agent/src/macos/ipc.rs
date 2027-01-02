@@ -47,8 +47,9 @@ pub struct IpcState {
     pub state_dir: String,
     pub started_at: DateTime<Utc>,
     pub saved: Mutex<SavedConfig>,
-    pub nats_connected: Arc<AtomicBool>,
-    /// The agent's way to the Hub, once it has one.
+    /// Whether the agent's connection to its Hub stands, whichever way that goes.
+    pub connected: Arc<AtomicBool>,
+    /// The agent's way to the Hub, once it has one. It goes along when the agent moves to the message bus.
     pub hub: Arc<RwLock<Option<Uplink>>>,
     pub changed: Arc<Notify>,
     pub sync: Arc<MacSync>,
@@ -411,7 +412,7 @@ fn status_json(state: &IpcState) -> Value {
     let activity = state.activity.lock().map(|g| g.clone()).unwrap_or_default();
     json!({
         "enrolled": saved.node.is_some() && config::nats_key_path(&state.state_dir).exists(),
-        "online": state.nats_connected.load(Ordering::Relaxed),
+        "online": state.connected.load(Ordering::Relaxed),
         "node": saved.node.unwrap_or_else(host::local_hostname),
         "ip": ip,
         "version": env!("CARGO_PKG_VERSION"),
@@ -873,7 +874,7 @@ mod tests {
             state_dir,
             started_at: Utc::now(),
             saved: Mutex::new(SavedConfig::default()),
-            nats_connected: Arc::new(AtomicBool::new(false)),
+            connected: Arc::new(AtomicBool::new(false)),
             hub: Arc::new(RwLock::new(None)),
             changed: Arc::new(Notify::new()),
             sync,

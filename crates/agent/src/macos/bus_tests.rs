@@ -35,7 +35,8 @@ use super::remote_control_terminal::tests as terminal;
 use super::*;
 use crate::journal::Journal;
 use crate::orders::{
-    ACK_WAIT, ORDER_SLOTS, OrderConsumer, OrderDelivery, OrderHandler, ReceiptSink,
+    ACK_WAIT, JetStreamReceipts, ORDER_SLOTS, OrderConsumer, OrderDelivery, OrderHandler,
+    ReceiptSink,
 };
 use crate::test_bus::{Line, NODE, OTHER, SOON, eventually, logs, now, public};
 use crate::test_nats::Nats;
@@ -127,9 +128,19 @@ struct World {
     dir: tempfile::TempDir,
 }
 
-/// Runs `test` on a runtime of its own, whose every thread logs to the same place and has the stand-in for VMPal. The VMs of the
-/// tests beside it are another Mac's.
+/// Runs `test` with a [`World`], as [`on_a_host`].
 fn on_a_mac(test: impl AsyncFnOnce(&mut World)) {
+    on_a_host(async |dir, log| {
+        let mut world = World::new(dir, log).await;
+        test(&mut world).await;
+    });
+}
+
+/// Runs `test` on a runtime of its own, whose every thread logs to the same place and has the stand-in for VMPal. The VMs of the
+/// tests beside it are another Mac's. Gives the folder of the stand-in and the log, and returns the runtime.
+pub(super) fn on_a_host(
+    test: impl AsyncFnOnce(tempfile::TempDir, Arc<Mutex<Vec<u8>>>),
+) -> tokio::runtime::Runtime {
     let dir = tempfile::tempdir().unwrap();
     let vmpal = vmpal::StandIn::new(stand_in(dir.path()));
     let (log, _logging) = logs();
@@ -143,10 +154,8 @@ fn on_a_mac(test: impl AsyncFnOnce(&mut World)) {
         })
         .build()
         .unwrap();
-    runtime.block_on(async {
-        let mut world = World::new(dir, log).await;
-        test(&mut world).await;
-    });
+    runtime.block_on(test(dir, log));
+    runtime
 }
 
 /// A connection to a broker that is not there.
@@ -969,6 +978,7 @@ fn managed_settings_are_read_again_after_a_notice_and_after_a_missed_one() {
             connection,
             sync: Arc::clone(&sync),
             refresh,
+            on_bus: Mutex::new(true),
         };
         let connected = Arc::clone(&events.connected);
         let _connection = bus_connection(&mac.line.node, move |online| events.heard(online));
@@ -984,6 +994,152 @@ fn managed_settings_are_read_again_after_a_notice_and_after_a_missed_one() {
         assert!(connected.load(Ordering::SeqCst) && heard.borrow().1);
         let kept = sync::MacSync::new(&mac.ctx.state_dir).managed_inventory();
         assert_eq!(kept, inventory("4"));
+    });
+}
+
+/// The agent moves to the bus with a peer's Terminal open. The stream goes on, and the Mac stays online, whatever NATS says when it
+/// closes. Nobody new is admitted until the Hub's next order, and from then on the bus's connection alone is heard of.
+#[test]
+fn the_move_to_the_bus_keeps_open_terminals_and_admits_nobody_new_without_an_order() {
+    use async_nats::Event;
+    use orbit_agent::remote_control_terminal::converge;
+    use orbit_proto::remote_control::RemoteControlTerminalOrder as Order;
+
+    on_a_mac(async |mac| {
+        let fixture = terminal::Mac::new();
+        let agent = terminal::Agent::on(&fixture);
+        let (refresh, mut refreshes) = mpsc::unbounded_channel();
+        let (connection, connected) = watch::channel((1, true));
+        let events = Arc::new(BusEvents {
+            terminal: Arc::clone(&agent.terminal),
+            connected: Arc::new(AtomicBool::new(true)),
+            connection,
+            sync: Arc::clone(&mac.ctx.sync),
+            refresh,
+            on_bus: Mutex::new(false),
+        });
+        let over = Uplink::over_nats(no_broker().await, "orbit", NODE);
+        let line = orbit_agent::transport::Line::new(Way::nats(over, connected));
+        let [ann, bob] = [8, 9].map(|last| Ipv4Addr::new(10, 44, 0, last));
+        let order = Order::enabled("orbit", terminal::NODE, [ann, bob]);
+        converge(&agent.terminal, order.clone()).await;
+        let mut kept = agent.session(ann);
+        while agent.report_was_wanted() {}
+
+        line.go(events.bus(&mac.line.node, NODE));
+        let online = || events.connected.load(Ordering::SeqCst);
+        assert!(online() && events.on_bus());
+        assert_eq!(agent.terminal.report().digest, None);
+        agent.assert_refused(bob);
+        kept.assert_open();
+        let heard = tokio::time::timeout(SOON, refreshes.recv()).await;
+        heard.expect("the bus's connection is heard of").unwrap();
+        assert!(agent.report_was_wanted(), "the Hub must hear of it");
+        for late in [Event::Disconnected, Event::Closed, Event::Connected] {
+            events.on(&late);
+            assert!(online());
+            assert!(!agent.report_was_wanted(), "{late}");
+        }
+        assert!(refreshes.try_recv().is_err());
+        agent.assert_refused(bob);
+        kept.assert_open();
+
+        converge(&agent.terminal, order.clone()).await;
+        assert_eq!(agent.terminal.report().digest, Some(order.digest()));
+        agent.session(bob);
+        mac.line.cut().await;
+        eventually("the bus is lost", || !online()).await;
+        agent.assert_refused(bob);
+        kept.assert_open();
+        mac.line.mend().await;
+        eventually("the bus is back", online).await;
+        agent.assert_refused(bob);
+        kept.assert_open();
+        assert_eq!(fixture.starts(), 1, "Rex kept running");
+    });
+}
+
+/// The Mac's own claims, journal and `node.remove`, without the end of the agent: that would take down what the host of the tests has.
+struct Removal(MacOrderHandler, Arc<AtomicUsize>);
+
+impl OrderHandler for Removal {
+    type Claim = <MacOrderHandler as OrderHandler>::Claim;
+    type After = <MacOrderHandler as OrderHandler>::After;
+
+    fn claim(&self, id: &str) -> Result<Self::Claim, crate::orders::ClaimBusy> {
+        self.0.claim(id)
+    }
+
+    async fn execute<D: OrderDelivery>(
+        &self,
+        delivery: &D,
+        claim: &Self::Claim,
+        resuming: bool,
+        expires_at: DateTime<Utc>,
+        request: orbit_proto::ActionRequest,
+        ack_wait: Duration,
+    ) -> (ActionResult, Option<Self::After>) {
+        self.0
+            .execute(delivery, claim, resuming, expires_at, request, ack_wait)
+            .await
+    }
+
+    async fn on_settled(
+        &self,
+        order: &Order,
+        result: &ActionResult,
+        _: bool,
+        _: bool,
+        _: Option<Self::After>,
+    ) {
+        assert!(crate::orders::should_stop_self(&order.kind, result));
+        self.1.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A `node.remove` ends the agent once the Hub itself said that it has the receipt: not when nobody answers and not when it refuses.
+/// Then it ends once, without the order coming again.
+#[test]
+fn only_the_hubs_own_confirmation_of_a_removal_ends_the_agent() {
+    on_a_mac(async |mac| {
+        let ended = Arc::new(AtomicUsize::new(0));
+        drop(mac.orders.take());
+        let orders = BusOrders::new(
+            NODE,
+            mac.ctx.hub_key.clone(),
+            mac.journal.clone(),
+            Removal(mac.handler.clone(), Arc::clone(&ended)),
+            bus_orders::BusReceipts::new(mac.line.node.clone(), NODE),
+        );
+        mac.orders = Some(orders.serve(&mac.line.node).await.unwrap());
+        let order = mac.order("op.remove.0", action::NODE_REMOVE, &json!({}));
+        let signed = order.sign(&mac.line.fleet.hub_key).unwrap();
+        let unheard = mac.send(signed.clone()).await.unwrap_err();
+        assert_eq!(unheard.code(), Some(orbit_proto::ORDER_UNAVAILABLE));
+
+        let (confirms, offers) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let (says, counts) = (Arc::clone(&confirms), Arc::clone(&offers));
+        let answer = move |receipt: &[u8]| {
+            let receipt: Receipt = serde_json::from_slice(receipt).unwrap();
+            assert!(receipt.order == "op.remove.0" && receipt.result.ok);
+            counts.fetch_add(1, Ordering::SeqCst);
+            if says.load(Ordering::SeqCst) {
+                return Ok(b"null".to_vec());
+            }
+            Err(Refusal::new(ask::DENIED, "synthetic"))
+        };
+        mac.line.answer(ask::RECEIPT, answer).await;
+        let refused = || offers.load(Ordering::SeqCst) > 1;
+        eventually("the receipt is refused again and again", refused).await;
+        assert_eq!(ended.load(Ordering::SeqCst), 0);
+        confirms.store(true, Ordering::SeqCst);
+        eventually("the agent ends", || ended.load(Ordering::SeqCst) > 0).await;
+        assert!(mac.send(signed).await.unwrap().ok);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(ended.load(Ordering::SeqCst), 1, "once");
     });
 }
 
@@ -1384,7 +1540,7 @@ fn the_mac_relay_asks_for_its_instances_on_each_connection() {
 }
 
 /// The Hub's end of a real broker, with what it keeps there for the Mac.
-struct Broker {
+pub(super) struct Broker {
     hub: async_nats::Client,
     js: jetstream::Context,
     receipts: jetstream::stream::Stream,
@@ -1392,7 +1548,7 @@ struct Broker {
 }
 
 impl Broker {
-    async fn new(nats: &Nats) -> Self {
+    pub(super) async fn new(nats: &Nats) -> Self {
         use orbit_proto::subject;
 
         let hub = async_nats::connect(&nats.url).await.unwrap();
@@ -1421,6 +1577,11 @@ impl Broker {
             ..Default::default()
         };
         let states = js.create_key_value(states).await.unwrap();
+        let presence = jetstream::kv::Config {
+            bucket: orbit_proto::kv::presence_bucket("orbit"),
+            ..Default::default()
+        };
+        js.create_key_value(presence).await.unwrap();
         Self {
             hub,
             js,
@@ -1430,27 +1591,55 @@ impl Broker {
     }
 
     /// The result of the sealed order `id`.
-    async fn order(&self, id: &str, sealed: Vec<u8>) -> ActionResult {
-        use orbit_proto::subject;
+    pub(super) async fn order(&self, id: &str, sealed: Vec<u8>) -> ActionResult {
+        self.queue(sealed).await;
+        self.receipt(id).await
+    }
 
-        let sent = self
-            .js
-            .publish(subject::orders("orbit", NODE), sealed.into());
+    /// Leaves a sealed order for the Mac.
+    pub(super) async fn queue(&self, sealed: Vec<u8>) {
+        let subject = orbit_proto::subject::orders("orbit", NODE);
+        let sent = self.js.publish(subject, sealed.into());
         sent.await.unwrap().await.unwrap();
-        let receipts = subject::receipts("orbit", NODE);
+    }
+
+    /// Every receipt that the Mac stored.
+    async fn stored(&self) -> Vec<Receipt> {
+        let last = self.receipts.get_info().await.unwrap().state.last_sequence;
+        let mut stored = Vec::new();
+        for at in 1..=last {
+            let message = self.receipts.get_raw_message(at).await.unwrap();
+            stored.push(serde_json::from_slice(&message.payload).unwrap());
+        }
+        stored
+    }
+
+    /// The orders of every receipt, sorted.
+    pub(super) async fn receipts(&self) -> Vec<String> {
+        let stored = self.stored().await;
+        let mut orders: Vec<_> = stored.into_iter().map(|receipt| receipt.order).collect();
+        orders.sort();
+        orders
+    }
+
+    /// The result in the receipt of the order `id`, once it is stored.
+    pub(super) async fn receipt(&self, id: &str) -> ActionResult {
         let answered = async {
             loop {
-                let last = self.receipts.get_last_raw_message_by_subject(&receipts);
-                if let Ok(last) = last.await {
-                    let receipt: Receipt = serde_json::from_slice(&last.payload).unwrap();
-                    if receipt.order == id {
-                        return receipt.result;
-                    }
+                let stored = self.stored().await;
+                if let Some(receipt) = stored.into_iter().find(|receipt| receipt.order == id) {
+                    return receipt.result;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
         tokio::time::timeout(SOON, answered).await.unwrap()
+    }
+
+    /// The Mac's last state.
+    pub(super) async fn state(&self) -> NodeState {
+        let held = self.states.get(NODE).await.unwrap().unwrap();
+        serde_json::from_slice(&held).unwrap()
     }
 
     /// Answers every request on `subject` with `answer`.
@@ -1485,7 +1674,15 @@ fn live_nats_a_mac_does_and_says_the_same_over_both() {
         };
         let (own, seal, journal) = (client.clone(), Arc::clone(&mac.seal), mac.journal.clone());
         let _orders = AbortOnDrop(tokio::spawn(async move {
-            let ended = super::nats::run_orders(&own, "orbit", seal, journal, handler).await;
+            let js = jetstream::new(own);
+            let orders = Arc::new(OrderConsumer {
+                node: NODE.into(),
+                journal,
+                seal,
+                receipts: JetStreamReceipts::new(js.clone(), "orbit".into(), NODE.into()),
+                handler,
+            });
+            let ended = orders.run(&js, "orbit", ACK_WAIT).await;
             panic!("the orders ended: {ended:?}");
         }));
         let (seal, calls) = (Arc::clone(&mac.seal), Arc::clone(&mac.calls));

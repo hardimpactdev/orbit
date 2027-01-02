@@ -12,8 +12,8 @@ sequenceDiagram
   participant B as orbit-bus<br/>message bus
   Note over N: Make a new TLS key and sign the request<br/>with the node's own key
   %%> When:
-  %%> - a Linux agent asks at its start and for as long as it runs, once it is its node's identity, pinned the Hub's key and keeps the Hub's HTTP origin (`ORBIT_HUB_URL`). Without one of them it asks nobody and works over NATS. An origin that `node:converge` brings counts at once, and a new one replaces the last
-  %%> - a Mac's agent does not ask yet: NATS serves it
+  %%> - an agent on Linux or macOS asks at its start and for as long as it runs, once it is its node's identity, pinned the Hub's key and keeps the Hub's HTTP origin (`ORBIT_HUB_URL` in `agent.env`, or `hub_url` in a Mac's `config.json`). Without one of them it asks nobody and works over NATS. An origin that `node:converge` brings counts at once, and a new one replaces the last
+  %%> - a Mac that was given no NATS server works over the message bus alone. It guesses no server, and keeps its WireGuard tunnel up while it tries
   N->>G: node:bus-certificate<br/>POST /api/v1/nodes/bus-certificate
   %%> Request:
   %%> - HTTP only, over WireGuard; not an MCP tool
@@ -53,10 +53,12 @@ sequenceDiagram
     B-->>G: The node is there
     Note over N: Serve orders, calls and logs on the bus<br/>then move everything else there
     %%> What happens:
-    %%> - an agent that starts asks and connects only after its saved firewall is back. When that fails it does neither
+    %%> - a Linux agent that starts asks and connects only after its saved firewall is back. When that fails it does neither
     %%> - it waits up to 8 s for the bus with the Hub on it, and turns to NATS then. On NATS it keeps trying, and moves while it runs: nothing waits for a restart
     %%> - when NATS is away too and only the Hub is missing on the bus, the agent waits for the Hub on the bus
-    %%> - its reports, settings, Conn relay, schedule runs, bulk requests and firewall confirmations go over the bus from then on. The Terminal closes and takes a new order, as with every new connection
+    %%> - its reports, settings, Conn relay, schedule runs, bulk requests and firewall confirmations go over the bus from then on. The Terminal admits nobody new until its next order, as with every new connection, and its open streams stay
+    %%> - a Mac's agent also holds its WireGuard tunnel. The move, and a bus that goes elsewhere, leave the process and the tunnel as they are
+    %%> - a Mac whose tunnel is WireGuard's own app opens private routes only while the tunnel leads to the Hub: to the NATS server before the move, and to the Hub's HTTP origin and every address in `endpoints` after it
     %%> - an agent that is on the bus stays there while it runs, and its connection comes back by itself. NATS being away does not end it
     Note over N: Finish what waits in JetStream<br/>then close the NATS connection
     %%> What happens:

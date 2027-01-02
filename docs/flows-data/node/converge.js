@@ -181,7 +181,7 @@
       "        %%> What it does:",
       "        %%> - a Linux agent saves it as `ORBIT_HUB_URL` in its environment file before anything else on the node changes, keeps every other line, and reports it as `agent.hub_url` only after that. Another origin than the one it keeps replaces that one",
       "        %%> - the macOS agent does the same with `hub_url` in its `config.json`, which alone decides what it keeps and reports: it never reads `ORBIT_HUB_URL` from its environment, and a malformed stored origin counts as none until an order replaces it. An order that brings nothing else leaves Screen as it is",
-      "        %%> - the running Linux agent goes to the message bus with it, without a restart; this order still ends over the connection that brought it. A Mac stays on NATS",
+      "        %%> - the running agent goes to the message bus with it, without a restart; this order still ends over the connection that brought it",
       "        %%> Refuses when:",
       "        %%> - it is no `http` or `https` origin (`hub_url.invalid`, which never repeats the value), or the file cannot be written (`hub_url.save_failed`); the node keeps and reports what it had, and a Hub key that the same order pinned stays pinned",
       "      end",

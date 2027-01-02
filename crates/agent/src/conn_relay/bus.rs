@@ -1,4 +1,4 @@
-//! The Conn relay over the message bus, where the Linux agent is. NATS still serves a Mac's.
+//! The Conn relay over the message bus, for an agent that is there, on Linux and macOS.
 //!
 //! Everything in [`Chats`] is told on each connection of the node and to each run of the Hub. The Hub knows by itself what it
 //! had before ([`orbit_proto::ask::CHAT`]), so nothing here remembers where the Hub was. One observation of an Instance is on

@@ -1502,8 +1502,7 @@ AGENT_BUS_PROOF_SUITES = {
         "a_missing_malformed_or_changed_pin_connects_to_nothing",
         "no_secret_of_the_node_reaches_a_log_an_error_or_the_hub",
         "a_dialed_connection_is_a_new_one_beside_the_agents_own",
-        "a_kept_certificate_opens_a_connection_for_a_question_alone",
-        "the_mac_agent_opens_no_bus_connection"),
+        "a_kept_certificate_opens_a_connection_for_a_question_alone"),
     "bus_orders": bus_suite(
         "bus_orders", "a_running_order_is_joined_on_the_bus_that_the_connection_moved_to",
         "a_running_order_is_joined_and_outlives_its_call_and_its_connection",
