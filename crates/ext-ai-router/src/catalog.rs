@@ -1,4 +1,4 @@
-//! Public model metadata. Only this projection may be published on the catalog key.
+//! Public model metadata. Only this projection may reach Conn.
 
 use std::collections::BTreeMap;
 
@@ -527,6 +527,20 @@ impl Catalog {
             models,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Gives a catalog that differs from the stored one, whose revision is `stored`, a higher revision than every one
+    /// before it. `floor` is the highest so far. Revision 0 is no revision Conn takes.
+    pub(crate) fn number(&mut self, stored: Option<u64>, floor: u64) -> HostResult<()> {
+        if self.revision == 0 || stored != Some(self.revision) {
+            let next = floor.checked_add(1).ok_or_else(snapshot::unavailable)?;
+            self.revision = self.revision.max(next);
+        }
+        Ok(())
     }
 
     fn advance(&mut self) -> HostResult<()> {

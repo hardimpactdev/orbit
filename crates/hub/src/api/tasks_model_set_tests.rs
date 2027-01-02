@@ -1855,13 +1855,6 @@ async fn task_family_live_nats_models_follow_the_catalog_and_a_frozen_request_do
     let (_live, app) = live(&conn).await;
     app.scope(async || {
         let (s, project) = live_hub(&app).await;
-        let catalog = async_nats::jetstream::new(s.nats.clone())
-            .create_key_value(async_nats::jetstream::kv::Config {
-                bucket: "orbit_ai_router_snapshot".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
         db::sql(
             "INSERT INTO ai_router_setups (id, router_url, management_key, created_at, updated_at)
              VALUES (1, 'http://127.0.0.1:9', 'fixture', '', '')",
@@ -1876,7 +1869,15 @@ async fn task_family_live_nats_models_follow_the_catalog_and_a_frozen_request_do
                 "models":[{"provider":"codex","id":release},{"provider":"claude","id":"claude-opus-5-5"}],
                 "offered":{"codex":[release],"claude":["claude-opus-5-5"]}
             });
-            catalog.put("snapshot", serde_json::to_vec(&snapshot).unwrap().into()).await.unwrap();
+            db::sql(
+                "INSERT INTO ai_router_snapshots (id, payload, taken_over_at) VALUES (1, ?1, '')
+                 ON CONFLICT (id) DO UPDATE SET payload = excluded.payload, version = version + 1",
+            )
+            .unwrap()
+            .bind(snapshot.to_string())
+            .statement()
+            .await
+            .unwrap();
         };
         publish("gpt-6.3-astra").await;
         project_models(&s, json!({"implementer": chosen("codex", "astra", "high")})).await;

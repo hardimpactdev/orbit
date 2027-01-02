@@ -95,8 +95,8 @@ Locked in with Nick on 2026-12-08 after the dedicated slice-readiness audit:
 ### 13. No Permanent Live-Adoption Subsystem (Slice 6 & Ext 7)
 - **Discard `wip/prod-data`'s 7,537 LOC and `/nodes/{node}/data*` endpoints.** Do not build permanent adoption APIs or `adopted` forks in core databases/processes/schedules. During the one-time cutover of `services-postgres`, `services-valkey`, PowerSync, and Plausible, simply register the resources in Omega and apply a one-time adjustment so Omega manages them normally.
 
-### 14. AI Router In-Process Collector + NATS KV (Ext 2)
-- Run the AI Router collector **in-process inside `crates/ext-ai-router`** on Hub, store the quota/model snapshot in **NATS KV** (`orbit_ai_router_snapshot`) / SQLite, and serve all external clients over HTTP (`ai-router:*` / `collector.ai-router.orbit`). Eliminates the separate `orbit-ai-router-collector` binary/Process/Route/firewall rule, temporary Valkey server, Slice 6 Valkey cutover, and `setup.rs` polling loop.
+### 14. AI Router In-Process Collector + SQLite Snapshot (Ext 2)
+- Run the AI Router collector **in-process inside `crates/ext-ai-router`** on Hub, store the quota/model snapshot with its pins and released versions in **SQLite** (`ai_router_snapshots`), push the public catalog to Conn Servers over a `tokio::sync::watch`, and serve all external clients over HTTP (`ai-router:*` / `collector.ai-router.orbit`). Eliminates the separate `orbit-ai-router-collector` binary/Process/Route/firewall rule, temporary Valkey server, Slice 6 Valkey cutover, and `setup.rs` polling loop.
 
 ### 15. Vault Sync — Event-Driven + Pinned `bw` CLI Exception (Ext 5)
 - Replace the periodic Vault polling timer with **event-driven DB lifecycle hooks** (`database_user` create/rotate/destroy) + manual `vault:sync` for drift repair.

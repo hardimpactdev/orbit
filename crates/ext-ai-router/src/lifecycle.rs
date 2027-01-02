@@ -1,9 +1,3 @@
-use std::error::Error as _;
-
-use async_nats::jetstream::{
-    self, ErrorCode,
-    context::{DeleteStreamError, DeleteStreamErrorKind, KeyValueError},
-};
 use axum::{Json, body::Bytes};
 use laravel::{container::Inject, crypt::Encrypted, model::FillValue};
 use orbit_extension::{Host, HostResult, Refusal, Secret};
@@ -17,7 +11,7 @@ use crate::{
     node_access::{self, NodeAccess},
     router_keys,
     runtime::{Collector, load_config},
-    snapshot::BUCKET,
+    store, takeover,
 };
 
 pub(crate) const LOCK_KEY: &str = "setup";
@@ -102,15 +96,6 @@ pub(super) async fn setup(
         None => None,
     };
 
-    // With the same config, JetStream create also succeeds for an existing bucket and keeps its entries.
-    jetstream::new(host.nats()?)
-        .create_key_value(jetstream::kv::Config {
-            bucket: BUCKET.to_owned(),
-            ..Default::default()
-        })
-        .await
-        .map_err(|_| snapshot_unavailable())?;
-
     let save = async {
         host.database()?.query(
             "INSERT INTO ai_router_setups (id, router_url, management_key, client_key, created_at, updated_at)
@@ -159,6 +144,8 @@ pub(super) async fn destroy(
             format!("The {dependent} extension needs ai-router. Disable it first."),
         ));
     }
+    // Before anything stops. What NATS still holds would come back after this.
+    takeover::ensure(&*host).await?;
     // A record this Hub cannot read goes too, with every node key it holds.
     let previous = load_config(&*host).await.unwrap_or_else(|_| {
         tracing::warn!(
@@ -166,19 +153,17 @@ pub(super) async fn destroy(
         );
         None
     });
+    let forget = async {
+        host.database()?
+            .query("DELETE FROM ai_router_setups WHERE id = 1")
+            .statement()
+            .await
+            .map_err(database_error)?;
+        // In the same transaction, so a setup never loses its pins and a destroyed one never leaves them.
+        store::clear(&*host).await
+    };
     let result = collector
-        .while_stopped(async {
-            delete_snapshot(&*host).await?;
-            let forget = async {
-                host.database()?
-                    .query("DELETE FROM ai_router_setups WHERE id = 1")
-                    .statement()
-                    .await
-                    .map_err(database_error)?;
-                Ok(())
-            };
-            router_keys::leave(&*host, previous.as_ref(), forget).await
-        })
+        .destroy(router_keys::leave(&*host, previous.as_ref(), forget))
         .await;
     if result.is_err() {
         // A failed destroy can leave the setup configured. Resume it if the switch is still on.
@@ -188,15 +173,6 @@ pub(super) async fn destroy(
     responder.reconcile(host.clone()).await?;
     node_access::reconcile(&access, &host).await?;
     Ok(Data::json(Status::unconfigured(&*host)))
-}
-
-async fn delete_snapshot(host: &dyn Host) -> HostResult<()> {
-    // Clean up even without a row, in case a prior setup stopped after JetStream created the bucket.
-    match jetstream::new(host.nats()?).delete_key_value(BUCKET).await {
-        Ok(result) if result.success => Ok(()),
-        Err(error) if bucket_missing(&error) => Ok(()),
-        _ => Err(snapshot_unavailable()),
-    }
 }
 
 pub(crate) async fn encrypt(plain: String) -> HostResult<Encrypted<String>> {
@@ -210,23 +186,6 @@ pub(crate) fn database_error(_: laravel::Error) -> Refusal {
         500,
         "internal",
         "The AI Router setup could not be stored or removed.",
-    )
-}
-
-fn bucket_missing(error: &KeyValueError) -> bool {
-    error
-        .source()
-        .and_then(|source| source.downcast_ref::<DeleteStreamError>())
-        .is_some_and(|source| {
-            matches!(source.kind(), DeleteStreamErrorKind::JetStream(err) if err.error_code() == ErrorCode::STREAM_NOT_FOUND)
-        })
-}
-
-fn snapshot_unavailable() -> Refusal {
-    Refusal::new(
-        503,
-        "ai_router.snapshot_unavailable",
-        "The AI Router snapshot bucket could not be changed.",
     )
 }
 

@@ -2127,13 +2127,15 @@ const RETRY_BACKOFF: &[Duration] = &[
 /// fails `/health` and rolls back instead of booting with every node offline).
 const STARTUP_SEED_TIMEOUT: Duration = Duration::from_secs(20);
 
-pub(crate) fn retry_delay(attempt: usize) -> Duration {
+/// How long to wait before the next try after `attempt` failed ones.
+#[must_use]
+pub fn retry_delay(attempt: usize) -> Duration {
     RETRY_BACKOFF[attempt.min(RETRY_BACKOFF.len() - 1)]
 }
 
-/// Waits for `delay` before the next seed retry, waking early if Hub's NATS connection reconnects.
+/// Waits for `delay` before the next try, waking early if Hub's NATS connection reconnects.
 /// Returns `false` if the connection watch sender was dropped.
-pub(crate) async fn wait_retry(
+pub async fn wait_retry(
     delay: Duration,
     nats_connection: &mut watch::Receiver<(u64, bool)>,
 ) -> bool {

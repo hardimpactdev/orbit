@@ -2202,13 +2202,11 @@ async fn live_nats_the_hubs_key_without_node_keys_survives_a_failed_client_key_c
         .await;
 }
 
-/// A setup that is not saved grants nothing at the router: not when the snapshot bucket fails before it, and not when the
-/// Hub cannot save it, or stops, after the router took the key.
+/// A setup that is not saved grants nothing at the router, also when the Hub cannot save it, or stops, after the router took
+/// the key.
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_a_client_key_whose_setup_failed_ends_at_the_router() {
-    use async_nats::jetstream::{self, kv};
-    const BUCKET: &str = "orbit_ai_router_snapshot";
     const NEXT: &str = "operator-next-key";
     let node = Following::start().await;
     let (router, url) = Cliproxy::start(Some(&["unrelated", OPERATOR])).await;
@@ -2229,24 +2227,6 @@ async fn live_nats_a_client_key_whose_setup_failed_ends_at_the_router() {
                 assert!(!router.serves(NEXT), "{why}");
                 assert!(hub_key_works(&router).await, "{why}");
             };
-
-            // A bucket of another shape cannot be confirmed.
-            let js = jetstream::new(node.live.hub.clone());
-            js.delete_key_value(BUCKET).await.unwrap();
-            js.create_key_value(kv::Config {
-                bucket: BUCKET.into(),
-                history: 5,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-            let writes = *router.version.lock().unwrap();
-            let (status, body) = post_setup_with(app, &url, NEXT).await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-            assert_eq!(body["error"]["code"], "ai_router.snapshot_unavailable");
-            assert_eq!(*router.version.lock().unwrap(), writes, "nothing was written");
-            unchanged("the bucket failed").await;
-            js.delete_key_value(BUCKET).await.unwrap();
 
             // The router takes the key, and then the Hub cannot save the setup.
             sql("CREATE TRIGGER stopped BEFORE UPDATE ON ai_router_setups
