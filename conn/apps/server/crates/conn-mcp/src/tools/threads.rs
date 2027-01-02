@@ -1658,7 +1658,10 @@ pub(super) async fn interrupt(cx: &Cx<'_>, args: &Args) -> ToolResult {
                         "run_not_found",
                         format!("Run {run_id} is not in thread {id}."),
                     )
-                })?
+                })
+                // A stop of a run that a restart cut is about the one that goes on with it, as a
+                // wait is.
+                .map(|run| latest_restart_continuation(&projection, run))?
                 .clone(),
         ),
         None => view::active_run(&projection).cloned(),

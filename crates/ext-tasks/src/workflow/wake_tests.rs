@@ -4042,6 +4042,7 @@ fn run_answer(run: &str, status: &str, reason: Option<TurnFailureReason>) -> Thr
             error_class: reason.map(|_| "provider_error".into()),
             error_code: reason.map(|_| "api_error_529".into()),
             error_reason: reason,
+            work: None,
         }),
         ..ThreadActivity::default()
     }

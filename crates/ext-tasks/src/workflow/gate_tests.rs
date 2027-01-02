@@ -2905,42 +2905,63 @@ async fn an_outage_over_check_and_publication_keeps_both_wakes(_app: Application
     );
 }
 
-/// What the fake Conn says of the agent's thread: its runs up to `latest`, with `active` still at work.
-fn runs_until(fake: &Fake, thread: &str, latest: u32, active: Option<u32>) {
+/// One run of the agent's thread as the fake Conn tells it: its number, how it stands, the run its work began as, and the
+/// last thing it said.
+type ThreadRun = (u32, &'static str, u32, String);
+
+/// How the work of the agent's thread stands.
+#[derive(Clone, Copy, PartialEq)]
+enum Work {
+    Settled,
+    Open,
+    /// It goes on, on a Conn Server from before it told which run has the work of another.
+    Untold,
+}
+
+/// What the fake Conn says of the agent's thread while it has `runs`, oldest first.
+fn thread_runs(fake: &Fake, thread: &str, runs: &[ThreadRun], stands: Work) {
     let name = format!("run:{thread}:");
+    let (known, all) = (runs.to_vec(), runs.to_vec());
     *fake.run_states.lock().unwrap() = Some(Arc::new(move |run| {
-        let running = active.map(|n| format!("{name}{n}"));
-        let state = |is_running: bool| if is_running { "running" } else { "completed" }.to_owned();
+        let id = |n: u32| format!("{name}{n}");
+        let active = known.iter().find(|(_, status, ..)| *status == "running");
+        let asked = known.iter().find(|(n, ..)| id(*n) == run).unwrap();
+        let mut state = json!({"runId": run, "status": asked.1});
+        if stands != Work::Untold {
+            let last = known
+                .iter()
+                .rfind(|(_, _, work, _)| *work == asked.2)
+                .unwrap();
+            state["work"] =
+                json!({"firstRunId": id(asked.2), "lastRunId": id(last.0), "status": last.1});
+        }
         ThreadActivity {
-            status: Some(state(running.is_some())),
-            latest_run_id: Some(format!("{name}{latest}")),
-            run: Some(orbit_proto::conn::RunState {
-                run_id: run.to_owned(),
-                status: state(running.as_deref() == Some(run)),
-                completed_at: None,
-                error_class: None,
-                error_code: None,
-                error_reason: None,
-            }),
-            active_run_id: running,
+            status: active.or(known.last()).map(|run| run.1.to_owned()),
+            active_run_id: active.map(|run| id(run.0)),
+            latest_run_id: known.last().map(|run| id(run.0)),
+            work_settled: Some(stands == Work::Settled),
+            run: Some(serde_json::from_value(state).unwrap()),
             ..ThreadActivity::default()
         }
     }));
     let thread = thread.to_owned();
     *fake.history.lock().unwrap() = Some(Arc::new(move |call| {
-        let said = |n: u32| match active {
-            Some(active) if active == n => format!("Still at step {n}."),
-            _ => format!("Run {n} is done."),
-        };
         let items = if call.thread_id == thread {
-            (1..=latest)
-                .map(|n| {
-                    serde_json::from_value(json!({
-                        "itemId": format!("i{n}"), "runId": format!("run:{thread}:{n}"), "type": "assistant_message",
-                        "role": "assistant", "text": said(n), "attachmentCount": 0, "streaming": false,
-                    }))
-                    .unwrap()
+            all.iter()
+                .flat_map(|(n, _, _, said)| {
+                    let run = format!("run:{thread}:{n}");
+                    let asked = json!({
+                        "itemId": format!("m{n}"), "runId": run, "type": "user_message",
+                        "role": "user", "text": "Go on.", "attachmentCount": 0,
+                    });
+                    let told = json!({
+                        "itemId": format!("i{n}"), "runId": run, "type": "assistant_message",
+                        "role": "assistant", "text": said, "attachmentCount": 0, "streaming": false,
+                    });
+                    [Some(asked), (!said.is_empty()).then_some(told)]
                 })
+                .flatten()
+                .map(|item| serde_json::from_value(item).unwrap())
                 .collect()
         } else {
             vec![]
@@ -2963,19 +2984,31 @@ fn runs_until(fake: &Fake, thread: &str, latest: u32, active: Option<u32>) {
     }));
 }
 
-/// The owner sends the implementer a message of its own while the task waits at a gate, and the gate parks. A run that is
-/// still at work froze with the instance: what it said so far is no result. Once Conn confirms its end, the next park
-/// brings its real last reply, once, and a run that had ended is never lost.
-#[laravel::test(app = app)]
-async fn a_park_brings_the_result_of_an_owners_run_only_after_its_confirmed_end(_app: Application) {
+/// The agent's thread has runs up to `latest`, each sent by somebody, with `active` still at work.
+fn runs_until(fake: &Fake, thread: &str, latest: u32, active: Option<u32>) {
+    let runs: Vec<ThreadRun> = (1..=latest)
+        .map(|n| match active {
+            Some(active) if active == n => (n, "running", n, format!("Still at step {n}.")),
+            _ => (n, "completed", n, format!("Run {n} is done.")),
+        })
+        .collect();
+    let stands = if active.is_none() {
+        Work::Settled
+    } else {
+        Work::Open
+    };
+    thread_runs(fake, thread, &runs, stands);
+}
+
+/// An owned manual task whose implementer handed in its work as the first run of its thread, which the check passed: it
+/// waits at the gate `implement_finished`. Answers that turn.
+async fn at_a_gate(fake: &Arc<Fake>) -> (i64, orbit_proto::conn::DeliveredAgent) {
     let task = manual().await;
     owned_by_a_thread(task).await;
-    let fake = fake("awake").await;
     fake.conn_runs
         .store(true, std::sync::atomic::Ordering::SeqCst);
     instance_row().await;
-    let host = fake.host();
-    dispatch_with_host(&host, task).await.unwrap();
+    dispatch_with_host(&fake.host(), task).await.unwrap();
     crate::deliveries::settled().await;
     let turn = fake
         .deliveries
@@ -2996,16 +3029,137 @@ async fn a_park_brings_the_result_of_an_owners_run_only_after_its_confirmed_end(
     );
     tasks::transaction(changed(task)).await.unwrap();
     assert_eq!(gate_of(task).await, "implement_finished");
-    let park = async || {
-        owner_events(&fake).await;
-        park::asked(&host, task).await.unwrap();
-        crate::deliveries::settled().await;
-        results(&std::mem::take(&mut *fake.deliveries.lock().unwrap()))
+    (task, turn)
+}
+
+/// Parks `task` at its gate. Answers the results this told its owner.
+async fn park_at_gate(fake: &Arc<Fake>, task: i64) -> Vec<(String, String, String)> {
+    owner_events(fake).await;
+    park::asked(&fake.host(), task).await.unwrap();
+    crate::deliveries::settled().await;
+    results(&std::mem::take(&mut *fake.deliveries.lock().unwrap()))
+}
+
+async fn wake_at_gate(fake: &Arc<Fake>, task: i64) {
+    fake.host().instance_wake(INSTANCE, vec![]).await.unwrap();
+    gate::touch(task).await.unwrap();
+}
+
+/// The owner's message works in the second run of the agent's thread when the instance's Conn Server restarts: that run
+/// ends `cancelled` and a later one goes on with its work. The gate parks meanwhile. What the cut run said is no result,
+/// and neither is that it was cut. Once the work ended, the next park brings its last words, once, for the message's run.
+#[laravel::test(app = app)]
+async fn a_park_brings_no_result_of_a_run_that_goes_on_after_a_restart(_app: Application) {
+    let fake = fake("awake").await;
+    let (task, turn) = at_a_gate(&fake).await;
+    let said = |text: &str| text.to_owned();
+    let result = |n: u32, status: &str, text: &str| {
+        (
+            format!("run:{}:{n}", turn.thread_id),
+            status.to_owned(),
+            said(text),
+        )
     };
-    let wake = async || {
-        host.instance_wake(INSTANCE, vec![]).await.unwrap();
-        gate::touch(task).await.unwrap();
-    };
+    let first = (1, "completed", 1, said("Run 1 is done."));
+    let cut = (2, "cancelled", 2, said("I looked at the menu."));
+    // A message of the owner was queued behind it, and the restart holds the queue.
+    let held = (3, "queued", 3, said(""));
+    let goes_on = (4, "running", 2, said("Still at the menu."));
+    let runs = [first.clone(), cut.clone(), held.clone(), goes_on];
+    thread_runs(&fake, &turn.thread_id, &runs, Work::Open);
+    assert_eq!(
+        park_at_gate(&fake, task).await,
+        [result(1, "completed", "Run 1 is done.")]
+    );
+    wake_at_gate(&fake, task).await;
+    // A Conn Server that does not say whether another run goes on with a cut one: nothing is known of it.
+    thread_runs(&fake, &turn.thread_id, &runs, Work::Untold);
+    assert_eq!(park_at_gate(&fake, task).await, []);
+    wake_at_gate(&fake, task).await;
+    // It ended, and the message that waited works now: the later run was over before the earlier one.
+    let over = (4, "completed", 2, said("The menu works now."));
+    let held = (3, "running", 3, said("Now the other thing."));
+    let runs = [first.clone(), cut.clone(), held, over.clone()];
+    thread_runs(&fake, &turn.thread_id, &runs, Work::Open);
+    assert_eq!(
+        park_at_gate(&fake, task).await,
+        [result(2, "completed", "The menu works now.")]
+    );
+    wake_at_gate(&fake, task).await;
+    let held = (3, "completed", 3, said("The other thing works."));
+    thread_runs(
+        &fake,
+        &turn.thread_id,
+        &[first, cut, held, over],
+        Work::Settled,
+    );
+    assert_eq!(
+        park_at_gate(&fake, task).await,
+        [result(3, "completed", "The other thing works.")]
+    );
+    wake_at_gate(&fake, task).await;
+    assert_eq!(park_at_gate(&fake, task).await, [], "each once");
+}
+
+/// The owner's message ended its run and left work in the background, whose end starts a run of its own. The first run's
+/// words are no last word while that work goes on. A run that was stopped for good is told as stopped, and one that failed
+/// without a word as failed.
+#[laravel::test(app = app)]
+async fn a_park_brings_the_last_word_of_an_owners_run_once_its_work_settled(_app: Application) {
+    let fake = fake("awake").await;
+    let (task, turn) = at_a_gate(&fake).await;
+    let run = |n: u32| format!("run:{}:{n}", turn.thread_id);
+    let first = (1, "completed", 1, "Run 1 is done.".to_owned());
+    let waits = (2, "completed", 2, "I wait for the build.".to_owned());
+    thread_runs(
+        &fake,
+        &turn.thread_id,
+        &[first.clone(), waits.clone()],
+        Work::Open,
+    );
+    let told = park_at_gate(&fake, task).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].0, run(1));
+    wake_at_gate(&fake, task).await;
+    let built = (3, "completed", 2, "The build is green.".to_owned());
+    let stopped = (4, "interrupted", 4, "I began.".to_owned());
+    let silent = (5, "failed", 5, String::new());
+    let runs = [first, waits, built, stopped, silent];
+    thread_runs(&fake, &turn.thread_id, &runs, Work::Settled);
+    let told = park_at_gate(&fake, task).await;
+    assert_eq!(told.len(), 3, "{told:?}");
+    let failed = "The agent's run failed.".to_owned();
+    assert_eq!(told[2], (run(5), "failed".to_owned(), failed));
+    let green = "The build is green.".to_owned();
+    assert_eq!(told[0], (run(2), "completed".to_owned(), green));
+    assert_eq!((&told[1].0, told[1].1.as_str()), (&run(4), "interrupted"));
+    assert!(told[1].2.contains("I began."), "{told:?}");
+}
+
+/// A restart cut the turn the Hub started, and the run that went on with it gave the last reply. That reply is the turn's.
+#[laravel::test(app = app)]
+async fn a_turn_that_a_restart_cut_is_told_with_the_reply_of_the_run_that_went_on(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let (task, turn) = at_a_gate(&fake).await;
+    let cut = (1, "cancelled", 1, "I looked at the menu.".to_owned());
+    let over = (2, "completed", 1, "The menu works now.".to_owned());
+    thread_runs(&fake, &turn.thread_id, &[cut, over], Work::Settled);
+    let told = park_at_gate(&fake, task).await;
+    let reply = "The menu works now.".to_owned();
+    assert_eq!(told, [(turn.run_id.clone(), "completed".to_owned(), reply)]);
+}
+
+/// The owner sends the implementer a message of its own while the task waits at a gate, and the gate parks. A run that is
+/// still at work froze with the instance: what it said so far is no result. Once Conn confirms its end, the next park
+/// brings its real last reply, once, and a run that had ended is never lost.
+#[laravel::test(app = app)]
+async fn a_park_brings_the_result_of_an_owners_run_only_after_its_confirmed_end(_app: Application) {
+    let fake = fake("awake").await;
+    let (task, turn) = at_a_gate(&fake).await;
+    let park = async || park_at_gate(&fake, task).await;
+    let wake = async || wake_at_gate(&fake, task).await;
     let result = |n: u32| {
         (
             format!("run:{}:{n}", turn.thread_id),

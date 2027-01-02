@@ -317,6 +317,23 @@ pub struct RunState {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_reason: Option<TurnFailureReason>,
+    /// Where the run's work stands. `None` from a Conn Server or agent that does not say: then a run that was cut off may
+    /// still go on in another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<RunWork>,
+}
+
+/// Where the work of a run stands. A Conn Server restart cuts a run and goes on with it in a later one, and the notice of
+/// background work that ended starts one too. Nobody sent those a message, so they are the first run's work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunWork {
+    /// The run that somebody's message started.
+    pub first_run_id: String,
+    /// The newest run that has the work, which is the first one while no other took it over.
+    pub last_run_id: String,
+    /// The status of that newest run.
+    pub status: String,
 }
 
 impl ThreadActivity {

@@ -5,11 +5,14 @@
 //! while the instance was awake ([`crate::capture`]). Conn takes the first result it gets for a run.
 //!
 //! A result needs a confirmed end. The Hub decided its own turns. A run that the owner's message started in the agent's
-//! thread, or the agent's background work, it knows only from Conn: [`confirm`] asks while the instance is awake.
+//! thread it knows only from Conn: [`confirm`] asks while the instance is awake. Conn also says which run has the work of a
+//! turn now: a Conn Server restart cuts a run and goes on in another one, whose last words are the turn's.
 
 use orbit_extension::{Host, HostResult, TaskTurnStatus};
 use orbit_hub_operations::turn_failure::TurnFailureReason;
-use orbit_proto::conn::{DeliveredAgent, FinishedAgent, ThreadActivity, TurnEnd, is_later_run};
+use orbit_proto::conn::{
+    DeliveredAgent, FinishedAgent, RunState, RunWork, ThreadActivity, TurnEnd, is_later_run,
+};
 use tokio::time::Instant;
 
 use crate::{
@@ -31,6 +34,8 @@ struct Turn {
     over: bool,
     /// How Conn said it ended, for a run that the Hub sent no prompt.
     ended: Option<TurnEnd>,
+    /// The run that gave its last reply, when Conn said so.
+    last_run: Option<String>,
 }
 
 pub(super) async fn known(task: i64, run: &str) -> HostResult<bool> {
@@ -100,7 +105,7 @@ async fn all(task: i64) -> HostResult<Vec<Turn>> {
         crate::database_error(laravel::Error::msg(format!("owner turn: {error}")))
     };
     sql(
-        "SELECT agent, sequence, finished OR woken, ended FROM task_owner_turns
+        "SELECT agent, sequence, finished OR woken, ended, last_run FROM task_owner_turns
          WHERE task_id = ?1 ORDER BY sequence, rowid",
     )?
     .bind(task)
@@ -119,6 +124,7 @@ async fn all(task: i64) -> HostResult<Vec<Turn>> {
                 .map(|ended| serde_json::from_value(serde_json::Value::String(ended)))
                 .transpose()
                 .map_err(invalid)?,
+            last_run: row.try_get(4).map_err(store::Error::from)?,
         })
     })
     .collect()
@@ -183,19 +189,55 @@ pub(crate) async fn threads(
     Ok(told)
 }
 
-/// Whether `run` was over when Conn told `activity`: an earlier run than the one at work, or any while none is.
-fn was_over(run: &str, activity: &ThreadActivity) -> bool {
-    match (&activity.active_run_id, &activity.latest_run_id) {
-        (Some(active), _) => is_later_run(active, run),
-        (None, Some(latest)) => {
-            !activity.live_run() && (latest == run || is_later_run(latest, run))
+impl Thread {
+    /// Whether `run`, which Conn says has ended by now, was over already when Conn told how the thread stands. A thread
+    /// works at one run at a time, mostly in their order. A held message can run after a later one, so any other run was
+    /// over too when the one at work then still is.
+    async fn was_over(&self, host: &dyn Host, instance: i64, run: &str, deadline: Instant) -> bool {
+        let Some(active) = &self.activity.active_run_id else {
+            return !self.activity.live_run()
+                && self
+                    .activity
+                    .latest_run_id
+                    .as_deref()
+                    .is_some_and(|latest| latest == run || is_later_run(latest, run));
+        };
+        if active == run || is_later_run(active, run) {
+            return active != run;
         }
-        (None, None) => false,
+        activity(host, instance, &self.newest, active, deadline)
+            .await
+            .and_then(|activity| activity.active_run_id)
+            .as_ref()
+            == Some(active)
     }
 }
 
-/// Adds the runs of `threads` that the Hub sent no prompt and whose end Conn confirms. Called once the history was read.
-/// A run that goes on, or that Conn does not tell about, is left for the next time the instance is awake.
+/// Where the work of a run stands. A Conn Server that does not say can vouch only for a run that ended by itself: one that was
+/// cut off may go on in another run.
+fn work(state: RunState) -> Option<RunWork> {
+    state.work.or_else(|| {
+        matches!(state.status.as_str(), "completed" | "failed").then(|| RunWork {
+            first_run_id: state.run_id.clone(),
+            last_run_id: state.run_id,
+            status: state.status,
+        })
+    })
+}
+
+/// How a run ended by its `status`, `None` while it did not.
+fn end(status: &str) -> Option<&'static str> {
+    match status {
+        "completed" => Some("completed"),
+        "failed" => Some("failed"),
+        "interrupted" | "cancelled" | "rolled_back" => Some("interrupted"),
+        _ => None,
+    }
+}
+
+/// Adds the turns of `threads` that the Hub sent no prompt and whose end Conn confirms, and notes which run gave the last
+/// reply of each turn. Called once the history was read. A turn whose work goes on, or that Conn does not tell about, is left
+/// for the next time the instance is awake.
 pub(crate) async fn confirm(
     host: &dyn Host,
     task: i64,
@@ -204,38 +246,67 @@ pub(crate) async fn confirm(
     deadline: Instant,
 ) -> HostResult<()> {
     for thread in threads {
-        for run in answered(task, &thread.newest).await? {
-            if !is_later_run(&run, &thread.first)
-                || !was_over(&run, &thread.activity)
-                || known(task, &run).await?
+        // The runs whose result the owner has already need no more questions.
+        let mut seen: Vec<String> = all(task)
+            .await?
+            .into_iter()
+            .filter(|turn| turn.over)
+            .flat_map(|turn| [Some(turn.agent.run_id), turn.last_run])
+            .flatten()
+            .collect();
+        for run in kept(task, &thread.newest).await? {
+            if seen.contains(&run)
+                || !(run == thread.first || is_later_run(&run, &thread.first))
+                || thread.activity.active_run_id.as_ref() == Some(&run)
             {
                 continue;
             }
-            let Some(ended) = activity(host, instance, &thread.newest, &run, deadline)
+            let Some(work) = activity(host, instance, &thread.newest, &run, deadline)
                 .await
                 .and_then(|activity| activity.run)
                 .filter(|state| state.run_id == run)
-                .and_then(|state| match state.status.as_str() {
-                    "completed" => Some("completed"),
-                    "failed" => Some("failed"),
-                    "interrupted" | "cancelled" | "rolled_back" => Some("interrupted"),
-                    _ => None,
-                })
+                .and_then(work)
             else {
                 continue;
             };
-            let agent = DeliveredAgent {
-                run_id: run,
-                ..thread.newest.clone()
+            let first = &work.first_run_id;
+            if seen.contains(first) {
+                continue;
+            }
+            seen.push(first.clone());
+            let own = known(task, first).await?;
+            // The Hub decided itself how the turns it started ended. Any other one has to have left nothing behind: work in
+            // the background goes on with the turn. While a later run works, that is the later one's.
+            let settled = thread.activity.live_run() || thread.activity.work_settled == Some(true);
+            let Some(ended) =
+                end(&work.status).filter(|_| own || settled && is_later_run(first, &thread.first))
+            else {
+                continue;
             };
-            tell(task, &agent, thread.sequence).await?;
-            sql("UPDATE task_owner_turns SET ended = ?3 WHERE task_id = ?1 AND run_id = ?2")?
-                .bind(task)
-                .bind(&agent.run_id)
-                .bind(ended)
-                .statement()
+            if !thread
+                .was_over(host, instance, &work.last_run_id, deadline)
                 .await
-                .map_err(store::Error::from)?;
+            {
+                continue;
+            }
+            if !own {
+                let agent = DeliveredAgent {
+                    run_id: first.clone(),
+                    ..thread.newest.clone()
+                };
+                tell(task, &agent, thread.sequence).await?;
+            }
+            sql(
+                "UPDATE task_owner_turns SET last_run = ?3, ended = coalesce(ended, ?4)
+                 WHERE task_id = ?1 AND run_id = ?2",
+            )?
+            .bind(task)
+            .bind(first)
+            .bind(&work.last_run_id)
+            .bind((!own).then_some(ended))
+            .statement()
+            .await
+            .map_err(store::Error::from)?;
         }
     }
     Ok(())
@@ -269,9 +340,14 @@ pub(super) async fn take_results(
 }
 
 async fn result(task: i64, turn: Turn) -> HostResult<FinishedAgent> {
-    let Turn { agent, ended, .. } = turn;
+    let Turn {
+        agent,
+        ended,
+        last_run,
+        ..
+    } = turn;
     let attach = ended.is_none();
-    let reply = reply(task, &agent).await?;
+    let reply = reply(task, &agent, last_run.as_deref().unwrap_or(&agent.run_id)).await?;
     let failure = turn_failures::ended_badly(task, &agent.run_id).await?;
     let status = match (ended, failure) {
         (Some(ended), _) => ended,
@@ -302,14 +378,14 @@ async fn result(task: i64, turn: Turn) -> HostResult<FinishedAgent> {
     })
 }
 
-/// The runs that said something in the history kept of `agent`'s conversation, oldest first.
-async fn answered(task: i64, agent: &DeliveredAgent) -> HostResult<Vec<String>> {
+/// The runs in the history kept of `agent`'s conversation, oldest first. One that said nothing is there with its message.
+async fn kept(task: i64, agent: &DeliveredAgent) -> HostResult<Vec<String>> {
     sql("SELECT item.value ->> '$.runId'
          FROM task_agent_conversations c
          JOIN task_agents a ON a.id = c.agent_id
          JOIN task_conversation_exports e ON e.conversation_id = c.id, json_each(e.messages) item
          WHERE a.task_id = ?1 AND c.environment_id = ?2 AND c.conversation_id = ?3
-           AND item.value ->> '$.runId' IS NOT NULL AND item.value ->> '$.type' = 'assistant_message'
+           AND item.value ->> '$.runId' IS NOT NULL
          GROUP BY 1 ORDER BY min(item.key)")?
     .bind(task)
     .bind(&agent.environment_id)
@@ -322,8 +398,8 @@ async fn answered(task: i64, agent: &DeliveredAgent) -> HostResult<Vec<String>> 
     .collect()
 }
 
-/// The last thing the run said, in the history kept of its conversation. That history is redacted already.
-async fn reply(task: i64, agent: &DeliveredAgent) -> HostResult<Option<String>> {
+/// The last thing `run` said, in the history kept of `agent`'s conversation. That history is redacted already.
+async fn reply(task: i64, agent: &DeliveredAgent, run: &str) -> HostResult<Option<String>> {
     let text = sql("SELECT item.value ->> '$.text'
          FROM task_agent_conversations c
          JOIN task_agents a ON a.id = c.agent_id
@@ -335,7 +411,7 @@ async fn reply(task: i64, agent: &DeliveredAgent) -> HostResult<Option<String>> 
     .bind(task)
     .bind(&agent.environment_id)
     .bind(&agent.thread_id)
-    .bind(&agent.run_id)
+    .bind(run)
     .scalar::<String>()
     .await
     .map_err(store::Error::from)?;

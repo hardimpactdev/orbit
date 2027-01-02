@@ -310,7 +310,10 @@ port). Reference: `PeerForwarding.ts`, `McpToolAccess.routed`, the link handlers
   An Orbit task's agent turns are followed the same way for the thread that owns the task
   (`McpService::attach_orbit_agent`, from [`/api/orbit/tasks/deliver`](../../docs/orbit-sidecar.md#6-task-delivery)).
   Each of those tasks is one run of the agent's thread: another run there is a task of its own, and
-  a stop names the run.
+  a stop names the run. A run that goes on with it after a restart there is still that task's: its
+  requests name the first run (`workRunId`), and waits and stops of the first run reach it. Such a task
+  stays open when Orbit no longer knows its environment, as only the Hub knows how the turn ended.
+  Any other task fails then.
   At most 1,024 followers run at once.
 
 `tools.implemented` is the served set. `agent_texts_name_only_known_unserved_tools` checks

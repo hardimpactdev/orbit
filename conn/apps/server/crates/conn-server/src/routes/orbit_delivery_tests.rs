@@ -1798,6 +1798,10 @@ mod tasks {
         asleep: std::sync::atomic::AtomicBool,
         /// Orbit does not list its environments now.
         unlisted: std::sync::atomic::AtomicBool,
+        /// The task instance is gone: Orbit knows no such environment and opens no session on it.
+        removed: std::sync::atomic::AtomicBool,
+        /// The sessions Orbit refused since then.
+        refused: std::sync::atomic::AtomicUsize,
     }
 
     impl TaskInstance {
@@ -1807,6 +1811,8 @@ mod tasks {
                 ended: tokio::sync::Semaphore::new(0),
                 asleep: Default::default(),
                 unlisted: Default::default(),
+                removed: Default::default(),
+                refused: Default::default(),
             })
         }
 
@@ -1824,7 +1830,8 @@ mod tasks {
             &self,
             environment_id: &str,
         ) -> conn_engine::BoxFuture<'_, Result<Option<conn_mcp::LinkInfo>, String>> {
-            let known = environment_id == "env-task";
+            let removed = self.removed.load(std::sync::atomic::Ordering::SeqCst);
+            let known = environment_id == "env-task" && !removed;
             let unlisted = self.unlisted.load(std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
                 if unlisted {
@@ -1842,6 +1849,16 @@ mod tasks {
             &self,
             call: conn_mcp::PeerCall,
         ) -> conn_engine::BoxFuture<'_, Result<Value, conn_mcp::PeerFailure>> {
+            if self.removed.load(std::sync::atomic::Ordering::SeqCst) {
+                self.refused
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Box::pin(async {
+                    Err(conn_mcp::PeerFailure {
+                        code: "invalid_request".into(),
+                        message: "Neither a link here nor Orbit knows env-task.".into(),
+                    })
+                });
+            }
             self.calls.lock().unwrap().push(call.tool.clone());
             let asleep = self.asleep.load(std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
@@ -2132,6 +2149,64 @@ mod tasks {
                 }),
                 "nothing woke or stopped the task instance"
             );
+        }
+    }
+
+    /// The owner had the turn, but the Hub never heard so, and the task parks, merges and loses its
+    /// instance while this server is away. Its scan looks for the turn before the Hub sends the turn
+    /// and its result again. An environment that is gone says nothing of how the turn ended: only
+    /// the Hub's result does, once.
+    #[tokio::test]
+    async fn a_scan_that_finds_the_instance_gone_leaves_the_end_to_the_hubs_result() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for finishes in [true, false] {
+            let instance = TaskInstance::new();
+            let mut rig = Rig::new().await.with_instance(&instance);
+            rig.send_user_message("earlier", "hello").await;
+            rig.until_idle().await;
+            let accepted = rig.turn_event("turn:1", "state_changed", false, 1, 1);
+            assert_eq!(rig.deliver(&accepted).await, attached(false, true));
+            let mcp = rig.state.deps.mcp.clone().unwrap();
+            mcp.stop_remote_tasks().await;
+            rig.engine().shutdown().await;
+            drop((mcp, rig.state));
+
+            instance.removed.store(true, SeqCst);
+            let calls = instance.calls();
+            rig = Rig::open(rig.dir, false).await.with_instance(&instance);
+            rig.state.deps.mcp.as_ref().unwrap().start_remote_tasks();
+            for _ in 0..500 {
+                if instance.refused.load(SeqCst) >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let row = rig.subagents().await.remove(0);
+            assert!(row["result"].is_null(), "{row}");
+
+            assert_eq!(rig.deliver(&accepted).await, attached(false, true));
+            if finishes {
+                let mut ended = finished(&rig, "turn:1:end", 2, 1, "completed");
+                ended["task"]["finishedAgent"]["attach"] = json!(true);
+                for _ in 0..2 {
+                    assert_eq!(rig.deliver(&ended).await, answer(false));
+                }
+            }
+            let mut merged = sequenced(rig.merged("m:1", true), 3);
+            merged["task"]["pullRequest"] = Value::Null;
+            assert_eq!(rig.deliver(&merged).await, answer(true));
+            rig.wait_settled().await;
+            let rows = rig.subagents().await;
+            assert_eq!(rows.len(), 1);
+            let status = if finishes { "completed" } else { "interrupted" };
+            assert_eq!(rows[0]["status"], status);
+            let heard = usize::from(finishes);
+            assert_eq!(rig.heard("Summary of turn 1.").await, heard);
+            assert_eq!(rig.heard("Delegated task").await, heard, "no other wake");
+            assert_eq!(rig.heard("Neither a link here").await, 0);
+            assert!(rig.engine().open_remote_tasks(10).await.unwrap().is_empty());
+            assert_eq!(instance.calls(), calls, "nothing reached the instance");
         }
     }
 

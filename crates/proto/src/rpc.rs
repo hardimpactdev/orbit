@@ -2291,6 +2291,15 @@ mod tests {
             run.completed_at.unwrap().to_rfc3339(),
             "2026-12-27T10:00:00+00:00"
         );
+        assert_eq!(run.work, None, "an older Conn Server does not say");
+        let cut = r#"{"runId":"r1","status":"cancelled","work":{"firstRunId":"r1","lastRunId":"r3","status":"running"}}"#;
+        let cut: RunState = serde_json::from_str(cut).unwrap();
+        let again: RunState = serde_json::from_value(serde_json::json!(cut)).unwrap();
+        let work = again.work.unwrap();
+        assert_eq!(
+            (work.first_run_id, work.last_run_id, work.status),
+            ("r1".into(), "r3".into(), "running".into())
+        );
     }
 
     #[test]

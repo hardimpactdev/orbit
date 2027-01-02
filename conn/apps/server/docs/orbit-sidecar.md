@@ -108,11 +108,20 @@ or `fatal` by its class.
 
 ```json
 {"threadId": "t1", "runId": "run:t1:4", "status": "failed", "completedAt": "…",
- "errorClass": "provider_error", "errorCode": "api_error_529", "errorReason": "server_error"}
+ "errorClass": "provider_error", "errorCode": "api_error_529", "errorReason": "server_error",
+ "work": {"firstRunId": "run:t1:4", "lastRunId": "run:t1:4", "status": "failed"}}
 ```
 
 The stored state of exactly that run, also once later runs followed it. The error fields are there
-only when it failed. `404` with `"reason": "run_not_found"` for an unknown or deleted thread or run.
+only when it failed.
+
+`work` says where the run's work stands, as its own end need not be the end of that. A restart of this server ends a run
+`cancelled` and goes on with it in a new one, and the notice of background work that ended starts a run too. Nobody sent
+those a message, so they belong to `firstRunId`, the run whose message began the work. `lastRunId` is the newest run that
+has it, with its `status`: the work is over only when that is, and its last reply is there. Every run of the work answers
+the same `work`.
+
+`404` with `"reason": "run_not_found"` for an unknown or deleted thread or run.
 
 ## 2a. Usage: `GET /api/orbit/threads/{threadId}/usage`
 
@@ -458,7 +467,11 @@ both again. Optional fields can be left out or null.
   - `orbitTaskId` in the row ties it to the task, also in a reused one. Each such row stands for one run of the agent's
     thread. A `conn_thread_send` that starts or queues another run there adds a row of its own, also while the first run
     goes on. One that steers the run adds none. A row ends with its own run, whatever a later run of the thread does,
-    and reports only the requests its run waits on.
+    and reports only the requests its run waits on. A run that goes on with its work after a restart there counts as its
+    own, also for a Stop: `conn_thread_read` names that work's first run in each pending request (`workRunId`). A run
+    that still waits in the queue reports nothing.
+  - An environment that Orbit no longer knows says nothing of how the turn ended, so the row stays open. The
+    `finishedAgent` or the end of the task, which the Hub still sends, closes it.
   - The turn is attached after the event's wake, under the thread's active run, else its latest one. In a thread that
     never ran the row stands alone, and the turn's end can start the first run.
   - The agent's thread gets no call and no `delegatedFrom`: Orbit started it, and its events must stay those of an

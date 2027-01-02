@@ -72,6 +72,7 @@ mod reads;
 mod restart;
 pub mod retention;
 mod rollback;
+mod run_work;
 mod runner;
 mod secret_requests;
 mod settlement;
@@ -704,7 +705,8 @@ pub trait Engine: Send + Sync {
     }
 
     /// The state of exactly one run (`turn_failure.rs`): its status and, once it failed, the
-    /// error class, code and typed reason. `None` for an unknown or deleted thread or run.
+    /// error class, code and typed reason. `work` says where the run's work stands
+    /// (`run_work.rs`): another run goes on with it after a restart or a notice. `None` for an unknown or deleted thread or run.
     fn thread_run(
         &self,
         _thread_id: &str,

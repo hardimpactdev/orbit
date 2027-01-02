@@ -658,7 +658,8 @@ impl McpService {
         let mut args = Map::new();
         args.insert("threadId".into(), remote["threadId"].clone());
         args.insert("limit".into(), json!(1));
-        args.insert("runLimit".into(), json!(1));
+        // Which of the thread's latest runs have begun ([`asks`]).
+        args.insert("runLimit".into(), json!(50));
         let read = match self
             .there(scope, environment, "conn_thread_read", args)
             .await
@@ -675,13 +676,9 @@ impl McpService {
         let request = read["thread"]["pendingRequests"]
             .as_array()
             .and_then(|requests| {
-                requests.iter().find(|request| {
-                    // A server from before requests named their run: only the run at work waits.
-                    let run = request["runId"]
-                        .as_str()
-                        .or(read["thread"]["activeRunId"].as_str());
-                    asks(row, rows, run)
-                })
+                requests
+                    .iter()
+                    .find(|request| asks(row, rows, &read, request))
             })
             .filter(|r| r["requestId"].is_string() && r["kind"].is_string())
             .map_or(
@@ -717,15 +714,24 @@ impl McpService {
             .is_none_or(|(_, row)| row["remoteChild"]["stoppedThere"] == true))
     }
 
-    /// `finalReason`: why following can never succeed, if that is what `failure` means. A
-    /// link forgotten here only reads as a bad request, so it is named.
-    async fn final_reason(&self, environment: &str, failure: &PeerFailure) -> Option<String> {
+    /// `finalReason`: why following the task `row` can never succeed, if that is what `failure`
+    /// means. A link forgotten here only reads as a bad request, so it is named.
+    ///
+    /// An Orbit agent's environment goes with its task instance, which says nothing of how the turn
+    /// ended. The Hub knows that: it brings the result, or the end of the task, which lets the turn
+    /// go. Until then the task stays open.
+    async fn final_reason(&self, row: &Value, failure: &PeerFailure) -> Option<String> {
         if is_final(failure) {
             return Some(failure.message.clone());
         }
-        if failure.code != "invalid_request" {
+        if failure.code != "invalid_request"
+            || (conn_engine::is_orbit_run(row) && row["result"].is_null())
+        {
             return None;
         }
+        let environment = row["remoteChild"]["environmentId"]
+            .as_str()
+            .unwrap_or_default();
         match self.links()?.get(environment).await {
             Ok(None) => Some(failure.message.clone()),
             _ => None,
@@ -781,8 +787,7 @@ impl McpService {
             return Ok(true);
         };
         let remote = &row["remoteChild"];
-        let environment = remote["environmentId"].as_str().unwrap_or_default();
-        let Some(reason) = self.final_reason(environment, failure).await else {
+        let Some(reason) = self.final_reason(&row, failure).await else {
             return Ok(false);
         };
         self.complete_remote(
@@ -1051,10 +1056,12 @@ fn place(run: &str) -> Option<(&str, u64)> {
     Some((thread, n.parse().ok()?))
 }
 
-/// Whether a request that `run` of the thread waits on is the task `row`'s to report. An Orbit
-/// agent's task reports for its run, and for a run that no task here stands for and that its own
-/// led to: one of its background work, say. Every other task reports for its whole thread.
-fn asks(row: &Value, rows: &[Value], run: Option<&str>) -> bool {
+/// Whether `request` of the thread that `read` tells is the task `row`'s to report. An Orbit agent's
+/// task reports for the work of its run, whichever run has that work now. A request of work that no
+/// task here stands for, such as a person's own message there, goes to the newest task before it
+/// whose run began: one that still waits in the queue asks nothing. Every other task reports for its
+/// whole thread.
+fn asks(row: &Value, rows: &[Value], read: &Value, request: &Value) -> bool {
     let (true, Some(own)) = (
         conn_engine::is_orbit_run(row),
         row["remoteChild"]["runId"].as_str(),
@@ -1066,19 +1073,35 @@ fn asks(row: &Value, rows: &[Value], run: Option<&str>) -> bool {
         .filter(|other| shares_agent(row, other))
         .filter_map(|other| other["remoteChild"]["runId"].as_str())
         .collect();
-    let Some(run) = run else {
+    // A server from before requests named their run: only the run at work waits.
+    let Some(run) = request["workRunId"]
+        .as_str()
+        .or(request["runId"].as_str())
+        .or(read["thread"]["activeRunId"].as_str())
+    else {
         return others.is_empty();
     };
     if run == own || others.contains(&run) {
         return run == own;
     }
+    let began = |run: &str| {
+        !read["recentRuns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|known| {
+                known["runId"] == run
+                    && (known["status"] == "queued"
+                        || known["status"] == "cancelled" && known["startedAt"].is_null())
+            })
+    };
     match (place(own), place(run)) {
-        (Some((thread, own)), Some((same, run))) if thread == same => {
-            own < run
-                && !others
-                    .iter()
-                    .filter_map(|other| place(other))
-                    .any(|(_, other)| own < other && other < run)
+        (Some((thread, at)), Some((same, run))) if thread == same => {
+            at < run
+                && began(own)
+                && !others.iter().any(|other| {
+                    place(other).is_some_and(|(_, place)| at < place && place < run) && began(other)
+                })
         }
         _ => others.is_empty(),
     }
@@ -2163,7 +2186,49 @@ impl McpService {
 mod tests {
     use serde_json::json;
 
-    use super::with_executed_model_note;
+    use super::{asks, with_executed_model_note};
+
+    /// Which task of an Orbit agent's thread a request belongs to: the one whose run began the work
+    /// that waits. Without one, the newest whose run began, never one that still waits itself.
+    #[test]
+    fn a_request_belongs_to_the_work_that_waits_and_never_to_a_queued_run() {
+        let row = |n: u32| {
+            json!({"id": format!("task-{n}"), "orbitTaskId": 41, "detachedAt": null,
+                "remoteChild": {"environmentId": "e", "threadId": "t", "runId": format!("run:t:{n}")}})
+        };
+        let run = |n: u32, status: &str, started: bool| {
+            json!({"runId": format!("run:t:{n}"), "status": status,
+                "startedAt": started.then_some("x")})
+        };
+        let rows = [row(1), row(2), row(4)];
+        let read = |second: &str, active: u32| {
+            json!({"thread": {"activeRunId": format!("run:t:{active}")}, "recentRuns": [
+                run(4, "queued", false), run(2, second, false), run(1, "cancelled", true)]})
+        };
+        let who = |read: &serde_json::Value, request: serde_json::Value| -> Vec<usize> {
+            (0..rows.len())
+                .filter(|n| asks(&rows[*n], &rows, read, &request))
+                .collect()
+        };
+        for second in ["queued", "cancelled"] {
+            let now = read(second, 5);
+            let named = json!({"runId": "run:t:5", "workRunId": "run:t:1"});
+            assert_eq!(who(&now, named), [0]);
+            // Older servers name the run that waits at most.
+            assert_eq!(who(&now, json!({"runId": "run:t:5"})), [0], "{second}");
+            assert_eq!(who(&now, json!({})), [0], "{second}");
+            // A person wrote there: the newest task that began hears of it.
+            let person = json!({"runId": "run:t:5", "workRunId": "run:t:5"});
+            assert_eq!(who(&now, person), [0]);
+        }
+        let begun = read("completed", 5);
+        assert_eq!(who(&begun, json!({"runId": "run:t:5"})), [1]);
+        // It was there before any of them.
+        assert_eq!(
+            who(&begun, json!({"runId": "run:t:0"})),
+            Vec::<usize>::new()
+        );
+    }
 
     #[test]
     fn no_note_when_executed_model_matches_or_adds_thinking_level_suffix() {

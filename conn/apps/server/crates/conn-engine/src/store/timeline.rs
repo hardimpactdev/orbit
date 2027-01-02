@@ -809,12 +809,12 @@ impl StoreRead<'_> {
         };
         let pending_requests: Vec<Value> = pending_rows
             .iter()
-            .filter_map(|request| {
+            .map(|request| {
                 let item = request["id"].as_str().and_then(|id| asked.get(id));
                 if request["kind"] == "user_input"
                     && item.is_none_or(|item| item["type"] != "user_input_request")
                 {
-                    return None;
+                    return Ok(None);
                 }
                 let mut pending = json!({"requestId": request["id"], "kind": request["kind"]});
                 // An approval can wait without an item. Then it is the run at work that waits.
@@ -823,10 +823,13 @@ impl StoreRead<'_> {
                     .or_else(|| active_run.as_ref()?["id"].as_str());
                 if let Some(run) = run {
                     pending["runId"] = json!(run);
+                    // The run whose work waits, when that one only goes on with it.
+                    pending["workRunId"] = json!(self.work_began(thread_id, run)?);
                 }
-                Some(pending)
+                Ok(Some(pending))
             })
-            .collect();
+            .filter_map(Result::transpose)
+            .collect::<StoreResult<_>>()?;
         let shell = self.stored_shell(thread_id)?.unwrap_or(Value::Null);
 
         let progress = self

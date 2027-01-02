@@ -165,6 +165,8 @@ pub struct FakeProvider {
     /// Set by [`Self::with_answer_gate`]: an echo turn shows as running and holds its answer
     /// until the semaphore has a permit.
     answer_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// Set by [`Self::with_restart_script`].
+    restart_script: Option<&'static str>,
     /// Set by [`Self::with_process_exit`]: a notify ends every open session's event stream,
     /// as a provider process that exits on its own (systemd's SIGTERM reaches it too).
     process_exit: Option<Arc<tokio::sync::Notify>>,
@@ -277,6 +279,7 @@ impl FakeProvider {
             finish_background: Arc::default(),
             background_tasks_end_with_process: true,
             answer_gate: None,
+            restart_script: None,
             #[cfg(test)]
             steer_receipt: Arc::default(),
             #[cfg(test)]
@@ -386,6 +389,12 @@ impl FakeProvider {
     /// answer until `gate` has a permit: `gate.add_permits(1)` lets every held answer go.
     pub fn with_answer_gate(mut self, gate: Arc<tokio::sync::Semaphore>) -> Self {
         self.answer_gate = Some(gate);
+        self
+    }
+
+    /// A provider whose turns that go on after a server restart follow the script `text`.
+    pub fn with_restart_script(mut self, text: &'static str) -> Self {
+        self.restart_script = Some(text);
         self
     }
 
@@ -553,6 +562,7 @@ struct FakeSession {
     /// The running turn ignores Stop.
     stuck: Arc<AtomicBool>,
     finish_background: Arc<tokio::sync::Notify>,
+    restart_script: Option<&'static str>,
     answer_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// The running turn is `hook-hang`: its interrupt carries [`HOOK_STOP_REASON`].
     hook_hang: Arc<AtomicBool>,
@@ -760,6 +770,7 @@ impl Provider for FakeProvider {
                     stuck: Arc::new(AtomicBool::new(false)),
                     finish_background: self.finish_background.clone(),
                     answer_gate: self.answer_gate.clone(),
+                    restart_script: self.restart_script,
                     hook_hang: Arc::new(AtomicBool::new(false)),
                     mcp_servers: self.mcp_servers.clone(),
                     closed: self.closed.clone(),
@@ -1304,7 +1315,10 @@ impl Session for FakeSession {
             );
             crate::lock(&self.native_has_turns).push(input.native_thread_has_turns);
             crate::lock(&self.turn_windows).push(input.context_window);
-            let text = input.message.text.clone();
+            let text = match self.restart_script {
+                Some(script) if input.restart_continuation_of_run_id.is_some() => script.to_owned(),
+                _ => input.message.text.clone(),
+            };
             crate::lock(&self.prompts).push(text.clone());
             crate::lock(&self.own_words).push(input.message.parts().1.to_owned());
             #[cfg(test)]

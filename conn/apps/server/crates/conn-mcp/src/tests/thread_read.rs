@@ -125,7 +125,9 @@ fn read_from_full_projection(
                 .iter()
                 .filter(|r| r["status"] == "pending" && asked(r))
                 .map(|r| match waits(r) {
-                    Some(run) => json!({"requestId": r["id"], "kind": r["kind"], "runId": run}),
+                    // No run of these threads goes on with another's work.
+                    Some(run) => json!({"requestId": r["id"], "kind": r["kind"], "runId": run,
+                        "workRunId": run}),
                     None => json!({"requestId": r["id"], "kind": r["kind"]}),
                 })
                 .collect()

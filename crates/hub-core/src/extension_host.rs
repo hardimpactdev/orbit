@@ -2597,6 +2597,7 @@ mod tests {
                             error_class: None,
                             error_code: None,
                             error_reason: Some(orbit_proto::conn::TurnFailureReason::ServerError),
+                            work: None,
                         }),
                         ..Default::default()
                     }),
