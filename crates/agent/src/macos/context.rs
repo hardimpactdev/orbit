@@ -38,7 +38,7 @@ pub(crate) type LanAddresses = Box<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>;
 /// Scans the Tool Managers of `primary_user` for what they have installed.
 type ToolScan = Box<dyn Fn(Option<&str>) -> Result<host::FullToolScan, String> + Send + Sync>;
 /// Reads the version of each Orbit app on disk, given the state folder and the primary user.
-type OrbitAppScan = Box<dyn Fn(&Path, Option<&str>) -> BTreeMap<String, String> + Send + Sync>;
+type AppScan = Box<dyn Fn(&Path, Option<&str>) -> BTreeMap<String, String> + Send + Sync>;
 /// Reads the provider CLIs of the Mac's Conn Server, given the primary user and the state folder.
 type ProviderCliScan =
     Box<dyn Fn(Option<&str>, &Path) -> Option<orbit_proto::provider_cli::Report> + Send + Sync>;
@@ -47,7 +47,7 @@ type ProviderCliScan =
 /// test that controls it.
 pub(crate) struct HostScans {
     pub(crate) tools: ToolScan,
-    pub(crate) orbit_apps: OrbitAppScan,
+    pub(crate) orbit_apps: AppScan,
     pub(crate) provider_clis: ProviderCliScan,
     /// Where Homebrew can be, which keeps a receipt of each package.
     pub(crate) brew_prefixes: Vec<PathBuf>,
