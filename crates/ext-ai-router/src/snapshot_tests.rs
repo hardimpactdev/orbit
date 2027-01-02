@@ -6,7 +6,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -383,9 +383,17 @@ async fn everything_waits_for_the_takeover() {
     assert_eq!(setups().await, 1, "the destroy changed nothing");
 }
 
+/// What a [`mute_broker`] does and has seen.
+#[derive(Default)]
+struct Mute {
+    answers: AtomicBool,
+    /// Every request to `JetStream`, such as one for the old bucket.
+    requests: AtomicUsize,
+}
+
 /// A broker that greets and accepts everything. It leaves requests unanswered until `answers`, and then has no stream.
-async fn mute_broker() -> (String, Arc<AtomicBool>) {
-    let answers = Arc::new(AtomicBool::new(false));
+async fn mute_broker() -> (String, Arc<Mute>) {
+    let answers = Arc::new(Mute::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = listener.local_addr().unwrap().to_string();
     let answering = Arc::clone(&answers);
@@ -397,7 +405,7 @@ async fn mute_broker() -> (String, Arc<AtomicBool>) {
     (url, answers)
 }
 
-async fn broker_connection(stream: tokio::net::TcpStream, answers: Arc<AtomicBool>) {
+async fn broker_connection(stream: tokio::net::TcpStream, broker: Arc<Mute>) {
     const MISSING: &str = r#"{"type":"io.nats.jetstream.api.v1.stream_info_response","error":{"code":404,"err_code":10059,"description":"stream not found"}}"#;
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
@@ -425,9 +433,12 @@ async fn broker_connection(stream: tokio::net::TcpStream, answers: Arc<AtomicBoo
                 let mut payload = vec![0; size + 2];
                 read.read_exact(&mut payload).await.unwrap();
                 let replies = rest.len() == if *verb == "PUB" { 2 } else { 3 };
+                if subject.starts_with("$JS.API") {
+                    broker.requests.fetch_add(1, Ordering::SeqCst);
+                }
                 if !replies
                     || !subject.starts_with("$JS.API.STREAM.INFO")
-                    || !answers.load(Ordering::SeqCst)
+                    || !broker.answers.load(Ordering::SeqCst)
                 {
                     continue;
                 }
@@ -555,10 +566,66 @@ async fn takeover_leaves_the_database_alone_while_the_broker_is_away() {
         .await;
 }
 
+/// A busy database can fail the one look a start takes. That says nothing about the takeover.
+#[tokio::test]
+async fn takeover_asks_no_broker_until_the_database_has_told_whether_it_ended() {
+    for ended in [true, false] {
+        let disk = Disk::new().await;
+        let (url, broker) = mute_broker().await;
+        let nats = async_nats::ConnectOptions::new()
+            .request_timeout(Some(Duration::from_millis(50)))
+            .connect(url)
+            .await
+            .unwrap();
+        disk.hub(Some(nats))
+            .scope(async || {
+                if ended {
+                    take(Some(&pinned())).await;
+                }
+                let looks = Arc::new(AtomicUsize::new(0));
+                let seen = Arc::clone(&looks);
+                laravel::db::listen(move |query| {
+                    if query.sql.contains("FROM ai_router_snapshots") {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                let rename = async |sql: &'static str| {
+                    db::sql(sql).unwrap().statement().await.unwrap();
+                };
+                rename("ALTER TABLE ai_router_snapshots RENAME TO unreadable").await;
+                AiRouter.reconcile_runtime().await.unwrap();
+                rename("ALTER TABLE unreadable RENAME TO ai_router_snapshots").await;
+                looks.store(0, Ordering::SeqCst);
+
+                let collector = collector().await;
+                if ended {
+                    // The background is over once it has let go of this.
+                    let over = timeout(LIMIT, collector.takeover.running.lock()).await;
+                    assert_eq!(broker.requests.load(Ordering::SeqCst), 0);
+                    assert!(over.is_ok(), "the background saw that it has ended");
+                    assert_eq!(row().await.2, 9);
+                    assert_eq!(delivered().await, Some(9));
+                } else {
+                    timeout(LIMIT, async {
+                        while broker.requests.load(Ordering::SeqCst) < 3 {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("the absence is known, so the broker is asked again and again");
+                    assert_eq!(looks.load(Ordering::SeqCst), 1, "and the database is not");
+                    broker.answers.store(true, Ordering::SeqCst);
+                    until_taken_over().await;
+                }
+            })
+            .await;
+    }
+}
+
 #[tokio::test]
 async fn takeover_waits_for_a_mute_broker_and_ends_once_it_answers() {
     let disk = Disk::new().await;
-    let (url, answers) = mute_broker().await;
+    let (url, broker) = mute_broker().await;
     let nats = async_nats::ConnectOptions::new()
         .request_timeout(Some(Duration::from_millis(100)))
         .connect(url)
@@ -570,7 +637,7 @@ async fn takeover_waits_for_a_mute_broker_and_ends_once_it_answers() {
             AiRouter.reconcile_runtime().await.unwrap();
             everything_waits_for_the_takeover().await;
             // Nobody asks. The background ends it by itself.
-            answers.store(true, Ordering::SeqCst);
+            broker.answers.store(true, Ordering::SeqCst);
             until_taken_over().await;
             let (_, version, floor, stored) = row().await;
             assert_eq!((version, floor, stored), (1, 0, false));
@@ -585,8 +652,8 @@ async fn takeover_waits_for_a_mute_broker_and_ends_once_it_answers() {
 async fn takeover_ends_on_a_hub_without_a_setup_or_with_the_switch_off() {
     for on in [false, true] {
         let disk = Disk::new().await;
-        let (url, answers) = mute_broker().await;
-        answers.store(true, Ordering::SeqCst);
+        let (url, broker) = mute_broker().await;
+        broker.answers.store(true, Ordering::SeqCst);
         let nats = async_nats::connect(url).await.unwrap();
         disk.hub(Some(nats))
             .scope(async || {

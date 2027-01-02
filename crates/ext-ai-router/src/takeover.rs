@@ -65,7 +65,7 @@ pub(crate) async fn ensure(host: &dyn Host) -> HostResult<()> {
 #[derive(Debug, Default)]
 pub(crate) struct Progress {
     /// Held while the takeover runs in the background.
-    running: Arc<Mutex<()>>,
+    pub(crate) running: Arc<Mutex<()>>,
     /// Spares the background a look at the database before each try: a broker can be away for long.
     ended: AtomicBool,
 }
@@ -81,7 +81,9 @@ pub(crate) async fn start(
     host: &Inject<dyn Host>,
     collector: &Inject<Collector>,
 ) -> HostResult<()> {
-    if store::taken_over(&**host).await.unwrap_or(false) {
+    let mut look = store::taken_over(&**host).await;
+    if matches!(look, Ok(true)) {
+        collector.takeover.end();
         return Ok(());
     }
     let Ok(running) = Arc::clone(&collector.takeover.running).try_lock_owned() else {
@@ -96,6 +98,21 @@ pub(crate) async fn start(
     let work = async move {
         let _running = running;
         let mut tries = 0;
+        // A marker that could not be read may be there, and then the bucket must not be read again.
+        let ended = loop {
+            if let Ok(ended) = look {
+                break ended;
+            }
+            if !presence::wait_retry(presence::retry_delay(tries), &mut connection).await {
+                return;
+            }
+            tries += 1;
+            look = store::taken_over(&*host).await;
+        };
+        if ended {
+            collector.takeover.end();
+        }
+        tries = 0;
         // A request can have ended it while this waited.
         while !collector.takeover.ended.load(Ordering::Acquire)
             && let Err(error) = attempt(&*host, ATTEMPT_LIMIT).await
