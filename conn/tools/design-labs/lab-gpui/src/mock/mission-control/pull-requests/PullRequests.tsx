@@ -1,5 +1,5 @@
-// The Pull requests page: an overview over the list. Recommended is the one of `rows.ts`, what is open and what holds it,
-// what was merged and how long that took; `stations.ts` is the alternative, a row for each station on the way.
+// The Pull requests page: an overview (`rows.ts`) over the list. What is open and what holds it, what was merged and how
+// long that took.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { PullRequestRows, PullRequestTools, NoPullRequests, usePullRequestFilters, type OpenView } from "../../PullRequestsPanel";
 import type { PullRequestRecord } from "../../pullRequestFixture";
@@ -16,7 +16,6 @@ import { endedAt, pullsIn, STATES, tookOf, type Pull, type State } from "./fixtu
 import { countedIn, lasting } from "./measures";
 import { GROUPS, isOpen, reasonOf, REASONS, reasonsOf, type Group, type Reason } from "./reasons";
 import { overviewRows, slugOf, type Choice } from "./rows";
-import { stationRows } from "./stations";
 import "./pull-requests.css";
 
 const VIEWS: readonly OpenView[] = [
@@ -35,7 +34,6 @@ interface Props {
   readonly onOpen: (id: string) => void;
 }
 export function PullRequestsPage({ view, onView, onOpen }: Props) {
-  const design = useLabChoice("Mission Control", "pullRequestsOverview", "Pull requests overview", ["recommended", "by station"]);
   const state = useLabChoice("Mission Control", "pullRequestsState", "Pull requests", STATES) as State;
   // What the panel without Mission Control can be: nobody is signed in, or nothing can be read
   const data = useLabChoice("Pull requests", "data", "List", ["list", "none", "signed out", "no CLI", "no server"]);
@@ -44,7 +42,7 @@ export function PullRequestsPage({ view, onView, onOpen }: Props) {
   const history = useMemo(() => (state === "nothing yet" ? historyOf(fleet.period, { fresh: true, calm: true }) : fleet.history), [state, fleet.period, fleet.history]);
   const pulls = useMemo(() => pullsIn(state, fleet.scene), [state, fleet.scene]);
   const counted = useMemo(() => countedIn(pulls, history), [pulls, history]);
-  const opening = useRowState(fleet, design === "recommended" ? "open" : "checks", "Pull requests");
+  const opening = useRowState(fleet, "open", "Pull requests");
   const filters = usePullRequestFilters();
   const { project, author, setProject, setAuthor, finds } = filters;
   /** Of the closed ones only those that were merged in the period, and of these only the slowest. */
@@ -99,8 +97,8 @@ export function PullRequestsPage({ view, onView, onOpen }: Props) {
   };
   const links = useLinks((pr: PullRequestRecord) => [`pull:${pullRequestId(pr)}`, `project:${slugOf(pr.project)}`, `author:${pr.author}`, ...(isOpen(pr) ? keysOf(reasonOf(pr)) : [])]);
   const tracks = useMemo(
-    () => (design === "recommended" ? overviewRows(pulls, counted, single, { is, choose, moment }) : stationRows(pulls, counted, { is, choose, moment })),
-    [design, pulls, counted, single, view, project, author, slow, merged, moment],
+    () => overviewRows(pulls, counted, single, { is, choose, moment }),
+    [pulls, counted, single, view, project, author, slow, merged, moment],
   );
 
   const within = useMemo(() => {

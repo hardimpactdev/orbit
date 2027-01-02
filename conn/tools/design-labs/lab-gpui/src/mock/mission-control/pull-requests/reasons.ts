@@ -35,9 +35,6 @@ export const GROUPS = {
   "on-the-way": { label: "On their way", reasons: ["changes-requested", "in-progress", "queued", "draft"] },
   /** Before the merge: what its checks and its review take. */
   "not-ready": { label: "In checks or review", reasons: ["checks-failed", "conflicts", "review", "changes-requested", "in-progress"] },
-  checks: { label: "In checks", reasons: ["checks-failed", "conflicts", "in-progress"] },
-  reviews: { label: "In review", reasons: ["review", "changes-requested"] },
-  merging: { label: "To be merged", reasons: ["ready", "queued"] },
 } as const satisfies Record<string, { readonly label: string; readonly reasons: readonly Reason[] }>;
 export type Group = keyof typeof GROUPS;
 

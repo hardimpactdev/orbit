@@ -1,4 +1,4 @@
-// Mission Control's redesigned pull request page. The shipped one is `MissionControlPullRequest.tsx`.
+// Mission Control's pull request page.
 import { useState } from "react";
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
 import { findPast } from "./mission-control/pull-requests/fixture";
@@ -353,7 +353,7 @@ function Page({ record, ...props }: Props & { record: PullRequestRecord }) {
             <span className="mc-cut">{pr.repo}</span>
           </Property>
           {(labels.length > 0 || adding === "labels") && (
-            <Property icon="tag" original="layers" label="Labels">
+            <Property icon="tag" label="Labels">
               {labels.length > 0 && <FittingPills names={labels} />}
               {canEdit && (
                 <Menu

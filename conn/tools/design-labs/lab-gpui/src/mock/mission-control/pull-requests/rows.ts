@@ -1,4 +1,4 @@
-// The overview that is recommended: how many are open and what holds them, how many were merged, and how long that took
+// The overview: how many are open and what holds them, how many were merged, and how long that took
 // and where the time went.
 import { PERIODS } from "../recording/clock";
 import { countedRow, of } from "../recording/counted";

@@ -39,7 +39,7 @@ const PAGES = [
   [
     "pull-requests",
     "pullRequestsState",
-    ["section=stuck", "section=closed", "state.mission-control.pullRequestsOverview=by%20station"],
+    ["section=stuck", "section=closed"],
     ["nothing open", "many open", "nothing yet", "one project", "GitHub refused", "no access", "loading", "error"],
   ],
 ];
@@ -1041,7 +1041,7 @@ const runners = async () => {
 };
 
 /**
- * Runs in the page. Over the pull requests each name and number is as many as the list then has, in both designs: what holds
+ * Runs in the page. Over the pull requests each name and number is as many as the list then has: what holds
  * the open ones adds up to them, what was merged is counted once, and a second press shows all open ones again.
  */
 const pulls = async () => {
@@ -1137,25 +1137,6 @@ const pulls = async () => {
   await show("ready");
   if (one(".mcx-findings")) fail("refused", "it says so when all is well");
 
-  // The alternative: each station has its own, each name is a pull request and leads to it
-  const other = "&state.mission-control.pullRequestsOverview=by%20station";
-  for (const state of ["ready", "many open"]) {
-    await show(state, other);
-    const where = `by station, ${state}`;
-    const ids = all(".mcx-recording-track").map((track) => track.dataset.track);
-    if (ids.join() !== "checks,reviews,merging") fail("rows", `the rows are ${ids.join()}`, where);
-    let sum = 0;
-    for (const id of ids) {
-      if (names(id).some((entry) => !/ #\d+/.test(text(entry)) && !/^\d+ others/.test(text(entry)))) fail("rows", `${id} names ${names(id).map(text).join(", ")}`, where);
-      if (names(id).some((entry) => / #\d+/.test(text(entry)) && !/item=/.test(entry.getAttribute("href") ?? ""))) fail("rows", `a name of ${id} leads nowhere`, where);
-      await press(one(`${row(id)} button.mcx-recording-what`));
-      sum += said();
-      await press(one(`${row(id)} button.mcx-recording-what`));
-    }
-    const drafts = (await (async () => { await go(`panel=mission-control&view=pull-requests&section=draft&state.mission-control.pullRequestsState=${encodeURIComponent(state)}${other}`); await settle(); return said(); })());
-    await show(state, other);
-    if (sum + drafts !== said()) fail("one count", `${sum} at the stations and ${drafts} drafts, but ${said()} are open`, where);
-  }
   return problems;
 };
 
@@ -1317,7 +1298,7 @@ export function pageJobs({ results, crashes }) {
         if (view === "pull-requests") {
           await promised(page, "pull requests, a press narrows the list", pulls);
           await promised(page, "pull requests, narrow", pulls, "", 420);
-          await everywhere(page, "pull requests, whole numbers", numbers, ["pull-requests", "pull-requests&state.mission-control.pullRequestsOverview=by%20station"], [1900, 1180, 800, 420]);
+          await everywhere(page, "pull requests, whole numbers", numbers, ["pull-requests"], [1900, 1180, 800, 420]);
           await everywhere(page, "pull requests stand still", still, ["pull-requests"], [1900, 1180, 800, 420]);
         }
         if (view === "operations") for (const width of [1500, 700]) await promised(page, "operations, a press narrows the list", jobs, "", width);

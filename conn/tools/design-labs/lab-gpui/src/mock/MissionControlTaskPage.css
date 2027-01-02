@@ -1,8 +1,12 @@
 /* A provider's mark is as large as the icons around it. */
 .mc-agent-mark {
   display: grid;
+  flex: none;
   place-items: center;
   width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  color: var(--muted);
 }
 .mc-agent-mark[data-provider="claudeAgent"] {
   color: #d97757;

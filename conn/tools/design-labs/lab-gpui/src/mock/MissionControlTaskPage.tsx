@@ -1,4 +1,4 @@
-// Mission Control's redesigned task page. The shipped one is `MissionControlTask.tsx`.
+// Mission Control's task page.
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
 import { Icon } from "./Icon";
 import { Menu, type MenuEntry } from "./Menu";

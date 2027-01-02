@@ -154,13 +154,6 @@
   font-size: 14px;
   line-height: 20px;
 }
-.td .detail-tabs {
-  padding-inline: var(--td-pad);
-  box-shadow: none;
-}
-.td .detail-tabs > button:first-child {
-  padding-inline-start: 0;
-}
 .td-meta-row {
   display: flex;
   align-items: center;
@@ -204,9 +197,6 @@
 .td-meta-row dd > .td-quiet:not(.td-truncate) {
   flex: none;
   white-space: nowrap;
-}
-.td-dash {
-  color: color-mix(in srgb, var(--muted) 50%, transparent);
 }
 .td-pr-link {
   display: flex;
@@ -337,27 +327,26 @@
   clip-path: inset(50%);
   white-space: nowrap;
 }
-/* The Tasks panel's own page (Mission Control's shipped one, `.mc-task`, keeps the Mac app's look): the
-   left edge, the breadcrumbs and the bar's height of the pull request's page, and one weight for lines. */
-.td:not(.mc-task) {
+/* The left edge, the breadcrumbs and the bar's height of the pull request's page, and one weight for lines. */
+.td {
   --td-pad: calc(var(--control-inset) + 8px);
 }
-.td:not(.mc-task) .td-nav {
+.td .td-nav {
   min-height: var(--page-bar-height);
   box-sizing: border-box;
   padding: 0 var(--td-pad);
   border-color: var(--list-line);
 }
-.td:not(.mc-task) .td-meta {
+.td .td-meta {
   padding-inline: var(--td-pad);
 }
 .td-nav > .mc-trail {
   flex: 0 1 auto;
 }
-.td:not(.mc-task) :is(.td-db-id, .td-pr-link) {
+.td :is(.td-db-id, .td-pr-link) {
   border-radius: var(--control-corner);
 }
-.td:not(.mc-task) .td-button {
+.td .td-button {
   border-radius: var(--control-corner);
 }
 .desktop .td .td-tabs {

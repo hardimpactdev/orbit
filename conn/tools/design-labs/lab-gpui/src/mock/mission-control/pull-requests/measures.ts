@@ -31,7 +31,7 @@ export interface Counted {
   /** Orbit has only just begun to look: what was merged before it does not know. */
   readonly fresh: boolean;
   /** What the time of the merged ones went into. */
-  readonly stages: { readonly [key in keyof Stages | "ready" | "merging"]: Known };
+  readonly stages: { readonly [key in "ready" | "waited" | "queued"]: Known };
 }
 export function countedIn(pulls: readonly Pull[], history: History): Counted {
   const ended = pulls.filter((pr) => !isOpen(pr));
@@ -61,12 +61,9 @@ export function countedIn(pulls: readonly Pull[], history: History): Counted {
     merged: summaryOf(told(merged, (pr) => endedAt(pr)!, tookOf), history),
     closed: ended.filter((pr) => pr.state === "closed" && endedAt(pr)! >= first).length,
     stages: {
-      checks: stage(({ checks }) => checks),
-      review: stage(({ review }) => review),
       ready: stage(({ checks, review }) => checks + review),
       waited: stage(({ waited }) => waited),
       queued: stage(({ queued }) => queued),
-      merging: stage(({ waited, queued }) => waited + queued),
     },
   };
 }

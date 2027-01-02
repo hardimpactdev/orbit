@@ -6,12 +6,10 @@ import { hasPage, RegisteredPage } from "./mission-control/registry";
 import type { Trail } from "./MissionControlBreadcrumb";
 import { ConnectionContext, CONNECTIONS, type Connection } from "./MissionControlConnection";
 import { MissionControlBar, MissionControlSidebar, openSection } from "./MissionControlNav";
-import { MissionControlPullRequest, PULL_REQUEST_STATES } from "./MissionControlPullRequest";
 import { MissionControlPullRequestPage, pullRequestCrumb } from "./MissionControlPullRequestPage";
-import { MissionControlTask } from "./MissionControlTask";
 import { MissionControlTaskPage, taskCrumb } from "./MissionControlTaskPage";
-import { PROPERTY_ICONS, PropertyIconsContext, type PropertyIcons } from "./MissionControlProperties";
 import { REVIEW_STATES, TASK_STATES } from "./missionControlTasks";
+import { PULL_REQUEST_STATES } from "./pullRequestFixture";
 import { PullRequestsPage } from "./mission-control/pull-requests/PullRequests";
 import "./MissionControlPanel.css";
 
@@ -86,21 +84,10 @@ export function MissionControlPanel({
     active === "pull-requests" ? stateOf(PULL_REQUEST_STATES, item) : "",
     (state) => onPr(PULL_REQUEST_STATES[state as keyof typeof PULL_REQUEST_STATES]),
   );
-  // The redesigned detail pages, or the shipped ones they are compared with.
-  const redesigned = useLabChoice("Mission Control", "pages", "Detail pages", ["new", "current"]) !== "current";
-  const propertyIcons = useLabChoice(
-    "Mission Control",
-    "propertyIcons",
-    "Property icons",
-    PROPERTY_ICONS,
-    "balanced",
-    redesigned,
-  ) as PropertyIcons;
   const now = useLabChoice(connection.section, connection.key, connection.label, CONNECTIONS) as Connection;
   return (
     <ConnectionContext value={{ now, retry: () => writeChoice(connection, "live") }}>
-    <PropertyIconsContext value={propertyIcons}>
-      <div className="mc" data-property-icons={propertyIcons}>
+      <div className="mc">
         <div className="mc-layout">
           <MissionControlSidebar current={active} onOpen={onOpen} />
           <div className="mc-content">
@@ -108,7 +95,7 @@ export function MissionControlPanel({
             current={active}
             onOpen={onOpen}
             trail={
-              item && redesigned && !hasPage(active)
+              item && !hasPage(active)
                 ? active === "tasks"
                   ? { list: "Tasks", current: taskCrumb(Number(item)), onBack }
                   : { list: "Pull requests", current: pullRequestCrumb(item), onBack }
@@ -129,7 +116,7 @@ export function MissionControlPanel({
               {active === "tasks" &&
                 (!item ? (
                   board({ onTask, onPr })
-                ) : redesigned ? (
+                ) : (
                   <MissionControlTaskPage
                     key={item}
                     id={Number(item)}
@@ -139,15 +126,6 @@ export function MissionControlPanel({
                     onTask={onTask}
                     onPr={onPr}
                   />
-                ) : (
-                  <MissionControlTask
-                    key={item}
-                    id={Number(item)}
-                    section={section}
-                    onSection={(next) => onRoute({ view: active, item, section: next })}
-                    onBack={onBack}
-                    onOpenPr={onPr}
-                  />
                 ))}
               {active === "pull-requests" &&
                 (!item ? (
@@ -156,7 +134,7 @@ export function MissionControlPanel({
                     onView={(next) => onRoute({ view: active, section: next })}
                     onOpen={onPr}
                   />
-                ) : redesigned ? (
+                ) : (
                   <MissionControlPullRequestPage
                     id={item}
                     section={section}
@@ -165,20 +143,11 @@ export function MissionControlPanel({
                     onBack={onBack}
                     onTask={onTask}
                   />
-                ) : (
-                  <MissionControlPullRequest
-                    id={item}
-                    section={section}
-                    file={file}
-                    onSection={(next, path = "") => onRoute({ view: active, item, section: next, file: path })}
-                    onBack={onBack}
-                  />
                 ))}
             </div>
           </div>
         </div>
       </div>
-    </PropertyIconsContext>
     </ConnectionContext>
   );
 }

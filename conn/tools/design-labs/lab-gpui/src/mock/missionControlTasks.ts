@@ -128,10 +128,6 @@ const commit = (task: BoardTask, revision: number) => hexOf(task.id * 7919 + rev
 const minutesSince = (iso: string | undefined) =>
   iso === undefined ? 0 : Math.round((Date.parse(BOARD_NOW) - Date.parse(iso)) / 60_000);
 
-/** The stored time, as the evidence lists print it. */
-export const recordedAt = (minutesAgo: number) =>
-  new Date(Date.parse(BOARD_NOW) - minutesAgo * 60_000).toISOString().replace(".000Z", "Z");
-
 /** The board lists only this task's implementer; its page shows the reviewer as well. */
 const withReviewer = (task: BoardTask, history: "Complete" | "Unavailable"): readonly AgentRecord[] => [
   {

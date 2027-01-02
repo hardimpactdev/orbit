@@ -3,13 +3,13 @@
   color: var(--muted);
 }
 /* `middle` puts the slot's centre half an x-height above the baseline: on the lowercase letters. */
-.mc[data-property-icons="balanced"] dl dt:has(> .mc-property-icon) {
+.mc dl dt:has(> .mc-property-icon) {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.mc[data-property-icons="balanced"] .mc-property-icon {
+.mc .mc-property-icon {
   margin-inline-end: 6px;
   vertical-align: middle;
 }
@@ -49,7 +49,7 @@
 
 /* The property list. One label column for both pages: 120px, or the longest label when that is
    wider, so no label is ever cut. Rows are 28px with 6px between them at every width, whatever
-   stands in them: 34px from one to the next, as on the shipped pages. */
+   stands in them: 34px from one to the next. */
 .panel .mc-properties {
   display: grid;
   flex: none;
@@ -60,9 +60,6 @@
   padding: 0 var(--page-pad) 0 calc(var(--page-pad) - 2px);
   font-size: 14px;
   line-height: 20px;
-}
-.mc[data-property-icons="none"] .mc-properties {
-  padding-inline-start: var(--page-pad);
 }
 .panel .mc-properties > div {
   display: grid;
