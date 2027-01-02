@@ -520,6 +520,11 @@ impl BusEvents {
         match event {
             async_nats::Event::Connected => self.heard(true),
             async_nats::Event::Disconnected | async_nats::Event::Closed => self.heard(false),
+            // The connection stands, and a message on it was dropped, which may have ended somebody's access. Whoever follows the
+            // connection reads anew, as after a new one. Nobody else has lost anything.
+            async_nats::Event::SlowConsumer(_) => {
+                orbit_ai_forwarder::track_connection(&self.connection, event);
+            }
             _ => {}
         }
     }

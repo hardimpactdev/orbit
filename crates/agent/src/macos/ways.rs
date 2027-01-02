@@ -39,6 +39,9 @@ use crate::orders::ACK_WAIT;
 const AGAIN: Duration = Duration::from_secs(2);
 /// The pause after the bus took the node in and refused what it serves.
 const REFUSED: Duration = Duration::from_secs(5);
+/// How often the NATS client looks whether the server is still there. What the agent holds of the Hub's word, such as who may use the
+/// models, counts only while the connection stands, so one that died silently has to be noticed soon.
+const PING: Duration = Duration::from_secs(5);
 /// How long an agent on the bus tries to reach NATS at a time.
 const DIAL: Duration = Duration::from_secs(10);
 
@@ -93,6 +96,7 @@ impl Nats {
         let options = async_nats::ConnectOptions::with_nkey(seed)
             .custom_inbox_prefix(subject::inbox(&self.node))
             .name(orbit_proto::identity::client(&self.node))
+            .ping_interval(PING)
             .event_callback(move |event| {
                 events.on(&event);
                 refreshes.on_event(&event);

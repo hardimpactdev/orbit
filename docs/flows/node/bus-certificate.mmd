@@ -58,7 +58,7 @@ sequenceDiagram
     %%> - when NATS is away too and only the Hub is missing on the bus, the agent waits for the Hub on the bus
     %%> - its reports, settings, Conn relay, schedule runs, bulk requests and firewall confirmations go over the bus from then on. The Terminal admits nobody new until its next order, as with every new connection, and its open streams stay
     %%> - a Mac's agent also holds its WireGuard tunnel. The move, and a bus that goes elsewhere, leave the process and the tunnel as they are
-    %%> - a Mac whose tunnel is WireGuard's own app opens private routes only while the tunnel leads to the Hub: to the NATS server before the move, and to the Hub's HTTP origin and every address in `endpoints` after it
+    %%> - a Mac whose tunnel is WireGuard's own app opens private routes, and lets somebody new use its Simulators, only while the tunnel leads to the Hub: to the NATS server before the move, and to the Hub's HTTP origin and every address in `endpoints` after it
     %%> - an agent that is on the bus stays there while it runs, and its connection comes back by itself. NATS being away does not end it
     Note over N: Finish what waits in JetStream<br/>then close the NATS connection
     %%> What happens:

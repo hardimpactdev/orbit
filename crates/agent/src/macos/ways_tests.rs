@@ -851,41 +851,38 @@ fn facts() -> AgentFacts {
     }
 }
 
-/// An independent WireGuard tunnel has to lead to where the agent reaches its Hub at that moment: to NATS alone, then to the Hub's
-/// origin and every certified address of the bus, and to the next one once the bus moved. Who asks is the production check, for the
-/// clones' routes and the device relay alike.
-#[test]
-fn an_independent_tunnel_must_lead_to_wherever_the_agent_goes_now() {
-    use tunnel_tests::{FakeProbe, route_get_fixture};
+/// A Mac whose tunnel is WireGuard's own app, as far as it has to lead to where the agent goes.
+struct Independent {
+    probe: Arc<tunnel_tests::FakeProbe>,
+    http: Arc<crate::test_bus::Desk>,
+    origin: HubOrigin,
+    /// Where the Hub's HTTP is, by a name that leads to [`HUB`].
+    url: String,
+    bus: Arc<Bus>,
+    events: Arc<BusEvents>,
+    /// Of a Mac that has both ways.
+    both: ControlTargets,
+}
 
-    on_a_mac(async |mac| {
-        let listen = Ipv4Addr::new(10, 200, 0, 6);
-        let [nats, hub, one, two] = [2, 3, 7, 8].map(|last| Ipv4Addr::new(10, 200, 0, last));
-        let probe = Arc::new(FakeProbe::healthy(listen, "utun4", nats));
-        let route = |ip: Ipv4Addr, interface: &str| {
-            let fixture = route_get_fixture(ip.into(), interface, "UP,HOST,DONE");
-            let mut state = probe.state.lock().unwrap();
-            state.routes.insert(ip.into(), Ok(fixture));
-        };
-        for ip in [hub, one, two] {
-            route(ip, "en0");
-        }
-        // The certificate names these, and nobody connects there.
-        let says = |ips: &[Ipv4Addr]| {
-            let endpoints = ips.iter().map(|ip| format!("quic://{ip}:4470"));
-            *mac.http.desk.endpoints.lock().unwrap() = endpoints.collect();
-        };
-        says(&[one]);
+const LISTEN: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 6);
+const NATS: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 2);
+const HUB: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 3);
+/// Where the bus is. The certificates name these, and nobody connects there.
+const ONE: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 7);
+const TWO: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 8);
+
+impl Independent {
+    /// Only NATS is reached through the tunnel, the bus is at [`ONE`], and the Mac knows no origin.
+    fn new(mac: &World) -> Self {
+        let probe = Arc::new(tunnel_tests::FakeProbe::healthy(LISTEN, "utun4", NATS));
         let port = mac.http.url.rsplit(':').next().unwrap().parse().unwrap();
-        let told = json!({"hub_url": format!("http://localhost:{port}")});
-        let resolved = Ok(vec![IpAddr::V4(hub)]);
+        let resolved = Ok(vec![IpAddr::V4(HUB)]);
         probe
             .state
             .lock()
             .unwrap()
             .resolved
             .insert(("localhost".into(), port), resolved);
-
         let origin = HubOrigin::default();
         let seed = credentials::nats_seed(&config::nats_key_path(&mac.state)).unwrap();
         let bus = Bus::start(Settings {
@@ -904,66 +901,226 @@ fn an_independent_tunnel_must_lead_to_wherever_the_agent_goes_now() {
         });
         let bus = Arc::new(bus.unwrap());
         let events = crate::macos::tests::events();
-        let both = ControlTargets {
-            nats: Some(format!("nats://{nats}:4222")),
-            hub: origin.clone(),
-            bus: Some(Arc::clone(&bus)),
-            events: Arc::clone(&events),
+        let own = Self {
+            probe,
+            http: Arc::clone(&mac.http.desk),
+            url: format!("http://localhost:{port}"),
+            both: ControlTargets {
+                nats: Some(format!("nats://{NATS}:4222")),
+                hub: origin.clone(),
+                bus: Some(Arc::clone(&bus)),
+                events: Arc::clone(&events),
+            },
+            origin,
+            bus,
+            events,
         };
+        for ip in [HUB, ONE, TWO] {
+            own.route(ip, "en0");
+        }
+        own.bus_is_at(&[ONE]);
+        own
+    }
+
+    fn route(&self, ip: Ipv4Addr, interface: &str) {
+        let fixture = tunnel_tests::route_get_fixture(ip.into(), interface, "UP,HOST,DONE");
+        let mut state = self.probe.state.lock().unwrap();
+        state.routes.insert(ip.into(), Ok(fixture));
+    }
+
+    /// What the next certificate says.
+    fn bus_is_at(&self, ips: &[Ipv4Addr]) {
+        let endpoints = ips.iter().map(|ip| format!("quic://{ip}:4470"));
+        *self.http.endpoints.lock().unwrap() = endpoints.collect();
+    }
+
+    fn told(&self) {
+        let told = json!({"hub_url": self.url});
+        self.origin.keep_ordered(&told, |_| Ok(())).unwrap();
+    }
+
+    /// The Hub's origin, and the bus at `ips`.
+    fn to(&self, ips: &[Ipv4Addr]) -> Vec<String> {
+        let bus = ips.iter().map(|ip| format!("quic://{ip}:4470"));
+        std::iter::once(self.url.clone()).chain(bus).collect()
+    }
+
+    async fn certified(&self, control: &ControlTargets, ips: &[Ipv4Addr]) {
+        eventually("the bus is certified", || control.now() == self.to(ips)).await;
+    }
+
+    /// The production check, on this Mac's probes.
+    fn admitter(&self, control: &ControlTargets) -> vmpal::TunnelAdmitter {
+        let (control, probe) = (control.clone(), Arc::clone(&self.probe));
+        vmpal::TunnelAdmitter::with_probe(|| None, move || control.now(), probe)
+    }
+}
+
+/// An independent WireGuard tunnel has to lead to where the agent reaches its Hub at that moment: to NATS alone, then to the Hub's
+/// origin and every certified address of the bus, and to the next one once the bus moved. Who asks is the production check, for the
+/// clones' routes and the device relay alike.
+#[test]
+fn an_independent_tunnel_must_lead_to_wherever_the_agent_goes_now() {
+    on_a_mac(async |mac| {
+        let own = Independent::new(mac);
+        let (both, nats) = (own.both.clone(), format!("nats://{NATS}:4222"));
         let bus_only = ControlTargets {
             nats: None,
             ..both.clone()
         };
-        let check = |control: &ControlTargets| {
-            let (control, probe) = (control.clone(), Arc::clone(&probe));
-            let admits = vmpal::TunnelAdmitter::with_probe(|| None, move || control.now(), probe);
-            vmpal::Admitter::check(&admits, listen)
-        };
+        let check =
+            |control: &ControlTargets| vmpal::Admitter::check(&own.admitter(control), LISTEN);
         let refused = |control: &ControlTargets, why: &str| {
             let error = check(control).unwrap_err();
             assert!(error.contains(why), "{error}");
         };
 
         // An upgraded Mac that was told no origin yet.
-        assert_eq!(both.now(), [format!("nats://{nats}:4222")]);
+        assert_eq!(both.now(), [nats]);
         assert_eq!(check(&both), Ok(()));
         assert_eq!(bus_only.now(), [""; 0]);
         refused(&bus_only, "knows no Orbit control endpoint");
 
         // Told, and still on NATS.
-        origin.keep_ordered(&told, |_| Ok(())).unwrap();
+        own.told();
         assert_eq!(check(&both), Ok(()));
-        let to = |ips: &[Ipv4Addr]| {
-            let bus = ips.iter().map(|ip| format!("quic://{ip}:4470"));
-            let all = std::iter::once(format!("http://localhost:{port}")).chain(bus);
-            all.collect::<Vec<_>>()
-        };
-        refused(&bus_only, &format!("{hub} routes via en0"));
-        eventually("the bus is certified", || bus_only.now() == to(&[one])).await;
+        refused(&bus_only, &format!("{HUB} routes via en0"));
+        own.certified(&bus_only, &[ONE]).await;
         assert_eq!(both.now().len(), 1);
 
         // On the bus: NATS counts no more, whether its route is good or not.
-        let _way = events.bus(&bus.client().await, NODE);
-        assert_eq!(both.now(), to(&[one]));
-        refused(&both, &format!("{hub} routes via en0"));
-        route(hub, "utun4");
-        refused(&both, &format!("{one} routes via en0"));
-        route(one, "utun4");
-        route(nats, "en0");
+        let _way = own.events.bus(&own.bus.client().await, NODE);
+        assert_eq!(both.now(), own.to(&[ONE]));
+        refused(&both, &format!("{HUB} routes via en0"));
+        own.route(HUB, "utun4");
+        refused(&both, &format!("{ONE} routes via en0"));
+        own.route(ONE, "utun4");
+        own.route(NATS, "en0");
         assert_eq!(check(&both), Ok(()));
         assert_eq!(check(&bus_only), Ok(()));
 
         // The bus moves, for a while to where no tunnel leads.
-        says(&[one, two]);
-        eventually("both are certified", || both.now() == to(&[one, two])).await;
-        refused(&both, &format!("{two} routes via en0"));
-        route(two, "utun4");
+        own.bus_is_at(&[ONE, TWO]);
+        own.certified(&both, &[ONE, TWO]).await;
+        refused(&both, &format!("{TWO} routes via en0"));
+        own.route(TWO, "utun4");
         assert_eq!(check(&both), Ok(()));
-        says(&[two]);
-        eventually("the first one is gone", || both.now() == to(&[two])).await;
-        route(one, "en0");
+        own.bus_is_at(&[TWO]);
+        own.certified(&both, &[TWO]).await;
+        own.route(ONE, "en0");
         assert_eq!(check(&both), Ok(()));
     });
+}
+
+/// The device relay listens all the while, for the same order of the Hub. It lets nobody new in from the moment that the agent goes to
+/// where the tunnel does not lead, and again once it does. Who watches already goes on. A token that it refused for that is still good.
+#[test]
+fn a_listening_device_relay_admits_nobody_while_the_tunnel_leads_elsewhere() {
+    use crate::macos::devices::tests::relay::Rig;
+    use tokio::io::AsyncReadExt as _;
+
+    on_a_mac(async |mac| {
+        let own = Independent::new(mac);
+        let tunnel = own.admitter(&own.both);
+        // The relay of a test listens on loopback, which is on no tunnel.
+        let relay = Rig::start_behind(false, move |ip| {
+            assert_eq!(ip, Ipv4Addr::LOCALHOST);
+            vmpal::Admitter::check(&tunnel, LISTEN)
+        })
+        .await;
+        let admits = async |why: &str| {
+            assert_eq!(relay.looks(&relay.pass()).await.0, 200, "{why}");
+            assert!(relay.opens_typed().await, "{why}");
+        };
+        let refuses = async |why: &str| {
+            let pass = relay.pass();
+            let (_, before) = relay.looks("").await;
+            assert_eq!(relay.looks(&pass).await, (503, before), "{why}");
+            assert!(!relay.opens_typed().await, "{why}");
+            pass
+        };
+        admits("on NATS").await;
+        let mut video = relay.watches().await;
+
+        // The switch.
+        own.told();
+        let client = own.bus.client().await;
+        admits("told, and still on NATS").await;
+        let _way = own.events.bus(&client, NODE);
+        refuses("neither the Hub nor the bus is behind the tunnel").await;
+        own.route(HUB, "utun4");
+        let pass = refuses("the bus is not").await;
+        own.route(ONE, "utun4");
+        assert_eq!(relay.looks(&pass).await.0, 200, "it was not used up");
+        admits("both are").await;
+
+        // The bus moves.
+        own.bus_is_at(&[ONE, TWO]);
+        own.certified(&own.both, &[ONE, TWO]).await;
+        refuses("the second address is not").await;
+        own.route(TWO, "utun4");
+        admits("every address is").await;
+        own.bus_is_at(&[TWO]);
+        own.certified(&own.both, &[TWO]).await;
+        own.route(ONE, "en0");
+        admits("the one before counts no more").await;
+
+        let mut more = vec![0; 1024 * 1024];
+        timeout(SOON, video.read_exact(&mut more))
+            .await
+            .unwrap()
+            .unwrap();
+        let log = String::from_utf8_lossy(&mac.log.lock().unwrap()).into_owned();
+        let listens = log.matches("the device relay listens on the Mac's WireGuard address");
+        assert_eq!(listens.count(), 1, "one listener served all of it");
+    });
+}
+
+/// The managed tunnel needs no other proof than its own interface: a request to the relay runs no command and looks up no target.
+#[test]
+fn the_device_relay_of_a_managed_tunnel_asks_nobody() {
+    use crate::macos::devices::tests::relay::Rig;
+
+    on_a_mac(async |_| {
+        let probe = Arc::new(tunnel_tests::FakeProbe::healthy(LISTEN, "utun4", NATS));
+        let interface = Arc::new(Mutex::new("utun4".to_owned()));
+        let (managed, probes) = (Arc::clone(&interface), Arc::clone(&probe));
+        let tunnel = vmpal::TunnelAdmitter::with_probe(
+            move || Some(managed.lock().unwrap().clone()),
+            || panic!("the managed tunnel needs no control target"),
+            probes,
+        );
+        let relay =
+            Rig::start_behind(false, move |_| vmpal::Admitter::check(&tunnel, LISTEN)).await;
+        for _ in 0..3 {
+            assert_eq!(relay.looks(&relay.pass()).await.0, 200);
+        }
+        // The address is on another interface than the tunnel's now.
+        *interface.lock().unwrap() = "utun9".into();
+        assert_eq!(relay.looks(&relay.pass()).await.0, 503);
+        *interface.lock().unwrap() = "utun4".into();
+        assert_eq!(relay.looks(&relay.pass()).await.0, 200);
+        assert_eq!(probe.scutil_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(probe.route_calls.load(Ordering::SeqCst), 0);
+    });
+}
+
+/// The one NATS connection also carries who may use the models, so the agent notices soon that it died.
+#[test]
+fn a_nats_connection_that_died_silently_is_noticed_soon() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().display().to_string();
+    let seed = config::write_nats_seed(&state, &NodeKey::generate().unwrap().seed()).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
+    let nats = super::Nats {
+        url: NOWHERE.into(),
+        node: NODE.into(),
+        seed,
+        events: crate::macos::tests::events(),
+    };
+    let (options, _) = nats.options().unwrap();
+    assert!(format!("{options:?}").contains("\"ping_interval\": 5s"));
 }
 
 #[allow(dead_code, reason = "a compile-time check")]

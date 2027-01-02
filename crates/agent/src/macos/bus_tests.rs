@@ -1059,6 +1059,162 @@ fn the_move_to_the_bus_keeps_open_terminals_and_admits_nobody_new_without_an_ord
     });
 }
 
+/// What the Hub says of the node's model access, whoever asks over whatever.
+#[derive(Clone)]
+struct ModelAccess {
+    says: Arc<Mutex<orbit_ai_forwarder::AccessState>>,
+    asked: Arc<AtomicUsize>,
+}
+
+impl ModelAccess {
+    /// Instance 7 may use the models with `key`.
+    fn of(key: &orbit_ai_forwarder::InstanceCredential) -> Self {
+        let digest = key.digest();
+        let says = orbit_ai_forwarder::AccessState {
+            version: orbit_ai_forwarder::AccessVersion {
+                hub: uuid::Uuid::from_u128(1),
+                revision: 1,
+            },
+            origin: None,
+            router: Some(orbit_ai_forwarder::SealedRouter {
+                url: "http://router.test".into(),
+                sealed_key: "synthetic-router-key".into(),
+            }),
+            router_pending: false,
+            credentials: [(7, orbit_ai_forwarder::HeldCredential { digest })].into(),
+            unissued: Default::default(),
+            instances: [7].into(),
+        };
+        Self {
+            says: Arc::new(Mutex::new(says)),
+            asked: Arc::default(),
+        }
+    }
+
+    fn answer(&self) -> Vec<u8> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        serde_json::to_vec(&*self.says.lock().unwrap()).unwrap()
+    }
+}
+
+/// An agent works over `over`, as its way from before the bus. The Hub ends an Instance's model access, and the word of it is dropped
+/// here because the connection brought too much at once. The client says only that it dropped something. From then on the agent trusts
+/// nothing it holds and asks again. Nobody else takes that for a lost connection, and after the move NATS says nothing that counts.
+async fn honors_a_revocation_that_was_dropped(mac: &mut World, over: Uplink, hub: ModelAccess) {
+    use async_nats::Event;
+    use orbit_agent::remote_control_terminal::converge;
+    use orbit_ai_forwarder::{Access, CredentialDecision, InstanceCredential, Upstream};
+    use orbit_proto::remote_control::RemoteControlTerminalOrder as Order;
+
+    let fixture = terminal::Mac::new();
+    let agent = terminal::Agent::on(&fixture);
+    let (refresh, mut refreshes) = mpsc::unbounded_channel();
+    let (connection, connected) = watch::channel((1, true));
+    let events = Arc::new(BusEvents {
+        terminal: Arc::clone(&agent.terminal),
+        connected: Arc::new(AtomicBool::new(true)),
+        connection,
+        sync: Arc::clone(&mac.ctx.sync),
+        refresh,
+        on_bus: Mutex::new(false),
+    });
+    let line = orbit_agent::transport::Line::new(Way::nats(over, connected));
+    let access = Arc::new(Access::default());
+    let (held, uplink, connection) = (Arc::clone(&access), line.uplink(), line.connection());
+    let _follows = AbortOnDrop(tokio::spawn(async move {
+        let open = |sealed: &str| Some(sealed.to_owned());
+        let ended = orbit_ai_forwarder::follow_access_over(&uplink, connection, &held, &open).await;
+        panic!("nobody follows the access: {ended:?}");
+    }));
+    let key = model_key();
+    let goes = |key: &InstanceCredential| Access::upstream(&access, key, |_| false);
+    let admitted = || matches!(goes(&key), Upstream::Direct(_));
+    eventually("the Instance may use the models", admitted).await;
+    let [ann, bob] = [8, 9].map(|last| Ipv4Addr::new(10, 44, 0, last));
+    let order = Order::enabled("orbit", terminal::NODE, [ann, bob]);
+    converge(&agent.terminal, order.clone()).await;
+    let mut kept = agent.session(ann);
+    while agent.report_was_wanted() {}
+
+    {
+        let mut says = hub.says.lock().unwrap();
+        says.credentials.clear();
+        says.version.revision += 1;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(admitted(), "nobody told the agent");
+    events.on(&Event::SlowConsumer(1));
+    let refused = || goes(&key) == Upstream::Refused(CredentialDecision::Revoked);
+    eventually("the revocation is honored", refused).await;
+    let online = || events.connected.load(Ordering::SeqCst);
+    assert!(online() && line.connection().borrow().1);
+    assert!(refreshes.try_recv().is_err() && !agent.report_was_wanted());
+    assert_eq!(agent.terminal.report().digest, Some(order.digest()));
+    kept.assert_open();
+    agent.session(bob);
+
+    // The move, and what NATS says while it closes.
+    line.go(events.bus(&mac.line.node, NODE));
+    let heard = tokio::time::timeout(SOON, refreshes.recv()).await;
+    heard.expect("the bus's connection is heard of").unwrap();
+    eventually("the bus's word counts", refused).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = (
+        *line.connection().borrow(),
+        hub.asked.load(Ordering::SeqCst),
+    );
+    for late in [Event::SlowConsumer(2), Event::Disconnected, Event::Closed] {
+        events.on(&late);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = (
+        *line.connection().borrow(),
+        hub.asked.load(Ordering::SeqCst),
+    );
+    assert_eq!(after, before, "NATS counts no more");
+    assert!(online() && refused());
+    kept.assert_open();
+}
+
+fn model_key() -> orbit_ai_forwarder::InstanceCredential {
+    orbit_ai_forwarder::InstanceCredential::new(format!("instance-7.{}", "A".repeat(43)))
+}
+
+#[test]
+fn a_dropped_revocation_is_honored_once_the_client_says_that_it_dropped_something() {
+    on_a_mac(async |mac| {
+        let hub = ModelAccess::of(&model_key());
+        let says = hub.clone();
+        mac.line
+            .answer(ask::MODEL_ACCESS, move |_| Ok(says.answer()))
+            .await;
+        // Another connection of the node's stands for NATS, and nobody sends a notice.
+        let over = mac.line.dial()().await.unwrap();
+        honors_a_revocation_that_was_dropped(mac, over, hub).await;
+    });
+}
+
+/// As above over a real NATS connection, whose session takes each change by itself and asks for the whole only when told to.
+#[test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+fn live_nats_a_dropped_revocation_is_honored_once_the_client_says_that_it_dropped_something() {
+    on_a_mac(async |mac| {
+        let nats = Nats::start().await;
+        let broker = Broker::new(&nats).await;
+        let hub = ModelAccess::of(&model_key());
+        let (says, same) = (hub.clone(), hub.clone());
+        let endpoint = ask::endpoint(ask::MODEL_ACCESS).unwrap();
+        let subject = format!("orbit.agent.{NODE}.{endpoint}");
+        broker.answer(subject, move |_| says.answer()).await;
+        mac.line
+            .answer(ask::MODEL_ACCESS, move |_| Ok(same.answer()))
+            .await;
+        let client = async_nats::connect(&nats.url).await.unwrap();
+        let over = Uplink::over_nats(client, "orbit", NODE);
+        honors_a_revocation_that_was_dropped(mac, over, hub).await;
+    });
+}
+
 /// The Mac's own claims, journal and `node.remove`, without the end of the agent: that would take down what the host of the tests has.
 struct Removal(MacOrderHandler, Arc<AtomicUsize>);
 
