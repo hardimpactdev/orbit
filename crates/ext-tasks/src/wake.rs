@@ -1214,6 +1214,15 @@ async fn wake_and_resume(
     }
     // A step that fails, such as a publication retry that fails again, still lets the waiting task park below.
     let resumed = workflow::resume(host, task).await;
+    if let Err(error) =
+        crate::retries::settle_turn_dispatch(task, crate::retries::DispatchAttempt::Final).await
+    {
+        tracing::warn!(
+            task,
+            code = error.code,
+            "Could not settle turn dispatch retries after wake resumed"
+        );
+    }
     drop(recovery);
     if let Err(error) = tasks::transaction(crate::deliveries::observe(task)).await {
         tracing::warn!(

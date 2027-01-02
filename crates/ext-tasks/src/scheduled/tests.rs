@@ -281,10 +281,8 @@ async fn a_prepared_task_is_bound_to_its_instance_with_its_first_turn(_app: Appl
         .unwrap()
         .unwrap();
     assert!(state.contains("Implement the requested work."), "{state}");
-    let attention = tasks::find(task).await.unwrap().attention.unwrap();
-    assert_eq!(attention.reason, crate::model::AttentionReason::TurnFailed);
-    let message = attention.message.unwrap();
-    assert!(message.starts_with("credential_missing "), "{message}");
+    assert!(state.contains("credential_missing "), "{state}");
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
     assert!(!fake.calls().contains(&"task_turn"));
     let retries = sql("SELECT count(*) FROM task_retries WHERE task_id = ?1").unwrap();
     assert_eq!(retries.bind(task).scalar::<i64>().await.unwrap(), Some(1));

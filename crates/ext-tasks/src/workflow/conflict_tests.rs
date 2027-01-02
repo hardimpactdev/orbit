@@ -624,6 +624,7 @@ async fn a_conflict_round_that_cannot_repeat_or_continue_is_a_problem(_app: Appl
         prompt: Some("Merge".into()),
         event_id: None,
         buffered: Vec::new(),
+        last_failure: None,
     };
     store::save(task, &unsent).await.unwrap();
     assert_eq!(event(&fake, task).await, ConflictCheck::Repairing);

@@ -963,7 +963,20 @@ async fn a_replayed_relay_request_adds_no_turn_row() {
         conn.lose.store(1, Ordering::SeqCst);
         deliver(&app, &conn, instance, C1).await;
         let reviews = conn.deliveries().len();
-        assert_eq!(show(&s, &task).await["attention"]["reason"], "turn_failed");
+        let shown = show(&s, &task).await;
+        assert_eq!(shown["needs_attention"], false, "{shown}");
+        assert!(shown["attention"].is_null(), "{shown}");
+        assert_eq!(
+            db::sql(
+                "SELECT COUNT(*) FROM task_retries WHERE task_id = ?1 AND kind = 'turn_dispatch'"
+            )
+            .unwrap()
+            .bind(task.as_i64().unwrap())
+            .scalar::<i64>()
+            .await
+            .unwrap(),
+            Some(1)
+        );
         let lost = conn.last();
         assert_eq!(
             rows().await,
@@ -1375,7 +1388,20 @@ async fn unacknowledged_request_replays_its_recorded_selection(how: Unacknowledg
                 .push_back(("conn.unavailable", "Conn is unreachable.")),
         }
         deliver(&app, &conn, instance, C1).await;
-        assert_eq!(show(&s, &task).await["attention"]["reason"], "turn_failed");
+        let shown = show(&s, &task).await;
+        assert_eq!(shown["needs_attention"], false, "{shown}");
+        assert!(shown["attention"].is_null(), "{shown}");
+        assert_eq!(
+            db::sql(
+                "SELECT COUNT(*) FROM task_retries WHERE task_id = ?1 AND kind = 'turn_dispatch'"
+            )
+            .unwrap()
+            .bind(task.as_i64().unwrap())
+            .scalar::<i64>()
+            .await
+            .unwrap(),
+            Some(1)
+        );
         let sent = conn.received().pop().unwrap();
         assert_eq!(sent["target"]["model"], a, "{how:?}: {sent}");
         let request = sent["request_id"].as_str().unwrap().to_owned();

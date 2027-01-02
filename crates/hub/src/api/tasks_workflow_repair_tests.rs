@@ -231,7 +231,12 @@ async fn a_repair_task_goes_on_in_the_prepared_instance_until_it_ends() {
             let shown = show(&s, &json!(task)).await;
             assert_eq!(shown["status"], "running", "{shown}");
             assert_eq!(shown["mode"], "autopilot");
-            assert_eq!(shown["attention"]["reason"], "turn_failed", "{shown}");
+            assert_eq!(shown["needs_attention"], false, "{shown}");
+            assert!(shown["attention"].is_null(), "{shown}");
+            assert_eq!(
+                count("SELECT count(*) FROM task_retries WHERE kind = 'turn_dispatch'").await,
+                1
+            );
             let brief = shown["brief"].as_str().unwrap();
             assert!(brief.chars().count() <= 8000 && !brief.contains(SECRET), "{brief}");
             assert!(brief.contains(&base) && brief.contains(&head), "{brief}");

@@ -821,6 +821,37 @@ impl TurnProgress {
     }
 }
 
+/// Safe public diagnostic from the latest failed automatic dispatch attempt while
+/// [`crate::retries::RetryKind::TurnDispatch`] retries wait. Never stores raw error text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingDispatchFailure {
+    message: String,
+    reason: TurnFailureReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+}
+
+impl PendingDispatchFailure {
+    fn new(message: impl Into<String>, failure: TurnFailure) -> Self {
+        Self {
+            message: message.into(),
+            reason: failure.reason,
+            class: failure.class,
+            code: failure.code,
+        }
+    }
+
+    fn turn_failure(&self) -> TurnFailure {
+        TurnFailure {
+            reason: self.reason,
+            class: self.class.clone(),
+            code: self.code.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 enum Turn {
     Pending {
@@ -832,6 +863,10 @@ enum Turn {
         event_id: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         buffered: Vec<BufferedObservation>,
+        /// Safe diagnostic from the latest failed automatic dispatch attempt while
+        /// `TurnDispatch` retries wait, surfaced only if retries exhaust.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_failure: Option<Box<PendingDispatchFailure>>,
     },
     Accepted {
         run_id: String,
@@ -1067,6 +1102,7 @@ impl ActiveAgent {
             prompt: Some(prompt),
             event_id: None,
             buffered: Vec::new(),
+            last_failure: None,
         };
     }
 
@@ -1515,6 +1551,7 @@ async fn queue_with_guidance(
             prompt: Some(prompt),
             event_id: None,
             buffered: Vec::new(),
+            last_failure: None,
         },
     });
     let status = match role {
@@ -2979,35 +3016,63 @@ fn dispatch_inner<'a>(
             };
             match accepted {
                 Err(error) => {
+                    let action = if conflict_round {
+                        "Use task:resolve-conflicts to resume it."
+                    } else if !has_saved_prompt {
+                        "Replay task:turn with the same request_id and prompt to send it."
+                    } else {
+                        "Use task:start to retry it."
+                    };
                     let generic = if restoring {
-                        "Could not return the task pull request to draft. Orbit retries automatically."
+                        format!("Could not return the task pull request to draft. {action}")
                     } else if conflict_round {
-                        "Conn did not acknowledge the conflict round's implementer prompt. Use task:resolve-conflicts to resume it."
+                        "Conn did not acknowledge the conflict round's implementer prompt. Use task:resolve-conflicts to resume it.".to_owned()
                     } else if active.correcting {
-                        "Conn did not acknowledge the handoff correction, so the agent may or may not have it. Look at its conversation, then use task:start to send the same correction again."
+                        "Conn did not acknowledge the handoff correction, so the agent may or may not have it. Look at its conversation, then use task:start to send the same correction again.".to_owned()
                     } else if has_saved_prompt {
                         "Conn did not acknowledge the agent prompt. Use task:start to retry it."
+                            .to_owned()
                     } else {
-                        "Conn did not acknowledge the interactive follow-up prompt. Replay task:turn with the same request_id and prompt to reconcile it."
+                        "Conn did not acknowledge the interactive follow-up prompt. Replay task:turn with the same request_id and prompt to reconcile it.".to_owned()
                     };
                     let refused = conn_refusal(&error);
-                    let credential = credential_refusal(&error, |retryable| {
+                    let credential = credential_refusal(&error, || {
                         if conflict_round {
                             "Use task:resolve-conflicts to resume the conflict round's prompt."
                         } else if !has_saved_prompt {
                             "Replay task:turn with the same request_id and prompt to send the turn."
-                        } else if retryable {
-                            "Orbit retries the agent prompt automatically; task:start retries it now."
                         } else {
                             "Use task:start to retry the agent prompt."
                         }
                     });
+                    let pre_conn = (!restoring)
+                        .then(|| pre_conn_refusal(&error, action))
+                        .flatten();
                     let message = refused
                         .as_deref()
                         .or(credential.as_ref().map(|c| c.message.as_str()))
-                        .unwrap_or(generic);
+                        .or(pre_conn.as_deref())
+                        .unwrap_or(generic.as_str());
+                    let stopped_before_conn = restoring
+                        || credential.as_ref().is_some_and(|c| c.retryable)
+                        || pre_conn.is_some();
+                    // A positive refusal, a credential only an operator can restore, an interactive
+                    // edit-loop turn, a conflict round's initial implementer, or a correction whose
+                    // delivery is uncertain flags `turn_failed` at once for its operator. Every
+                    // other saved automated prompt waits for its bounded `TurnDispatch` retries
+                    // without raising `needs_attention` or a `stopped` failure row unless retries
+                    // exhaust.
+                    let will_retry = !workflow.is_interactive_editing()
+                        && refused.is_none()
+                        && credential.as_ref().is_none_or(|c| c.retryable)
+                        && has_saved_prompt
+                        && (!conflict_round || restoring)
+                        && (!active.correcting || stopped_before_conn);
                     tasks::transaction(async {
-                        if !store::workflow(task).await?.as_ref().is_some_and(current) {
+                        let Some(mut saved) = store::workflow(task).await? else {
+                            return Ok(());
+                        };
+                        if !current(&saved) {
                             return Ok(());
                         }
                         tracing::warn!(
@@ -3025,17 +3090,16 @@ fn dispatch_inner<'a>(
                             )
                             .await?;
                         }
-                        // A positive refusal, a credential only an operator can restore, or a turn no automatic
-                        // retry sends, waits for its operator. The turn stays pending, so task:start resends it.
-                        // A correction whose delivery is uncertain is one of those; a missing credential stopped it
-                        // before it was sent.
-                        if refused.is_none()
-                            && credential
-                                .as_ref()
-                                .map_or(!active.correcting, |c| c.retryable)
-                            && has_saved_prompt
-                            && (!conflict_round || restoring)
-                        {
+                        if will_retry {
+                            if let Step::Agent(active) = &mut saved.step
+                                && let Turn::Pending { last_failure, .. } = &mut active.turn
+                            {
+                                *last_failure = Some(Box::new(PendingDispatchFailure::new(
+                                    message,
+                                    TurnFailure::dispatch(&error),
+                                )));
+                            }
+                            store::save(task, &saved).await?;
                             crate::retries::record(
                                 task,
                                 crate::retries::RetryKind::TurnDispatch,
@@ -3043,11 +3107,21 @@ fn dispatch_inner<'a>(
                                 None,
                             )
                             .await?;
+                            store::state(agent_id, AgentState::Working).await?;
+                            if !tasks::find(task).await?.owner_unreachable() {
+                                recompute_attention(task).await?;
+                            }
                         } else {
+                            if let Step::Agent(active) = &mut saved.step
+                                && let Turn::Pending { last_failure, .. } = &mut active.turn
+                                && last_failure.take().is_some()
+                            {
+                                store::save(task, &saved).await?;
+                            }
                             crate::retries::done(task, crate::retries::RetryKind::TurnDispatch)
                                 .await?;
+                            fail_dispatch(task, agent_id, message, &error).await?;
                         }
-                        fail_dispatch(task, agent_id, message, &error).await?;
                         changed(task).await
                     })
                     .await?;
@@ -4026,12 +4100,11 @@ struct CredentialRefusal {
     retryable: bool,
 }
 
-/// The credential refusal of `error`, if it is one. `retry` says how the turn goes out again: by its automatic retry
-/// or `task:start` only for a saved prompt outside a conflict round, else by `task:resolve-conflicts` or a replay of
-/// `task:turn`; it is told whether a wait may fix the credential.
+/// The credential refusal of `error`, if it is one. `action` names the manual resume verb once
+/// automatic retries are absent or exhausted.
 fn credential_refusal(
     error: &Refusal,
-    retry: impl FnOnce(bool) -> &'static str,
+    action: impl FnOnce() -> &'static str,
 ) -> Option<CredentialRefusal> {
     let (code, retryable) = match error.code {
         "ai_router.credential_missing" => ("credential_missing", true),
@@ -4041,9 +4114,49 @@ fn credential_refusal(
         _ => return None,
     };
     Some(CredentialRefusal {
-        message: format!("{code} {} {}", error.message, retry(retryable)),
+        message: format!("{code} {} {}", error.message, action()),
         retryable,
     })
+}
+
+/// Fixed public wording for Hub- or node-local refusals that stopped a prompt before it reached
+/// Conn Server. Never copies free text from `error.message`.
+fn pre_conn_refusal(error: &Refusal, action: &'static str) -> Option<String> {
+    let cause = match error.code {
+        "conn.prompt_failed" if error.message.starts_with("conn.provider_cli_missing:") => {
+            "The node does not have the approved provider CLI ready yet, so the prompt was not sent to Conn."
+        }
+        "tasks.instance_unavailable" | "conn.instance_unavailable" => {
+            "The task instance is unavailable, so the prompt was not sent to Conn."
+        }
+        "conn.prompt_failed" if error.message.starts_with("conn.instance_unavailable:") => {
+            "The task instance is unavailable, so the prompt was not sent to Conn."
+        }
+        "conn.node_unavailable" => {
+            "The task instance's node is unavailable, so the prompt was not sent to Conn."
+        }
+        "conn.environment_asleep" => {
+            "The task instance is asleep, so the prompt was not sent to Conn."
+        }
+        "conn.prompt_failed" if error.message.starts_with("conn.environment_asleep:") => {
+            "The task instance is asleep, so the prompt was not sent to Conn."
+        }
+        "conn.environment_missing" => {
+            "The task instance has no running Conn Server, so the prompt was not sent to Conn."
+        }
+        "conn.prompt_failed" if error.message.starts_with("conn.environment_missing:") => {
+            "The task instance has no running Conn Server, so the prompt was not sent to Conn."
+        }
+        "tasks.receipt_files_failed" => {
+            "The node could not update the task receipt files, so the prompt was not sent to Conn."
+        }
+        "conn.prompt_failed" if error.message.starts_with("tasks.receipt_files_failed:") => {
+            "The node could not update the task receipt files, so the prompt was not sent to Conn."
+        }
+        "extension.disabled" => "Tasks is disabled, so the prompt was not sent to Conn.",
+        _ => return None,
+    };
+    Some(format!("{cause} {action}"))
 }
 
 const TURN_FAILED_MESSAGE: &str = "The agent turn failed in Conn.";
@@ -4153,6 +4266,99 @@ async fn fail_dispatch(task: i64, agent: i64, message: &str, error: &Refusal) ->
     )
     .await?;
     turn_failures::flagged(task, Some(agent), &TurnFailure::dispatch(error), Utc::now()).await
+}
+
+/// Records the safe public diagnostic of a pre-dispatch refusal (for example `wake::ready` failing
+/// after `failed_turn::resume` queued a prompt) on a pending turn, in the caller's transaction.
+async fn record_pending_dispatch_failure(task: i64, error: &Refusal) -> HostResult<()> {
+    let Some(mut workflow) = store::workflow(task).await? else {
+        return Ok(());
+    };
+    if let Step::Agent(active) = &mut workflow.step
+        && let Turn::Pending { last_failure, .. } = &mut active.turn
+    {
+        let message = pre_conn_refusal(error, "Use task:start to retry it.").unwrap_or_else(|| {
+            "Conn did not acknowledge the agent prompt. Use task:start to retry it.".to_owned()
+        });
+        *last_failure = Some(Box::new(PendingDispatchFailure::new(
+            message,
+            TurnFailure::dispatch(error),
+        )));
+        store::save(task, &workflow).await?;
+    }
+    Ok(())
+}
+
+/// Flags `turn_failed` when `task`'s automatic `TurnDispatch` retries are spent, in the caller's
+/// transaction. Uses the safe public failure stored on the pending turn (or an existing
+/// `turn_failed` hold from before this release), never raw retry error text.
+pub(crate) async fn exhaust_dispatch(
+    task: i64,
+    hold: Option<&crate::store::Attention>,
+) -> HostResult<()> {
+    let mut workflow = store::workflow(task).await?;
+    let (agent, pending_failure) = match workflow.as_mut().map(|wf| &mut wf.step) {
+        Some(Step::Agent(active)) => {
+            let taken = match &mut active.turn {
+                Turn::Pending { last_failure, .. } => last_failure.take(),
+                Turn::Accepted { .. } => None,
+            };
+            (Some(active.id), taken)
+        }
+        _ => (None, None),
+    };
+    if pending_failure.is_some()
+        && let Some(wf) = workflow.as_ref()
+    {
+        store::save(task, wf).await?;
+    }
+    let (base_message, failure) = if let Some(saved) = pending_failure {
+        let failure = saved.turn_failure();
+        (saved.message, Some(failure))
+    } else {
+        let message = hold
+            .filter(|a| a.reason == AttentionReason::TurnFailed)
+            .and_then(|a| a.message.clone())
+            .unwrap_or_else(|| {
+                "Conn did not acknowledge the agent prompt. Use task:start to retry it.".to_owned()
+            });
+        let failure = hold
+            .is_none_or(|a| a.reason != AttentionReason::TurnFailed)
+            .then(|| TurnFailure::only(TurnFailureReason::DispatchFailed));
+        (message, failure)
+    };
+    let message = if base_message.contains(crate::retries::EXHAUSTED) {
+        base_message
+    } else {
+        format!("{} {}", base_message.trim_end(), crate::retries::EXHAUSTED)
+            .trim_start()
+            .to_owned()
+    };
+    match agent {
+        Some(agent_id) => {
+            flag_agent(
+                task,
+                agent_id,
+                AgentState::Failed,
+                AttentionReason::TurnFailed,
+                &message,
+            )
+            .await?;
+        }
+        None => {
+            tasks_store::flag(
+                task,
+                AttentionReason::TurnFailed,
+                Some(&message),
+                Utc::now(),
+            )
+            .await?;
+        }
+    }
+    if let Some(failure) = failure {
+        turn_failures::flagged(task, agent, &failure, Utc::now()).await?;
+    }
+    Ok(())
 }
 
 /// The task's attention after one of its agents moved on: the reason another agent still holds, else none. An agent's
@@ -5601,11 +5807,13 @@ pub(crate) async fn active_request(task: i64) -> HostResult<Option<(Role, i64, U
     )))
 }
 
-/// Whether task `task`'s saved agent prompt waits to be sent: a pending turn with its prompt, past conflict preparation
-/// and not held by the review round guard. A retry of an unacknowledged dispatch sends it.
+/// Whether task `task`'s saved agent prompt waits to be sent: a pending automated turn with its
+/// prompt, past conflict preparation and not held by the review round guard. A retry of a failed
+/// dispatch sends it.
 pub(crate) async fn dispatch_pending(task: i64) -> HostResult<bool> {
     Ok(store::workflow(task).await?.is_some_and(|workflow| {
-        !workflow.review.held
+        !workflow.is_interactive_editing()
+            && !workflow.review.held
             && workflow.gate.is_none()
             && !workflow.review.waiting()
             && (!workflow.conflict_dispatch() || workflow.review.restore.is_some())
@@ -7080,28 +7288,53 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
                 }
             }
             Recovery::Dispatch => {
+                if workflow.review.delivery.is_some() {
+                    tracing::info!(task, "Resending an unacknowledged task agent prompt");
+                    publish::schedule(Arc::clone(host), task);
+                    continue;
+                }
+                // A waiting dispatch retry keeps its backoff and budget across a restart; a due one is claimed and counted.
+                let attempt = match crate::retries::claim_pending(
+                    &group,
+                    crate::retries::RetryKind::TurnDispatch,
+                    now,
+                )
+                .await?
+                {
+                    crate::retries::PendingClaim::Wait => continue,
+                    crate::retries::PendingClaim::Spent => {
+                        settled.push(task);
+                        continue;
+                    }
+                    crate::retries::PendingClaim::Run(attempt) => attempt,
+                };
                 tracing::info!(task, "Resending an unacknowledged task agent prompt");
                 // A conflict round's first turn needs its pinned base in the checkout before it goes out.
                 match workflow.merge_round {
-                    _ if workflow.review.delivery.is_some() => {
-                        publish::schedule(Arc::clone(host), task);
-                    }
                     Some(round) => {
                         let _ = start_merge_round(host, task, round).await?;
                     }
-
                     None => dispatch_with_host(host, task).await?,
+                }
+                if crate::retries::settle_turn_dispatch(task, attempt).await? {
+                    settled.push(task);
                 }
             }
             Recovery::Check => {
                 // A waiting retry keeps its backoff and budget across a restart; a due one is claimed and counted.
-                match crate::retries::claim_check_start(&group, now).await? {
-                    crate::retries::CheckStart::Wait => continue,
-                    crate::retries::CheckStart::Spent => {
+                match crate::retries::claim_pending(
+                    &group,
+                    crate::retries::RetryKind::CheckStart,
+                    now,
+                )
+                .await?
+                {
+                    crate::retries::PendingClaim::Wait => continue,
+                    crate::retries::PendingClaim::Spent => {
                         settled.push(task);
                         continue;
                     }
-                    crate::retries::CheckStart::Run => {}
+                    crate::retries::PendingClaim::Run(_) => {}
                 }
                 if let Some(pending) = pending_check(task).await? {
                     tracing::info!(task, "Starting the check of a correction delivery");
@@ -8291,6 +8524,7 @@ pub(crate) async fn interactive_turn(
                         prompt: None,
                         event_id: None,
                         buffered: Vec::new(),
+                        last_failure: None,
                     },
                 });
                 store::state(agent_id, AgentState::Working).await?;
@@ -8482,6 +8716,7 @@ async fn plan_interactive_finish_recovery(
         prompt,
         event_id,
         buffered,
+        ..
     } = &active.turn
     else {
         return Err(Refusal::conflict(

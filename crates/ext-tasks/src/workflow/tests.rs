@@ -2542,6 +2542,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
                 prompt: None,
                 event_id: None,
                 buffered: Vec::new(),
+                last_failure: None,
             },
         }),
     };

@@ -1064,14 +1064,15 @@ async fn a_turn_dispatch_retry_wakes_the_owner_only_on_exhaustion(_app: Applicat
     observe_owner(&fake, task).await;
     *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(503, "conn.unavailable", "No answer."));
     let _ = start_claimed(&fake.host(), task).await;
-    let since = tasks::find(task).await.unwrap().attention.unwrap().since;
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
+    assert_eq!(
+        store::agents(task, None).await.unwrap()[0].state,
+        AgentState::Working.as_str()
+    );
+    turn_failures::assert_causes(task, &[]).await;
     crate::deliveries::settled().await;
     let events = std::mem::take(&mut *fake.deliveries.lock().unwrap());
-    assert!(
-        events
-            .iter()
-            .any(|e| e.task.attention_reason.as_deref() == Some("turn_failed"))
-    );
+    assert!(events.iter().all(|e| e.task.attention_reason.is_none()));
     assert!(events.iter().all(|e| !e.wake));
     let kind = RetryKind::TurnDispatch;
     tasks_store::sql(
@@ -1085,10 +1086,19 @@ async fn a_turn_dispatch_retry_wakes_the_owner_only_on_exhaustion(_app: Applicat
     .unwrap();
     retries::tick_at(&fake.host(), later()).await.unwrap();
     assert!(retry(task, kind).await.is_none());
+    let flagged = tasks::find(task).await.unwrap().attention.unwrap();
+    assert_eq!(flagged.reason, AttentionReason::TurnFailed);
     assert_eq!(
-        tasks::find(task).await.unwrap().attention.unwrap().since,
-        since
+        flagged.message.as_deref(),
+        Some(
+            "Conn did not acknowledge the agent prompt. Use task:start to retry it. Orbit's automatic retries are exhausted."
+        )
     );
+    assert_eq!(
+        store::agents(task, None).await.unwrap()[0].state,
+        AgentState::Failed.as_str()
+    );
+    turn_failures::assert_causes(task, &[("dispatch_failed", Some("unavailable"))]).await;
     tasks::transaction(changed(task)).await.unwrap();
     crate::deliveries::settled().await;
     let events = fake.deliveries.lock().unwrap();
@@ -1107,10 +1117,12 @@ async fn an_unacknowledged_prompt_is_sent_again_by_the_retry(_app: Application) 
         "The Conn Server did not answer.",
     ));
     let _ = start_claimed(&host, group.id).await;
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
     assert_eq!(
-        attention(&tasks::find(group.id).await.unwrap()),
-        Some(AttentionReason::TurnFailed)
+        store::agents(group.id, None).await.unwrap()[0].state,
+        AgentState::Working.as_str()
     );
+    turn_failures::assert_causes(group.id, &[]).await;
     assert!(retry(group.id, RetryKind::TurnDispatch).await.is_some());
 
     *fake.turn_refusal.lock().unwrap() = None;
@@ -1120,6 +1132,7 @@ async fn an_unacknowledged_prompt_is_sent_again_by_the_retry(_app: Application) 
         &store::workflow(group.id).await.unwrap().unwrap()
     ));
     assert_eq!(rows(group.id).await, 0);
+    turn_failures::assert_causes(group.id, &[]).await;
 }
 
 #[laravel::test(app = app)]
@@ -1410,37 +1423,67 @@ async fn a_stale_snapshot_of_a_claimed_retry_dispatches_nothing(_app: Applicatio
     assert_eq!(pushes(), before + 1);
 }
 
-/// The same saved prompt fails to go out twice, with a success of the step between: each flag keeps a cause of its own,
-/// and a later refusal on an open flag changes neither its cause nor the retry it had.
+/// While automatic `TurnDispatch` retries wait, no `stopped` failure row is recorded; exhausting
+/// retries records the latest cause once, an open flag keeps its first cause across later refusals,
+/// and clearing the flag records the next failure as its own cause.
 #[laravel::test(app = app)]
 async fn turn_failure_causes_follow_each_refused_dispatch(_app: Application) {
     let task = task_with_instance().await.id;
     let fake = fake("awake").await;
     let host = fake.host();
-    let refuse = |code| {
+    let refuse = |status, code| {
         *fake.turn_refusal.lock().unwrap() =
-            Some(Refusal::new(503, code, "TOKEN=synthetic-test-value"));
+            Some(Refusal::new(status, code, "TOKEN=synthetic-test-value"));
     };
-    refuse("conn.unavailable");
+    refuse(503, "conn.unavailable");
     let _ = start_claimed(&host, task).await;
-    refuse("conn.prompt_failed");
-    let _ = dispatch_with_host(&host, task).await;
-    turn_failures::assert_causes(task, &[("dispatch_failed", Some("unavailable"))]).await;
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
+    turn_failures::assert_causes(task, &[]).await;
     assert!(retry(task, RetryKind::TurnDispatch).await.is_some());
 
+    refuse(502, "conn.prompt_failed");
+    let _ = dispatch_with_host(&host, task).await;
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
+    turn_failures::assert_causes(task, &[]).await;
+    assert!(retry(task, RetryKind::TurnDispatch).await.is_some());
+
+    // Exhausting `TurnDispatch` raises the flag once with the latest pending cause.
+    tasks_store::sql(
+        "UPDATE task_retries SET attempts = ?2 WHERE task_id = ?1 AND kind = 'turn_dispatch'",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(i64::from(RetryKind::TurnDispatch.policy().max_attempts))
+    .statement()
+    .await
+    .unwrap();
+    retries::tick_at(&host, later()).await.unwrap();
+    turn_failures::assert_causes(task, &[("dispatch_failed", Some("prompt_failed"))]).await;
+    assert!(retry(task, RetryKind::TurnDispatch).await.is_none());
+
+    // A later non-retryable refusal on the same open flag keeps the flag's first cause.
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(
+        422,
+        orbit_proto::rpc::TASK_MODEL_REFUSED,
+        "The model is not available.",
+    ));
+    let _ = dispatch_with_host(&host, task).await;
+    turn_failures::assert_causes(task, &[("dispatch_failed", Some("prompt_failed"))]).await;
+
+    // Clearing the flag and refusing again records a second cause.
     tasks_store::clear(task, Utc::now()).await.unwrap();
     let _ = dispatch_with_host(&host, task).await;
     turn_failures::assert_causes(
         task,
         &[
-            ("dispatch_failed", Some("unavailable")),
             ("dispatch_failed", Some("prompt_failed")),
+            ("dispatch_failed", Some("model_refused")),
         ],
     )
     .await;
-    // No run failed, so no streak of failed runs starts and no retry but the prompt's own waits.
+    // No run failed, so no streak of failed runs starts.
     assert_eq!(streak(task).await, None);
-    assert_eq!(rows(task).await, 1);
+    assert_eq!(rows(task).await, 0);
 }
 
 /// Everything `work` logs.
@@ -1514,12 +1557,385 @@ async fn a_refused_dispatch_logs_the_conn_tool_and_code_and_no_free_text(_app: A
             None => assert!(!warning.contains("refusal="), "{warning}"),
         }
         assert!(!logs.contains(SECRET), "{logs}");
+        // While `TurnDispatch` retries wait, the task stays unflagged; exhausting retries surfaces
+        // only the fixed generic message with zero free text or secret leakage.
+        assert!(tasks::find(task).await.unwrap().attention.is_none());
+        tasks_store::sql(
+            "UPDATE task_retries SET attempts = ?2 WHERE task_id = ?1 AND kind = 'turn_dispatch'",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(i64::from(RetryKind::TurnDispatch.policy().max_attempts))
+        .statement()
+        .await
+        .unwrap();
+        retries::tick_at(&host, later()).await.unwrap();
         let shown = tasks::find(task).await.unwrap().attention.unwrap();
+        let shown_message = shown.message.unwrap();
+        assert!(!shown_message.contains(SECRET), "{shown_message}");
         assert_eq!(
-            shown.message.unwrap(),
-            "Conn did not acknowledge the agent prompt. Use task:start to retry it."
+            shown_message,
+            "Conn did not acknowledge the agent prompt. Use task:start to retry it. Orbit's automatic retries are exhausted."
         );
     }
+}
+
+async fn reset_task_with_instance() -> i64 {
+    tasks_store::sql("DELETE FROM tasks")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let id = tasks_store::insert(
+        &tasks_store::New {
+            parent: None,
+            objectives: Some(&[crate::objective::review("test", "Check checkout")]),
+            project_id: 1,
+            title: "Work",
+            brief: "Fix checkout",
+            status: "running",
+            issue: None,
+            runner: None,
+            mode: None,
+            owner: None,
+            ready_at: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tasks_store::reserve_instance(id, NAME).await.unwrap();
+    tasks_store::provisioned(id, INSTANCE, Utc::now())
+        .await
+        .unwrap();
+    id
+}
+
+#[laravel::test(app = app)]
+async fn pre_conn_refusal_retries_without_flagging_and_reports_accurate_message_on_exhaustion(
+    _app: Application,
+) {
+    const SECRET: &str = "TOKEN=synthetic-test-value";
+    let fake = fake("awake").await;
+    let host = fake.host();
+
+    // 1. Recovery before exhaustion leaves zero `turn_failed` flags and zero `stopped` rows.
+    let recovering = task_with_instance().await.id;
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(
+        502,
+        "conn.prompt_failed",
+        format!(
+            "conn.provider_cli_missing: shark does not hold the approved codex CLI yet {SECRET}"
+        ),
+    ));
+    start_claimed(&host, recovering).await.unwrap();
+    assert!(tasks::find(recovering).await.unwrap().attention.is_none());
+    assert_eq!(
+        store::agents(recovering, None).await.unwrap()[0].state,
+        AgentState::Working.as_str()
+    );
+    turn_failures::assert_causes(recovering, &[]).await;
+    assert!(retry(recovering, RetryKind::TurnDispatch).await.is_some());
+
+    *fake.turn_refusal.lock().unwrap() = None;
+    retries::tick_at(&host, later()).await.unwrap();
+    assert!(tasks::find(recovering).await.unwrap().attention.is_none());
+    assert!(turn_accepted(
+        &store::workflow(recovering).await.unwrap().unwrap()
+    ));
+    assert_eq!(rows(recovering).await, 0);
+    turn_failures::assert_causes(recovering, &[]).await;
+
+    // 2. Exhausting all 3 retries flags `turn_failed` right on the final failed retry with the
+    //    honest pre-Conn diagnostic (never claiming Conn failed to acknowledge an unsent prompt)
+    //    and records a single `stopped` failure row without leaking free text.
+    let failing = reset_task_with_instance().await;
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(
+        502,
+        "conn.prompt_failed",
+        format!(
+            "conn.provider_cli_missing: shark does not hold the approved codex CLI yet {SECRET}"
+        ),
+    ));
+    start_claimed(&host, failing).await.unwrap();
+    let max = RetryKind::TurnDispatch.policy().max_attempts;
+    for step in 1..max {
+        retries::tick_at(&host, Utc::now() + TimeDelta::hours(i64::from(step)))
+            .await
+            .unwrap();
+        assert!(
+            tasks::find(failing).await.unwrap().attention.is_none(),
+            "attempt {step} must remain unflagged"
+        );
+        assert_eq!(
+            store::agents(failing, None).await.unwrap()[0].state,
+            AgentState::Working.as_str()
+        );
+        turn_failures::assert_causes(failing, &[]).await;
+    }
+    retries::tick_at(&host, Utc::now() + TimeDelta::hours(i64::from(max)))
+        .await
+        .unwrap();
+    assert!(retry(failing, RetryKind::TurnDispatch).await.is_none());
+    let flagged = tasks::find(failing).await.unwrap().attention.unwrap();
+    assert_eq!(flagged.reason, AttentionReason::TurnFailed);
+    let message = flagged.message.unwrap();
+    assert!(!message.contains("Conn did not acknowledge"), "{message}");
+    assert!(!message.contains(SECRET), "{message}");
+    assert_eq!(
+        message,
+        "The node does not have the approved provider CLI ready yet, so the prompt was not sent to Conn. Use task:start to retry it. Orbit's automatic retries are exhausted."
+    );
+    assert_eq!(
+        store::agents(failing, None).await.unwrap()[0].state,
+        AgentState::Failed.as_str()
+    );
+    turn_failures::assert_causes(
+        failing,
+        &[("dispatch_failed", Some("provider_cli_missing"))],
+    )
+    .await;
+
+    // 3. Every other pre-Conn refusal also names its own cause accurately and never leaks text.
+    for (refusal, expected_prefix, expected_reason, expected_code) in [
+        (
+            Refusal::new(
+                502,
+                "conn.prompt_failed",
+                format!("conn.environment_asleep: instance 7 is asleep {SECRET}"),
+            ),
+            "The task instance is asleep, so the prompt was not sent to Conn.",
+            "instance_unavailable",
+            "environment_asleep",
+        ),
+        (
+            Refusal::new(
+                502,
+                "conn.prompt_failed",
+                format!("conn.environment_missing: instance 7 has no container {SECRET}"),
+            ),
+            "The task instance has no running Conn Server, so the prompt was not sent to Conn.",
+            "instance_unavailable",
+            "environment_missing",
+        ),
+        (
+            Refusal::new(
+                502,
+                "conn.prompt_failed",
+                format!("tasks.receipt_files_failed: disk full {SECRET}"),
+            ),
+            "The node could not update the task receipt files, so the prompt was not sent to Conn.",
+            "dispatch_failed",
+            "receipt_files_failed",
+        ),
+        (
+            Refusal::new(503, "conn.node_unavailable", format!("offline {SECRET}")),
+            "The task instance's node is unavailable, so the prompt was not sent to Conn.",
+            "dispatch_failed",
+            "node_unavailable",
+        ),
+    ] {
+        let task = reset_task_with_instance().await;
+        *fake.turn_refusal.lock().unwrap() = Some(refusal);
+        start_claimed(&host, task).await.unwrap();
+        assert!(tasks::find(task).await.unwrap().attention.is_none());
+        tasks_store::sql(
+            "UPDATE task_retries SET attempts = ?2 WHERE task_id = ?1 AND kind = 'turn_dispatch'",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(i64::from(max))
+        .statement()
+        .await
+        .unwrap();
+        retries::tick_at(&host, later()).await.unwrap();
+        let message = tasks::find(task)
+            .await
+            .unwrap()
+            .attention
+            .unwrap()
+            .message
+            .unwrap();
+        assert!(message.starts_with(expected_prefix), "{message}");
+        assert!(message.ends_with(retries::EXHAUSTED), "{message}");
+        assert!(!message.contains("Conn did not acknowledge"), "{message}");
+        assert!(!message.contains(SECRET), "{message}");
+        turn_failures::assert_causes(task, &[(expected_reason, Some(expected_code))]).await;
+    }
+}
+
+#[laravel::test(app = app)]
+async fn a_restart_keeps_the_backoff_and_budget_of_a_turn_dispatch_retry(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(
+        502,
+        "conn.prompt_failed",
+        "conn.provider_cli_missing: shark does not hold the approved codex CLI yet",
+    ));
+    start_claimed(&host, task).await.unwrap();
+    assert_eq!(prompts(&fake).len(), 1);
+    assert_eq!(
+        retry(task, RetryKind::TurnDispatch).await.unwrap().attempts,
+        0
+    );
+
+    // Not due: Hub restart respects backoff and does not dispatch early or spend budget.
+    reconcile(&host).await.unwrap();
+    assert_eq!(prompts(&fake).len(), 1);
+    assert_eq!(
+        retry(task, RetryKind::TurnDispatch).await.unwrap().attempts,
+        0
+    );
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
+
+    // Due: Hub restart claims one attempt and dispatches once.
+    tasks_store::sql("UPDATE task_retries SET next_at = ?2 WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .bind(tasks_store::ts(Utc::now() - TimeDelta::minutes(1)))
+        .statement()
+        .await
+        .unwrap();
+    reconcile(&host).await.unwrap();
+    assert_eq!(prompts(&fake).len(), 2);
+    assert_eq!(
+        retry(task, RetryKind::TurnDispatch).await.unwrap().attempts,
+        1
+    );
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
+
+    // Spent and due: Hub restart exhausts without sending another prompt.
+    tasks_store::sql(
+        "UPDATE task_retries SET attempts = ?2, next_at = ?3 WHERE task_id = ?1 AND kind = 'turn_dispatch'",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(i64::from(RetryKind::TurnDispatch.policy().max_attempts))
+    .bind(tasks_store::ts(Utc::now() - TimeDelta::minutes(1)))
+    .statement()
+    .await
+    .unwrap();
+    reconcile(&host).await.unwrap();
+    assert_eq!(prompts(&fake).len(), 2);
+    assert!(retry(task, RetryKind::TurnDispatch).await.is_none());
+    let flagged = tasks::find(task).await.unwrap().attention.unwrap();
+    assert_eq!(flagged.reason, AttentionReason::TurnFailed);
+    assert_eq!(
+        flagged.message.as_deref(),
+        Some(
+            "The node does not have the approved provider CLI ready yet, so the prompt was not sent to Conn. Use task:start to retry it. Orbit's automatic retries are exhausted."
+        )
+    );
+}
+
+#[laravel::test(app = app)]
+async fn interactive_editing_pre_conn_refusal_flags_at_once_with_accurate_message_and_no_retry(
+    _app: Application,
+) {
+    let group = interactive_started().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(
+        502,
+        "conn.prompt_failed",
+        "conn.provider_cli_missing: shark does not hold the approved codex CLI yet",
+    ));
+    start_claimed(&host, group.id).await.unwrap();
+    assert!(retry(group.id, RetryKind::TurnDispatch).await.is_none());
+    let task = tasks::find(group.id).await.unwrap();
+    let flagged = task.attention.as_ref().unwrap();
+    assert_eq!(flagged.reason, AttentionReason::TurnFailed);
+    assert_eq!(
+        flagged.message.as_deref(),
+        Some(
+            "The node does not have the approved provider CLI ready yet, so the prompt was not sent to Conn. Use task:start to retry it."
+        )
+    );
+    assert_eq!(
+        interactive_view(&task).await.unwrap()["phase"],
+        "dispatch_failed"
+    );
+    turn_failures::assert_causes(
+        group.id,
+        &[("dispatch_failed", Some("provider_cli_missing"))],
+    )
+    .await;
+}
+
+#[laravel::test(app = app)]
+async fn turn_dispatch_waits_while_wake_runs_and_exhausts_when_final_post_wake_dispatch_fails(
+    _app: Application,
+) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(
+        502,
+        "conn.prompt_failed",
+        "conn.provider_cli_missing: shark does not hold the approved codex CLI yet",
+    ));
+    start_claimed(&host, task).await.unwrap();
+    let budget = RetryKind::TurnDispatch.policy().max_attempts;
+    assert_eq!(budget, 3);
+    for attempt in 1..budget {
+        retries::tick_at(&host, later() + TimeDelta::hours(i64::from(attempt)))
+            .await
+            .unwrap();
+        assert_eq!(
+            retry(task, RetryKind::TurnDispatch).await.unwrap().attempts,
+            attempt
+        );
+    }
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
+
+    // Final retry attempt wakes a sleeping task instance behind a gate: while the wake waits,
+    // ticks and Hub startup reconciliation spend no attempts and do not exhaust the task.
+    *fake.power.lock().unwrap() = "asleep";
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    retries::tick_at(&host, later() + TimeDelta::hours(i64::from(budget)))
+        .await
+        .unwrap();
+    assert!(tasks_store::wake_requested(task).await.unwrap());
+    let waiting = retry(task, RetryKind::TurnDispatch).await.unwrap();
+    assert_eq!(waiting.attempts, budget);
+    assert!(waiting.last_error.is_none());
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
+
+    retries::tick_at(&host, later() + TimeDelta::days(1))
+        .await
+        .unwrap();
+    reconcile(&host).await.unwrap();
+    assert_eq!(
+        retry(task, RetryKind::TurnDispatch).await.unwrap().attempts,
+        budget
+    );
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
+
+    // Once the wake finishes and the final post-wake dispatch fails, `wake_and_resume` exhausts
+    // the retry immediately instead of waiting another backoff window.
+    *fake.gate.lock().unwrap() = None;
+    gate.notify_one();
+    woken(&fake).await;
+    assert!(retry(task, RetryKind::TurnDispatch).await.is_none());
+    let flagged = tasks::find(task).await.unwrap().attention.unwrap();
+    assert_eq!(flagged.reason, AttentionReason::TurnFailed);
+    let message = flagged.message.unwrap();
+    assert_eq!(
+        message,
+        "The node does not have the approved provider CLI ready yet, so the prompt was not sent to Conn. Use task:start to retry it. Orbit's automatic retries are exhausted."
+    );
+    assert!(!message.contains("shark"));
+    let state = tasks_store::sql("SELECT state FROM task_agents WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .scalar::<String>()
+        .await
+        .unwrap();
+    assert_eq!(state.as_deref(), Some("failed"));
+    turn_failures::assert_causes(task, &[("dispatch_failed", Some("provider_cli_missing"))]).await;
 }
 
 #[laravel::test(app = app)]

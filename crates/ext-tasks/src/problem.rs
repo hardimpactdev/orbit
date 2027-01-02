@@ -90,8 +90,9 @@ pub(crate) fn of(task: &Row, data: &Summary, now: DateTime<Utc>) -> Option<Probl
         || data.work.turn
         || data.work.running
         || data.wake.requested
-        // A failed run waits for its automatic retry.
+        // A failed run or unsent prompt waits for its automatic retry.
         || data.retries.contains(&retries::RetryKind::TurnFailure)
+        || data.retries.contains(&retries::RetryKind::TurnDispatch)
     {
         return None;
     }

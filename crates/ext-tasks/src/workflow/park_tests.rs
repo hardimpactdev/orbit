@@ -1494,3 +1494,26 @@ async fn an_asleep_publish_failed_retry_that_fails_again_still_parks(_app: Appli
     );
     assert!(queue.published.lock().unwrap().is_empty());
 }
+
+#[laravel::test(app = app)]
+async fn a_pending_turn_dispatch_retry_keeps_the_task_instance_awake(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(
+        502,
+        "conn.prompt_failed",
+        "conn.provider_cli_missing: shark does not hold the approved codex CLI yet",
+    ));
+    start_claimed(&host, group.id).await.unwrap();
+    assert!(
+        crate::retries::pending_turn_dispatch(group.id)
+            .await
+            .unwrap()
+    );
+    fake.calls.lock().unwrap().clear();
+
+    assert!(!consider(&fake, group.id).await);
+    assert_eq!(fake.power(), "awake");
+    assert!(!fake.calls().contains(&"instance_sleep_frozen"));
+}
