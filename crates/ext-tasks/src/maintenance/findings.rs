@@ -169,12 +169,15 @@ struct Finding {
     advisory: i64,
     components: Vec<Component>,
     is_open: bool,
+    /// What it was last seen in, as [`Scan::evidence`] has it.
+    observation: Value,
 }
 
 async fn findings(place: &Place) -> HostResult<Vec<Finding>> {
     let (project, instance, node) = place.columns();
     let rows = sql(
-        "SELECT id, advisory_id, components, closed_at IS NULL FROM task_advisory_findings
+        "SELECT id, advisory_id, components, closed_at IS NULL, json_extract(evidence, '$.observation')
+         FROM task_advisory_findings
          WHERE project_id IS ?1 AND instance_id IS ?2 AND node_id IS ?3 ORDER BY id",
     )?
     .bind(project)
@@ -186,7 +189,9 @@ async fn findings(place: &Place) -> HostResult<Vec<Finding>> {
     rows.iter()
         .map(|row| {
             let components: String = row.try_get(2).map_err(database_error)?;
+            let observation: String = row.try_get(4).map_err(database_error)?;
             Ok(Finding {
+                observation: decode(&observation)?,
                 id: row.try_get(0).map_err(database_error)?,
                 advisory: row.try_get(1).map_err(database_error)?,
                 components: decode(&components)?,
@@ -380,8 +385,9 @@ impl Reason {
     }
 }
 
-/// What becomes of `finding` now that `found` of its components are affected. Each other one that it has stays, as unverified, until
-/// something proves that it is not affected any more.
+/// What becomes of `finding` now that `found` of its components are affected. Each other one that it has stays, as unverified and with
+/// the observation that saw it, until something proves that it is not affected any more. So does one that was installed where only a
+/// lockfile names that version now: that is another observation, and not of the installation.
 fn settle(
     finding: &Finding,
     mut found: Vec<Component>,
@@ -394,8 +400,14 @@ fn settle(
     }
     let mut reasons = BTreeSet::new();
     for before in &finding.components {
-        let same = |one: &Component| one.is(before) && one.version == before.version;
-        if found.iter().any(same) {
+        let is_told = scan.standing == Standing::Confirmed && scan.covers(before);
+        let replaces = |one: &Component| {
+            let mut manifests = before.manifests.iter();
+            one.is(before)
+                && one.version == before.version
+                && (is_told || manifests.all(|path| one.manifests.contains(path)))
+        };
+        if found.iter().any(replaces) {
             continue;
         }
         match proof(before, scan, question, assessed) {
@@ -404,6 +416,10 @@ fn settle(
             }
             None => found.push(Component {
                 unverified: true,
+                observation: before
+                    .observation
+                    .clone()
+                    .or_else(|| Some(finding.observation.clone())),
                 ..before.clone()
             }),
         }
@@ -639,18 +655,7 @@ async fn learn(
         if signal == FeedState::Missing {
             record.known_exploited.clone_from(&before.known_exploited);
         }
-        // A withdrawal can name no package any more. What the advisory said of this one stays what it said.
-        if record.withdrawn_at.is_some()
-            && record.affected_ranges.is_empty()
-            && record.affected_versions.is_empty()
-        {
-            record.affected_ranges.clone_from(&before.affected_ranges);
-            record
-                .affected_versions
-                .clone_from(&before.affected_versions);
-            record.fixed_versions.clone_from(&before.fixed_versions);
-            record.severity = record.severity.or_else(|| before.severity.clone());
-        }
+        keep_unsaid(&mut record, before);
         if *before == record {
             return Ok(());
         }
@@ -700,6 +705,37 @@ async fn learn(
     .await
     .map_err(database_error)?;
     Ok(())
+}
+
+/// Has `record` say what it leaves out as `before` did. A date does not change because it is not repeated. A withdrawal can have nothing
+/// but its ID and dates, and everything else that the advisory said stays what it said.
+fn keep_unsaid(record: &mut Record, before: &Record) {
+    record.published_at = record.published_at.or(before.published_at);
+    record.modified_at = record.modified_at.or(before.modified_at);
+    let is_sparse = record.withdrawn_at.is_some()
+        && record.affected_ranges.is_empty()
+        && record.affected_versions.is_empty();
+    if !is_sparse {
+        return;
+    }
+    record.affected_ranges.clone_from(&before.affected_ranges);
+    record
+        .affected_versions
+        .clone_from(&before.affected_versions);
+    record.fixed_versions.clone_from(&before.fixed_versions);
+    if record.severity.is_none() {
+        record.severity.clone_from(&before.severity);
+    }
+    if record.aliases.is_empty() {
+        record.aliases.clone_from(&before.aliases);
+    }
+    if record.upstream.is_empty() {
+        record.upstream.clone_from(&before.upstream);
+    }
+    // That is looked up by those names.
+    if record.known_exploited.is_none() {
+        record.known_exploited.clone_from(&before.known_exploited);
+    }
 }
 
 /// The advisory that `record` is of. Its ID and explicit aliases name one and the same, so those that had another one until now are put
@@ -842,13 +878,19 @@ async fn unite(advisory: i64, other: i64, now: &str) -> HostResult<()> {
     change.write(now).await
 }
 
-/// The components of two findings at one place, each once with the records of both.
+/// The components of two findings at one place, each once with the records of both. What was installed and what only a lockfile names
+/// stay apart.
 fn together(mut ours: Vec<Component>, theirs: Vec<Component>) -> Vec<Component> {
     for their in theirs {
-        let same = |one: &&mut Component| one.is(&their) && one.version == their.version;
+        let same = |one: &&mut Component| {
+            one.is(&their) && one.version == their.version && one.manifests == their.manifests
+        };
         match ours.iter_mut().find(same) {
             Some(our) => {
                 our.unverified &= their.unverified;
+                if !our.unverified {
+                    our.observation = None;
+                }
                 our.advisories.extend(their.advisories);
             }
             None => ours.push(their),

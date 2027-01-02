@@ -121,14 +121,22 @@ pub fn observe(
     // Also of one without its lockfile: a deployment can remove that and keep what was installed.
     let mut installed = Vec::new();
     let mut absent = Vec::new();
+    let mut gone: Vec<String> = Vec::new();
+    let is_missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
     for manifest in Manifest::ALL {
         match read(manifest.path()) {
             Ok(record) => {
                 let packages = manifest.parse(&record);
                 installed.extend(packages.map(|all| Installed::of(manifest, &inventory, all)));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if is_missing(&error) => {
                 absent.push(manifest.path().to_owned());
+                // A folder is no file, so one that is there cannot be read either.
+                let folder = manifest.folder();
+                let is_gone = read(folder).is_err_and(|error| is_missing(&error));
+                if is_gone && !gone.iter().any(|known| known == folder) {
+                    gone.push(folder.to_owned());
+                }
             }
             Err(_) => {}
         }
@@ -144,6 +152,7 @@ pub fn observe(
         release,
         installed,
         absent,
+        gone,
     });
     Ok(inventory.bounded())
 }
@@ -377,6 +386,7 @@ mod tests {
         let absent = Manifest::ALL.map(|manifest| manifest.path().to_owned());
         let nothing = Observed {
             absent: absent.into(),
+            gone: vec!["vendor".into(), "node_modules".into()],
             ..Observed::default()
         };
         assert_eq!(observed, nothing);
@@ -414,14 +424,26 @@ mod tests {
         );
         // It is there all the same, and so is one that the node could not get.
         assert_eq!(observed.absent, others);
+        // Its folder can be there without any record, and then has packages that nobody tells of.
+        assert_eq!(observed.gone, ["vendor"]);
+        std::fs::remove_file(root.join("node_modules/.package-lock.json")).unwrap();
+        write("node_modules/installed/package.json", "{}");
+        let unrecorded = scanned(None).observed.unwrap();
+        assert_eq!(
+            unrecorded.absent,
+            Manifest::ALL.map(|manifest| manifest.path().to_owned())
+        );
+        assert_eq!(unrecorded.gone, ["vendor"]);
+        write("node_modules/.package-lock.json", "synthetic-secret");
         let failing = |path: &str| {
-            if path == Manifest::Pnpm.path() {
+            if path == Manifest::Pnpm.path() || path == "vendor" {
                 return Err(std::io::Error::other("synthetic: no answer"));
             }
             read(path)
         };
         let observed = observe(None, failing, lockfiles).unwrap().observed.unwrap();
         assert_eq!(observed.absent, [Manifest::Composer.path()]);
+        assert!(observed.gone.is_empty());
 
         // Files from before and after a deployment are of neither.
         let moved = observe(None, read, || {

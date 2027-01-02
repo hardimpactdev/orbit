@@ -743,14 +743,273 @@ async fn tasks_advisory_findings_keep_a_package_until_its_installation_is_read_a
             (&first["id"], &json!("removed"))
         );
 
-        // So does a manager that is not used any more, which the agent tells apart from a record that it cannot read.
+        // That npm left no record is no proof: a release can have its folder without that hidden file. Nobody knows what is in it.
         assert_eq!(
             after(NEXT_COMMIT, recorded_by_npm(NEXT_COMMIT, Some(true))).await["status"],
             "open"
         );
         let mut without = recorded_by_npm(COMMIT, None);
-        without["observed"]["absent"] = json!(["node_modules/.package-lock.json"]);
-        assert_eq!(after(COMMIT, without).await["closed_reason"], "removed");
+        without["observed"]["absent"] = json!(NPM_RECORDS);
+        for commit in [COMMIT, NEXT_COMMIT] {
+            without["observed"]["commit"] = json!(commit);
+            kept_open_again(&after(commit, without.clone()).await);
+        }
+        // Nor does a lockfile of that ecosystem, or the record of another manager that has the same folder.
+        let mut replaced = without.clone();
+        replaced["lockfiles"] = json!(["pnpm-lock.yaml"]);
+        replaced["observed"]["absent"] = json!(["node_modules/.package-lock.json"]);
+        replaced["observed"]["installed"] = json!([{"manifest":"node_modules/.pnpm/lock.yaml","ecosystem":"npm","missing":[],"extra":[]}]);
+        kept_open_again(&after(NEXT_COMMIT, replaced).await);
+        // Where the folder itself is gone, so is all that was in it.
+        without["observed"]["gone"] = json!(["node_modules"]);
+        let closed = after(NEXT_COMMIT, without).await;
+        assert_eq!(
+            (&closed["id"], &closed["closed_reason"]),
+            (&first["id"], &json!("removed"))
+        );
+    })
+    .await;
+}
+
+/// The records that npm and pnpm leave in `node_modules`.
+const NPM_RECORDS: [&str; 2] = [
+    "node_modules/.package-lock.json",
+    "node_modules/.pnpm/lock.yaml",
+];
+
+/// A lockfile that names what was installed is another observation of it, and does not take the place of the one that saw it installed.
+#[tokio::test]
+async fn tasks_advisory_findings_keep_an_installation_beside_the_lockfile_that_names_it() {
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub("http://127.0.0.1:9"));
+    app.scope(async || {
+        let d = Deployed::start(&app, &feeds).await;
+        set(
+            "UPDATE projects SET type = 'laravel-app', root = 'public' WHERE id = ?1",
+            d.project,
+        )
+        .await;
+        route("shop.example", Some(d.production), "public", None).await;
+        let after = async |commit: &str, found: Value| {
+            go_live(&app, &d, "deploy", commit, found).await;
+            follow().await;
+            // Another look changes nothing.
+            let before = stored().await;
+            follow().await;
+            assert_eq!(stored().await, before);
+            let body = read_instance(&app, d.production).await.1;
+            item(kept(&body), "GHSA-tool-fixture").clone()
+        };
+        let locks = |mut found: Value, version: &str| {
+            found["lockfiles"] = json!(["package-lock.json"]);
+            found["packages"] = json!([{"ecosystem":"npm","name":"@acme/tool","version":version}]);
+            found
+        };
+        let unreadable = |commit: &str| recorded_by_npm(commit, None);
+        let first = after(COMMIT, recorded_by_npm(COMMIT, Some(true))).await;
+        assert_eq!(first["exposure"]["status"], "public_production");
+        let seen = &first["evidence"]["observation"];
+        let installation = |found: &Value, place: usize| {
+            let one = &found["components"][place];
+            assert_eq!(
+                (&found["status"], &found["id"]),
+                (&json!("open"), &first["id"]),
+                "{found}"
+            );
+            assert_eq!(
+                (&one["version"], &one["installed"]),
+                (&json!("1.3.6"), &json!(true))
+            );
+            assert_eq!(one["manifests"], json!(["node_modules/.package-lock.json"]));
+            assert_eq!(
+                (&one["unverified"], &one["observation"]),
+                (&json!(true), seen),
+                "{one}"
+            );
+            assert_eq!(found["exposure"]["status"], "unconfirmed");
+        };
+
+        // The record cannot be read, and the lockfile names the same version. What is known of each stays apart.
+        for commit in [NEXT_COMMIT, COMMIT] {
+            let found = after(commit, locks(unreadable(commit), "1.3.6")).await;
+            assert_eq!(found["components"].as_array().unwrap().len(), 2, "{found}");
+            let locked = &found["components"][0];
+            assert_eq!(
+                (&locked["installed"], &locked["unverified"]),
+                (&Value::Null, &json!(false))
+            );
+            assert!(locked.get("manifests").is_none() && locked.get("observation").is_none());
+            assert_eq!(found["evidence"]["observation"]["commit"], commit);
+            assert_eq!(found["exposure"]["reason"], "installation_unknown");
+            installation(&found, 1);
+        }
+        // The lockfile goes on to the fix. Only what it said itself is over with that.
+        let found = after(NEXT_COMMIT, locks(unreadable(NEXT_COMMIT), "1.4.0")).await;
+        let versions = found["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|one| &one["version"]);
+        assert!(
+            versions.eq([&json!("1.3.6"), &json!("1.3.6")]),
+            "nothing tells what is installed: {found}"
+        );
+        // Also where npm is known to have left no record.
+        let mut without = locks(unreadable(COMMIT), "1.4.0");
+        without["observed"]["absent"] = json!(NPM_RECORDS);
+        let found = after(COMMIT, without).await;
+        assert_eq!(found["components"].as_array().unwrap().len(), 1, "{found}");
+        installation(&found, 0);
+
+        // The record is there again and has the same as the lockfile, so one component has all that is known.
+        let mut both = locks(recorded_by_npm(NEXT_COMMIT, Some(false)), "1.3.6");
+        let found = after(NEXT_COMMIT, both.clone()).await;
+        let components = found["components"].as_array().unwrap();
+        assert_eq!(components.len(), 1, "{found}");
+        assert_eq!(
+            (&components[0]["installed"], &components[0]["unverified"]),
+            (&json!(true), &json!(false))
+        );
+        assert!(components[0].get("observation").is_none());
+        assert_eq!(found["exposure"]["status"], "public_production");
+        // It tells that the fix is installed.
+        both = locks(recorded_by_npm(COMMIT, Some(false)), "1.4.0");
+        assert_eq!(after(COMMIT, both).await["closed_reason"], "updated");
+    })
+    .await;
+}
+
+/// Some managers leave no record, so all that is known comes from the lockfile. A release without one says nothing of the package.
+#[tokio::test]
+async fn tasks_advisory_findings_keep_a_locked_package_until_a_lockfile_is_read_again() {
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub("http://127.0.0.1:9"));
+    app.scope(async || {
+        let d = Deployed::start(&app, &feeds).await;
+        for (ecosystem, lockfile, name, version, id) in [
+            ("cargo", "Cargo.lock", "itoa", "1.0.15", "RUSTSEC-2000-0001"),
+            ("npm", "bun.lock", "@acme/tool", "1.3.6", "GHSA-tool-fixture"),
+        ] {
+            let after = async |commit: &str, lockfiles: Value, packages: Value| {
+                d.finds(d.production, Ok(json!({
+                    "lockfiles":lockfiles, "registries":true, "packages":packages,
+                    "observed":{"commit":commit,"release":"instance-7-fixture","installed":[],"absent":NPM_RECORDS},
+                })));
+                end(&app, d.production, "deploy", commit, true).await;
+                follow().await;
+                let body = read_instance(&app, d.production).await.1;
+                item(kept(&body), id).clone()
+            };
+            let package = json!([{"ecosystem":ecosystem,"name":name,"version":version}]);
+            assert_eq!(after(COMMIT, json!([lockfile]), package).await["status"], "open");
+            kept_open_again(&after(NEXT_COMMIT, json!([]), json!([])).await);
+            // The lockfile of another ecosystem does not know either.
+            kept_open_again(&after(COMMIT, json!(["composer.lock"]), json!([])).await);
+            let closed = after(NEXT_COMMIT, json!([lockfile]), json!([])).await;
+            assert_eq!(closed["closed_reason"], "removed", "{closed}");
+        }
+    })
+    .await;
+}
+
+/// A withdrawal says that an advisory is over. What it leaves out is what was known before.
+#[tokio::test]
+async fn tasks_advisory_findings_keep_what_a_sparse_withdrawal_leaves_out() {
+    let feeds = Feeds::start().await;
+    let mut record = with(
+        itoa("RUSTSEC-1", "1.0.16"),
+        "published",
+        json!("2026-05-01T08:00:00Z"),
+    );
+    record["modified"] = json!("2026-06-01T08:00:00Z");
+    record["aliases"] = json!(["CVE-1"]);
+    record["upstream"] = json!(["CVE-2"]);
+    record["severity"] = json!([{"type":"CVSS_V3","score":"CVSS:3.1/synthetic"}]);
+    let other = itoa("RUSTSEC-2", "1.0.16");
+    feeds.publish(Ecosystem::Cargo, &[record.clone(), other.clone()]);
+    feeds.publish(Catalog::KnownExploited, &[exploited("CVE-2", "2026-12-30")]);
+    let app = crate::app::testing_mcp_from(hub("http://127.0.0.1:9"));
+    app.scope(async || {
+        let d = Deployed::start(&app, &feeds).await;
+        reconcile().await;
+        d.finds(d.production, Ok(running(COMMIT, &[("itoa", "1.0.15")])));
+        end(&app, d.production, "deploy", COMMIT, true).await;
+        follow().await;
+        // The same record counts for every place that has it.
+        let read = async || {
+            let (project, instance) = (
+                read_project(&app).await.1,
+                read_instance(&app, d.production).await.1,
+            );
+            [project, instance].map(|body| item(kept(&body), "RUSTSEC-1").clone())
+        };
+        let first = read().await;
+        assert_eq!(
+            first[0]["advisories"][0]["published_at"],
+            "2026-05-01T08:00:00Z"
+        );
+        let mut now = Utc::now();
+        let mut publish = async |advisories: &[Value]| {
+            feeds.publish(Ecosystem::Cargo, advisories);
+            now += TimeDelta::hours(7);
+            d.metrics.refresh(now).await;
+            follow().await;
+        };
+        let sparse = |modified: &str| {
+            json!({
+                "id":"RUSTSEC-1", "modified":modified, "withdrawn":"2027-01-01T00:00:00Z",
+            })
+        };
+        publish(&[sparse("2027-01-01T00:00:00Z"), other.clone()]).await;
+        let closed = read().await;
+        for (closed, first) in closed.iter().zip(&first) {
+            assert_eq!(
+                (&closed["id"], &closed["closed_reason"]),
+                (&first["id"], &json!("withdrawn"))
+            );
+            assert_eq!(
+                (&closed["ids"], &closed["components"]),
+                (&first["ids"], &first["components"])
+            );
+            let mut expected = first["advisories"][0].clone();
+            expected["modified_at"] = json!("2027-01-01T00:00:00Z");
+            expected["withdrawn_at"] = json!("2027-01-01T00:00:00Z");
+            assert_eq!(closed["advisories"][0], expected);
+            let all = [
+                "closed",
+                "reopened",
+                "withdrawn",
+                "aliases",
+                "affected",
+                "severity",
+                "fixed_versions",
+                "known_exploited",
+            ];
+            assert_eq!(kinds(closed, &all), ["closed", "withdrawn"]);
+        }
+        // Once more, and with one that has a package and no date. Neither closes it again or takes anything away.
+        publish(&[
+            sparse("2027-01-01T00:00:00Z"),
+            other.clone(),
+            itoa("RUSTSEC-3", "0.1.0"),
+        ])
+        .await;
+        assert_eq!(
+            read().await.map(|one| one["changes"].clone()),
+            closed.map(|one| one["changes"].clone())
+        );
+        record.as_object_mut().unwrap().remove("published");
+        publish(&[record, other]).await;
+        for again in read().await {
+            assert_eq!(again["status"], "open");
+            assert_eq!(
+                again["advisories"][0]["published_at"],
+                "2026-05-01T08:00:00Z"
+            );
+            assert_eq!(again["advisories"][0]["withdrawn_at"], Value::Null);
+        }
     })
     .await;
 }

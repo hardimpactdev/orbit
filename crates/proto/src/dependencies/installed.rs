@@ -20,9 +20,12 @@ pub struct Observed {
     #[serde(default)]
     pub installed: Vec<Installed>,
     /// The paths of the records that are proven not to be there ([`Manifest::path`]). One that is in neither list could not be read or
-    /// is not told, also by an older agent, so what was installed by it can still be there.
+    /// is not told, also by an older agent. That a record is not there says nothing of the packages: they can be there without it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub absent: Vec<String>,
+    /// The folders that are proven not to be there ([`Manifest::folder`]), and with them every package that was in one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<String>,
 }
 
 /// What a package manager recorded as installed, as it differs from the lockfiles of its ecosystem. Without one that is everything.
@@ -82,6 +85,14 @@ impl Manifest {
             Self::Composer => "vendor/composer/installed.json",
             Self::Npm => "node_modules/.package-lock.json",
             Self::Pnpm => "node_modules/.pnpm/lock.yaml",
+        }
+    }
+
+    /// The folder that has the record and everything that it tells of.
+    pub fn folder(self) -> &'static str {
+        match self {
+            Self::Composer => "vendor",
+            Self::Npm | Self::Pnpm => "node_modules",
         }
     }
 

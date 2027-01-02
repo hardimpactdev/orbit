@@ -138,10 +138,12 @@ fn a_host_package_has_advisories_only_where_its_publisher_is_proven() {
     assert_eq!(upstream("brew", "fd", &without_source), None);
 }
 
-/// An observation proves that a package is gone only when it tells of what had it.
+/// An observation proves that a package is gone only when what had it was read again, or the folder that it was in is gone.
 #[test]
-fn a_package_is_gone_only_where_its_record_was_read_again_or_is_gone_too() {
+fn a_package_is_gone_only_where_what_had_it_was_read_again_or_its_folder_is_gone() {
     let [composer, npm, pnpm] = Manifest::ALL;
+    let (modules, vendor) = (npm.folder(), composer.folder());
+    let of = Catalog::from(Ecosystem::Npm);
     let component = |catalog, installed, manifests: &[Manifest]| Component {
         catalog: Some(catalog),
         name: "example".into(),
@@ -156,52 +158,136 @@ fn a_package_is_gone_only_where_its_record_was_read_again_or_is_gone_too() {
         manifests: manifests.iter().map(|one| one.path().to_owned()).collect(),
         advisories: BTreeMap::new(),
         unverified: false,
+        observation: None,
     };
-    let scan = |read: &[Manifest], absent: &[Manifest]| Scan {
-        standing: Standing::Confirmed,
-        evidence: Value::Null,
-        parts: Vec::new(),
-        observed: Some(Observed {
-            installed: read
-                .iter()
-                .map(|one| Record {
-                    manifest: one.path().to_owned(),
-                    ecosystem: one.ecosystem(),
-                    missing: Vec::new(),
-                    extra: Vec::new(),
-                })
-                .collect(),
-            absent: absent.iter().map(|one| one.path().to_owned()).collect(),
-            ..Observed::default()
-        }),
+    let paths = |records: &[Manifest]| {
+        let records = records.iter();
+        records.map(|one| one.path().to_owned()).collect::<Vec<_>>()
     };
-    let of = Catalog::from(Ecosystem::Npm);
-    for (one, read, absent, covered) in [
-        // What npm had installed is not told by pnpm, or by nobody.
-        (component(of, Some(true), &[npm]), &[npm][..], &[][..], true),
-        (component(of, Some(true), &[npm]), &[pnpm], &[npm], true),
-        (component(of, Some(true), &[npm]), &[], &[npm], true),
+    let scan = |locked: &[Catalog], read: &[Manifest], absent: &[Manifest], gone: &[&str]| {
+        let installed = read.iter().map(|one| Record {
+            manifest: one.path().to_owned(),
+            ecosystem: one.ecosystem(),
+            missing: Vec::new(),
+            extra: Vec::new(),
+        });
+        Scan {
+            standing: Standing::Confirmed,
+            evidence: Value::Null,
+            parts: Vec::new(),
+            installation: Some(place::Installation {
+                locked: locked.iter().copied().collect(),
+                observed: Observed {
+                    installed: installed.collect(),
+                    absent: paths(absent),
+                    gone: gone.iter().map(|folder| (*folder).to_owned()).collect(),
+                    ..Observed::default()
+                },
+            }),
+        }
+    };
+    let by_npm = || component(of, Some(true), &[npm]);
+    let only_locked = || component(of, None, &[]);
+    let not_installed = || component(of, Some(false), &[]);
+    for (one, locked, read, absent, gone, covered) in [
+        // What npm had installed is told by its record. Without that file the packages can still be there.
+        (by_npm(), &[][..], &[npm][..], &[][..], &[][..], true),
+        (by_npm(), &[of], &[], &[npm, pnpm], &[], false),
+        (by_npm(), &[of], &[pnpm], &[npm], &[], false),
+        (by_npm(), &[], &[composer], &[npm], &[vendor], false),
+        (by_npm(), &[], &[], &[npm, pnpm], &[modules], true),
         (
-            component(of, Some(true), &[npm]),
-            &[pnpm, composer],
+            component(of, Some(true), &[npm, pnpm]),
+            &[of],
+            &[npm],
+            &[],
             &[],
             false,
         ),
-        (component(of, Some(true), &[npm]), &[], &[pnpm], false),
-        (component(of, Some(true), &[npm, pnpm]), &[npm], &[], false),
-        // Only a lockfile had it, and nobody knew whether it was installed.
-        (component(of, None, &[]), &[], &[], false),
-        (component(of, None, &[]), &[composer], &[npm], false),
-        (component(of, None, &[]), &[], &[npm, pnpm], true),
-        (component(of, None, &[]), &[pnpm], &[], true),
-        // It was known not to be, or its package manager records nothing.
-        (component(of, Some(false), &[]), &[], &[], true),
-        (component(Catalog::Cargo, None, &[]), &[], &[], true),
+        // What only a lockfile had is told by a lockfile, unless there is a record that could not be read.
+        (only_locked(), &[of], &[], &[npm, pnpm], &[], true),
+        (only_locked(), &[of], &[], &[npm], &[], false),
+        (only_locked(), &[of], &[npm], &[], &[], false),
+        (only_locked(), &[], &[], &[npm, pnpm], &[], false),
+        (
+            only_locked(),
+            &[Catalog::Composer],
+            &[composer],
+            &[npm, pnpm],
+            &[],
+            false,
+        ),
+        (only_locked(), &[], &[npm], &[pnpm], &[], true),
+        (only_locked(), &[], &[], &[npm, pnpm], &[modules], true),
+        // That it was not installed is known only of the release before.
+        (not_installed(), &[of], &[], &[], &[], true),
+        (not_installed(), &[], &[], &[npm, pnpm], &[], false),
+        // Cargo leaves no record and no folder.
+        (
+            component(Catalog::Cargo, None, &[]),
+            &[Catalog::Cargo],
+            &[],
+            &[],
+            &[],
+            true,
+        ),
+        (
+            component(Catalog::Cargo, None, &[]),
+            &[],
+            &[],
+            &[],
+            &[modules, vendor],
+            false,
+        ),
     ] {
-        assert_eq!(
-            scan(read, absent).covers(&one),
-            covered,
-            "{one:?} {read:?} {absent:?}"
-        );
+        let scan = scan(locked, read, absent, gone);
+        assert_eq!(scan.covers(&one), covered, "{one:?} {scan:?}");
     }
+}
+
+/// Two findings of one place that turn out to be of one advisory keep each observation of a package apart, as either of them does.
+#[test]
+fn united_findings_keep_an_installation_beside_the_lockfile() {
+    let component = |id: &str, manifests: &[&str]| Component {
+        catalog: Some(Catalog::Npm),
+        name: "example".into(),
+        version: "1.0.0".into(),
+        subject: "example".into(),
+        release: None,
+        subject_version: "1.0.0".into(),
+        architecture: None,
+        manager: None,
+        tool_id: None,
+        installed: (!manifests.is_empty()).then_some(true),
+        manifests: manifests.iter().map(|path| (*path).to_owned()).collect(),
+        advisories: BTreeMap::from([(id.to_owned(), None)]),
+        unverified: false,
+        observation: None,
+    };
+    let kept = |id: &str| Component {
+        unverified: true,
+        observation: Some(json!({"deployment_id": 1})),
+        ..component(id, &["npm"])
+    };
+    let with_both = |one: Component| Component {
+        advisories: BTreeMap::from([("A".to_owned(), None), ("B".to_owned(), None)]),
+        ..one
+    };
+    assert_eq!(
+        together(
+            vec![component("A", &[]), kept("A")],
+            vec![component("B", &[]), kept("B")]
+        ),
+        [with_both(component("A", &[])), with_both(kept("A"))]
+    );
+    assert_eq!(
+        together(vec![component("A", &[])], vec![kept("B")]),
+        [component("A", &[]), kept("B")]
+    );
+    // What one of them has seen now is verified for both.
+    let seen = component("B", &["npm"]);
+    assert_eq!(
+        together(vec![kept("A")], vec![seen.clone()]),
+        [with_both(seen)]
+    );
 }

@@ -3645,14 +3645,14 @@ async fn live_nats_tasks_instance_dependencies_round_trip_through_the_agent_rpc(
         assert_eq!(agent.scans(), [id(default)]);
         let first = evidence(default).await.unwrap();
         let (composer, npm, pnpm) = ("vendor/composer/installed.json", "node_modules/.package-lock.json", "node_modules/.pnpm/lock.yaml");
-        assert_eq!(first["observed"], json!({"commit":COMMIT,"release":null,"installed":[],"absent":[composer, npm, pnpm]}));
+        assert_eq!(first["observed"], json!({"commit":COMMIT,"release":null,"installed":[],"absent":[composer, npm, pnpm],"gone":["node_modules"]}));
         assert_eq!(first["inventory"]["lockfiles"], json!(["Cargo.lock"]));
         let released = evidence(production).await.unwrap();
         assert_eq!(released["inventory"]["lockfiles"], json!(["composer.lock"]));
         assert_eq!(released["observed"], json!({
             "commit":COMMIT, "release":format!("instance-{production}-fixture"),
             "installed":[{"manifest":"vendor/composer/installed.json","ecosystem":"composer","missing":[{"ecosystem":"composer","name":"psr/container","version":"2.0.2"}],"extra":[]}],
-            "absent":[npm, pnpm],
+            "absent":[npm, pnpm], "gone":["node_modules"],
         }));
 
         minute().await;

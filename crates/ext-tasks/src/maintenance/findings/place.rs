@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use orbit_extension::{Host, HostResult, ObservedPackage};
 use orbit_proto::{
     advisories::{Catalog, Subject},
-    dependencies::{Inventory, Manifest, Observed, Package},
+    dependencies::{Inventory, Lockfile, Manifest, Observed, Package},
     packages,
 };
 use serde::{Deserialize, Serialize};
@@ -117,6 +117,9 @@ pub(super) struct Component {
     /// Nothing proves any more that it is affected, and nothing proves that it is not.
     #[serde(default)]
     pub(super) unverified: bool,
+    /// The observation that saw it last, while it is unverified. That of the finding can be a later one, of another component.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) observation: Option<Value>,
 }
 
 impl Component {
@@ -181,32 +184,60 @@ pub(super) struct Scan {
     /// What it comes from, as a finding refers to it.
     pub(super) evidence: Value,
     pub(super) parts: Vec<Part>,
-    /// What was seen of an Instance beside its lockfiles. `None` at any other place, whose list is complete when it is there.
-    pub(super) observed: Option<Observed>,
+    /// What tells whether a package of an Instance is gone. `None` at any other place, whose list is complete when it is there.
+    pub(super) installation: Option<Installation>,
+}
+
+/// What an observation of an Instance has read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Installation {
+    /// The ecosystems with a lockfile.
+    pub(super) locked: BTreeSet<Catalog>,
+    pub(super) observed: Observed,
 }
 
 impl Scan {
-    /// Whether it would have `component` if that was still there. The record of a package manager that had it as installed was then read
-    /// once more, or is gone. Of a record that could not be read nothing is known, and a lockfile does not stand in for it.
+    /// Whether it would have `component` if that was still there.
     pub(super) fn covers(&self, component: &Component) -> bool {
-        let Some(observed) = &self.observed else {
-            return true;
+        let installation = self.installation.as_ref();
+        installation.is_none_or(|installation| installation.covers(component))
+    }
+}
+
+impl Installation {
+    /// Whether what had `component` was read again, or the whole folder that it was in is gone. A file that is not there, be it a
+    /// lockfile or a record of what is installed, tells nothing of the packages, and neither stands in for the other.
+    fn covers(&self, component: &Component) -> bool {
+        let observed = &self.observed;
+        let records = Manifest::ALL.into_iter();
+        let records = records.filter(|record| component.catalog == Some(record.ecosystem().into()));
+        let is_read = |path: &str| {
+            observed
+                .installed
+                .iter()
+                .any(|record| record.manifest == path)
         };
-        let is_read = |path: &str| observed.installed.iter().any(|one| one.manifest == path);
-        let is_told = |path: &str| is_read(path) || observed.absent.iter().any(|one| one == path);
-        if !component.manifests.is_empty() {
-            return component.manifests.iter().all(|path| is_told(path));
+        if records
+            .clone()
+            .any(|record| observed.gone.iter().any(|folder| folder == record.folder()))
+        {
+            return true;
         }
-        // Only a lockfile had it. Where it was not known to be installed, that is still not known without any record.
-        let mut records = Manifest::ALL
-            .into_iter()
-            .filter(|record| component.catalog == Some(record.ecosystem().into()))
-            .map(Manifest::path)
-            .peekable();
-        component.installed == Some(false)
-            || records.peek().is_none()
-            || records.clone().any(is_read)
-            || records.all(is_told)
+        if !component.manifests.is_empty() {
+            return component.manifests.iter().all(|path| is_read(path));
+        }
+        // Only a lockfile had it. Where that did not say whether it is installed, a record that is there and was not read could.
+        let is_unread = |record: Manifest| {
+            !is_read(record.path()) && !observed.absent.iter().any(|path| path == record.path())
+        };
+        let is_locked = component
+            .catalog
+            .is_some_and(|catalog| self.locked.contains(&catalog));
+        if component.installed == Some(false) && is_locked {
+            return true;
+        }
+        let mut told = records.clone().map(|record| is_read(record.path()));
+        !records.clone().any(is_unread) && (is_locked || told.any(|is_read| is_read))
     }
 }
 
@@ -257,7 +288,7 @@ pub(super) async fn scan(host: &dyn Host, place: &Place) -> HostResult<Option<Sc
                     "lockfiles": inventory.lockfiles,
                 }),
                 parts: locked(&inventory, None),
-                observed: None,
+                installation: None,
             }))
         }
         Place::Instance(id) => {
@@ -275,7 +306,10 @@ pub(super) async fn scan(host: &dyn Host, place: &Place) -> HostResult<Option<Sc
                     "lockfiles": recorded.inventory.lockfiles,
                 }),
                 parts: locked(&recorded.inventory, observed),
-                observed: recorded.observed,
+                installation: Some(Installation {
+                    locked: with_lockfile(&recorded.inventory),
+                    observed: recorded.observed.unwrap_or_default(),
+                }),
             }))
         }
         Place::Node(id) => {
@@ -285,10 +319,17 @@ pub(super) async fn scan(host: &dyn Host, place: &Place) -> HostResult<Option<Sc
                 standing: Standing::Confirmed,
                 evidence: json!({"type": "packages", "observed_at": observed_at}),
                 parts: packages.iter().flat_map(installed).collect(),
-                observed: None,
+                installation: None,
             }))
         }
     }
+}
+
+/// The ecosystems that `inventory` has a lockfile of.
+fn with_lockfile(inventory: &Inventory) -> BTreeSet<Catalog> {
+    let files = Lockfile::ALL.into_iter();
+    let files = files.filter(|file| inventory.lockfiles.iter().any(|name| name == file.name()));
+    files.map(|file| file.ecosystem().into()).collect()
 }
 
 /// The packages of the lockfiles, and with `observed` those that are installed without one.
@@ -318,6 +359,7 @@ fn locked(inventory: &Inventory, observed: Option<&Observed>) -> Vec<Part> {
                 manifests,
                 advisories: BTreeMap::new(),
                 unverified: false,
+                observation: None,
             },
             subject: inventory.is_public(package).then_some(subject),
         }
@@ -369,6 +411,7 @@ fn installed(package: &ObservedPackage) -> Vec<Part> {
                 manifests: Vec::new(),
                 advisories: BTreeMap::new(),
                 unverified: false,
+                observation: None,
             },
             subject,
         }

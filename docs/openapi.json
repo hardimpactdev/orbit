@@ -37447,6 +37447,11 @@
           "unverified": {
             "type": "boolean",
             "description": "Nothing proves any more that it is affected, and nothing proves that it is not."
+          },
+          "observation": {
+            "type": "object",
+            "description": "The observation that saw it last, while it is unverified, as in `evidence`. That of the finding can be a later one, of another component.",
+            "additionalProperties": true
           }
         }
       },

@@ -287,6 +287,7 @@ fn what_is_installed_goes_before_the_lockfiles_do_when_a_reply_is_full() {
         release: None,
         installed: vec![Installed::of(Manifest::Npm, &inventory, Vec::new())],
         absent: vec![Manifest::Composer.path().to_owned()],
+        gone: vec![Manifest::Composer.folder().to_owned()],
     });
     assert!(!inventory.fits_reply());
     let bounded = inventory.clone().bounded();
@@ -297,4 +298,5 @@ fn what_is_installed_goes_before_the_lockfiles_do_when_a_reply_is_full() {
     assert!(observed.installed.is_empty());
     // What it leaves out is not proven to be gone.
     assert_eq!(observed.absent, [Manifest::Composer.path()]);
+    assert_eq!(observed.gone, [Manifest::Composer.folder()]);
 }
