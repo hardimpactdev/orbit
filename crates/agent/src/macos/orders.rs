@@ -3065,6 +3065,7 @@ mod tests {
             wireguard,
             lan_peers_trigger,
             lan_addresses: Box::new(Vec::new),
+            scans: crate::macos::context::HostScans::live(),
         };
 
         let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [10u8; 32]);
