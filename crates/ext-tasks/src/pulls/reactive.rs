@@ -1495,19 +1495,28 @@ async fn carry_approval(
     task: i64,
     pull: &PullRequest,
     head: &Commit,
-) -> HostResult<()> {
-    use crate::workflow::carry;
-    let Some(plan) = carry::pushed(&**host, task, pull.number, head).await? else {
-        return Ok(());
+) -> HostResult<Option<PullRequest>> {
+    use crate::workflow::{PullDraftState, carry};
+    let draft_state = |draft| {
+        if draft {
+            PullDraftState::Draft
+        } else {
+            PullDraftState::Ready
+        }
+    };
+    let Some(plan) =
+        carry::pushed(&**host, task, pull.number, head, draft_state(pull.draft)).await?
+    else {
+        return Ok(None);
     };
     if !matches!(
         ownership(host, reviews, repository, task, pull, head).await?,
         Owned::Yes
     ) {
-        return Ok(());
+        return Ok(None);
     }
     let Some(verdict) = carry::prove(&**host, task, &plan).await else {
-        return Ok(());
+        return Ok(None);
     };
     let lock = host.lock(TASKS, &task.to_string()).await?;
     let live = repository.pull(pull.number).await?;
@@ -1521,25 +1530,39 @@ async fn carry_approval(
             Owned::Yes
         )
     {
-        return Ok(());
+        return Ok(None);
     }
-    let moved = carry::settle_pushed(&**host, task, &plan, &verdict).await?;
+    let settled =
+        carry::settle_pushed(host, task, &plan, &verdict, draft_state(live.draft)).await?;
+    if settled
+        .as_ref()
+        .is_some_and(|settled| settled.cleared_red_ci)
+    {
+        problem::settle(task, Decision::BaseRepair, None).await?;
+        problem::settle(task, Decision::Redraft, None).await?;
+        // Feedback that waited behind the red-CI round: its turn goes out, or a manual task wakes at its new gate.
+        crate::workflow::dispatch_with_host(host, task).await?;
+    }
     drop(lock);
-    if let Some(pull_request) = moved {
-        crate::publish::announce(
-            task,
-            &orbit_extension::PublishedPullRequest {
-                pull_request,
-                repository_id: live
-                    .base
-                    .repo
-                    .as_ref()
-                    .and_then(|repo| i64::try_from(repo.id).ok()),
-            },
-        )
-        .await;
+    let Some(settled) = settled else {
+        return Ok(None);
+    };
+    crate::publish::announce(
+        task,
+        &orbit_extension::PublishedPullRequest {
+            pull_request: settled.pull_request,
+            repository_id: live
+                .base
+                .repo
+                .as_ref()
+                .and_then(|repo| i64::try_from(repo.id).ok()),
+        },
+    )
+    .await;
+    if settled.waits_on_pull_request {
+        crate::park::schedule(task).await;
     }
-    Ok(())
+    Ok(Some(live))
 }
 
 /// Ends the count of each merge queue repair whose red checks have a newer green attempt on the same merge group. The
@@ -1707,10 +1730,14 @@ async fn reconcile_task(
 
     // GitHub shows another head than the published one. An approval that a clean update of its own pull request leaves
     // standing moves with it; for anything else the checks below keep the head out.
-    Box::pin(carry_approval(
+    let mut pull = pull;
+    if let Some(live) = Box::pin(carry_approval(
         host, &**reviews, repository, task, &pull, &head,
     ))
-    .await?;
+    .await?
+    {
+        pull = live;
+    }
 
     let target = super::route::Target {
         eviction: false,
@@ -1754,7 +1781,6 @@ async fn reconcile_task(
         }
     }
 
-    let mut pull = pull;
     let mut red_ci_recovery = crate::workflow::red_ci_recovery(task).await?;
     let mut ci_read = false;
     if let Some(recovery) = red_ci_recovery.as_ref().filter(|r| {
@@ -2006,6 +2032,31 @@ async fn reconcile_task(
     }
 
     if !auto_merge_on {
+        if !pull.draft
+            && let Some(ci) = ci.as_ref().filter(|ci| ci.green)
+            && crate::workflow::carry::hosted_pending(task, &head).await?
+        {
+            match super::verify_hosted(
+                task,
+                repository,
+                pull.base.repo.as_ref().map(|repo| repo.id),
+                ci,
+            )
+            .await
+            {
+                Ok(_) => {
+                    if crate::merged::can_auto_complete_ready(task).await? {
+                        crate::publish::record_ready_if_missing(task, chrono::Utc::now()).await?;
+                        reviews.set_admission_refusal(task, None).await?;
+                        return crate::merged::schedule_ready_if_open(task).await;
+                    }
+                }
+                Err(refusal) if RECORDED.contains(&refusal.code) => {
+                    refuse(&**reviews, task, refusal.code).await?;
+                }
+                Err(refusal) => return Err(refusal),
+            }
+        }
         return Ok(acted);
     }
     Ok(admit_task(host, reviews, repository, task, pull, Ok(ci)).await? || acted)

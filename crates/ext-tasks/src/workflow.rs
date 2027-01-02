@@ -4594,6 +4594,7 @@ async fn accept(group: &Row, workflow: &mut Workflow, commit: Commit) -> HostRes
     };
     workflow.gate = None;
     let finished = workflow.feedback_source.take();
+    workflow.feedback_base = None;
     if let Some(source) = &finished {
         feedback::complete(task, source).await?;
     }
@@ -4720,6 +4721,13 @@ impl Workflow {
         } else {
             self.review.history.endpoint()
         }
+    }
+
+    /// Whether an observed GitHub draft on approved red-CI `head` is Orbit's own managed draft rather than a human redraft.
+    pub(super) fn allows_red_ci_draft(&self, group: &Row, head: &Commit) -> bool {
+        self.uses_managed_draft(group)
+            && self.review.restore.as_ref() != Some(head)
+            && self.review.red_ci_ready.as_ref() != Some(head)
     }
 
     /// The approved head whose red CI started this fixup round. A conflict round keeps its own scope.
@@ -5327,9 +5335,7 @@ pub(crate) async fn red_ci_recovery(task: i64) -> HostResult<Option<RedCiRecover
     {
         return Ok(None);
     }
-    let allows_draft = workflow.uses_managed_draft(&group)
-        && workflow.review.restore.as_ref() != Some(&head)
-        && workflow.review.red_ci_ready.as_ref() != Some(&head);
+    let allows_draft = workflow.allows_red_ci_draft(&group, &head);
     let recoverable = red_ci_idle_for_recovery(&workflow, &head).await?
         && publish::pull_request(task)
             .await?
@@ -5363,11 +5369,7 @@ pub(crate) async fn recover_green_rerun(
         return Ok(false);
     }
     let group = tasks::find(task).await?;
-    if draft_state == PullDraftState::Draft
-        && (!workflow.uses_managed_draft(&group)
-            || workflow.review.restore.as_ref() == Some(head)
-            || workflow.review.red_ci_ready.as_ref() == Some(head))
-    {
+    if draft_state == PullDraftState::Draft && !workflow.allows_red_ci_draft(&group, head) {
         return Ok(false);
     }
     if !tasks::status_of(&group)?.active()

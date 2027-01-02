@@ -10,14 +10,16 @@
 //!
 //! - **A checked delivery** that repairs only the CI of an approved head. It is published first, fast-forward as every
 //!   revision, and its reviewer has not been asked yet.
-//! - **A push** to the task's own pull request, such as GitHub's "Update branch", while the task only waits on it.
+//! - **A push** to the task's own pull request, such as GitHub's "Update branch", while the task only waits on it or
+//!   waits in an idle, undispatched red-CI-only repair round (for example a manual task paused at
+//!   `post_publish_attention` or an autopilot task held at `review_limit` after consecutive red CI rounds).
 //!
 //! Every other case, a failed proof and a proof that could not be made leave the ordinary path as it is.
 
 use orbit_extension::task_merge::{BASE_UPDATE_PROOF_VERSION, BaseUpdate, BaseUpdateVerdict};
 
 use super::*;
-use crate::store::sql;
+use crate::{model::GateKind, store::sql};
 
 /// How the new head came to the pull request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +35,25 @@ impl Source {
             Self::Push => "push",
         }
     }
+}
+
+/// Which task state the carry leaves behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// A delivery whose reviewer waits to be asked, or a push while the task only waits on the pull request.
+    Waiting,
+    /// A push during an idle, undispatched red-CI-only repair round, carrying the pull request's live draft state.
+    RedCiRepair(PullDraftState),
+}
+
+/// The publication moved by [`settle_pushed`], and whether it cleared an idle red-CI-only repair round.
+#[derive(Debug, Clone)]
+pub(crate) struct SettledPush {
+    pub pull_request: orbit_extension::TaskPullRequest,
+    /// True when the push cleared an idle red-CI-only repair round.
+    pub cleared_red_ci: bool,
+    /// True when clearing that round left the task waiting on its pull request (no new gate or feedback turn).
+    pub waits_on_pull_request: bool,
 }
 
 /// The task's latest review, when it is an independent approval of the objectives the task has now.
@@ -51,6 +72,7 @@ pub(crate) struct Plan {
     project: i64,
     pull_request: u64,
     source: Source,
+    target: Target,
     original: Original,
     /// The published head that has the approval now: the original one or one it was carried to.
     previous: Commit,
@@ -356,6 +378,7 @@ pub(super) async fn sync_checkout(host: &dyn Host, task: i64) -> HostResult<()> 
 /// A head that waits for an approval, and what the workflow says about the one before it.
 struct Move {
     source: Source,
+    target: Target,
     previous: Commit,
     candidate: Commit,
     pull_request: u64,
@@ -393,6 +416,7 @@ async fn plan(host: &dyn Host, group: &Row, step: Move) -> HostResult<Option<Pla
         project: group.project_id,
         pull_request: step.pull_request,
         source: step.source,
+        target: step.target,
         hosted: group
             .objectives
             .as_deref()
@@ -511,6 +535,68 @@ fn settled(workflow: &Workflow) -> bool {
         && review.migrated_delivery.is_none()
 }
 
+/// Attention holds that an idle red-CI-only repair round can clear on a proven base-branch push: none (including
+/// owner-only flags, which `hold()` ignores), hosted-CI questions, a held `review_limit` on this red-CI round, or a
+/// failed wake for the unneeded repair round.
+fn red_ci_unheld(group: &Row, workflow: &Workflow) -> bool {
+    group.parent_id.is_none()
+        && group.merged_at.is_none()
+        && group.ended_at.is_none()
+        && match group.hold() {
+            None => true,
+            Some(attention) => {
+                crate::pulls::asked(group)
+                    || (workflow.review.held && attention.reason == AttentionReason::ReviewLimit)
+                    || attention.reason == AttentionReason::WakeFailed
+            }
+        }
+}
+
+/// Whether `workflow` waits in an undispatched red-CI-only repair round for `published` that a clean update from the
+/// target branch can replace with a fresh CI evaluation.
+async fn idle_red_ci_push(
+    task: i64,
+    group: &Row,
+    workflow: &Workflow,
+    published: &Commit,
+    draft_state: PullDraftState,
+) -> HostResult<bool> {
+    if red_ci_candidate(workflow).as_ref() != Some(published)
+        || !tasks::status_of(group)?.active()
+        || !red_ci_unheld(group, workflow)
+        || workflow.merge_round.is_some()
+        || workflow.is_interactive_editing()
+        || !workflow.review.guidance.is_empty()
+        || workflow.review.needs_parent_check
+        || workflow.review.migrated.is_some()
+        || workflow.review.migrated_delivery.is_some()
+        || workflow
+            .feedback_source
+            .as_deref()
+            .is_some_and(|source| source != FeedbackSource::Checks(published.clone()).key())
+        || workflow
+            .gate
+            .as_ref()
+            .is_some_and(|gate| gate.kind != GateKind::PostPublishAttention)
+        || (draft_state == PullDraftState::Draft && !workflow.allows_red_ci_draft(group, published))
+        || (draft_state == PullDraftState::Ready
+            && !crate::maintenance::settings::auto_merge(group.project_id).await?)
+        || tasks_store::teardown(task).await?.is_some()
+    {
+        return Ok(false);
+    }
+    let Step::Agent(ActiveAgent {
+        id,
+        candidate: None,
+        turn: Turn::Pending { request_id, .. },
+        ..
+    }) = &workflow.step
+    else {
+        return Ok(false);
+    };
+    Ok(!crate::roles::dispatched(*id, *request_id).await?)
+}
+
 /// The published delivery whose reviewer waits to be asked, when it repairs an approved head and nothing else.
 async fn delivery_plan(
     host: &dyn Host,
@@ -555,6 +641,7 @@ async fn delivery_plan(
     };
     let step = Move {
         source: Source::Delivery,
+        target: Target::Waiting,
         previous,
         candidate: candidate.clone(),
         pull_request: pull.number,
@@ -593,12 +680,13 @@ pub(super) async fn delivered(host: &dyn Host, task: i64, workflow: &Workflow) -
 }
 
 /// The approval that may move to `head`, which GitHub shows on the task's pull request in place of the published head,
-/// while the task only waits on that pull request.
+/// while the task only waits on that pull request or waits in an idle, undispatched red-CI-only repair round.
 pub(crate) async fn pushed(
     host: &dyn Host,
     task: i64,
     number: u64,
     head: &Commit,
+    draft_state: PullDraftState,
 ) -> HostResult<Option<Plan>> {
     let Some(pull) = publish::pull_request(task)
         .await?
@@ -610,29 +698,35 @@ pub(crate) async fn pushed(
         return Ok(None);
     };
     let group = tasks::find(task).await?;
-    if !settled(&workflow) || !unheld(&group) || workflow.is_interactive_editing() {
+    let target = if settled(&workflow) && unheld(&group) {
+        let reviewed =
+            workflow.review.draft.as_ref().map(|draft| {
+                draft.head == pull.commit && draft.reviewed && draft.rejection.is_none()
+            });
+        let waits = match &workflow.step {
+            Step::Approved(commit) => {
+                *commit == pull.commit
+                    && reviewed.unwrap_or(true)
+                    && !feedback::pending(task).await?
+            }
+            // Reviewed, and the review counts once CI on the head is green.
+            Step::Agent(active) => {
+                active.candidate.as_ref() == Some(&pull.commit) && reviewed == Some(true)
+            }
+            _ => false,
+        };
+        if !waits {
+            return Ok(None);
+        }
+        Target::Waiting
+    } else if idle_red_ci_push(task, &group, &workflow, &pull.commit, draft_state).await? {
+        Target::RedCiRepair(draft_state)
+    } else {
         return Ok(None);
-    }
-    let reviewed = workflow
-        .review
-        .draft
-        .as_ref()
-        .map(|draft| draft.head == pull.commit && draft.reviewed && draft.rejection.is_none());
-    let waits = match &workflow.step {
-        Step::Approved(commit) => {
-            *commit == pull.commit && reviewed.unwrap_or(true) && !feedback::pending(task).await?
-        }
-        // Reviewed, and the review counts once CI on the head is green.
-        Step::Agent(active) => {
-            active.candidate.as_ref() == Some(&pull.commit) && reviewed == Some(true)
-        }
-        _ => false,
     };
-    if !waits {
-        return Ok(None);
-    }
     let step = Move {
         source: Source::Push,
+        target,
         previous: pull.commit,
         candidate: head.clone(),
         pull_request: number,
@@ -641,17 +735,19 @@ pub(crate) async fn pushed(
 }
 
 /// Moves the approval and the publication to the pushed head, or records why not. The pull request keeps its draft
-/// status, and nothing recorded about CI on the earlier head counts for this one. Called with the task lock, once the
-/// caller read the pull request again.
+/// status, nothing recorded about CI on the earlier head counts for this one, and an idle red-CI-only repair round is
+/// cleared without resetting the consecutive red-CI round counter until fresh CI turns green. Called with the task
+/// lock, once the caller read the pull request again.
 pub(crate) async fn settle_pushed(
-    host: &dyn Host,
+    host: &Arc<dyn Host>,
     task: i64,
     planned: &Plan,
     verdict: &BaseUpdateVerdict,
-) -> HostResult<Option<orbit_extension::TaskPullRequest>> {
+    draft_state: PullDraftState,
+) -> HostResult<Option<SettledPush>> {
     let head = &planned.update.candidate;
-    tasks::transaction(async {
-        if pushed(host, task, planned.pull_request, head)
+    let settled = tasks::transaction(async {
+        if pushed(&**host, task, planned.pull_request, head, draft_state)
             .await?
             .as_ref()
             != Some(planned)
@@ -667,21 +763,88 @@ pub(crate) async fn settle_pushed(
         };
         pull.commit = head.clone();
         publish::moved(task, &pull).await?;
-        match &mut workflow.step {
-            Step::Approved(commit) => *commit = head.clone(),
-            Step::Agent(active) => active.candidate = Some(head.clone()),
-            _ => return Err(stale_check()),
-        }
-        if let Some(draft) = &mut workflow.review.draft {
-            draft.head = head.clone();
-            draft.ci = None;
-            draft.needs_evidence = false;
-        }
-        store::save(task, &workflow).await?;
-        changed(task).await?;
-        Ok(Some(pull))
+        let cleared_red_ci = match planned.target {
+            Target::Waiting => {
+                match &mut workflow.step {
+                    Step::Approved(commit) => *commit = head.clone(),
+                    Step::Agent(active) => active.candidate = Some(head.clone()),
+                    _ => return Err(stale_check()),
+                }
+                if let Some(draft) = &mut workflow.review.draft {
+                    draft.head = head.clone();
+                    draft.ci = None;
+                    draft.needs_evidence = false;
+                }
+                store::save(task, &workflow).await?;
+                changed(task).await?;
+                false
+            }
+            Target::RedCiRepair(live_draft) => {
+                let group = tasks::find(task).await?;
+                let Step::Agent(active) = &workflow.step else {
+                    return Err(stale_check());
+                };
+                store::state(active.id, AgentState::Done).await?;
+                let checks_key = FeedbackSource::Checks(planned.previous.clone()).key();
+                feedback::complete(task, &checks_key).await?;
+                if workflow.feedback_source.as_deref() == Some(checks_key.as_str()) {
+                    workflow.feedback_source = None;
+                    workflow.feedback_base = None;
+                }
+                crate::retries::done(task, crate::retries::RetryKind::TurnDispatch).await?;
+                crate::retries::done(task, crate::retries::RetryKind::Wake).await?;
+                if group.hold().is_some() {
+                    tasks_store::clear(task, Utc::now()).await?;
+                }
+                tasks_store::clear_admission_refusal(task).await?;
+                workflow.check_failures = 0;
+                workflow.last_failed_check_commit = None;
+                workflow.same_failed_commit_streak = 0;
+                workflow.setup_recoveries = None;
+                workflow.instruction = None;
+                if live_draft == PullDraftState::Ready {
+                    workflow.preserve_pr_body = false;
+                }
+                workflow.review.restore = None;
+                workflow.review.red_ci_ready = None;
+                workflow.review.draft = workflow.uses_managed_draft(&group).then(|| Draft {
+                    head: head.clone(),
+                    needs_evidence: false,
+                    ci: None,
+                    reviewed: true,
+                    rejection: None,
+                    ready: live_draft == PullDraftState::Ready,
+                    update_body: false,
+                });
+                Box::pin(accept(&group, &mut workflow, head.clone())).await?;
+                store::save(task, &workflow).await?;
+                // The pushed head is published already, so any non-CI feedback waiting behind the red-CI gate
+                // opens its gate now instead of waiting for a future publication.
+                gate::next_feedback(task).await?;
+                changed(task).await?;
+                true
+            }
+        };
+        Ok(Some((pull, cleared_red_ci)))
     })
-    .await
+    .await?;
+    let Some((pull_request, cleared_red_ci)) = settled else {
+        return Ok(None);
+    };
+    let waits_on_pull_request = if cleared_red_ci {
+        let waits = waits_on_pull_request(task).await?;
+        if waits {
+            crate::wake::retire_if_idle(host, task).await?;
+        }
+        waits
+    } else {
+        false
+    };
+    Ok(Some(SettledPush {
+        pull_request,
+        cleared_red_ci,
+        waits_on_pull_request,
+    }))
 }
 
 /// Where a carried head's approval comes from, as the evidence of its revision shows it, and when it was carried.
