@@ -229,18 +229,6 @@
       "conn/apps/ios/scripts/test_ios_release.py": {"Commander": 1}
     }
   },
-  "releases": {
-    "reason": "Names of published artifacts, CI jobs, locks and repositories that installed releases and GitHub still match.",
-    "files": {
-      ".github/workflows/apple-signing-inputs.yml": {"apple-signing-stage-commander-ios-arm64": 3, "apple-signing-verified-commander-ios-arm64": 3, "commander-ios-arm64": 4},
-      "conn/apps/ios/docs/polar-release.md": {"apple-signing-verified-commander-ios-arm64": 1},
-      "tools/ci-plan/apple_signing_plan.py": {"apple-signing-stage-commander-ios-arm64": 1, "apple-signing-verified-commander-ios-arm64": 2, "commander-ios-arm64": 2},
-      "tools/ci-plan/release_selection.py": {"commander": 2, "commander-ios-arm64": 1},
-      "tools/ci-plan/test_apple_signing_plan.py": {"apple-signing-verified-commander-ios-arm64-12345-2": 1},
-      "tools/ci-plan/test_release_selection.py": {"commander": 1, "commander-ios-arm64": 1},
-      "tools/ci-plan/test_workflows.py": {"commander-ios-arm64": 2}
-    }
-  },
   "stored": {
     "reason": "Values an installed release stored, sends or matches: columns, tables, keys, error codes, wire members, object keys and environment settings.",
     "files": {
@@ -290,9 +278,7 @@
       "crates/proto/src/state.rs": {"station": 1, "station_observation": 1},
       "docs/concepts/websockets.mdx": {"gateway": 3},
       "docs/flows-data/hub/hub-rename.js": {"gateway": 7},
-      "docs/flows-data/hub/polar-release.js": {"commander-ios-arm64": 1},
       "docs/flows/hub/hub-rename.mmd": {"gateway": 7},
-      "docs/flows/hub/polar-release.mmd": {"commander-ios-arm64": 1},
       "docs/guides/rename-the-hub-node.mdx": {"gateway": 6}
     }
   }

@@ -27,7 +27,7 @@
       "  alt No affected commit, invalid provenance, or already superseded",
       "    G-->>O: Idle or audited skip<br/>No Operation admitted · older open Polar release settles polar.superseded if a strictly newer commit exists",
       "  else Verified Polar commit on first-parent main",
-      "    Note over G: Resolve durable Idempotency-Key auto:commander-ios-arm64:<commit><br/>One durable macos.polar_release Operation per logical commit · canonical CI metadata only",
+      "    Note over G: Resolve durable Idempotency-Key auto:conn-ios-arm64:<commit><br/>One durable macos.polar_release Operation per logical commit · canonical CI metadata only",
       "    alt Already settled or running for this commit",
       "      G-->>O: Reuse existing logical release<br/>Never re-admits a settled commit or runs two releases for the same commit",
       "    else Fresh commit or resumed running Operation",

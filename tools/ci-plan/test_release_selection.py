@@ -75,7 +75,7 @@ class InterfaceTests(unittest.TestCase):
             "conn-server-linux-x86_64": {"component": "conn-server", "platform": "linux-x86_64"},
             "conn-server-darwin-arm64": {"component": "conn-server", "platform": "darwin-arm64"},
             "conn-darwin-arm64": {"component": "conn", "platform": "darwin-arm64"},
-            "commander-ios-arm64": {"component": "commander", "platform": "ios-arm64"},
+            "conn-ios-arm64": {"component": "conn", "platform": "ios-arm64"},
             "remote-control-darwin-arm64": {"component": "remote-control", "platform": "darwin-arm64"},
             "orbit-darwin-arm64": {"component": "orbit", "platform": "darwin-arm64"},
         })

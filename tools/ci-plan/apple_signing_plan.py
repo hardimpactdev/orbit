@@ -25,9 +25,9 @@ Targets and signing posture:
   `Authorize pinned Conn signing input` and upload
   `apple-signing-verified-conn-darwin-arm64-<run_id>-<run_attempt>`;
   `unpinned-bootstrap` builds never authorize signing and never upload a verified artifact.
-- `commander-ios-arm64` (`apple_deliver_polar`): builds, attests, and verifies unsigned Conn iOS
+- `conn-ios-arm64` (`apple_deliver_polar`): builds, attests, and verifies unsigned Conn iOS
   (`Conn.app`) signing input in `apple-signing-inputs.yml` (`build-ios` -> `attest-ios` ->
-  `verify-ios`), producing `apple-signing-verified-commander-ios-arm64-<run_id>-<run_attempt>`
+  `verify-ios`), producing `apple-signing-verified-conn-ios-arm64-<run_id>-<run_attempt>`
   (signed privately on physical `nick`; never signed on CI).
 - Pinned Chromium runtime (`apple_deliver_chromium`): positive authorization marker in
   `Required checks` only when `conn/apps/gpui/scripts/chromium-pin.json` is added or its pinned
@@ -72,8 +72,8 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 # Final verified artifacts are uploaded ONLY by their isolated, pinned, no-checkout verify jobs
 # AFTER `gh attestation verify` and archive/manifest invariants succeed.
 # TARGETS is the live workflow's vocabulary, by release ID. The Hub refuses a run that mixes the two
-# spellings of one product, so a product moves with all its jobs, steps and artifacts or not at all. iOS
-# keeps its artifact prefix, which a Hub release pipeline names.
+# spellings of one product, so a product moves with all its jobs, steps and artifacts or not at all. A Hub
+# release pipeline (`conn-ios`) names the iOS artifact prefixes.
 TARGETS = {
     rs.CONN_SERVER_DARWIN: {
         "output_key": "apple_sign_conn_server",
@@ -150,8 +150,8 @@ TARGETS = {
     rs.CONN_IOS: {
         "output_key": POLAR_OUTPUT_KEY,
         "signing_enabled": True,
-        "stage_artifact_prefix": "apple-signing-stage-commander-ios-arm64",
-        "verified_artifact_prefix": "apple-signing-verified-commander-ios-arm64",
+        "stage_artifact_prefix": "apple-signing-stage-conn-ios-arm64",
+        "verified_artifact_prefix": "apple-signing-verified-conn-ios-arm64",
         "build_job": f"{CALLER_JOB_NAME} / Build iOS unsigned (ios-arm64)",
         "attest_job": f"{CALLER_JOB_NAME} / Attest iOS unsigned provenance",
         "verify_job": f"{CALLER_JOB_NAME} / Verify iOS unsigned provenance",
@@ -164,18 +164,8 @@ TARGETS = {
 }
 
 
-# Every complete contract by release ID: the live ones, and the iPhone app's under the ID its cutover takes.
-SIGNING_CONTRACTS = {
-    **TARGETS,
-    rs.CONN_IOS_NEXT: {
-        key: value.replace(rs.CONN_IOS, rs.CONN_IOS_NEXT) if key.endswith("_artifact_prefix") else value
-        for key, value in TARGETS[rs.CONN_IOS].items()
-    },
-}
-
-
 def verified_artifact_name(target: str, run_id: int | str, run_attempt: int | str) -> str:
-    prefix = SIGNING_CONTRACTS[target]["verified_artifact_prefix"]
+    prefix = TARGETS[target]["verified_artifact_prefix"]
     return f"{prefix}-{run_id}-{run_attempt}"
 
 
@@ -268,7 +258,7 @@ def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> 
       (matching signed CEF release tuple) and executes `Authorize pinned Conn signing input` +
       verified upload (`unpinned-bootstrap` builds never upload a verified artifact and are never
       eligible).
-    - `commander-ios-arm64` (`apple_deliver_polar`) is true when `release_selection` selects it
+    - `conn-ios-arm64` (`apple_deliver_polar`) is true when `release_selection` selects it
       (authorizes the positive marker step in `Required checks`; no CI iOS signing or workflow).
     - `apple_deliver_chromium` is true ONLY when `conn/apps/gpui/scripts/chromium-pin.json` is
       added or its pinned CEF values change (authorizes the positive marker step in
@@ -284,7 +274,7 @@ def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> 
     selected = empty_outputs()
     selected[CHROMIUM_OUTPUT_KEY] = chromium_changed
     for target in answer["artifacts"]:
-        spec = SIGNING_CONTRACTS.get(target)
+        spec = TARGETS.get(target)
         if spec is None:
             continue
         if target == rs.AGENT_DARWIN and target not in answer["current_releases"]:

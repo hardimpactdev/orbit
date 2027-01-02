@@ -421,7 +421,7 @@ class SelectionTests(unittest.TestCase):
         }
         seen = set()
         for target, (label, kind) in targets.items():
-            spec = asp.SIGNING_CONTRACTS[target]
+            spec = asp.TARGETS[target]
             self.assertEqual(asp.verified_artifact_name(target, 35, 2), f"apple-signing-verified-{target}-35-2")
             agent = label == "Orbit Agent"
             platform = "ios-arm64" if label == "iOS" else "macos-arm64"
@@ -469,7 +469,7 @@ class SelectionTests(unittest.TestCase):
         )
         self.assertEqual(
             asp.verified_artifact_name(rs.CONN_IOS, 12345, 2),
-            "apple-signing-verified-commander-ios-arm64-12345-2",
+            "apple-signing-verified-conn-ios-arm64-12345-2",
         )
         self.assertTrue(asp.TARGETS[rs.CONN_SERVER_DARWIN]["signing_enabled"])
         self.assertTrue(asp.TARGETS[rs.AGENT_DARWIN]["signing_enabled"])
@@ -503,8 +503,11 @@ class SelectionTests(unittest.TestCase):
         )
         for spec in asp.TARGETS.values():
             self.assertFalse(spec["verified_artifact_prefix"].startswith("release-"))
-        # Every contract is live, or the iPhone app's own next one. No other product has a second spelling.
-        self.assertEqual(set(asp.SIGNING_CONTRACTS), {*asp.TARGETS, "conn-ios-arm64"})
+        # Every product has one contract under one release ID, its current one.
+        self.assertEqual(set(asp.TARGETS), {
+            "conn-server-darwin-arm64", "agent-darwin-arm64", "conn-darwin-arm64", "conn-ios-arm64",
+            "orbit-darwin-arm64", "remote-control-darwin-arm64",
+        })
 
     def test_conn_verify_step_accepts_legacy_and_nested_cef_host_layouts(self):
         import yaml
