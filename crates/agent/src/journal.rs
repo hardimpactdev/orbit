@@ -158,7 +158,12 @@ where
     F: FnOnce(ActionRequest) -> Fut,
     Fut: Future<Output = (ActionResult, Option<T>)>,
 {
-    if !resuming && let Err(err) = journal.start(id, kind) {
+    let (order, of) = (id.to_owned(), kind.to_owned());
+    if !resuming
+        && let Err(err) = journal
+            .off_worker(move |journal| journal.start(&order, &of))
+            .await
+    {
         tracing::error!(%err, %id, "could not journal order start");
         return None;
     }
@@ -169,11 +174,19 @@ where
         params,
     };
     let (result, after) = run(request).await;
-    if let Err(err) = journal.put(id, kind, &result) {
-        // Without the journal a resend would run the action again; leave the order unanswered.
-        tracing::error!(%err, %id, "journal write failed");
-        return None;
-    }
+    let (order, of) = (id.to_owned(), kind.to_owned());
+    let stored = journal.off_worker(move |journal| {
+        journal.put(&order, &of, &result)?;
+        Ok(result)
+    });
+    let result = match stored.await {
+        Ok(result) => result,
+        Err(err) => {
+            // Without the journal a resend would run the action again; leave the order unanswered.
+            tracing::error!(%err, %id, "journal write failed");
+            return None;
+        }
+    };
     Some(Answered {
         result,
         fresh: true,
@@ -196,6 +209,23 @@ impl Journal {
         Ok(Self {
             dir: dir.to_owned(),
         })
+    }
+
+    /// Does `work` on a thread that may block. Its reads and disk syncs would otherwise hold up every other task of the
+    /// worker thread, such as the acknowledgements of the orders beside it.
+    ///
+    /// Once it began, `work` ends even if the future is dropped. So the caller holds the order's claim and is not cancelled
+    /// while it waits, or a late write could undo that of the order's next run.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `work`, or one that says that it panicked or that the runtime ended before it began.
+    pub(crate) async fn off_worker<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Self) -> std::io::Result<T> + Send + 'static,
+    ) -> std::io::Result<T> {
+        let journal = self.clone();
+        tokio::task::spawn_blocking(move || work(&journal)).await?
     }
 
     fn path(&self, order: &str) -> Option<PathBuf> {

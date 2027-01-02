@@ -231,7 +231,11 @@ where
                 return;
             }
         };
-        let recall = match self.journal.recall(&order.id, &order.kind) {
+        let (id, kind) = (order.id.clone(), order.kind.clone());
+        let recalled = self
+            .journal
+            .off_worker(move |journal| journal.recall(&id, &kind));
+        let recall = match recalled.await {
             Ok(recall) => recall,
             Err(err) => {
                 // Without the journal an interrupted write could run twice; NAK so it retries shortly.
@@ -524,6 +528,8 @@ mod tests {
         runs: AtomicUsize,
         receipt_failures: AtomicUsize,
         settled: Mutex<Vec<(String, bool, bool)>>,
+        /// The journal's folder, which goes away while an order runs.
+        loses: Option<std::path::PathBuf>,
     }
 
     struct TestClaim {
@@ -566,6 +572,9 @@ mod tests {
             _ack_wait: Duration,
         ) -> (ActionResult, Option<Self::After>) {
             self.runs.fetch_add(1, Ordering::SeqCst);
+            if let Some(journal) = &self.loses {
+                std::fs::remove_dir_all(journal).unwrap();
+            }
             (
                 ActionResult::success(request.id, json!({"kind": request.kind})),
                 Some("post"),
@@ -726,6 +735,89 @@ mod tests {
         consumer.handle(corrupt, Duration::from_secs(30)).await;
         assert_eq!(corrupt_acks.sent(), [Sent::Nak(Some(RETRY_AFTER))]);
         assert_eq!(consumer.handler.runs.load(Ordering::SeqCst), 2);
+
+        // 6. The result cannot be stored -> NAK(RETRY_AFTER), and nobody is told of a result.
+        let lost_dir = tempfile::tempdir().unwrap();
+        let mut losing = test_consumer(lost_dir.path(), &key, true);
+        losing.handler.loses = Some(lost_dir.path().to_owned());
+        let (lost, lost_acks) = FakeDelivery::new(sealed_payload("op.ping.3", action::PING, &key));
+        losing.handle(lost, Duration::from_secs(30)).await;
+        assert_eq!(lost_acks.sent(), [Sent::Nak(Some(RETRY_AFTER))]);
+        assert_eq!(losing.handler.runs.load(Ordering::SeqCst), 1);
+        for failed in [&broken_consumer, &losing] {
+            assert!(failed.receipts.published.lock().unwrap().is_empty());
+            assert!(failed.handler.settled.lock().unwrap().is_empty());
+            assert!(failed.handler.in_flight.lock().unwrap().is_empty());
+        }
+    }
+
+    /// Holds the runtime's only thread for blocking work, once what was queued there before is done.
+    struct Held {
+        began: tokio::sync::oneshot::Receiver<()>,
+        /// Dropped, it lets the thread go.
+        _release: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Held {
+        fn queue() -> Self {
+            let (begins, began) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || {
+                let _ = begins.send(());
+                let _ = released.recv();
+            });
+            Self {
+                began,
+                _release: release,
+            }
+        }
+
+        /// Lets the thread do what was queued since, up to a new hold.
+        async fn step(self) -> Self {
+            let mut next = Self::queue();
+            drop(self);
+            (&mut next.began).await.unwrap();
+            next
+        }
+    }
+
+    /// The recall, the start and the result of an order each wait for the thread for blocking work. The worker thread is free
+    /// meanwhile, and the order goes no further than the journal did.
+    #[test]
+    fn each_journal_access_of_an_order_leaves_the_worker_thread_free() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let key = Arc::new(SealKey::generate());
+            let consumer = test_consumer(dir.path(), &key, true);
+            let id = "op.ping.0";
+            let (delivery, acks) = FakeDelivery::new(sealed_payload(id, action::PING, &key));
+            let stored = || consumer.journal.get(id).unwrap().map(|entry| entry.result);
+            let runs = || consumer.handler.runs.load(Ordering::SeqCst);
+            let mut handled = std::pin::pin!(consumer.handle(delivery, ACK_WAIT));
+
+            let mut held = Held::queue();
+            (&mut held.began).await.unwrap();
+            assert!(futures::poll!(&mut handled).is_pending(), "it recalls");
+            held = held.step().await;
+            assert!(futures::poll!(&mut handled).is_pending(), "it starts");
+            assert_eq!((stored(), runs()), (None, 0));
+            held = held.step().await;
+            assert_eq!((stored(), runs()), (Some(None), 0));
+            assert!(futures::poll!(&mut handled).is_pending(), "it ran");
+            assert_eq!((stored(), runs()), (Some(None), 1));
+            assert!(consumer.receipts.published.lock().unwrap().is_empty());
+            assert!(acks.sent().is_empty());
+
+            drop(held);
+            handled.await;
+            assert!(stored().flatten().is_some_and(|result| result.ok));
+            assert_eq!(acks.sent(), [Sent::DoubleAck]);
+        });
     }
 
     #[test]
