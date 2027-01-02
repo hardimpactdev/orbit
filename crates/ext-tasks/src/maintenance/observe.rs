@@ -24,7 +24,8 @@ use tokio::sync::{Semaphore, watch};
 pub(crate) use self::source::Push;
 use super::{
     advisories::{self, Revisions},
-    dependencies::{self, ProjectSource},
+    dependencies::{self, ProjectSource, Standing},
+    findings,
     updates::{self, Update},
 };
 use crate::SLUG;
@@ -238,6 +239,21 @@ pub(super) async fn recorded(project: &ProjectFacts) -> HostResult<Option<Snapsh
             && branch.is_none_or(|branch| *branch == saved.snapshot.source.branch)
     });
     Ok(saved.map(|saved| saved.snapshot))
+}
+
+/// Whether what is recorded of a Project is proven to be of its configured branch: the last read confirmed the commit, no push left it
+/// behind, and the scan tells which packages are public.
+pub(super) async fn standing(
+    project: i64,
+    source: &ProjectSource,
+    inventory: &Inventory,
+) -> HostResult<Standing> {
+    let confirmed = source::read_commit(project).await?.as_ref() == Some(&source.commit);
+    Ok(if confirmed && is_verifiable(inventory) {
+        Standing::Confirmed
+    } else {
+        Standing::Unproven
+    })
 }
 
 /// Why a Project is looked at.
@@ -476,6 +492,9 @@ impl Observation {
         .statement()
         .await
         .map_err(database_error)?;
+        if known == Some(0) {
+            findings::changed(project.id).await?;
+        }
         // A new commit or confirmation alone is no Operation.
         Ok(known == Some(0))
     }

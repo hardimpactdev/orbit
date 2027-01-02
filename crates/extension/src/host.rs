@@ -550,6 +550,49 @@ pub struct RouteFacts {
     pub status: String,
 }
 
+/// What a node's Tool Manager last told of one package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedPackage {
+    /// The ID of its record, which `tool:show` takes.
+    pub tool_id: i64,
+    /// The identity of its node.
+    pub node_id: String,
+    /// The Tool Manager.
+    pub manager: String,
+    /// The name that the manager has for it.
+    pub name: String,
+    /// When the node was asked.
+    pub observed_at: chrono::DateTime<chrono::Utc>,
+    /// Each installed version. Empty once a complete scan no longer found it.
+    pub installed: Vec<orbit_proto::packages::Installed>,
+}
+
+/// What serves an Instance, and the public Routes that are verified to end there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstanceReach {
+    /// Whether it is a production Instance.
+    pub production: bool,
+    /// Whether it is active and awake.
+    pub running: bool,
+    /// The commit of the live release. `None` before the first one.
+    pub live_commit: Option<String>,
+    /// The active public Routes that serve it, directly or through one public proxy.
+    pub routes: Vec<PublicRoute>,
+    /// Whether another Route may serve it: a change of that Route runs now, or more than one answers for its domain.
+    pub ambiguous: bool,
+}
+
+/// One active public Route that serves an Instance.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PublicRoute {
+    /// The Route that the public reaches.
+    pub route_id: i64,
+    /// Its domain.
+    pub domain: String,
+    /// `direct` or `public_proxy`.
+    pub via: &'static str,
+}
+
 /// The trusted HTTPS listener and Fleet Root CA for a private Route.
 #[derive(Debug, Clone)]
 pub struct PrivateRouteTls {
@@ -1451,6 +1494,24 @@ pub trait Host: Transactions {
         node_id: &'a str,
         query: &'a orbit_proto::advisories::Query,
     ) -> BoxFuture<'a, HostResult<orbit_proto::advisories::Reply>>;
+    /// Has that node rule on the subjects of `call`, at most [`orbit_proto::advisories::PAGE_BYTES`] of them, in all of its public
+    /// catalogs. Like [`Self::metrics_advisories`] it is answered in the fleet and refused alike.
+    fn metrics_advisories_assess<'a>(
+        &'a self,
+        node_id: &'a str,
+        call: &'a orbit_proto::advisories::Assess,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::advisories::Assessment>>;
+    /// The identity of each node whose Tool Managers told of their packages, with a text that changes whenever that does.
+    fn package_observations(&self) -> BoxFuture<'_, HostResult<Vec<(String, String)>>>;
+    /// What the Tool Managers of the node with that identity last told of each package. No node is asked.
+    fn observed_packages<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<Vec<ObservedPackage>>>;
+    /// That of one Tool or package, by its ID.
+    fn observed_package(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ObservedPackage>>>;
+    /// What serves Instance `id` and how the public gets there, from the Hub's records now. `None` when it does not exist.
+    fn instance_reach(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceReach>>>;
     /// Has that node check its advisory feeds in the background if that is due, and answers how they are. Refuses as
     /// [`Self::metrics_advisories`] does.
     fn metrics_advisories_refresh<'a>(

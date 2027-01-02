@@ -188,6 +188,13 @@ impl Handler for Calls {
         self.0.advisories.answer(&query, chrono::Utc::now())
     }
 
+    fn metrics_advisories_assess(
+        &self,
+        call: orbit_proto::advisories::Assess,
+    ) -> Result<orbit_proto::advisories::Assessment, String> {
+        self.0.advisories.assess(&call, chrono::Utc::now())
+    }
+
     async fn metrics_advisories_refresh(
         &self,
         _: orbit_proto::advisories::Refresh,

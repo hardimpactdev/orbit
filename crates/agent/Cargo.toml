@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 # The public advisory feeds as a server in a test's own process.
-test-fixtures = ["dep:axum"]
+test-fixtures = ["dep:axum", "lzma-rust2/encoder"]
 
 [dependencies]
 axum = { workspace = true, optional = true }
@@ -37,6 +37,7 @@ uuid.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
 flate2 = "1"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "optimization", "xz"] }
 plist = "1"
 tar = { version = "0.4", default-features = false }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
@@ -100,6 +101,7 @@ orbit-bus = { path = "../orbit-bus" }
 ed25519-dalek = { version = "2", default-features = false }
 orbit-core-yaml = { path = "../core-yaml" }
 axum.workspace = true
+lzma-rust2 = { version = "0.26", default-features = false, features = ["encoder"] }
 regex.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 uuid.workspace = true

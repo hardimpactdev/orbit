@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse as _, Response},
 };
 use futures::{StreamExt as _, stream};
-use orbit_proto::dependencies::Ecosystem;
+use orbit_proto::advisories::Catalog;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use zip::{ZipWriter, write::SimpleFileOptions};
@@ -79,8 +79,8 @@ impl Feeds {
                 .expect("the feeds are served")
         });
         let feeds = Self { origin, published };
-        for ecosystem in Ecosystem::ALL {
-            feeds.publish(ecosystem, &[]);
+        for catalog in Catalog::ALL {
+            feeds.publish(catalog, &[]);
         }
         feeds
     }
@@ -90,30 +90,23 @@ impl Feeds {
         Store::at(folder.join("advisories"), &self.origin)
     }
 
-    /// Publishes a new archive of `ecosystem` with `advisories`, and the one for a package that nobody has.
-    pub fn publish(&self, ecosystem: Ecosystem, advisories: &[Value]) {
-        let filler = advisory(
-            "GHSA-filler",
-            ecosystem,
-            "orbit-fixture/filler",
-            &json!([{"introduced": "0"}]),
-        );
-        let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
-        for (index, advisory) in advisories.iter().chain([&filler]).enumerate() {
-            archive
-                .start_file(format!("{index}.json"), SimpleFileOptions::default())
-                .expect("an archive in memory takes a file");
-            archive
-                .write_all(advisory.to_string().as_bytes())
-                .expect("an archive in memory takes bytes");
-        }
-        let archive = archive
-            .finish()
-            .expect("an archive in memory ends")
-            .into_inner();
+    /// Publishes a new archive of `catalog` with `advisories`, and the one for a package that nobody has. For
+    /// [`Catalog::KnownExploited`] each of them is [`exploited`].
+    pub fn publish(&self, catalog: impl Into<Catalog>, advisories: &[Value]) {
+        let catalog = catalog.into();
+        let archive = match catalog {
+            Catalog::KnownExploited => {
+                let filler = exploited("CVE-1999-0000", "2021-11-03");
+                let all: Vec<_> = advisories.iter().chain([&filler]).collect();
+                json!({"title": "A synthetic catalog", "vulnerabilities": all})
+                    .to_string()
+                    .into_bytes()
+            }
+            _ => archive(catalog, advisories),
+        };
         self.published()
             .archives
-            .insert(osv_name(ecosystem).to_owned(), archive);
+            .insert(path(catalog).to_owned(), archive);
     }
 
     /// Every feed fails like that from here on, or answers again.
@@ -123,11 +116,11 @@ impl Feeds {
         published.failing = None;
     }
 
-    /// The feed of `ecosystem` fails like that from here on, and the others answer.
-    pub fn fail_only(&self, ecosystem: Ecosystem, failure: Failure) {
+    /// The feed of `catalog` fails like that from here on, and the others answer.
+    pub fn fail_only(&self, catalog: impl Into<Catalog>, failure: Failure) {
         let mut published = self.published();
         published.failure = Some(failure);
-        published.failing = Some(osv_name(ecosystem).to_owned());
+        published.failing = Some(path(catalog.into()).to_owned());
     }
 
     /// How many requests came since the last call of [`Self::requests`].
@@ -147,18 +140,79 @@ impl Feeds {
     }
 }
 
-/// An advisory in the OSV format that affects one range of a package.
-pub fn advisory(id: &str, ecosystem: Ecosystem, package: &str, events: &Value) -> Value {
-    let kind = match ecosystem {
-        Ecosystem::Composer => "ECOSYSTEM",
-        Ecosystem::Npm | Ecosystem::Cargo => "SEMVER",
+/// Where a mirror has each catalog.
+pub fn path(catalog: Catalog) -> &'static str {
+    match catalog {
+        Catalog::Composer => "/Packagist/all.zip",
+        Catalog::Npm => "/npm/all.zip",
+        Catalog::Cargo => "/crates.io/all.zip",
+        Catalog::Debian => "/Debian/all.zip",
+        Catalog::Ubuntu => "/Ubuntu/osv-all.tar.xz",
+        Catalog::KnownExploited => "/known_exploited_vulnerabilities.json",
+    }
+}
+
+fn archive(catalog: Catalog, advisories: &[Value]) -> Vec<u8> {
+    let filler = advisory(
+        "GHSA-filler",
+        catalog,
+        "orbit-fixture/filler",
+        &json!([{"introduced": "0"}]),
+    );
+    let files = advisories.iter().chain([&filler]).enumerate();
+    let files = files.map(|(index, advisory)| (format!("{index}.json"), advisory.to_string()));
+    if catalog == Catalog::Ubuntu {
+        let options = lzma_rust2::XzOptions::with_preset(0);
+        let archive =
+            lzma_rust2::XzWriter::new(Vec::new(), options).expect("an archive in memory begins");
+        let mut archive = tar::Builder::new(archive);
+        for (name, text) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(text.len() as u64);
+            header.set_mode(0o644);
+            archive
+                .append_data(&mut header, format!("osv/cve/{name}"), text.as_bytes())
+                .expect("an archive in memory takes a file");
+        }
+        let archive = archive.into_inner().expect("an archive in memory ends");
+        return archive.finish().expect("an archive in memory ends");
+    }
+    let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, text) in files {
+        archive
+            .start_file(name, SimpleFileOptions::default())
+            .expect("an archive in memory takes a file");
+        archive
+            .write_all(text.as_bytes())
+            .expect("an archive in memory takes bytes");
+    }
+    archive
+        .finish()
+        .expect("an archive in memory ends")
+        .into_inner()
+}
+
+/// An entry of the catalog of what is exploited.
+pub fn exploited(cve: &str, added_on: &str) -> Value {
+    json!({"cveID": cve, "dateAdded": added_on, "vulnerabilityName": "A synthetic entry"})
+}
+
+/// An advisory in the OSV format that affects one range of a package. For a distribution that is of Debian 12
+/// or Ubuntu 24.04.
+pub fn advisory(id: &str, catalog: impl Into<Catalog>, package: &str, events: &Value) -> Value {
+    let catalog = catalog.into();
+    let (kind, ecosystem) = match catalog {
+        Catalog::Npm | Catalog::Cargo => ("SEMVER", osv_name(catalog).to_owned()),
+        Catalog::Debian => ("ECOSYSTEM", "Debian:12".to_owned()),
+        Catalog::Ubuntu => ("ECOSYSTEM", "Ubuntu:24.04:LTS".to_owned()),
+        _ => ("ECOSYSTEM", osv_name(catalog).to_owned()),
     };
     json!({
         "schema_version": "1.7.0",
         "id": id,
         "summary": "A synthetic advisory",
         "affected": [{
-            "package": {"ecosystem": osv_name(ecosystem), "name": package},
+            "package": {"ecosystem": ecosystem, "name": package},
             "ranges": [{"type": kind, "events": events}],
         }],
     })
@@ -182,16 +236,15 @@ async fn answer(
             .collect(),
         body: body.to_vec(),
     });
-    let name = uri.path().strip_prefix('/');
-    let name = name.and_then(|path| path.strip_suffix("/all.zip"));
-    let Some(archive) = name.and_then(|name| published.archives.get(name)) else {
+    let name = uri.path();
+    let Some(archive) = published.archives.get(name) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let etag = format!("\"{:x}\"", Sha256::digest(archive));
     let failing = published.failing.as_deref();
     let failure = published
         .failure
-        .filter(|_| failing.is_none_or(|failing| name == Some(failing)));
+        .filter(|_| failing.is_none_or(|failing| name == failing));
     match failure {
         Some(Failure::Refused) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Some(Failure::Interrupted) => {

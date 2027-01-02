@@ -2079,6 +2079,74 @@ impl<S: Resources> Host for HubHost<S> {
         Box::pin(advisories(&self.state, node_id, query))
     }
 
+    fn metrics_advisories_assess<'a>(
+        &'a self,
+        node_id: &'a str,
+        call: &'a orbit_proto::advisories::Assess,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::advisories::Assessment>> {
+        Box::pin(advisories(&self.state, node_id, call))
+    }
+
+    fn package_observations(&self) -> BoxFuture<'_, HostResult<Vec<(String, String)>>> {
+        Box::pin(async { db::tools::observed::revisions().await.map_err(db_error) })
+    }
+
+    fn observed_packages<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<Vec<orbit_extension::ObservedPackage>>> {
+        Box::pin(async move {
+            let packages = db::tools::observed::packages(Some(node_id), None);
+            packages.await.map_err(db_error)
+        })
+    }
+
+    fn observed_package(
+        &self,
+        id: i64,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::ObservedPackage>>> {
+        Box::pin(async move {
+            let packages = db::tools::observed::packages(None, Some(id));
+            Ok(packages.await.map_err(db_error)?.pop())
+        })
+    }
+
+    fn instance_reach(
+        &self,
+        id: i64,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::InstanceReach>>> {
+        Box::pin(async move {
+            // Every fact is of one state of the records.
+            let read = db::transaction(async |_| {
+                let Some(instance) = db::instances::get(id).await? else {
+                    return Ok(None);
+                };
+                Ok(Some((instance, routes::public_reach(id).await?)))
+            });
+            let Some((instance, reach)) = read.await.map_err(db_error)? else {
+                return Ok(None);
+            };
+            let routes = reach.routes.into_iter();
+            Ok(Some(orbit_extension::InstanceReach {
+                production: instance.is_production(),
+                running: instance.status == db::instances::status::ACTIVE
+                    && instance.power == db::instances::power::AWAKE,
+                live_commit: instance.release_live,
+                routes: routes
+                    .map(|(route_id, domain, via)| orbit_extension::PublicRoute {
+                        route_id,
+                        domain,
+                        via: match via {
+                            routes::TargetRoute::Direct => "direct",
+                            routes::TargetRoute::PublicProxy => "public_proxy",
+                        },
+                    })
+                    .collect(),
+                ambiguous: reach.ambiguous,
+            }))
+        })
+    }
+
     fn metrics_advisories_refresh<'a>(
         &'a self,
         node_id: &'a str,

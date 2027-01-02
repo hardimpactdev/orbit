@@ -1909,6 +1909,39 @@ impl Host for Fake {
         unreachable!("metrics_advisories")
     }
 
+    fn metrics_advisories_assess<'a>(
+        &'a self,
+        node_id: &'a str,
+        call: &'a orbit_proto::advisories::Assess,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::advisories::Assessment>> {
+        unreachable!("metrics_advisories_assess")
+    }
+
+    fn package_observations(&self) -> BoxFuture<'_, HostResult<Vec<(String, String)>>> {
+        unreachable!("package_observations")
+    }
+
+    fn observed_packages<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<Vec<orbit_extension::ObservedPackage>>> {
+        unreachable!("observed_packages")
+    }
+
+    fn observed_package(
+        &self,
+        id: i64,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::ObservedPackage>>> {
+        unreachable!("observed_package")
+    }
+
+    fn instance_reach(
+        &self,
+        id: i64,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::InstanceReach>>> {
+        unreachable!("instance_reach")
+    }
+
     fn metrics_advisories_refresh<'a>(
         &'a self,
         node_id: &'a str,

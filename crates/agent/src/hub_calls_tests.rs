@@ -222,6 +222,13 @@ impl rpc::Handler for Desk {
             packages: vec![advisories::Match::default(); query.packages.len()],
         })
     }
+    fn metrics_advisories_assess(
+        &self,
+        call: advisories::Assess,
+    ) -> Result<advisories::Assessment, String> {
+        self.note(&call);
+        Ok(assessment(call.subjects.len()))
+    }
     async fn metrics_advisories_refresh(
         &self,
         call: advisories::Refresh,
@@ -371,6 +378,15 @@ fn package() -> Package {
         name: "example".into(),
         version: "1.0.0".into(),
         unverified: false,
+    }
+}
+
+fn assessment(subjects: usize) -> advisories::Assessment {
+    advisories::Assessment {
+        catalogs: Vec::new(),
+        comparable: vec![false; subjects],
+        rulings: Vec::new(),
+        more: false,
     }
 }
 
@@ -675,6 +691,19 @@ fn valid_calls() -> Vec<Case> {
                 feeds: Vec::new(),
                 packages: vec![advisories::Match::default()],
             }),
+        ),
+        valid(
+            &advisories::Assess {
+                subjects: vec![advisories::Subject {
+                    catalog: advisories::Catalog::Ubuntu,
+                    release: Some("24.04".into()),
+                    name: "openssh".into(),
+                    version: "1:9.6p1-3ubuntu13".into(),
+                    ids: std::collections::BTreeSet::new(),
+                }],
+                skip: 0,
+            },
+            Ok(assessment(1)),
         ),
         valid(&advisories::Refresh {}, Ok(vec![feed()])),
         valid(

@@ -1017,6 +1017,12 @@ impl Call for crate::advisories::Query {
     type Reply = crate::advisories::Reply;
 }
 
+/// Rules on versions of packages in every public catalog of that node. It changes nothing.
+impl Call for crate::advisories::Assess {
+    const KIND: &'static str = kind::METRICS_ADVISORIES_ASSESS;
+    type Reply = crate::advisories::Assessment;
+}
+
 /// Starts the check of those advisories that is due, if any, and answers how they are.
 impl Call for crate::advisories::Refresh {
     const KIND: &'static str = kind::METRICS_ADVISORIES_REFRESH;
@@ -1050,6 +1056,7 @@ pub mod kind {
     pub const METRICS_TASK_REPORT: &str = "metrics.task_report";
     pub const METRICS_TASK_ROLLING: &str = "metrics.task_rolling";
     pub const METRICS_ADVISORIES: &str = "metrics.advisories";
+    pub const METRICS_ADVISORIES_ASSESS: &str = "metrics.advisories_assess";
     pub const METRICS_ADVISORIES_REFRESH: &str = "metrics.advisories_refresh";
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
     pub const FIREWALL_LIST: &str = "firewall.list";
@@ -1088,6 +1095,7 @@ pub mod kind {
         METRICS_TASK_REPORT,
         METRICS_TASK_ROLLING,
         METRICS_ADVISORIES,
+        METRICS_ADVISORIES_ASSESS,
         METRICS_ADVISORIES_REFRESH,
         WEBSOCKET_HEALTH,
         FIREWALL_LIST,
@@ -1250,6 +1258,13 @@ pub trait Handler: Send + Sync + 'static {
         _: crate::advisories::Query,
     ) -> Result<crate::advisories::Reply, String> {
         Err("rpc.unknown: no metrics.advisories handler".into())
+    }
+
+    fn metrics_advisories_assess(
+        &self,
+        _: crate::advisories::Assess,
+    ) -> Result<crate::advisories::Assessment, String> {
+        Err("rpc.unknown: no metrics.advisories_assess handler".into())
     }
 
     fn metrics_advisories_refresh(
@@ -1498,6 +1513,9 @@ async fn decide<H: Handler>(kind: &str, params: serde_json::Value, handler: Arc<
             run!(crate::task_insights::RollingQuery, metrics_task_rolling)
         }
         kind::METRICS_ADVISORIES => run!(crate::advisories::Query, metrics_advisories),
+        kind::METRICS_ADVISORIES_ASSESS => {
+            run!(crate::advisories::Assess, metrics_advisories_assess)
+        }
         kind::METRICS_ADVISORIES_REFRESH => {
             let call = decode!(crate::advisories::Refresh);
             encode(&Answer::from(

@@ -4538,7 +4538,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Lockfiles and resolved package versions with advisory matches.",
+            "description": "Lockfiles and resolved package versions with advisory matches, and the findings that Orbit keeps of this source.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6820,7 +6820,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Lockfiles and resolved package versions with advisory matches.",
+            "description": "Lockfiles and resolved package versions with advisory matches, and the findings that Orbit keeps of this source.",
             "content": {
               "application/json": {
                 "schema": {
@@ -17858,7 +17858,8 @@
                         {
                           "type": "object",
                           "required": [
-                            "processes"
+                            "processes",
+                            "advisory_findings"
                           ],
                           "properties": {
                             "processes": {
@@ -17867,6 +17868,17 @@
                                 "type": "integer"
                               },
                               "description": "IDs of the Processes that run this Tool."
+                            },
+                            "advisory_findings": {
+                              "oneOf": [
+                                {
+                                  "$ref": "#/components/schemas/AdvisoryFindings"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "description": "The findings on the Tool's node that name this package. Null while the Tasks extension is off."
                             }
                           }
                         }
@@ -37017,7 +37029,8 @@
               "source",
               "lockfiles",
               "packages",
-              "advisory_feeds"
+              "advisory_feeds",
+              "advisory_findings"
             ],
             "properties": {
               "source": {
@@ -37092,6 +37105,597 @@
                 "description": "The Metrics node's copy of the public feed of each ecosystem among the packages that come from its public registry.",
                 "items": {
                   "$ref": "#/components/schemas/AdvisoryFeed"
+                }
+              },
+              "advisory_findings": {
+                "$ref": "#/components/schemas/AdvisoryFindings"
+              }
+            }
+          }
+        }
+      },
+      "AdvisoryFindings": {
+        "type": "object",
+        "description": "What Orbit keeps of the public advisories that affect this one place. It names no other place.",
+        "required": [
+          "state",
+          "matched_at",
+          "open",
+          "closed",
+          "items"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "current",
+              "stale",
+              "unknown"
+            ],
+            "description": "current: the last match was of what is recorded now, which is confirmed, in current catalogs. stale: any of that is missing, so these are the last known findings and none of them is closed. unknown: nothing was matched yet, or no published advisory is known to be about it."
+          },
+          "matched_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When this place was last matched."
+          },
+          "open": {
+            "type": "integer",
+            "description": "How many are open."
+          },
+          "closed": {
+            "type": "integer",
+            "description": "How many are closed. They stay, and the same one opens again."
+          },
+          "items": {
+            "type": "array",
+            "description": "The open ones first, and among them those that are known to be exploited and the latest. At most 200.",
+            "items": {
+              "$ref": "#/components/schemas/AdvisoryFinding"
+            }
+          }
+        }
+      },
+      "AdvisoryFinding": {
+        "type": "object",
+        "required": [
+          "id",
+          "ids",
+          "status",
+          "first_seen_at",
+          "last_seen_at",
+          "closed_at",
+          "closed_reason",
+          "components",
+          "severity",
+          "advisories",
+          "evidence",
+          "exposure",
+          "changes"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "It stays the same for the advisory at this place, also after it was closed."
+          },
+          "ids": {
+            "type": "array",
+            "description": "Every ID and explicit alias of the advisory. One that is only related to it is another finding.",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "open",
+              "closed"
+            ]
+          },
+          "first_seen_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "last_seen_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When a confirmed observation last had it."
+          },
+          "closed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "closed_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "withdrawn",
+              "unlisted",
+              "updated",
+              "removed",
+              "revised",
+              null
+            ],
+            "description": "withdrawn: its publisher took it back. unlisted: the catalog no longer has it for the package. updated: another version is there, which is not affected. removed: the package is gone. revised: it no longer names the version."
+          },
+          "components": {
+            "type": "array",
+            "description": "The observed packages that it affects, or last affected.",
+            "items": {
+              "$ref": "#/components/schemas/AdvisoryComponent"
+            }
+          },
+          "severity": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AdvisorySeverity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The preferred one of `advisories`. Null when nobody published one."
+          },
+          "advisories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PublishedAdvisory"
+            }
+          },
+          "evidence": {
+            "type": "object",
+            "required": [
+              "observation",
+              "catalogs"
+            ],
+            "properties": {
+              "observation": {
+                "type": "object",
+                "description": "What the components were observed in. `type` is `lockfiles` with the branch and commit, `deployment` with the deployment, commit and release, or `packages` with the time of the scan.",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "lockfiles",
+                      "deployment",
+                      "packages"
+                    ]
+                  }
+                },
+                "additionalProperties": true
+              },
+              "catalogs": {
+                "type": "object",
+                "description": "The SHA-256 of each catalog that it was matched in.",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "exposure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AdvisoryExposure"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null for a closed finding."
+          },
+          "changes": {
+            "type": "array",
+            "description": "The latest first, at most 50.",
+            "items": {
+              "type": "object",
+              "required": [
+                "at",
+                "kind",
+                "advisory_id",
+                "package",
+                "before",
+                "after"
+              ],
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "severity",
+                    "fixed_versions",
+                    "affected",
+                    "withdrawn",
+                    "aliases",
+                    "known_exploited",
+                    "components",
+                    "closed",
+                    "reopened",
+                    "united"
+                  ],
+                  "description": "What changed: a published fact, the components, or what became of the finding. `united` means that two advisories turned out to be one."
+                },
+                "advisory_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The record whose fact changed."
+                },
+                "package": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The package that it is about."
+                },
+                "before": {
+                  "description": "Null when there was nothing before."
+                },
+                "after": {
+                  "description": "Null when nothing is left."
+                }
+              }
+            }
+          }
+        }
+      },
+      "AdvisoryComponent": {
+        "type": "object",
+        "required": [
+          "catalog",
+          "name",
+          "version",
+          "subject",
+          "subject_version",
+          "installed",
+          "advisories",
+          "unverified"
+        ],
+        "properties": {
+          "catalog": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "composer",
+              "npm",
+              "cargo",
+              "debian",
+              "ubuntu",
+              null
+            ]
+          },
+          "name": {
+            "type": "string",
+            "description": "As the lockfile or the Tool Manager names it."
+          },
+          "version": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string",
+            "description": "What the advisories name: the package itself, the source package of a distribution, or the upstream of a Homebrew formula."
+          },
+          "subject_version": {
+            "type": "string",
+            "description": "The version that they compare."
+          },
+          "release": {
+            "type": "string",
+            "description": "The release of the distribution, such as 24.04."
+          },
+          "architecture": {
+            "type": "string"
+          },
+          "manager": {
+            "type": "string",
+            "description": "The Tool Manager, for a package of a node."
+          },
+          "tool_id": {
+            "type": "integer",
+            "description": "The record of that package, which `tool:show` takes."
+          },
+          "installed": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Null when only a lockfile names it, and nothing recorded what was installed."
+          },
+          "advisories": {
+            "type": "object",
+            "description": "Each record that affects it, with the lowest version above this one that the record names as fixed. Null when it names none.",
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "unverified": {
+            "type": "boolean",
+            "description": "Nothing proves any more that it is affected, and nothing proves that it is not."
+          }
+        }
+      },
+      "AdvisorySeverity": {
+        "type": "object",
+        "required": [
+          "basis",
+          "kind",
+          "score"
+        ],
+        "properties": {
+          "basis": {
+            "type": "string",
+            "enum": [
+              "release",
+              "vendor",
+              "cvss",
+              "database"
+            ],
+            "description": "release: the vendor's for this package in this release. vendor: the vendor's for all of its releases. cvss: a published CVSS vector. database: the word of the advisory database, where nobody published a vector. The first of these that exists counts."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Such as CVSS_V3, Debian or Ubuntu."
+          },
+          "score": {
+            "type": "string",
+            "description": "A CVSS vector or a word, as it is published."
+          }
+        }
+      },
+      "PublishedAdvisory": {
+        "type": "object",
+        "required": [
+          "id",
+          "package",
+          "aliases",
+          "upstream",
+          "database",
+          "published_at",
+          "modified_at",
+          "withdrawn_at",
+          "severity",
+          "affected_ranges",
+          "affected_versions",
+          "fixed_versions",
+          "known_exploited"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "package": {
+            "type": "string",
+            "description": "The package that these facts are about, such as `npm:lodash` or `ubuntu:24.04/openssh`."
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "upstream": {
+            "type": "array",
+            "description": "The vulnerabilities that it is about. Those are no aliases.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "database": {
+            "type": "object",
+            "required": [
+              "name",
+              "licence",
+              "url"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "licence": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "SPDX identifier. Null for a database that Orbit does not know."
+              },
+              "url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "published_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "modified_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "withdrawn_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "severity": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AdvisorySeverity"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "affected_ranges": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "introduced",
+                "fixed",
+                "last_affected"
+              ],
+              "properties": {
+                "introduced": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "fixed": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "last_affected": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          },
+          "affected_versions": {
+            "type": "array",
+            "description": "Single versions, where it names no range. At most 50.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "fixed_versions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "known_exploited": {
+            "oneOf": [
+              {
+                "type": "object",
+                "required": [
+                  "cve",
+                  "added_on"
+                ],
+                "properties": {
+                  "cve": {
+                    "type": "string"
+                  },
+                  "added_on": {
+                    "type": "string",
+                    "format": "date"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its entry in the CISA catalog of known exploited vulnerabilities. Null means unknown, and not that nobody exploits it."
+          }
+        }
+      },
+      "AdvisoryExposure": {
+        "type": "object",
+        "description": "Who can reach the component, from the records at the time of the read.",
+        "required": [
+          "status",
+          "reason",
+          "release",
+          "routes"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "public_production",
+              "unconfirmed"
+            ],
+            "description": "public_production: an active public Route ends at a running production Instance whose live release has the component installed. unconfirmed: something of that is missing, which does not prove that nobody can reach it. Neither says that the vulnerable code runs."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "lockfile_only",
+              "unlinked_package",
+              "not_production",
+              "not_running",
+              "release_unknown",
+              "match_unverified",
+              "not_installed",
+              "installation_unknown",
+              "route_changing",
+              "no_public_route",
+              null
+            ],
+            "description": "The first thing that is missing."
+          },
+          "release": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The live release that the component was observed in."
+          },
+          "routes": {
+            "type": "array",
+            "description": "The public Routes that end at the production Instance, also when something else is missing.",
+            "items": {
+              "type": "object",
+              "required": [
+                "route_id",
+                "domain",
+                "via"
+              ],
+              "properties": {
+                "route_id": {
+                  "type": "integer"
+                },
+                "domain": {
+                  "type": "string"
+                },
+                "via": {
+                  "type": "string",
+                  "enum": [
+                    "direct",
+                    "public_proxy"
+                  ]
                 }
               }
             }

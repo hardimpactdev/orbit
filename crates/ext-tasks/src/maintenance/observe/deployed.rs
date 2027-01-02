@@ -11,7 +11,7 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use orbit_extension::{Host, HostResult, InstanceDeployed, Refusal};
-use orbit_proto::dependencies::Inventory;
+use orbit_proto::dependencies::{Inventory, Observed};
 
 use super::{Refreshes, Running, database_error, decode, encode, host, refreshes, sql};
 use crate::{SLUG, maintenance::dependencies::Standing};
@@ -267,16 +267,36 @@ async fn fail(instance: i64, deployment: i64, code: &str) -> HostResult<()> {
     Ok(())
 }
 
+/// What is recorded of an Instance.
+pub(in super::super) struct Recorded {
+    pub(in super::super) inventory: Inventory,
+    /// What the scan saw of the Instance itself. `None` when the agent did not tell.
+    pub(in super::super) observed: Option<Observed>,
+    /// The deployment that it was read after, and when.
+    pub(in super::super) deployment_id: Option<i64>,
+    pub(in super::super) observed_at: Option<String>,
+    /// Whether it is proven to be of the last deployment.
+    pub(in super::super) standing: Standing,
+}
+
 /// The inventory that is recorded of `instance`, and whether that is proven to be of its last deployment. `None` when there is none.
-///
-/// The deployment history tells which one is the last, so a deployment counts also when it could not be recorded here.
 pub(in super::super) async fn recorded(
     host: &dyn Host,
     instance: i64,
 ) -> HostResult<Option<(Inventory, Standing)>> {
+    let recorded = evidence(host, instance).await?;
+    Ok(recorded.map(|recorded| (recorded.inventory, recorded.standing)))
+}
+
+/// Everything that is recorded of `instance`. `None` when it has no inventory.
+///
+/// The deployment history tells which one is the last, so a deployment counts also when it could not be recorded here.
+pub(in super::super) async fn evidence(
+    host: &dyn Host,
+    instance: i64,
+) -> HostResult<Option<Recorded>> {
     let row = sql(
-        "SELECT inventory, observed_deployment_id,
-                observed_deployment_id IS deployment_id AND json_extract(observed, '$.commit') IS NOT NULL
+        "SELECT inventory, observed_deployment_id, observed_deployment_id IS deployment_id, observed, observed_at
          FROM task_instance_observations WHERE instance_id = ?1 AND inventory IS NOT NULL",
     )?
     .bind(instance)
@@ -286,15 +306,23 @@ pub(in super::super) async fn recorded(
     let Some(row) = row else { return Ok(None) };
     let inventory: String = row.try_get(0).map_err(database_error)?;
     let of: Option<i64> = row.try_get(1).map_err(database_error)?;
-    let proven: bool = row.try_get(2).map_err(database_error)?;
+    let is_observed: bool = row.try_get(2).map_err(database_error)?;
+    let observed: Option<String> = row.try_get(3).map_err(database_error)?;
+    let observed: Option<Observed> = observed.as_deref().map(decode).transpose()?;
+    let tells = observed.as_ref().is_some_and(|seen| seen.commit.is_some());
     let last = host.deployed_instance(instance).await?;
     let is_last = last.is_none_or(|last| Some(last.deployment_id) <= of);
-    let standing = if proven && is_last {
-        Standing::Confirmed
-    } else {
-        Standing::Unproven
-    };
-    Ok(Some((decode(&inventory)?, standing)))
+    Ok(Some(Recorded {
+        inventory: decode(&inventory)?,
+        observed,
+        deployment_id: of,
+        observed_at: row.try_get(4).map_err(database_error)?,
+        standing: if is_observed && tells && is_last {
+            Standing::Confirmed
+        } else {
+            Standing::Unproven
+        },
+    }))
 }
 
 #[cfg(test)]

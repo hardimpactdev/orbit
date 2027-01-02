@@ -12,7 +12,7 @@ use crate::realtime::{self, Record};
 
 use super::{Encrypted, Result, encrypt, json, opt_time, sql, time, ts};
 
-mod observed;
+pub(crate) mod observed;
 pub use observed::{Change, Packages, record_scan};
 
 /// The unified Orbit-managed Tool Manager (`orbit-agent` core tool and Orbit-delivered apps).

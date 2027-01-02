@@ -794,6 +794,7 @@ memory.stat
 memory.swap.current
 memory.swap.max
 metrics.advisories
+metrics.advisories_assess
 metrics.advisories_failed
 metrics.advisories_refresh
 metrics.caddy_configure

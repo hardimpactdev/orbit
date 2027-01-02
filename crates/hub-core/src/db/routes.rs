@@ -831,6 +831,37 @@ pub async fn annotation_target(domain: &str) -> Result<AnnotationTarget> {
     )
 }
 
+/// The public hosts that are verified to end at an Instance.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PublicReach {
+    /// Each with its Route and how it gets there.
+    pub routes: Vec<(i64, String, TargetRoute)>,
+    /// A host that may end there is [`AnnotationTarget::Ambiguous`] now.
+    pub ambiguous: bool,
+}
+
+/// The active public Routes that [`annotation_target`] resolves to Instance `id`: its own, and the public proxies in front of any
+/// of its own. What does not resolve is left out, which does not prove that nobody gets there another way. Run it in the caller's
+/// transaction.
+pub async fn public_reach(id: i64) -> Result<PublicReach> {
+    let own = for_instance(id).await?;
+    let domains: Vec<_> = own.iter().map(|route| route.domain.clone()).collect();
+    let fronts = public_proxies_to(&domains).await?;
+    let own = own.into_iter();
+    let public = own.filter(|route| route.publication == "public" && route.status == "active");
+    let mut reach = PublicReach::default();
+    for route in public.chain(fronts) {
+        match annotation_target(&route.domain).await? {
+            AnnotationTarget::Instance { id: found, via } if found == id => {
+                reach.routes.push((route.id, route.domain, via));
+            }
+            AnnotationTarget::Ambiguous => reach.ambiguous = true,
+            AnnotationTarget::Instance { .. } | AnnotationTarget::Unresolved => {}
+        }
+    }
+    Ok(reach)
+}
+
 /// Every Route that serves the Instance.
 pub async fn for_instance(instance_id: i64) -> Result<Vec<Route>> {
     sql(select_routes!("WHERE instance_id = ?1 ORDER BY id"))?
@@ -945,6 +976,8 @@ mod tests {
             annotation_target("site.test").await.unwrap(),
             instance(TargetRoute::Direct)
         );
+        // The public does not get to a private Route.
+        assert_eq!(public_reach(app).await.unwrap(), PublicReach::default());
         route("www.site.test", None, "public", Some("https://site.test")).await;
         route(
             "port.site.test",
@@ -1010,6 +1043,37 @@ mod tests {
                 "{host}"
             );
         }
+        // Of all these only the two public proxies with one hop are public ways in, and a direct public Route is another.
+        let proxied = |host: &str| {
+            let host = host.to_owned();
+            async move {
+                let id = by_domain(&host).await.unwrap().unwrap().id;
+                (id, host, TargetRoute::PublicProxy)
+            }
+        };
+        let (www, port) = (
+            proxied("www.site.test").await,
+            proxied("port.site.test").await,
+        );
+        let open = route("open.test", Some(app), "public", None).await;
+        let direct_public = (open, "open.test".to_owned(), TargetRoute::Direct);
+        let all = PublicReach {
+            routes: vec![direct_public.clone(), www.clone(), port.clone()],
+            ambiguous: false,
+        };
+        assert_eq!(public_reach(app).await.unwrap(), all);
+        // Another Instance has none of them, and an inactive or removed Route is no way in.
+        let other = crate::testing::instance_on("web", "other", "laravel-app", "active").await;
+        assert_eq!(public_reach(other).await.unwrap(), PublicReach::default());
+        set_status(open, "failed", now).await.unwrap();
+        let proxies = PublicReach {
+            routes: vec![www.clone(), port],
+            ambiguous: false,
+        };
+        assert_eq!(public_reach(app).await.unwrap(), proxies);
+        set_status(open, "active", now).await.unwrap();
+        delete(open).await.unwrap();
+        assert_eq!(public_reach(app).await.unwrap(), proxies);
         // A running change of the direct Route makes both the host and its proxy ambiguous until it ends.
         let op = db::Operation {
             id: uuid::Uuid::new_v4(),
@@ -1031,6 +1095,11 @@ mod tests {
                 "{host}"
             );
         }
+        let unsure = PublicReach {
+            routes: Vec::new(),
+            ambiguous: true,
+        };
+        assert_eq!(public_reach(app).await.unwrap(), unsure);
         sql("UPDATE operations SET status = 'failed'")
             .unwrap()
             .update()
@@ -1040,6 +1109,7 @@ mod tests {
             annotation_target("www.site.test").await.unwrap(),
             instance(TargetRoute::PublicProxy)
         );
+        assert_eq!(public_reach(app).await.unwrap(), proxies);
     }
 
     #[laravel::test(app = crate::testing::testing)]

@@ -111,6 +111,9 @@ impl MetricsNode {
                 kind::METRICS_ADVISORIES => {
                     answer(params, |query| public.answer(&query, Utc::now()))
                 }
+                kind::METRICS_ADVISORIES_ASSESS => {
+                    answer(params, |call| public.assess(&call, Utc::now()))
+                }
                 kind::METRICS_ADVISORIES_REFRESH => {
                     answer(params, |_: orbit_proto::advisories::Refresh| {
                         Ok(public.feeds(Utc::now()))

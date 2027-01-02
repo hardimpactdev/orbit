@@ -18,6 +18,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use laravel::container::Inject;
+use orbit_extension::{Host, advisory_findings::AdvisoryFindings};
 use orbit_proto::{
     action,
     state::{NodeState, PROTECTED, ROLE_OWNED, covers},
@@ -692,9 +693,14 @@ async fn list(
     Ok(data(tools))
 }
 
-async fn show(Path(raw): Path<String>) -> ApiResult {
+async fn show(
+    host: Inject<dyn Host>,
+    findings: Inject<dyn AdvisoryFindings>,
+    Path(raw): Path<String>,
+) -> ApiResult {
     let tool = find_record(&raw).await?;
     let mut out = view(&tool);
+    out["advisory_findings"] = json!(findings.of_tool(&*host, tool.id).await?);
     out["processes"] = json!(tdb::dependents(tool.id).await?);
     Ok(data(out))
 }

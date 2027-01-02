@@ -9,9 +9,14 @@ use std::collections::BTreeMap;
 use futures::future::BoxFuture;
 use orbit_extension::{Host, HostResult, Refusal};
 use orbit_proto::{
-    advisories::{Feed, FeedState, Match, PAGE_BYTES, Query, Reply},
+    advisories::{
+        Assess, Assessment, CatalogState, Feed, FeedState, Match, PAGE_BYTES, Query, Reply, Ruling,
+        Subject,
+    },
     dependencies::{Ecosystem, Inventory, Package},
 };
+
+use serde::Serialize;
 
 use super::insights;
 
@@ -137,8 +142,78 @@ async fn lookup_with<'a>(
     Err(unavailable())
 }
 
+/// What the node's catalogs say about subjects.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Assessed {
+    /// How each catalog is.
+    pub(super) catalogs: Vec<CatalogState>,
+    /// For each subject whether anything is known of it.
+    pub(super) comparable: Vec<bool>,
+    pub(super) rulings: Vec<Ruling>,
+}
+
+/// Has the Metrics node `node` rule on `subjects`. They go nowhere else, and without one it tells how its catalogs are.
+pub(super) async fn assess(
+    host: &dyn Host,
+    node: &str,
+    subjects: &[Subject],
+) -> HostResult<Assessed> {
+    assess_with(subjects, |call| {
+        Box::pin(async move { host.metrics_advisories_assess(node, &call).await })
+    })
+    .await
+}
+
+async fn assess_with<'a>(
+    subjects: &[Subject],
+    ask: impl Fn(Assess) -> BoxFuture<'a, HostResult<Assessment>>,
+) -> HostResult<Assessed> {
+    let pages = pages(subjects);
+    'tries: for _ in 0..TRIES {
+        let mut all = Assessed::default();
+        for page in &pages {
+            let first = all.comparable.len();
+            let mut skip = 0;
+            loop {
+                let answer = ask(Assess {
+                    subjects: page.to_vec(),
+                    skip,
+                })
+                .await?;
+                let fits = |ruling: &Ruling| ruling.subject < page.len();
+                let goes_on = !answer.more || !answer.rulings.is_empty();
+                if answer.comparable.len() != page.len()
+                    || !answer.rulings.iter().all(fits)
+                    || !goes_on
+                {
+                    return Err(unavailable());
+                }
+                if all.catalogs.is_empty() {
+                    all.catalogs = answer.catalogs;
+                } else if all.catalogs != answer.catalogs {
+                    continue 'tries;
+                }
+                if skip == 0 {
+                    all.comparable.extend(answer.comparable);
+                }
+                skip += answer.rulings.len();
+                all.rulings
+                    .extend(answer.rulings.into_iter().map(|ruling| Ruling {
+                        subject: first + ruling.subject,
+                        ..ruling
+                    }));
+                if !answer.more {
+                    break;
+                }
+            }
+        }
+        return Ok(all);
+    }
+    Err(unavailable())
+}
+
 /// `packages` in parts that each fit in one question.
-fn pages(packages: &[Package]) -> Vec<&[Package]> {
+fn pages<T: Serialize>(packages: &[T]) -> Vec<&[T]> {
     let mut pages = Vec::new();
     let mut start = 0;
     let mut bytes = 0;
