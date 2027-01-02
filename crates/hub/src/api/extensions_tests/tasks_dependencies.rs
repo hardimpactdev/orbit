@@ -3021,7 +3021,7 @@ async fn tasks_instance_dependencies_follow_successful_deployments_and_nothing_e
         credit(&body, &feeds, "cargo", "current");
         body["data"].as_object_mut().unwrap().remove("advisory_feeds");
         // Nothing was matched for the findings yet.
-        let none = json!({"state":"unknown","matched_at":null,"open":0,"closed":0,"items":[]});
+        let none = json!({"state":"unknown","matched_at":null,"open":0,"closed":0,"uncovered":null,"items":[]});
         assert_eq!(body["data"].as_object_mut().unwrap().remove("advisory_findings"), Some(none));
         assert_eq!(body, json!({"data":{
             "source":{"type":"instance","project_id":d.project,"instance_id":d.default,"branch":"main"},
@@ -3524,11 +3524,11 @@ impl rpc::Handler for Workspaces {
             return Err("dependencies.checkout_unusable: synthetic".into());
         }
         let root = self.root.join(call.instance_id.to_string());
-        let read = |path: &str| std::fs::read(root.join(path)).ok();
+        let read = |path: &str| std::fs::read(root.join(path));
         let release = call
             .production
             .then(|| format!("instance-{}-fixture", call.instance_id));
-        let scan = || orbit_agent::dependencies::scan(|file| Ok(read(file.name())));
+        let scan = || orbit_agent::dependencies::scan(|file| Ok(read(file.name()).ok()));
         let found = orbit_agent::dependencies::observe(release, read, scan);
         self.scans.lock().unwrap().push(call.instance_id);
         let held = self.held.lock().unwrap().take();
@@ -3644,13 +3644,15 @@ async fn live_nats_tasks_instance_dependencies_round_trip_through_the_agent_rpc(
         end(&app, default, "deploy", COMMIT, true).await;
         assert_eq!(agent.scans(), [id(default)]);
         let first = evidence(default).await.unwrap();
-        assert_eq!(first["observed"], json!({"commit":COMMIT,"release":null,"installed":[]}));
+        let (composer, npm, pnpm) = ("vendor/composer/installed.json", "node_modules/.package-lock.json", "node_modules/.pnpm/lock.yaml");
+        assert_eq!(first["observed"], json!({"commit":COMMIT,"release":null,"installed":[],"absent":[composer, npm, pnpm]}));
         assert_eq!(first["inventory"]["lockfiles"], json!(["Cargo.lock"]));
         let released = evidence(production).await.unwrap();
         assert_eq!(released["inventory"]["lockfiles"], json!(["composer.lock"]));
         assert_eq!(released["observed"], json!({
             "commit":COMMIT, "release":format!("instance-{production}-fixture"),
             "installed":[{"manifest":"vendor/composer/installed.json","ecosystem":"composer","missing":[{"ecosystem":"composer","name":"psr/container","version":"2.0.2"}],"extra":[]}],
+            "absent":[npm, pnpm],
         }));
 
         minute().await;

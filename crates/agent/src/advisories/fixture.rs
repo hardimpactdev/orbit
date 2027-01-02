@@ -109,6 +109,16 @@ impl Feeds {
             .insert(path(catalog).to_owned(), archive);
     }
 
+    /// Writes what is published to its place in a mirror under `folder`.
+    pub fn save(&self, folder: &Path) {
+        for (path, archive) in &self.published().archives {
+            let path = folder.join(path.trim_start_matches('/'));
+            let parent = path.parent().expect("an archive is in a folder");
+            std::fs::create_dir_all(parent).expect("the folder can be made");
+            std::fs::write(path, archive).expect("the archive can be written");
+        }
+    }
+
     /// Every feed fails like that from here on, or answers again.
     pub fn fail(&self, failure: Option<Failure>) {
         let mut published = self.published();

@@ -32,16 +32,19 @@ pub(in crate::executor) fn scan(ctx: &Context, call: DependencyScan) -> Result<I
     {
         return Err("instance.workspace_unavailable: the Instance workspace is missing".into());
     }
-    // A file that is missing, too large or unreadable tells nothing.
+    // A file that is too large or unreadable is there all the same.
     let text = |path: &str| {
         let path = format!("{WORKSPACE}/{path}");
-        let path = FilePath::new(&project, &name, &path).ok()?;
+        let path = FilePath::new(&project, &name, &path).map_err(std::io::Error::other)?;
         let mut bytes = LockfileBuffer::default();
-        client.get_file(path, &mut bytes, deadline).ok()??;
-        Some(bytes.bytes)
+        let found = client.get_file(path, &mut bytes, deadline);
+        match found.map_err(std::io::Error::other)? {
+            Some(_) => Ok(bytes.bytes),
+            None => Err(std::io::ErrorKind::NotFound.into()),
+        }
     };
     if let Some(branch) = &call.branch {
-        let head = orbit_agent::dependencies::head(|path| text(&format!(".git/{path}")))
+        let head = orbit_agent::dependencies::head(|path| text(&format!(".git/{path}")).ok())
             .ok_or("dependencies.checkout_unusable: the checkout does not tell its commit")?;
         // The node's own mirror has every commit that came through Orbit, also while the Instance sleeps. The guest has the rest.
         let mirror = mirror(&ctx.roles, call.instance_id);

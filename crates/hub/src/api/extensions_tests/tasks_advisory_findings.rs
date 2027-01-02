@@ -168,7 +168,7 @@ async fn tasks_advisory_findings_share_one_identity_at_every_place_and_close_onl
         let record = &found["advisories"][1];
         assert_eq!(record["database"]["licence"], "CC0-1.0");
         assert_eq!(record["severity"], json!({"basis":"cvss","kind":"CVSS_V3","score":"CVSS:3.1/synthetic-low"}));
-        assert_eq!(record["affected_ranges"], json!([{"introduced":"0","fixed":"1.0.16","last_affected":null}]));
+        assert_eq!(record["affected_ranges"], json!([{"introduced":"0","fixed":"1.0.16","last_affected":null,"limits":[]}]));
         assert!(record["known_exploited"].is_null() && record["withdrawn_at"].is_null());
         assert_eq!(found["evidence"]["observation"]["commit"], COMMIT);
         assert_eq!(found["evidence"]["catalogs"]["cargo"].as_str().unwrap().len(), 64);
@@ -538,6 +538,412 @@ async fn tasks_advisory_findings_of_host_packages_know_ported_fixes_and_leave_th
         let findings = shown("openssh-server").await.1;
         assert_eq!(named(&findings), [(vec!["UBUNTU-CVE-1"], "closed", Some("updated"))]);
         assert_eq!(named(&shown("ripgrep").await.1)[0].1, "open");
+    })
+    .await;
+}
+
+/// Lets `instance` run `release`, which is live with `commit`.
+async fn go_live(
+    app: &laravel::Application,
+    d: &Deployed,
+    kind: &str,
+    commit: &str,
+    release: Value,
+) {
+    d.finds(d.production, Ok(release));
+    end(app, d.production, kind, commit, true).await;
+    db::sql(
+        "UPDATE instances SET release_live = ?2, power = 'awake', status = 'active' WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(d.production)
+    .bind(commit)
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// A production release with the package `psr/log` as `log` says: `installed`, only `locked`, or `gone`.
+fn release(commit: &str, log: &str) -> Value {
+    let package = json!({"ecosystem":"composer","name":"psr/log","version":"3.0.2"});
+    let locked = if log == "gone" {
+        json!([])
+    } else {
+        json!([package])
+    };
+    let missing = if log == "locked" {
+        json!([package])
+    } else {
+        json!([])
+    };
+    json!({
+        "lockfiles":["composer.lock"], "registries":true, "packages":locked,
+        "observed":{"commit":commit,"release":"instance-7-fixture","installed":[{
+            "manifest":"vendor/composer/installed.json","ecosystem":"composer","missing":missing,"extra":[],
+        }]},
+    })
+}
+
+/// What was installed in one release says nothing of the next one, which is live before anybody matched it.
+#[tokio::test]
+async fn tasks_advisory_findings_confirm_exposure_only_with_evidence_of_the_live_deployment() {
+    const LOG: &str = "GHSA-composer-fixture";
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub("http://127.0.0.1:9"));
+    app.scope(async || {
+        let d = Deployed::start(&app, &feeds).await;
+        set(
+            "UPDATE projects SET type = 'laravel-app', root = 'public' WHERE id = ?1",
+            d.project,
+        )
+        .await;
+        let first = || release(COMMIT, "installed");
+        go_live(&app, &d, "deploy", COMMIT, first()).await;
+        route("shop.example", Some(d.production), "public", None).await;
+        follow().await;
+        let read = async || {
+            let findings = kept(&read_instance(&app, d.production).await.1).clone();
+            (findings["state"].clone(), item(&findings, LOG).clone())
+        };
+        let public = |item: &Value| item["exposure"]["status"] == "public_production";
+        assert!(public(&read().await.1));
+        let waits = async |why: &str| {
+            let (state, found) = read().await;
+            assert_eq!(state, "stale", "{why}");
+            assert_eq!(found["status"], "open", "{why}");
+            assert_eq!(found["exposure"]["status"], "unconfirmed", "{why}: {found}");
+            assert_eq!(found["exposure"]["reason"], "match_unverified", "{why}");
+        };
+
+        // The next release does not have it, or has it only in the lockfile. Nobody has matched that yet.
+        go_live(
+            &app,
+            &d,
+            "deploy",
+            NEXT_COMMIT,
+            release(NEXT_COMMIT, "locked"),
+        )
+        .await;
+        waits("only locked").await;
+        go_live(&app, &d, "deploy", COMMIT, release(COMMIT, "gone")).await;
+        waits("gone, at the commit that had it").await;
+        // Back at a release that has it, it is another deployment all the same.
+        go_live(&app, &d, "rollback", COMMIT, first()).await;
+        waits("rolled back").await;
+        follow().await;
+        assert!(public(&read().await.1));
+
+        go_live(
+            &app,
+            &d,
+            "deploy",
+            NEXT_COMMIT,
+            release(NEXT_COMMIT, "locked"),
+        )
+        .await;
+        follow().await;
+        assert_eq!(read().await.1["exposure"]["reason"], "not_installed");
+        go_live(&app, &d, "deploy", COMMIT, release(COMMIT, "gone")).await;
+        follow().await;
+        let (_, closed) = read().await;
+        assert_eq!(
+            (&closed["closed_reason"], &closed["exposure"]),
+            (&json!("removed"), &Value::Null)
+        );
+        // The rollback brings it back. Until that is matched nothing says so.
+        go_live(&app, &d, "rollback", COMMIT, first()).await;
+        assert_eq!(read().await.1["exposure"], Value::Null);
+        follow().await;
+        assert!(public(&read().await.1));
+    })
+    .await;
+}
+
+/// The npm package `@acme/tool`, which only the record of npm has: `Some` says whether that record has it, and `None` that it could
+/// not be read.
+fn recorded_by_npm(commit: &str, has: Option<bool>) -> Value {
+    let tool = json!({"ecosystem":"npm","name":"@acme/tool","version":"1.3.6"});
+    let record = has.map(|has| {
+        let extra = if has { json!([tool]) } else { json!([]) };
+        json!({"manifest":"node_modules/.package-lock.json","ecosystem":"npm","missing":[],"extra":extra})
+    });
+    json!({
+        "lockfiles":[], "registries":true, "packages":[],
+        "observed":{"commit":commit,"release":"instance-7-fixture","installed":record.into_iter().collect::<Vec<_>>()},
+    })
+}
+
+#[tokio::test]
+async fn tasks_advisory_findings_keep_a_package_until_its_installation_is_read_again() {
+    const TOOL: &str = "GHSA-tool-fixture";
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub("http://127.0.0.1:9"));
+    app.scope(async || {
+        let d = Deployed::start(&app, &feeds).await;
+        let after = async |commit: &str, found: Value| {
+            d.finds(d.production, Ok(found));
+            end(&app, d.production, "deploy", commit, true).await;
+            follow().await;
+            let body = read_instance(&app, d.production).await.1;
+            item(kept(&body), TOOL).clone()
+        };
+        let first = after(COMMIT, recorded_by_npm(COMMIT, Some(true))).await;
+        assert_eq!(
+            (&first["status"], &first["components"][0]["unverified"]),
+            (&json!("open"), &json!(false))
+        );
+        let kept_open = |found: &Value, why: &str| {
+            assert_eq!(found["status"], "open", "{why}: {found}");
+            assert_eq!(found["components"][0]["unverified"], true, "{why}");
+            assert_eq!(found["id"], first["id"]);
+            for key in ["name", "version", "advisories"] {
+                assert_eq!(
+                    found["components"][0][key], first["components"][0][key],
+                    "{why}"
+                );
+            }
+            // What it refers to is what had it.
+            assert_eq!(found["evidence"], first["evidence"], "{why}");
+        };
+
+        // The commit is confirmed each time, and the record could not be read.
+        for commit in [NEXT_COMMIT, COMMIT] {
+            kept_open(
+                &after(commit, recorded_by_npm(commit, None)).await,
+                "unreadable",
+            );
+        }
+        // A lockfile with a fixed version does not prove that it was installed.
+        let mut fixed = recorded_by_npm(NEXT_COMMIT, None);
+        fixed["lockfiles"] = json!(["package-lock.json"]);
+        fixed["packages"] = json!([{"ecosystem":"npm","name":"@acme/tool","version":"1.4.0"}]);
+        kept_open(
+            &after(NEXT_COMMIT, fixed.clone()).await,
+            "only the lockfile has the fix",
+        );
+
+        // The record is there again. First it has the fix, and after that the package not at all.
+        fixed["observed"]["installed"] =
+            recorded_by_npm(NEXT_COMMIT, Some(false))["observed"]["installed"].clone();
+        let closed = after(NEXT_COMMIT, fixed).await;
+        assert_eq!(
+            (&closed["status"], &closed["closed_reason"]),
+            (&json!("closed"), &json!("updated"))
+        );
+        assert_eq!(
+            after(COMMIT, recorded_by_npm(COMMIT, Some(true))).await["status"],
+            "open"
+        );
+        kept_open_again(&after(NEXT_COMMIT, recorded_by_npm(NEXT_COMMIT, None)).await);
+        let closed = after(COMMIT, recorded_by_npm(COMMIT, Some(false))).await;
+        assert_eq!(
+            (&closed["id"], &closed["closed_reason"]),
+            (&first["id"], &json!("removed"))
+        );
+
+        // So does a manager that is not used any more, which the agent tells apart from a record that it cannot read.
+        assert_eq!(
+            after(NEXT_COMMIT, recorded_by_npm(NEXT_COMMIT, Some(true))).await["status"],
+            "open"
+        );
+        let mut without = recorded_by_npm(COMMIT, None);
+        without["observed"]["absent"] = json!(["node_modules/.package-lock.json"]);
+        assert_eq!(after(COMMIT, without).await["closed_reason"], "removed");
+    })
+    .await;
+}
+
+fn kept_open_again(found: &Value) {
+    assert_eq!(
+        (&found["status"], &found["components"][0]["unverified"]),
+        (&json!("open"), &json!(true))
+    );
+}
+
+#[tokio::test]
+async fn tasks_advisory_findings_of_a_removed_package_wait_for_a_current_catalog() {
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub("http://127.0.0.1:9"));
+    app.scope(async || {
+        let d = Deployed::start(&app, &feeds).await;
+        d.finds(d.production, Ok(running(COMMIT, &[("itoa", "1.0.15")])));
+        end(&app, d.production, "deploy", COMMIT, true).await;
+        follow().await;
+        let read = async || {
+            let findings = kept(&read_instance(&app, d.production).await.1).clone();
+            (
+                findings["state"].clone(),
+                item(&findings, "RUSTSEC-2000-0001").clone(),
+            )
+        };
+        let (state, first) = read().await;
+        assert_eq!(
+            (&state, &first["status"]),
+            (&json!("current"), &json!("open"))
+        );
+
+        // The crate goes, and nothing else is there, while the feed cannot be checked.
+        let now = Utc::now();
+        feeds.fail_only(Ecosystem::Cargo, Failure::Refused);
+        d.metrics.refresh(now + TimeDelta::hours(7)).await;
+        d.finds(d.production, Ok(running(NEXT_COMMIT, &[])));
+        end(&app, d.production, "deploy", NEXT_COMMIT, true).await;
+        for _ in 0..2 {
+            follow().await;
+            let (state, found) = read().await;
+            assert_eq!(
+                (&state, &found["status"]),
+                (&json!("stale"), &json!("open")),
+                "{found}"
+            );
+            assert_eq!(found["components"][0]["unverified"], true);
+            assert_eq!(found["evidence"], first["evidence"]);
+        }
+
+        feeds.fail(None);
+        d.metrics.refresh(now + TimeDelta::hours(9)).await;
+        for _ in 0..2 {
+            follow().await;
+            let (state, found) = read().await;
+            assert_eq!(
+                (&state, &found["closed_reason"]),
+                (&json!("current"), &json!("removed"))
+            );
+            assert_eq!(kinds(&found, &["closed", "reopened"]), ["closed"]);
+            assert_eq!(found["evidence"]["observation"]["commit"], NEXT_COMMIT);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tasks_advisory_findings_keep_what_a_record_said_and_its_withdrawal() {
+    let feeds = Feeds::start().await;
+    let ranged = |events: Value, versions: Value| {
+        let mut record = advisory("RUSTSEC-1", Ecosystem::Cargo, "itoa", &events);
+        record["affected"][0]["versions"] = versions;
+        record
+    };
+    let other = itoa("RUSTSEC-2", "1.0.16");
+    let limited = ranged(
+        json!([{"introduced":"1.0.0"}, {"limit":"2.0.0"}]),
+        json!([]),
+    );
+    feeds.publish(Ecosystem::Cargo, &[limited, other.clone()]);
+    let app = crate::app::testing_mcp_from(hub("http://127.0.0.1:9"));
+    app.scope(async || {
+        let d = Deployed::start(&app, &feeds).await;
+        reconcile().await;
+        follow().await;
+        let read = async |id: &str| {
+            let body = read_project(&app).await.1;
+            item(kept(&body), id).clone()
+        };
+        let mut now = Utc::now();
+        let mut publish = async |advisories: &[Value]| {
+            feeds.publish(Ecosystem::Cargo, advisories);
+            now += TimeDelta::hours(7);
+            d.metrics.refresh(now).await;
+            follow().await;
+        };
+        let span = |introduced: &str, limits: Value| {
+            json!([{"introduced":introduced,"fixed":null,"last_affected":null,"limits":limits}])
+        };
+        let first = read("RUSTSEC-1").await;
+        assert_eq!(first["advisories"][0]["affected_ranges"], span("1.0.0", json!(["2.0.0"])));
+        assert_eq!(first["advisories"][0]["fixed_versions"], json!([]));
+        assert_eq!(first["components"][0]["advisories"], json!({"RUSTSEC-1": null}));
+
+        // Another limit, and then a list that is all that still has the version.
+        publish(&[ranged(json!([{"introduced":"1.0.0"}, {"limit":"3.0.0"}]), json!([])), other.clone()]).await;
+        let found = read("RUSTSEC-1").await;
+        let revised = change(&found, "affected");
+        assert_eq!(revised["before"], json!([span("1.0.0", json!(["2.0.0"])), []]));
+        assert_eq!(revised["after"], json!([span("1.0.0", json!(["3.0.0"])), []]));
+        publish(&[ranged(json!([{"introduced":"3.0.0"}]), json!(["1.0.15"])), other.clone()]).await;
+        let found = read("RUSTSEC-1").await;
+        assert_eq!(found["status"], "open");
+        assert_eq!(found["advisories"][0]["affected_ranges"], span("3.0.0", json!([])));
+        assert_eq!(found["advisories"][0]["affected_versions"], json!(["1.0.15"]));
+        assert_eq!(change(&found, "affected")["after"], json!([span("3.0.0", json!([])), ["1.0.15"]]));
+
+        // It is withdrawn and names no package any more. The other one is just gone.
+        let mut retracted = json!({"id":"RUSTSEC-1", "withdrawn":"2027-01-01T00:00:00Z", "aliases":["CVE-1"]});
+        retracted["modified"] = json!("2027-01-01T00:00:00Z");
+        publish(&[retracted]).await;
+        let closed = read("RUSTSEC-1").await;
+        assert_eq!((&closed["id"], &closed["closed_reason"]), (&first["id"], &json!("withdrawn")));
+        assert_eq!(closed["advisories"][0]["withdrawn_at"], "2027-01-01T00:00:00Z");
+        assert_eq!(change(&closed, "withdrawn")["after"], "2027-01-01T00:00:00Z");
+        // What it said of the package stays to be seen.
+        assert_eq!(closed["advisories"][0]["affected_versions"], json!(["1.0.15"]));
+        assert_eq!(kinds(&closed, &["affected"]).len(), 2);
+        assert_eq!(closed["components"], found["components"]);
+        assert_eq!(read("RUSTSEC-2").await["closed_reason"], "unlisted");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tasks_advisory_findings_tell_a_package_without_coverage_from_one_without_an_advisory() {
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let until = |fixed: &str| json!([{"introduced":"0"}, {"fixed":fixed}]);
+    let ssh = advisory(
+        "DEBIAN-CVE-1",
+        Catalog::Debian,
+        "openssh",
+        &until("1:9.2p1-2+deb12u3"),
+    );
+    feeds.publish(Catalog::Debian, &[ssh]);
+    feeds.publish(
+        Ecosystem::Cargo,
+        &[advisory(
+            "RUSTSEC-1",
+            Ecosystem::Cargo,
+            "ripgrep",
+            &until("14.0.0"),
+        )],
+    );
+    let app = crate::app::testing_mcp_from(hub("http://127.0.0.1:9"));
+    app.scope(async || {
+        let _node = Deployed::start(&app, &feeds).await;
+        let s = state(&app).await;
+        let apt = |release: &str, version: &str| told("apt", Some(release), json!([{
+            "name":"openssh-server", "version":version, "installed":[{
+                "version":version, "architecture":"amd64", "source":{"name":"openssh","version":version},
+                "provenance":[{"origin":"http://deb.debian.org/debian"}],
+            }],
+        }]));
+        let brew = |version: &str| told("brew", None, json!([{
+            "name":"ripgrep", "version":version, "installed":[{
+                "version":version, "source":{"name":"ripgrep","version":version}, "provenance":[{"origin":"homebrew/core"}],
+            }],
+        }]));
+        let scan = async |apt: ManagerScan, brew: ManagerScan| {
+            db::tools::record_scan(NODE, &mut [apt, brew], Utc::now()).await.unwrap();
+            follow().await;
+            let mut shown = Vec::new();
+            for package in ["openssh-server", "ripgrep"] {
+                let id = db::sql("SELECT id FROM tools WHERE package = ?1").unwrap().bind(package);
+                let id = id.scalar::<i64>().await.unwrap().unwrap();
+                let (_, body) = call(&s, Method::GET, &format!("/api/v1/tools/{id}"), None).await;
+                let found = kept(&body);
+                shown.push((found["state"].clone(), found["open"].clone(), found["uncovered"].clone()));
+            }
+            shown
+        };
+        let (clean, unknown) = ((json!("current"), json!(0), json!(0)), (json!("unknown"), json!(0), json!(1)));
+        // The catalog is current and has nothing of Debian 11. The formula on the same node can be compared.
+        let old = "1:8.4p1-5+deb11u3";
+        assert_eq!(scan(apt("Debian GNU/Linux 11", old), brew("14.1.0")).await, [unknown.clone(), clean.clone()]);
+        // Nor has it a version that is none, whatever the distribution.
+        assert_eq!(scan(apt("Debian GNU/Linux 12", "1:9.2p1-2+deb12u3"), brew("HEAD-1a2b3c4")).await, [clean.clone(), unknown]);
+        let open = (json!("current"), json!(1), json!(0));
+        assert_eq!(scan(apt("Debian GNU/Linux 12", "1:9.2p1-2+deb12u2"), brew("14.1.0")).await, [open, clean]);
     })
     .await;
 }

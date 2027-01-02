@@ -37122,6 +37122,7 @@
           "matched_at",
           "open",
           "closed",
+          "uncovered",
           "items"
         ],
         "properties": {
@@ -37132,7 +37133,7 @@
               "stale",
               "unknown"
             ],
-            "description": "current: the last match was of what is recorded now, which is confirmed, in current catalogs. stale: any of that is missing, so these are the last known findings and none of them is closed. unknown: nothing was matched yet, or no published advisory is known to be about it."
+            "description": "current: the last match was of what is recorded now, which is confirmed, in current catalogs. stale: any of that is missing, so these are the last known findings and none of them is closed. unknown: nothing was matched yet, or it is a Tool whose version or release no catalog can be compared with."
           },
           "matched_at": {
             "type": [
@@ -37149,6 +37150,13 @@
           "closed": {
             "type": "integer",
             "description": "How many are closed. They stay, and the same one opens again."
+          },
+          "uncovered": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "How many of the observed packages nothing could be compared with. None of them counts as clean. Null before the first match."
           },
           "items": {
             "type": "array",
@@ -37419,6 +37427,13 @@
             ],
             "description": "Null when only a lockfile names it, and nothing recorded what was installed."
           },
+          "manifests": {
+            "type": "array",
+            "description": "The records of package managers that have it as installed, such as `node_modules/.package-lock.json`.",
+            "items": {
+              "type": "string"
+            }
+          },
           "advisories": {
             "type": "object",
             "description": "Each record that affects it, with the lowest version above this one that the record names as fixed. Null when it names none.",
@@ -37565,7 +37580,8 @@
               "required": [
                 "introduced",
                 "fixed",
-                "last_affected"
+                "last_affected",
+                "limits"
               ],
               "properties": {
                 "introduced": {
@@ -37585,13 +37601,20 @@
                     "string",
                     "null"
                   ]
+                },
+                "limits": {
+                  "type": "array",
+                  "description": "It has only versions below one of these, where `*` is above all. None of them is a fix.",
+                  "items": {
+                    "type": "string"
+                  }
                 }
               }
             }
           },
           "affected_versions": {
             "type": "array",
-            "description": "Single versions, where it names no range. At most 50.",
+            "description": "The single versions that it names and that are in none of its ranges.",
             "items": {
               "type": "string"
             }

@@ -1,8 +1,8 @@
 //! One catalog: what its public source says about each package, in one file.
 //!
 //! The first line says where the copy comes from ([`Header`]). Then each line is one package: its name as a JSON string, a tab, and an
-//! [`Entry`] for each advisory that names it. The [`About`] of every advisory follow, each on a line of its own, and an entry has the
-//! place of its one. A distribution says the same of thousands of packages, so that is kept once. A match reads the packages once,
+//! [`Entry`] for each advisory that names it. One line has the places of the withdrawn advisories by ID, as such a record can name no
+//! package any more. The [`About`] of every advisory follow, each on a line of its own, and an entry has the place of its one. A distribution says the same of thousands of packages, so that is kept once. A match reads the packages once,
 //! decodes only the lines that it asks for, and looks up the advisories that it found.
 
 use std::{
@@ -20,7 +20,7 @@ use orbit_proto::{
     },
     dependencies::Package,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zip::ZipArchive;
 
 use super::version::Version;
@@ -56,6 +56,8 @@ pub(super) struct Header {
     releases: BTreeSet<String>,
     /// How many bytes the lines of the packages have.
     packages: u64,
+    /// How many bytes the line of the withdrawn advisories has.
+    withdrawn: u64,
 }
 
 /// What one advisory says about one package.
@@ -69,6 +71,7 @@ struct Entry {
     /// `None` for a range that is not one of versions, such as of commits. It can hold a version all the same.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ranges: Vec<Option<Vec<Event>>>,
+    /// The versions that are listed and in none of the ranges that can be compared.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     versions: Vec<String>,
     /// The vendor's own for this package in this release.
@@ -350,6 +353,8 @@ struct Draft {
     /// The entries of each package, as JSON with a comma after each.
     packages: BTreeMap<String, Vec<u8>>,
     abouts: Vec<u8>,
+    /// Where the [`About`] of each withdrawn advisory is.
+    withdrawn: BTreeMap<String, u64>,
     databases: BTreeSet<Database>,
     releases: BTreeSet<String>,
     total: u64,
@@ -391,24 +396,28 @@ impl Draft {
             } else {
                 ranges.collect::<io::Result<_>>()?
             };
+            // A feed lists most versions of a range once more.
+            let comparable: Vec<_> = ranges
+                .iter()
+                .filter_map(|events| bounds(catalog, events.as_ref()?))
+                .collect();
+            let mut versions = affected.versions;
+            versions.retain(|raw| {
+                let version = Version::parse(catalog, raw);
+                !version.is_some_and(|version| comparable.iter().any(|one| one.contain(&version)))
+            });
             let whole = [Some(vec![Event::Introduced("0".into())])];
             let every = ranges == whole;
             if every {
                 ranges.clear();
             }
-            // Beside ranges that are complete, a distribution lists the versions in them once more.
-            let listed = release.is_none() || !(every || ranges.iter().any(Option::is_some));
             let name = key(catalog, release.as_deref(), &package.name)?;
             self.releases.extend(release);
             let entry = Entry {
                 at,
                 every,
                 ranges,
-                versions: if listed {
-                    affected.versions
-                } else {
-                    Vec::new()
-                },
+                versions,
                 severity,
                 withdrawn,
             };
@@ -428,7 +437,9 @@ impl Draft {
                 entries.push((name, entry));
             }
         }
-        if entries.is_empty() {
+        if withdrawn {
+            self.withdrawn.insert(advisory.id.clone(), at);
+        } else if entries.is_empty() {
             return Ok(());
         }
         for (name, entry) in entries {
@@ -468,16 +479,20 @@ impl Draft {
             packages.append(&mut entries);
             packages.extend(b"]\n");
         }
+        let mut withdrawn = serde_json::to_vec(&self.withdrawn)?;
+        withdrawn.push(b'\n');
         let header = Header {
             format: FORMAT,
             origin,
             databases: self.databases.into_iter().collect(),
             releases: self.releases,
             packages: packages.len() as u64,
+            withdrawn: withdrawn.len() as u64,
         };
         let mut lines = serde_json::to_vec(&header)?;
         lines.push(b'\n');
         lines.append(&mut packages);
+        lines.append(&mut withdrawn);
         lines.extend(self.abouts);
         Ok(lines)
     }
@@ -548,6 +563,7 @@ fn known_exploited(file: File, origin: Origin) -> io::Result<Vec<u8>> {
         }],
         releases: BTreeSet::new(),
         packages: 0,
+        withdrawn: 0,
     };
     let mut lines = serde_json::to_vec(&header)?;
     lines.push(b'\n');
@@ -617,8 +633,12 @@ impl Copy {
     }
 
     fn about(&mut self, at: u64) -> io::Result<About> {
-        let at = SeekFrom::Start(self.start + self.header.packages + at);
-        self.file.seek(at)?;
+        let abouts = self.start + self.header.packages + self.header.withdrawn;
+        self.line(abouts + at)
+    }
+
+    fn line<T: DeserializeOwned>(&mut self, at: u64) -> io::Result<T> {
+        self.file.seek(SeekFrom::Start(at))?;
         let mut line = Vec::new();
         self.file.read_until(b'\n', &mut line)?;
         Ok(serde_json::from_slice(&line)?)
@@ -712,6 +732,23 @@ impl Copy {
                 }
             }
         }
+        // A withdrawal counts for whatever the advisory was about, also when it no longer says what that is.
+        let mut withdrawn: Option<BTreeMap<String, u64>> = None;
+        for (index, subject) in call.subjects.iter().enumerate() {
+            for id in &subject.ids {
+                let key = (index, id.clone());
+                if subject.catalog != self.catalog || found.contains_key(&key) {
+                    continue;
+                }
+                let withdrawn = match &mut withdrawn {
+                    Some(withdrawn) => withdrawn,
+                    none => none.insert(self.line(self.start + self.header.packages)?),
+                };
+                if let Some(at) = withdrawn.get(id) {
+                    found.insert(key, Found::withdrawn(*at));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -774,6 +811,19 @@ pub(super) struct Found {
 }
 
 impl Found {
+    /// That of an advisory that was withdrawn and says nothing of the package.
+    fn withdrawn(at: u64) -> Self {
+        Self {
+            at,
+            verdict: Verdict::Withdrawn,
+            fixed_version: None,
+            severity: None,
+            ranges: Vec::new(),
+            versions: Vec::new(),
+            fixed_versions: Vec::new(),
+        }
+    }
+
     fn of(catalog: Catalog, entries: &[&Entry], parsed: &[Parsed], version: &Version) -> Self {
         let says: Vec<_> = parsed.iter().map(|one| one.affects(version)).collect();
         let verdict = if entries.iter().any(|entry| entry.withdrawn) {
@@ -788,7 +838,7 @@ impl Found {
         let mut ranges = Vec::new();
         let mut fixes: Vec<(Version, &String)> = Vec::new();
         for events in entries.iter().flat_map(|entry| &entry.ranges).flatten() {
-            ranges.extend(spans(events));
+            ranges.extend(spans(catalog, events));
             fixes.extend(events.iter().filter_map(|event| match event {
                 Event::Fixed(raw) => Some((Version::parse(catalog, raw)?, raw)),
                 _ => None,
@@ -803,7 +853,6 @@ impl Found {
         fixes.sort();
         fixes.dedup_by(|(next, _), (kept, _)| next == kept);
         let versions = entries.iter().flat_map(|entry| &entry.versions);
-        let listed = versions.filter(|_| ranges.is_empty());
         Self {
             at: entries[0].at,
             verdict,
@@ -812,20 +861,40 @@ impl Found {
                 .find(|(fixed, _)| verdict == Verdict::Affected && fixed > version)
                 .map(|(_, raw)| (*raw).clone()),
             severity: entries.iter().find_map(|entry| entry.severity.clone()),
-            versions: listed.take(Record::MAX_VERSIONS).cloned().collect(),
+            versions: versions.cloned().collect(),
             fixed_versions: fixes.into_iter().map(|(_, raw)| raw.clone()).collect(),
             ranges,
         }
     }
 }
 
-/// A range as the versions that it has from one to another.
-fn spans(events: &[Event]) -> Vec<AffectedRange> {
+/// A range as the versions that it has from one to another. Its events can come in any order, and are in that of their versions as far
+/// as those can be compared.
+fn spans(catalog: Catalog, events: &[Event]) -> Vec<AffectedRange> {
+    let limits = events.iter().filter_map(|event| match event {
+        Event::Limit(raw) => Some(raw.clone()),
+        _ => None,
+    });
+    let limits: Vec<_> = limits.collect();
+    let place = |event: &&Event| match event {
+        Event::Introduced(raw) | Event::Fixed(raw) | Event::LastAffected(raw) => {
+            Version::bound(catalog, raw)
+        }
+        Event::Limit(_) => None,
+    };
+    let bounds = events.iter();
+    let mut bounds: Vec<_> = bounds
+        .filter(|event| !matches!(event, Event::Limit(_)))
+        .collect();
+    if bounds.iter().all(|event| place(event).is_some()) {
+        bounds.sort_by_cached_key(place);
+    }
     let mut spans: Vec<AffectedRange> = Vec::new();
-    for event in events {
+    for event in bounds {
         match event {
             Event::Introduced(raw) => spans.push(AffectedRange {
                 introduced: Some(raw.clone()),
+                limits: limits.clone(),
                 ..AffectedRange::default()
             }),
             Event::Fixed(raw) => {

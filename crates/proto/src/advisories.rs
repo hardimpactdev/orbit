@@ -215,23 +215,23 @@ pub struct Record {
     /// `None` when nobody published one.
     pub severity: Option<Severity>,
     pub affected_ranges: Vec<AffectedRange>,
-    /// Single versions that it names, at most [`Self::MAX_VERSIONS`]. Empty beside a range.
+    /// The single versions that it names and that are in none of its ranges.
     pub affected_versions: Vec<String>,
     pub fixed_versions: Vec<String>,
     /// `None` says nothing: that it is not in the catalog does not mean that nobody exploits it.
     pub known_exploited: Option<KnownExploited>,
 }
 
-impl Record {
-    pub const MAX_VERSIONS: usize = 50;
-}
-
-/// Versions from `introduced` up to, and without, `fixed`, or up to `last_affected` with it. Without either it has no end.
+/// Versions from `introduced` up to, and without, `fixed`, or up to `last_affected` with it. Without either it has no end but its
+/// `limits`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AffectedRange {
     pub introduced: Option<String>,
     pub fixed: Option<String>,
     pub last_affected: Option<String>,
+    /// It has only versions below one of these, where `*` is above all. None of them is a fix. Without any it is not limited.
+    #[serde(default)]
+    pub limits: Vec<String>,
 }
 
 /// A severity in the words of who published it.

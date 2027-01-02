@@ -19,6 +19,10 @@ pub struct Observed {
     /// does not prove that a package is installed.
     #[serde(default)]
     pub installed: Vec<Installed>,
+    /// The paths of the records that are proven not to be there ([`Manifest::path`]). One that is in neither list could not be read or
+    /// is not told, also by an older agent, so what was installed by it can still be there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absent: Vec<String>,
 }
 
 /// What a package manager recorded as installed, as it differs from the lockfiles of its ecosystem. Without one that is everything.

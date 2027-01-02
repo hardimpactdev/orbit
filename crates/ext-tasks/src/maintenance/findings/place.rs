@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use orbit_extension::{Host, HostResult, ObservedPackage};
 use orbit_proto::{
     advisories::{Catalog, Subject},
-    dependencies::{Inventory, Observed, Package},
+    dependencies::{Inventory, Manifest, Observed, Package},
     packages,
 };
 use serde::{Deserialize, Serialize};
@@ -108,6 +108,9 @@ pub(super) struct Component {
     pub(super) tool_id: Option<i64>,
     /// Whether it is installed. `None` when only a lockfile names it.
     pub(super) installed: Option<bool>,
+    /// The records of package managers that have it as installed ([`Manifest::path`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) manifests: Vec<String>,
     /// The records that affect it, each with the version that it names as fixed.
     #[serde(default)]
     pub(super) advisories: BTreeMap<String, Option<String>>,
@@ -117,20 +120,20 @@ pub(super) struct Component {
 }
 
 impl Component {
+    /// What to ask of it. `None` when no catalog is known to be about it.
+    pub(super) fn asked(&self) -> Option<Subject> {
+        Some(Subject {
+            catalog: self.catalog?,
+            release: self.release.clone(),
+            name: self.subject.clone(),
+            version: self.subject_version.clone(),
+            ids: BTreeSet::new(),
+        })
+    }
+
     /// What the records name it, for each release of a distribution apart.
     pub(super) fn package(&self) -> Option<String> {
-        let catalog = match self.catalog? {
-            Catalog::Composer => "composer",
-            Catalog::Npm => "npm",
-            Catalog::Cargo => "cargo",
-            Catalog::Debian => "debian",
-            Catalog::Ubuntu => "ubuntu",
-            Catalog::KnownExploited => return None,
-        };
-        Some(match &self.release {
-            Some(release) => format!("{catalog}:{release}/{}", self.subject),
-            None => format!("{catalog}:{}", self.subject),
-        })
+        self.asked().map(|subject| package(&subject))
     }
 
     /// Whether `other` is the same package at this place, whatever its version.
@@ -148,6 +151,22 @@ impl Component {
     }
 }
 
+/// The package of `subject`, whatever its version.
+pub(super) fn package(subject: &Subject) -> String {
+    let catalog = match subject.catalog {
+        Catalog::Composer => "composer",
+        Catalog::Npm => "npm",
+        Catalog::Cargo => "cargo",
+        Catalog::Debian => "debian",
+        Catalog::Ubuntu => "ubuntu",
+        Catalog::KnownExploited => "known_exploited",
+    };
+    match &subject.release {
+        Some(release) => format!("{catalog}:{release}/{}", subject.name),
+        None => format!("{catalog}:{}", subject.name),
+    }
+}
+
 /// One package that was observed, and what to ask of it. Without a subject nothing is known of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Part {
@@ -162,6 +181,33 @@ pub(super) struct Scan {
     /// What it comes from, as a finding refers to it.
     pub(super) evidence: Value,
     pub(super) parts: Vec<Part>,
+    /// What was seen of an Instance beside its lockfiles. `None` at any other place, whose list is complete when it is there.
+    pub(super) observed: Option<Observed>,
+}
+
+impl Scan {
+    /// Whether it would have `component` if that was still there. The record of a package manager that had it as installed was then read
+    /// once more, or is gone. Of a record that could not be read nothing is known, and a lockfile does not stand in for it.
+    pub(super) fn covers(&self, component: &Component) -> bool {
+        let Some(observed) = &self.observed else {
+            return true;
+        };
+        let is_read = |path: &str| observed.installed.iter().any(|one| one.manifest == path);
+        let is_told = |path: &str| is_read(path) || observed.absent.iter().any(|one| one == path);
+        if !component.manifests.is_empty() {
+            return component.manifests.iter().all(|path| is_told(path));
+        }
+        // Only a lockfile had it. Where it was not known to be installed, that is still not known without any record.
+        let mut records = Manifest::ALL
+            .into_iter()
+            .filter(|record| component.catalog == Some(record.ecosystem().into()))
+            .map(Manifest::path)
+            .peekable();
+        component.installed == Some(false)
+            || records.peek().is_none()
+            || records.clone().any(is_read)
+            || records.all(is_told)
+    }
 }
 
 /// Every place with a recorded observation, and a text that changes whenever that does.
@@ -211,6 +257,7 @@ pub(super) async fn scan(host: &dyn Host, place: &Place) -> HostResult<Option<Sc
                     "lockfiles": inventory.lockfiles,
                 }),
                 parts: locked(&inventory, None),
+                observed: None,
             }))
         }
         Place::Instance(id) => {
@@ -228,6 +275,7 @@ pub(super) async fn scan(host: &dyn Host, place: &Place) -> HostResult<Option<Sc
                     "lockfiles": recorded.inventory.lockfiles,
                 }),
                 parts: locked(&recorded.inventory, observed),
+                observed: recorded.observed,
             }))
         }
         Place::Node(id) => {
@@ -237,6 +285,7 @@ pub(super) async fn scan(host: &dyn Host, place: &Place) -> HostResult<Option<Sc
                 standing: Standing::Confirmed,
                 evidence: json!({"type": "packages", "observed_at": observed_at}),
                 parts: packages.iter().flat_map(installed).collect(),
+                observed: None,
             }))
         }
     }
@@ -245,7 +294,7 @@ pub(super) async fn scan(host: &dyn Host, place: &Place) -> HostResult<Option<Sc
 /// The packages of the lockfiles, and with `observed` those that are installed without one.
 fn locked(inventory: &Inventory, observed: Option<&Observed>) -> Vec<Part> {
     let records = || observed.iter().flat_map(|observed| &observed.installed);
-    let part = |package: &Package, installed| {
+    let part = |package: &Package, installed, manifests| {
         let catalog = Catalog::from(package.ecosystem);
         let subject = Subject {
             catalog,
@@ -266,6 +315,7 @@ fn locked(inventory: &Inventory, observed: Option<&Observed>) -> Vec<Part> {
                 manager: None,
                 tool_id: None,
                 installed,
+                manifests,
                 advisories: BTreeMap::new(),
                 unverified: false,
             },
@@ -273,22 +323,27 @@ fn locked(inventory: &Inventory, observed: Option<&Observed>) -> Vec<Part> {
         }
     };
     let locked = inventory.packages.iter().map(|package| {
+        let same =
+            |other: &Package| (&other.name, &other.version) == (&package.name, &package.version);
         let mut records = records()
             .filter(|record| record.ecosystem == package.ecosystem)
-            .map(|record| {
-                let same = |other: &Package| {
-                    (&other.name, &other.version) == (&package.name, &package.version)
-                };
-                !record.missing.iter().any(same)
-            })
             .peekable();
         let is_known = records.peek().is_some();
-        let is_installed = records.any(|installed| installed);
-        part(package, is_known.then_some(is_installed))
+        let has = records.filter(|record| !record.missing.iter().any(same));
+        let has: Vec<_> = has.map(|record| record.manifest.clone()).collect();
+        part(package, is_known.then_some(!has.is_empty()), has)
     });
-    let extra = records().flat_map(|record| &record.extra);
+    // Two managers can have installed the same.
+    let mut extra: BTreeMap<&Package, Vec<String>> = BTreeMap::new();
+    for record in records() {
+        for package in &record.extra {
+            let manifests = extra.entry(package).or_default();
+            manifests.push(record.manifest.clone());
+        }
+    }
+    let extra = extra.into_iter();
     locked
-        .chain(extra.map(|package| part(package, Some(true))))
+        .chain(extra.map(|(package, manifests)| part(package, Some(true), manifests)))
         .collect()
 }
 
@@ -311,6 +366,7 @@ fn installed(package: &ObservedPackage) -> Vec<Part> {
                 manager: Some(package.manager.clone()),
                 tool_id: Some(package.tool_id),
                 installed: Some(true),
+                manifests: Vec::new(),
                 advisories: BTreeMap::new(),
                 unverified: false,
             },

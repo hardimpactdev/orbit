@@ -10,6 +10,7 @@ use laravel::db::Transaction;
 ///   while `closed_at` is set, and the same row opens again.
 /// - `task_advisory_changes` only grows: what changed in a record, and what became of a finding.
 /// - `task_advisory_places` has what each place was last matched with, so that it is matched again once that is something else.
+///   `uncovered` has, as JSON, an entry for each of its packages that nothing could be compared with: the Tool, or `null` for any other.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     for sql in [
         "CREATE TABLE task_advisories (
@@ -67,6 +68,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             matched TEXT,
             matched_at TEXT NOT NULL,
             is_current INTEGER NOT NULL,
+            uncovered TEXT NOT NULL,
             CHECK ((project_id IS NOT NULL) + (instance_id IS NOT NULL) + (node_id IS NOT NULL) = 1)
         )",
     ] {

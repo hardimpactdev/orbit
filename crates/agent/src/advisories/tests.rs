@@ -925,12 +925,17 @@ async fn an_assessment_rules_on_what_it_is_asked_for_in_as_many_answers_as_it_ta
         assert_eq!(of(subject), [others[0], others[1], two, withdrawn]);
     }
     assert_eq!(of(2).len(), 3003);
-    assert!(
-        of(3)
-            .iter()
-            .all(|(_, verdict, _)| *verdict == Verdict::Unknown)
+    // Nothing can be compared with a branch. That an advisory is withdrawn holds for it all the same.
+    let unknown = |id| (id, Verdict::Unknown, None);
+    assert_eq!(
+        of(3),
+        [
+            unknown("GHSA-gone"),
+            unknown("GHSA-many-0007"),
+            unknown("GHSA-two"),
+            withdrawn
+        ]
     );
-    assert_eq!(of(3).len(), 4);
     let record = found[2].record.as_ref().unwrap();
     assert_eq!(record.aliases, BTreeSet::from(["CVE-two".to_owned()]));
     assert_eq!(record.fixed_versions, ["1.5.0", "2.3.0"]);
@@ -943,12 +948,178 @@ async fn an_assessment_rules_on_what_it_is_asked_for_in_as_many_answers_as_it_ta
     assert!(found[3].record.as_ref().unwrap().withdrawn_at.is_some());
 }
 
+/// What a record says of a package is told as it is published: where a range ends without a fix, and the versions that it names beside
+/// its ranges.
+#[tokio::test]
+async fn an_assessment_tells_limits_and_listed_versions_as_they_are_published() {
+    let feeds = Feeds::start().await;
+    let folder = tempfile::tempdir().unwrap();
+    let store = feeds.store(folder.path());
+    let mut now = Utc::now();
+    let mut told = async |catalog: Catalog, affected: Value, version: &str| {
+        let mut record = advisory("GHSA-1", catalog, "example", &json!([]));
+        for key in ["ranges", "versions"] {
+            record["affected"][0][key] = affected[0][key].clone();
+        }
+        feeds.publish(catalog, &[record]);
+        now += TimeDelta::hours(7);
+        store.refresh(now).await;
+        let release = (catalog == Catalog::Debian).then_some("12");
+        let (_, found) = rulings(
+            &store,
+            &[subject(catalog, release, "example", version)],
+            now,
+        );
+        assert_eq!(verdicts(&found), [(0, "GHSA-1", Verdict::Affected, None)]);
+        let record = serde_json::to_value(found[0].record.as_ref().unwrap()).unwrap();
+        assert_eq!(record["fixed_versions"], json!([]));
+        (
+            record["affected_ranges"].clone(),
+            record["affected_versions"].clone(),
+        )
+    };
+    let range = |introduced: &str, limits: Value| json!([{"introduced": introduced, "fixed": null, "last_affected": null, "limits": limits}]);
+    // It ends before 2.0.0, and nobody says that this has a fix.
+    let limited = example(
+        &semver(&json!([{"introduced": "1.0.0"}, {"limit": "2.0.0"}])),
+        &json!([]),
+    );
+    assert_eq!(
+        told(Catalog::Npm, limited, "1.9.9").await,
+        (range("1.0.0", json!(["2.0.0"])), json!([]))
+    );
+    let wider = example(
+        &semver(&json!([{"introduced": "1.0.0"}, {"limit": "2.0.0"}, {"limit": "*"}])),
+        &json!([]),
+    );
+    assert_eq!(
+        told(Catalog::Npm, wider, "1.9.9").await,
+        (range("1.0.0", json!(["2.0.0", "*"])), json!([]))
+    );
+    // The version is affected because the list names it. What the range has too is not said twice.
+    let mixed = || {
+        example(
+            &semver(&json!([{"introduced": "3.0.0"}])),
+            &json!(["1.0.1", "3.0.0", "3.1.0"]),
+        )
+    };
+    for catalog in [Catalog::Npm, Catalog::Debian] {
+        assert_eq!(
+            told(catalog, mixed(), "1.0.1").await,
+            (range("3.0.0", json!([])), json!(["1.0.1"]))
+        );
+    }
+    // Every one counts where there is no range, however many there are.
+    let many: Vec<_> = (0..200).map(|patch| format!("1.0.{patch}")).collect();
+    let listed = example(&json!([]), &json!(many));
+    assert_eq!(
+        told(Catalog::Npm, listed, "1.0.199").await,
+        (json!([]), json!(many))
+    );
+}
+
+/// A publisher can take back an advisory and what it named with it. It says so all the same, which an ID that is simply gone does not.
+#[tokio::test]
+async fn a_withdrawal_that_names_no_package_is_no_missing_record() {
+    let feeds = Feeds::start().await;
+    let folder = tempfile::tempdir().unwrap();
+    let store = feeds.store(folder.path());
+    let events = json!([{"introduced": "0"}]);
+    let mut now = Utc::now();
+    for (catalog, release) in [(Catalog::Npm, None), (Catalog::Ubuntu, Some("24.04"))] {
+        let one = |id: &str| advisory(id, catalog, "example", &events);
+        let asked = Subject {
+            ids: ["GHSA-1", "GHSA-2", "GHSA-3"].map(str::to_owned).into(),
+            ..subject(catalog, release, "example", "1.0.0")
+        };
+        let mut retracted = one("GHSA-1");
+        retracted.as_object_mut().unwrap().remove("affected");
+        retracted["withdrawn"] = json!("2026-12-31T00:00:00Z");
+        retracted["aliases"] = json!(["CVE-1"]);
+        // One names another package by now.
+        let mut elsewhere = advisory("GHSA-2", catalog, "other", &events);
+        elsewhere["withdrawn"] = json!("2026-12-30T00:00:00Z");
+        feeds.publish(catalog, &[retracted, elsewhere, one("GHSA-4")]);
+        now += TimeDelta::hours(7);
+        store.refresh(now).await;
+        // Also of a version that nobody can compare.
+        let odd = Subject {
+            version: "main".into(),
+            ..asked.clone()
+        };
+        let (_, found) = rulings(&store, &[asked, odd], now);
+        assert_eq!(
+            verdicts(&found),
+            [
+                (0, "GHSA-1", Verdict::Withdrawn, None),
+                (0, "GHSA-2", Verdict::Withdrawn, None),
+                (0, "GHSA-3", Verdict::Unlisted, None),
+                (0, "GHSA-4", Verdict::Affected, None),
+                (1, "GHSA-1", Verdict::Withdrawn, None),
+                (1, "GHSA-2", Verdict::Withdrawn, None),
+                (1, "GHSA-3", Verdict::Unknown, None),
+            ]
+        );
+        let record = found[0].record.as_ref().unwrap();
+        assert_eq!(
+            record.withdrawn_at.unwrap().to_rfc3339(),
+            "2026-12-31T00:00:00+00:00"
+        );
+        assert_eq!(record.aliases, BTreeSet::from(["CVE-1".to_owned()]));
+        assert!(found[2].record.is_none());
+    }
+}
+
 /// The published feeds of today: every record can be read, and nearly all can be compared. Needs each archive at its place in a
-/// mirror ([`fixture::path`]) under the folder.
+/// mirror ([`fixture::path`]) under the folder, and fails without one.
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_ADVISORY_FEEDS"]
 async fn the_published_feeds_can_be_imported_and_compared() {
     let source = std::env::var("ORBIT_TEST_ADVISORY_FEEDS").unwrap();
+    import_and_compare(std::path::Path::new(&source));
+}
+
+/// That proof cannot pass without having compared something of each feed.
+#[tokio::test]
+async fn the_proof_of_the_published_feeds_needs_every_archive() {
+    let feeds = Feeds::start().await;
+    let fixed = |version: &str| json!([{"introduced": "0"}, {"fixed": version}]);
+    for (catalog, name, version) in [
+        (Catalog::Composer, "guzzlehttp/guzzle", "7.4.5"),
+        (Catalog::Npm, "lodash", "4.17.21"),
+        (Catalog::Cargo, "time", "0.2.23"),
+        (Catalog::Debian, "openssh", "1:9.2p1-2+deb12u3"),
+        (Catalog::Ubuntu, "openssh", "1:9.6p1-3ubuntu13.3"),
+    ] {
+        feeds.publish(
+            catalog,
+            &[advisory("GHSA-1", catalog, name, &fixed(version))],
+        );
+    }
+    let exploited =
+        (0..1001).map(|index| fixture::exploited(&format!("CVE-{index}"), "2026-12-30"));
+    feeds.publish(Catalog::KnownExploited, &exploited.collect::<Vec<_>>());
+    let passes =
+        |folder: &std::path::Path| std::panic::catch_unwind(|| import_and_compare(folder)).is_ok();
+    let folder = tempfile::tempdir().unwrap();
+    assert!(!passes(folder.path()), "nothing is there");
+    feeds.save(folder.path());
+    assert!(passes(folder.path()));
+    for catalog in Catalog::ALL {
+        let archive = folder.path().join(&fixture::path(catalog)[1..]);
+        std::fs::write(&archive, "no archive").unwrap();
+        assert!(!passes(folder.path()), "{catalog:?} cannot be read");
+        std::fs::remove_file(&archive).unwrap();
+        assert!(!passes(folder.path()), "{catalog:?} is missing");
+        feeds.save(folder.path());
+    }
+    // One that can be read and lacks what is compared does not pass either.
+    feeds.publish(Catalog::Npm, &[]);
+    feeds.save(folder.path());
+    assert!(!passes(folder.path()));
+}
+
+fn import_and_compare(source: &std::path::Path) {
     let folder = tempfile::tempdir().unwrap();
     let store = Store::at(folder.path().to_owned(), "http://127.0.0.1:9");
     let now = Utc::now();
@@ -959,10 +1130,9 @@ async fn the_published_feeds_can_be_imported_and_compared() {
         published_at: None,
     };
     for catalog in Catalog::ALL {
-        let Ok(archive) = File::open(format!("{source}{}", fixture::path(catalog))) else {
-            println!("{catalog:?}: not there");
-            continue;
-        };
+        let archive = source.join(&fixture::path(catalog)[1..]);
+        let archive = File::open(&archive)
+            .unwrap_or_else(|error| panic!("{catalog:?} at {}: {error}", archive.display()));
         let started = std::time::Instant::now();
         let lines = catalog::import(catalog, archive, origin(catalog)).unwrap();
         std::fs::write(store.path(catalog), &lines).unwrap();

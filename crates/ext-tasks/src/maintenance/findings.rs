@@ -5,8 +5,9 @@
 //! asked: no feed has a place observed again. All IDs and explicit aliases of an advisory are one. What is only related to it, or the
 //! vulnerability that several are about, is not.
 //!
-//! A finding is closed only by evidence ([`settle`]): a confirmed observation and a current catalog that say why. A place that could
-//! not be read again and a catalog that is stale close nothing. It keeps its row, its history and when it was first seen for good, and
+//! Nothing counts as gone, clean or current without evidence that covers it. A finding is closed only by a confirmed observation and a
+//! current catalog that say why ([`proof`]). A place that could not be read again, a record of what is installed that is not told, and a
+//! catalog that is stale close nothing. A package that nothing can be compared with is counted as such. It keeps its row, its history and when it was first seen for good, and
 //! opens again when the advisory affects the place again.
 //!
 //! Who can reach it is not kept. A read works that out from the Routes of now ([`exposure`]).
@@ -107,8 +108,8 @@ async fn follow(
         return Ok(());
     };
     let known = findings(place).await?;
-    let (subjects, of) = subjects(&scan.parts, &known);
-    let assessed = advisories::assess(host, node, &subjects).await?;
+    let question = Question::of(&scan.parts, &known);
+    let assessed = advisories::assess(host, node, &question.subjects).await?;
     let key = key(place, revision, &assessed.catalogs)?;
     // The next tick looks at what came in meanwhile.
     let is_same = async || {
@@ -119,38 +120,46 @@ async fn follow(
     if !is_same().await? {
         return Ok(());
     }
-    record(place, &scan, &of, &assessed, &key).await
+    record(place, &scan, &question, &assessed, &key).await
 }
 
-/// What to ask of `parts`, each version of a package once, and the place of each part's question. A record that a finding at the place
-/// has of a package is ruled on also if it does not affect that version: only that tells why it can be closed.
-fn subjects(parts: &[Part], known: &[Finding]) -> (Vec<Subject>, Vec<Option<usize>>) {
-    let mut records: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for component in known
-        .iter()
-        .filter(|finding| finding.is_open)
-        .flat_map(|finding| &finding.components)
-    {
-        if let Some(package) = component.package() {
-            let ids = component.advisories.keys().cloned();
-            records.entry(package).or_default().extend(ids);
+/// What is asked at a place: each version of a package once, of those that are there and of those that its open findings have. A record
+/// that a finding has of a package is ruled on also if it does not affect that version: only that tells why it can be closed.
+struct Question {
+    subjects: Vec<Subject>,
+    /// The place of each among them, by what it is without the IDs.
+    places: BTreeMap<Subject, usize>,
+}
+
+impl Question {
+    fn of(parts: &[Part], known: &[Finding]) -> Self {
+        let open = known.iter().filter(|finding| finding.is_open);
+        let open = open.flat_map(|finding| &finding.components);
+        let mut ids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for component in open.clone() {
+            if let Some(package) = component.package() {
+                let of = ids.entry(package).or_default();
+                of.extend(component.advisories.keys().cloned());
+            }
+        }
+        let parts = parts.iter().filter_map(|part| part.subject.clone());
+        let all: BTreeSet<_> = parts.chain(open.filter_map(Component::asked)).collect();
+        let subjects = all.iter().map(|subject| Subject {
+            ids: ids
+                .get(&place::package(subject))
+                .cloned()
+                .unwrap_or_default(),
+            ..subject.clone()
+        });
+        Self {
+            subjects: subjects.collect(),
+            places: all.into_iter().zip(0..).collect(),
         }
     }
-    let mut places = BTreeMap::new();
-    let mut subjects = Vec::new();
-    let of = parts.iter().map(|part| {
-        let subject = part.subject.as_ref()?;
-        Some(*places.entry(subject.clone()).or_insert_with(|| {
-            let ids = part.component.package().and_then(|of| records.get(&of));
-            subjects.push(Subject {
-                ids: ids.cloned().unwrap_or_default(),
-                ..subject.clone()
-            });
-            subjects.len() - 1
-        }))
-    });
-    let of = of.collect();
-    (subjects, of)
+
+    fn place(&self, subject: &Subject) -> Option<usize> {
+        self.places.get(subject).copied()
+    }
 }
 
 /// A stored finding.
@@ -205,26 +214,16 @@ async fn matched(place: &Place) -> HostResult<Option<String>> {
 async fn record(
     place: &Place,
     scan: &Scan,
-    of: &[Option<usize>],
+    question: &Question,
     assessed: &Assessed,
     key: &str,
 ) -> HostResult<()> {
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    let state = |catalog: Catalog| {
-        let mut states = assessed.catalogs.iter();
-        let state = states.find(|state| state.catalog == catalog);
-        state.map_or(FeedState::Missing, |state| state.state)
-    };
-    let signal = state(Catalog::KnownExploited);
-    let mut packages = BTreeMap::new();
-    for (part, subject) in scan.parts.iter().zip(of) {
-        if let (Some(subject), Some(package)) = (subject, part.component.package()) {
-            packages.insert(*subject, package);
-        }
-    }
+    let signal = state(assessed, Catalog::KnownExploited);
+    let packages: Vec<_> = question.subjects.iter().map(place::package).collect();
     let mut facts: BTreeMap<(&str, &str), &Record> = BTreeMap::new();
     for ruling in &assessed.rulings {
-        if let (Some(record), Some(package)) = (&ruling.record, packages.get(&ruling.subject)) {
+        if let (Some(record), Some(package)) = (&ruling.record, packages.get(ruling.subject)) {
             facts.insert((ruling.id.as_str(), package.as_str()), record);
         }
     }
@@ -243,10 +242,16 @@ async fn record(
     let known = findings(place).await?;
     let owners = owners(assessed).await?;
     let mut affected: BTreeMap<i64, Vec<Component>> = BTreeMap::new();
-    for (part, subject) in scan.parts.iter().zip(of) {
-        let Some(subject) = subject else { continue };
+    let mut uncovered = Vec::new();
+    for part in &scan.parts {
+        let subject = part.subject.as_ref();
+        let subject = subject.and_then(|subject| question.place(subject));
+        let Some(subject) = subject.filter(|subject| assessed.comparable[*subject]) else {
+            uncovered.push(part.component.tool_id);
+            continue;
+        };
         let mut of_part: BTreeMap<i64, Component> = BTreeMap::new();
-        for ruling in rulings(assessed, *subject) {
+        for ruling in rulings(assessed, subject) {
             if let (Verdict::Affected, Some(advisory)) = (ruling.verdict, owners.get(&ruling.id)) {
                 let component = of_part
                     .entry(*advisory)
@@ -279,7 +284,7 @@ async fn record(
             continue;
         }
         let is_seen = !found.is_empty();
-        let step = settle(finding, found, scan, of, assessed);
+        let step = settle(finding, found, scan, question, assessed);
         if is_seen && scan.standing == Standing::Confirmed {
             seen_again.push(finding.id);
         }
@@ -296,16 +301,22 @@ async fn record(
         })
         .await?;
     }
-    let asked = scan.parts.iter().filter_map(|part| part.subject.as_ref());
-    let asked: BTreeSet<_> = asked.map(|subject| subject.catalog).collect();
-    let mut states = asked.into_iter().map(state);
+    // Also the catalog of a package that is gone has to say so.
+    let asked: BTreeSet<_> = question.subjects.iter().map(|one| one.catalog).collect();
+    let mut states = asked.into_iter().map(|catalog| state(assessed, catalog));
     let worst = states.find(|state| *state != FeedState::Current);
     let worst = worst.unwrap_or(FeedState::Current);
     crate::tasks::transaction(async {
         evidence.see(&seen_again).await?;
-        evidence.end(key, worst).await
+        evidence.end(key, worst, &uncovered).await
     })
     .await
+}
+
+fn state(assessed: &Assessed, catalog: Catalog) -> FeedState {
+    let mut states = assessed.catalogs.iter();
+    let state = states.find(|state| state.catalog == catalog);
+    state.map_or(FeedState::Missing, |state| state.state)
 }
 
 /// The rulings on one subject. They come in the order of the subjects.
@@ -375,7 +386,7 @@ fn settle(
     finding: &Finding,
     mut found: Vec<Component>,
     scan: &Scan,
-    of: &[Option<usize>],
+    question: &Question,
     assessed: &Assessed,
 ) -> Option<Step> {
     if !finding.is_open {
@@ -387,7 +398,7 @@ fn settle(
         if found.iter().any(same) {
             continue;
         }
-        match proof(before, scan, of, assessed) {
+        match proof(before, scan, question, assessed) {
             Some(reason) => {
                 reasons.insert(reason);
             }
@@ -403,61 +414,58 @@ fn settle(
     (found != finding.components).then_some(Step::Change(found))
 }
 
-/// What proves that `component` is not affected any more by what a finding has of it. `None` without a proof.
+/// What proves that `component` is not affected any more by what a finding has of it. `None` without a proof. Either the advisory no
+/// longer says so of that very version, or the version is gone and an observation that would have it does not.
 fn proof(
     component: &Component,
     scan: &Scan,
-    of: &[Option<usize>],
+    question: &Question,
     assessed: &Assessed,
 ) -> Option<Reason> {
-    // An observation that may be of something else than what is there proves nothing.
-    if scan.standing != Standing::Confirmed {
+    // An observation that may be of something else than what is there proves nothing, and neither does a catalog that may lack something.
+    let subject = component.asked()?;
+    if scan.standing != Standing::Confirmed
+        || state(assessed, subject.catalog) != FeedState::Current
+    {
         return None;
     }
-    let current = |catalog: Catalog| {
-        let mut states = assessed.catalogs.iter();
-        states.any(|state| state.catalog == catalog && state.state == FeedState::Current)
+    let verdicts = |subject: &Subject| {
+        let rulings = rulings(assessed, question.place(subject)?);
+        let ids = component.advisories.keys();
+        let verdicts = ids.map(|id| {
+            let ruling = rulings.iter().find(|ruling| ruling.id == *id)?;
+            Some(ruling.verdict)
+        });
+        verdicts.collect::<Option<Vec<_>>>()
     };
-    let now: Vec<_> = scan
-        .parts
-        .iter()
-        .zip(of)
-        .filter(|(part, _)| part.component.is(component))
-        .collect();
-    let same: Vec<_> = now
-        .iter()
-        .filter(|(part, _)| part.component.version == component.version)
-        .collect();
-    if now.is_empty() {
-        return Some(Reason::Removed);
+    let over = verdicts(&subject)?
+        .into_iter()
+        .map(|verdict| match verdict {
+            Verdict::Withdrawn => Some(Reason::Withdrawn),
+            Verdict::Unlisted => Some(Reason::Unlisted),
+            Verdict::NotAffected => Some(Reason::Revised),
+            Verdict::Affected | Verdict::Unknown => None,
+        });
+    if let Some(reasons) = over.collect::<Option<BTreeSet<_>>>() {
+        return reasons.first().copied();
     }
-    // Beside another version that is there, the one that was affected is gone.
-    let is_updated = same.is_empty();
-    let parts = if is_updated {
-        now.iter().collect()
-    } else {
-        same
-    };
-    let mut reasons = BTreeSet::new();
-    for (part, subject) in parts {
-        let subject = subject.filter(|subject| assessed.comparable[*subject])?;
-        if !part.component.catalog.is_some_and(current) {
+    let parts = scan.parts.iter();
+    let now: Vec<_> = parts.filter(|part| part.component.is(component)).collect();
+    let is_there = |part: &&Part| part.component.version == component.version;
+    if now.iter().any(is_there) || !scan.covers(component) {
+        return None;
+    }
+    // Another version that is there has to be known. If it is affected, it is a component of its own in the same finding.
+    for part in &now {
+        if verdicts(part.subject.as_ref()?)?.contains(&Verdict::Unknown) {
             return None;
         }
-        for id in component.advisories.keys() {
-            let mut rulings = rulings(assessed, subject).iter();
-            let ruling = rulings.find(|ruling| ruling.id == *id)?;
-            reasons.insert(match ruling.verdict {
-                // The new version is a component of its own in the same finding.
-                Verdict::Affected | Verdict::NotAffected if is_updated => Reason::Updated,
-                Verdict::Affected | Verdict::Unknown => return None,
-                Verdict::Withdrawn => Reason::Withdrawn,
-                Verdict::Unlisted => Reason::Unlisted,
-                Verdict::NotAffected => Reason::Revised,
-            });
-        }
     }
-    reasons.first().copied()
+    Some(if now.is_empty() {
+        Reason::Removed
+    } else {
+        Reason::Updated
+    })
 }
 
 /// What the writes of one match have in common.
@@ -554,12 +562,13 @@ impl Evidence<'_> {
         Ok(())
     }
 
-    /// The place counts as matched with `key` from here on, in catalogs of which the worst is `state`.
-    async fn end(&self, key: &str, state: FeedState) -> HostResult<()> {
+    /// The place counts as matched with `key` from here on, in catalogs of which the worst is `state`. `uncovered` has an entry for each
+    /// package that nothing can be compared with: its Tool, if it is one.
+    async fn end(&self, key: &str, state: FeedState, uncovered: &[Option<i64>]) -> HostResult<()> {
         let (project, instance, node) = self.place.columns();
         sql(
-            "INSERT OR REPLACE INTO task_advisory_places (project_id, instance_id, node_id, matched, matched_at, is_current)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT OR REPLACE INTO task_advisory_places (project_id, instance_id, node_id, matched, matched_at, is_current, uncovered)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?
         .bind(project)
         .bind(instance)
@@ -567,6 +576,7 @@ impl Evidence<'_> {
         .bind(key)
         .bind(self.now)
         .bind(state == FeedState::Current)
+        .bind(encode(&uncovered)?)
         .statement()
         .await
         .map_err(database_error)?;
@@ -628,6 +638,18 @@ async fn learn(
     if let Some(before) = &before {
         if signal == FeedState::Missing {
             record.known_exploited.clone_from(&before.known_exploited);
+        }
+        // A withdrawal can name no package any more. What the advisory said of this one stays what it said.
+        if record.withdrawn_at.is_some()
+            && record.affected_ranges.is_empty()
+            && record.affected_versions.is_empty()
+        {
+            record.affected_ranges.clone_from(&before.affected_ranges);
+            record
+                .affected_versions
+                .clone_from(&before.affected_versions);
+            record.fixed_versions.clone_from(&before.fixed_versions);
+            record.severity = record.severity.or_else(|| before.severity.clone());
         }
         if *before == record {
             return Ok(());

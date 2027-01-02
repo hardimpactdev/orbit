@@ -36,6 +36,8 @@ pub(in super::super) struct Findings {
     matched_at: Option<String>,
     open: usize,
     closed: usize,
+    /// How many of the observed packages nothing could be compared with. None of them counts as clean. `None` before the first match.
+    uncovered: Option<usize>,
     /// The open ones first, and among them those that are known to be exploited and the latest. At most [`LIMIT`].
     items: Vec<Item>,
 }
@@ -48,7 +50,7 @@ enum State {
     Current,
     /// Any of that is missing. The findings are what was known last, and none is closed.
     Stale,
-    /// It was never matched, or no advisory is known to be about it.
+    /// It was never matched, or is a Tool whose version or release nothing can be compared with.
     Unknown,
 }
 
@@ -99,12 +101,12 @@ pub(in super::super) async fn of_instance(
     instance: i64,
     standing: Standing,
 ) -> HostResult<Findings> {
-    let observed = deployed::evidence(host, instance).await?;
-    let observed = observed.and_then(|recorded| recorded.observed);
+    let recorded = deployed::evidence(host, instance).await?;
     let reach = host.instance_reach(instance).await?.unwrap_or_default();
     let place = Place::Instance(instance);
-    of(host, &place, standing, None, |components| {
-        Exposure::of_instance(components, &reach, observed.as_ref(), standing)
+    of(host, &place, standing, None, |item| {
+        let deployment = item.evidence["observation"]["deployment_id"].as_i64();
+        Exposure::of_instance(&item.components, deployment, &reach, recorded.as_ref())
     })
     .await
 }
@@ -125,17 +127,11 @@ impl AdvisoryFindings for OfTools {
             let Some(package) = host.observed_package(tool_id).await? else {
                 return Ok(Some(json!(Findings::none())));
             };
-            let mut versions = package.installed.iter();
-            let is_covered =
-                versions.any(|one| place::subject(&package.manager, &package.name, one).is_some());
             let place = Place::Node(package.node_id);
-            let mut found = of(host, &place, Standing::Confirmed, Some(tool_id), |_| {
+            let found = of(host, &place, Standing::Confirmed, Some(tool_id), |_| {
                 Exposure::unconfirmed(Reason::UnlinkedPackage)
             })
             .await?;
-            if !is_covered && found.open == 0 {
-                found.state = State::Unknown;
-            }
             Ok(Some(json!(found)))
         })
     }
@@ -148,6 +144,7 @@ impl Findings {
             matched_at: None,
             open: 0,
             closed: 0,
+            uncovered: None,
             items: Vec::new(),
         }
     }
@@ -209,11 +206,11 @@ async fn of(
     place: &Place,
     standing: Standing,
     tool: Option<i64>,
-    exposure: impl Fn(&[Component]) -> Exposure,
+    exposure: impl Fn(&Item) -> Exposure,
 ) -> HostResult<Findings> {
     let (project, instance, node) = place.columns();
     let matched = sql(
-        "SELECT json_extract(matched, '$[0]'), matched_at, is_current FROM task_advisory_places
+        "SELECT json_extract(matched, '$[0]'), matched_at, is_current, uncovered FROM task_advisory_places
          WHERE project_id IS ?1 AND instance_id IS ?2 AND node_id IS ?3",
     )?
     .bind(project)
@@ -227,6 +224,11 @@ async fn of(
     };
     let of: Option<String> = matched.try_get(0).map_err(database_error)?;
     let is_current: bool = matched.try_get(2).map_err(database_error)?;
+    let uncovered: String = matched.try_get(3).map_err(database_error)?;
+    let uncovered: Vec<Option<i64>> = decode(&uncovered)?;
+    let uncovered = uncovered.iter();
+    let uncovered = uncovered.filter(|one| tool.is_none() || **one == tool);
+    let uncovered = uncovered.count();
     let all = place::all(host).await?;
     let is_same = all
         .iter()
@@ -267,12 +269,19 @@ async fn of(
     let items = found.into_iter().map(|one| {
         let is_open = one.item.closed_at.is_none();
         Item {
-            exposure: is_open.then(|| exposure(&one.item.components)),
+            exposure: is_open.then(|| exposure(&one.item)),
             ..one.item
         }
     });
     Ok(Findings {
-        state: if is_same && is_current && standing == Standing::Confirmed {
+        // Of a Tool that nothing can be compared with, that there is no finding says nothing.
+        state: if tool.is_some() && uncovered > 0 {
+            if open == 0 {
+                State::Unknown
+            } else {
+                State::Stale
+            }
+        } else if is_same && is_current && standing == Standing::Confirmed {
             State::Current
         } else {
             State::Stale
@@ -280,6 +289,7 @@ async fn of(
         matched_at: matched.try_get(1).map_err(database_error)?,
         open,
         closed,
+        uncovered: Some(uncovered),
         items: items.collect(),
     })
 }

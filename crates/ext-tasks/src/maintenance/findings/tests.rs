@@ -1,4 +1,7 @@
-use orbit_proto::packages::{Candidate, Installed, Origin, Source};
+use orbit_proto::{
+    dependencies::{Ecosystem, Installed as Record, Manifest, Observed},
+    packages::{Candidate, Installed, Origin, Source},
+};
 
 use super::*;
 
@@ -133,4 +136,72 @@ fn a_host_package_has_advisories_only_where_its_publisher_is_proven() {
         ..core
     };
     assert_eq!(upstream("brew", "fd", &without_source), None);
+}
+
+/// An observation proves that a package is gone only when it tells of what had it.
+#[test]
+fn a_package_is_gone_only_where_its_record_was_read_again_or_is_gone_too() {
+    let [composer, npm, pnpm] = Manifest::ALL;
+    let component = |catalog, installed, manifests: &[Manifest]| Component {
+        catalog: Some(catalog),
+        name: "example".into(),
+        version: "1.0.0".into(),
+        subject: "example".into(),
+        release: None,
+        subject_version: "1.0.0".into(),
+        architecture: None,
+        manager: None,
+        tool_id: None,
+        installed,
+        manifests: manifests.iter().map(|one| one.path().to_owned()).collect(),
+        advisories: BTreeMap::new(),
+        unverified: false,
+    };
+    let scan = |read: &[Manifest], absent: &[Manifest]| Scan {
+        standing: Standing::Confirmed,
+        evidence: Value::Null,
+        parts: Vec::new(),
+        observed: Some(Observed {
+            installed: read
+                .iter()
+                .map(|one| Record {
+                    manifest: one.path().to_owned(),
+                    ecosystem: one.ecosystem(),
+                    missing: Vec::new(),
+                    extra: Vec::new(),
+                })
+                .collect(),
+            absent: absent.iter().map(|one| one.path().to_owned()).collect(),
+            ..Observed::default()
+        }),
+    };
+    let of = Catalog::from(Ecosystem::Npm);
+    for (one, read, absent, covered) in [
+        // What npm had installed is not told by pnpm, or by nobody.
+        (component(of, Some(true), &[npm]), &[npm][..], &[][..], true),
+        (component(of, Some(true), &[npm]), &[pnpm], &[npm], true),
+        (component(of, Some(true), &[npm]), &[], &[npm], true),
+        (
+            component(of, Some(true), &[npm]),
+            &[pnpm, composer],
+            &[],
+            false,
+        ),
+        (component(of, Some(true), &[npm]), &[], &[pnpm], false),
+        (component(of, Some(true), &[npm, pnpm]), &[npm], &[], false),
+        // Only a lockfile had it, and nobody knew whether it was installed.
+        (component(of, None, &[]), &[], &[], false),
+        (component(of, None, &[]), &[composer], &[npm], false),
+        (component(of, None, &[]), &[], &[npm, pnpm], true),
+        (component(of, None, &[]), &[pnpm], &[], true),
+        // It was known not to be, or its package manager records nothing.
+        (component(of, Some(false), &[]), &[], &[], true),
+        (component(Catalog::Cargo, None, &[]), &[], &[], true),
+    ] {
+        assert_eq!(
+            scan(read, absent).covers(&one),
+            covered,
+            "{one:?} {read:?} {absent:?}"
+        );
+    }
 }
