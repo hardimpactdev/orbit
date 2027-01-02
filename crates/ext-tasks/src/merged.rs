@@ -343,8 +343,16 @@ async fn record(
     .await
 }
 
+/// Whether `task`'s published head still holds a carried approval whose hosted CI has not been verified yet.
+async fn ready_hosted_pending(task: i64) -> HostResult<bool> {
+    let Some(pull) = crate::publish::pull_request(task).await? else {
+        return Ok(false);
+    };
+    workflow::carry::hosted_pending(task, &pull.commit).await
+}
+
 /// Whether `row` satisfies the completion prerequisite: a confirmed merge, or (when `auto_merge` is off) a recorded
-/// ready pull request publication.
+/// ready pull request publication whose carried hosted-CI requirement (if any) is verified.
 pub(crate) async fn ready_to_complete(row: &store::Row) -> HostResult<bool> {
     if row.merged_at.is_some() {
         return Ok(true);
@@ -352,11 +360,12 @@ pub(crate) async fn ready_to_complete(row: &store::Row) -> HostResult<bool> {
     if crate::maintenance::settings::auto_merge(row.project_id).await? {
         return Ok(false);
     }
-    crate::publish::ready_publication(row.id).await
+    Ok(crate::publish::ready_publication(row.id).await? && !ready_hosted_pending(row.id).await?)
 }
 
-/// Whether `task` is open, `waiting_for_review`, not in an interactive edit loop, and not waiting on or held by
-/// teardown, so an `auto_merge: off` ready publication can complete it immediately.
+/// Whether `task` is open, `waiting_for_review`, not in an interactive edit loop, not waiting on or held by
+/// teardown, and not waiting on carried hosted-CI verification, so an `auto_merge: off` ready publication can complete
+/// it immediately.
 pub(crate) async fn can_auto_complete_ready(task: i64) -> HostResult<bool> {
     let Some(row) = store::get(task)
         .await?
@@ -367,7 +376,8 @@ pub(crate) async fn can_auto_complete_ready(task: i64) -> HostResult<bool> {
     Ok(tasks::status_of(&row)? == TaskStatus::WaitingForReview
         && !workflow::interactive_editing(task).await?
         && store::teardown(task).await?.is_none()
-        && !crate::teardown::holds(&row).await?)
+        && !crate::teardown::holds(&row).await?
+        && !ready_hosted_pending(task).await?)
 }
 
 /// Whether `task` has already ended or is about to complete immediately on ready publication (`auto_merge: off`), so
@@ -382,7 +392,8 @@ pub(crate) async fn ready_auto_complete(task: i64) -> HostResult<bool> {
     Ok(tasks::status_of(&row)? == TaskStatus::WaitingForReview
         && !workflow::interactive_editing(task).await?
         && !crate::maintenance::settings::auto_merge(row.project_id).await?
-        && crate::publish::ready_publication(task).await?)
+        && crate::publish::ready_publication(task).await?
+        && !ready_hosted_pending(task).await?)
 }
 
 /// Projects that have a completed `auto_merge: off` task awaiting human merge while a same-Project `todo` dependant
@@ -449,7 +460,10 @@ pub(crate) async fn confirm(host: &Arc<dyn Host>, row: &store::Row) -> HostResul
             not_ready()
         }
     };
-    if !auto_merge_on && crate::publish::ready_publication(row.id).await? {
+    if !auto_merge_on
+        && crate::publish::ready_publication(row.id).await?
+        && !ready_hosted_pending(row.id).await?
+    {
         return Ok(());
     }
     let Some(number) = crate::publish::pull_request(row.id)
@@ -479,7 +493,7 @@ pub(crate) async fn confirm(host: &Arc<dyn Host>, row: &store::Row) -> HostResul
             }
             Ok(())
         }
-        PullRequestState::Open if !auto_merge_on => {
+        PullRequestState::Open if !auto_merge_on && !ready_hosted_pending(row.id).await? => {
             crate::publish::record_ready_if_missing(row.id, Utc::now()).await?;
             Ok(())
         }
@@ -785,6 +799,9 @@ async fn reconcile_ready_task(task: i64) -> HostResult<()> {
     };
     match live {
         PullRequestState::Open => {
+            if ready_hosted_pending(task).await? {
+                return Ok(());
+            }
             crate::publish::record_ready_if_missing(task, Utc::now()).await?;
             orbit_extension::task_merge::TaskReviews::set_admission_refusal(
                 &crate::merge::Reviews,

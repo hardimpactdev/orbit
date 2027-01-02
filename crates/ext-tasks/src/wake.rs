@@ -775,6 +775,27 @@ pub(crate) async fn cancel_gate_wake(host: &Arc<dyn Host>, task: i64) -> HostRes
     .await
 }
 
+/// Retires a queued wake request that is no longer needed because the task now only waits on its pull request
+/// (for example after a clean base-branch push cleared an idle red-CI repair round). Caller holds the task lock.
+/// Leaves a running wake or pending teardown to its owner.
+pub(crate) async fn retire_if_idle(host: &Arc<dyn Host>, task: i64) -> HostResult<bool> {
+    let _start = host.lock(SLUG, &start_key(task)).await?;
+    if running(&**host, task).await?.is_some()
+        || store::teardown(task).await?.is_some()
+        || !store::wake_requested(task).await?
+        || !workflow::waits_on_pull_request(task).await?
+    {
+        return Ok(false);
+    }
+    tasks::transaction(async {
+        retire(host, task).await?;
+        crate::retries::done(task, crate::retries::RetryKind::Wake).await?;
+        workflow::changed(task).await?;
+        Ok(true)
+    })
+    .await
+}
+
 /// Serialize with wake admission so a queued request cannot claim a slot between the check and removal.
 /// The task lock already excludes explicit wakes. Leave a running wake or pending cancel to its owner.
 pub(crate) async fn finish_parked(host: &Arc<dyn Host>, task: i64) -> HostResult<bool> {
@@ -1060,18 +1081,28 @@ async fn wake_and_resume(
         && let Some(instance) = instance
         && binding.is_some_and(|b| b.host.is_some())
     {
-        // Apple refused the start. Keep automatic work (including a safety wake)
-        // pending until a real capacity event. Do not signal this release as new capacity.
-        refuse(task).await;
+        let unneeded = unneeded_waiting_wake(task).await?;
+        if !unneeded {
+            // Apple refused the start. Keep automatic work (including a safety wake)
+            // pending until a real capacity event. Do not signal this release as new capacity.
+            refuse(task).await;
+        }
         tasks::transaction(async {
             store::release_refused_slot(task, instance).await?;
-            if request.is_some_and(|r| r.retry) && store::teardown(task).await?.is_none() {
+            if unneeded
+                || (request.is_some_and(|r| r.retry) && store::teardown(task).await?.is_none())
+            {
                 retire(host, task).await?;
             }
+            if unneeded {
+                crate::retries::done(task, crate::retries::RetryKind::Wake).await?;
+            }
             clear_operation(host, task).await?;
-            // defer_wake only records a wait if an automatic step still needs the wake.
-            store::defer_wake(task, error.code, &error.message, Utc::now()).await?;
-            workflow::gate::note_wake_waiting(task).await?;
+            if !unneeded {
+                // defer_wake only records a wait if an automatic step still needs the wake.
+                store::defer_wake(task, error.code, &error.message, Utc::now()).await?;
+                workflow::gate::note_wake_waiting(task).await?;
+            }
             workflow::changed(task).await
         })
         .await?;
@@ -1152,8 +1183,11 @@ async fn wake_and_resume(
     }
     // The node of a wake that failed, whose agent's return pulls its automatic retry forward.
     let offline_recovery = woken.is_err() && workflow::offline_recovery(&row).await?;
+    // A wake that started for a red-CI repair round no longer holds anything if a rerun or clean base push already
+    // returned the task to waiting on its published pull request.
+    let unneeded_wake = woken.is_err() && !offline_recovery && unneeded_waiting_wake(task).await?;
     let node = match (&woken, instance) {
-        (Err(_), Some(instance)) if !offline_recovery => {
+        (Err(_), Some(instance)) if !offline_recovery && !unneeded_wake => {
             host.instance(instance).await?.map(|facts| facts.node)
         }
         _ => None,
@@ -1181,6 +1215,9 @@ async fn wake_and_resume(
             }
             Err(_) if offline_recovery => {
                 workflow::gate::note_wake_waiting(task).await?;
+            }
+            Err(_) if unneeded_wake => {
+                crate::retries::done(task, crate::retries::RetryKind::Wake).await?;
             }
             Err(error) => {
                 workflow::gate::note_wake_waiting(task).await?;
@@ -1269,6 +1306,20 @@ async fn give_back(host: &Arc<dyn Host>, hold: Hold) {
     }
 }
 
+/// Whether `task`'s wake is no longer needed because it returned to waiting on its published pull request
+/// (for example after a green CI rerun or clean base-branch push cleared an idle red-CI repair round).
+async fn unneeded_waiting_wake(task: i64) -> HostResult<bool> {
+    if store::teardown(task).await?.is_some() {
+        return Ok(false);
+    }
+    let row = tasks::find(task).await?;
+    Ok(row.merged_at.is_none()
+        && tasks::status_of(&row)? == TaskStatus::WaitingForReview
+        && !workflow::publication_retry(&row).await?
+        && !workflow::offline_recovery(&row).await?
+        && workflow::waits_on_pull_request(task).await?)
+}
+
 /// Ends a wake whose task instance fell asleep after the wake was admitted without slots, so core refused it with `error`
 /// and sent nothing. The request goes back to the queue at its old place: from this transaction on it waits for slots as
 /// any deferred wake, and the queue admits it in its turn. Only a request that `task:wake` made itself ends with it.
@@ -1281,18 +1332,25 @@ async fn send_back(
 ) -> HostResult<OperationOutput> {
     let lock = host.lock(SLUG, &task.to_string()).await?;
     tasks::transaction(async {
-        if request.is_some_and(|r| r.retry) && store::teardown(task).await?.is_none() {
+        let unneeded = unneeded_waiting_wake(task).await?;
+        if unneeded || (request.is_some_and(|r| r.retry) && store::teardown(task).await?.is_none())
+        {
             retire(host, task).await?;
         }
+        if unneeded {
+            crate::retries::done(task, crate::retries::RetryKind::Wake).await?;
+        }
         clear_operation(host, task).await?;
-        store::defer_wake(
-            task,
-            orbit_extension::INSTANCE_TASK_CAPACITY_REACHED,
-            "The task instance fell asleep before its wake: the wake waits for its Linux task node's task slots.",
-            Utc::now(),
-        )
-        .await?;
-        workflow::gate::note_wake_waiting(task).await?;
+        if !unneeded {
+            store::defer_wake(
+                task,
+                orbit_extension::INSTANCE_TASK_CAPACITY_REACHED,
+                "The task instance fell asleep before its wake: the wake waits for its Linux task node's task slots.",
+                Utc::now(),
+            )
+            .await?;
+            workflow::gate::note_wake_waiting(task).await?;
+        }
         workflow::changed(task).await
     })
     .await?;

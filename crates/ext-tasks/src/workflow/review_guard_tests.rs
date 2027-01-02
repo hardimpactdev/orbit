@@ -3437,12 +3437,12 @@ async fn clean_update_carries_once(_app: Application) {
 
     // Someone updates the branch on GitHub: the approval and the publication move once, and only under an equal plan.
     let pushed = sha(6);
-    let plan = carry::pushed(&*host, task, 7, &pushed)
+    let plan = carry::pushed(&*host, task, 7, &pushed, PullDraftState::Draft)
         .await
         .unwrap()
         .unwrap();
     assert!(
-        carry::pushed(&*host, task, 8, &pushed)
+        carry::pushed(&*host, task, 8, &pushed, PullDraftState::Draft)
             .await
             .unwrap()
             .is_none(),
@@ -3454,20 +3454,22 @@ async fn clean_update_carries_once(_app: Application) {
         .await
         .unwrap();
     assert!(
-        carry::settle_pushed(&*host, task, &plan, &verdict)
+        carry::settle_pushed(&host, task, &plan, &verdict, PullDraftState::Draft)
             .await
             .unwrap()
             .is_none()
     );
     assert_eq!(count(CARRIES, task).await, 2);
     feedback::complete(task, "review:9").await.unwrap();
-    let moved = carry::settle_pushed(&*host, task, &plan, &verdict)
+    let settled = carry::settle_pushed(&host, task, &plan, &verdict, PullDraftState::Draft)
         .await
         .unwrap()
         .unwrap();
+    assert!(!settled.cleared_red_ci && !settled.waits_on_pull_request);
+    let moved = settled.pull_request;
     assert_eq!((moved.number, &moved.commit), (7, &pushed));
     assert!(
-        carry::settle_pushed(&*host, task, &plan, &verdict)
+        carry::settle_pushed(&host, task, &plan, &verdict, PullDraftState::Draft)
             .await
             .unwrap()
             .is_none(),
@@ -3501,13 +3503,16 @@ async fn clean_update_carries_once(_app: Application) {
     // GitHub shows a head the approval has left. It was proven once, but going back there is no update.
     for old in [&approved, &update, &next] {
         assert!(
-            carry::pushed(&*host, task, 7, old).await.unwrap().is_none(),
+            carry::pushed(&*host, task, 7, old, PullDraftState::Draft)
+                .await
+                .unwrap()
+                .is_none(),
             "a rewind"
         );
         assert!(!admits(task, old).await);
     }
     // The next push must move past the base of the head published now.
-    let plan = carry::pushed(&*host, task, 7, &sha(10))
+    let plan = carry::pushed(&*host, task, 7, &sha(10), PullDraftState::Draft)
         .await
         .unwrap()
         .unwrap();
@@ -3573,7 +3578,7 @@ async fn only_outdated_refusals_are_compared_again(_app: Application) {
     let host = fake.host();
     let next = sha(4);
     green(task, &sha(2)).await;
-    let plan = carry::pushed(&*host, task, 7, &next)
+    let plan = carry::pushed(&*host, task, 7, &next, PullDraftState::Draft)
         .await
         .unwrap()
         .unwrap();
@@ -3583,21 +3588,21 @@ async fn only_outdated_refusals_are_compared_again(_app: Application) {
     let old = "UPDATE task_approval_carries SET proof_version = 1 WHERE task_id = ?1 AND candidate_head = ?2";
     for _ in 0..2 {
         assert!(
-            carry::settle_pushed(&*host, task, &plan, &refused)
+            carry::settle_pushed(&host, task, &plan, &refused, PullDraftState::Draft)
                 .await
                 .unwrap()
                 .is_none()
         );
         assert_eq!(count(version, task).await, 2);
         assert!(
-            carry::pushed(&*host, task, 7, &next)
+            carry::pushed(&*host, task, 7, &next, PullDraftState::Draft)
                 .await
                 .unwrap()
                 .is_none()
         );
         change(old, task, next.as_str().into()).await;
         assert_eq!(
-            carry::pushed(&*host, task, 7, &next)
+            carry::pushed(&*host, task, 7, &next, PullDraftState::Draft)
                 .await
                 .unwrap()
                 .as_ref(),
@@ -3606,7 +3611,7 @@ async fn only_outdated_refusals_are_compared_again(_app: Application) {
     }
     let proof = merged_onto(&sha(9), &sha(5));
     assert!(
-        carry::settle_pushed(&*host, task, &plan, &proof)
+        carry::settle_pushed(&host, task, &plan, &proof, PullDraftState::Draft)
             .await
             .unwrap()
             .is_some()
@@ -3616,18 +3621,24 @@ async fn only_outdated_refusals_are_compared_again(_app: Application) {
     change(old, task, next.as_str().into()).await;
     assert!(admits(task, &next).await);
     let later = sha(6);
-    let step = carry::pushed(&*host, task, 7, &later)
+    let step = carry::pushed(&*host, task, 7, &later, PullDraftState::Draft)
         .await
         .unwrap()
         .unwrap();
     assert!(
-        carry::settle_pushed(&*host, task, &step, &merged_onto(&sha(9), &sha(7)))
-            .await
-            .unwrap()
-            .is_some()
+        carry::settle_pushed(
+            &host,
+            task,
+            &step,
+            &merged_onto(&sha(9), &sha(7)),
+            PullDraftState::Draft
+        )
+        .await
+        .unwrap()
+        .is_some()
     );
     assert!(
-        carry::pushed(&*host, task, 7, &next)
+        carry::pushed(&*host, task, 7, &next, PullDraftState::Draft)
             .await
             .unwrap()
             .is_none()
@@ -3720,6 +3731,727 @@ async fn clean_update_keeps_the_hosted_ci_requirement(_app: Application) {
         .await
         .unwrap();
     assert_eq!(binding(update).await, expected(false));
+}
+
+/// Sets up an approved managed draft PR (`sha(1)`) on PR #7 with `assessed_base = sha(9)`, ready for red CI tests.
+async fn approved_draft_for_push(
+    manual: bool,
+    hosted_ci: bool,
+) -> (i64, Arc<super::wake_tests::Fake>) {
+    let task = super::wake_tests::task_with_instance().await.id;
+    if manual {
+        change(
+            "UPDATE tasks SET mode = ?2 WHERE id = ?1",
+            task,
+            "interactive".into(),
+        )
+        .await;
+    }
+    if hosted_ci {
+        change(
+            "UPDATE tasks SET objectives = json_set(objectives, '$[0].requires_hosted_ci', json(?2)) WHERE id = ?1",
+            task,
+            "true".into(),
+        )
+        .await;
+    }
+    change(
+        "INSERT INTO instances (id, project_id, branch, starting_commit) SELECT 41, project_id, 'task', ?2 FROM tasks WHERE id = ?1",
+        task,
+        sha(9).as_str().to_owned(),
+    )
+    .await;
+    let fake = super::wake_tests::fake("awake").await;
+    let first = queue(
+        &tasks::find(task).await.unwrap(),
+        Role::Implementer,
+        None,
+        "Go",
+    )
+    .await
+    .unwrap();
+    store::save(task, &first).await.unwrap();
+    let approved = sha(1);
+    deliver(task, "deliver-1", &approved).await;
+    assert!(run_check(task).await.is_none());
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    workflow.review.delivery = None;
+    workflow.review.draft = Some(Draft {
+        head: approved.clone(),
+        needs_evidence: false,
+        ci: None,
+        reviewed: false,
+        rejection: None,
+        ready: false,
+        update_body: false,
+    });
+    store::save(task, &workflow).await.unwrap();
+    publish::moved(
+        task,
+        &orbit_extension::TaskPullRequest {
+            number: 7,
+            url: "https://github.com/acme/shop/pull/7".into(),
+            commit: approved.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    review(task, "review-1", &approval_of(&approved)).await;
+    (task, fake)
+}
+
+/// A manual approved draft PR paused at `post_publish_attention` for red CI carries its approval across a clean
+/// base-branch push (such as GitHub's "Update branch"), clears the gate and any idle queued wake, keeps hosted-CI
+/// verification pending, and evaluates fresh CI on the new head without waking a parked task instance.
+#[laravel::test(app = super::wake_tests::app)]
+async fn clean_push_clears_manual_post_publish_attention_and_rechecks_ci(_app: Application) {
+    let (task, fake) = approved_draft_for_push(true, true).await;
+    assert!(tasks::find(task).await.unwrap().mode.is_manual());
+    let host = fake.host();
+    let approved = sha(1);
+    *fake.power.lock().unwrap() = "asleep";
+
+    // Red CI pauses the manual draft at `post_publish_attention`, with a queued (not yet running) wake.
+    observe_ci(task, &approved, CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        tasks::transaction(join(task, &approved, Some("flake in hub-1")))
+            .await
+            .unwrap()
+    );
+    tasks_store::request_wake(task, Utc::now()).await.unwrap();
+    assert_eq!(
+        tasks::show(task).await.unwrap()["manual_gate"],
+        "post_publish_attention"
+    );
+    assert_eq!(tasks::find(task).await.unwrap().status, "running");
+
+    // An unproven push (code edits) records a refusal and leaves `post_publish_attention` intact.
+    let edited = sha(11);
+    let refused_plan = carry::pushed(&*host, task, 7, &edited, PullDraftState::Draft)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        carry::settle_pushed(
+            &host,
+            task,
+            &refused_plan,
+            &BaseUpdateVerdict::Unproven("changed patch"),
+            PullDraftState::Draft,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(
+        tasks::show(task).await.unwrap()["manual_gate"],
+        "post_publish_attention"
+    );
+    assert_eq!(
+        publish::pull_request(task).await.unwrap().unwrap().commit,
+        approved
+    );
+    assert!(
+        carry::pushed(&*host, task, 7, &edited, PullDraftState::Draft)
+            .await
+            .unwrap()
+            .is_none(),
+        "cached refusal stops re-proving the same unproven head"
+    );
+
+    // A clean base-branch push carries the approval, clears the gate, retires the idle wake, and waits on fresh CI.
+    let pushed = sha(2);
+    let plan = carry::pushed(&*host, task, 7, &pushed, PullDraftState::Draft)
+        .await
+        .unwrap()
+        .unwrap();
+    let settled = carry::settle_pushed(
+        &host,
+        task,
+        &plan,
+        &merged_onto(&sha(9), &sha(3)),
+        PullDraftState::Draft,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(settled.cleared_red_ci && settled.waits_on_pull_request);
+    assert_eq!(settled.pull_request.commit, pushed);
+    assert_eq!(tasks::show(task).await.unwrap()["manual_gate"], Value::Null);
+    assert_eq!(
+        tasks::find(task).await.unwrap().status,
+        "waiting_for_review"
+    );
+    assert!(!tasks_store::wake_requested(task).await.unwrap());
+    assert_eq!(*fake.power.lock().unwrap(), "asleep");
+    assert!(!fake.calls().contains(&"task_turn"));
+    let saved = store::workflow(task).await.unwrap().unwrap();
+    assert!(matches!(&saved.step, Step::Approved(commit) if *commit == pushed));
+    assert!(saved.review.draft.as_ref().is_some_and(|draft| {
+        draft.head == pushed && draft.reviewed && !draft.ready && draft.ci.is_none()
+    }));
+    assert_eq!(
+        carry::binding(task, &pushed).await.unwrap(),
+        Some(carry::Binding {
+            target_branch: "main".into(),
+            hosted_pending: true,
+        })
+    );
+    assert!(admits(task, &pushed).await && !admits(task, &approved).await);
+
+    // A subsequent clean push while fresh CI is still pending also carries cleanly.
+    let pushed_again = sha(4);
+    let second_plan = carry::pushed(&*host, task, 7, &pushed_again, PullDraftState::Draft)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = carry::settle_pushed(
+        &host,
+        task,
+        &second_plan,
+        &merged_onto(&sha(9), &sha(5)),
+        PullDraftState::Draft,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!second.cleared_red_ci);
+    assert_eq!(second.pull_request.commit, pushed_again);
+
+    // Fresh CI turning red on the carried draft re-opens `post_publish_attention`, and syncing the checkout fast-forwards
+    // from the last delivery (`sha(1)`) to `pushed_again`.
+    observe_ci(task, &pushed_again, CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        tasks::transaction(join(task, &pushed_again, Some("still failing")))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tasks::show(task).await.unwrap()["manual_gate"],
+        "post_publish_attention"
+    );
+    *fake.power.lock().unwrap() = "awake";
+    carry::sync_checkout(&*host, task).await.unwrap();
+    assert_eq!(
+        carry::checkout_head(task, pushed_again.clone())
+            .await
+            .unwrap(),
+        pushed_again
+    );
+    assert_eq!(
+        carry::delivered_head(task, pushed_again).await.unwrap(),
+        approved
+    );
+
+    // Another clean push clears the new `post_publish_attention` even when `auto_merge` is `off` (draft PRs never
+    // auto-complete), and verified green CI can promote to Ready.
+    super::wake_tests::set_auto_merge(1, "off").await;
+    let clean = sha(6);
+    let third_plan = carry::pushed(&*host, task, 7, &clean, PullDraftState::Draft)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        carry::settle_pushed(
+            &host,
+            task,
+            &third_plan,
+            &merged_onto(&sha(9), &sha(7)),
+            PullDraftState::Draft,
+        )
+        .await
+        .unwrap()
+        .is_some_and(|settled| settled.cleared_red_ci && settled.waits_on_pull_request)
+    );
+    carry::hosted_verified(task, &clean, CiOutcome::Green)
+        .await
+        .unwrap();
+    observe_ci(task, &clean, CiOutcome::Green, Some("verified actions"))
+        .await
+        .unwrap();
+    ready(task, &clean).await.unwrap();
+    assert!(
+        draft(task)
+            .await
+            .unwrap()
+            .is_some_and(|draft| draft.head == clean && draft.ready)
+    );
+    publish::record_ready_if_missing(task, Utc::now())
+        .await
+        .unwrap();
+    let ready_row = tasks::find(task).await.unwrap();
+    assert!(crate::merged::ready_to_complete(&ready_row).await.unwrap());
+    assert!(crate::merged::can_auto_complete_ready(task).await.unwrap());
+    assert!(crate::merged::ready_auto_complete(task).await.unwrap());
+
+    // Carrying a clean update onto that `auto_merge: off` Ready PR puts `hosted_pending` back on the new head,
+    // holding ready auto-completion and `task:complete` until hosted CI verifies the pushed head green.
+    let updated_ready = sha(8);
+    let fourth_plan = carry::pushed(&*host, task, 7, &updated_ready, PullDraftState::Ready)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        carry::settle_pushed(
+            &host,
+            task,
+            &fourth_plan,
+            &merged_onto(&sha(9), &sha(10)),
+            PullDraftState::Ready,
+        )
+        .await
+        .unwrap()
+        .is_some_and(|settled| !settled.cleared_red_ci)
+    );
+    assert!(carry::hosted_pending(task, &updated_ready).await.unwrap());
+    let pending_row = tasks::find(task).await.unwrap();
+    assert!(
+        !crate::merged::ready_to_complete(&pending_row)
+            .await
+            .unwrap()
+    );
+    assert!(!crate::merged::can_auto_complete_ready(task).await.unwrap());
+    assert!(!crate::merged::ready_auto_complete(task).await.unwrap());
+    carry::hosted_verified(task, &updated_ready, CiOutcome::Green)
+        .await
+        .unwrap();
+    assert!(
+        crate::merged::ready_to_complete(&pending_row)
+            .await
+            .unwrap()
+    );
+    assert!(crate::merged::can_auto_complete_ready(task).await.unwrap());
+    assert!(crate::merged::ready_auto_complete(task).await.unwrap());
+}
+
+/// On a Ready PR in red-CI repair, a clean push preserves the human-redraft guard, takes up any waiting non-CI
+/// feedback on the new head, and never carries past non-CI feedback, operator guidance, conflict rounds, non-post-publish
+/// gates, dispatched turns, disallowed holds, or pending teardown.
+#[laravel::test(app = super::wake_tests::app)]
+async fn red_ci_push_carry_respects_redraft_waiting_feedback_and_obstacles(_app: Application) {
+    let (task, fake) = approved_draft_for_push(true, false).await;
+    let host = fake.host();
+    let approved = sha(1);
+    green(task, &approved).await;
+    ready(task, &approved).await.unwrap();
+
+    // Red CI on the Ready PR opens `post_publish_attention` with `restore = Some(approved)`.
+    assert_eq!(
+        record_feedback(
+            task,
+            GitHubFeedback {
+                repository: "acme/shop".into(),
+                source: FeedbackSource::Checks(approved.clone()),
+                reviewer: 7,
+                url: "https://github.com/acme/shop/pull/7".into(),
+                body: "lint (failure)".into(),
+                location: None,
+                commit: Some(approved.clone()),
+                eviction: None,
+            },
+        )
+        .await
+        .unwrap(),
+        FeedbackAdmission::Recorded
+    );
+    let candidate = sha(2);
+
+    // Human-redraft guard: a Ready PR converted back to Draft by a human is refused.
+    assert!(
+        carry::pushed(&*host, task, 7, &candidate, PullDraftState::Draft)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let ready_plan = carry::pushed(&*host, task, 7, &candidate, PullDraftState::Ready)
+        .await
+        .unwrap()
+        .unwrap();
+    // If GitHub flips to Draft before settle runs, the settle aborts cleanly.
+    assert!(
+        carry::settle_pushed(
+            &host,
+            task,
+            &ready_plan,
+            &merged_onto(&sha(9), &sha(3)),
+            PullDraftState::Draft,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // Obstacles that must each block red-CI push carry.
+    let baseline = store::workflow(task).await.unwrap().unwrap();
+    // 1. Operator guidance
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    workflow.review.guide("Keep the old name.");
+    store::save(task, &workflow).await.unwrap();
+    assert!(
+        carry::pushed(&*host, task, 7, &candidate, PullDraftState::Ready)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store::save(task, &baseline).await.unwrap();
+    // 2. Active merge_round
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    workflow.merge_round = Some(MergeRound {
+        head: approved.clone(),
+        base: sha(3),
+        base_branch: "main".into(),
+    });
+    store::save(task, &workflow).await.unwrap();
+    assert!(
+        carry::pushed(&*host, task, 7, &candidate, PullDraftState::Ready)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store::save(task, &baseline).await.unwrap();
+    // 3. Non-post-publish gate (`implement_finished`)
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    workflow.gate.as_mut().unwrap().kind = crate::model::GateKind::ImplementFinished;
+    store::save(task, &workflow).await.unwrap();
+    assert!(
+        carry::pushed(&*host, task, 7, &candidate, PullDraftState::Ready)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store::save(task, &baseline).await.unwrap();
+    // 4. Dispatched implementer turn (`Turn::Accepted { terminal: true }`)
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    if let Step::Agent(active) = &mut workflow.step {
+        active.turn = Turn::Accepted {
+            run_id: "run-1".into(),
+            requests: Vec::new(),
+            terminal: true,
+            ended: true,
+            later: Vec::new(),
+            accepted_at: Some(Utc::now()),
+            last_progress_at: Some(Utc::now()),
+            baseline_progress: None,
+            progress: None,
+            checkpoint: None,
+            ended_at: Some(Utc::now()),
+            unreachable: false,
+        };
+    }
+    store::save(task, &workflow).await.unwrap();
+    assert!(
+        carry::pushed(&*host, task, 7, &candidate, PullDraftState::Ready)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store::save(task, &baseline).await.unwrap();
+    // 5. Already-recorded relay dispatch for the pending request_id
+    let (agent_id, request_id) = match &baseline.step {
+        Step::Agent(ActiveAgent {
+            id,
+            turn: Turn::Pending { request_id, .. },
+            ..
+        }) => (*id, *request_id),
+        _ => panic!("expected pending agent"),
+    };
+    tasks_store::sql(
+        "INSERT INTO task_agent_turns (agent_id, request_id, provider, model, effort, state, created_at)
+         VALUES (?1, ?2, 'codex', 'gpt-5', 'medium', 'pending', ?3)",
+    )
+    .unwrap()
+    .bind(agent_id)
+    .bind(request_id.to_string())
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    assert!(
+        carry::pushed(&*host, task, 7, &candidate, PullDraftState::Ready)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tasks_store::sql("DELETE FROM task_agent_turns WHERE agent_id = ?1")
+        .unwrap()
+        .bind(agent_id)
+        .statement()
+        .await
+        .unwrap();
+    // 6. Disallowed attention hold (`TurnFailed`, `MergeRefused`)
+    for reason in [AttentionReason::TurnFailed, AttentionReason::MergeRefused] {
+        tasks_store::flag(task, reason, Some("blocked"), Utc::now())
+            .await
+            .unwrap();
+        assert!(
+            carry::pushed(&*host, task, 7, &candidate, PullDraftState::Ready)
+                .await
+                .unwrap()
+                .is_none(),
+            "{reason:?}"
+        );
+    }
+    tasks_store::clear(task, Utc::now()).await.unwrap();
+    // 7. Pending teardown
+    tasks_store::request_safety_wake(task, "cancel", Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        carry::pushed(&*host, task, 7, &candidate, PullDraftState::Ready)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tasks_store::sql("UPDATE task_instances SET teardown_end = NULL, wake_requested_at = NULL WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
+    // 8. Non-CI feedback/correction round still active alongside `red_ci_approved`
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    workflow.feedback_source = Some("review:99".into());
+    workflow.feedback_base = Some(sha(10));
+    store::save(task, &workflow).await.unwrap();
+    assert!(
+        carry::pushed(&*host, task, 7, &candidate, PullDraftState::Ready)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store::save(task, &baseline).await.unwrap();
+    // 9. `auto_merge: off` on a Ready PR in red-CI repair (returning to `waiting_for_review` would risk auto-completion)
+    super::wake_tests::set_auto_merge(1, "off").await;
+    assert!(
+        carry::pushed(&*host, task, 7, &candidate, PullDraftState::Ready)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    super::wake_tests::set_auto_merge(1, "on").await;
+
+    // Waiting non-CI feedback is taken up on the pushed head when the red-CI gate clears.
+    feedback::append(task, "review:5", "Rename helper.")
+        .await
+        .unwrap();
+    let settled = carry::settle_pushed(
+        &host,
+        task,
+        &ready_plan,
+        &merged_onto(&sha(9), &sha(3)),
+        PullDraftState::Ready,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(settled.cleared_red_ci && !settled.waits_on_pull_request);
+    assert_eq!(settled.pull_request.commit, candidate);
+    let shown = tasks::show(task).await.unwrap();
+    assert_eq!(shown["manual_gate"], "post_publish_attention");
+    assert!(
+        shown["manual_gate_context"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Rename helper.")
+    );
+    let after = store::workflow(task).await.unwrap().unwrap();
+    assert!(!after.preserve_pr_body);
+    assert_eq!(after.feedback_source.as_deref(), Some("review:5"));
+    assert_eq!(after.feedback_base.as_ref(), Some(&candidate));
+    // Non-CI `post_publish_attention` is never carried over by a push.
+    assert!(
+        carry::pushed(&*host, task, 7, &sha(4), PullDraftState::Ready)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// An autopilot draft held at `review_limit` after consecutive red CI rounds can carry across a clean base-branch push
+/// to evaluate fresh CI without resetting `red_rounds` before CI actually turns green.
+#[laravel::test(app = super::wake_tests::app)]
+async fn clean_push_clears_autopilot_review_limit_hold_without_resetting_red_rounds(
+    _app: Application,
+) {
+    let (task, fake) = approved_draft_for_push(false, false).await;
+    let host = fake.host();
+    let approved = sha(1);
+
+    // Spend `POST_PUBLISH_LIMIT` consecutive red CI rounds so the next red CI holds at `review_limit`.
+    for i in 10..12u8 {
+        let key = FeedbackSource::Checks(sha(i)).key();
+        feedback::append(task, &key, "red").await.unwrap();
+        feedback::complete(task, &key).await.unwrap();
+        feedback::charge(task, &key, feedback::CiCharge::Draft)
+            .await
+            .unwrap();
+    }
+    assert_eq!(feedback::red_rounds(task).await.unwrap(), 2);
+
+    observe_ci(task, &approved, CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        !tasks::transaction(join(task, &approved, Some("red on main")))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tasks::find(task).await.unwrap().hold().map(|a| a.reason),
+        Some(AttentionReason::ReviewLimit)
+    );
+    assert!(store::workflow(task).await.unwrap().unwrap().review.held);
+
+    // A clean merge of `main` clears the `review_limit` hold to evaluate fresh CI, keeping `red_rounds == 2`.
+    let pushed = sha(2);
+    let plan = carry::pushed(&*host, task, 7, &pushed, PullDraftState::Draft)
+        .await
+        .unwrap()
+        .unwrap();
+    let settled = carry::settle_pushed(
+        &host,
+        task,
+        &plan,
+        &merged_onto(&sha(9), &sha(3)),
+        PullDraftState::Draft,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(settled.cleared_red_ci && settled.waits_on_pull_request);
+    assert!(tasks::find(task).await.unwrap().hold().is_none());
+    assert_eq!(
+        tasks::find(task).await.unwrap().status,
+        "waiting_for_review"
+    );
+    assert_eq!(feedback::red_rounds(task).await.unwrap(), 2);
+
+    // If fresh CI is still red on the pushed head, it holds at `review_limit` again without granting an extra round.
+    observe_ci(task, &pushed, CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        !tasks::transaction(join(task, &pushed, Some("still red")))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tasks::find(task).await.unwrap().hold().map(|a| a.reason),
+        Some(AttentionReason::ReviewLimit)
+    );
+    assert!(store::workflow(task).await.unwrap().unwrap().review.held);
+}
+
+/// Clearing an idle red-CI repair clears `wake_failed` (and its retry/request) while preserving owner-only attention
+/// such as `owner_thread_missing`.
+#[laravel::test(app = super::wake_tests::app)]
+async fn red_ci_push_clears_wake_failed_and_preserves_owner_unreachable(_app: Application) {
+    let (task, fake) = approved_draft_for_push(true, false).await;
+    let host = fake.host();
+    let approved = sha(1);
+
+    observe_ci(task, &approved, CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        tasks::transaction(join(task, &approved, Some("flake")))
+            .await
+            .unwrap()
+    );
+    // Real `wake_failed` state: `wake_requested_at` is already cleared, while `WakeFailed` and its `RetryKind::Wake`
+    // backoff row remain recorded on the task.
+    tasks_store::flag(
+        task,
+        AttentionReason::WakeFailed,
+        Some("wake failed"),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    crate::retries::record(task, crate::retries::RetryKind::Wake, "offline", None)
+        .await
+        .unwrap();
+    assert!(!tasks_store::wake_requested(task).await.unwrap());
+    assert!(
+        crate::retries::get(task, crate::retries::RetryKind::Wake)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let pushed = sha(2);
+    let plan = carry::pushed(&*host, task, 7, &pushed, PullDraftState::Draft)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        carry::settle_pushed(
+            &host,
+            task,
+            &plan,
+            &merged_onto(&sha(9), &sha(3)),
+            PullDraftState::Draft,
+        )
+        .await
+        .unwrap()
+        .is_some_and(|settled| settled.cleared_red_ci && settled.waits_on_pull_request)
+    );
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
+    assert!(!tasks_store::wake_requested(task).await.unwrap());
+    assert!(
+        crate::retries::get(task, crate::retries::RetryKind::Wake)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Owner-only attention is not a task hold and stays recorded across a red-CI push carry.
+    observe_ci(task, &pushed, CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        tasks::transaction(join(task, &pushed, Some("flake 2")))
+            .await
+            .unwrap()
+    );
+    tasks_store::flag(
+        task,
+        AttentionReason::OwnerThreadMissing,
+        Some("owner thread missing"),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let pushed_again = sha(4);
+    let plan = carry::pushed(&*host, task, 7, &pushed_again, PullDraftState::Draft)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        carry::settle_pushed(
+            &host,
+            task,
+            &plan,
+            &merged_onto(&sha(9), &sha(5)),
+            PullDraftState::Draft,
+        )
+        .await
+        .unwrap()
+        .is_some_and(|settled| settled.cleared_red_ci && settled.waits_on_pull_request)
+    );
+    assert_eq!(
+        tasks::find(task)
+            .await
+            .unwrap()
+            .attention
+            .as_ref()
+            .map(|a| a.reason),
+        Some(AttentionReason::OwnerThreadMissing)
+    );
 }
 
 /// A task whose objectives `api` and `docs` each have a command.
