@@ -28,6 +28,7 @@ pub(crate) mod former_names {
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Mutex, time::Duration};
 
 use chrono::Utc;
+use futures::future::BoxFuture;
 use orbit_proto::firewall::confirm;
 use orbit_proto::{Order, action, instance_exec::Exec, rpc};
 use serde_json::Value;
@@ -1784,47 +1785,57 @@ enum Begun<'a> {
 
 /// Saves the transport of the order `id` for the node `to`, its identity and its name, and makes it ready if that is the bus. One
 /// transaction does both: an order that cannot be signed leaves the records as they were.
-async fn begin_order<'a>(
+///
+/// It boxes its future itself. That is a large one, and would otherwise be on the stack of every multi-step job, if only on its way
+/// into a box of the caller's.
+fn begin_order<'s, 'a: 's>(
     state: &'a AppState,
-    (to, node): (NodeId, &str),
-    id: &str,
+    (to, node): (NodeId, &'s str),
+    id: &'s str,
     reached: Option<Transport>,
-    kind: &str,
-    params: &Value,
+    kind: &'s str,
+    params: &'s Value,
     timeout: Duration,
-) -> Result<Begun<'a>, JobError> {
-    let secrets = bus_orders::holds_secrets(kind, params);
-    let waiting = bus_orders::Waiting::begin(&state.bus_link, id, node);
-    let begun = in_transaction(async || {
-        // The time it may take begins when the database has its turn for it.
-        let expires_at = Utc::now() + timeout;
-        let begun =
-            db::order_transports::pin_and_begin(id, to, node, reached, kind, expires_at, secrets);
-        let begun = begun.await.map_err(db_err)?;
-        if begun.transport == Transport::Nats || begun.receipt.is_some() {
-            return Ok((begun, None));
+) -> BoxFuture<'s, Result<Begun<'a>, JobError>> {
+    Box::pin(async move {
+        let secrets = bus_orders::holds_secrets(kind, params);
+        let waiting = bus_orders::Waiting::begin(&state.bus_link, id, node);
+        let begun = in_transaction(async || {
+            // The time it may take begins when the database has its turn for it.
+            let expires_at = Utc::now() + timeout;
+            let begun = db::order_transports::pin_and_begin(
+                id, to, node, reached, kind, expires_at, secrets,
+            );
+            let begun = begun.await.map_err(db_err)?;
+            if begun.transport == Transport::Nats || begun.receipt.is_some() {
+                return Ok((begun, None));
+            }
+            bus_orders::fits(timeout)?;
+            let signed = bus_orders::sign(to, id.to_owned(), kind, params, expires_at).await?;
+            Ok((begun, Some(signed)))
+        })
+        .await;
+        match begun {
+            Ok((begun, Some(signed))) => Ok(Begun::Bus(waiting.sends(signed, begun.secrets))),
+            Ok((begun, None)) => {
+                waiting.dismiss();
+                Ok(match begun.receipt {
+                    Some(receipt) => Begun::Answered(bus_orders::answered(
+                        node,
+                        id,
+                        kind,
+                        begun.secrets,
+                        receipt,
+                    )),
+                    None => Begun::Nats,
+                })
+            }
+            Err(error) => {
+                waiting.dismiss();
+                Err(error)
+            }
         }
-        bus_orders::fits(timeout)?;
-        let signed = bus_orders::sign(to, id.to_owned(), kind, params, expires_at).await?;
-        Ok((begun, Some(signed)))
     })
-    .await;
-    match begun {
-        Ok((begun, Some(signed))) => Ok(Begun::Bus(waiting.sends(signed, begun.secrets))),
-        Ok((begun, None)) => {
-            waiting.dismiss();
-            Ok(match begun.receipt {
-                Some(receipt) => {
-                    Begun::Answered(bus_orders::answered(node, id, kind, begun.secrets, receipt))
-                }
-                None => Begun::Nats,
-            })
-        }
-        Err(error) => {
-            waiting.dismiss();
-            Err(error)
-        }
-    }
 }
 
 /// Runs `work` in one database transaction. Any error rolls its writes back.
