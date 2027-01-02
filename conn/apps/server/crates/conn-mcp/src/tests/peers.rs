@@ -21,6 +21,16 @@ struct StandIn {
     /// A server from before `delegate_task_launch`: it has no such tool.
     no_delegate_launch: bool,
     gone_calls: std::sync::atomic::AtomicUsize,
+    /// Orbit does not list its environments now.
+    unlisted: std::sync::atomic::AtomicBool,
+    /// How `conn_thread_send` delivers; `started` when empty.
+    delivery: Mutex<&'static str>,
+    /// The peer's thread as a real one: its runs in order, each with its status. A wait on a run
+    /// ends with it, or, until the thread's work settles, with the last of them. Empty: see
+    /// `release`.
+    runs: Mutex<Vec<(&'static str, &'static str)>>,
+    /// Notified when `runs` changes.
+    moved: tokio::sync::Notify,
     /// Notified when a call reaches the barrier.
     waiting: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -40,7 +50,11 @@ impl Peers for StandIn {
 
     fn get(&self, environment_id: &str) -> BoxFuture<'_, Result<Option<LinkInfo>, String>> {
         let known = environment_id == "env-peer";
+        let unlisted = self.unlisted.load(std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
+            if unlisted {
+                return Err("Orbit does not answer.".into());
+            }
             Ok(known.then(|| LinkInfo {
                 label: "Peer".into(),
                 access: "auto".into(),
@@ -102,7 +116,16 @@ impl Peers for StandIn {
                 }
             });
         }
+        if call.environment_id == "env-gone" {
+            return Box::pin(async {
+                Err(PeerFailure {
+                    code: "invalid_request".into(),
+                    message: "Orbit knows no env-gone".into(),
+                })
+            });
+        }
         let read = crate::lock(&self.read).clone();
+        let delivery = *crate::lock(&self.delivery);
         crate::lock(&self.calls).push(call.clone());
         Box::pin(async move {
             match call.tool.as_str() {
@@ -124,6 +147,32 @@ impl Peers for StandIn {
                 "conn_thread_wait" if call.arguments["threadId"] == "busy" => Ok(json!({
                     "threadId": "busy", "runId": "long", "status": "running", "timedOut": true,
                 })),
+                "conn_thread_wait" if !crate::lock(&self.runs).is_empty() => {
+                    let settled =
+                        call.arguments.get("untilDelegatedWorkSettled") == Some(&json!(true));
+                    loop {
+                        let moved = self.moved.notified();
+                        let mut moved = std::pin::pin!(moved);
+                        moved.as_mut().enable();
+                        let runs = crate::lock(&self.runs).clone();
+                        let ended = |status: &str| ["completed", "failed"].contains(&status);
+                        let (run, status) = *runs
+                            .iter()
+                            .find(|(run, _)| call.arguments["runId"] == *run)
+                            .expect("a run of the thread");
+                        let all = runs.iter().all(|(_, status)| ended(status));
+                        if ended(status) && (all || !settled) {
+                            let (last, last_status) = runs[runs.len() - 1];
+                            let mut out = json!({"threadId": "thread-4225", "runId": run,
+                                "status": status, "timedOut": false});
+                            if settled {
+                                out["resultRun"] = json!({"runId": last, "status": last_status});
+                            }
+                            return Ok(out);
+                        }
+                        moved.await;
+                    }
+                }
                 "conn_thread_wait" if read.is_some() => {
                     self.waiting.notify_one();
                     self.release.notified().await;
@@ -139,7 +188,9 @@ impl Peers for StandIn {
                 }
                 "conn_thread_send" if read.is_some() => Ok(json!({
                     "threadId": "thread-4225", "messageId": "message-second",
-                    "runId": "second", "delivery": "started", "status": "starting",
+                    "runId": if delivery == "steered" { "first" } else { "second" },
+                    "delivery": if delivery.is_empty() { "started" } else { delivery },
+                    "status": "starting",
                 })),
                 "conn_pending_request" => Ok(json!({"sequence": 1})),
                 _ => Ok(json!({"threads": [], "total": 0})),
@@ -2291,4 +2342,831 @@ async fn a_wait_on_overlapping_remote_follow_ups_answers_for_the_right_run() {
         "no wait reached the peer"
     );
     f.service.stop_remote_tasks().await;
+}
+
+/// The turn `run` of an Orbit task's agent, on the stand-in's thread.
+fn orbit_turn(run: &str) -> conn_engine::OrbitAgentTurn {
+    conn_engine::OrbitAgentTurn {
+        environment_id: "env-peer".into(),
+        thread_id: "thread-4225".into(),
+        run_id: run.into(),
+        role: "implementer".into(),
+        title: "Implementer agent · Fix the menu".into(),
+    }
+}
+
+/// `parent` owns Orbit task 41 at delivery `sequence`, or no longer does.
+async fn orbit_task(
+    f: &Fixture,
+    parent: &str,
+    sequence: u64,
+    owned: bool,
+) -> conn_engine::OrbitTaskSync {
+    let at = "2026-01-01T00:00:00Z";
+    let sync = conn_engine::OrbitTaskSync {
+        task_id: 41,
+        sequence,
+        updated_at: at.into(),
+        change: if owned {
+            conn_engine::OrbitTaskChange::Upsert(Box::new(
+                conn_contract::from_json(json!({
+                    "taskId": 41, "taskKey": "ACME-3", "projectSlug": "acme", "title": "Fix the menu",
+                    "stage": "running", "needsAttention": false, "updatedAt": at,
+                }))
+                .unwrap(),
+            ))
+        } else {
+            conn_engine::OrbitTaskChange::Unbound
+        },
+        completes: None,
+    };
+    let synced = f
+        .service
+        .config
+        .engine
+        .sync_orbit_task(parent, sync.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!synced.superseded);
+    sync
+}
+
+const ORBIT_TASK: &str = "node:delegated-task:orbit-task-agent:41:env-peer:thread-4225:";
+
+fn tools_called(peers: &StandIn) -> Vec<String> {
+    crate::lock(&peers.calls)
+        .iter()
+        .map(|call| call.tool.clone())
+        .collect()
+}
+
+/// An Orbit turn is followed like an attached one: its end wakes the owner once with its
+/// summary, and a message that starts another run there is a tracked follow-up. The thread
+/// there is never told of a parent, as Orbit ignores what a delegated thread reports.
+#[tokio::test(flavor = "current_thread")]
+async fn an_orbit_agent_turn_wakes_its_owner_once_and_a_send_is_a_follow_up() {
+    let (f, peers, parent) = attachment_fixture("orbit-turn", remote_read("first")).await;
+    let sync = orbit_task(&f, &parent, 1, true).await;
+    for _ in 0..2 {
+        assert!(
+            f.service
+                .attach_orbit_agent(&parent, &sync, &orbit_turn("first"))
+                .await
+                .unwrap()
+        );
+    }
+    let first = format!("{ORBIT_TASK}first");
+    finish_attachment(&f, &peers, &parent, &first).await;
+    let row = stored_task(&f, &parent, &first).0;
+    assert_eq!(row["result"], "First report");
+    assert_eq!(row["remoteChild"]["label"], "Peer");
+    assert!(
+        !tools_called(&peers).contains(&"conn_thread_accept_attachment".to_owned()),
+        "{:?}",
+        tools_called(&peers)
+    );
+
+    *crate::lock(&peers.read) = Some(remote_read("second"));
+    let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
+    let sent = agent
+        .ok(
+            "conn_thread_send",
+            json!({"environmentId": "env-peer", "threadId": "thread-4225", "message": "Continue"}),
+        )
+        .await;
+    let follow_up = sent["taskId"].as_str().expect("a follow-up task");
+    finish_attachment(&f, &peers, &parent, follow_up).await;
+    assert_eq!(
+        stored_task(&f, &parent, follow_up).0["result"],
+        "Second report"
+    );
+    // The Hub naming that run later adds nothing: its end woke the owner.
+    assert!(
+        f.service
+            .attach_orbit_agent(&parent, &sync, &orbit_turn("second"))
+            .await
+            .unwrap()
+    );
+    let rows = f.service.config.engine.subagent_rows(&parent).await;
+    assert_eq!(rows.unwrap().len(), 2);
+    f.service.stop_remote_tasks().await;
+}
+
+/// A server that starts again finds the turn open and follows it to its one wake.
+#[tokio::test(flavor = "current_thread")]
+async fn a_scan_follows_an_open_orbit_agent_turn_again() {
+    let (f, peers, parent) = attachment_fixture("orbit-scan", remote_read("first")).await;
+    let sync = orbit_task(&f, &parent, 1, true).await;
+    // Recorded, as by a server that stopped before its follower got anywhere.
+    let task = f
+        .service
+        .config
+        .engine
+        .attach_orbit_agent(&parent, &sync, &orbit_turn("first"), "Peer", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(tools_called(&peers).is_empty());
+    f.service.start_remote_tasks();
+    finish_attachment(&f, &peers, &parent, &task).await;
+    f.service.stop_remote_tasks().await;
+}
+
+/// A Stop of the owner stops the running turn there.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stop_of_the_owner_reaches_the_orbit_agents_thread() {
+    let (f, peers, parent) = attachment_fixture("orbit-stop", remote_read("first")).await;
+    let sync = orbit_task(&f, &parent, 1, true).await;
+    f.service
+        .attach_orbit_agent(&parent, &sync, &orbit_turn("first"))
+        .await
+        .unwrap();
+    peers.waiting.notified().await;
+    dispatch(
+        &f,
+        json!({"type": "thread.stop", "commandId": "stop", "threadId": parent,
+            "stopDelegatedTasks": true}),
+    )
+    .await;
+    let engine = &f.service.config.engine;
+    for _ in 0..500 {
+        if engine.open_remote_tasks(10).await.unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stops: Vec<_> = crate::lock(&peers.calls)
+        .iter()
+        .filter(|call| call.tool == "conn_thread_interrupt")
+        .map(|call| call.arguments["threadId"].clone())
+        .collect();
+    assert_eq!(stops, [json!("thread-4225")]);
+    let (row, _, wakes) = stored_task(&f, &parent, &format!("{ORBIT_TASK}first"));
+    assert_eq!(row["status"], "interrupted");
+    assert_eq!(wakes, 0);
+    f.service.stop_remote_tasks().await;
+}
+
+/// The owner lost the task: its follower ends without another call there, and the turn goes on
+/// for the next owner, which is followed beside it under the same turn's name.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unbound_owner_stops_following_and_the_next_one_hears_the_end() {
+    let (f, peers, former) = attachment_fixture("orbit-unbind", remote_read("first")).await;
+    let sync = orbit_task(&f, &former, 1, true).await;
+    f.service
+        .attach_orbit_agent(&former, &sync, &orbit_turn("first"))
+        .await
+        .unwrap();
+    peers.waiting.notified().await;
+    let before = tools_called(&peers).len();
+    orbit_task(&f, &former, 2, false).await;
+
+    let mut swamp = Client::open(&f.service, client(true)).await;
+    let owner = launch_as_swamp(&mut swamp, "Next", "hang", "auto", "default").await;
+    until_provider_turn(&f, &owner).await;
+    let sync = orbit_task(&f, &owner, 3, true).await;
+    assert!(
+        f.service
+            .attach_orbit_agent(&owner, &sync, &orbit_turn("first"))
+            .await
+            .unwrap()
+    );
+    let task = format!("{ORBIT_TASK}first");
+    finish_attachment(&f, &peers, &owner, &task).await;
+    let (row, _, wakes) = stored_task(&f, &former, &task);
+    assert_eq!(row["status"], "interrupted");
+    assert_eq!(wakes, 0, "the former owner hears nothing");
+    let after = tools_called(&peers).split_off(before);
+    assert!(
+        !after.contains(&"conn_thread_interrupt".to_owned()),
+        "{after:?}"
+    );
+    f.service.stop_remote_tasks().await;
+}
+
+/// Conn promises no wake it cannot give.
+#[tokio::test(flavor = "current_thread")]
+async fn an_orbit_agent_in_an_unknown_environment_is_not_attached() {
+    let (f, peers, parent) = attachment_fixture("orbit-unknown", remote_read("first")).await;
+    let sync = orbit_task(&f, &parent, 1, true).await;
+    let elsewhere = conn_engine::OrbitAgentTurn {
+        environment_id: "env-gone".into(),
+        ..orbit_turn("first")
+    };
+    assert!(
+        !f.service
+            .attach_orbit_agent(&parent, &sync, &elsewhere)
+            .await
+            .unwrap()
+    );
+    let rows = f.service.config.engine.subagent_rows(&parent).await;
+    assert!(rows.unwrap().is_empty());
+    assert!(tools_called(&peers).is_empty());
+}
+
+/// A task of the thread's own in an environment that Orbit no longer lists fails, and says why:
+/// nobody else knows how it ended.
+#[tokio::test(flavor = "current_thread")]
+async fn a_delegated_task_in_an_environment_that_is_gone_still_fails() {
+    let (f, _peers, parent) = attachment_fixture("plain-gone", remote_read("first")).await;
+    let engine = &f.service.config.engine;
+    let projection = engine
+        .get_thread_projection(parent.clone().into())
+        .await
+        .unwrap();
+    let owner = &projection["runs"][0];
+    engine.remote_task(json!({
+        "type": "delegated_task.remote.request", "commandId": "gone", "threadId": parent,
+        "parentThreadId": parent, "parentRunId": owner["id"], "parentNodeId": owner["rootNodeId"],
+        "task": "gone", "modelSelection": owner["modelSelection"], "driver": "remote",
+        "remoteChild": {"threadId": "t", "environmentId": "env-gone", "label": "Gone", "runId": "r"},
+        "completionWake": "always"
+    })).await.unwrap();
+    f.service.start_remote_tasks();
+    let (row, results, wakes) = until_result(&f, &parent, "node:delegated-task:gone").await;
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["result"], "Orbit knows no env-gone");
+    assert_eq!((results, wakes), (1, 1));
+    f.service.stop_remote_tasks().await;
+}
+
+/// The stops the peer was asked for: the run each one names.
+fn stops(peers: &StandIn) -> Vec<Value> {
+    crate::lock(&peers.calls)
+        .iter()
+        .filter(|call| call.tool == "conn_thread_interrupt")
+        .map(|call| call.arguments.get("runId").cloned().unwrap_or(Value::Null))
+        .collect()
+}
+
+/// The peer's thread runs `runs`, in order, and waits on `requests`.
+fn thread_stands(peers: &StandIn, runs: &[(&'static str, &'static str)], requests: Value) {
+    let active = runs
+        .iter()
+        .find(|(_, status)| ["running", "waiting"].contains(status))
+        .map(|(run, _)| *run);
+    let mut read = remote_read("first");
+    read["thread"]["activeRunId"] = json!(active);
+    read["thread"]["latestRunId"] = json!(runs[runs.len() - 1].0);
+    read["thread"]["pendingRequests"] = requests;
+    *crate::lock(&peers.read) = Some(read);
+    *crate::lock(&peers.runs) = runs.to_vec();
+    peers.moved.notify_waiters();
+}
+
+async fn until_result(f: &Fixture, parent: &str, task: &str) -> (Value, usize, usize) {
+    for _ in 0..500 {
+        let stored = stored_task(f, parent, task);
+        if stored.0["result"].is_string() {
+            return stored;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{task} has no result: {}", stored_task(f, parent, task).0);
+}
+
+/// Attaches `first` of the peer's thread, and queues `second` behind it once the first follower
+/// waits. Answers both tasks.
+async fn queued_behind(
+    name: &str,
+    first: &'static str,
+) -> (Fixture, Arc<StandIn>, String, [String; 2]) {
+    let (f, peers, parent) = attachment_fixture(name, remote_read("first")).await;
+    thread_stands(&peers, &[("first", first)], json!([]));
+    let sync = orbit_task(&f, &parent, 1, true).await;
+    f.service
+        .attach_orbit_agent(&parent, &sync, &orbit_turn("first"))
+        .await
+        .unwrap();
+    for _ in 0..500 {
+        if tools_called(&peers).contains(&"conn_thread_wait".to_owned()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    thread_stands(&peers, &[("first", first), ("second", "queued")], json!([]));
+    *crate::lock(&peers.delivery) = "queued";
+    let sent = {
+        let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
+        let send =
+            json!({"environmentId": "env-peer", "threadId": "thread-4225", "message": "Also"});
+        let sent = agent.ok("conn_thread_send", send.clone()).await;
+        let again = agent.ok("conn_thread_send", send).await;
+        assert_eq!(sent["taskId"], again["taskId"], "the same run again");
+        sent
+    };
+    let second = sent["taskId"]
+        .as_str()
+        .expect("a follow-up task")
+        .to_owned();
+    let tasks = [format!("{ORBIT_TASK}first"), second];
+    let rows = f.service.config.engine.subagent_rows(&parent).await;
+    assert_eq!(rows.unwrap().len(), 2);
+    (f, peers, parent, tasks)
+}
+
+/// A message that waits behind the first turn starts a run of its own, a follow-up while that
+/// turn still runs. Each run tells its own result when it ends: the first does not wait for a
+/// second that works for long or waits for an approval. One that steers the turn starts none.
+#[tokio::test(flavor = "current_thread")]
+async fn a_send_queued_behind_an_orbit_turn_is_tracked_as_its_own_run() {
+    for second in ["running", "waiting", "queued"] {
+        let (f, peers, parent, tasks) =
+            queued_behind(&format!("orbit-queued-{second}"), "running").await;
+        // As soon as the first run ends, and while the second goes on.
+        thread_stands(
+            &peers,
+            &[("first", "completed"), ("second", second)],
+            json!([]),
+        );
+        let (row, results, wakes) = until_result(&f, &parent, &tasks[0]).await;
+        assert_eq!(row["result"], "First report", "{second}");
+        assert_eq!((results, wakes), (1, 1), "{second}");
+        assert!(stored_task(&f, &parent, &tasks[1]).0["result"].is_null());
+
+        thread_stands(
+            &peers,
+            &[("first", "completed"), ("second", "completed")],
+            json!([]),
+        );
+        let (row, results, wakes) = until_result(&f, &parent, &tasks[1]).await;
+        assert_eq!(row["result"], "Second report", "{second}");
+        assert_eq!((results, wakes), (1, 1), "{second}");
+        assert_eq!(stored_task(&f, &parent, &tasks[0]).2, 1, "{second}");
+
+        *crate::lock(&peers.delivery) = "steered";
+        let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
+        let steered = agent
+            .ok(
+                "conn_thread_send",
+                json!({"environmentId": "env-peer", "threadId": "thread-4225", "message": "And"}),
+            )
+            .await;
+        assert!(steered["taskId"].is_null(), "{steered}");
+        let rows = f.service.config.engine.subagent_rows(&parent).await;
+        assert_eq!(rows.unwrap().len(), 2);
+        f.service.stop_remote_tasks().await;
+    }
+}
+
+/// A question or approval belongs to the run that waits for it. Beside a queued one, whose
+/// follower reads the same thread, the owner is asked once, and again once the second run asks.
+#[tokio::test(flavor = "current_thread")]
+async fn a_request_is_told_by_the_run_that_waits_for_it() {
+    for named in [false, true] {
+        for kind in ["user_input", "command"] {
+            let (f, peers, parent, tasks) =
+                queued_behind(&format!("orbit-asks-{named}-{kind}"), "running").await;
+            // A Conn Server from before it named the run of a request still says which run is at work.
+            let request = |id: &str, run: &str| {
+                let mut request = json!({"requestId": id, "kind": kind});
+                if named {
+                    request["runId"] = json!(run);
+                }
+                json!([request])
+            };
+            let pending = |task: &str| {
+                stored_task(&f, &parent, task).0["remoteChild"]["pendingRequest"].clone()
+            };
+            let look = async || {
+                // A scan follows every open task again, as after a restart.
+                for task in &tasks {
+                    for _ in 0..2 {
+                        let follow = f.service.follow_for_test(&parent, task);
+                        let _ = tokio::time::timeout(Duration::from_millis(60), follow).await;
+                    }
+                }
+            };
+            thread_stands(
+                &peers,
+                &[("first", "waiting"), ("second", "queued")],
+                request("q1", "first"),
+            );
+            look().await;
+            assert_eq!(pending(&tasks[0])["requestId"], "q1");
+            assert!(pending(&tasks[1]).is_null(), "{}", pending(&tasks[1]));
+            let wakes = remote_request_wakes(&f, &parent, &tasks[0]).await;
+            assert_eq!(wakes.len(), 1, "{wakes:?}");
+            assert!(
+                remote_request_wakes(&f, &parent, &tasks[1])
+                    .await
+                    .is_empty()
+            );
+
+            thread_stands(
+                &peers,
+                &[("first", "completed"), ("second", "waiting")],
+                request("q2", "second"),
+            );
+            until_result(&f, &parent, &tasks[0]).await;
+            look().await;
+            assert_eq!(pending(&tasks[1])["requestId"], "q2");
+            assert_eq!(remote_request_wakes(&f, &parent, &tasks[1]).await.len(), 1);
+            f.service.stop_remote_tasks().await;
+        }
+    }
+}
+
+/// A cancel reaches a turn only while it runs and the thread owns its task: after that, the
+/// agent's thread can run another turn, for another owner.
+#[tokio::test(flavor = "current_thread")]
+async fn a_cancel_reaches_only_the_owners_running_orbit_turn() {
+    let (f, peers, former) = attachment_fixture("orbit-cancel", remote_read("first")).await;
+    let engine = &f.service.config.engine;
+    let sync = orbit_task(&f, &former, 1, true).await;
+    f.service
+        .attach_orbit_agent(&former, &sync, &orbit_turn("first"))
+        .await
+        .unwrap();
+    let first = format!("{ORBIT_TASK}first");
+    orbit_task(&f, &former, 2, false).await;
+    let mut agent = Client::open(&f.service, agent_of(&f, &former)).await;
+    let released = agent.ok("task_cancel", json!({"taskId": first})).await;
+    assert_eq!(released["status"], "interrupted");
+    assert_eq!(stops(&peers), Vec::<Value>::new(), "another owner's turn");
+
+    let mut swamp = Client::open(&f.service, client(true)).await;
+    let owner = launch_as_swamp(&mut swamp, "Next", "hang", "auto", "default").await;
+    until_provider_turn(&f, &owner).await;
+    let sync = orbit_task(&f, &owner, 3, true).await;
+    f.service
+        .attach_orbit_agent(&owner, &sync, &orbit_turn("first"))
+        .await
+        .unwrap();
+    for _ in 0..500 {
+        peers.release.notify_one();
+        if !stored_task(&f, &owner, &first).0["result"].is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    f.service
+        .attach_orbit_agent(&owner, &sync, &orbit_turn("second"))
+        .await
+        .unwrap();
+    let mut agent = Client::open(&f.service, agent_of(&f, &owner)).await;
+    let finished = agent.ok("task_cancel", json!({"taskId": first})).await;
+    assert_eq!(finished["status"], "completed");
+    assert_eq!(stops(&peers), Vec::<Value>::new(), "a later correction");
+
+    let second = format!("{ORBIT_TASK}second");
+    let live = agent.ok("task_cancel", json!({"taskId": second})).await;
+    assert_eq!(live["status"], "cancel_requested");
+    let asked = stops(&peers);
+    assert!(!asked.is_empty());
+    assert!(asked.iter().all(|run| run == "second"), "{asked:?}");
+    assert!(engine.open_remote_tasks(10).await.unwrap().is_empty());
+    f.service.stop_remote_tasks().await;
+}
+
+/// Orbit not listing its environments for a moment is no answer about one of them.
+#[tokio::test(flavor = "current_thread")]
+async fn a_listing_that_fails_attaches_later_and_revokes_nothing() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (f, peers, parent) = attachment_fixture("orbit-unlisted", remote_read("first")).await;
+    let sync = orbit_task(&f, &parent, 1, true).await;
+    let attach = async || {
+        f.service
+            .attach_orbit_agent(&parent, &sync, &orbit_turn("first"))
+            .await
+    };
+    peers.unlisted.store(true, SeqCst);
+    assert!(attach().await.is_err(), "the delivery goes again");
+    let engine = &f.service.config.engine;
+    assert!(engine.subagent_rows(&parent).await.unwrap().is_empty());
+    peers.unlisted.store(false, SeqCst);
+    assert_eq!(attach().await, Ok(true));
+    peers.unlisted.store(true, SeqCst);
+    assert_eq!(attach().await, Ok(true), "the thread follows it already");
+    assert_eq!(engine.subagent_rows(&parent).await.unwrap().len(), 1);
+    f.service.stop_remote_tasks().await;
+}
+
+/// A linked environment that is a real Conn Server, which can go away and come back.
+struct RealPeer {
+    server: tokio::sync::watch::Sender<Option<Arc<McpService>>>,
+}
+
+impl Peers for RealPeer {
+    fn list(&self) -> BoxFuture<'_, Result<Vec<Value>, String>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+
+    fn get(&self, _environment_id: &str) -> BoxFuture<'_, Result<Option<LinkInfo>, String>> {
+        Box::pin(async {
+            Ok(Some(LinkInfo {
+                label: "Peer".into(),
+                access: "full-access".into(),
+                expired: false,
+            }))
+        })
+    }
+
+    fn call(&self, call: PeerCall) -> BoxFuture<'_, Result<Value, PeerFailure>> {
+        Box::pin(async move {
+            let away = || PeerFailure {
+                code: "orchestration_error".into(),
+                message: "The peer is away.".into(),
+            };
+            let mut server = self.server.subscribe();
+            let service = server.borrow().clone().ok_or_else(away)?;
+            let Caller::Client(mut caller) = linked("full-access") else {
+                unreachable!()
+            };
+            caller.sender_thread = call.sender;
+            let asked = async {
+                let mut client = Client::open(&service, Caller::Client(caller)).await;
+                let params = json!({"name": call.tool, "arguments": call.arguments});
+                client.request("tools/call", params).await["result"].clone()
+            };
+            let result = tokio::select! {
+                result = asked => result,
+                _ = server.wait_for(Option::is_none) => return Err(away()),
+            };
+            if result["isError"] == false {
+                return Ok(result["structuredContent"].clone());
+            }
+            let failure: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            Err(PeerFailure {
+                code: failure["code"].as_str().unwrap().into(),
+                message: failure["message"].as_str().unwrap().into(),
+            })
+        })
+    }
+}
+
+/// An owner that follows the Orbit turn `runs[0]` of a real agent thread, with its own message
+/// `runs[1]` queued behind it, after the agent's Conn Server restarted once. The turn goes on in
+/// `runs[2]` with the script `script`, and the restart holds the queue.
+struct Continued {
+    owner: Fixture,
+    parent: String,
+    agent: Fixture,
+    thread: String,
+    runs: [String; 3],
+    tasks: [String; 2],
+}
+
+async fn continued(name: &str, script: &'static str) -> Continued {
+    let agent = fixture(&format!("{name}-agent"));
+    let thread = {
+        let mut operator = Client::open(&agent.service, client(true)).await;
+        launch_as_swamp(&mut operator, "Agent", "hang", "full-access", "default").await
+    };
+    until_provider_turn(&agent, &thread).await;
+    let peer = Arc::new(RealPeer {
+        server: tokio::sync::watch::Sender::new(Some(agent.service.clone())),
+    });
+    let provider = FakeProvider::new("claudeAgent");
+    let owner = fixture_full(name, None, provider, Some(peer.clone()));
+    let parent = {
+        let mut operator = Client::open(&owner.service, client(true)).await;
+        launch_as_swamp(&mut operator, "Parent", "hang", "full-access", "default").await
+    };
+    until_provider_turn(&owner, &parent).await;
+    let runs = [1, 2, 3].map(|n| format!("run:{thread}:{n}"));
+    let sync = orbit_task(&owner, &parent, 1, true).await;
+    let turn = conn_engine::OrbitAgentTurn {
+        thread_id: thread.clone(),
+        ..orbit_turn(&runs[0])
+    };
+    let service = &owner.service;
+    let attached = service.attach_orbit_agent(&parent, &sync, &turn).await;
+    assert_eq!(attached, Ok(true));
+    let sent = Client::open(service, agent_of(&owner, &parent))
+        .await
+        .ok(
+            "conn_thread_send",
+            json!({"environmentId": "env-peer", "threadId": thread, "message": "Also", "mode": "queue"}),
+        )
+        .await;
+    assert_eq!(sent["runId"], runs[1].as_str(), "{sent}");
+    let tasks = [
+        format!(
+            "node:delegated-task:orbit-task-agent:41:env-peer:{thread}:{}",
+            runs[0]
+        ),
+        sent["taskId"].as_str().unwrap().to_owned(),
+    ];
+
+    peer.server.send_replace(None);
+    tokio::task::yield_now().await;
+    let provider = FakeProvider::new("claudeAgent").with_restart_script(script);
+    let agent = reopen(agent, provider).await;
+    for _ in 0..500 {
+        let runs = projection_of(&agent, &thread).await["runs"].clone();
+        if runs[2]["status"] == "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let now = projection_of(&agent, &thread).await["runs"].clone();
+    let statuses = [0, 1, 2].map(|n| now[n]["status"].as_str().unwrap_or_default().to_owned());
+    assert_eq!(statuses, ["cancelled", "queued", "running"], "{now}");
+    assert_eq!(now[2]["restartContinuationOfRunId"], runs[0].as_str());
+    peer.server.send_replace(Some(agent.service.clone()));
+    Continued {
+        owner,
+        parent,
+        agent,
+        thread,
+        runs,
+        tasks,
+    }
+}
+
+impl Continued {
+    /// Each open task is looked at again, as by the scan after a restart.
+    async fn rescan(&self) {
+        for task in &self.tasks {
+            for _ in 0..2 {
+                let follow = self.owner.service.follow_for_test(&self.parent, task);
+                let _ = tokio::time::timeout(Duration::from_millis(100), follow).await;
+            }
+        }
+    }
+
+    fn task(&self, n: usize) -> (Value, usize, usize) {
+        stored_task(&self.owner, &self.parent, &self.tasks[n])
+    }
+}
+
+/// The agent's Conn Server restarts while the turn works and a message of the owner waits behind
+/// it. The turn goes on in a third run, which asks. That is the turn's request: the owner is asked
+/// once, and the held message, which never started, waits on nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_request_after_a_restart_belongs_to_the_turn_that_goes_on() {
+    for (script, kind) in [("question", "user_input"), ("ask", "command")] {
+        let c = continued(&format!("orbit-continued-{script}"), script).await;
+        let mut operator = Client::open(&c.agent.service, client(true)).await;
+        let read = async |operator: &mut Client<'_>| {
+            let args = json!({"threadId": c.thread});
+            operator.ok("conn_thread_read", args).await["thread"]["pendingRequests"].clone()
+        };
+        for _ in 0..500 {
+            if !read(&mut operator).await[0].is_null() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let asked = read(&mut operator).await[0].clone();
+        assert_eq!(asked["runId"], c.runs[2].as_str(), "{asked}");
+        for _ in 0..2 {
+            c.rescan().await;
+            let first = c.task(0).0["remoteChild"]["pendingRequest"].clone();
+            assert_eq!(first["requestId"], asked["requestId"], "{script}");
+            assert_eq!(first["kind"], kind);
+            let held = c.task(1).0["remoteChild"]["pendingRequest"].clone();
+            assert!(held.is_null(), "{script}: {held}");
+            let wakes = [0, 1].map(|n| remote_request_wakes(&c.owner, &c.parent, &c.tasks[n]));
+            let [first, held] = wakes;
+            assert_eq!((first.await.len(), held.await.len()), (1, 0), "{script}");
+        }
+        if script == "question" {
+            // Its end is the turn's. The answer also lets the held message run, which ends by itself.
+            let answer = json!({"action": "respond", "threadId": c.thread,
+                "requestId": asked["requestId"], "answers": {"q": "yes"}});
+            operator.ok("conn_pending_request", answer).await;
+            let (row, results, wakes) = until_result(&c.owner, &c.parent, &c.tasks[0]).await;
+            assert_eq!(row["status"], "completed", "{row}");
+            let asked = remote_request_wakes(&c.owner, &c.parent, &c.tasks[0]).await;
+            assert_eq!(
+                (results, asked.len(), wakes),
+                (1, 1, 2),
+                "asked, then ended"
+            );
+            assert_ne!(row["result"], "echo: Also");
+            let (row, results, wakes) = until_result(&c.owner, &c.parent, &c.tasks[1]).await;
+            assert_eq!(row["result"], "echo: Also");
+            assert_eq!((results, wakes), (1, 1));
+        }
+        c.owner.service.stop_remote_tasks().await;
+    }
+}
+
+/// A cancel of the turn stops the run that goes on with it after the restart.
+#[tokio::test(flavor = "current_thread")]
+async fn a_cancel_after_a_restart_stops_the_run_that_goes_on_with_the_turn() {
+    let c = continued("orbit-continued-cancel", "hang").await;
+    let mut owner = Client::open(&c.owner.service, agent_of(&c.owner, &c.parent)).await;
+    let cancelled = owner.ok("task_cancel", json!({"taskId": c.tasks[0]})).await;
+    assert_eq!(cancelled["status"], "cancel_requested");
+    for _ in 0..500 {
+        let runs = projection_of(&c.agent, &c.thread).await["runs"].clone();
+        if runs[2]["status"] == "interrupted" {
+            assert!(
+                c.task(1).0["result"].is_null(),
+                "the other run's task stays"
+            );
+            c.owner.service.stop_remote_tasks().await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "the turn still runs: {}",
+        projection_of(&c.agent, &c.thread).await["runs"]
+    );
+}
+
+/// The owner's message to the agent works when the agent's Conn Server restarts, and the task
+/// instance then freezes with that work unfinished. Its first run was cut, which is no end: the task
+/// stays open, and the last reply wakes the owner once after the thaw.
+#[tokio::test(flavor = "current_thread")]
+async fn a_follow_up_cut_by_a_restart_and_frozen_wakes_its_owner_with_its_last_reply() {
+    let agent = fixture("orbit-frozen-agent");
+    let thread = {
+        let mut operator = Client::open(&agent.service, client(true)).await;
+        launch_as_swamp(&mut operator, "Agent", "hello", "full-access", "default").await
+    };
+    let peer = Arc::new(RealPeer {
+        server: tokio::sync::watch::Sender::new(Some(agent.service.clone())),
+    });
+    let provider = FakeProvider::new("claudeAgent");
+    let owner = fixture_full("orbit-frozen", None, provider, Some(peer.clone()));
+    let parent = {
+        let mut operator = Client::open(&owner.service, client(true)).await;
+        launch_as_swamp(&mut operator, "Parent", "hang", "full-access", "default").await
+    };
+    until_provider_turn(&owner, &parent).await;
+    let sync = orbit_task(&owner, &parent, 1, true).await;
+    let run = |n: u32| format!("run:{thread}:{n}");
+    let turn = |n: u32| conn_engine::OrbitAgentTurn {
+        thread_id: thread.clone(),
+        ..orbit_turn(&run(n))
+    };
+    let service = &owner.service;
+    let attached = service.attach_orbit_agent(&parent, &sync, &turn(1)).await;
+    assert_eq!(attached, Ok(true));
+    let first = format!(
+        "node:delegated-task:orbit-task-agent:41:env-peer:{thread}:{}",
+        run(1)
+    );
+    until_result(&owner, &parent, &first).await;
+    let sent = Client::open(service, agent_of(&owner, &parent))
+        .await
+        .ok(
+            "conn_thread_send",
+            json!({"environmentId": "env-peer", "threadId": thread, "message": "hang"}),
+        )
+        .await;
+    let task = sent["taskId"].as_str().unwrap();
+    until_provider_turn(&agent, &thread).await;
+
+    peer.server.send_replace(None);
+    tokio::task::yield_now().await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let provider = FakeProvider::new("claudeAgent")
+        .with_restart_script("the last reply")
+        .with_answer_gate(gate.clone());
+    let agent = reopen(agent, provider).await;
+    let engine = &agent.service.config.engine;
+    let work = async |n: u32| {
+        let state = engine.thread_run(&thread, &run(n)).await.unwrap().unwrap();
+        (state["status"].clone(), state["work"].clone())
+    };
+    let stands =
+        |status: &str| json!({"firstRunId": run(2), "lastRunId": run(3), "status": status});
+    for _ in 0..500 {
+        if work(3).await.0 == "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // What the Hub reads before it parks the task: the cut run is not over.
+    assert_eq!(work(2).await, (json!("cancelled"), stands("running")));
+    let look = async || {
+        let follow = owner.service.follow_for_test(&parent, task);
+        let _ = tokio::time::timeout(Duration::from_millis(200), follow).await;
+        stored_task(&owner, &parent, task)
+    };
+    assert!(look().await.0["result"].is_null(), "frozen");
+    peer.server.send_replace(Some(agent.service.clone()));
+    assert!(look().await.0["result"].is_null(), "still at work");
+
+    gate.add_permits(1);
+    let follow = owner.service.follow_for_test(&parent, task);
+    tokio::time::timeout(Duration::from_secs(10), follow)
+        .await
+        .unwrap();
+    assert_eq!(work(2).await, (json!("cancelled"), stands("completed")));
+    let result = conn_engine::OrbitResult {
+        status: "completed".into(),
+        text: "echo: the last reply".into(),
+        attach: false,
+    };
+    owner
+        .service
+        .finish_orbit_agent(&parent, &sync, &turn(2), &result)
+        .await
+        .unwrap();
+    let (row, results, wakes) = look().await;
+    assert_eq!(row["result"], "echo: the last reply", "{row}");
+    assert_eq!(
+        (row["status"].as_str(), results, wakes),
+        (Some("completed"), 1, 1)
+    );
+    owner.service.stop_remote_tasks().await;
 }

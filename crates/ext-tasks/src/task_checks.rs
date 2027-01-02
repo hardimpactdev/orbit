@@ -453,6 +453,16 @@ pub(crate) fn settled_clean(status: &str, exit_code: Option<i64>) -> bool {
     )
 }
 
+/// The latest check of `task` that passed: its ID. An [`UNCONFIGURED`] one passed nothing.
+pub(crate) async fn latest_passed(task: i64) -> HostResult<Option<i64>> {
+    sql("SELECT max(id) FROM task_checks WHERE task_id = ?1 AND status = 'passed' AND exit_code = 0")?
+        .bind(task)
+        .scalar::<Option<i64>>()
+        .await
+        .map(Option::flatten)
+        .map_err(crate::database_error)
+}
+
 /// The kept check of `commit` in piece of work `work` of task group `task`, for a rebuilt reviewer prompt: the latest
 /// settlement of a delivery handoff of that same work and commit. A parent which adopted an
 /// in-flight repair is pinned to that exact delivery until its next round. `None` when none is kept.

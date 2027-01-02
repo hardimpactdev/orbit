@@ -72,6 +72,13 @@ pub(crate) async fn snapshot(host: &dyn Host, task: i64, instance: u64, deadline
             return;
         }
     };
+    // Asked before the history is read, so the last reply of every run that had ended is in it.
+    let threads = match i64::try_from(instance) {
+        Ok(id) => crate::deliveries::threads(host, task, id, deadline)
+            .await
+            .map(|threads| (id, threads)),
+        Err(_) => return,
+    };
     for attempt in &attempts {
         if let Err(error) = conversation(host, instance, attempt, deadline).await {
             tracing::warn!(
@@ -81,6 +88,17 @@ pub(crate) async fn snapshot(host: &dyn Host, task: i64, instance: u64, deadline
                 "Could not store a history capture"
             );
         }
+    }
+    let confirmed = match threads {
+        Ok((id, threads)) => crate::deliveries::confirm(host, task, id, threads, deadline).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = confirmed {
+        tracing::warn!(
+            task,
+            code = error.code,
+            "Could not note which runs of the task's agents ended"
+        );
     }
 }
 

@@ -495,7 +495,9 @@ fn task_event() -> orbit_proto::rpc::TaskDeliver {
             "queuePosition": null, "chainIndex": null, "chainTotal": null, "chainComplete": false,
             "needsAttention": false, "attentionReason": null, "taskInstanceEnvironmentId": null,
             "taskInstanceProjectId": null, "branch": null, "commit": null, "pullRequest": null,
-            "nextTaskKey": null, "summary": "ACME-3 was reviewed.", "updatedAt": "2026-01-01T00:00:00.000000001Z"}
+            "nextTaskKey": null, "summary": "ACME-3 was reviewed.",
+            "activeAgent": {"environmentId": "env-7", "threadId": "t7", "runId": "run:t7:1", "role": "implementer",
+                "title": "Implementer agent · Fix the menu"}, "updatedAt": "2026-01-01T00:00:00.000000001Z"}
     });
     orbit_proto::rpc::TaskDeliver {
         instance_id: Some(7),
@@ -553,13 +555,19 @@ async fn task_deliver_tells_a_refusal_for_good_from_one_to_try_again() {
     for (status, body, expected) in [
         (
             200,
+            r#"{"posted":false,"synced":true,"attached":true}"#,
+            "delivered false true true",
+        ),
+        // A Conn Server that attaches no subagents never says so.
+        (
+            200,
             r#"{"posted":true,"synced":true}"#,
-            "delivered true true",
+            "delivered true true false",
         ),
         (
             200,
             r#"{"posted":false,"synced":false}"#,
-            "delivered false false",
+            "delivered false false false",
         ),
         (200, r#"{"posted":true}"#, "retryable conn.unavailable"),
         (
@@ -607,7 +615,11 @@ async fn task_deliver_tells_a_refusal_for_good_from_one_to_try_again() {
         let reply = relay.task_deliver(task_event(), no_host).await;
         assert!(!format!("{reply:?}").contains(TOKEN));
         let told = match reply {
-            Reply::Delivered { posted, synced } => format!("delivered {posted} {synced}"),
+            Reply::Delivered {
+                posted,
+                synced,
+                attached,
+            } => format!("delivered {posted} {synced} {attached}"),
             Reply::Permanent { code, .. } => format!("permanent {code}"),
             Reply::Retryable { code, .. } => format!("retryable {code}"),
         };
@@ -668,6 +680,7 @@ async fn task_deliver_reaches_the_nodes_own_conn_server_and_no_other_environment
     let delivered = Reply::Delivered {
         posted: true,
         synced: true,
+        attached: false,
     };
     assert_eq!(reply, delivered);
 

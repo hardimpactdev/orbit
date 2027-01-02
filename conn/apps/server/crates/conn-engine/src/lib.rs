@@ -72,6 +72,7 @@ mod reads;
 mod restart;
 pub mod retention;
 mod rollback;
+mod run_work;
 mod runner;
 mod secret_requests;
 mod settlement;
@@ -110,8 +111,9 @@ pub use guard::{
     CommitDecision, CommitGate, DispatchGuard, GuardRule, OwnedMessage, is_frozen_message,
 };
 pub use orbit_tasks::{
-    OrbitChainEnd, OrbitCompletion, OrbitSettleTarget, OrbitTaskChange, OrbitTaskSync,
-    OrbitTasksSynced, OrbitWakeOutcome, orbit_wake_id, scoped_id,
+    OrbitAgentTurn, OrbitChainEnd, OrbitCompletion, OrbitResult, OrbitSettleTarget,
+    OrbitTaskChange, OrbitTaskSync, OrbitTasksSynced, OrbitWakeOutcome, is_orbit_run,
+    orbit_wake_id, scoped_id,
 };
 pub use restart::RestartPolicy;
 pub use retention::{
@@ -703,7 +705,8 @@ pub trait Engine: Send + Sync {
     }
 
     /// The state of exactly one run (`turn_failure.rs`): its status and, once it failed, the
-    /// error class, code and typed reason. `None` for an unknown or deleted thread or run.
+    /// error class, code and typed reason. `work` says where the run's work stands
+    /// (`run_work.rs`): another run goes on with it after a restart or a notice. `None` for an unknown or deleted thread or run.
     fn thread_run(
         &self,
         _thread_id: &str,
@@ -1045,14 +1048,33 @@ pub trait Engine: Send + Sync {
 
     /// Dispatches the message event `event_key` of delivery `sync` wakes its thread with. The
     /// write that admits it also records the event, once ever per thread, and refuses it when
-    /// the delivery is superseded or the thread archived.
+    /// the delivery is superseded or the thread archived. `lasting`: the kind of a wake that no
+    /// later wake of another kind replaces while it waits.
     fn post_orbit_wake(
         &self,
         _command: Command,
         _sync: &OrbitTaskSync,
         _event_key: &str,
+        _lasting: Option<&str>,
     ) -> BoxFuture<'_, Result<OrbitWakeOutcome, EngineError<DispatchCommandError>>> {
         unsupported("Orbit task wakes")
+    }
+
+    /// Attaches the agent turn that delivery `sync` names as a remote task of the thread, once per
+    /// thread and turn. Answers the task that follows the turn, for the caller to follow, or
+    /// `None` when the turn's end wakes nobody here. `label` names the turn's environment.
+    /// `result` ends the turn in the same write, unless it has a result.
+    fn attach_orbit_agent(
+        &self,
+        _thread_id: &str,
+        _sync: &OrbitTaskSync,
+        _turn: &OrbitAgentTurn,
+        _label: &str,
+        _result: Option<&OrbitResult>,
+    ) -> BoxFuture<'_, Result<Option<String>, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
     }
 
     /// Bound completions whose after-run watchers must be restored on restart.

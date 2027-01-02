@@ -3,7 +3,8 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use orbit_extension::HostResult;
 use orbit_proto::conn::{
-    DeliveredPullRequest, DeliveredTask, MAC_WORKSPACE_ROOT, TaskEventKind, workspace_project_id,
+    DeliveredAgent, DeliveredPullRequest, DeliveredTask, FinishedAgent, MAC_WORKSPACE_ROOT,
+    TaskEventKind, workspace_project_id,
 };
 use serde::{Deserialize, Serialize};
 
@@ -12,15 +13,21 @@ use crate::{
     owner::Owner,
     problem, publish, retries,
     store::{self, Row, sql},
-    task_checks, tasks,
-    workflow::gate::{self, Paused},
+    task_checks, tasks, turn_failures,
+    workflow::{
+        Role,
+        gate::{self, Paused},
+    },
 };
 
 /// Guidance carried on the `instance_ready` wake for `manual` tasks: push-driven owner loop
 /// plus concise triage and friction rules.
 const MANUAL_INSTANCE_READY: &str = concat!(
-    "has its task instance ready. Read it with task:show and inspect progress with conn_thread_read on the task instance environment. ",
-    "Rely on Hub push deliveries (turn_stalled, turn_failed, check_failed, review_finished, post_publish_attention, merged) instead of scheduling polling monitors; never use provider-native timers.\n",
+    "has its task instance ready. Read it with task:show. ",
+    "Conn attaches each implementer and reviewer turn to this thread as a subagent and wakes you with its final summary when the turn ends, fails or waits on a question or an approval. ",
+    "Inspect a turn with conn_thread_read and steer it with conn_thread_send on the task instance environment. Advance the task with task:step. ",
+    "The Hub wakes you for its own outcomes (implement_finished once the Project check ended, turn_stalled, check_failed, pr_published, post_publish_attention, merge_held, merged). ",
+    "Never attach these agents yourself, schedule polling monitors or use provider-native timers.\n",
     "Owner triage rules:\n",
     "1. Triage review findings before forwarding; use override_reason to publish over out-of-scope or speculative nitpicks instead of bouncing the implementer.\n",
     "2. Never bounce environmental or base-image task_check failures (such as a stale sccache daemon or deleted base-image temp paths) back to the implementer; treat them as infra or base-snapshot defects.\n",
@@ -53,6 +60,19 @@ pub(super) struct Seen {
     hold_since: Option<DateTime<Utc>>,
     #[serde(default)]
     hold_head: Option<String>,
+    /// The latest check that passed in a manual task, 0 for none. Null from a Hub that did not tell it.
+    #[serde(default)]
+    passed_check: Option<i64>,
+    /// The last agent turn this owner was told, also once it ended.
+    #[serde(default)]
+    turn: Option<DeliveredAgent>,
+}
+
+impl Seen {
+    /// The agent turn that ran then.
+    pub(super) fn active_agent(&self) -> Option<&DeliveredAgent> {
+        self.task.active_agent.as_ref()
+    }
 }
 
 pub(super) struct Facts {
@@ -64,6 +84,8 @@ pub(super) struct Facts {
     hold_explanation: Option<&'static str>,
     merged: bool,
     ended: Option<TaskEventKind>,
+    /// The run whose failure flagged the task, when Conn reported its end.
+    failed_run: Option<String>,
 }
 
 impl Facts {
@@ -81,6 +103,32 @@ impl Facts {
             .as_ref()
             .and_then(|pull| problem::immediate_hold(row, pull.commit.as_str()));
         let gate = standing.gate;
+        let active_agent = match standing.accepted.as_ref() {
+            Some(turn) if !turn.terminal && !status.ended() => {
+                gate::delivered_agent(turn, &row.title).await?
+            }
+            _ => None,
+        };
+        let failed = row
+            .attention
+            .as_ref()
+            .is_some_and(|attention| attention.reason == AttentionReason::TurnFailed);
+        let failed_run = match standing.accepted {
+            Some(turn)
+                if failed
+                    && turn.terminal
+                    && !turn_failures::given_up(row.id, &turn.run_id).await? =>
+            {
+                Some(turn.run_id)
+            }
+            _ => None,
+        };
+        // A passing check of a manual task pauses nothing, so no gate tells it.
+        let passed_check = if row.mode.is_manual() && !standing.edits {
+            task_checks::latest_passed(row.id).await?
+        } else {
+            None
+        };
         let task = DeliveredTask {
             task_id: row.id,
             task_key: store::task_key(&project.code, row.number),
@@ -113,6 +161,8 @@ impl Facts {
             }),
             next_task_key: place.chain.next,
             summary: None,
+            active_agent: active_agent.clone(),
+            finished_agent: None,
             updated_at: String::new(),
         };
         let instance_asleep = instance.as_ref().is_some_and(|instance| instance.asleep);
@@ -127,6 +177,8 @@ impl Facts {
                 hold_reason: hold.map(|(hold, _)| hold.reason.clone()),
                 hold_since: hold.map(|(hold, _)| hold.since),
                 hold_head: hold.and_then(|(hold, _)| hold.head.clone()),
+                passed_check: Some(passed_check.unwrap_or(0)),
+                turn: active_agent,
             },
             updated_at: row.updated_at.to_rfc3339_opts(SecondsFormat::Nanos, true),
             instance_asleep,
@@ -139,7 +191,52 @@ impl Facts {
                 TaskStatus::Cancelled | TaskStatus::Failed => Some(TaskEventKind::Cancelled),
                 _ => None,
             },
+            failed_run,
         })
+    }
+
+    /// Keeps the last turn the same owner was told `before`, while no other one runs.
+    pub(super) fn follow(&mut self, before: Option<&Seen>) {
+        if self.seen.turn.is_none() {
+            self.seen.turn = before.and_then(|before| before.turn.clone());
+        }
+    }
+
+    /// The agent run whose end event `kind` reports. Conn tells that end to an owner whose subagent the run is. A run
+    /// that Orbit gave up is none: Conn may never report its end. Nor is that of an open gate whose task instance woke
+    /// again: that it is ready for a step is the Hub's own news.
+    pub(super) fn ended_run(&self, kind: TaskEventKind) -> Option<&str> {
+        match kind {
+            TaskEventKind::ReviewFinished => self
+                .seen
+                .turn
+                .as_ref()
+                .filter(|turn| {
+                    turn.role == Role::Reviewer.as_str() && self.seen.gate_woken_at.is_none()
+                })
+                .map(|turn| turn.run_id.as_str()),
+            TaskEventKind::TurnFailed => self.failed_run.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The agent turn that runs now.
+    pub(super) fn active_agent(&self) -> Option<&DeliveredAgent> {
+        self.seen.task.active_agent.as_ref()
+    }
+
+    /// Whether nobody can read the agents' threads: the task instance sleeps.
+    pub(super) fn asleep(&self) -> bool {
+        self.instance_asleep
+    }
+
+    /// The task as the event that brings `result` tells it.
+    pub(super) fn with_result(&self, result: FinishedAgent) -> DeliveredTask {
+        DeliveredTask {
+            active_agent: None,
+            finished_agent: Some(result),
+            ..self.told(TaskEventKind::StateChanged)
+        }
     }
 
     pub(super) fn seen(&self) -> &Seen {
@@ -180,6 +277,12 @@ impl Facts {
         {
             return Some(gate_event(gate.kind));
         }
+        if before
+            .and_then(|before| before.passed_check)
+            .is_some_and(|before| now.passed_check.is_some_and(|now| now > before))
+        {
+            return Some(TaskEventKind::ImplementFinished);
+        }
         if now.task.pull_request.is_some()
             && before.is_none_or(|before| before.task.pull_request != now.task.pull_request)
         {
@@ -204,7 +307,7 @@ impl Facts {
         }
     }
 
-    /// The task for an owner it left: without its place among the tasks of whoever owns it now.
+    /// The task for an owner it left: without its place among the tasks of whoever owns it now, and without its turn.
     pub(super) fn unbound(&self) -> DeliveredTask {
         DeliveredTask {
             queue_position: None,
@@ -212,6 +315,7 @@ impl Facts {
             chain_total: None,
             chain_complete: false,
             next_task_key: None,
+            active_agent: None,
             ..self.told(TaskEventKind::OwnerUnbound)
         }
     }
@@ -257,6 +361,10 @@ impl Facts {
                 let what = match gate.and_then(|gate| gate.check_clean) {
                     Some(true) => "was implemented, and the Project check passed",
                     Some(false) => "was implemented, but the Project check did not pass",
+                    // No gate: the task goes on by itself.
+                    None if gate.is_none() => {
+                        "was implemented, and the Project check passed. Orbit goes on with its draft pull request and its review"
+                    }
                     None => "waits for its next implementer turn",
                 };
                 return with_gate_state(format!("{} {what}.", task.task_key));
@@ -660,6 +768,16 @@ pub(super) async fn live(
                 .map_err(store::Error::from)?;
             recorded.as_deref() == Some(turn.run_id.as_str())
                 && super::stall_still_live(queued, turn.last_progress_at, super::LONG_TURN)
+        }
+        // The end of a passing check is news while its commit is the task's: under review, decided on or published.
+        Kind::ImplementFinished if task.gate.is_none() => {
+            let standing = gate::standing(row.id).await?.commit;
+            let published = publish::pull_request(row.id).await?.map(|pull| pull.commit);
+            task.commit.is_some()
+                && [standing, published]
+                    .iter()
+                    .flatten()
+                    .any(|commit| Some(commit.as_str()) == task.commit.as_deref())
         }
         Kind::ImplementFinished | Kind::ReviewFinished | Kind::PostPublishAttention => {
             gate::standing(row.id)

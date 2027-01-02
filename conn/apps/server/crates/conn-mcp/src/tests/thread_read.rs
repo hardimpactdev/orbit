@@ -101,13 +101,35 @@ fn read_from_full_projection(
                     .any(|i| i["type"] == "user_input_request" && i["requestId"] == request["id"])
             })
     };
+    let waits = |request: &Value| {
+        projection["turnItems"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|i| {
+                ["user_input_request", "approval_request"]
+                    .contains(&i["type"].as_str().unwrap_or_default())
+                    && i["requestId"] == request["id"]
+            })
+            .and_then(|i| i["runId"].as_str().map(str::to_owned))
+            .or_else(|| {
+                view::active_run(projection)?["id"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+    };
     thread["pendingRequests"] = projection["runtimeRequests"]
         .as_array()
         .map_or_else(Vec::new, |requests| {
             requests
                 .iter()
                 .filter(|r| r["status"] == "pending" && asked(r))
-                .map(|r| json!({"requestId": r["id"], "kind": r["kind"]}))
+                .map(|r| match waits(r) {
+                    // No run of these threads goes on with another's work.
+                    Some(run) => json!({"requestId": r["id"], "kind": r["kind"], "runId": run,
+                        "workRunId": run}),
+                    None => json!({"requestId": r["id"], "kind": r["kind"]}),
+                })
                 .collect()
         })
         .into();

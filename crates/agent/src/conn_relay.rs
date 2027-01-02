@@ -2331,7 +2331,8 @@ mod tests {
                             "run:t1:1" | "run:t1:9" => Json(json!({
                                 "threadId": "t1", "runId": "run:t1:1", "status": "failed", "completedAt": null,
                                 "errorClass": "transport_error", "errorCode": "connection_lost",
-                                "errorReason": "transport_lost"
+                                "errorReason": "transport_lost",
+                                "work": {"firstRunId": "run:t1:1", "lastRunId": "run:t1:3", "status": "running"}
                             }))
                             .into_response(),
                             _ => StatusCode::NOT_FOUND.into_response(),
@@ -2399,6 +2400,12 @@ mod tests {
             ("run:t1:1", "failed")
         );
         assert_eq!(run.error_reason, Some(TurnFailureReason::TransportLost));
+        // Another run goes on with its work: the Hub must hear that, or it takes the run for over.
+        let work = run.work.unwrap();
+        assert_eq!(
+            (work.last_run_id.as_str(), work.status.as_str()),
+            ("run:t1:3", "running")
+        );
         for other in [None, Some("run:t1:2"), Some("run:t1:9")] {
             let mut asked = call();
             asked.run_id = other.map(str::to_owned);

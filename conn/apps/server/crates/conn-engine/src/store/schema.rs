@@ -546,6 +546,10 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
         .map_err(err)?;
         tx.commit().map_err(err)?;
     }
+    if !has_column(conn, "orbit_task_wake_deliveries", "lasting")? {
+        conn.execute_batch("ALTER TABLE orbit_task_wake_deliveries ADD COLUMN lasting TEXT;")
+            .map_err(err)?;
+    }
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS orbit_wakes_by_message
            ON orbit_task_wake_deliveries(thread_id, wake_id);

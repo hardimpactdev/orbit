@@ -317,6 +317,23 @@ pub struct RunState {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_reason: Option<TurnFailureReason>,
+    /// Where the run's work stands. `None` from a Conn Server or agent that does not say: then a run that was cut off may
+    /// still go on in another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<RunWork>,
+}
+
+/// Where the work of a run stands. A Conn Server restart cuts a run and goes on with it in a later one, and the notice of
+/// background work that ended starts one too. Nobody sent those a message, so they are the first run's work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunWork {
+    /// The run that somebody's message started.
+    pub first_run_id: String,
+    /// The newest run that has the work, which is the first one while no other took it over.
+    pub last_run_id: String,
+    /// The status of that newest run.
+    pub status: String,
 }
 
 impl ThreadActivity {
@@ -812,8 +829,51 @@ pub struct DeliveredTask {
     pub pull_request: Option<DeliveredPullRequest>,
     pub next_task_key: Option<String>,
     pub summary: Option<String>,
+    /// The agent turn that runs now. Conn Server attaches it to the owner thread as a subagent. An older Hub leaves it
+    /// out, and an older agent or Conn Server drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_agent: Option<DeliveredAgent>,
+    /// The turn that this event brings the result of. Its task instance sleeps, so Conn Server cannot read it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_agent: Option<FinishedAgent>,
     /// RFC 3339 in UTC with nine fraction digits.
     pub updated_at: String,
+}
+
+/// An agent turn that ended, with what it left.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinishedAgent {
+    #[serde(flatten)]
+    pub agent: DeliveredAgent,
+    pub status: TurnEnd,
+    /// The run's last reply, redacted, or why there is none.
+    pub summary: String,
+    /// The Hub sent the run its prompt, so the thread gets the turn with its result also when it never had it. Otherwise
+    /// the result is only for a subagent the thread has: its own message, or the agent's background work, started the run.
+    #[serde(default)]
+    pub attach: bool,
+}
+
+/// How the run of a [`FinishedAgent`] ended, in Conn's words for a delegated task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnEnd {
+    Completed,
+    Failed,
+    Interrupted,
+}
+
+/// A task agent's turn: the run and thread on the task instance's own Conn Server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveredAgent {
+    pub environment_id: String,
+    pub thread_id: String,
+    pub run_id: String,
+    /// `implementer` or `reviewer`.
+    pub role: String,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -948,6 +1008,35 @@ mod tests {
         });
         let delivery: TaskDelivery = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(serde_json::to_value(&delivery).unwrap(), wire);
+        // An older Hub names no agent, and a task without a running turn sends none.
+        assert_eq!(delivery.task.active_agent, None);
+
+        let mut wire = wire;
+        wire["eventKind"] = "state_changed".into();
+        wire["wake"] = false.into();
+        wire["task"]["activeAgent"] = serde_json::json!({
+            "environmentId": "env-2", "threadId": "t2", "runId": "run:t2:1", "role": "reviewer",
+            "title": "Reviewer agent · Fix the menu"});
+        let delivery: TaskDelivery = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            delivery.task.active_agent.as_ref().unwrap().run_id,
+            "run:t2:1"
+        );
+        assert_eq!(serde_json::to_value(&delivery).unwrap(), wire);
+        let mut ended = wire["task"]["activeAgent"].clone();
+        wire["task"]["activeAgent"] = serde_json::Value::Null;
+        let delivery: TaskDelivery = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(delivery.task.active_agent, None);
+        assert_eq!(delivery.task.finished_agent, None);
+
+        ended["status"] = "completed".into();
+        ended["summary"] = "The menu is fixed.".into();
+        ended["attach"] = true.into();
+        wire["task"]["finishedAgent"] = ended.clone();
+        let delivery: TaskDelivery = serde_json::from_value(wire).unwrap();
+        let finished = delivery.task.finished_agent.unwrap();
+        assert_eq!(finished.status, TurnEnd::Completed);
+        assert_eq!(serde_json::to_value(finished).unwrap(), ended);
     }
 
     #[test]

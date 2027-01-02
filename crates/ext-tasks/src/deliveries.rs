@@ -5,10 +5,17 @@
 //! in between. So no step of the workflow names an event, and a change that rolls back tells nothing. The owner's other
 //! open tasks are compared too, as their place in the queue or chain moves with this one.
 //!
+//! An accepted agent turn is such a change: the owner is told the turn (`activeAgent`), and its Conn Server attaches it as
+//! a subagent and wakes the owner when it ends. So an event about the end of a turn that was attached is sent without a
+//! wake ([`Facts::ended_run`]). The event that tells a turn, and the one that brings its result from a sleeping task
+//! instance, wait for their answer whatever follows them ([`turns`]): only the end of the ownership or a cancel takes
+//! them back.
+//!
 //! [`dispatch`] sends the rows. `merged` and `cancelled` are a task's last event: nothing follows them.
 
 mod dispatch;
 mod facts;
+mod turns;
 
 use std::time::Duration;
 
@@ -22,6 +29,7 @@ use self::dispatch::is_recovering;
 pub(crate) use self::dispatch::settled;
 pub(crate) use self::dispatch::{Dispatcher, recovering, retry_due, returned};
 use self::facts::{Facts, Seen};
+pub(crate) use self::turns::{confirm, threads};
 use crate::{
     owner::Owner,
     store::{self, Row, sql},
@@ -108,7 +116,7 @@ async fn observe_others(owner: &Owner, task: i64) -> HostResult<()> {
     .map(|row| row.try_get(0).map_err(store::Error::from))
     .collect::<store::Result<_>>()?;
     for other in others {
-        tell(&tasks::find(other).await?, told(other).await?).await?;
+        Box::pin(tell(&tasks::find(other).await?, told(other).await?)).await?;
     }
     Ok(())
 }
@@ -119,10 +127,15 @@ async fn tell(task: &Row, told: Option<Told>) -> HostResult<()> {
     if told.as_ref().map_or(ended, |told| told.ended) {
         return Ok(());
     }
-    let facts = Facts::read(task).await?;
+    let mut facts = Facts::read(task).await?;
     let same = told
         .as_ref()
         .is_some_and(|told| Some(&told.owner) == task.owner.as_ref());
+    if same {
+        facts.follow(told.as_ref().and_then(|told| told.seen.as_ref()));
+    } else {
+        turns::forget(task.id).await?;
+    }
     let kind = if same {
         facts.event(told.as_ref().and_then(|told| told.seen.as_ref()))
     } else {
@@ -132,6 +145,7 @@ async fn tell(task: &Row, told: Option<Told>) -> HostResult<()> {
                 task,
                 TaskEventKind::OwnerUnbound,
                 facts.unbound(),
+                About::default(),
             )
             .await?;
         }
@@ -145,10 +159,53 @@ async fn tell(task: &Row, told: Option<Told>) -> HostResult<()> {
             .map_err(store::Error::from)?;
         return Ok(());
     };
+    // Nobody can read the agents' threads in an instance that sleeps, or that the end of the task removes.
+    let gone = facts.asleep() || kind == Some(TaskEventKind::Merged);
+    if gone && kind != Some(TaskEventKind::Cancelled) {
+        // The end of the task cut off the turn that ran when its owner was last told.
+        let cut_off = told
+            .as_ref()
+            .and_then(|told| told.seen.as_ref())
+            .filter(|_| ended)
+            .and_then(Seen::active_agent);
+        let running = facts
+            .active_agent()
+            .or(cut_off)
+            .map(|agent| agent.run_id.as_str());
+        for result in turns::take_results(task.id, running).await? {
+            let run = result.agent.run_id.clone();
+            let about = About {
+                turn: Some(&run),
+                ..About::default()
+            };
+            let event = facts.with_result(result);
+            enqueue(owner, task, TaskEventKind::StateChanged, event, about).await?;
+        }
+    }
     let Some(kind) = kind else {
         return Ok(());
     };
-    enqueue(owner, task, kind, facts.told(kind)).await?;
+    let accepted = match facts.active_agent() {
+        Some(agent) if !turns::known(task.id, &agent.run_id).await? => Some(agent),
+        _ => None,
+    };
+    if accepted.is_none() || kind != TaskEventKind::StateChanged {
+        let about = About {
+            ended: facts.ended_run(kind),
+            ..About::default()
+        };
+        enqueue(owner, task, kind, facts.told(kind), about).await?;
+    }
+    // After a wake of the same change: a new thread has no run to hold the subagent before it.
+    if let Some(agent) = accepted {
+        let about = About {
+            turn: Some(&agent.run_id),
+            ..About::default()
+        };
+        let event = facts.told(TaskEventKind::StateChanged);
+        let sequence = enqueue(owner, task, TaskEventKind::StateChanged, event, about).await?;
+        turns::tell(task.id, agent, sequence).await?;
+    }
     let seen = serde_json::to_string(facts.seen())
         .map_err(|error| crate::database_error(laravel::Error::msg(error.to_string())))?;
     sql(
@@ -167,14 +224,26 @@ async fn tell(task: &Row, told: Option<Told>) -> HostResult<()> {
     Ok(())
 }
 
-/// Replace only pending snapshots of this task lifetime. A silent update must leave any wake or settlement intact.
+/// What an event says about one agent turn.
+#[derive(Debug, Clone, Copy, Default)]
+struct About<'a> {
+    /// It tells this run, or brings its result: see `task_deliveries.turn_run`.
+    turn: Option<&'a str>,
+    /// It reports the end of this run.
+    ended: Option<&'a str>,
+}
+
+/// Replace only pending snapshots of this task lifetime, and an earlier event of the same kind. Each wake is an outcome of
+/// its own: another one does not replace it, and the sender drops it once it no longer holds. A settlement replaces them
+/// all, but only the end of the ownership or a cancel takes back what waits about a turn. Answers the event's sequence.
 async fn enqueue(
     owner: &Owner,
     row: &Row,
     kind: TaskEventKind,
     task: DeliveredTask,
-) -> HostResult<()> {
-    enqueue_at(owner, row, kind, task, Utc::now()).await
+    about: About<'_>,
+) -> HostResult<i64> {
+    enqueue_at(owner, row, kind, task, about, Utc::now()).await
 }
 
 async fn enqueue_at(
@@ -182,8 +251,9 @@ async fn enqueue_at(
     row: &Row,
     kind: TaskEventKind,
     task: DeliveredTask,
+    about: About<'_>,
     created_at: DateTime<Utc>,
-) -> HostResult<()> {
+) -> HostResult<i64> {
     // A node_offline wake replaces a pending stall here, before the sender can discard it.
     if row.node_offline()
         && kind == TaskEventKind::NeedsAttention
@@ -193,22 +263,30 @@ async fn enqueue_at(
     }
     sql("DELETE FROM task_deliveries
          WHERE state = 'pending' AND environment_id = ?1 AND thread_id = ?2 AND task_id = ?3 AND created_at >= ?4
-           AND (?5 OR kind = 'state_changed')")?
+           AND (?5 OR kind = 'state_changed' OR kind = ?7) AND (?6 OR turn_run IS NULL)")?
     .bind(&owner.environment_id)
     .bind(&owner.thread_id)
     .bind(row.id)
     .bind(store::ts(row.created_at))
-    .bind(kind.wakes() || kind == TaskEventKind::OwnerUnbound)
+    .bind(matches!(
+        kind,
+        TaskEventKind::OwnerUnbound | TaskEventKind::Cancelled | TaskEventKind::Merged
+    ))
+    .bind(matches!(
+        kind,
+        TaskEventKind::OwnerUnbound | TaskEventKind::Cancelled
+    ))
+    .bind(kind.as_str())
     .statement()
     .await
     .map_err(store::Error::from)?;
     let text = serde_json::to_string(&task)
         .map_err(|error| crate::database_error(laravel::Error::msg(error.to_string())))?;
     let now = Utc::now();
-    sql(
+    let sequence = sql(
         "INSERT INTO task_deliveries
-             (task_id, environment_id, thread_id, kind, task, next_attempt_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6)",
+             (task_id, environment_id, thread_id, kind, task, ended_run, turn_run, next_attempt_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?8, ?9, ?6, ?7, ?6) RETURNING sequence",
     )?
     .bind(task.task_id)
     .bind(&owner.environment_id)
@@ -217,24 +295,35 @@ async fn enqueue_at(
     .bind(text)
     .bind(store::ts(now))
     .bind(store::ts(created_at))
-    .statement()
+    .bind(about.ended)
+    .bind(about.turn)
+    .scalar::<i64>()
     .await
-    .map_err(store::Error::from)?;
+    .map_err(store::Error::from)?
+    .ok_or_else(|| crate::database_error(laravel::Error::msg("missing event sequence")))?;
     let owner = owner.clone();
     laravel::db::after_commit(move || async move {
         dispatch::wake(owner).await;
         Ok(())
     })
     .await
-    .map_err(crate::database_error)
+    .map_err(crate::database_error)?;
+    Ok(sequence)
 }
 
 /// Tells the owner of `task` that it no longer owns the task, in the transaction that deletes it and before it does.
 pub(crate) async fn deleting(task: &Row) -> HostResult<()> {
     let told = told(task.id).await?;
     if let Some(owner) = told.map(|told| told.owner).as_ref().or(task.owner.as_ref()) {
-        let facts = Facts::read(task).await?;
-        enqueue(owner, task, TaskEventKind::OwnerUnbound, facts.unbound()).await?;
+        let task_left = Box::pin(Facts::read(task)).await?.unbound();
+        enqueue(
+            owner,
+            task,
+            TaskEventKind::OwnerUnbound,
+            task_left,
+            About::default(),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -358,7 +447,9 @@ async fn long_turn(task: i64, now: DateTime<Utc>, limit: Duration) -> HostResult
         elapsed.as_secs() / 60,
         event.stage
     ));
-    enqueue_at(owner, &row, TaskEventKind::TurnStalled, event, now).await
+    let about = About::default();
+    enqueue_at(owner, &row, TaskEventKind::TurnStalled, event, about, now).await?;
+    Ok(())
 }
 
 #[cfg(test)]

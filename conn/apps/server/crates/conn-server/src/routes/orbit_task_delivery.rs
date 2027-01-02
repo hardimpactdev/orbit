@@ -1,6 +1,7 @@
 //! `POST /api/orbit/tasks/deliver`: one event of an Orbit task for the thread that owns it. It
 //! keeps the thread's `orbitTasks` and pull request links current, wakes the thread when the
-//! event asks for it, and settles it when its last task chain has merged.
+//! event asks for it, attaches the agent turn that runs now as a subagent, and settles the thread
+//! when its last task chain has merged.
 
 use axum::{
     Json,
@@ -10,8 +11,8 @@ use axum::{
 };
 use conn_contract::{ThreadOrbitTask, from_json};
 use conn_engine::{
-    Engine, EngineError, OrbitChainEnd, OrbitCompletion, OrbitSettleTarget, OrbitTaskChange,
-    OrbitTaskSync, OrbitWakeOutcome, orbit_wake_id,
+    Engine, EngineError, OrbitAgentTurn, OrbitChainEnd, OrbitCompletion, OrbitResult,
+    OrbitSettleTarget, OrbitTaskChange, OrbitTaskSync, OrbitWakeOutcome, orbit_wake_id,
 };
 use conn_source_control::registry::{
     parse_change_request_url,
@@ -24,6 +25,8 @@ use crate::AppState;
 
 /// The longest event key and kind, in bytes.
 const MAX_EVENT_BYTES: usize = 200;
+/// The longest field of an agent turn, in bytes: above an id or a role, and a task's title.
+const MAX_AGENT_BYTES: usize = 2_000;
 /// The most characters of the Hub's summary one wake carries.
 const MAX_SUMMARY_CHARS: usize = 4_000;
 
@@ -64,7 +67,22 @@ struct Task {
     pull_request: Option<PullRequest>,
     next_task_key: Option<String>,
     summary: Option<String>,
+    /// The agent turn that runs now. A Hub from before subagent attachment sends none.
+    active_agent: Option<OrbitAgentTurn>,
+    /// The turn that this event brings the result of, from a task instance that sleeps.
+    finished_agent: Option<FinishedTurn>,
     updated_at: String,
+}
+
+#[derive(Deserialize)]
+struct FinishedTurn {
+    #[serde(flatten)]
+    turn: OrbitAgentTurn,
+    status: String,
+    summary: String,
+    /// The thread gets the turn with its result when it does not have it.
+    #[serde(default)]
+    attach: bool,
 }
 
 #[derive(Deserialize)]
@@ -122,11 +140,30 @@ pub(super) async fn deliver(
     } else {
         false
     };
+    // After the wake, so a thread without a run has the wake's to hold the subagent.
+    let attached = request.attach(&state, &sync).await?;
+    request.finish(&state, &sync).await?;
     if synced.settles {
         // Also on a repeat: the first attempt may have stopped after its message.
         request.settle(&state, engine).await;
     }
-    Ok(Json(json!({"posted": posted, "synced": true})))
+    let mut answer = json!({"posted": posted, "synced": true});
+    if let Some(attached) = attached {
+        answer["attached"] = json!(attached);
+    }
+    Ok(Json(answer))
+}
+
+fn is_valid_turn(turn: &OrbitAgentTurn) -> bool {
+    [
+        &turn.environment_id,
+        &turn.thread_id,
+        &turn.run_id,
+        &turn.role,
+        &turn.title,
+    ]
+    .iter()
+    .all(|text| !text.is_empty() && text.len() <= MAX_AGENT_BYTES)
 }
 
 impl Delivery {
@@ -136,6 +173,56 @@ impl Delivery {
             .all(|text| !text.is_empty() && text.len() <= MAX_EVENT_BYTES)
             && i64::try_from(self.sequence).is_ok_and(|sequence| sequence > 0)
             && conn_support::time::utc_nanos_from_iso(&self.task.updated_at).is_some()
+            && self.task.active_agent.as_ref().is_none_or(is_valid_turn)
+            && self.task.finished_agent.as_ref().is_none_or(|ended| {
+                is_valid_turn(&ended.turn)
+                    && ["completed", "failed", "interrupted"].contains(&ended.status.as_str())
+            })
+    }
+
+    /// Makes the agent turn that runs now a subagent of the thread. Answers whether its end wakes
+    /// the thread from here, which the Hub then leaves to Conn; `None` when the event names no
+    /// turn, or the task is no longer the thread's. A repeat changes nothing.
+    async fn attach(
+        &self,
+        state: &AppState,
+        sync: &OrbitTaskSync,
+    ) -> Result<Option<bool>, Response> {
+        let Some(turn) = &self.task.active_agent else {
+            return Ok(None);
+        };
+        let (OrbitTaskChange::Upsert(_), Some(mcp)) = (&sync.change, &state.deps.mcp) else {
+            return Ok(Some(false));
+        };
+        let attached = mcp
+            .attach_orbit_agent(&self.thread_id, sync, turn)
+            .await
+            .map_err(|error| failed(&error))?;
+        if !attached {
+            eprintln!(
+                "conn-server: orbit task {}: its {} turn is no subagent of its owner thread",
+                self.task.task_id, turn.role
+            );
+        }
+        Ok(Some(attached))
+    }
+
+    /// Ends the subagent of the turn whose result the event brings, which wakes the thread. A
+    /// repeat changes nothing, as the first result stands.
+    async fn finish(&self, state: &AppState, sync: &OrbitTaskSync) -> Result<(), Response> {
+        let (Some(ended), OrbitTaskChange::Upsert(_), Some(mcp)) =
+            (&self.task.finished_agent, &sync.change, &state.deps.mcp)
+        else {
+            return Ok(());
+        };
+        let result = OrbitResult {
+            status: ended.status.clone(),
+            text: ended.summary.clone(),
+            attach: ended.attach,
+        };
+        mcp.finish_orbit_agent(&self.thread_id, sync, &ended.turn, &result)
+            .await
+            .map_err(|error| failed(&error))
     }
 
     fn wake_id(&self) -> String {
@@ -162,7 +249,8 @@ impl Delivery {
             updated_at: self.task.updated_at.clone(),
             change: match self.event_kind.as_str() {
                 "owner_unbound" => OrbitTaskChange::Unbound,
-                "merged" | "cancelled" => OrbitTaskChange::Ended,
+                "merged" => OrbitTaskChange::Ended,
+                "cancelled" => OrbitTaskChange::Cancelled,
                 _ => OrbitTaskChange::Upsert(Box::new(self.owned_task())),
             },
             completes,
@@ -238,7 +326,10 @@ impl Delivery {
             "dispatchMode": {"type": "queue_after_active"}, "createdBy": "user", "creationSource": "server",
         }))
         .map_err(|error| failed(&error.to_string()))?;
-        match engine.post_orbit_wake(command, sync, &self.event_key).await {
+        match engine
+            .post_orbit_wake(command, sync, &self.event_key, self.lasting())
+            .await
+        {
             Ok(outcome) => Ok(outcome),
             // The state is synced; the message waits until someone unarchives the thread.
             Err(EngineError::Rejected(error))
@@ -257,6 +348,16 @@ impl Delivery {
                 Err(failed(&format!("{error:?}")))
             }
         }
+    }
+
+    /// The event's kind when it tells an outcome that stays true whatever follows: the task
+    /// instance is ready, a check passed or a head was published. The Hub sends each only while
+    /// it holds. Every other wake, a gate's too, says where the task stands, which a later one
+    /// replaces.
+    fn lasting(&self) -> Option<&str> {
+        let outcome = ["instance_ready", "implement_finished", "pr_published"];
+        (self.task.gate.is_none() && outcome.contains(&self.event_kind.as_str()))
+            .then_some(self.event_kind.as_str())
     }
 
     /// The wake. It names the task by its key only: the numeric id reads like the key's number.

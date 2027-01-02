@@ -18,7 +18,7 @@ use crate::{
     store::{self as tasks_store, summary::AgentLink},
     task_checks, tasks, wake,
 };
-use orbit_proto::instance_check::Commit;
+use orbit_proto::{conn::DeliveredAgent, instance_check::Commit};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -455,6 +455,15 @@ pub(crate) struct RunningTurn {
     pub last_progress_at: DateTime<Utc>,
 }
 
+/// The agent of the step a task is at, whose run Conn accepted.
+#[derive(Debug, Clone)]
+pub(crate) struct AcceptedTurn {
+    pub agent: i64,
+    pub run_id: String,
+    /// Orbit ended the turn: it was decided, or given up.
+    pub terminal: bool,
+}
+
 /// Where the workflow of a task stands, for its owner.
 #[derive(Debug, Default)]
 pub(crate) struct Standing {
@@ -462,6 +471,9 @@ pub(crate) struct Standing {
     /// The commit in check, in review, approved or decided on.
     pub commit: Option<Commit>,
     pub turn: Option<RunningTurn>,
+    pub accepted: Option<AcceptedTurn>,
+    /// The task is in the edit loop of an annotation batch, which has no gates.
+    pub edits: bool,
 }
 
 /// Reads where `task` stands. A task without a readable workflow stands nowhere.
@@ -500,6 +512,20 @@ pub(crate) async fn standing(task: i64) -> HostResult<Standing> {
             }),
         _ => None,
     };
+    let accepted = match &workflow.step {
+        Step::Agent(ActiveAgent {
+            id,
+            turn: Turn::Accepted {
+                run_id, terminal, ..
+            },
+            ..
+        }) => Some(AcceptedTurn {
+            agent: *id,
+            run_id: run_id.clone(),
+            terminal: *terminal,
+        }),
+        _ => None,
+    };
     let gate = workflow.gate.as_deref();
     Ok(Standing {
         commit: gate
@@ -519,7 +545,28 @@ pub(crate) async fn standing(task: i64) -> HostResult<Standing> {
             })
         }),
         turn,
+        accepted,
+        edits: workflow.interactive.is_some(),
     })
+}
+
+/// The accepted turn `turn` of a task titled `title`, as its owner is told it: where it runs in Conn.
+pub(crate) async fn delivered_agent(
+    turn: &AcceptedTurn,
+    title: &str,
+) -> HostResult<Option<DeliveredAgent>> {
+    let agent = store::agent(turn.agent).await?;
+    let role = agent.role();
+    Ok(agent
+        .environment_id
+        .zip(agent.conversation_id)
+        .map(|(environment_id, thread_id)| DeliveredAgent {
+            environment_id,
+            thread_id,
+            run_id: turn.run_id.clone(),
+            role: role.as_str().to_owned(),
+            title: format!("{} · {title}", role.label()),
+        }))
 }
 
 /// The prompt of the turn the gate holds, for an authorized read of the task.

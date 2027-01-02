@@ -49,6 +49,8 @@ pub(super) type HistoryAnswer = Arc<
         + Sync,
 >;
 
+pub(super) type RunStates = Arc<dyn Fn(&str) -> ThreadActivity + Send + Sync>;
+
 /// How core's create of a Linux copy ends.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum CreateEnd {
@@ -191,6 +193,10 @@ pub(crate) struct Fake {
     pub(super) history: Mutex<Option<HistoryAnswer>>,
     pub(super) history_calls: Mutex<Vec<orbit_proto::rpc::TaskHistory>>,
     pub(super) history_delay: Mutex<Option<Duration>>,
+    /// What Conn says about a thread when it is asked for the state of one run, while set.
+    pub(super) run_states: Mutex<Option<RunStates>>,
+    /// Accepted runs are named as Conn names them, `run:<thread>:<n>`.
+    pub(super) conn_runs: std::sync::atomic::AtomicBool,
     /// What a usage reading answers, while set; otherwise Conn has no metrics.
     metrics_reply: Mutex<Option<orbit_proto::rpc::TaskMetricsReply>>,
     /// Lock keys another request holds now: `try_lock` refuses them, as the Hub does.
@@ -1041,10 +1047,15 @@ impl Host for Fake {
                     }
                 }
             };
+            let run_id = if self.conn_runs.load(std::sync::atomic::Ordering::SeqCst) {
+                format!("run:{thread_id}:{turn}")
+            } else {
+                format!("run-{turn}")
+            };
             Ok(AcceptedTaskTurn {
                 environment_id: "env".into(),
                 thread_id,
-                run_id: format!("run-{turn}"),
+                run_id,
             })
         })
     }
@@ -1099,11 +1110,13 @@ impl Host for Fake {
         event: orbit_proto::conn::TaskDelivery,
     ) -> BoxFuture<'_, HostResult<rpc::TaskDeliverReply>> {
         let posted = event.wake;
+        let attached = event.task.active_agent.is_some();
         self.deliveries.lock().unwrap().push(event);
         let reply = self.delivery_replies.lock().unwrap().pop_front();
         let reply = reply.unwrap_or(rpc::TaskDeliverReply::Delivered {
             posted,
             synced: true,
+            attached,
         });
         let gate = self.delivery_gate.lock().unwrap().take();
         Box::pin(async move {
@@ -1290,10 +1303,18 @@ impl Host for Fake {
         _instance_id: i64,
         _environment_id: &'a str,
         _thread_id: &'a str,
-        _run_id: &'a str,
+        run_id: &'a str,
         base_commit: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<TaskTurnStatus>> {
         Box::pin(async move {
+            let about_run = self.run_states.lock().unwrap().clone();
+            if let Some(about_run) = about_run {
+                return Ok(TaskTurnStatus::Active {
+                    usage: None,
+                    line_diff: None,
+                    activity: Some(Box::new(about_run(run_id))),
+                });
+            }
             self.metrics_bases
                 .lock()
                 .unwrap()
@@ -4021,6 +4042,7 @@ fn run_answer(run: &str, status: &str, reason: Option<TurnFailureReason>) -> Thr
             error_class: reason.map(|_| "provider_error".into()),
             error_code: reason.map(|_| "api_error_529".into()),
             error_reason: reason,
+            work: None,
         }),
         ..ThreadActivity::default()
     }

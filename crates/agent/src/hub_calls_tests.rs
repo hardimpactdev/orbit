@@ -87,6 +87,7 @@ impl rpc::Handler for Desk {
         Ok(rpc::TaskDeliverReply::Delivered {
             posted: call.event.wake,
             synced: call.event.sequence == 9,
+            attached: false,
         })
     }
     async fn task_turn(&self, call: rpc::TaskTurn) -> Result<rpc::TaskTurnReply, String> {
@@ -545,6 +546,7 @@ fn valid_calls() -> Vec<Case> {
             Ok(rpc::TaskDeliverReply::Delivered {
                 posted: true,
                 synced: true,
+                attached: false,
             }),
         ),
         valid(&rpc::TaskReviewReady {}, Ok(true)),

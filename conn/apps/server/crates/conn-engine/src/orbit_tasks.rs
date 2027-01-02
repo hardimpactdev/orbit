@@ -9,6 +9,10 @@
 //! removed stays removed, also after the command's receipt expired.
 //! `orbit_task_wake_deliveries` keeps which events woke the thread, so a retry never wakes it
 //! again, also after the message's receipt expired.
+//!
+//! A turn of a task's agent is an ordinary remote task of the owner thread ([`attach_agent`]).
+//! Its row names the Orbit task in [`ROW_TASK`], and so does the row of a follow-up sent to the
+//! agent's thread. Every removal of the task releases those rows.
 
 use conn_contract::ThreadOrbitTask;
 use conn_source_control_core::registry::thread_keys::ThreadPullRequestKey;
@@ -17,10 +21,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::commands::{
-    CommandError, Outcome, decode, finish_run, is_live, live_thread, patch_thread, reject, settle,
-    thread_pull_request_link,
+    CommandError, Effect, Outcome, decode, finish_run, is_live, live_thread, patch_thread, reject,
+    settle, thread_pull_request_link,
 };
-use crate::store::{StoreResult, Tx, err};
+use crate::store::{Draft, StoreResult, Tx, err};
+use crate::{families, membership};
 
 pub(crate) const FIELD: &str = "orbitTasks";
 /// The internal command: never a contract command, so no client can dispatch it.
@@ -35,6 +40,16 @@ pub(crate) const COMPLETION: &str = "orbitCompletion";
 const DELIVERY: &str = "orbitDelivery";
 /// The field that holds a wake's event key, next to [`DELIVERY`].
 const WAKE_EVENT: &str = "orbitWakeEvent";
+/// The field of a wake that holds its kind when it is lasting, see [`mark_wake`].
+const WAKE_LASTING: &str = "orbitWakeLasting";
+/// The field that holds the [`OrbitResult`] of an agent turn, next to [`AGENT_TURN`].
+const AGENT_RESULT: &str = "orbitAgentResult";
+/// The field that makes a remote task request the attachment of an [`OrbitAgentTurn`], next to
+/// [`DELIVERY`].
+pub(crate) const AGENT_TURN: &str = "orbitAgentTurn";
+/// The field of a remote task's row that holds the id of the Orbit task whose agent it follows.
+/// Each such row stands for exactly one run of the agent's thread.
+pub(crate) const ROW_TASK: &str = "orbitTaskId";
 /// Why [`admit`] refuses a write. Never recorded, and never shown to a caller.
 pub(crate) const SUPERSEDED: &str = "\u{0}orbit delivery superseded";
 pub(crate) const DELIVERED: &str = "\u{0}orbit wake delivered";
@@ -42,6 +57,7 @@ pub(crate) const DELIVERED: &str = "\u{0}orbit wake delivered";
 const MAX_SHOWN: usize = 100;
 
 const WAKE: &str = "orbit-task-wake";
+const AGENT: &str = "orbit-task-agent";
 const SETTLE: &str = "orbit-task-settle";
 
 const PENDING: &str = "pending";
@@ -84,6 +100,7 @@ CREATE TABLE IF NOT EXISTS orbit_task_pr_links (
 ) WITHOUT ROWID;
 -- `run_id` is the original run for settlement. The message id (`wake_id`) stays with
 -- the wake through promotion and steer recovery. Older rows only recorded the origin.
+-- `lasting`: the kind of a wake that other kinds do not replace, see `mark_wake`.
 CREATE TABLE IF NOT EXISTS orbit_task_wake_deliveries (
   thread_id   TEXT NOT NULL,
   event_key   TEXT NOT NULL,
@@ -94,6 +111,7 @@ CREATE TABLE IF NOT EXISTS orbit_task_wake_deliveries (
   updated_at  TEXT,
   is_terminal INTEGER,
   revoked     INTEGER NOT NULL DEFAULT 0,
+  lasting     TEXT,
   PRIMARY KEY (thread_id, event_key)
 ) WITHOUT ROWID;
 ";
@@ -119,8 +137,10 @@ pub enum OrbitTaskChange {
     Upsert(Box<ThreadOrbitTask>),
     /// The thread no longer owns the task.
     Unbound,
-    /// The task merged or was cancelled.
+    /// The task merged. What its agents said before is still the thread's.
     Ended,
+    /// The task was cancelled.
+    Cancelled,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -159,7 +179,10 @@ impl OrbitTaskSync {
         Some(Version {
             sequence: i64::try_from(self.sequence).ok()?,
             updated_at: conn_support::time::utc_nanos_from_iso(&self.updated_at)?,
-            is_terminal: self.change == OrbitTaskChange::Ended,
+            is_terminal: matches!(
+                self.change,
+                OrbitTaskChange::Ended | OrbitTaskChange::Cancelled
+            ),
         })
     }
 
@@ -182,6 +205,87 @@ struct Version {
     sequence: i64,
     updated_at: String,
     is_terminal: bool,
+}
+
+/// The agent turn of a task that runs now, in its task instance's environment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrbitAgentTurn {
+    pub environment_id: String,
+    pub thread_id: String,
+    pub run_id: String,
+    pub role: String,
+    pub title: String,
+}
+
+/// What an agent turn left that ended where this server cannot read it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrbitResult {
+    /// `completed`, `failed` or `interrupted`.
+    pub status: String,
+    pub text: String,
+    /// The thread gets the turn with its result when it does not have it.
+    pub attach: bool,
+}
+
+/// Whether `row` follows one run of an Orbit task's agent.
+pub fn is_orbit_run(row: &Value) -> bool {
+    row[ROW_TASK].is_i64()
+}
+
+impl OrbitAgentTurn {
+    /// Names the turn within its owner thread, so the thread has one task for it however often
+    /// it is told.
+    fn key(&self, task_id: i64) -> String {
+        format!(
+            "{AGENT}:{task_id}:{}:{}:{}",
+            self.environment_id, self.thread_id, self.run_id
+        )
+    }
+
+    fn runs_in(&self, row: &Value) -> bool {
+        row["remoteChild"]["environmentId"] == self.environment_id.as_str()
+            && row["remoteChild"]["threadId"] == self.thread_id.as_str()
+    }
+
+    /// The task among `rows` whose end wakes, or woke, the thread for this turn: its own, or one
+    /// an agent attached to the same run. An open one without a run follows the newest.
+    pub fn followed<'a>(&self, rows: &'a [Value]) -> Option<&'a Value> {
+        rows.iter().find(|row| {
+            let run = &row["remoteChild"]["runId"];
+            row["origin"] == "app_owned"
+                && self.runs_in(row)
+                && row["detachedAt"].is_null()
+                && (*run == self.run_id.as_str() || (run.is_null() && row["result"].is_null()))
+        })
+    }
+
+    /// The command that attaches the turn as delivery `sync` tells it, or ends it with `result`.
+    /// `label` names the environment.
+    pub(crate) fn command(
+        &self,
+        thread_id: &str,
+        sync: &OrbitTaskSync,
+        label: &str,
+        result: Option<&OrbitResult>,
+    ) -> Value {
+        json!({
+            "type": "delegated_task.remote.request",
+            "commandId": format!("{AGENT}-attach:{}", conn_support::uuid_v4()),
+            "threadId": thread_id, "parentThreadId": thread_id,
+            "task": format!("Orbit task agent turn ({}): {}", self.role, self.title),
+            "title": self.title,
+            // The driver runs there, and the Hub does not name its model.
+            "driver": "remote", "modelSelection": {"instanceId": "remote", "model": "remote"},
+            "remoteChild": {
+                "environmentId": self.environment_id, "threadId": self.thread_id,
+                "label": label, "title": self.title, "runId": self.run_id,
+            },
+            "completionWake": "always", ROW_TASK: sync.task_id,
+            AGENT_TURN: self, DELIVERY: sync, AGENT_RESULT: result,
+        })
+    }
 }
 
 /// A thread after [`OrbitTaskSync`].
@@ -261,13 +365,23 @@ pub enum OrbitWakeOutcome {
 }
 
 /// Makes the `message.dispatch` in `command` the wake of event `event_key` of delivery `sync`.
-pub(crate) fn mark_wake(command: &mut Value, sync: &OrbitTaskSync, event_key: &str) {
+/// A wake replaces the task's earlier ones, which say where the task no longer stands. `lasting`
+/// names the kind of one that tells an outcome instead, such as a passed check: that stays true
+/// beside what came later, so only a newer wake of its kind or the end of the ownership does.
+pub(crate) fn mark_wake(
+    command: &mut Value,
+    sync: &OrbitTaskSync,
+    event_key: &str,
+    lasting: Option<&str>,
+) {
     command[DELIVERY] = json!(sync);
     command[WAKE_EVENT] = json!(event_key);
+    command[WAKE_LASTING] = json!(lasting);
 }
 
 pub(crate) struct Wake {
     event_key: String,
+    lasting: Option<String>,
     task_id: i64,
     version: Version,
 }
@@ -282,6 +396,7 @@ pub(crate) fn wake_event(command: &Value) -> Result<Option<Wake>, CommandError> 
     };
     Ok(Some(Wake {
         event_key: event_key.to_owned(),
+        lasting: command[WAKE_LASTING].as_str().map(str::to_owned),
         task_id: sync.task_id,
         version,
     }))
@@ -305,7 +420,13 @@ pub(crate) fn admit(tx: &Tx<'_>, command: &Value) -> Result<(), CommandError> {
         }
         // A newer state alone need not wake the owner. Only a newer wake replaces this one.
         if let Some(version) = sync.version()
-            && newer_wake(tx.sql(), thread_id, sync.task_id, &version)?
+            && newer_wake(
+                tx.sql(),
+                thread_id,
+                sync.task_id,
+                &version,
+                command[WAKE_LASTING].as_str(),
+            )?
         {
             return reject(SUPERSEDED);
         }
@@ -376,6 +497,13 @@ pub(crate) fn sync(tx: &mut Tx<'_>, command: Value) -> Outcome {
             .map_err(err)?;
         cancel_stale_wakes(tx, &thread_id, sync.task_id)?;
     }
+    let effects = if sync.is_removal()
+        && record(tx.sql(), &thread_id, sync.task_id)?.is_some_and(|(stored, _)| stored == version)
+    {
+        release_agents(tx, &thread_id, &sync)?
+    } else {
+        vec![]
+    };
     let shown = shown(tx.sql(), &thread_id)?;
     if thread[FIELD].as_array().map_or(&[][..], Vec::as_slice) != shown {
         // `updatedAt` stays: a task that moves on is no activity in the thread.
@@ -403,7 +531,122 @@ pub(crate) fn sync(tx: &mut Tx<'_>, command: Value) -> Outcome {
         };
         record_completion(tx, &thread, &completion, end.wake, &version)?;
     }
-    Ok(vec![])
+    Ok(effects)
+}
+
+/// Attaches an [`OrbitAgentTurn`] to its owner thread: a remote task, as `attach_subagent` records
+/// one, under the thread's active run, else its latest, else none. The thread may be idle, as
+/// Orbit starts turns on its own. A task of the thread that follows the run already becomes the
+/// Orbit task's. It writes nothing when a newer delivery is recorded, or when the turn's end could
+/// not wake the thread: it is archived or settled. [`OrbitAgentTurn::followed`] then says which.
+/// With an [`OrbitResult`] the turn ends in the same write.
+pub(crate) fn attach_agent(tx: &mut Tx<'_>, mut command: Value) -> Outcome {
+    let thread_id = command["threadId"].as_str().unwrap_or_default().to_owned();
+    let sync: OrbitTaskSync = decode(command[DELIVERY].clone())?;
+    let turn: OrbitAgentTurn = decode(command[AGENT_TURN].clone())?;
+    let thread = live_thread(tx, &thread_id)?;
+    let current = record(tx.sql(), &thread_id, sync.task_id)?
+        .is_some_and(|(stored, removed)| !removed && Some(stored) == sync.version());
+    if !current {
+        return Ok(vec![]);
+    }
+    let rows = tx.entities(&thread_id, "subagents")?;
+    let result: Option<OrbitResult> = decode(command[AGENT_RESULT].clone())?;
+    if let Some(row) = turn.followed(&rows) {
+        let mut row = row.clone();
+        if row[ROW_TASK] != sync.task_id {
+            row[ROW_TASK] = json!(sync.task_id);
+            let run = row["runId"].as_str().map(str::to_owned);
+            tx.append(
+                Draft::new(&thread_id, "subagent.updated", row.clone())
+                    .run(run.as_deref())
+                    .without_instance(),
+            )?;
+        }
+        // The first result stands.
+        return match result {
+            Some(result) if row["result"].is_null() => end_turn(tx, &thread_id, row, &result),
+            _ => Ok(vec![]),
+        };
+    }
+    let key = turn.key(sync.task_id);
+    let id = families::task_node_id(&key);
+    // Let go before, when the thread lost the task during this turn.
+    let released = rows.iter().any(|row| row["id"] == id.as_str());
+    let takes = match &result {
+        // It needs no wake to be worth keeping: the thread has it once it is taken up again.
+        Some(result) => result.attach,
+        None => thread["archivedAt"].is_null() && !crate::is_settled(&thread),
+    };
+    if released || !takes {
+        return Ok(vec![]);
+    }
+    let run =
+        families::follow_up_owner_run(tx, &thread_id)?.filter(|run| run["rootNodeId"].is_string());
+    if let Some(run) = &run {
+        command["parentNodeId"] = run["rootNodeId"].clone();
+    }
+    families::record_remote(tx, &command, &key, &thread, run.as_ref())?;
+    match (result, tx.entity(&thread_id, "subagents", &id)?) {
+        (Some(result), Some(row)) => end_turn(tx, &thread_id, row, &result),
+        _ => Ok(vec![]),
+    }
+}
+
+/// Ends `row` with the result the Hub brought, which wakes the thread as its follower's would.
+/// Nothing is left to stop there.
+fn end_turn(tx: &mut Tx<'_>, thread_id: &str, mut row: Value, result: &OrbitResult) -> Outcome {
+    if !["completed", "failed", "interrupted"].contains(&result.status.as_str()) {
+        return reject("An agent turn ends completed, failed or interrupted.");
+    }
+    row["remoteChild"]["stoppedThere"] = json!(true);
+    Ok(families::finish_remote(
+        tx,
+        thread_id,
+        row,
+        &result.status,
+        &result.text,
+        "pending",
+    )?)
+}
+
+/// The thread no longer owns the task: it stops following the task's agents, with the follow-ups
+/// it sent them, and no wake of theirs reaches it. After a merge, what they said before still
+/// does. Their work is not stopped and their environment is not called: another owner may follow
+/// it, and the task instance may sleep.
+fn release_agents(
+    tx: &mut Tx<'_>,
+    thread_id: &str,
+    sync: &OrbitTaskSync,
+) -> StoreResult<Vec<Effect>> {
+    let agents: Vec<(Value, Value)> = tx
+        .entities(thread_id, "subagents")?
+        .iter()
+        .filter(|row| row[ROW_TASK] == sync.task_id)
+        .map(|row| {
+            let remote = &row["remoteChild"];
+            (remote["environmentId"].clone(), remote["threadId"].clone())
+        })
+        .collect();
+    if agents.is_empty() {
+        return Ok(vec![]);
+    }
+    let note = match sync.change {
+        OrbitTaskChange::Ended | OrbitTaskChange::Cancelled => {
+            "The Orbit task ended, so this thread no longer follows its agent."
+        }
+        OrbitTaskChange::Unbound | OrbitTaskChange::Upsert(_) => {
+            "This thread no longer owns the Orbit task, so it no longer follows its agent."
+        }
+    };
+    let merged = sync.change == OrbitTaskChange::Ended;
+    membership::release(tx, thread_id, note, None, |row| {
+        !(merged && row["result"].is_string())
+            && agents.iter().any(|(environment, thread)| {
+                row["remoteChild"]["environmentId"] == *environment
+                    && row["remoteChild"]["threadId"] == *thread
+            })
+    })
 }
 
 pub(crate) fn link_command(
@@ -448,7 +691,7 @@ fn write_record(
 ) -> StoreResult<()> {
     let task = match &sync.change {
         OrbitTaskChange::Upsert(task) => Some(json!(task).to_string()),
-        OrbitTaskChange::Unbound | OrbitTaskChange::Ended => None,
+        OrbitTaskChange::Unbound | OrbitTaskChange::Ended | OrbitTaskChange::Cancelled => None,
     };
     conn.execute(
         "INSERT INTO orbit_tasks
@@ -602,15 +845,18 @@ fn newest<'a>(runs: impl Iterator<Item = &'a Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Whether a wake newer than `version` replaces one that is `lasting`, or any when it is not.
 fn newer_wake(
     conn: &Connection,
     thread_id: &str,
     task_id: i64,
     version: &Version,
+    lasting: Option<&str>,
 ) -> StoreResult<bool> {
     conn.prepare_cached(
         "SELECT 1 FROM orbit_task_wake_deliveries WHERE thread_id = ?1 AND task_id = ?2
-         AND (sequence, updated_at, is_terminal) > (?3, ?4, ?5)",
+         AND (sequence, updated_at, is_terminal) > (?3, ?4, ?5)
+         AND (?6 IS NULL OR lasting = ?6 OR is_terminal)",
     )
     .and_then(|mut stmt| {
         stmt.exists(params![
@@ -618,7 +864,8 @@ fn newer_wake(
             task_id,
             version.sequence,
             version.updated_at,
-            version.is_terminal
+            version.is_terminal,
+            lasting
         ])
     })
     .map_err(err)
@@ -630,7 +877,7 @@ pub(crate) fn stale_wake(tx: &Tx<'_>, thread_id: &str, message_id: &str) -> Stor
     let conn = tx.sql();
     let wake = conn
         .prepare_cached(
-            "SELECT task_id, sequence, updated_at, is_terminal, revoked
+            "SELECT task_id, sequence, updated_at, is_terminal, revoked, lasting
              FROM orbit_task_wake_deliveries WHERE thread_id = ?1 AND wake_id = ?2",
         )
         .and_then(|mut stmt| {
@@ -640,15 +887,16 @@ pub(crate) fn stale_wake(tx: &Tx<'_>, thread_id: &str, message_id: &str) -> Stor
                     updated_at: row.get(2)?,
                     is_terminal: row.get(3)?,
                 };
-                Ok((row.get(0)?, version, row.get::<_, bool>(4)?))
+                let lasting = row.get::<_, Option<String>>(5)?;
+                Ok((row.get(0)?, version, row.get::<_, bool>(4)?, lasting))
             })
         })
         .optional()
         .map_err(err)?;
-    let Some((task_id, version, revoked)) = wake else {
+    let Some((task_id, version, revoked, lasting)) = wake else {
         return Ok(false);
     };
-    if revoked || newer_wake(conn, thread_id, task_id, &version)? {
+    if revoked || newer_wake(conn, thread_id, task_id, &version, lasting.as_deref())? {
         return Ok(true);
     }
     let Some((stored, true)) = record(conn, thread_id, task_id)? else {
@@ -781,8 +1029,9 @@ pub(crate) fn bind_wake(
     tx.sql()
         .execute(
             "INSERT INTO orbit_task_wake_deliveries
-               (thread_id, event_key, run_id, wake_id, task_id, sequence, updated_at, is_terminal)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+               (thread_id, event_key, run_id, wake_id, task_id, sequence, updated_at, is_terminal,
+                lasting)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 thread_id,
                 wake.event_key,
@@ -791,7 +1040,8 @@ pub(crate) fn bind_wake(
                 wake.task_id,
                 version.sequence,
                 version.updated_at,
-                version.is_terminal
+                version.is_terminal,
+                wake.lasting
             ],
         )
         .map_err(err)?;

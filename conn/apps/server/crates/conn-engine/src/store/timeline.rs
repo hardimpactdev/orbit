@@ -1,7 +1,7 @@
 //! Timeline reads: the bounded thread, history pages, the outline, jump windows and the
 //! transcript, each read row by row with the visibility rule and what a run fork inherits.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -788,36 +788,48 @@ impl StoreRead<'_> {
             [thread_id],
         )?;
         let pending_request_count = pending_rows.len();
-        let user_input_ids: Vec<&str> = pending_rows
+        let pending_ids: Vec<&str> = pending_rows
             .iter()
-            .filter(|request| request["kind"] == "user_input")
             .filter_map(|request| request["id"].as_str())
             .collect();
-        let asked_ids: HashSet<String> = if user_input_ids.is_empty() {
-            HashSet::new()
+        // The item each request shows in, which holds its questions and names its run.
+        let asked: HashMap<String, Value> = if pending_ids.is_empty() {
+            HashMap::new()
         } else {
             self.query_json(
                 "SELECT descriptor FROM history_rows INDEXED BY history_questions
                  WHERE thread_id = ?1 AND kind = 'turnItems'
                    AND descriptor ->> '$.type' IN ('user_input_request','approval_request')
                    AND descriptor ->> '$.requestId' IN (SELECT value FROM json_each(?2))",
-                params![thread_id, json!(user_input_ids).to_string()],
+                params![thread_id, json!(pending_ids).to_string()],
             )?
             .into_iter()
-            .filter(|item| item["type"] == "user_input_request")
-            .filter_map(|item| item["requestId"].as_str().map(str::to_owned))
+            .filter_map(|item| Some((item["requestId"].as_str()?.to_owned(), item)))
             .collect()
         };
         let pending_requests: Vec<Value> = pending_rows
             .iter()
-            .filter(|request| {
-                request["kind"] != "user_input"
-                    || request["id"]
-                        .as_str()
-                        .is_some_and(|id| asked_ids.contains(id))
+            .map(|request| {
+                let item = request["id"].as_str().and_then(|id| asked.get(id));
+                if request["kind"] == "user_input"
+                    && item.is_none_or(|item| item["type"] != "user_input_request")
+                {
+                    return Ok(None);
+                }
+                let mut pending = json!({"requestId": request["id"], "kind": request["kind"]});
+                // An approval can wait without an item. Then it is the run at work that waits.
+                let run = item
+                    .and_then(|item| item["runId"].as_str())
+                    .or_else(|| active_run.as_ref()?["id"].as_str());
+                if let Some(run) = run {
+                    pending["runId"] = json!(run);
+                    // The run whose work waits, when that one only goes on with it.
+                    pending["workRunId"] = json!(self.work_began(thread_id, run)?);
+                }
+                Ok(Some(pending))
             })
-            .map(|request| json!({"requestId": request["id"], "kind": request["kind"]}))
-            .collect();
+            .filter_map(Result::transpose)
+            .collect::<StoreResult<_>>()?;
         let shell = self.stored_shell(thread_id)?.unwrap_or(Value::Null);
 
         let progress = self

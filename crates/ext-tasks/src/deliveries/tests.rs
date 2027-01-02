@@ -193,6 +193,76 @@ async fn at_turn(task: i64, run: &str, since: DateTime<Utc>) {
     put(task, state).await;
 }
 
+/// `task` is at the accepted turn `run` of its `role` agent, whose thread runs on the task instance.
+async fn at_agent_turn(task: i64, role: &str, run: &str) {
+    let agent: i64 = sql("INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state, created_at,
+             environment_id, conversation_id)
+         VALUES (?1, ?1, ?2, 'per_task_group', 'codex', 'm', '', 'working', '2026-01-01 00:00:00+00:00', 'env-91', 'thread-' || ?2)
+         ON CONFLICT (task_id, scope_id, role) DO UPDATE SET environment_id = excluded.environment_id,
+             conversation_id = excluded.conversation_id RETURNING id")
+        .unwrap()
+        .bind(task)
+        .bind(role)
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+    let now = Utc::now();
+    let candidate = (role == "reviewer").then(|| "a".repeat(40));
+    put(
+        task,
+        json!({"keeps_history": true, "step": {"Agent": {"id": agent, "candidate": candidate, "nudged": false,
+            "handoffs": [], "turn": {"Accepted": {"run_id": run, "requests": [], "terminal": false,
+                "accepted_at": now, "last_progress_at": now}}}}}),
+    )
+    .await;
+}
+
+/// The accepted turn of `task` fails for `reason`, and the task stops for it, as one change.
+async fn turn_fails(task: i64, run: &str, reason: &str) {
+    let mut state = state(task).await;
+    state["step"]["Agent"]["turn"]["Accepted"]["terminal"] = json!(true);
+    changed(async {
+        sql(
+            "INSERT INTO task_turn_failures (task_id, agent_id, run_id, reason, outcome, failed_at)
+             VALUES (?1, 1, ?2, ?3, 'stopped', '2026-01-01 00:00:00+00:00')",
+        )?
+        .bind(task)
+        .bind(run)
+        .bind(reason)
+        .statement()
+        .await
+        .map_err(store::Error::from)?;
+        store::flag(task, AttentionReason::TurnFailed, None, Utc::now()).await?;
+        put_state(task, &state).await?;
+        workflow::changed(task).await
+    })
+    .await;
+}
+
+fn agent_of(event: &TaskDelivery) -> Value {
+    json!(event.task)["activeAgent"].clone()
+}
+
+/// `(kind, wake)` of each event, by the kind its key keeps.
+fn wakes(events: &[TaskDelivery]) -> Vec<(&str, bool)> {
+    events
+        .iter()
+        .map(|event| (event.event_key.rsplit_once(':').unwrap().1, event.wake))
+        .collect()
+}
+
+const ATTACHED: TaskDeliverReply = TaskDeliverReply::Delivered {
+    posted: false,
+    synced: true,
+    attached: true,
+};
+const NOT_ATTACHED: TaskDeliverReply = TaskDeliverReply::Delivered {
+    posted: false,
+    synced: true,
+    attached: false,
+};
+
 async fn state(task: i64) -> Value {
     let state = sql("SELECT state FROM task_workflows WHERE task_id = ?1")
         .unwrap()
@@ -204,15 +274,20 @@ async fn state(task: i64) -> Value {
     serde_json::from_str(&state).unwrap()
 }
 
+async fn put_state(task: i64, state: &Value) -> HostResult<()> {
+    sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)
+         ON CONFLICT (task_id) DO UPDATE SET state = excluded.state")?
+    .bind(task)
+    .bind(state.to_string())
+    .statement()
+    .await
+    .map_err(store::Error::from)?;
+    Ok(())
+}
+
 async fn put(task: i64, state: Value) {
     changed(async {
-        sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)
-             ON CONFLICT (task_id) DO UPDATE SET state = excluded.state")?
-        .bind(task)
-        .bind(state.to_string())
-        .statement()
-        .await
-        .map_err(store::Error::from)?;
+        put_state(task, &state).await?;
         workflow::changed(task).await
     })
     .await;
@@ -1581,9 +1656,12 @@ async fn manual_instance_ready_is_push_driven_with_owner_triage_rules(_app: Appl
     );
     for expected in [
         "task:show",
+        "Conn attaches each implementer and reviewer turn to this thread as a subagent and wakes you",
         "conn_thread_read",
-        "turn_stalled, turn_failed, check_failed, review_finished, post_publish_attention, merged",
-        "never use provider-native timers",
+        "steer it with conn_thread_send",
+        "Advance the task with task:step",
+        "implement_finished once the Project check ended, turn_stalled, check_failed, pr_published, post_publish_attention, merge_held, merged",
+        "Never attach these agents yourself, schedule polling monitors or use provider-native timers",
         "override_reason",
         "sccache",
         "Backlog task",
@@ -1725,6 +1803,208 @@ async fn post_publish_attention_summary_names_the_concrete_cause_and_redacts_sec
     assert_eq!(empty, "ACME-1042 needs attention on its pull request.");
 }
 
+/// Each accepted turn is told once and silently with where it runs, and its end wakes the owner only from Conn. What the
+/// Hub alone decides still wakes.
+#[laravel::test(app = app)]
+async fn an_accepted_agent_turn_is_told_silently_and_conn_owns_the_wake_at_its_end(
+    _app: Application,
+) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    running(task, 91).await;
+    assert_eq!(
+        wakes(&sent(&fake).await),
+        [("state_changed", false), ("instance_ready", true)]
+    );
+
+    at_agent_turn(task, "implementer", "run-1").await;
+    let events = sent(&fake).await;
+    assert_eq!(wakes(&events), [("state_changed", false)]);
+    assert_eq!(
+        agent_of(&events[0]),
+        json!({"environmentId": "env-91", "threadId": "thread-implementer", "runId": "run-1",
+            "role": "implementer", "title": "Implementer agent · Fix the menu"})
+    );
+    changed(workflow::changed(task)).await;
+    quiet(&sent(&fake).await); // the same turn
+    // A run that ended but whose work did not settle is still the turn.
+    let mut ended = state(task).await;
+    ended["step"]["Agent"]["turn"]["Accepted"]["ended"] = json!(true);
+    put(task, ended).await;
+    quiet(&sent(&fake).await);
+
+    // The turn is over and its check runs; the check's end is the Hub's own news.
+    at_gate(task, Value::Null).await;
+    let events = sent(&fake).await;
+    assert_eq!(wakes(&events), [("state_changed", false)]);
+    assert_eq!(agent_of(&events[0]), Value::Null);
+    at_gate(task, gate("implement_finished", "passed")).await;
+    assert_eq!(wakes(&sent(&fake).await), [("implement_finished", true)]);
+
+    // The gate opens in the change that ends the review, or in a later one.
+    for (run, later) in [("run-2", false), ("run-3", true)] {
+        at_agent_turn(task, "reviewer", run).await;
+        let events = sent(&fake).await;
+        assert_eq!(wakes(&events), [("state_changed", false)]);
+        assert_eq!(agent_of(&events[0])["runId"], run);
+        assert_eq!(agent_of(&events[0])["role"], "reviewer");
+        if later {
+            at_gate(task, Value::Null).await;
+            sent(&fake).await;
+        }
+        at_gate(task, gate("review_finished", "passed")).await;
+        let events = sent(&fake).await;
+        assert_eq!(wakes(&events), [("review_finished", false)]);
+        assert_eq!(events[0].task.gate.as_deref(), Some("review_finished"));
+        assert_eq!(agent_of(&events[0]), Value::Null);
+    }
+
+    // A correction is a turn of its own, in the same conversation.
+    at_agent_turn(task, "implementer", "run-4").await;
+    let events = sent(&fake).await;
+    assert_eq!(wakes(&events), [("state_changed", false)]);
+    assert_eq!(agent_of(&events[0])["threadId"], "thread-implementer");
+    assert_eq!(agent_of(&events[0])["runId"], "run-4");
+    turn_fails(task, "run-4", "fatal").await;
+    let events = sent(&fake).await;
+    assert_eq!(wakes(&events), [("turn_failed", false)]);
+    assert!(events[0].task.needs_attention);
+    assert_eq!(agent_of(&events[0]), Value::Null);
+
+    for (reason, kind) in [
+        (AttentionReason::CheckFailed, "check_failed"),
+        (AttentionReason::MissingReceipt, "needs_attention"),
+        (AttentionReason::PublishFailed, "publish_failed"),
+    ] {
+        flag(task, reason).await;
+        assert_eq!(wakes(&sent(&fake).await), [(kind, true)]);
+    }
+    end(task, TaskStatus::Cancelled).await;
+    assert_eq!(wakes(&sent(&fake).await), [("cancelled", true)]);
+}
+
+/// Conn Server says whether the turn became a subagent. Without that, as from an older one, the Hub wakes as before.
+#[laravel::test(app = app)]
+async fn a_turn_conn_did_not_attach_still_wakes_at_its_end(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    running(task, 91).await;
+    sent(&fake).await;
+    at_agent_turn(task, "reviewer", "run-1").await;
+    sent(&fake).await;
+    at_gate(task, gate("review_finished", "passed")).await;
+    assert_eq!(wakes(&sent(&fake).await), [("review_finished", false)]);
+
+    answer(&fake, [NOT_ATTACHED]);
+    at_agent_turn(task, "reviewer", "run-2").await;
+    sent(&fake).await;
+    at_gate(task, gate("review_finished", "passed")).await;
+    assert_eq!(wakes(&sent(&fake).await), [("review_finished", true)]);
+
+    answer(&fake, [NOT_ATTACHED]);
+    at_agent_turn(task, "implementer", "run-3").await;
+    sent(&fake).await;
+    turn_fails(task, "run-3", "fatal").await;
+    assert_eq!(wakes(&sent(&fake).await), [("turn_failed", true)]);
+}
+
+/// A run that Orbit gave up can go on in Conn for good, so only the Hub can tell its owner.
+#[laravel::test(app = app)]
+async fn a_run_orbit_gave_up_wakes_from_the_hub(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    running(task, 91).await;
+    for (run, reason) in [
+        ("run-1", "stalled"),
+        ("run-2", "unconfirmed"),
+        ("run-3", "instance_unavailable"),
+    ] {
+        crate::clear_attention(task).await.unwrap();
+        at_agent_turn(task, "implementer", run).await;
+        sent(&fake).await;
+        turn_fails(task, run, reason).await;
+        assert_eq!(
+            wakes(&sent(&fake).await),
+            [("turn_failed", true)],
+            "{reason}"
+        );
+    }
+}
+
+/// The owner's Conn Server is away while a turn is accepted, and the answer about it gets lost once.
+#[laravel::test(app = app)]
+async fn a_retried_turn_is_the_same_event_and_its_answer_counts_late_too(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    running(task, 91).await;
+    sent(&fake).await;
+    answer(&fake, [unavailable()]);
+    at_agent_turn(task, "reviewer", "run-1").await;
+    let first = sent(&fake).await;
+    returned(&["env-1".into()]).await.unwrap();
+    let retried = sent(&fake).await;
+    assert_eq!(first, retried);
+    assert_eq!(agent_of(&retried[0])["runId"], "run-1");
+
+    // The review ends while the event about its turn is still on its way.
+    at_gate(task, Value::Null).await;
+    sent(&fake).await;
+    let open = Arc::new(tokio::sync::Notify::new());
+    *fake.delivery_gate.lock().unwrap() = Some(Arc::clone(&open));
+    at_agent_turn(task, "reviewer", "run-2").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fake.deliveries.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the turn is on its way");
+    // The sender looks again for the gate, so its event goes out twice before it waits.
+    answer(&fake, [unavailable(), unavailable()]);
+    at_gate(task, gate("review_finished", "passed")).await;
+    open.notify_one();
+    let mut events = sent(&fake).await;
+    returned(&["env-1".into()]).await.unwrap();
+    events.extend(sent(&fake).await);
+    assert_eq!(wakes(&events[..1]), [("state_changed", false)]);
+    assert!(events.len() > 2);
+    for event in &events[1..] {
+        assert_eq!(event, &events[1], "a retry keeps its key and wake bit");
+        assert_eq!(
+            wakes(std::slice::from_ref(event)),
+            [("review_finished", false)]
+        );
+    }
+}
+
+/// What Conn attached for one owner says nothing about the next one.
+#[laravel::test(app = app)]
+async fn a_new_owner_is_told_the_running_turn_and_its_own_answer_decides(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    running(task, 91).await;
+    at_agent_turn(task, "reviewer", "run-1").await;
+    sent(&fake).await;
+    update(task, json!({"owner": thread("b")})).await;
+    let mut events = sent(&fake).await;
+    events.sort_by_key(|event| event.sequence);
+    assert_eq!(
+        told(&events),
+        ["a owner_unbound ACME-1042", "b state_changed ACME-1042"]
+    );
+    assert_eq!(agent_of(&events[1])["runId"], "run-1");
+    // Back to the first thread, whose Conn Server does not follow a turn it let go.
+    answer(&fake, [ATTACHED, NOT_ATTACHED]);
+    update(task, json!({"owner": null})).await;
+    settled().await;
+    update(task, json!({"owner": thread("a")})).await;
+    sent(&fake).await;
+    at_gate(task, gate("review_finished", "passed")).await;
+    let events = sent(&fake).await;
+    assert_eq!(told(&events), ["a review_finished ACME-1042"]);
+    assert!(events[0].wake);
+}
+
 #[laravel::test(app = app)]
 async fn sleeping_post_publish_attention_and_deferred_wake_summaries_guide_owner(
     _app: Application,
@@ -1775,6 +2055,366 @@ async fn sleeping_post_publish_attention_and_deferred_wake_summaries_guide_owner
             "ACME-1042 needs attention on its pull request. Its task instance is now awake and ready for task:step."
         )
     );
+    changed(workflow::changed(task)).await;
+    quiet(&sent(&fake).await);
+}
+
+/// `(kind, run of the turn that runs, run of the turn that ended)` of each event.
+fn turns(events: &[TaskDelivery]) -> Vec<(String, Option<String>, Option<String>)> {
+    events
+        .iter()
+        .map(|event| {
+            let task = json!(event.task);
+            let run = |field: &str| task[field]["runId"].as_str().map(str::to_owned);
+            (
+                event.event_key.rsplit_once(':').unwrap().1.to_owned(),
+                run("activeAgent"),
+                run("finishedAgent"),
+            )
+        })
+        .collect()
+}
+
+fn told_turn(run: &str) -> (String, Option<String>, Option<String>) {
+    ("state_changed".into(), Some(run.into()), None)
+}
+
+fn told_kind(kind: &str) -> (String, Option<String>, Option<String>) {
+    (kind.into(), None, None)
+}
+
+/// A turn that starts and ends while the owner's Conn Server is away is still told, before what followed it.
+#[laravel::test(app = app)]
+async fn an_outage_keeps_every_accepted_turn_until_conn_answers_for_it(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    running(task, 91).await;
+    sent(&fake).await;
+    answer(&fake, (0..20).map(|_| unavailable()));
+    at_agent_turn(task, "implementer", "run-1").await;
+    settled().await;
+    at_gate(task, Value::Null).await; // its check runs
+    settled().await;
+    at_agent_turn(task, "reviewer", "run-2").await;
+    settled().await;
+    at_gate(task, gate("review_finished", "passed")).await;
+    sent(&fake).await;
+    fake.delivery_replies.lock().unwrap().clear();
+    returned(&["env-1".into()]).await.unwrap();
+    let events = sent(&fake).await;
+    assert_eq!(
+        turns(&events),
+        [
+            told_turn("run-1"),
+            told_turn("run-2"),
+            told_kind("review_finished")
+        ]
+    );
+    assert!(
+        events.iter().all(|event| !event.wake),
+        "Conn has both turns"
+    );
+    assert!(rows().await.iter().all(|row| row.1 == "delivered"));
+}
+
+/// Conn attached the turn, but its answer got lost, and the review ended before the retry.
+#[laravel::test(app = app)]
+async fn a_lost_attachment_answer_is_asked_for_again_before_the_reviews_end(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    running(task, 91).await;
+    sent(&fake).await;
+    answer(&fake, (0..8).map(|_| unavailable()));
+    at_agent_turn(task, "reviewer", "run-1").await;
+    let lost = sent(&fake).await;
+    at_gate(task, gate("review_finished", "passed")).await;
+    sent(&fake).await;
+    fake.delivery_replies.lock().unwrap().clear();
+    returned(&["env-1".into()]).await.unwrap();
+    let events = sent(&fake).await;
+    assert_eq!(events[0], lost[0], "the same event with its key");
+    assert_eq!(
+        wakes(&events),
+        [("state_changed", false), ("review_finished", false)]
+    );
+}
+
+/// What waits about a turn goes with the ownership, and with a cancelled task. A merge keeps it: the thread owned the task
+/// until then, and a turn's result is still news.
+#[laravel::test(app = app)]
+async fn a_waiting_turn_goes_only_with_its_ownership_or_a_cancel(_app: Application) {
+    let fake = hub().await;
+    for (n, end_as, expected) in [
+        (0_i64, None, vec![told_kind("owner_unbound")]),
+        (1, Some(TaskStatus::Cancelled), vec![told_kind("cancelled")]),
+        (
+            2,
+            Some(TaskStatus::Completed),
+            vec![told_turn("run-1"), told_kind("merged")],
+        ),
+    ] {
+        let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+        running(task, 91 + n).await;
+        sent(&fake).await;
+        answer(&fake, (0..8).map(|_| unavailable()));
+        at_agent_turn(task, "reviewer", "run-1").await;
+        settled().await;
+        match end_as {
+            Some(status) => end(task, status).await,
+            None => update(task, json!({"owner": null})).await,
+        }
+        sent(&fake).await;
+        fake.delivery_replies.lock().unwrap().clear();
+        returned(&["env-1".into()]).await.unwrap();
+        assert_eq!(turns(&sent(&fake).await), expected, "{end_as:?}");
+    }
+}
+
+/// Another event during the turn meets a Conn Server that cannot confirm it just then.
+#[laravel::test(app = app)]
+async fn a_confirmed_turn_stays_confirmed(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    running(task, 91).await;
+    at_agent_turn(task, "reviewer", "run-1").await;
+    sent(&fake).await;
+    answer(&fake, [NOT_ATTACHED]);
+    flag(task, AttentionReason::AgentQuestion).await;
+    assert_eq!(turns(&sent(&fake).await), [told_turn("run-1")]);
+    at_gate(task, gate("review_finished", "passed")).await;
+    assert_eq!(wakes(&sent(&fake).await), [("review_finished", false)]);
+}
+
+/// A run Orbit gave up did not end: it can go on once the task instance wakes, and the Hub woke the owner for it.
+#[laravel::test(app = app)]
+async fn a_sleeping_instance_brings_the_results_of_ended_turns_only(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    running(task, 91).await;
+    at_agent_turn(task, "implementer", "run-1").await;
+    at_agent_turn(task, "implementer", "run-2").await;
+    turn_fails(task, "run-2", "stalled").await;
+    crate::clear_attention(task).await.unwrap();
+    at_agent_turn(task, "implementer", "run-3").await;
+    sent(&fake).await;
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 91).await;
+    changed(workflow::changed(task)).await;
+    let events = sent(&fake).await;
+    assert_eq!(
+        turns(&events),
+        [("state_changed".to_owned(), None, Some("run-1".to_owned()))]
+    );
+    assert!(!events[0].wake);
+    let result = json!(events[0].task)["finishedAgent"].clone();
+    assert_eq!(result["status"], "completed");
+    assert!(
+        result["summary"]
+            .as_str()
+            .unwrap()
+            .contains("could not be read while its task instance was awake"),
+        "{result}"
+    );
+    changed(workflow::changed(task)).await;
+    quiet(&sent(&fake).await);
+}
+
+/// A check of commit `a…` passed, and its review starts: what the check's end leaves in one change.
+async fn check_passes_into_review(task: i64, run: &str) {
+    sql("INSERT INTO task_checks (task_id, work_id, handoff_id, kind, commit_sha, status, exit_code, safe_summary, created_at)
+         SELECT ?1, ?1, count(*) + 1, 'command', ?2, 'passed', 0, '', '2026-01-01 00:00:00+00:00' FROM task_checks")
+        .unwrap()
+        .bind(task)
+        .bind("a".repeat(40))
+        .statement()
+        .await
+        .unwrap();
+    self::run("UPDATE tasks SET status = 'reviewing' WHERE id = ?1", task).await;
+    at_agent_turn(task, "reviewer", run).await;
+}
+
+async fn publishes(task: i64, head: &str) {
+    let pull = orbit_extension::TaskPullRequest {
+        number: 7,
+        url: "https://github.com/acme/app/pull/7".into(),
+        commit: orbit_proto::instance_check::Commit::parse(&head.repeat(40)).unwrap(),
+    };
+    changed(async {
+        crate::publish::moved(task, &pull).await?;
+        workflow::changed(task).await
+    })
+    .await;
+}
+
+/// One outage from before the owner's first wake until the draft is under review, or rejected. Every turn and every
+/// outcome of the Hub that still holds for the published head arrives, in order. What is over does not.
+#[laravel::test(app = app)]
+async fn an_outage_from_before_the_first_wake_loses_no_turn_and_no_outcome(_app: Application) {
+    let fake = hub().await;
+    for (n, rejected) in [(0_i64, false), (1, true)] {
+        let owner = ["new", "other"][usize::from(rejected)];
+        let task = create(json!({"owner": thread(owner), "mode": "manual"})).await;
+        sent(&fake).await;
+        answer(&fake, (0..40).map(|_| unavailable()));
+        running(task, 91 + n).await;
+        settled().await;
+        at_agent_turn(task, "implementer", "run-1").await;
+        settled().await;
+        at_gate(task, Value::Null).await; // the check runs
+        settled().await;
+        check_passes_into_review(task, "run-2").await;
+        settled().await;
+        publishes(task, "a").await;
+        settled().await;
+        if rejected {
+            let mut paused = gate("review_finished", "passed");
+            paused["candidate"] = json!("a".repeat(40));
+            at_gate(task, paused).await;
+        }
+        sent(&fake).await;
+        fake.delivery_replies.lock().unwrap().clear();
+        returned(&["env-1".into()]).await.unwrap();
+        let events = sent(&fake).await;
+        let mut expected = vec![
+            told_turn("run-1"),
+            ("implement_finished".into(), Some("run-2".to_owned()), None),
+            told_turn("run-2"),
+            ("pr_published".into(), Some("run-2".to_owned()), None),
+        ];
+        let mut bits = vec![false, true, false, true];
+        if rejected {
+            expected.push(told_kind("review_finished"));
+            bits.push(false);
+        }
+        assert_eq!(turns(&events), expected, "rejected: {rejected}");
+        let wakes: Vec<bool> = events.iter().map(|event| event.wake).collect();
+        assert_eq!(wakes, bits, "rejected: {rejected}");
+        assert!(
+            events
+                .iter()
+                .all(|event| event.task.gate.is_none() || rejected)
+        );
+    }
+}
+
+/// An outcome that no longer holds is not told: a newer head replaced it, or the task ended.
+#[laravel::test(app = app)]
+async fn an_outcome_of_an_older_head_or_an_ended_task_is_not_told_late(_app: Application) {
+    let fake = hub().await;
+    for (n, merged) in [(0_i64, false), (1, true)] {
+        let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+        running(task, 91 + n).await;
+        sent(&fake).await;
+        answer(&fake, (0..40).map(|_| unavailable()));
+        check_passes_into_review(task, "run-1").await;
+        settled().await;
+        publishes(task, "a").await;
+        settled().await;
+        at_agent_turn(task, "implementer", "run-2").await;
+        settled().await;
+        publishes(task, "b").await;
+        settled().await;
+        if merged {
+            end(task, TaskStatus::Completed).await;
+        }
+        sent(&fake).await;
+        fake.delivery_replies.lock().unwrap().clear();
+        returned(&["env-1".into()]).await.unwrap();
+        let events = sent(&fake).await;
+        let told: Vec<_> = wakes(&events)
+            .into_iter()
+            .filter_map(|(kind, wake)| wake.then_some(kind))
+            .collect();
+        assert_eq!(told, [if merged { "merged" } else { "pr_published" }]);
+        if !merged {
+            let head = events
+                .iter()
+                .find(|event| event.wake)
+                .and_then(|event| event.task.pull_request.clone())
+                .and_then(|pull| pull.head);
+            assert_eq!(head, Some("b".repeat(40)));
+        }
+    }
+}
+
+/// Keeps `text` as the last reply of the `role` agent's run `run` in the history read before the instance went.
+async fn captured(task: i64, role: &str, run: &str, text: &str) {
+    let conversation: i64 = sql("INSERT INTO task_agent_conversations (agent_id, environment_id, conversation_id, provider, model)
+         SELECT id, environment_id, conversation_id, provider, model FROM task_agents WHERE task_id = ?1 AND role = ?2 RETURNING id")
+        .unwrap()
+        .bind(task)
+        .bind(role)
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+    let messages = json!([{"itemId": "i1", "runId": run, "type": "assistant_message", "role": "assistant",
+        "text": text, "attachmentCount": 0, "streaming": false}]);
+    let export = crate::archive::history::Export {
+        messages: &messages.to_string(),
+        tool_activity: "{}",
+        capture: crate::archive::history::Capture::COMPLETE,
+    };
+    crate::archive::history::store_export(conversation, export)
+        .await
+        .unwrap();
+}
+
+/// A merge removes the task instance, parked or not. The results of the turns that ended go out before it, for a thread
+/// that never had the turn too. A turn that the merge cut off has none.
+#[laravel::test(app = app)]
+async fn a_merge_brings_the_results_of_ended_turns_before_it_settles(_app: Application) {
+    let fake = hub().await;
+    for (n, running_still) in [(0_i64, false), (1, true)] {
+        let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+        running(task, 91 + n).await;
+        at_agent_turn(task, "reviewer", "run-1").await;
+        captured(task, "reviewer", "run-1", "The commit is approved.").await;
+        sent(&fake).await;
+        if !running_still {
+            at_gate(task, Value::Null).await;
+        }
+        sent(&fake).await;
+        end(task, TaskStatus::Completed).await;
+        let events = sent(&fake).await;
+        let results: Vec<Value> = events
+            .iter()
+            .map(|event| json!(event.task)["finishedAgent"].clone())
+            .filter(|ended| !ended.is_null())
+            .collect();
+        assert_eq!(events.last().unwrap().event_kind, TaskEventKind::Merged);
+        if running_still {
+            assert!(results.is_empty(), "{results:?}");
+        } else {
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0]["summary"], "The commit is approved.");
+            assert_eq!(
+                results[0]["attach"], true,
+                "also for a thread without the turn"
+            );
+        }
+    }
+}
+
+/// Conn refused the turn and the Hub woke the owner for its end itself: the result is no second wake.
+#[laravel::test(app = app)]
+async fn a_turn_whose_end_the_hub_told_brings_no_result(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    running(task, 91).await;
+    sent(&fake).await;
+    answer(&fake, [NOT_ATTACHED]);
+    at_agent_turn(task, "reviewer", "run-1").await;
+    sent(&fake).await;
+    // Both wait in one outage: the end, and then the result of the instance that went to sleep.
+    answer(&fake, (0..10).map(|_| unavailable()));
+    at_gate(task, gate("review_finished", "passed")).await;
+    settled().await;
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 91).await;
+    changed(workflow::changed(task)).await;
+    sent(&fake).await;
+    fake.delivery_replies.lock().unwrap().clear();
+    returned(&["env-1".into()]).await.unwrap();
+    assert_eq!(wakes(&sent(&fake).await), [("review_finished", true)]);
     changed(workflow::changed(task)).await;
     quiet(&sent(&fake).await);
 }
