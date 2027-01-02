@@ -964,6 +964,7 @@ async fn serve(
         wireguard: wg.clone(),
         lan_peers_trigger: wg.tunnel_up_notify(),
         lan_addresses: Box::new(lan_peers::current_lan_addresses),
+        scans: context::HostScans::live(),
     });
 
     // Only NATS keeps the presence apart: the message bus knows who is connected.
@@ -1444,6 +1445,7 @@ mod tests {
             wireguard: wg,
             lan_peers_trigger,
             lan_addresses: Box::new(lan_peers::current_lan_addresses),
+            scans: context::HostScans::live(),
         };
         let ping = orders::dispatch_order(&ctx, orbit_proto::action::PING, &serde_json::json!({}));
         assert!(ping.ok);

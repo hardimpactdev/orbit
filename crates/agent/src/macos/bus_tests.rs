@@ -3,9 +3,10 @@
 //! The NATS side is what the agent runs there, without the broker: the order pipeline behind the pull ([`OrderConsumer`]) and
 //! [`rpc::answer_request`] behind the subscription. The test named `live_nats_` puts a real `nats-server` in front of them.
 //!
-//! The VMs belong to a stand-in for VMPal's CLI, the devices to a fixture Mac. Signing, installs and scale sets end at their own
-//! checks, as this host is trusted with none of them.
+//! The VMs belong to a stand-in for VMPal's CLI, the devices and what is installed to a fixture Mac. Signing, installs and scale
+//! sets end at their own checks, as this host is trusted with none of them.
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -29,7 +30,7 @@ use serde_json::{Value, json};
 use tokio_util::bytes::Bytes;
 
 use super::calls::{MacRpcHandler, conn_relay};
-use super::context::MacContext;
+use super::context::{HostScans, MacContext};
 use super::orders::{InFlight, MacOrderHandler};
 use super::remote_control_terminal::tests as terminal;
 use super::*;
@@ -42,7 +43,7 @@ use crate::test_bus::{Line, NODE, OTHER, SOON, eventually, logs, now, public};
 use crate::test_nats::Nats;
 
 const SECRET: &str = "synthetic-hunter2";
-/// How long an answer may take that scans this host.
+/// How long an answer may take.
 const PATIENCE: Duration = Duration::from_secs(60);
 /// How long short work may take beside something that stands still.
 const BESIDE: Duration = Duration::from_secs(10);
@@ -108,12 +109,80 @@ esac
     file.display().to_string()
 }
 
+/// What the fixture Mac has installed: packages of Tool Managers, Orbit apps and the provider CLIs of its Conn Server. This
+/// host's own may change between two calls.
+#[derive(Clone)]
+struct Installed {
+    tools: host::FullToolScan,
+    orbit_apps: BTreeMap<String, String>,
+    provider_clis: orbit_proto::provider_cli::Report,
+}
+
+impl Installed {
+    /// With `jq` at the version `jq`, the Remote Control app of the commit `app` and the Codex CLI at `codex`.
+    fn new(jq: &str, app: &str, codex: &str) -> Self {
+        let item = |name: &str, kind: &str, package: Option<&str>, current: &str| host::ToolItem {
+            name: name.into(),
+            kind: kind.into(),
+            package: package.map(str::to_owned),
+            current: current.into(),
+            latest: current.into(),
+            outdated: false,
+            needs_quit: false,
+            status: None,
+            failed_operation: None,
+        };
+        let packages = json!({
+            "brew": {"jq": [jq, "1.7.1"], "oniguruma": ["6.9.10"]},
+            "brew-cask": {"firefox": ["146.0"]},
+            "mas": {"497799835": ["27.0"]},
+            "uv": {},
+        });
+        Self {
+            tools: host::FullToolScan {
+                items: vec![
+                    item("firefox", "cask", None, "146.0"),
+                    item("jq", "formula", None, jq),
+                    item("Xcode", "mas", Some("497799835"), "27.0"),
+                ],
+                observed_managers: ["brew", "brew-cask", "mas", "uv"].map(Into::into).into(),
+                packages: serde_json::from_value(packages).unwrap(),
+                tool_updates: BTreeMap::new(),
+            },
+            orbit_apps: BTreeMap::from([("remote-control".into(), app.into())]),
+            provider_clis: orbit_proto::provider_cli::Report {
+                active: BTreeMap::from([("codex".into(), codex.into())]),
+                host: Some(orbit_proto::provider_cli::HostUse::Managed),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Reads what `installed` holds at each scan. Homebrew and its receipts are in `brew`.
+    fn scans(installed: &Arc<Mutex<Self>>, brew: PathBuf) -> HostScans {
+        let keg = brew.join("Cellar/oniguruma/6.9.10");
+        std::fs::create_dir_all(&keg).unwrap();
+        let receipt = json!({"poured_from_bottle": true, "arch": "arm64", "source": {"tap": "homebrew/core"}});
+        std::fs::write(keg.join("INSTALL_RECEIPT.json"), receipt.to_string()).unwrap();
+        std::fs::create_dir(brew.join("bin")).unwrap();
+        std::fs::write(brew.join("bin/brew"), "").unwrap();
+        let [tools, apps, clis] = [(); 3].map(|()| Arc::clone(installed));
+        HostScans {
+            tools: Box::new(move |_| Ok(tools.lock().unwrap().tools.clone())),
+            orbit_apps: Box::new(move |_, _| apps.lock().unwrap().orbit_apps.clone()),
+            provider_clis: Box::new(move |_, _| Some(clis.lock().unwrap().provider_clis.clone())),
+            brew_prefixes: vec![brew],
+        }
+    }
+}
+
 /// A Mac that has both ways to its Hub, and shares the claims and the journal between them as an agent does.
 struct World {
     line: Line,
     ctx: Arc<MacContext>,
     /// The LAN addresses the Mac sees. The host's own may change between two calls.
     lan: Arc<Mutex<Vec<Ipv4Addr>>>,
+    installed: Arc<Mutex<Installed>>,
     devices: DevicesOrder,
     handler: MacOrderHandler,
     calls: Arc<MacRpcHandler>,
@@ -187,6 +256,9 @@ impl World {
         let lan = Arc::new(Mutex::new(vec![Ipv4Addr::new(192, 0, 2, 10)]));
         let seen = Arc::clone(&lan);
         ctx.lan_addresses = Box::new(move || seen.lock().unwrap().clone());
+        let installed = Installed::new("1.8.1", &"a".repeat(40), "0.150.0");
+        let installed = Arc::new(Mutex::new(installed));
+        ctx.scans = Installed::scans(&installed, dir.path().join("homebrew"));
         let ctx = Arc::new(ctx);
         let journal = Journal::open(&context::journal_dir(&state)).unwrap();
         let handler = MacOrderHandler {
@@ -224,6 +296,7 @@ impl World {
             line,
             ctx,
             lan,
+            installed,
             devices,
             handler,
             calls,
@@ -826,10 +899,98 @@ fn the_doctor_tells_the_same_lan_addresses_over_both() {
             answers.push((nats, bus));
         }
         let (before, _) = &answers[0];
-        let (_, mut after) = answers[1].clone();
-        assert_ne!(&after, before);
-        after["ok"]["lan_addresses"] = before["ok"]["lan_addresses"].clone();
-        assert_eq!(&after, before);
+        let (_, after) = &answers[1];
+        // An answer with the former addresses is not the same as one with the new, and nothing else tells them apart.
+        let mut stale = after.clone();
+        stale["ok"]["lan_addresses"] = before["ok"]["lan_addresses"].clone();
+        assert_ne!(&stale, after);
+        assert_eq!(&stale, before);
+    });
+}
+
+/// `node.doctor` and `tool.scan` tell what the fixture Mac has installed at each call, the same over both, and nothing of what
+/// this host has: an app, a package or a CLI that changes here while the tests run changes no answer.
+#[test]
+fn the_doctor_and_the_tool_scan_tell_only_what_the_fixture_has_installed() {
+    on_a_mac(async |mac| {
+        let [doctor, scan] =
+            [kind::NODE_DOCTOR, kind::TOOL_SCAN].map(|kind| request(kind, json!({})));
+        let commits = ["a", "b"].map(|digit| digit.repeat(40));
+        for (jq, app, codex) in [
+            ("1.8.1", &commits[0], "0.150.0"),
+            ("1.8.2", &commits[1], "0.151.0"),
+        ] {
+            *mac.installed.lock().unwrap() = Installed::new(jq, app, codex);
+            let nats = said(&rpc::answer_request(Arc::clone(&mac.calls), &doctor).await);
+            assert_eq!(said(&mac.call(doctor.clone()).await), nats);
+            let told = &nats["ok"];
+            assert_eq!(
+                told["tools"],
+                json!({
+                    "brew": {"jq": jq}, "brew-cask": {"firefox": "146.0"}, "mas": {"497799835": "27.0"}, "uv": {},
+                    "orbit": {"remote-control": app},
+                })
+            );
+            assert_eq!(told["tool_names"], json!({"mas": {"497799835": "Xcode"}}));
+            assert_eq!(
+                told["packages"],
+                json!({
+                    "brew": {"jq": [jq, "1.7.1"], "oniguruma": ["6.9.10"]}, "brew-cask": {"firefox": ["146.0"]},
+                    "mas": {"497799835": ["27.0"]}, "uv": {},
+                })
+            );
+            assert_eq!(
+                told["provider_clis"],
+                json!({"active": {"codex": codex}, "host": "managed"})
+            );
+
+            let nats = said(&rpc::answer_request(Arc::clone(&mac.calls), &scan).await);
+            assert_eq!(said(&mac.call(scan.clone()).await), nats);
+            let of = |manager: &str, state: &str, scope: Value, packages: Value| json!({"manager": manager, "scan_state": state, "scope": scope, "packages": packages});
+            let complete =
+                |manager, scope, packages| of(manager, "complete", json!(scope), packages);
+            let absent = |manager| of(manager, "not_observed", json!(null), json!([]));
+            let one = |version: &str| json!([{"version": version}]);
+            let managers = json!([
+                complete(
+                    "brew",
+                    "homebrew",
+                    json!([
+                        {"name": "jq", "version": jq, "installed": [{"version": jq}, {"version": "1.7.1", "inactive": true}]},
+                        {"name": "oniguruma", "version": "6.9.10", "installed": [{
+                            "version": "6.9.10", "architecture": "arm64",
+                            "provenance": [{"origin": "homebrew/core", "channel": "bottle"}],
+                        }]},
+                    ])
+                ),
+                complete(
+                    "brew-cask",
+                    "homebrew",
+                    json!([
+                        {"name": "firefox", "version": "146.0", "installed": one("146.0")},
+                    ])
+                ),
+                complete(
+                    "mas",
+                    "appstore",
+                    json!([
+                        {"name": "497799835", "display_name": "Xcode", "version": "27.0", "installed": one("27.0")},
+                    ])
+                ),
+                absent("composer"),
+                absent("bun"),
+                absent("vp"),
+                complete("uv", "uv", json!([])),
+                absent("cargo"),
+                absent("pnpm"),
+                absent("npm"),
+            ]);
+            let mut told = nats["ok"]["managers"].clone();
+            for manager in told.as_array_mut().unwrap() {
+                orbit_proto::packages::unpack(manager.as_object_mut().unwrap()).unwrap();
+            }
+            assert_eq!(told, managers);
+        }
     });
 }
 

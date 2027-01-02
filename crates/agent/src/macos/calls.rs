@@ -2,6 +2,7 @@
 //! ([`orbit_agent::hub_calls`]).
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use orbit_agent::conn_guest::GuestInstances;
@@ -195,15 +196,16 @@ impl rpc::Handler for MacRpcHandler {
             );
         }
         let user = self.ctx.primary_user.as_deref();
-        let scan = host::scan_all_tools(user, host::ScanMode::LocalOnly)
-            .map_err(|err| format!("tool.scan_failed: {err}"))?;
+        let scans = &self.ctx.scans;
+        let scan = (scans.tools)(user).map_err(|err| format!("tool.scan_failed: {err}"))?;
         let packages = scan.packages.clone();
         let mut reply = tool_scan_reply_from(scan);
         let (updates, checked_at) = self.ctx.sync.manager_checks();
+        let prefixes: Vec<&Path> = scans.brew_prefixes.iter().map(PathBuf::as_path).collect();
         package_evidence::describe(
             &mut reply.managers,
             &packages,
-            &package_evidence::MAC_BREW_PREFIXES.map(std::path::Path::new),
+            &prefixes,
             package_evidence::Checks {
                 updates: &updates,
                 checked_at: &checked_at,
