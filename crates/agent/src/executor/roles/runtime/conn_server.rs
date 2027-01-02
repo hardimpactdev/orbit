@@ -81,7 +81,7 @@ const REQUIRED_FILES: &[(&str, bool)] = &[
 ];
 
 /// Whether `name` is a semver release folder name (`0.7.3`, `1.0.0-rc.1`).
-pub(crate) fn is_semver_release(name: &str) -> bool {
+fn is_semver_release(name: &str) -> bool {
     let (core, pre) = match name.split_once('-') {
         Some((core, pre)) => (core, Some(pre)),
         None => (name, None),

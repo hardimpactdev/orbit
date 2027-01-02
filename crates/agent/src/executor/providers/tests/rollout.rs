@@ -2,12 +2,28 @@ use super::*;
 use orbit_proto::conn_server::{ConnServerIdentity, ConnServerPin, HostConnServerOutcome};
 use std::os::unix::fs::symlink;
 
-const OLD: &str = "0.7.7-station-4ca9442a0171";
+const OLD: &str = "4ca9442a01714ca9442a01714ca9442a01714ca9442a01714ca9442a01714ca9";
+/// A folder name that is no release ID.
+const UNKNOWN: &str = "0.7.7-unsupported-4ca9442a0171";
 const IDLE: &[&str] = &["health", "env", "shell", "stopped", "shell", "logout"];
 /// What the restarted server answers.
 const READY: &[&str] = &["env", "health"];
 /// What an observation asks, and an order for the release that already runs.
 const RUNS: &[&str] = &["health"];
+
+/// The files every release folder has beside its program.
+fn release_files(dir: &Path) {
+    for file in [
+        "chrome.json",
+        "sdk-host/index.mjs",
+        "sdk-host/drivers/claude.mjs",
+        "sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json",
+    ] {
+        let path = dir.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "{}").unwrap();
+    }
+}
 
 struct Unit {
     fixture: Fixture,
@@ -31,6 +47,8 @@ impl Unit {
         let old = root.join(OLD);
         fs::create_dir_all(&old).unwrap();
         fs::copy(dir.join("conn-server"), old.join("conn-server")).unwrap();
+        release_files(&old);
+        fs::write(old.join(".orbit-verified"), OLD).unwrap();
         symlink(&old, root.join("current")).unwrap();
         let instance = dir.join("runtime/conn-server");
         fs::create_dir_all(&instance).unwrap();
@@ -91,7 +109,17 @@ impl Unit {
             .join(self.pid.get().to_string())
     }
 
+    /// Makes the running release the folder `id`, as an earlier install left it.
+    fn runs(&self, id: &str) {
+        fs::rename(self.root().join(OLD), self.root().join(id)).unwrap();
+        fs::remove_file(self.current()).unwrap();
+        symlink(id, self.current()).unwrap();
+        self.start(false);
+    }
+
     fn start(&self, wrong: bool) {
+        // The process before is gone, so it no longer holds its release.
+        let _ = fs::remove_dir_all(self.proc_dir());
         self.pid.set(self.pid.get() + 1);
         let dir = self.proc_dir();
         fs::create_dir_all(&dir).unwrap();
@@ -194,16 +222,7 @@ impl Unit {
     fn pin(&self, smoke: bool) -> ConnServerPin {
         let dir = self.fixture.dir.path();
         let source = dir.join("build");
-        for file in [
-            "chrome.json",
-            "sdk-host/index.mjs",
-            "sdk-host/drivers/claude.mjs",
-            "sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json",
-        ] {
-            let path = source.join(file);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, "{}").unwrap();
-        }
+        release_files(&source);
         let bin = source.join("conn-server");
         if smoke {
             fs::copy(dir.join("conn-server"), &bin).unwrap();
@@ -425,6 +444,92 @@ fn host_conn_server_cutover_verified_idle_swap_and_quiet_repeat() {
         .serve(RUNS, || unit.host().observe_conn_server().unwrap());
     assert_eq!(after.active, Some(pin.identity.sha256));
     assert!(after.healthy && after.outcome == HostConnServerOutcome::Ready);
+}
+
+#[test]
+fn host_conn_server_release_ids_select_only_current_names() {
+    for id in ["a".repeat(40).as_str(), "0.7.7", "0.7.7-rc.1"] {
+        let unit = Unit::new();
+        let pin = unit.pin(true);
+        unit.runs(id);
+        let report = unit
+            .fixture
+            .serve(RUNS, || unit.host().observe_conn_server().unwrap());
+        assert_eq!(report.active.as_deref(), Some(id));
+        assert_eq!(unit.adopt(&pin, &[IDLE, READY].concat()), Ok(()), "{id}");
+        assert!(unit.root().join(id).join("conn-server").exists());
+    }
+
+    // No part of an unknown name selects a release. Nothing is asked, staged, restarted or removed.
+    for id in [
+        UNKNOWN,
+        "unsupported",
+        "0.7.7-unsupported-4ca9442a01714ca9442a01714ca9442a01714ca9",
+        &OLD[..63],
+        &OLD.to_uppercase(),
+    ] {
+        let unit = Unit::new();
+        let pin = unit.pin(true);
+        unit.runs(id);
+        for _ in 0..2 {
+            assert_eq!(unit.adopt(&pin, &[]), Err(UNAVAILABLE), "{id}");
+            let report = unit
+                .fixture
+                .serve(&[], || unit.host().observe_conn_server().unwrap());
+            assert_eq!(report.active, None, "{id}");
+            assert!(!report.healthy);
+        }
+        assert_eq!(fs::read_link(unit.current()).unwrap(), Path::new(id));
+        assert!(unit.root().join(id).join("conn-server").exists());
+        assert!(!unit.root().join(&pin.identity.sha256).exists());
+        assert!(unit.calls.borrow().is_empty());
+    }
+}
+
+#[test]
+fn host_conn_server_release_rollback_and_unknown_folders_survive_repeated_rollouts() {
+    let unit = Unit::new();
+    let root = unit.root();
+    // Complete and marked like a release, so only its name keeps it.
+    let unknown = root.join(UNKNOWN);
+    fs::create_dir(&unknown).unwrap();
+    fs::copy(
+        root.join(OLD).join("conn-server"),
+        unknown.join("conn-server"),
+    )
+    .unwrap();
+    release_files(&unknown);
+    fs::write(unknown.join(".orbit-verified"), UNKNOWN).unwrap();
+    let has = |id: &str| root.join(id).join("conn-server").exists();
+
+    let first = unit.pin(true);
+    unit.failure.set("health");
+    let steps = [IDLE, &["env", "unhealthy"], READY].concat();
+    assert_eq!(
+        unit.adopt(&first, &steps),
+        Err("conn.host_conn_server_health_failed")
+    );
+    assert_eq!(fs::read_link(unit.current()).unwrap(), root.join(OLD));
+    assert!(has(OLD) && has(UNKNOWN));
+
+    unit.failure.set("");
+    assert_eq!(unit.adopt(&first, &[IDLE, READY].concat()), Ok(()));
+    assert!(has(OLD) && has(UNKNOWN));
+    // The same order again changes nothing, so the release to roll back to stays.
+    assert_eq!(unit.adopt(&first, RUNS), Ok(()));
+    assert!(has(OLD) && has(UNKNOWN));
+
+    fs::write(unit.fixture.dir.path().join("build/second"), "").unwrap();
+    let second = unit.pin(true);
+    assert_ne!(first.identity.sha256, second.identity.sha256);
+    assert_eq!(unit.adopt(&second, &[IDLE, READY].concat()), Ok(()));
+    assert_eq!(
+        fs::read_link(unit.current()).unwrap(),
+        Path::new(&second.identity.sha256)
+    );
+    // Now the first is the one to roll back to, and the one before it goes.
+    assert!(has(&first.identity.sha256) && has(UNKNOWN));
+    assert!(!root.join(OLD).exists());
 }
 
 #[test]

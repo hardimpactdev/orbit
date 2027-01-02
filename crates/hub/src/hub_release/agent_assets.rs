@@ -452,7 +452,7 @@ pub(crate) async fn verify_darwin_pin(
         ));
     }
     if let Some(manifest) = release.manifest.as_deref()
-        && (!["agent", "technician"].contains(&manifest.component.as_str())
+        && (manifest.component != orbit_proto::AGENT_COMPONENT
             || manifest.platform != Platform::DarwinArm64.as_str()
             || !manifest.binary_sha256.as_deref().is_some_and(|binary| {
                 constant_time_eq(binary.as_bytes(), verified.binary_sha256.as_bytes())
@@ -1319,23 +1319,27 @@ mod tests {
             Platform::DarwinArm64,
             signed_archive_sha.clone(),
         );
-        let identity = |platform: &str, binary: &str| {
+        let identity = |component: &str, platform: &str, binary: &str| {
             Some(Box::new(db::tools::ReleaseManifest {
-                component: "agent".into(),
+                component: component.into(),
                 platform: platform.into(),
                 binary_sha256: Some(binary.into()),
             }))
         };
-        pin.manifest = identity("darwin-arm64", &signed_bin_sha);
+        pin.manifest = identity("agent", "darwin-arm64", &signed_bin_sha);
         let verified = verify_darwin_pin(&signing_state, COMMIT_SIGNED, &pin)
             .await
             .unwrap();
         assert_eq!(verified.release, pin);
         assert_eq!(verified.binary_sha256, signed_bin_sha);
         for wrong in [
-            identity("darwin-arm64", &signed_archive_sha),
-            identity("darwin-arm64", &unsigned_darwin_sha),
-            identity("linux-x86_64", &signed_bin_sha),
+            identity("agent", "darwin-arm64", &signed_archive_sha),
+            identity("agent", "darwin-arm64", &unsigned_darwin_sha),
+            identity("agent", "linux-x86_64", &signed_bin_sha),
+            // Only the current component name verifies, whatever else of the identity is right.
+            identity("unsupported-agent", "darwin-arm64", &signed_bin_sha),
+            identity("conn-server", "darwin-arm64", &signed_bin_sha),
+            identity("", "darwin-arm64", &signed_bin_sha),
         ] {
             pin.manifest = wrong;
             let refused = verify_darwin_pin(&signing_state, COMMIT_SIGNED, &pin)
@@ -2194,6 +2198,46 @@ mod tests {
             .unwrap();
         assert!(!verified_tar.is_app_bundle());
         assert_eq!(verified_tar.binary_sha256, signed_tar_bin_sha);
+
+        // An update to the bundle and a rollback to the earlier retained archive both verify with their manifest entry.
+        // Neither does under another component's name or with the other archive's executable.
+        for (commit, release, binary, other) in [
+            (
+                COMMIT_ZIP,
+                &zip_release,
+                &signed_zip_bin_sha,
+                &signed_tar_bin_sha,
+            ),
+            (
+                COMMIT_LEGACY,
+                &tar_release,
+                &signed_tar_bin_sha,
+                &signed_zip_bin_sha,
+            ),
+        ] {
+            let with_manifest = |component: &str, binary: &str| Release {
+                manifest: Some(Box::new(db::tools::ReleaseManifest {
+                    component: component.into(),
+                    platform: "darwin-arm64".into(),
+                    binary_sha256: Some(binary.into()),
+                })),
+                ..release.clone()
+            };
+            let current = with_manifest("agent", binary);
+            let verified = verify_darwin_pin(&signing_state, commit, &current)
+                .await
+                .unwrap();
+            assert_eq!(verified.release, current);
+            for wrong in [
+                with_manifest("unsupported-agent", binary),
+                with_manifest("agent", other),
+            ] {
+                let refused = verify_darwin_pin(&signing_state, commit, &wrong)
+                    .await
+                    .unwrap_err();
+                assert_eq!(refused.code, "tool.release_invalid", "{:?}", wrong.manifest);
+            }
+        }
 
         db::tools::set_intent(
             nick_tool.id,

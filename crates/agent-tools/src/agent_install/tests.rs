@@ -739,8 +739,6 @@ fn macos_signature_policy_gates_new_candidates_before_activation() {
 
 #[test]
 fn existing_adhoc_predecessor_stays_unchanged_and_remains_rollback_target_on_first_failure() {
-    use std::time::Instant;
-
     let b = Box_::new();
     fs::create_dir_all(&b.node.state).unwrap();
     let fake = Fake::default();
@@ -779,60 +777,8 @@ fn existing_adhoc_predecessor_stays_unchanged_and_remains_rollback_target_on_fir
     ));
 
     // 3. When v2 fails its health check during swap, rollback restores ad-hoc predecessor v1.
-    struct FirstFailureHost {
-        root: PathBuf,
-        start: Instant,
-        elapsed: Duration,
-        pid: u32,
-        running: Option<String>,
-        restarts: Vec<String>,
-    }
-
-    impl swap::Host for FirstFailureHost {
-        fn restart(&mut self, _unit: &str) -> bool {
-            let current = runtime::current(&self.root).unwrap().unwrap();
-            self.restarts.push(current.clone());
-            self.pid += 1;
-            self.running = (current == "v1").then_some(current);
-            true
-        }
-        fn main_pid(&mut self, _unit: &str) -> Option<u32> {
-            Some(self.pid)
-        }
-        fn active(&mut self, _unit: &str) -> bool {
-            self.running.is_some()
-        }
-        fn exe(&mut self, _pid: u32) -> Option<PathBuf> {
-            self.running
-                .as_deref()
-                .map(|ver| runtime::agent(&self.root, ver))
-        }
-        fn health(&mut self) -> Option<Health> {
-            self.running.clone().map(|version| Health {
-                pid: self.pid,
-                runtime_version: Some(version),
-                sent_at: Utc::now(),
-                sha256: None,
-                exe: None,
-            })
-        }
-        fn now(&self) -> Instant {
-            self.start + self.elapsed
-        }
-        fn sleep(&mut self, duration: Duration) {
-            self.elapsed += duration;
-        }
-    }
-
     let plan = plan_for(&b, "v2");
-    let mut host = FirstFailureHost {
-        root: b.root().to_path_buf(),
-        start: Instant::now(),
-        elapsed: Duration::ZERO,
-        pid: 100,
-        running: Some("v1".into()),
-        restarts: Vec::new(),
-    };
+    let mut host = FirstFailureHost::new(&b);
     let record = swap::run(&plan, &mut host).unwrap();
     assert_eq!(record.outcome, InstallOutcome::RolledBack);
     assert_eq!(
@@ -841,6 +787,103 @@ fn existing_adhoc_predecessor_stays_unchanged_and_remains_rollback_target_on_fir
     );
     assert_eq!(runtime::current(b.root()).unwrap().as_deref(), Some("v1"));
     assert_eq!(host.restarts, ["v2", "v1"]);
+}
+
+/// A Linux host on which only `v1` starts, so an update to any other version rolls back.
+struct FirstFailureHost {
+    root: PathBuf,
+    start: std::time::Instant,
+    elapsed: Duration,
+    pid: u32,
+    running: Option<String>,
+    restarts: Vec<String>,
+}
+
+impl FirstFailureHost {
+    fn new(b: &Box_) -> Self {
+        Self {
+            root: b.root().to_path_buf(),
+            start: std::time::Instant::now(),
+            elapsed: Duration::ZERO,
+            pid: 100,
+            running: Some("v1".into()),
+            restarts: Vec::new(),
+        }
+    }
+}
+
+impl swap::Host for FirstFailureHost {
+    fn restart(&mut self, _unit: &str) -> bool {
+        let current = runtime::current(&self.root).unwrap().unwrap();
+        self.restarts.push(current.clone());
+        self.pid += 1;
+        self.running = (current == "v1").then_some(current);
+        true
+    }
+    fn main_pid(&mut self, _unit: &str) -> Option<u32> {
+        Some(self.pid)
+    }
+    fn active(&mut self, _unit: &str) -> bool {
+        self.running.is_some()
+    }
+    fn exe(&mut self, _pid: u32) -> Option<PathBuf> {
+        self.running
+            .as_deref()
+            .map(|ver| runtime::agent(&self.root, ver))
+    }
+    fn health(&mut self) -> Option<Health> {
+        self.running.clone().map(|version| Health {
+            pid: self.pid,
+            runtime_version: Some(version),
+            sent_at: Utc::now(),
+            sha256: None,
+            exe: None,
+        })
+    }
+    fn now(&self) -> std::time::Instant {
+        self.start + self.elapsed
+    }
+    fn sleep(&mut self, duration: Duration) {
+        self.elapsed += duration;
+    }
+}
+
+#[test]
+fn a_manifest_update_that_fails_its_health_check_keeps_the_previous_binary_for_its_own_manifest_pin()
+ {
+    let b = Box_::new();
+    fs::create_dir_all(&b.node.state).unwrap();
+    let fake = Fake::default();
+    let pinned = |version: &str| {
+        let body = format!("{version} binary");
+        let (bytes, sha) = tarball(&body);
+        *fake.tarball.borrow_mut() = Some(bytes);
+        manifest_tool(
+            version,
+            &sha,
+            COMPONENTS[0],
+            &tarball::host_platform(),
+            Some(&sha256_of(&body)),
+        )
+    };
+    let staged = prepare(&fake, &b.node, &b.exe(), &pinned("v2"), no_check).unwrap();
+    assert!(matches!(staged, Staged::Ready { ref previous, .. } if previous == "v1"));
+
+    let mut host = FirstFailureHost::new(&b);
+    let record = swap::run(&plan_for(&b, "v2"), &mut host).unwrap();
+    assert_eq!(record.outcome, InstallOutcome::RolledBack);
+    assert_eq!(host.restarts, ["v2", "v1"]);
+    assert_eq!(runtime::current(b.root()).unwrap().as_deref(), Some("v1"));
+
+    // The rollback's own manifest pin finds the previous binary in place.
+    let rolled_back = prepare(&fake, &b.node, &b.exe(), &pinned("v1"), no_check);
+    assert_eq!(
+        rolled_back,
+        Ok(Staged::Unchanged {
+            version: "v1".into()
+        })
+    );
+    assert_eq!(fs::read_to_string(b.exe()).unwrap(), "v1 binary");
 }
 
 /// A fake macOS launchd host for fixed-path (`live`) and legacy version-path swap tests.
@@ -2322,11 +2365,41 @@ fn a_manifest_pin_of_another_component_is_refused_before_it_is_downloaded() {
     let fake = Fake::default();
     let (bytes, sha) = tarball("v2 binary");
     *fake.tarball.borrow_mut() = Some(bytes);
-    let input = manifest_tool("v2", &sha, "conn-server", &tarball::host_platform(), None);
-    let err = prepare(&fake, &b.node, &b.exe(), &input, no_check).unwrap_err();
-    assert_eq!(err.code, "tool.release_component_mismatch");
+    for component in ["conn-server", "unsupported-agent", "agents"] {
+        let input = manifest_tool("v2", &sha, component, &tarball::host_platform(), None);
+        let err = prepare(&fake, &b.node, &b.exe(), &input, no_check).unwrap_err();
+        assert_eq!(err.code, "tool.release_component_mismatch", "{component}");
+    }
     assert_eq!(*fake.downloads.borrow(), 0);
     assert_eq!(only_entries(b.root()), ["current", "v1"]);
+    assert_eq!(runtime::current(b.root()).unwrap().as_deref(), Some("v1"));
+}
+
+#[test]
+fn a_manifest_pin_is_accepted_only_as_the_current_component_of_its_platform() {
+    let platforms = ["linux-x86_64", "linux-aarch64", "darwin-arm64"];
+    for host in platforms {
+        for platform in platforms {
+            let check = |component: &str| {
+                let input = manifest_tool("v2", &"a".repeat(64), component, platform, None);
+                let release = input.release.unwrap();
+                release
+                    .check_manifest(Some(COMPONENTS), host)
+                    .map_err(|e| e.code)
+            };
+            let expected = if platform == host {
+                Ok(())
+            } else {
+                Err("tool.release_platform_mismatch")
+            };
+            assert_eq!(check("agent"), expected, "{platform} on {host}");
+            assert_eq!(
+                check("unsupported-agent"),
+                Err("tool.release_component_mismatch"),
+                "{platform} on {host}"
+            );
+        }
+    }
 }
 
 #[test]

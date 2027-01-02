@@ -95,6 +95,10 @@ pub use role_settings::{RoleSettingError, RoleSettings};
 /// must use the same prefix.
 pub const DEFAULT_SUBJECT_PREFIX: &str = "orbit";
 
+/// The component a release manifest names Orbit Agent's builds by (`agent-<platform>` entries). The Hub admits and the
+/// agent installs a pin from a manifest only under this name.
+pub const AGENT_COMPONENT: &str = "agent";
+
 /// Whether `token` can stand as one NATS subject token (a node name or the subject prefix).
 pub fn is_subject_token(token: &str) -> bool {
     !token.is_empty()
