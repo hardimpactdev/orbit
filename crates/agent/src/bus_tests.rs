@@ -96,9 +96,11 @@ async fn the_node_signs_its_question_and_ignores_an_answer_the_pinned_key_did_no
 
     let pinned = Some(public(&fleet.hub_key));
     let bus = Bus::start(node.settings(&http.url, pinned)).unwrap();
+    assert_eq!(bus.endpoints(), [""; 0]);
     // The route certifies only what the node's own key signed.
     eventually("the node asks again", || http.desk.certified() >= 3).await;
     assert!(bus.client.borrow().is_none());
+    assert_eq!(bus.endpoints(), [""; 0], "an answer that does not count");
     assert!(!node.kept().exists());
 
     *http.desk.signs.lock().unwrap() = fleet.hub_key.clone();
@@ -287,6 +289,7 @@ async fn the_connection_follows_the_bus_without_a_restart() {
     let bus = Bus::start(node.settings(&http.url, pinned)).unwrap();
     let (client, connection) = connected(&bus).await;
     assert_eq!(connection.bus_id, "one");
+    assert_eq!(bus.endpoints(), [endpoint(&one).to_string()]);
     let subject = fleet::to_node(NODE, fleet::RPC);
     let _serving = client
         .serve_calls(&subject, async |request| Ok(request.payload))
@@ -311,6 +314,7 @@ async fn the_connection_follows_the_bus_without_a_restart() {
     let second = fleet.hub(&two).await;
     hub.close().await;
     eventually("the node left the bus that the Hub left", || is_on("two")).await;
+    assert_eq!(bus.endpoints(), [endpoint(&two).to_string()]);
     answers(&second).await;
 
     *http.desk.endpoints.lock().unwrap() = vec![endpoint(&three).to_string()];
@@ -468,65 +472,6 @@ async fn no_secret_of_the_node_reaches_a_log_an_error_or_the_hub() {
         assert!(!text.contains(node.seed.as_str()));
         assert!(!text.contains(tls_key) && !text.contains("PRIVATE KEY"));
     }
-}
-
-/// NATS alone serves the agent on a Mac, which only keeps the Hub's origin for later. The change that moves its traffic to the
-/// bus takes this away.
-#[test]
-fn the_mac_agent_opens_no_bus_connection() {
-    fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                sources(&path, found);
-            } else if path.extension().is_some_and(|kind| kind == "rs") {
-                found.push(path);
-            }
-        }
-    }
-    let mac = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/macos");
-    let own = mac.join("bus_tests.rs");
-    let mut files = Vec::new();
-    sources(&mac, &mut files);
-    assert!(files.contains(&own) && files.contains(&mac.join("mod.rs")));
-    // The one thing of the bus module that it takes. Everything else there makes a connection or asks for a certificate.
-    const ORIGIN: &str = "orbit_agent::bus::HubOrigin";
-    let uses = [
-        "orbit_agent::bus",
-        "bus::Bus",
-        "bus::Settings",
-        "Bus::start",
-        "dial_kept",
-        "orbit_agent::transport",
-        "orbit_bus_client",
-        "bus_orders::",
-        "BusOrders",
-        "follow_bus",
-        "CERTIFY_PATH",
-        "nodes/bus-certificate",
-        // What carries the agent's own questions, settings and reports. It makes only the one over NATS.
-        "over_bus",
-        "bus_connection(&",
-        "bus_reach(&",
-        "hub_calls::serve",
-    ];
-    for file in files.iter().filter(|file| **file != own) {
-        let text = fs::read_to_string(file).unwrap();
-        // The documentation names the modules.
-        let code = text
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"));
-        for line in code {
-            let rest = line.replace(ORIGIN, "");
-            let found = uses.iter().find(|name| rest.contains(**name));
-            assert_eq!(found, None, "{}: {line}", file.display());
-        }
-    }
-    // The binary imports the library by name, and never all of it. What its Linux part starts is no Mac's.
-    let main = fs::read_to_string(mac.with_file_name("main.rs")).unwrap();
-    assert!(main.contains("use orbit_agent::{credentials, journal, orders};"));
-    assert!(main.contains("#[cfg(target_os = \"linux\")]\nmod ways;"));
-    assert!(main.contains("#[cfg(target_os = \"linux\")]\nuse orbit_agent::transport::"));
 }
 
 #[allow(dead_code, reason = "a compile-time check")]

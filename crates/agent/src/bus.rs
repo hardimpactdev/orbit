@@ -13,7 +13,8 @@
 //! that restarts is back on the bus also while the Hub's HTTP is away. It is checked like an answer that just came, and
 //! what fails that is as good as none.
 //!
-//! The Linux agent starts this and moves to it ([`crate::transport`]). On a Mac NATS still serves the agent.
+//! The agent starts this and moves to it ([`crate::transport`]). A Mac's keeps its WireGuard tunnel up in the same process
+//! meanwhile.
 
 use std::io;
 use std::net::IpAddr;
@@ -196,6 +197,14 @@ impl Bus {
     #[must_use]
     pub fn can_ask(&self) -> bool {
         self.hub.get().is_some() && self.hub_key.get().is_some()
+    }
+
+    /// Every address of the bus that the Hub certified last, each as `quic://<host>:<port>`. None before the first certificate.
+    #[must_use]
+    pub fn endpoints(&self) -> Vec<String> {
+        let shown = self.client.borrow();
+        let endpoints = shown.iter().flat_map(|shown| &shown.config.endpoints);
+        endpoints.map(Endpoint::to_string).collect()
     }
 
     /// The client while it is connected.

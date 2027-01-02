@@ -44,9 +44,7 @@ use orbit_ai_forwarder::{
     is_placeholder_for, placeholder,
 };
 #[cfg(target_os = "macos")]
-use orbit_ai_forwarder::{
-    Connection, PermissionRefresh, connection_options, follow_access_over, node_proof,
-};
+use orbit_ai_forwarder::{Connection, follow_access_over, node_proof};
 #[cfg(target_os = "macos")]
 use orbit_proto::seal::SealKey;
 use orbit_proto::{ActionError, action};
@@ -582,9 +580,13 @@ pub(crate) struct Settings {
     /// Wakes the state report when [`direct_ready`] changed.
     #[cfg(target_os = "macos")]
     pub(crate) changed: Arc<tokio::sync::Notify>,
-    /// Who the agent is on NATS.
+    /// The agent's own way to its Hub, and the connection there. Both go along when the agent moves to the message bus.
+    #[cfg(target_os = "macos")]
+    pub(crate) hub: Uplink,
+    #[cfg(target_os = "macos")]
+    pub(crate) connection: Connection,
+    /// Who the agent is to its Hub.
     pub(crate) node: String,
-    pub(crate) nats_url: String,
     pub(crate) subject_prefix: String,
 }
 
@@ -615,43 +617,15 @@ fn in_process(
 /// Only the agent holds the credentials used to follow it and to verify requests.
 #[cfg(target_os = "macos")]
 pub(crate) async fn run(settings: Settings) {
-    if let Err(error) = supervise(settings, &CLONES).await {
+    if let Err(error) = serve(settings, &CLONES).await {
         tracing::error!(%error, "model forwarder stopped");
     }
 }
 
+/// Serves the bridge with what the Hub says.
 #[cfg(target_os = "macos")]
-async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::Result<()> {
-    let (hub, connection) = over_nats(&settings).await?;
-    serve(settings, clones, hub, connection).await
-}
-
-/// The forwarder's own NATS connection, beside the agent's.
-#[cfg(target_os = "macos")]
-async fn over_nats(settings: &Settings) -> anyhow::Result<(Uplink, Connection)> {
-    let refresh = Arc::<PermissionRefresh>::default();
-    let (options, connection) = connection_options(
-        settings.seed.as_str().to_owned(),
-        &settings.node,
-        Arc::clone(&refresh),
-    );
-    let client = options
-        .connect(&settings.nats_url)
-        .await
-        .context("connect the model forwarder to NATS")?;
-    refresh.attach(&client);
-    let hub = Uplink::over_nats(client, &settings.subject_prefix, &settings.node);
-    Ok((hub, connection))
-}
-
-/// Serves the bridge with what the Hub says over `hub`, whose state `connection` tells.
-#[cfg(target_os = "macos")]
-async fn serve(
-    settings: Settings,
-    clones: &'static Arc<Clones>,
-    hub: Uplink,
-    connection: Connection,
-) -> anyhow::Result<()> {
+async fn serve(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::Result<()> {
+    let (hub, connection) = (settings.hub.clone(), settings.connection.clone());
     let seed = settings.seed.as_str();
     let proof = node_proof(
         &nkeys::KeyPair::from_seed(seed)?,

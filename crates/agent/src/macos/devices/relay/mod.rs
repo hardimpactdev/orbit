@@ -5,6 +5,10 @@
 //! device ([`vendor`]); people and agents send the typed operations ([`typed`]). Nothing a client sends chooses an
 //! address, a command or a path, and no credential crosses the relay in either direction.
 //!
+//! Nobody new gets in while the tunnel that the address is on does not lead to where the agent reaches its Hub now, which
+//! changes while the relay listens: the agent goes from NATS to the message bus, and the bus goes elsewhere. So each
+//! request asks for itself, once its token counts.
+//!
 //! A connection ends the moment the grant it was admitted under does: the Hub drops its viewer, Simulators or agents go
 //! off, the Mac gets another identity, or the tools stop, as they do at logout. It is cut at the socket, so a client that
 //! stopped reading cannot hold it open.
@@ -54,6 +58,17 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type Body = BoxBody<Bytes, BoxError>;
+
+/// Whether an address belongs to this Mac's Orbit tunnel now, and the tunnel leads to the Hub. It may block.
+type Tunnel = Arc<dyn Fn(Ipv4Addr) -> Result<(), String> + Send + Sync>;
+
+/// Asks `tunnel` for `ip`.
+async fn on_tunnel(tunnel: &Tunnel, ip: Ipv4Addr) -> Result<(), String> {
+    let tunnel = Arc::clone(tunnel);
+    tokio::task::spawn_blocking(move || tunnel(ip))
+        .await
+        .unwrap_or_else(|err| Err(err.to_string()))
+}
 
 /// Why the relay refuses a request: a status and a stable code. Neither says more about a token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,12 +146,13 @@ impl Relay {
     }
 
     /// Serves until dropped, while the Hub's order names where: without its identity the relay listens nowhere. `admits`
-    /// says whether an address belongs to this Mac's Orbit tunnel now, and may block.
+    /// says whether an address belongs to this Mac's Orbit tunnel now, and may block. It is asked before the relay listens
+    /// and again for each request.
     pub(in crate::macos) async fn run(
         self: Arc<Self>,
         admits: impl Fn(Ipv4Addr) -> Result<(), String> + Send + Sync + 'static,
     ) {
-        let admits = Arc::new(admits);
+        let tunnel: Tunnel = Arc::new(admits);
         let mut access = self.devices.access();
         loop {
             let Ok(identity) = access
@@ -160,31 +176,26 @@ impl Relay {
             tokio::pin!(moved);
             let listener = tokio::select! {
                 () = &mut moved => continue,
-                listener = self.listen(&identity, &admits) => listener,
+                listener = self.listen(&identity, &tunnel) => listener,
             };
             tracing::info!("the device relay listens on the Mac's WireGuard address");
-            if let Err(err) = Arc::clone(&self).serve(listener, moved).await {
+            let on = (Arc::clone(&tunnel), identity.target.wireguard_ip);
+            if let Err(err) = Arc::clone(&self).serve(listener, on, moved).await {
                 tracing::warn!(%err, "the device relay stopped listening; trying again");
             }
         }
     }
 
     /// Listens once the address is there. The tunnel can come up after the order, or move.
-    async fn listen<A>(&self, identity: &Identity, admits: &Arc<A>) -> TcpListener
-    where
-        A: Fn(Ipv4Addr) -> Result<(), String> + Send + Sync + 'static,
-    {
+    async fn listen(&self, identity: &Identity, tunnel: &Tunnel) -> TcpListener {
         let ip = identity.target.wireguard_ip;
         let mut waiting = false;
         loop {
-            let admits = Arc::clone(admits);
-            let checked = tokio::task::spawn_blocking(move || admits(ip)).await;
-            let listener = match checked {
-                Ok(Ok(())) => TcpListener::bind((ip, self.port))
+            let listener = match on_tunnel(tunnel, ip).await {
+                Ok(()) => TcpListener::bind((ip, self.port))
                     .await
                     .map_err(|err| err.to_string()),
-                Ok(Err(why)) => Err(why),
-                Err(err) => Err(err.to_string()),
+                Err(why) => Err(why),
             };
             match listener {
                 Ok(listener) => return listener,
@@ -201,6 +212,7 @@ impl Relay {
     async fn serve(
         self: Arc<Self>,
         listener: TcpListener,
+        on: (Tunnel, Ipv4Addr),
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
         let limits = Limits::new(MAX_CONNECTIONS, HEADER_TIMEOUT)
@@ -214,15 +226,15 @@ impl Relay {
                 IpAddr::V6(_) => None,
             },
             move |(peer, cut), slot| {
-                let relay = Arc::clone(&self);
+                let (relay, on) = (Arc::clone(&self), on.clone());
                 service_fn(move |request| {
-                    let (relay, cut) = (Arc::clone(&relay), cut.clone());
+                    let (relay, on, cut) = (Arc::clone(&relay), on.clone(), cut.clone());
                     let slot = slot.clone();
                     async move {
                         let answer = tokio::select! {
                             biased;
                             () = cut.cancelled() => Err(UNAVAILABLE),
-                            answer = relay.answer(request, peer, &cut, slot) => answer,
+                            answer = relay.answer(request, peer, &on, &cut, slot) => answer,
                         };
                         Ok::<_, Infallible>(answer.unwrap_or_else(Refused::response))
                     }
@@ -237,6 +249,7 @@ impl Relay {
         self: Arc<Self>,
         request: Request<Incoming>,
         peer: Ipv4Addr,
+        (tunnel, ip): &(Tunnel, Ipv4Addr),
         cut: &CancellationToken,
         slot: Slot,
     ) -> Result<Response<Body>, Refused> {
@@ -246,7 +259,14 @@ impl Relay {
             _ => Some(vendor::route(request.method(), request.uri(), upgrade)?),
         };
         let need = vendor.as_ref().map_or(Need::Typed, |route| route.need);
-        let permit = self.admit(bearer(request.headers()), peer, need)?;
+        let token = bearer(request.headers());
+        // Only who may come in makes this Mac look at its tunnel, and a token that is refused for the tunnel stays good.
+        self.would_admit(token, peer, need)?;
+        on_tunnel(tunnel, *ip).await.map_err(|why| {
+            tracing::warn!(%peer, %why, "the device relay admits nobody now");
+            UNAVAILABLE
+        })?;
+        let permit = self.admit(token, peer, need)?;
         let admitted = Admitted {
             relay: self,
             permit: permit.grant(),
