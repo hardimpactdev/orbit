@@ -3734,6 +3734,15 @@ exit "$status"
                 upload_step["with"]["name"],
                 f"{spec['verified_artifact_prefix']}-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}",
             )
+            # The stage artifact the build job uploads is the one both later jobs read.
+            if build_key:
+                for key, action in ((build_key, "upload"), (attest_key, "download"), (verify_key, "download")):
+                    self.assertEqual(
+                        [s["with"]["name"] for s in jobs[key]["steps"]
+                         if str(s.get("uses", "")).startswith(f"actions/{action}-artifact@")],
+                        [f"{spec['stage_artifact_prefix']}-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}"],
+                        key,
+                    )
 
         # The Hub's contracts (signing.rs) hold the live names.
         hub = SIGNING_RS.read_text()
@@ -3778,7 +3787,7 @@ exit "$status"
         self.assertIn("export const PUBLISH_APPROVED = false;", release_lib)
 
     def test_polar_wires_through_apple_signing_inputs_without_legacy_marker(self):
-        """Polar (commander-ios-arm64) now routes through apple-signing-inputs.yml (`ios` input)
+        """Polar (conn-ios-arm64) now routes through apple-signing-inputs.yml (`ios` input)
         and removes the obsolete `Authorize verified Polar build` marker step from Required checks
         so pre-PR2 Hubs gracefully see PolarDiscovery::None instead of launching a doomed VM."""
         # Plan output and non-main fallback emit apple_deliver_polar.
@@ -5120,7 +5129,7 @@ exit "$status"
             ),
             "ios": (
                 ios_confirm,
-                "commander-ios-arm64",
+                "conn-ios-arm64",
                 "### Verified iOS Signing Input",
                 {
                     "ZIP_NAME": "conn-0.1.0-ios-arm64-unsigned.zip",

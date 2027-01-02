@@ -50,15 +50,14 @@ BUS_LINUX = "bus-linux-x86_64"
 CONN_SERVER_LINUX = "conn-server-linux-x86_64"
 CONN_SERVER_DARWIN = "conn-server-darwin-arm64"
 CONN_MACOS = "conn-darwin-arm64"
-CONN_IOS = "commander-ios-arm64"
+CONN_IOS = "conn-ios-arm64"
 REMOTE_CONTROL = "remote-control-darwin-arm64"
 ORBIT_MACOS = "orbit-darwin-arm64"
 
 # Every shipped artifact, by stable ID. Hub is the Orbit Hub, DNS the hub's standalone private DNS
 # server (orbit-dns, Linux only), bus the message bus (orbit-bus, Linux only), and Orbit the macOS menu-bar app
 # (Orbit.app). The others are
-# named after Orbit Agent, Conn Server and Conn (GPUI). Conn for iPhone still carries the older component name,
-# commander: the Hub's stored iOS pipeline finds its artifact by that prefix.
+# named after Orbit Agent, Conn Server and Conn (for Mac and for iPhone).
 COMPONENTS = {
     HUB: {"component": "hub", "platform": "linux-x86_64"},
     AGENT_LINUX: {"component": "agent", "platform": "linux-x86_64"},
@@ -69,13 +68,11 @@ COMPONENTS = {
     CONN_SERVER_LINUX: {"component": "conn-server", "platform": "linux-x86_64"},
     CONN_SERVER_DARWIN: {"component": "conn-server", "platform": "darwin-arm64"},
     CONN_MACOS: {"component": "conn", "platform": "darwin-arm64"},
-    CONN_IOS: {"component": "commander", "platform": "ios-arm64"},
+    CONN_IOS: {"component": "conn", "platform": "ios-arm64"},
     REMOTE_CONTROL: {"component": "remote-control", "platform": "darwin-arm64"},
     ORBIT_MACOS: {"component": "orbit", "platform": "darwin-arm64"},
 }
 
-# The ID the iPhone app's artifact takes at its own cutover.
-CONN_IOS_NEXT = "conn-ios-arm64"
 CONN_SERVERS = (CONN_SERVER_LINUX, CONN_SERVER_DARWIN)
 LINUX_SERVER_WORKFLOW = ".github/workflows/conn-server-linux.yml"
 LINUX_SERVER_BUILD = ".github/workflows/conn-server-linux-build.yml"

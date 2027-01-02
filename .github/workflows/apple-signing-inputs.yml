@@ -25,7 +25,7 @@ name: Apple signing inputs
 # - Remote Control (`remote-control-darwin-arm64`): packages the standalone app and helper on xcode-27.
 # - Orbit (`orbit-darwin-arm64`, automatic signing enabled): packages official unsigned `Orbit.app`
 #   via `apps/macos/scripts/bundle-unsigned.sh`.
-# - Conn iOS (`commander-ios-arm64`): builds `ConnCore.xcframework` and official unsigned iOS
+# - Conn iOS (`conn-ios-arm64`): builds `ConnCore.xcframework` and official unsigned iOS
 #   `Conn.app` (`CODE_SIGNING_ALLOWED=NO`, `OrbitAppCommit` stamped) via `xcodegen` + `xcodebuild`,
 #   attests it on GitHub-hosted Ubuntu, and verifies attestation + bundle + thin arm64 iOS Mach-O.
 #
@@ -911,10 +911,10 @@ jobs:
                 echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
               } >> "$GITHUB_STEP_SUMMARY"
               ;;
-            apple-signing-verified-commander-ios-arm64-*)
+            apple-signing-verified-conn-ios-arm64-*)
               {
                 echo "### Verified iOS Signing Input"
-                echo "- Target: \`commander-ios-arm64\`"
+                echo "- Target: \`conn-ios-arm64\`"
                 echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
                 echo "- ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"
                 echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
@@ -2931,7 +2931,7 @@ jobs:
         run: *confirm_verified_artifact
 
   # ----------------------------------------------------------------------------
-  # Conn iOS (commander-ios-arm64) — unsigned Release signing input
+  # Conn iOS (conn-ios-arm64) — unsigned Release signing input
   # ----------------------------------------------------------------------------
   build-ios:
     name: Build iOS unsigned (ios-arm64)
@@ -3233,7 +3233,7 @@ jobs:
       - name: Upload staged iOS unsigned app
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: apple-signing-stage-commander-ios-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: apple-signing-stage-conn-ios-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: conn/apps/ios/dist/unsigned/
           if-no-files-found: error
           retention-days: 1
@@ -3304,7 +3304,7 @@ jobs:
       - name: Download staged iOS unsigned app
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: apple-signing-stage-commander-ios-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: apple-signing-stage-conn-ios-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: unsigned
 
       - name: Assert exact iOS unsigned file
@@ -3366,7 +3366,7 @@ jobs:
       - name: Download staged iOS unsigned app
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: apple-signing-stage-commander-ios-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: apple-signing-stage-conn-ios-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: verified
 
       - name: Verify iOS provenance and bundle
@@ -3374,7 +3374,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build-ios.outputs.version }}
-          TARGET: commander-ios-arm64
+          TARGET: conn-ios-arm64
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
@@ -3624,7 +3624,7 @@ jobs:
         id: upload_verified
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: apple-signing-verified-commander-ios-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: apple-signing-verified-conn-ios-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: verified/
           if-no-files-found: error
           retention-days: 7
@@ -3633,7 +3633,7 @@ jobs:
         id: confirm_artifact
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: apple-signing-verified-commander-ios-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          ARTIFACT_NAME: apple-signing-verified-conn-ios-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           ARTIFACT_ID: ${{ steps.upload_verified.outputs.artifact-id }}
           ARTIFACT_DIGEST: ${{ steps.upload_verified.outputs.artifact-digest }}
           ZIP_NAME: ${{ steps.verify.outputs.zip_name }}
