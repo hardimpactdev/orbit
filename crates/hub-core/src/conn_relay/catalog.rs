@@ -101,6 +101,25 @@ impl Readiness {
         result.map(|_| ())
     }
 
+    // A delivery to everyone stands in for the readiness of these hosts. Each stays pending unless the delivery gets
+    // as far as its own attempt for the host, which then decides.
+    async fn absorbing(
+        &self,
+        hosts: &[String],
+        revision: u64,
+        delivery: impl Future<Output = db::Result<()>>,
+    ) -> db::Result<()> {
+        let begun: Vec<_> = hosts
+            .iter()
+            .filter_map(|node| Some((node, self.begin_host(node, revision)?)))
+            .collect();
+        let result = delivery.await;
+        for (node, generation) in begun {
+            self.finish_host(node, generation, false);
+        }
+        result
+    }
+
     pub(crate) fn node(&self, node: &str) {
         let _ = self.events.send(Scope::Node(node.to_owned()));
     }
@@ -210,6 +229,7 @@ async fn serve(state: &AppState, mut catalogs: watch::Receiver<Option<ModelCatal
                 Err(broadcast::error::RecvError::Closed) => return,
             }
         };
+        let mut absorbed = Vec::new();
         // Any branch can win while a catalog change is waiting. Take the change first, so that nothing replays a
         // destroyed or replaced catalog.
         match catalogs.borrow_and_update().as_ref() {
@@ -220,7 +240,9 @@ async fn serve(state: &AppState, mut catalogs: watch::Receiver<Option<ModelCatal
                     .is_none_or(|last| catalog.revision > last.revision) =>
             {
                 current = Some(Arc::new(catalog.clone()));
-                scope = Some(Scope::All);
+                if let Some(Scope::Host(node)) = scope.replace(Scope::All) {
+                    absorbed.push(node);
+                }
             }
             Some(_) => {}
         }
@@ -229,12 +251,22 @@ async fn serve(state: &AppState, mut catalogs: watch::Receiver<Option<ModelCatal
         };
         if matches!(scope, Scope::All) {
             // This delivery looks up every destination after this point, so it covers the readiness already queued.
-            ready = ready.resubscribe();
+            loop {
+                match ready.try_recv() {
+                    Ok(Scope::Host(node)) => absorbed.push(node),
+                    Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+            }
         }
         let catalog = Arc::clone(catalog);
         let state = state.clone();
         laravel::task::spawn(async move {
-            if deliver(&state, scope, &catalog).await.is_err() {
+            let attempt = deliver(&state, scope, &catalog);
+            let delivered = state
+                .catalog_ready
+                .absorbing(&absorbed, catalog.revision, attempt);
+            if delivered.await.is_err() {
                 tracing::warn!("could not read model catalog destinations");
             }
         });
@@ -1115,6 +1147,59 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// A replacement becomes ready while the next catalog waits, and the one delivery for both finds no destination:
+    /// its lookup fails, or the host has no registration. Once that is over, an unchanged report recovers it.
+    async fn recovers_absorbed_readiness(lookup_fails: bool) {
+        let report = |release: u64| -> orbit_proto::state::NodeState {
+            serde_json::from_value(json!({
+                "node":"n1","observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
+                "conn_server_observation":{"install":"current",
+                    "host":{"active":format!("release-{release}"),"healthy":true,"outcome":"ready"}}
+            }))
+            .unwrap()
+        };
+        let sql = async |statement: &'static str| {
+            db::sql(statement).unwrap().statement().await.unwrap();
+        };
+        follow_host(async |mut relay| {
+            assert_eq!(relay.sent().await, [7]);
+            let ready = &relay.state.catalog_ready;
+            // The relay may wake for the report or for the catalog. Enough rounds to see both.
+            for next in 8..24 {
+                if lookup_fails {
+                    sql("ALTER TABLE conn_node_environments RENAME TO unavailable").await;
+                } else {
+                    sql("DELETE FROM conn_node_environments").await;
+                }
+                let now = report(next);
+                ready.reported(Some(&report(next - 1)), &now);
+                relay.publish(Some(next));
+                assert!(relay.settled().await.is_empty());
+
+                if lookup_fails {
+                    sql("ALTER TABLE unavailable RENAME TO conn_node_environments").await;
+                } else {
+                    host("n1", "first").await;
+                }
+                ready.reported(Some(&now), &now);
+                assert_eq!(relay.sent().await, [next]);
+                ready.reported(Some(&now), &now);
+                assert!(relay.settled().await.is_empty(), "it was acknowledged");
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn host_conn_server_replay_absorbed_by_a_catalog_recovers_a_failed_lookup() {
+        recovers_absorbed_readiness(true).await;
+    }
+
+    #[tokio::test]
+    async fn host_conn_server_replay_absorbed_by_a_catalog_recovers_a_missing_registration() {
+        recovers_absorbed_readiness(false).await;
     }
 
     #[test]
