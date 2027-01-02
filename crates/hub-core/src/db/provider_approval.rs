@@ -89,6 +89,17 @@ impl Approval {
         })
     }
 
+    /// The proven fleet set for `node`, ignoring any canary override in [`Self::first`].
+    #[must_use]
+    pub fn fleet_of(&self, node: &super::Node) -> Option<ApprovedSet> {
+        let set = self.clis.as_ref()?.clone();
+        Some(if node.is_linux_arm64() {
+            set
+        } else {
+            set.without_linux_arm64()
+        })
+    }
+
     /// Mac templates always follow the fleet, even during a canary.
     #[must_use]
     pub fn mac_clis(&self) -> Option<ApprovedSet> {
