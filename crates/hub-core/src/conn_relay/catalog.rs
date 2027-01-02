@@ -101,6 +101,25 @@ impl Readiness {
         result.map(|_| ())
     }
 
+    // A delivery to everyone stands in for the readiness of these hosts. Each stays pending unless the delivery gets
+    // as far as its own attempt for the host, which then decides.
+    async fn absorbing(
+        &self,
+        hosts: &[String],
+        revision: u64,
+        delivery: impl Future<Output = db::Result<()>>,
+    ) -> db::Result<()> {
+        let begun: Vec<_> = hosts
+            .iter()
+            .filter_map(|node| Some((node, self.begin_host(node, revision)?)))
+            .collect();
+        let result = delivery.await;
+        for (node, generation) in begun {
+            self.finish_host(node, generation, false);
+        }
+        result
+    }
+
     pub(crate) fn node(&self, node: &str) {
         let _ = self.events.send(Scope::Node(node.to_owned()));
     }
@@ -190,46 +209,67 @@ async fn serve(state: &AppState, mut catalogs: watch::Receiver<Option<ModelCatal
     let mut current: Option<Arc<ModelCatalog>> = None;
     catalogs.mark_changed();
     loop {
-        let scope = tokio::select! {
+        let mut scope = tokio::select! {
             changed = catalogs.changed() => {
                 if changed.is_err() {
                     return;
                 }
-                let Some(catalog) = catalogs.borrow_and_update().clone() else {
-                    current = None;
-                    continue;
-                };
-                if current.as_ref().is_some_and(|last| catalog.revision <= last.revision) {
-                    continue;
-                }
-                current = Some(Arc::new(catalog));
-                Scope::All
+                None
             }
             changed = connection.changed() => {
                 if changed.is_err() {
                     return;
                 }
                 let (_, connected) = *connection.borrow_and_update();
-                if !connected {
-                    continue;
-                }
-                Scope::All
+                connected.then_some(Scope::All)
             }
             event = ready.recv() => match event {
-                Ok(scope) => scope,
-                Err(broadcast::error::RecvError::Lagged(_)) => Scope::All,
+                Ok(scope) => Some(scope),
+                Err(broadcast::error::RecvError::Lagged(_)) => Some(Scope::All),
                 Err(broadcast::error::RecvError::Closed) => return,
             }
         };
-        if let Some(catalog) = current.as_ref() {
-            let catalog = Arc::clone(catalog);
-            let state = state.clone();
-            laravel::task::spawn(async move {
-                if deliver(&state, scope, &catalog).await.is_err() {
-                    tracing::warn!("could not read model catalog destinations");
+        let mut absorbed = Vec::new();
+        // Any branch can win while a catalog change is waiting. Take the change first, so that nothing replays a
+        // destroyed or replaced catalog.
+        match catalogs.borrow_and_update().as_ref() {
+            None => current = None,
+            Some(catalog)
+                if current
+                    .as_ref()
+                    .is_none_or(|last| catalog.revision > last.revision) =>
+            {
+                current = Some(Arc::new(catalog.clone()));
+                if let Some(Scope::Host(node)) = scope.replace(Scope::All) {
+                    absorbed.push(node);
                 }
-            });
+            }
+            Some(_) => {}
         }
+        let (Some(scope), Some(catalog)) = (scope, current.as_ref()) else {
+            continue;
+        };
+        if matches!(scope, Scope::All) {
+            // This delivery looks up every destination after this point, so it covers the readiness already queued.
+            loop {
+                match ready.try_recv() {
+                    Ok(Scope::Host(node)) => absorbed.push(node),
+                    Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        let catalog = Arc::clone(catalog);
+        let state = state.clone();
+        laravel::task::spawn(async move {
+            let attempt = deliver(&state, scope, &catalog);
+            let delivered = state
+                .catalog_ready
+                .absorbing(&absorbed, catalog.revision, attempt);
+            if delivered.await.is_err() {
+                tracing::warn!("could not read model catalog destinations");
+            }
+        });
     }
 }
 
@@ -988,8 +1028,57 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
-    async fn model_family_relay_sends_nothing_after_a_destroy_until_the_next_catalog() {
+    /// One host that follows a feed of catalogs, which starts at revision 7.
+    struct Followed<'a> {
+        state: &'a AppState,
+        feed: watch::Sender<Option<ModelCatalog>>,
+        calls: &'a mut mpsc::UnboundedReceiver<Value>,
+        /// How many hold the readiness when no delivery is in flight.
+        idle: usize,
+    }
+
+    impl Followed<'_> {
+        fn publish(&self, revision: Option<u64>) {
+            self.feed.send(revision.map(catalog_at)).unwrap();
+        }
+
+        fn ready(&self) {
+            self.state.catalog_ready.host("n1");
+        }
+
+        /// The revisions sent once the relay has taken all queued readiness and every delivery it started has ended.
+        /// A delivery holds a clone of the state, and so of the readiness, until then.
+        async fn settled(&mut self) -> Vec<Value> {
+            let ready = &self.state.catalog_ready;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !ready.events.is_empty() || Arc::strong_count(&ready.hosts) > self.idle {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the relay settles");
+            std::iter::from_fn(|| self.calls.try_recv().ok()).collect()
+        }
+
+        /// The next revision sent, and any other sent before the relay settles.
+        async fn sent(&mut self) -> Vec<Value> {
+            let first = tokio::time::timeout(std::time::Duration::from_secs(5), self.calls.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut sent = vec![first];
+            sent.extend(self.settled().await);
+            sent
+        }
+    }
+
+    fn catalog_at(revision: u64) -> ModelCatalog {
+        let mut catalog: ModelCatalog = serde_json::from_value(fixture("list")).unwrap();
+        catalog.revision = revision;
+        catalog
+    }
+
+    async fn follow_host(exercise: impl AsyncFnOnce(Followed<'_>)) {
         let (send, mut calls) = mpsc::unbounded_channel();
         let app = hub(Agent::new(move |_, params| {
             let revision = params["catalog"]["revision"].clone();
@@ -1003,30 +1092,114 @@ mod tests {
             state
                 .presence
                 .test_put(presence::test_beat("n1"), Utc::now());
-            let mut catalog: ModelCatalog = serde_json::from_value(fixture("list")).unwrap();
-            let (feed, catalogs) = watch::channel(Some(catalog.clone()));
-            let exercise = async {
-                let mut next = async || {
-                    tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
-                        .await
-                        .unwrap()
-                };
-                assert_eq!(next().await, Some(json!(7)));
-                // A destroy takes the catalog away. A Conn Server that becomes ready then gets none.
-                feed.send(None).unwrap();
-                tokio::task::yield_now().await;
-                state.catalog_ready.host("n1");
-                tokio::task::yield_now().await;
-                // The next setup's catalog is newer, so the Conn Server that kept revision 7 takes it.
-                catalog.revision = 8;
-                feed.send(Some(catalog)).unwrap();
-                assert_eq!(next().await, Some(json!(8)));
-                drop(feed);
+            let (feed, catalogs) = watch::channel(Some(catalog_at(7)));
+            let followed = Followed {
+                state: &state,
+                feed,
+                calls: &mut calls,
+                idle: Arc::strong_count(&state.catalog_ready.hosts),
             };
-            tokio::join!(serve(&state, catalogs), exercise);
+            tokio::join!(serve(&state, catalogs), exercise(followed));
         })
         .await;
-        assert!(calls.try_recv().is_err(), "nothing was sent in between");
+        assert!(calls.try_recv().is_err(), "nothing else was sent");
+    }
+
+    #[tokio::test]
+    async fn model_family_relay_sends_nothing_after_a_destroy_until_the_next_catalog() {
+        follow_host(async |mut host| {
+            assert_eq!(host.sent().await, [7]);
+            // A destroy takes the catalog away. A Conn Server that becomes ready then gets none.
+            host.publish(None);
+            host.ready();
+            assert!(
+                host.settled().await.is_empty(),
+                "nothing was sent in between"
+            );
+            // The next setup's catalog is newer, so the Conn Server that kept revision 7 takes it.
+            host.publish(Some(8));
+            assert_eq!(host.sent().await, [8]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn model_family_relay_takes_a_waiting_catalog_before_queued_readiness() {
+        follow_host(async |mut host| {
+            assert_eq!(host.sent().await, [7]);
+            // Both wait when the relay wakes, and it may wake for either. Enough rounds to see both.
+            for next in 8..24 {
+                // Readiness from before a catalog adds nothing to that catalog's own delivery.
+                host.publish(None);
+                host.ready();
+                host.publish(Some(next));
+                assert_eq!(host.sent().await, [next]);
+                // Readiness that comes after it replays it.
+                host.ready();
+                assert_eq!(host.sent().await, [next]);
+                // Readiness never replays the catalog that a waiting destroy takes away.
+                host.publish(None);
+                host.ready();
+                assert!(
+                    host.settled().await.is_empty(),
+                    "a destroyed catalog was sent"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// A replacement becomes ready while the next catalog waits, and the one delivery for both finds no destination:
+    /// its lookup fails, or the host has no registration. Once that is over, an unchanged report recovers it.
+    async fn recovers_absorbed_readiness(lookup_fails: bool) {
+        let report = |release: u64| -> orbit_proto::state::NodeState {
+            serde_json::from_value(json!({
+                "node":"n1","observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
+                "conn_server_observation":{"install":"current",
+                    "host":{"active":format!("release-{release}"),"healthy":true,"outcome":"ready"}}
+            }))
+            .unwrap()
+        };
+        let sql = async |statement: &'static str| {
+            db::sql(statement).unwrap().statement().await.unwrap();
+        };
+        follow_host(async |mut relay| {
+            assert_eq!(relay.sent().await, [7]);
+            let ready = &relay.state.catalog_ready;
+            // The relay may wake for the report or for the catalog. Enough rounds to see both.
+            for next in 8..24 {
+                if lookup_fails {
+                    sql("ALTER TABLE conn_node_environments RENAME TO unavailable").await;
+                } else {
+                    sql("DELETE FROM conn_node_environments").await;
+                }
+                let now = report(next);
+                ready.reported(Some(&report(next - 1)), &now);
+                relay.publish(Some(next));
+                assert!(relay.settled().await.is_empty());
+
+                if lookup_fails {
+                    sql("ALTER TABLE unavailable RENAME TO conn_node_environments").await;
+                } else {
+                    host("n1", "first").await;
+                }
+                ready.reported(Some(&now), &now);
+                assert_eq!(relay.sent().await, [next]);
+                ready.reported(Some(&now), &now);
+                assert!(relay.settled().await.is_empty(), "it was acknowledged");
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn host_conn_server_replay_absorbed_by_a_catalog_recovers_a_failed_lookup() {
+        recovers_absorbed_readiness(true).await;
+    }
+
+    #[tokio::test]
+    async fn host_conn_server_replay_absorbed_by_a_catalog_recovers_a_missing_registration() {
+        recovers_absorbed_readiness(false).await;
     }
 
     #[test]
