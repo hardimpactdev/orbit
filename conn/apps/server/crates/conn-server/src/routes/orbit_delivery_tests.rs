@@ -2007,6 +2007,62 @@ mod tasks {
         );
     }
 
+    /// The Hub heard late that Conn had taken a prompt, and the turn is over when it tells it. The
+    /// owner gets the turn with its summary once, and the check's outcome besides.
+    #[tokio::test]
+    async fn a_turn_told_only_after_its_end_wakes_its_owner_once_besides_the_check() {
+        let instance = TaskInstance::new();
+        let rig = Rig::new().await.with_instance(&instance);
+        rig.send_user_message("earlier", "hello").await;
+        rig.until_idle().await;
+        instance.ended.add_permits(1);
+        let accepted = rig.turn_event("turn:1", "state_changed", false, 1, 1);
+        let mut checked = sequenced(rig.event("check:1", "implement_finished", true), 2);
+        checked["task"]["pullRequest"] = Value::Null;
+        assert_eq!(rig.deliver(&accepted).await, attached(false, true));
+        assert_eq!(rig.deliver(&checked).await, answer(true));
+        rig.until_heard("Summary of turn 1.").await;
+        assert_eq!(rig.deliver(&accepted).await, attached(false, true));
+        assert_eq!(rig.deliver(&checked).await, answer(false));
+        rig.until_idle().await;
+        assert_eq!(rig.heard("Summary of turn 1.").await, 1);
+        assert_eq!(rig.heard("implement_finished").await, 1);
+        let rows = rig.subagents().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["status"], "completed");
+    }
+
+    /// The review's end reaches the owner as the reviewer's summary, and its gate's event says
+    /// nothing. Once the parked gate wakes again, the Hub's event is posted, once.
+    #[tokio::test]
+    async fn a_review_gate_that_wakes_again_is_posted_once_besides_the_summary() {
+        let instance = TaskInstance::new();
+        let rig = Rig::new().await.with_instance(&instance);
+        rig.send_user_message("earlier", "hello").await;
+        rig.until_idle().await;
+        let accepted = rig.turn_event("turn:1", "state_changed", false, 1, 1);
+        assert_eq!(rig.deliver(&accepted).await, attached(false, true));
+        instance.ended.add_permits(1);
+        let event = |key: &str, wake: bool, sequence: u64, summary: &str| {
+            let mut event = sequenced(rig.event(key, "review_finished", wake), sequence);
+            event["task"]["pullRequest"] = Value::Null;
+            event["task"]["gate"] = json!("review_finished");
+            event["task"]["summary"] = json!(summary);
+            event
+        };
+        let over = event("gate:1", false, 2, "The reviewer asks for changes.");
+        assert_eq!(rig.deliver(&over).await, answer(false));
+        rig.until_heard("Summary of turn 1.").await;
+        rig.until_idle().await;
+        assert_eq!(rig.heard("The reviewer asks for changes.").await, 0);
+        let ready = event("gate:1:awake", true, 3, "It is ready for task:step.");
+        assert_eq!(rig.deliver(&ready).await, answer(true));
+        assert_eq!(rig.deliver(&ready).await, answer(false));
+        rig.until_idle().await;
+        assert_eq!(rig.heard("It is ready for task:step.").await, 1);
+        assert_eq!(rig.heard("Summary of turn 1.").await, 1);
+    }
+
     /// The server restarts in the middle of a turn.
     #[tokio::test]
     async fn an_orbit_agent_turn_is_followed_over_a_restart() {

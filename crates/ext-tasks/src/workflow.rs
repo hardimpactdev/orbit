@@ -3167,6 +3167,11 @@ fn dispatch_inner<'a>(
                             crate::retries::done(task, crate::retries::RetryKind::TurnDispatch)
                                 .await?;
                             store::save(task, &workflow).await?;
+                            // What Conn told of this turn before its acceptance was heard can end it below. Its owner is
+                            // told the turn first all the same: Conn wakes the owner for its end.
+                            if !buffered.is_empty() {
+                                crate::deliveries::observe(task).await?;
+                            }
 
                             let mut replayed_finish: Option<u64> = None;
                             let mut last_event_id: Option<String> = None;

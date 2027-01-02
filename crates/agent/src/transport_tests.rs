@@ -19,7 +19,8 @@ use crate::test_nats::Nats;
 
 const PREFIX: &str = "orbit";
 const SECRET: &str = "synthetic-hunter2";
-/// Long enough for a busy machine, and short enough to wait for.
+/// For a test that waits until an order comes again. JetStream brings it again just the same when the machine stalls for
+/// this long, so a test that counts receipts of many orders takes the real one ([`World::with_ack_wait`]).
 const ACK_WAIT: Duration = Duration::from_secs(2);
 
 /// What the node does with its orders. Copies share it, as the handlers of one agent do.
@@ -92,6 +93,7 @@ struct World {
     js: jetstream::Context,
     journal: tempfile::TempDir,
     seal: Arc<SealKey>,
+    ack_wait: Duration,
 }
 
 /// One run of an agent that leaves NATS.
@@ -138,6 +140,10 @@ use futures::FutureExt as _;
 
 impl World {
     async fn new() -> Self {
+        Self::with_ack_wait(ACK_WAIT).await
+    }
+
+    async fn with_ack_wait(ack_wait: Duration) -> Self {
         let nats = Nats::start().await;
         let hub = async_nats::connect(&nats.url).await.unwrap();
         let world = Self {
@@ -146,6 +152,7 @@ impl World {
             nats,
             journal: tempfile::tempdir().unwrap(),
             seal: Arc::new(SealKey::generate()),
+            ack_wait,
         };
         world
             .stream(stream::orders(PREFIX), subject::orders_all(PREFIX))
@@ -176,7 +183,7 @@ impl World {
             durable_name: Some(name.clone()),
             filter_subject: subject::orders(PREFIX, NODE),
             ack_policy: consumer::AckPolicy::Explicit,
-            ack_wait: ACK_WAIT,
+            ack_wait: self.ack_wait,
             max_ack_pending: stream::ORDER_ACK_PENDING,
             ..Default::default()
         };
@@ -229,7 +236,7 @@ impl World {
             NODE,
             Journal::open(self.journal.path()).unwrap(),
             Arc::clone(&self.seal),
-            ACK_WAIT,
+            self.ack_wait,
         );
         let clients: Arc<Mutex<Vec<async_nats::Client>>> = Arc::default();
         let (handler, held) = (platform.clone(), Arc::clone(&clients));
@@ -261,7 +268,8 @@ fn session(client: async_nats::Client, handler: &Platform) -> Session<Platform> 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_each_queued_order_runs_once_and_then_the_connection_closes() {
-    let world = World::new().await;
+    // An order that comes again is answered with another receipt, which is right and not what this is about.
+    let world = World::with_ack_wait(crate::orders::ACK_WAIT).await;
     let ids: Vec<_> = (0..20).map(|at| format!("op.ping.{at:02}")).collect();
     for id in &ids {
         world.send(id).await;

@@ -203,14 +203,17 @@ impl Facts {
     }
 
     /// The agent run whose end event `kind` reports. Conn tells that end to an owner whose subagent the run is. A run
-    /// that Orbit gave up is none: Conn may never report its end.
+    /// that Orbit gave up is none: Conn may never report its end. Nor is that of an open gate whose task instance woke
+    /// again: that it is ready for a step is the Hub's own news.
     pub(super) fn ended_run(&self, kind: TaskEventKind) -> Option<&str> {
         match kind {
             TaskEventKind::ReviewFinished => self
                 .seen
                 .turn
                 .as_ref()
-                .filter(|turn| turn.role == Role::Reviewer.as_str())
+                .filter(|turn| {
+                    turn.role == Role::Reviewer.as_str() && self.seen.gate_woken_at.is_none()
+                })
                 .map(|turn| turn.run_id.as_str()),
             TaskEventKind::TurnFailed => self.failed_run.as_deref(),
             _ => None,
