@@ -12,6 +12,8 @@ pub const PROMETHEUS_PORT: u16 = 19090;
 pub const SCRAPE_SECONDS: i64 = 60;
 /// The Prometheus job that scrapes the Hub's event counters.
 pub const EVENT_COUNTERS_JOB: &str = "event-counters";
+/// The Prometheus job that scrapes the message bus through the Hub.
+pub const BUS_JOB: &str = "bus";
 
 /// Whether `label` can be a name in the Hub's event counters, such as a command, a node or a model, and not free text. It has nothing
 /// that a query would have to escape.

@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::{
     CaddyMetricsListener, CaddyMetricsTargets, CadvisorConverge, ExporterConverge,
     ExporterConverged, Refusal,
-    counters::{EndedTask, EventCounters, ModelLabel, ReviewVerdict},
+    counters::{BOUNDS, Bounds, EndedTask, EventCounters, ModelLabel, ReviewVerdict},
     live::PendingEvent,
     task_groups::TaskEnd,
 };
@@ -39,6 +39,78 @@ impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Secret([REDACTED])")
     }
+}
+
+/// The bounds of [`BusCallDurationHistogram`]: a millisecond to 30 seconds.
+pub const BUS_CALL_BOUNDS: Bounds = [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 5000, 30_000];
+
+/// The message bus as the Hub sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "Metrics renders both sides of the link"
+)]
+pub struct BusMetrics {
+    /// The Hub's end of the link. Always there.
+    pub hub: BusHubMetrics,
+    /// What the bus said of itself just now. None while the Hub is not on the bus, and when the bus did not answer in time:
+    /// never an older report.
+    pub broker: Option<orbit_bus_proto::inspect::Report>,
+}
+
+/// What the Hub counted on its link to the message bus. Every count starts at zero with the Hub's process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "Metrics renders every field of it"
+)]
+pub struct BusHubMetrics {
+    /// Whether the Hub has a connection to the bus now.
+    pub connected: bool,
+    /// The connections that the Hub got to the bus.
+    pub connections_total: u64,
+    /// The Hub's calls that are open now.
+    pub in_flight_calls: u64,
+    /// The Hub's calls that ended.
+    pub calls: BusCallCounts,
+    /// How long the completed ones took.
+    pub call_durations: BusCallDurationHistogram,
+}
+
+/// The Hub's calls over the message bus by how they ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "Metrics renders a series for every outcome"
+)]
+pub struct BusCallCounts {
+    /// They were answered.
+    pub ok: u64,
+    /// Nobody answered in the time the Hub gave them.
+    pub timeout: u64,
+    /// The bus or who serves the subject refused them for any other reason.
+    pub refused: u64,
+    /// The Hub was not on the bus, or lost it meanwhile.
+    pub lost: u64,
+    /// A frame could not be read or written.
+    pub frame: u64,
+    /// The Hub gave them up before they ended.
+    pub cancelled: u64,
+}
+
+/// The time that the Hub's completed calls took, whatever came of them. One that the Hub gave up is not in it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "Metrics renders every part of the histogram"
+)]
+pub struct BusCallDurationHistogram {
+    /// Calls up to each of [`BUS_CALL_BOUNDS`], and then of every length. Each count includes the ones before it.
+    pub cumulative: [u64; BOUNDS + 1],
+    /// The sum of their times.
+    pub sum: Duration,
+    /// How many there are, the same as the last of `cumulative`.
+    pub count: u64,
 }
 
 /// A node's placement facts.
@@ -1707,4 +1779,7 @@ pub trait Host: Transactions {
     ///
     /// Returns a refusal if the Hub database is unavailable.
     fn event_counters(&self) -> BoxFuture<'_, HostResult<EventCounters>>;
+    /// Reads what the Hub counted on its link to the message bus since it started, and asks the bus for its state now, for up
+    /// to `inspect_timeout`. It writes nothing, and a bus that does not answer is no error: see [`BusMetrics::broker`].
+    fn bus_metrics(&self, inspect_timeout: Duration) -> BoxFuture<'_, BusMetrics>;
 }

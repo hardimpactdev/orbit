@@ -23,8 +23,8 @@ pub use orbit_proto::instance::{
     AgentHomeFile, INSTANCE_NO_ELIGIBLE_TASK_NODE, INSTANCE_TASK_CAPACITY_REACHED,
 };
 pub use orbit_proto::metrics::{
-    CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, CadvisorConverge, CadvisorReads,
-    EVENT_COUNTERS_JOB, ExporterConverge, ExporterConverged, NATIVE_CADVISOR_PORT,
+    BUS_JOB, CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, CadvisorConverge,
+    CadvisorReads, EVENT_COUNTERS_JOB, ExporterConverge, ExporterConverged, NATIVE_CADVISOR_PORT,
     NODE_EXPORTER_JOB, NODE_EXPORTER_PORT, PROCESS_CPU, PROCESS_MEMORY, PROCESS_UNIT,
     PROMETHEUS_PORT, SCRAPE_SECONDS, cadvisor_arguments, node_exporter_arguments, page_key,
     reads_instances,
@@ -137,7 +137,8 @@ pub use deployment::{
     ProductionRelease, ProductionReleases,
 };
 pub use host::{
-    AcceptedTaskTurn, ActionCheck, AdmitCopy, AdmitOperation, CheckCommands, ConnEnvironmentAccess,
+    AcceptedTaskTurn, ActionCheck, AdmitCopy, AdmitOperation, BUS_CALL_BOUNDS, BusCallCounts,
+    BusCallDurationHistogram, BusHubMetrics, BusMetrics, CheckCommands, ConnEnvironmentAccess,
     CreateFailure, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
     DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart, DockerVolume, Elsewhere,
     ExporterUnit, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner, Host, HostLock,
