@@ -16,7 +16,7 @@ use orbit_agent_tools::agent_install::{self, launchd, swap};
 use orbit_proto::bulk::{Carrier, HUB_KEY_PARAM};
 use orbit_proto::host_link::DevicesOrder;
 use orbit_proto::jetstream::with_progress_ack;
-use orbit_proto::{ActionError, ActionResult, Order, action, rpc, tool_pins};
+use orbit_proto::{ActionError, ActionResult, Order, action, hub_url, rpc, tool_pins};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -342,6 +342,12 @@ fn dispatch_order_with(
             {
                 return ActionResult::failure(run_id, error);
             }
+            if let Err(error) = ctx
+                .hub_origin
+                .keep_ordered(params, |url| config::save_hub_url(&ctx.state_dir, url))
+            {
+                return ActionResult::failure(run_id, error);
+            }
             // The Hub's approved provider CLIs: the next state tick activates them ([`super::providers::converge`]).
             if let Some(set) = params.get("provider_clis").filter(|set| !set.is_null()) {
                 // A state tick that is activating the held set finishes first. It then neither switches back to a
@@ -367,9 +373,11 @@ fn dispatch_order_with(
                     );
                 }
             }
-            // An order for the Hub's key or the provider CLIs alone carries no settings and leaves Remote Control as it is.
-            let other_work =
-                params.get("provider_clis").is_some() || params[HUB_KEY_PARAM].is_string();
+            // An order for the Hub's key, its origin or the provider CLIs alone carries no settings and leaves Remote Control
+            // as it is.
+            let other_work = params.get("provider_clis").is_some()
+                || params[HUB_KEY_PARAM].is_string()
+                || params.get(hub_url::PARAM).is_some();
             let applied = if other_work && params.get("settings").is_none() {
                 Ok(())
             } else {
@@ -1812,6 +1820,7 @@ mod terminal_tests;
 
 #[cfg(test)]
 mod tests {
+    use orbit_agent::bus::HubOrigin;
     use orbit_agent::lane::HubKey;
     use orbit_proto::seal::SealKey;
 
@@ -2098,6 +2107,204 @@ mod tests {
         let stored = config::load(&state_dir).unwrap();
         assert_eq!(stored.hub_public_key, Some(one));
         assert_eq!(stored.nats_url.as_deref(), Some("nats://10.6.0.1:4222"));
+    }
+
+    const ORIGIN: &str = "https://hub.example.com:8443";
+
+    /// What each start of the daemon does with the config stored in `state_dir`.
+    fn started(state_dir: &str) -> MacContext {
+        let stored = config::load(state_dir).unwrap();
+        let mut ctx = ctx();
+        ctx.state_dir = state_dir.to_owned();
+        ctx.hub_key = stored.pinned_hub_key();
+        ctx.hub_origin = stored.hub_origin();
+        ctx
+    }
+
+    /// The Hub's origin in the state report of the Mac.
+    fn reported_origin(ctx: &MacContext) -> Option<String> {
+        let facts = super::super::AgentFacts::default();
+        let state = Path::new(&ctx.state_dir);
+        facts
+            .agent_state(state, ctx.started_at, "seal", &ctx.hub_key, &ctx.hub_origin)
+            .hub_url
+    }
+
+    fn converge(ctx: &MacContext, more: Value) -> ActionResult {
+        let mut params = json!({"roles": [], "full": false});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        dispatch_order(ctx, action::NODE_CONVERGE, &params)
+    }
+
+    /// A Mac enrolled before the origin stores the one an order brings, and only then reports it. Nothing else changes: not
+    /// its other settings, not Remote Control. The same origin again writes nothing, and a restart finds it.
+    #[test]
+    fn a_hub_url_only_converge_stores_the_origin_and_leaves_the_rest() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().display().to_string();
+        let path = config::config_path(&state_dir);
+        std::fs::write(
+            &path,
+            br#"{"node":"mac","nats_url":"nats://10.6.0.1:4222","primary_user":"nick","auto_maintain":false,"ci_scaleset":{"enabled":true}}"#,
+        )
+        .unwrap();
+        let before = config::load(&state_dir).unwrap();
+        let first = started(&state_dir);
+        first.remote_control.set_opted_in(true);
+        first
+            .remote_control
+            .report(orbit_proto::host_link::StatusFrame::Legacy(
+                orbit_proto::state::NodeRemoteControlStatus::Ready,
+            ));
+        let remote_control =
+            |ctx: &MacContext| (ctx.remote_control.snapshot(), ctx.remote_control.digest());
+        let screen = remote_control(&first);
+        assert_eq!(reported_origin(&first), None);
+
+        let kept = converge(&first, json!({"hub_url": "https://Hub.Example.com:8443/"}));
+        assert!(kept.ok, "{kept:?}");
+        let with = |url: &str| config::SavedConfig {
+            hub_url: Some(url.into()),
+            ..before.clone()
+        };
+        assert_eq!(config::load(&state_dir).unwrap(), with(ORIGIN));
+        let file = std::fs::metadata(&path).unwrap();
+        assert_eq!(file.mode() & 0o777, 0o600);
+
+        // An atomic write would put another file there.
+        let again = converge(&first, json!({"hub_url": ORIGIN}));
+        assert!(again.ok, "{again:?}");
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), file.ino());
+        assert_eq!(remote_control(&first), screen);
+        assert_eq!(reported_origin(&first).as_deref(), Some(ORIGIN));
+
+        // The Hub moved. An order without an origin keeps the last one.
+        let next = started(&state_dir);
+        assert_eq!(reported_origin(&next).as_deref(), Some(ORIGIN));
+        assert!(converge(&next, json!({"hub_url": "https://hub.orbit"})).ok);
+        assert!(converge(&next, json!({"hub_public_key": "A".repeat(43)})).ok);
+        assert_eq!(reported_origin(&next).as_deref(), Some("https://hub.orbit"));
+        let stored = config::load(&state_dir).unwrap();
+        assert_eq!(stored.hub_url.as_deref(), Some("https://hub.orbit"));
+        assert!(stored.hub_public_key.is_some());
+
+        // Without any of them, missing settings stay an error.
+        assert!(!converge(&next, json!({})).ok);
+    }
+
+    /// What is no origin and what cannot be stored changes neither the file nor the report, and nothing after it runs. The
+    /// Hub key that the same order pinned stays.
+    #[test]
+    fn a_refused_hub_url_is_never_stored_or_reported_and_keeps_the_new_pin() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().display().to_string();
+        let path = config::config_path(&state_dir);
+        std::fs::write(&path, br#"{"node":"mac","auto_maintain":false}"#).unwrap();
+        let before = config::load(&state_dir).unwrap();
+        let key = "A".repeat(43);
+        let approved = orbit_proto::provider_cli::ApprovedSet::core();
+        let refused = |ctx: &MacContext, order: Value, code: &str| {
+            let held = reported_origin(ctx);
+            let refused = converge(ctx, order);
+            assert_eq!(refused.error_code.as_deref(), Some(code), "{refused:?}");
+            assert!(!format!("{refused:?}").contains("synthetic"));
+            assert_eq!(reported_origin(ctx), held);
+            assert_eq!(orbit_agent::provider_cli::load_approved(dir.path()), None);
+        };
+
+        let ctx = started(&state_dir);
+        let bad = "https://synthetic-user:synthetic-secret@hub.orbit";
+        for url in [json!(bad), json!("hub.orbit"), json!(""), json!(7)] {
+            let order = json!({"hub_url": url, "provider_clis": approved});
+            refused(&ctx, order, "hub_url.invalid");
+        }
+        assert_eq!(config::load(&state_dir).unwrap(), before);
+
+        let order = json!({"hub_public_key": key, "hub_url": bad, "provider_clis": approved});
+        refused(&ctx, order, "hub_url.invalid");
+        let pinned = config::SavedConfig {
+            hub_public_key: Some(key.clone()),
+            ..before
+        };
+        assert_eq!(config::load(&state_dir).unwrap(), pinned);
+        assert_eq!(ctx.hub_key.text(), Some(key.clone()));
+        assert_eq!(reported_origin(&ctx), None);
+
+        // No file can be written there, first without an origin and then with one.
+        let mode = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for (url, held) in [(ORIGIN, None), ("https://hub.orbit", Some(ORIGIN))] {
+            let bytes = std::fs::read(&path).unwrap();
+            mode(0o500);
+            let order = json!({"hub_public_key": key, "hub_url": url, "provider_clis": approved});
+            refused(&ctx, order, "hub_url.save_failed");
+            mode(0o700);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(reported_origin(&ctx).as_deref(), held);
+            assert_eq!(reported_origin(&started(&state_dir)).as_deref(), held);
+            assert!(converge(&ctx, json!({"hub_url": url})).ok);
+            assert_eq!(reported_origin(&ctx).as_deref(), Some(url));
+        }
+    }
+
+    /// `ORBIT_HUB_URL` in the daemon's environment is no origin that the Mac keeps: it reports none, so the Hub orders it, and
+    /// the order for that very origin stores it. The variable is set in a process of its own.
+    #[test]
+    fn an_origin_in_the_environment_alone_is_not_reported_until_an_order_stores_it() {
+        const CHILD: &str = "ORBIT_TEST_HUB_URL_CHILD";
+        let thread = std::thread::current();
+        let name = thread.name().expect("libtest test name");
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .env(hub_url::VAR, ORIGIN)
+                .args(["--exact", name])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert_eq!(std::env::var(hub_url::VAR).as_deref(), Ok(ORIGIN));
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().display().to_string();
+        std::fs::write(config::config_path(&state_dir), br#"{"node":"mac"}"#).unwrap();
+        for _ in 0..2 {
+            let ctx = started(&state_dir);
+            assert_eq!(reported_origin(&ctx), None);
+        }
+        let ctx = started(&state_dir);
+        assert!(converge(&ctx, json!({"hub_url": ORIGIN})).ok);
+        let stored = config::load(&state_dir).unwrap();
+        assert_eq!(stored.hub_url.as_deref(), Some(ORIGIN));
+        assert_eq!(reported_origin(&ctx).as_deref(), Some(ORIGIN));
+    }
+
+    /// A damaged origin in the config counts as none: the agent starts, reports none, and the next order replaces it.
+    #[test]
+    fn a_malformed_stored_hub_url_counts_as_none_until_an_order_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().display().to_string();
+        for damaged in ["", "hub.orbit", "https://hub.orbit/path"] {
+            let config = json!({"node": "mac", "hub_url": damaged});
+            std::fs::write(config::config_path(&state_dir), config.to_string()).unwrap();
+            let ctx = started(&state_dir);
+            assert_eq!(reported_origin(&ctx), None, "{damaged:?}");
+            assert!(converge(&ctx, json!({"hub_url": ORIGIN})).ok);
+            assert_eq!(reported_origin(&ctx).as_deref(), Some(ORIGIN));
+            let next = started(&state_dir);
+            assert_eq!(reported_origin(&next).as_deref(), Some(ORIGIN));
+        }
     }
 
     /// Archives and bundles take the carrier their order names. An order that names none, which is every order until the
@@ -2844,6 +3051,7 @@ mod tests {
             wire: "nick".into(),
             state_dir,
             hub_key: HubKey::default(),
+            hub_origin: HubOrigin::default(),
             primary_user: None,
             started_at: Utc::now(),
             sync,
@@ -2857,6 +3065,7 @@ mod tests {
             scaleset,
             wireguard,
             lan_peers_trigger,
+            lan_addresses: Box::new(Vec::new),
         };
 
         let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [10u8; 32]);

@@ -6,6 +6,7 @@
 //! The VMs belong to a stand-in for VMPal's CLI, the devices to a fixture Mac. Signing, installs and scale sets end at their own
 //! checks, as this host is trusted with none of them.
 
+use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
@@ -110,6 +111,8 @@ esac
 struct World {
     line: Line,
     ctx: Arc<MacContext>,
+    /// The LAN addresses the Mac sees. The host's own may change between two calls.
+    lan: Arc<Mutex<Vec<Ipv4Addr>>>,
     devices: DevicesOrder,
     handler: MacOrderHandler,
     calls: Arc<MacRpcHandler>,
@@ -172,6 +175,9 @@ impl World {
             &state,
             scaleset::NativeRunnerConfig::default(),
         ));
+        let lan = Arc::new(Mutex::new(vec![Ipv4Addr::new(192, 0, 2, 10)]));
+        let seen = Arc::clone(&lan);
+        ctx.lan_addresses = Box::new(move || seen.lock().unwrap().clone());
         let ctx = Arc::new(ctx);
         let journal = Journal::open(&context::journal_dir(&state)).unwrap();
         let handler = MacOrderHandler {
@@ -208,6 +214,7 @@ impl World {
         Self {
             line,
             ctx,
+            lan,
             devices,
             handler,
             calls,
@@ -784,8 +791,36 @@ fn calls_get_the_same_answer_over_both() {
         assert_eq!(nothing, nats);
         let doctor = mac.call(request(kind::NODE_DOCTOR, json!({}))).await;
         let doctor: Answer<NodeState> = serde_json::from_slice(&doctor).unwrap();
-        assert_eq!(doctor.into_result().unwrap().node, NODE);
+        let doctor = doctor.into_result().unwrap();
+        assert_eq!(doctor.node, NODE);
+        assert_eq!(doctor.lan_addresses, *mac.lan.lock().unwrap());
         mac.assert_nothing_secret_is_logged().await;
+    });
+}
+
+/// `node.doctor` tells the LAN addresses the Mac sees at each call, the same over both. Two answers from either side of a change
+/// differ in them alone, so the comparison of the transports covers them.
+#[test]
+fn the_doctor_tells_the_same_lan_addresses_over_both() {
+    on_a_mac(async |mac| {
+        let request = request(kind::NODE_DOCTOR, json!({}));
+        let mut answers = Vec::new();
+        for lan in [
+            ["192.0.2.10", "198.51.100.7"],
+            ["192.0.2.10", "203.0.113.4"],
+        ] {
+            *mac.lan.lock().unwrap() = lan.map(|ip| ip.parse().unwrap()).to_vec();
+            let nats = said(&rpc::answer_request(Arc::clone(&mac.calls), &request).await);
+            let bus = said(&mac.call(request.clone()).await);
+            assert_eq!(nats["ok"]["lan_addresses"], json!(lan));
+            assert_eq!(bus, nats);
+            answers.push((nats, bus));
+        }
+        let (before, _) = &answers[0];
+        let (_, mut after) = answers[1].clone();
+        assert_ne!(&after, before);
+        after["ok"]["lan_addresses"] = before["ok"]["lan_addresses"].clone();
+        assert_eq!(&after, before);
     });
 }
 

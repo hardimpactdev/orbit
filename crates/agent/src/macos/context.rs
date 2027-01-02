@@ -2,10 +2,12 @@
 //! the state reports share, whatever brings them.
 
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use orbit_agent::bus::HubOrigin;
 use orbit_agent::lane::HubKey;
 use orbit_agent_tools::agent_install::{self, launchd};
 use orbit_proto::state::NodeState;
@@ -14,7 +16,7 @@ use tokio::sync::Notify;
 use super::clones::vmpal_run_as;
 use super::sync::MacSync;
 use super::wireguard::WireGuardManager;
-use super::{host, lan_peers, scaleset, vmpal};
+use super::{host, scaleset, vmpal};
 
 // The Mac has no Linux runtime inventory. Report only problems with its own Conn Server.
 fn conn_server_observation() -> Option<orbit_proto::conn_server::ConnServerObservation> {
@@ -29,6 +31,9 @@ fn conn_server_observation() -> Option<orbit_proto::conn_server::ConnServerObser
     })
 }
 
+/// Reads a Mac's LAN addresses.
+pub(crate) type LanAddresses = Box<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>;
+
 pub struct MacContext {
     /// What the Hub calls the node in the orders that name it.
     pub node: String,
@@ -37,6 +42,8 @@ pub struct MacContext {
     pub state_dir: String,
     /// The Hub's public key this Mac pinned. An order may pin the first one.
     pub(crate) hub_key: HubKey,
+    /// The Hub's HTTP origin that `config.json` holds ([`super::config::SavedConfig::hub_origin`]). An order may replace it.
+    pub(crate) hub_origin: HubOrigin,
     pub primary_user: Option<String>,
     pub started_at: DateTime<Utc>,
     pub sync: Arc<MacSync>,
@@ -60,6 +67,8 @@ pub struct MacContext {
     pub wireguard: WireGuardManager,
     /// Notified after `node.wireguard_lan_peers` so the event-driven controller arms its one-shot settle deadline.
     pub lan_peers_trigger: Arc<Notify>,
+    /// Reads the LAN addresses this Mac reports: [`super::lan_peers::current_lan_addresses`], except in a test that controls them.
+    pub(crate) lan_addresses: LanAddresses,
 }
 
 impl MacContext {
@@ -78,11 +87,14 @@ impl MacContext {
 }
 
 impl MacContext {
-    /// What this Mac's policy files allow, and the orders for the devices and the Terminal. An agent not yet at its fixed
-    /// path is about to be replaced: it installs no Tools and takes neither order.
+    /// What this Mac's policy files allow, that the agent keeps the Hub's origin, and the orders for the devices and the
+    /// Terminal. An agent not yet at its fixed path is about to be replaced: it installs no Tools and takes neither order.
     fn local_capabilities(&self) -> super::policy_config::LocalNodeCapabilities {
         let mut local =
             super::policy_config::discover_local_capabilities(Path::new(&self.state_dir));
+        local
+            .capabilities
+            .push(orbit_proto::HUB_URL_CAPABILITY.to_owned());
         if !self.awaiting_fixed_path {
             local.capabilities.extend([
                 orbit_proto::DEVICES_CONVERGE_CAPABILITY.to_owned(),
@@ -182,7 +194,7 @@ impl MacContext {
             database_sizes: None,
             running_vm_templates,
             vm_template_clis,
-            lan_addresses: lan_peers::current_lan_addresses(),
+            lan_addresses: (self.lan_addresses)(),
             agent: None,
             boot_id: None,
             seq: 0,
@@ -230,7 +242,7 @@ impl MacContext {
         let terminal = self.terminal.report();
         report.remote_control_terminal = terminal.status;
         report.remote_control_terminal_digest = terminal.digest;
-        report.lan_addresses = lan_peers::current_lan_addresses();
+        report.lan_addresses = (self.lan_addresses)();
         report.wireguard = self.wireguard.observe();
         if !self.awaiting_fixed_path
             && report
@@ -355,7 +367,7 @@ impl MacContext {
 }
 
 /// The Mac's WireGuard address, which its host Conn Server registration reaches Hub from.
-pub(crate) fn wireguard_ip(wg: &WireGuardManager) -> Option<std::net::Ipv4Addr> {
+pub(crate) fn wireguard_ip(wg: &WireGuardManager) -> Option<Ipv4Addr> {
     wg.interface()?;
     wg.list()
         .into_iter()
@@ -372,7 +384,7 @@ pub(crate) fn journal_dir(state_dir: impl AsRef<Path>) -> PathBuf {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::{remote_control_terminal, scaleset};
+    use super::super::{lan_peers, remote_control_terminal, scaleset};
     use super::*;
 
     pub(in crate::macos) fn ctx() -> MacContext {
@@ -388,6 +400,7 @@ pub(super) mod tests {
             node: "mac".into(),
             wire: "mac".into(),
             hub_key: HubKey::default(),
+            hub_origin: HubOrigin::default(),
             sync,
             state_dir,
             primary_user: None,
@@ -402,6 +415,7 @@ pub(super) mod tests {
             scaleset,
             wireguard,
             lan_peers_trigger,
+            lan_addresses: Box::new(lan_peers::current_lan_addresses),
         }
     }
 
@@ -428,17 +442,20 @@ pub(super) mod tests {
         assert!(known.supports(orbit_proto::BULK_LANE_CAPABILITY));
     }
 
-    /// The Hub sends its origin to an agent that announces it. This one takes it at its enrollment alone, never from an order,
-    /// and would be asked again each time it returns.
+    /// The Hub sends its origin to an agent that announces that it keeps it. That is this agent's own word in each of its
+    /// reports: the list that every agent shares does not hold it.
     #[test]
-    fn a_mac_does_not_announce_that_it_takes_the_hub_url() {
-        let ctx = ctx();
-        for state in [ctx.fast_baseline_node_state(), ctx.build_node_state()] {
-            let state = serde_json::to_value(state).unwrap();
-            let known: orbit_proto::state::KnownRoles = serde_json::from_value(state).unwrap();
-            assert!(!known.capabilities.is_empty());
-            assert!(!known.supports(orbit_proto::HUB_URL_CAPABILITY));
+    fn a_mac_announces_that_it_takes_the_hub_url() {
+        let mut ctx = ctx();
+        for awaiting_fixed_path in [false, true] {
+            ctx.awaiting_fixed_path = awaiting_fixed_path;
+            for state in [ctx.fast_baseline_node_state(), ctx.build_node_state()] {
+                let state = serde_json::to_value(state).unwrap();
+                let known: orbit_proto::state::KnownRoles = serde_json::from_value(state).unwrap();
+                assert!(known.supports(orbit_proto::HUB_URL_CAPABILITY));
+            }
         }
+        assert!(!orbit_proto::CAPABILITIES.contains(&orbit_proto::HUB_URL_CAPABILITY));
     }
 
     /// No Mac has a `ufw`, and this agent refuses both the order and the call.

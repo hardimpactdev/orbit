@@ -252,7 +252,7 @@ pub const HUB_KEY_PIN_CAPABILITY: &str = "hub_key.pin";
 
 /// The agent keeps the Hub's HTTP origin an order carries ([`hub_url::PARAM`]) and reports the one it keeps
 /// ([`state::AgentState::hub_url`]). An agent that implements it adds this to its [`state::NodeState::extra_capabilities`];
-/// the Hub sends the origin to no other. It is not in [`CAPABILITIES`]: no agent of this release takes it.
+/// the Hub sends the origin to no other. It is not in [`CAPABILITIES`]: each agent announces it of its own accord.
 pub const HUB_URL_CAPABILITY: &str = "hub.url";
 
 /// The agent serves, reads and uploads artifacts over the bulk lane ([`action::BULK_OFFER`], [`action::BULK_FETCH`],

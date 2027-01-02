@@ -454,29 +454,110 @@ impl Service for Loopback {
     }
 }
 
-/// Whether this process (the Orbit Agent in a test) holds any TCP or UDP socket bound to `port`, read from
-/// `/proc/self/net` and its own `fd` folder.
-fn agent_holds(port: u16) -> bool {
-    let sockets = socket_inodes(Path::new("/proc/self/fd"));
-    ["tcp", "tcp6", "udp", "udp6"].iter().any(|name| {
-        fs::read_to_string(format!("/proc/self/net/{name}"))
-            .unwrap_or_default()
-            .lines()
-            .skip(1)
-            .filter_map(|line| {
-                let fields: Vec<&str> = line.split_whitespace().collect();
-                let local = u16::from_str_radix(fields.get(1)?.rsplit_once(':')?.1, 16).ok()?;
-                let inode: u64 = fields.get(9)?.parse().ok()?;
-                (local == port).then_some(inode)
-            })
-            .any(|inode| sockets.contains(&inode))
+/// The local address of every IP socket this process (the Orbit Agent in a test) holds now.
+fn agent_addresses() -> Vec<SocketAddr> {
+    fs::read_dir("/proc/self/fd")
+        .expect("this process lists its own descriptors")
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter_map(local_address)
+        .collect()
+}
+
+/// The local address of descriptor `fd`, or `None` when it is not an IP socket or another test closed it meanwhile.
+fn local_address(fd: libc::c_int) -> Option<SocketAddr> {
+    // SAFETY: all zeros is a valid `sockaddr_storage`.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut length = libc::socklen_t::try_from(size_of_val(&storage)).unwrap();
+    // SAFETY: the kernel writes at most `length` bytes into `storage`, and refuses a closed descriptor or one that is
+    // no socket.
+    if unsafe { libc::getsockname(fd, (&raw mut storage).cast(), &raw mut length) } != 0 {
+        return None;
+    }
+    match libc::c_int::from(storage.ss_family) {
+        libc::AF_INET => {
+            // SAFETY: the family says that the kernel wrote a `sockaddr_in`, which `sockaddr_storage` has room for.
+            let v4 = unsafe { *(&raw const storage).cast::<libc::sockaddr_in>() };
+            let ip = Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr));
+            Some(SocketAddr::new(ip.into(), u16::from_be(v4.sin_port)))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: as above, with a `sockaddr_in6`.
+            let v6 = unsafe { *(&raw const storage).cast::<libc::sockaddr_in6>() };
+            let ip = IpAddr::from(v6.sin6_addr.s6_addr).to_canonical();
+            Some(SocketAddr::new(ip, u16::from_be(v6.sin6_port)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether this process holds a TCP or UDP socket that covers `target`: bound to its address or to every address, on
+/// its port. A socket of another process, or on another address, does not count.
+fn agent_binds(target: SocketAddr) -> bool {
+    agent_addresses().into_iter().any(|held| {
+        held.port() == target.port() && (held.ip() == target.ip() || held.ip().is_unspecified())
     })
 }
 
-/// Whether nothing at all holds UDP and TCP `port` on 127.0.0.1.
-fn port_is_free(port: u16) -> bool {
-    std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
-        && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+/// A UDP and a TCP socket by inode. The inode names the socket itself, so a copy that a concurrent fork keeps until
+/// exec, or another test that gets the released port, is never taken for one of them.
+#[derive(Debug, PartialEq, Eq)]
+struct SocketPair {
+    udp: u64,
+    tcp: u64,
+}
+
+impl SocketPair {
+    fn of(udp: &std::net::UdpSocket, tcp: &std::net::TcpListener) -> Self {
+        Self {
+            udp: rustix::fs::fstat(udp).unwrap().st_ino,
+            tcp: rustix::fs::fstat(tcp).unwrap().st_ino,
+        }
+    }
+
+    /// Whether the process with the descriptor folder `fds` holds the UDP and the TCP socket.
+    fn held_in(&self, fds: &str) -> (bool, bool) {
+        let held = socket_inodes(Path::new(fds));
+        (held.contains(&self.udp), held.contains(&self.tcp))
+    }
+
+    /// Whether this process still holds the UDP and the TCP socket: `(false, false)` once both are released.
+    fn held(&self) -> (bool, bool) {
+        self.held_in("/proc/self/fd")
+    }
+}
+
+/// A saved zone that a stand-in serves on `udp` and `tcp`, with those sockets seen open in this process.
+fn serving_on(
+    udp: std::net::UdpSocket,
+    tcp: std::net::TcpListener,
+) -> (tempfile::TempDir, Loopback, SocketPair) {
+    let (dir, file) = state();
+    file.apply(published("127.0.0.1")).unwrap();
+    let address = udp.local_addr().unwrap();
+    let sockets = SocketPair::of(&udp, &tcp);
+    let mut service = Loopback {
+        reserved: Some((udp, tcp)),
+        ..Loopback::new(&file)
+    };
+    activate(&mut service, &file, Some(&pin())).unwrap();
+    assert!(service.serving());
+    assert_eq!(service.servers[0].address(), address);
+    assert_eq!(sockets.held(), (true, true), "the stand-in serves on both");
+    (dir, service, sockets)
+}
+
+/// Retires `service` and checks that it stopped and that its zone file is gone.
+fn retire_stand_in(service: &mut Loopback) {
+    let file = service.file.clone();
+    assert!(file.path().exists());
+    let out = retire(service, &file, || Ok(Vec::new())).unwrap();
+    assert_eq!(out["zone_withdrawn"], true);
+    assert!(!service.serving());
+    assert!(!file.path().exists(), "vpn/dns.json is deleted");
+}
+
+fn reserve() -> (std::net::UdpSocket, std::net::TcpListener) {
+    stand_in::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap()
 }
 
 #[test]
@@ -542,12 +623,28 @@ fn cold_dns_install_starts_standalone_service_on_first_zone() {
 #[test]
 fn failed_dns_service_never_binds_port_53_in_agent() {
     // orbit-dns.service fails to start, at the install and at a cold publication: the errors say so, the previous
-    // zone stays saved, and neither the Orbit Agent nor anything else holds the port afterwards.
+    // zone stays saved, and afterwards the Orbit Agent holds no socket on the port and nothing answers the zone there.
+    // No other test uses this address, and the port is below the range the kernel assigns from, so a socket of this
+    // process that covers them can only come from the calls below.
     let (_dir, file) = state();
-    let before = published("127.0.0.1");
-    let port = {
-        let (udp, _tcp) = stand_in::bind(SocketAddr::new(before.listen, 0)).unwrap();
-        udp.local_addr().unwrap().port()
+    let before = published("127.53.0.1");
+    let port = 10_053;
+    let assert_unserved = |after: &str| {
+        for port in [port, PORT] {
+            assert!(
+                !agent_binds(SocketAddr::new(before.listen, port)),
+                "the Orbit Agent holds a socket on port {port} after {after}"
+            );
+        }
+        assert!(
+            probe(
+                SocketAddr::new(before.listen, port),
+                &before.zone,
+                Duration::from_millis(300)
+            )
+            .is_err(),
+            "the zone is served in the service's place after {after}"
+        );
     };
     file.apply(before.clone()).unwrap();
     let mut service = Loopback {
@@ -565,14 +662,7 @@ fn failed_dns_service_never_binds_port_53_in_agent() {
         "{err}"
     );
     assert!(!service.serving());
-    assert!(
-        !agent_holds(port),
-        "the Orbit Agent holds no socket on the port"
-    );
-    assert!(
-        port_is_free(port),
-        "nothing serves the port in the Orbit Agent's place"
-    );
+    assert_unserved("the failed install");
 
     let mut next = before.clone();
     next.zone
@@ -589,16 +679,26 @@ fn failed_dns_service_never_binds_port_53_in_agent() {
         "{err}"
     );
     assert_eq!(file.saved().unwrap(), Some(before.clone()));
-    assert!(!agent_holds(port));
-    assert!(port_is_free(port));
-    assert!(
-        probe(
-            SocketAddr::new(before.listen, port),
-            &before.zone,
-            Duration::from_millis(300)
-        )
-        .is_err()
-    );
+    assert!(!service.serving());
+    assert_unserved("the failed publication");
+}
+
+#[test]
+fn an_agent_socket_on_the_dns_port_is_found_and_one_on_another_address_is_not() {
+    // Each transport alone counts, on the exact address and on every address.
+    for ip in [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED] {
+        let udp = std::net::UdpSocket::bind((ip, 0)).unwrap();
+        let tcp = std::net::TcpListener::bind((ip, 0)).unwrap();
+        for held in [udp.local_addr().unwrap(), tcp.local_addr().unwrap()] {
+            let target = SocketAddr::from((Ipv4Addr::LOCALHOST, held.port()));
+            assert!(agent_binds(target), "{held} covers {target}");
+        }
+    }
+
+    // Both transports are held here, so no other test can take this port on every address meanwhile.
+    let (udp, _tcp) = reserve();
+    let port = udp.local_addr().unwrap().port();
+    assert!(!agent_binds(SocketAddr::from(([127, 53, 0, 2], port))));
 }
 
 #[test]
@@ -644,16 +744,93 @@ fn a_stale_service_answer_fails_publication_and_restores_the_previous_zone() {
 
 #[test]
 fn retirement_with_the_stand_in_frees_the_port_and_deletes_the_zone() {
-    let (_dir, file) = state();
-    file.apply(published("127.0.0.1")).unwrap();
-    let mut service = Loopback::new(&file);
-    activate(&mut service, &file, Some(&pin())).unwrap();
-    assert!(service.serving());
-    let port = service.port;
-    retire(&mut service, &file, || Ok(Vec::new())).unwrap();
-    assert!(!service.serving());
-    assert_eq!(file.saved().unwrap(), None);
-    assert!(port_is_free(port));
+    let (udp, tcp) = reserve();
+    let (_dir, mut service, sockets) = serving_on(udp, tcp);
+    retire_stand_in(&mut service);
+    assert_eq!(sockets.held(), (false, false), "both sockets are closed");
+}
+
+#[test]
+fn a_stand_in_socket_left_open_here_fails_the_release_check() {
+    let (udp, tcp) = reserve();
+    let left = udp.try_clone().unwrap();
+    let (_dir, mut service, sockets) = serving_on(udp, tcp);
+    retire_stand_in(&mut service);
+    assert_eq!(
+        sockets.held(),
+        (true, false),
+        "the UDP socket is still open"
+    );
+    drop(left);
+    assert_eq!(sockets.held(), (false, false));
+
+    let (udp, tcp) = reserve();
+    let left = tcp.try_clone().unwrap();
+    let (_dir, mut service, sockets) = serving_on(udp, tcp);
+    retire_stand_in(&mut service);
+    assert_eq!(
+        sockets.held(),
+        (false, true),
+        "the TCP socket is still open"
+    );
+    drop(left);
+    assert_eq!(sockets.held(), (false, false));
+}
+
+#[test]
+fn a_stand_in_socket_inherited_by_another_process_passes_the_release_check() {
+    use std::{os::fd::OwnedFd, process::Stdio};
+
+    // `cat` holds both sockets until its input closes, as a concurrent fork does until exec.
+    let (udp, tcp) = reserve();
+    let address = udp.local_addr().unwrap();
+    let mut child = std::process::Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(OwnedFd::from(udp.try_clone().unwrap()))
+        .stderr(OwnedFd::from(tcp.try_clone().unwrap()))
+        .spawn()
+        .unwrap();
+    let (_dir, mut service, sockets) = serving_on(udp, tcp);
+    retire_stand_in(&mut service);
+    assert_eq!(
+        sockets.held_in(&format!("/proc/{}/fd", child.id())),
+        (true, true),
+        "the other process holds both"
+    );
+    assert_eq!(
+        std::net::UdpSocket::bind(address).unwrap_err().kind(),
+        std::io::ErrorKind::AddrInUse,
+        "binding the port again would fail here"
+    );
+    assert_eq!(sockets.held(), (false, false));
+    assert!(!agent_binds(address));
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn another_socket_of_this_process_on_the_port_passes_the_release_check() {
+    use rustix::net::{
+        AddressFamily, SocketFlags, SocketType, bind, socket_with, sockopt::set_socket_reuseaddr,
+    };
+
+    // Another test that gets the same port, made certain: a second UDP socket shares it before the retirement.
+    let (udp, tcp) = reserve();
+    let address = udp.local_addr().unwrap();
+    set_socket_reuseaddr(&udp, true).unwrap();
+    let (_dir, mut service, sockets) = serving_on(udp, tcp);
+    let other = socket_with(
+        AddressFamily::INET,
+        SocketType::DGRAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    set_socket_reuseaddr(&other, true).unwrap();
+    bind(&other, &address).unwrap();
+    retire_stand_in(&mut service);
+    assert!(agent_binds(address), "the other socket is on the port");
+    assert_eq!(sockets.held(), (false, false));
 }
 
 #[test]

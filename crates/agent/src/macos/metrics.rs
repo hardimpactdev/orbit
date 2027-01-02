@@ -566,6 +566,7 @@ mod tests {
             wire: "mac".into(),
             state_dir: String::new(),
             hub_key: Default::default(),
+            hub_origin: Default::default(),
             primary_user: None,
             started_at: chrono::Utc::now(),
             sync: std::sync::Arc::new(crate::macos::sync::MacSync::new("")),
@@ -584,6 +585,7 @@ mod tests {
             )),
             wireguard: wg,
             lan_peers_trigger,
+            lan_addresses: Box::new(Vec::new),
         };
         for (kind, params) in [
             (action::METRICS_EXPORTER_CONVERGE, json!({})),

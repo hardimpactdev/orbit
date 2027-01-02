@@ -275,10 +275,10 @@ pub(crate) mod tests {
         assert_eq!(machine.starts(), 0);
     }
 
-    /// The Hub sends its origin to an agent that announces that it keeps it. That is the Linux agent's own word: what every agent
-    /// says, a Mac's too, does not hold it, and the reports differ in nothing else for it.
+    /// The Hub sends its origin to an agent that announces that it keeps it. That is each agent's own word: the list that every
+    /// agent shares does not hold it, and the reports differ in nothing else for it.
     #[test]
-    fn a_linux_node_alone_announces_that_it_takes_the_hub_url() {
+    fn a_linux_node_announces_of_its_own_accord_that_it_takes_the_hub_url() {
         let ctx = ctx();
         let state = calls::doctor_report(&ctx, crate::executor::instance::running_since);
         let report = serde_json::to_value(&state).unwrap();
@@ -286,7 +286,7 @@ pub(crate) mod tests {
         assert!(known.supports(orbit_proto::HUB_KEY_PIN_CAPABILITY));
         assert!(known.supports(orbit_proto::HUB_URL_CAPABILITY));
 
-        // The report of an agent that adds nothing of its own, as a Mac's without any extra does.
+        // The report of an agent that adds nothing of its own.
         let mut shared = state;
         shared.extra_capabilities.clear();
         let mut shared = serde_json::to_value(&shared).unwrap();
