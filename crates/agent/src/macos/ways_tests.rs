@@ -863,7 +863,7 @@ fn an_independent_tunnel_must_lead_to_wherever_the_agent_goes_now() {
         let [nats, hub, one, two] = [2, 3, 7, 8].map(|last| Ipv4Addr::new(10, 200, 0, last));
         let probe = Arc::new(FakeProbe::healthy(listen, "utun4", nats));
         let route = |ip: Ipv4Addr, interface: &str| {
-            let fixture = route_get_fixture(ip.into(), interface, "UP,GATEWAY,HOST,DONE");
+            let fixture = route_get_fixture(ip.into(), interface, "UP,HOST,DONE");
             let mut state = probe.state.lock().unwrap();
             state.routes.insert(ip.into(), Ok(fixture));
         };

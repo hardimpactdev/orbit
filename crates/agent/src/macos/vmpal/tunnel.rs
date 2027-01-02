@@ -1543,7 +1543,7 @@ destination: {target}
         let six: IpAddr = "fd44::7".parse().unwrap();
         let probe = Arc::new(FakeProbe::healthy(listen, "utun4", hub));
         let route = |ip: IpAddr, interface: &str| {
-            let fixture = route_get_fixture(ip, interface, "UP,GATEWAY");
+            let fixture = route_get_fixture(ip, interface, "UP,HOST,DONE");
             probe.state.lock().unwrap().routes.insert(ip, Ok(fixture));
         };
         route(one.into(), "utun4");
