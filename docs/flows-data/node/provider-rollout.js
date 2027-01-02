@@ -61,7 +61,7 @@
       "        %%> - adding a first ARM64 Linux download to an otherwise unchanged CLI needs no message. Replacing an existing download still needs proof.",
       "        %%> - no answer, a refusal or more than 120 seconds: `provider.message_failed`",
       "        %%> - an answer that got lost, or that a lost connection or a timeout leaves open, is a failure too: the message may have gone out, and it is never sent again",
-      "        %%> - only the Agent's own answer that nothing was sent (`conn.message_unavailable`, or an Agent without this action), or a machine that is offline before the order, says nothing about the versions. The next machine takes over. When none can send, alert `provider_rollout_no_sender` says why, and the Hub asks again up to an hour apart",
+      "        %%> - only the Agent's own answer that nothing was sent (`conn.message_unavailable`, or an Agent without this action), or a machine that is offline before the order, says nothing about the versions. The next untried machine takes over. When none can send, alert `provider_rollout_no_sender` says why, and the Hub keeps that canary and retries on it (or any newly available candidate) with persisted backoff up to an hour apart instead of rotating across the fleet",
       "      end",
       "    end",
       "    Note over G,N: 4. Every other machine and the Mac templates",

@@ -71,6 +71,7 @@ const STEP_STOP: &str = "stop";
 const STEP_MESSAGES: &str = "messages";
 const STEP_RELEASE: &str = "release";
 const STEP_ATTENTION: &str = "attention";
+const STEP_NO_SENDER: &str = "no-sender";
 
 /// Whether `tool` is the AI Router. Only a rollout changes its version.
 pub(crate) fn is_ai_router(tool: &db::tools::Tool) -> bool {
@@ -737,6 +738,37 @@ enum Machine {
     Failed(String),
 }
 
+/// Persisted state while waiting for a machine that can send the current unfinished message probe.
+/// Survives Hub restarts so neither the tried candidate set nor the backoff resets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct NoSender {
+    /// Index of the first unfinished probe in `messages`. Resets when a probe succeeds and advances.
+    probe: usize,
+    /// Candidates that already proved unable to send `probe`.
+    unable: BTreeSet<String>,
+    /// True when the last attempt failed for a fleet-wide reason (e.g. AI Router not set up), so
+    /// switching to another candidate would not help until the backoff expires.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fleet_wide: bool,
+    /// Completed wait rounds for `probe`, driving exponential backoff up to one hour.
+    round: u32,
+    /// Earliest time to re-probe the pinned canary when no untried candidate is online.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_at: Option<DateTime<Utc>>,
+}
+
+/// Outcome of sending the remaining probes on one machine.
+enum SendOutcome {
+    /// Every probe got its answer.
+    Done,
+    /// This machine's Conn Server answered that nothing was sent (`MESSAGE_UNAVAILABLE` or `action.unknown`).
+    MachineUnable(String),
+    /// This machine went offline or lost its Conn Server registration before the probe was sent.
+    MachineGone,
+    /// No machine can send right now (e.g. the AI Router is not set up).
+    FleetUnable(String),
+}
+
 struct Rollout {
     state: AppState,
     id: Uuid,
@@ -744,8 +776,8 @@ struct Rollout {
     created: DateTime<Utc>,
     /// Converges since then count as a machine's attempts.
     since: DateTime<Utc>,
-    /// Machines that could not send a message in this round.
-    unable: BTreeSet<String>,
+    /// Persisted no-sender state for the current unfinished probe.
+    no_sender: NoSender,
     target: Target,
     retries: Retries,
     /// The progress phases as last written.
@@ -763,7 +795,7 @@ async fn run(state: AppState, target: Target) -> JobResult {
         id,
         created,
         since: created,
-        unable: BTreeSet::new(),
+        no_sender: NoSender::default(),
         target,
         retries: Retries::new(),
         phases: HashMap::new(),
@@ -1015,9 +1047,31 @@ impl Rollout {
             self.phase("messages", "skipped").await;
             return Ok(());
         }
-        let mut round = 0;
+        let Some(first_unfinished) = Self::next_probe(&messages).await? else {
+            self.phase("first-machine", "done").await;
+            self.phase("messages", "done").await;
+            return Ok(());
+        };
+        self.no_sender = match load_step(STEP_NO_SENDER).await? {
+            Some(value) => serde_json::from_value::<NoSender>(value)
+                .map_err(|e| JobError::from(format!("recorded no-sender state: {e}")))?,
+            None => NoSender {
+                probe: first_unfinished,
+                ..NoSender::default()
+            },
+        };
+        if self.no_sender.probe != first_unfinished {
+            self.no_sender = NoSender {
+                probe: first_unfinished,
+                ..NoSender::default()
+            };
+            self.save_no_sender().await?;
+        }
         loop {
-            self.phase("first-machine", "running").await;
+            self.wait_no_sender().await?;
+            if self.phases.get("first-machine") != Some(&"done") {
+                self.phase("first-machine", "running").await;
+            }
             let node = match self.first_machine().await {
                 Ok(node) => node,
                 Err(error) => {
@@ -1028,32 +1082,50 @@ impl Rollout {
             self.phase("first-machine", "done").await;
             self.phase("messages", "running").await;
             match self.send(&node, &messages).await {
-                Ok(None) => {
+                Ok(SendOutcome::Done) => {
                     self.phase("messages", "done").await;
                     return Ok(());
                 }
-                // The next machine takes over at once. After all of them, a person hears why, and the Hub asks them
-                // again later: up to an hour apart.
-                Ok(Some(why)) => {
-                    self.unable.insert(node.clone());
+                Ok(SendOutcome::MachineGone) => {
+                    self.sync_no_sender_probe(&messages).await?;
+                    continue;
+                }
+                // The next untried machine takes over at once. Once none can send, a person hears why,
+                // and the Hub keeps the current canary and retries on it (or any new candidate) with
+                // persisted backoff up to an hour apart instead of rotating across the fleet.
+                Ok(SendOutcome::MachineUnable(why)) => {
+                    self.sync_no_sender_probe(&messages).await?;
+                    self.no_sender.fleet_wide = false;
+                    self.no_sender.unable.insert(node.clone());
                     let candidates = self.candidates().await?;
-                    if candidates.iter().any(|node| !self.unable.contains(node)) {
+                    if candidates
+                        .iter()
+                        .any(|candidate| !self.no_sender.unable.contains(candidate))
+                    {
+                        self.no_sender.next_at = None;
+                        self.save_no_sender().await?;
                         continue;
                     }
                     self.attention(
                         "provider_rollout_no_sender",
                         &format!(
-                            "No machine can send the message that proves the new versions, so they wait. {node}: {why}"
+                            "No machine can send the message that proves the new versions, so they wait on {node}. {node}: {why}"
                         ),
                     )
                     .await?;
-                    self.unable.clear();
-                    cancel::wait(async {
-                        tokio::time::sleep(INTERVAL * (1 << round.min(6)).min(60)).await;
-                        Ok(())
-                    })
+                    self.schedule_no_sender_retry().await?;
+                }
+                Ok(SendOutcome::FleetUnable(why)) => {
+                    self.sync_no_sender_probe(&messages).await?;
+                    self.no_sender.fleet_wide = true;
+                    self.attention(
+                        "provider_rollout_no_sender",
+                        &format!(
+                            "No machine can send the message that proves the new versions, so they wait on {node}. {node}: {why}"
+                        ),
+                    )
                     .await?;
-                    round += 1;
+                    self.schedule_no_sender_retry().await?;
                 }
                 Err(error) => {
                     self.phase("messages", "failed").await;
@@ -1061,6 +1133,89 @@ impl Rollout {
                 }
             }
         }
+    }
+
+    /// Resets and persists `no_sender` whenever `send` completed at least one probe before returning.
+    async fn sync_no_sender_probe(&mut self, messages: &[Probe]) -> Result<(), JobError> {
+        let probe = Self::next_probe(messages)
+            .await?
+            .unwrap_or(self.no_sender.probe);
+        if probe != self.no_sender.probe {
+            self.no_sender = NoSender {
+                probe,
+                ..NoSender::default()
+            };
+            self.save_no_sender().await?;
+        }
+        Ok(())
+    }
+
+    async fn next_probe(messages: &[Probe]) -> Result<Option<usize>, JobError> {
+        for index in 0..messages.len() {
+            if load_step(&format!("message-{index}")).await?.is_none() {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn save_no_sender(&self) -> Result<(), JobError> {
+        let result = serde_json::to_string(&self.no_sender)
+            .map_err(|e| JobError::from(format!("no-sender state: {e}")))?;
+        db::sql(
+            "INSERT INTO operation_steps (operation, step, result, done_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (operation, step) DO UPDATE SET result = excluded.result, done_at = excluded.done_at",
+        )
+        .map_err(db_err)?
+        .bind(self.id.to_string())
+        .bind(STEP_NO_SENDER)
+        .bind(result)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn schedule_no_sender_retry(&mut self) -> Result<(), JobError> {
+        let wait = INTERVAL * (1 << self.no_sender.round.min(6)).min(60);
+        self.no_sender.round = self.no_sender.round.saturating_add(1);
+        self.no_sender.next_at =
+            Some(Utc::now() + TimeDelta::from_std(wait).unwrap_or(TimeDelta::MAX));
+        self.save_no_sender().await
+    }
+
+    /// Waits until the persisted backoff expires or an untried candidate appears.
+    async fn wait_no_sender(&mut self) -> Result<(), JobError> {
+        while let Some(until) = self.no_sender.next_at {
+            let mut releases = self.look().await;
+            if !self.no_sender.fleet_wide {
+                let candidates = self.candidates().await?;
+                if candidates
+                    .iter()
+                    .any(|candidate| !self.no_sender.unable.contains(candidate))
+                {
+                    return Ok(());
+                }
+            }
+            let Ok(remaining) = (until - Utc::now()).to_std() else {
+                return Ok(());
+            };
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            cancel::wait(async {
+                let mut presence = self.state.presence.changes();
+                tokio::select! {
+                    _ = releases.next() => {}
+                    _ = presence.changed() => {}
+                    () = tokio::time::sleep(remaining.min(INTERVAL)) => {}
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     /// The messages this rollout owes: one for each new model, and one for each changed CLI that no new model covers,
@@ -1139,12 +1294,23 @@ impl Rollout {
 
     /// Gives one Linux machine the new set and waits until it runs it. The machine has its own Conn Server, which sends
     /// the messages. One that goes away meanwhile is replaced: it then holds the fleet's set again, like every other.
+    /// Untried candidates are preferred; once every online candidate has proved unable, the current canary stays pinned
+    /// so retries do not rotate `provider_approval.first` across the fleet.
     async fn first_machine(&mut self) -> Result<String, JobError> {
         loop {
             let changes = self.look().await;
             let mut approval = self.approval().await?;
             let mut candidates = self.candidates().await?;
-            candidates.retain(|node| !self.unable.contains(node));
+            if !self.no_sender.fleet_wide {
+                let untried: Vec<String> = candidates
+                    .iter()
+                    .filter(|node| !self.no_sender.unable.contains(*node))
+                    .cloned()
+                    .collect();
+                if !untried.is_empty() {
+                    candidates = untried;
+                }
+            }
             let chosen = approval
                 .first
                 .as_ref()
@@ -1216,10 +1382,10 @@ impl Rollout {
         Ok(out.into_iter().map(|(_, node)| node).collect())
     }
 
-    /// Sends each message that has no answer yet. A text means that `node` provably sent nothing, and why: that says
-    /// nothing about the versions. Any other outcome without an answer, a lost one included, fails them: the message may
-    /// have gone out.
-    async fn send(&mut self, node: &str, messages: &[Probe]) -> Result<Option<String>, JobError> {
+    /// Sends each message that has no answer yet. [`SendOutcome::MachineUnable`] means `node` provably sent nothing,
+    /// and why: that says nothing about the versions. Any other outcome without an answer, a lost one included, fails
+    /// them: the message may have gone out.
+    async fn send(&mut self, node: &str, messages: &[Probe]) -> Result<SendOutcome, JobError> {
         for (index, probe) in messages.iter().enumerate() {
             let step = format!("message-{index}");
             if load_step(&step).await?.is_some() {
@@ -1231,13 +1397,15 @@ impl Rollout {
                 None => None,
             };
             let Some(router) = router else {
-                return Ok(Some("The AI Router is not set up.".into()));
+                return Ok(SendOutcome::FleetUnable(
+                    "The AI Router is not set up.".into(),
+                ));
             };
             let Some(conn) = db::conn::node_env_summary(node).await.map_err(db_err)? else {
-                return Ok(Some("Its Conn Server is no longer registered.".into()));
+                return Ok(SendOutcome::MachineGone);
             };
             if !self.state.presence.is_online(node) {
-                return Ok(Some("It went offline.".into()));
+                return Ok(SendOutcome::MachineGone);
             }
             // Each attempt that sent nothing left its own step, so the next one is a new order.
             let mut attempt = 0;
@@ -1269,7 +1437,7 @@ impl Rollout {
                 // Both are the Agent's own answer: it knows no such action, or its Conn Server sent nothing.
                 Err(error) if matches!(error.code(), MESSAGE_UNAVAILABLE | "action.unknown") => {
                     record_step(&format!("{step}-unsent-{attempt}"), &Value::Null).await?;
-                    return Ok(Some(reason(&error)));
+                    return Ok(SendOutcome::MachineUnable(reason(&error)));
                 }
                 Err(error) => {
                     return Err(JobError::coded(
@@ -1282,7 +1450,7 @@ impl Rollout {
                 }
             }
         }
-        Ok(None)
+        Ok(SendOutcome::Done)
     }
 
     // ---- 4. Every other machine ----
