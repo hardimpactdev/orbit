@@ -133,8 +133,8 @@ pub mod task_pull_requests;
 use serde_json::{Map, Value, json};
 
 pub use deployment::{
-    DeploymentOutcome, DeploymentSettled, DeploymentSource, HubReleaseRollout, ProductionRelease,
-    ProductionReleases,
+    DeploymentOutcome, DeploymentSettled, DeploymentSource, HubReleaseRollout, InstanceDeployed,
+    ProductionRelease, ProductionReleases,
 };
 pub use host::{
     AcceptedTaskTurn, ActionCheck, AdmitCopy, AdmitOperation, CheckCommands, ConnEnvironmentAccess,
@@ -430,7 +430,7 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
-    /// The typed signal that a task node's agent is back: the node came online, or a new agent process
+    /// The typed signal that the agent of a node with Instances is back, also of one that only serves production: the node came online, or a new agent process
     /// took over while the node stayed online (an update, a crash or a manual restart). Sent once per such change, never on a timer. An order the agent refused
     /// or missed while it was offline, old or restarting may now succeed. The Hub waits for the hook in a background
     /// task, so it may wait for the extension's own locks.
@@ -445,6 +445,17 @@ pub trait Extension: Send + Sync + 'static {
     fn deployment_settled<'a>(
         &'a self,
         _event: &'a DeploymentSettled,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The typed signal that a deploy or rollback of a production Instance or of a Project's default succeeded. Unlike
+    /// [`Self::deployment_settled`] it also tells of the default of a Project that has a production Instance, and never of
+    /// a failure. Sent after the record commits; a failure or a Hub restart may lose it, so an extension that needs the last
+    /// one of each Instance also compares them with its own records ([`Host::deployed_instances`]). The Hub waits for the hook in a background task.
+    fn instance_deployed<'a>(
+        &'a self,
+        _event: &'a InstanceDeployed,
     ) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }

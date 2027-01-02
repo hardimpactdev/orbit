@@ -109,6 +109,7 @@ sequenceDiagram
     %%> Result:
     %%> - records the verified `live`, `old`, `container`, `address`, `artifact`, and Process records in one transaction (`deployment.selection_unconfirmed` if readback fails): when `old` serves, planned Processes become `active` with their new specs and removed Project processes are deleted; when the previous live still serves, existing Process records stay as they were and only new `creating` rows inserted for this rollback are deleted
     %%> - closes the rollback's Deployment history row with its phases, or with `failed_step` and `error_code`, and finishes `instance.rollback`; the row pauses automatic deployment until it is enabled again
+    %%> - after a success, tells enabled extensions which deployment the Instance went back to: the tasks extension then reads its dependencies, outside this Operation
     loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       G-->>C: 200 OK<br/>running · succeeded · failed

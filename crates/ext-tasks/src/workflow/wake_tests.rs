@@ -131,6 +131,12 @@ impl Placed {
     }
 }
 
+/// What an Instance answers about its dependencies, and what the answer waits for.
+type Workspace = (
+    HostResult<orbit_proto::dependencies::Inventory>,
+    Option<tokio::sync::watch::Receiver<()>>,
+);
+
 /// One `Host::instance_check` invocation recorded by [`Fake`].
 #[derive(Debug, Clone)]
 pub(super) struct CheckCall {
@@ -337,6 +343,12 @@ pub(crate) struct Fake {
     pub(crate) delivery_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// What `recent_settled_deployments` answers.
     pub(super) settled_deployments: Mutex<Vec<orbit_extension::DeploymentSettled>>,
+    /// What `deployed_instances` answers.
+    pub(crate) deployed_instances: Mutex<Vec<orbit_extension::InstanceDeployed>>,
+    /// What each Instance that is asked for its dependencies has. The answer comes once the sender of its channel is gone.
+    pub(crate) workspaces: Mutex<HashMap<i64, Workspace>>,
+    /// The Instances whose dependencies were asked for.
+    pub(crate) workspace_scans: Mutex<Vec<i64>>,
     /// What `production_releases` answers.
     pub(super) production: Mutex<orbit_extension::ProductionReleases>,
     /// Each merge that was counted: its Project and how long it took.
@@ -848,6 +860,23 @@ impl Host for Fake {
         Box::pin(async move { Ok(settled) })
     }
 
+    fn deployed_instance(
+        &self,
+        id: i64,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::InstanceDeployed>>> {
+        let deployed = self.deployed_instances.lock().unwrap();
+        let of = deployed.iter().filter(|event| event.instance_id == id);
+        let last = of.max_by_key(|event| event.deployment_id).cloned();
+        Box::pin(async move { Ok(last) })
+    }
+
+    fn deployed_instances(
+        &self,
+    ) -> BoxFuture<'_, HostResult<Vec<orbit_extension::InstanceDeployed>>> {
+        let deployed = self.deployed_instances.lock().unwrap().clone();
+        Box::pin(async move { Ok(deployed) })
+    }
+
     fn production_releases(
         &self,
         _project: i64,
@@ -959,7 +988,14 @@ impl Host for Fake {
         &'a self,
         instance: &'a InstanceFacts,
     ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
-        unreachable!("instance_dependencies")
+        self.workspace_scans.lock().unwrap().push(instance.id);
+        let (answer, held) = self.workspaces.lock().unwrap()[&instance.id].clone();
+        Box::pin(async move {
+            if let Some(mut held) = held {
+                while held.changed().await.is_ok() {}
+            }
+            answer
+        })
     }
 
     fn committed_dependencies<'a>(

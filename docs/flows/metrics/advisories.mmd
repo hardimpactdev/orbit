@@ -4,6 +4,7 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>or an observation
   participant H as Hub · Tasks
   participant A as Metrics node<br/>orbit-agent
+  participant N as Instance node<br/>orbit-agent
   participant P as OSV<br/>public export
   loop Every minute while Tasks is enabled
     H->>H: Find the node that Metrics runs on
@@ -13,7 +14,7 @@ sequenceDiagram
       H->>A: metrics.advisories_refresh
       %%> The call is the same whatever Projects, packages and maintenance settings there are
       A-->>H: How each feed is now
-      opt A feed has no copy, was checked 24 hours ago or failed 1 hour ago
+      opt A feed has no copy, was checked 6 hours ago or failed 1 hour ago
         loop Packagist, npm and crates.io, as far as they are due
           A->>A: Record that a check began
           %%> - a check that the agent does not finish leaves that on record. The copy is then stale until the next good check, which is due at once
@@ -38,18 +39,27 @@ sequenceDiagram
     end
   end
   C->>H: The locked packages of a Project or an Instance
+  opt A read over HTTP or MCP
+    H->>H: Find what is recorded of that Project or that Instance
+    %%> - a read asks neither GitHub nor the node of an Instance, wakes nothing and starts no Operation. It goes on at the match below, so a feed that changed counts at once
+    %%> - a Project has the packages of its last observation, with the commit that they are of. An Instance has those of its last successful deployment. What one has is never given for the other
+    opt Nothing is recorded
+      H--xC: 409 dependencies.checkout_required · dependencies.checkout_unusable<br/>409 instance.workspace_unavailable
+      %%> - a Project without a `default` Instance, one with it, or an Instance that was never read after a deployment, such as one of a feature or task
+    end
+  end
   %%> An observation keeps the inventory of each Project with a repository, whatever its `maintenance` setting:
   %%> - it reads the source after a signed `push` to the configured branch, after a create or deploy of the default Instance, and otherwise when an hourly tick finds that six hours would pass before the next one. Changes that come in before a read begins share it
   %%> - the time of the next read does not depend on the answer, also not on a refusal
   %%> - nothing confirms the recorded packages from before a read begins until it succeeds. One that is cut off, as when the Hub stops, is made up for at the next tick
   %%> - four sources are read at once, each for at most two minutes, and one at a time for a Project. One that is slow or away holds up no other, and no Instance is woken
   %%> - between two reads the hourly tick starts at the match below, with the recorded packages, if a feed changed or the last match failed. Nobody but the Metrics node is asked then
-  opt A Project
+  opt The observation of a Project
     H->>H: Have the node of its default Instance read the lockfiles that its checkout has committed
     %%> - the node reads them from its own mirror of the repository, also while the Instance sleeps, and otherwise from the running Instance
     %%> - what is only edited in the workspace does not count
     opt The lockfiles are refused, cannot be read or give no answer in time
-      H--xC: 422 dependencies.lockfile_invalid · dependencies.inventory_too_large<br/>502 dependencies.lockfile_unreadable · dependencies.agent_unavailable
+      Note over H: dependencies.lockfile_invalid · dependencies.inventory_too_large<br/>dependencies.lockfile_unreadable · dependencies.agent_unavailable
       %%> - nobody outside is asked: that would tell something of what is installed
       %%> - the observation keeps the last one, which confirms nothing any more
     end
@@ -64,7 +74,7 @@ sequenceDiagram
         %%> - an observation reuses the packages that the read before found at GitHub if the branch is still at that commit. After any read of a checkout it asks for every lockfile again, whatever that read had
         %%> Every supported name is asked for, whatever is there, and never with the ETag of an earlier answer
       else Any other
-        H--xC: 409 dependencies.checkout_required · dependencies.checkout_unusable · source.github_app_required
+        Note over H: dependencies.checkout_required · dependencies.checkout_unusable<br/>source.github_app_required
         %%> - no request names the Project
         %%> - the observation keeps the last one, which confirms nothing any more
       end
@@ -91,6 +101,7 @@ sequenceDiagram
       %%> - `[]` only when a current feed has no advisory for a version that can be compared
       %%> - `null` when that is unknown: the package may be of another registry, the version or a range cannot be compared, the feed is missing, or a stale feed names none
       %%> - IDs that a stale feed names are still there
+      %%> - what an Instance has is stale while the packages of its last successful deployment are not read yet, and unproven when an older agent did not tell the commit. Then `[]` becomes `null` as well
     else The observation, and a feed is stale or missing
       Note over H: dependencies.advisories_stale<br/>Record the packages that were read. The last findings stay, and are not confirmed any more
       %%> Findings of a package that is gone end
@@ -112,5 +123,29 @@ sequenceDiagram
       Note over H: No round starts until the next good observation
     else The same current copies still confirm the findings
       H->>H: Start the round without those that are unverified
+    end
+  end
+  opt A deploy or rollback of a production Instance or a Project's default succeeded
+    H->>H: Record the deployment that the inventory of this Instance is due for
+    %%> - the record of the deployment decides, and the signal only makes it quick. A signal that got lost, or could not be written down, is made up for within a minute and at a Hub start: the Hub compares its own records and asks no node for that. One that comes twice changes nothing
+    %%> - a read shows the evidence of the deployment before as stale from that record on, whatever became of the signal
+    %%> - a failed deploy or rollback, a feature or task Instance, a changed feed and the time have no Instance read
+    %%> - the ID of the deployment orders them, and not its commit: a late answer for an earlier one is dropped, also when the later one went back to an older release
+    loop Until it is read: at once, then after 1, 3, 10, 30 and 60 minutes
+      H->>N: instance.dependencies.scan
+      %%> - four Instances are read at once, each for at most 30 seconds. One that is away holds up no other
+      N->>N: Read the lockfiles of the workspace or live release, its commit,<br/>and what Composer, npm or pnpm recorded as installed
+      %%> - what is installed is told also without a lockfile for it, and is never shown as locked
+      %%> - the files of an Instance that sleeps are read as they are. It is not woken
+      %%> - Bun and Cargo keep no record, and an older agent tells none of it. That stays unknown: a lockfile does not prove that a package is installed
+      alt It is at the deployed commit, or an older agent does not tell
+        N-->>H: Lockfiles · packages · commit · release · installed
+        H->>H: Record them for this Instance and deployment
+      else No answer, an unreadable file, or another commit
+        N--xH: dependencies.agent_unavailable · dependencies.lockfile_unreadable<br/>instance.workspace_unavailable · dependencies.revision_changed
+        H->>H: Keep the packages of the deployment before as stale
+        %%> - the return of the node's agent, also of one that only serves production, and a Hub start make the retry due at once, and give one more after the last
+        %%> - a lockfile that is refused (`dependencies.lockfile_invalid`, `dependencies.inventory_too_large`) is not read again for this deployment, also not after such a return
+      end
     end
   end

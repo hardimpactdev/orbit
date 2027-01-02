@@ -499,6 +499,32 @@ async fn tell_deployment_settled(event: &orbit_extension::DeploymentSettled) {
     }
 }
 
+/// Spawns the signal that a deploy or rollback succeeded ([`orbit_extension::Extension::instance_deployed`]). Counted with the
+/// admission signals, so a test that settles those settles this one too.
+pub async fn spawn_instance_deployed(event: orbit_extension::InstanceDeployed) {
+    spawn_admission_signal(async move { tell_instance_deployed(&event).await }).await;
+}
+
+async fn tell_instance_deployed(event: &orbit_extension::InstanceDeployed) {
+    let Ok(enabled) = crate::db::extensions::enabled().await else {
+        tracing::warn!(
+            deployment = event.deployment_id,
+            "could not read enabled extensions for a deployed Instance"
+        );
+        return;
+    };
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        if let Err(error) = extension.instance_deployed(event).await {
+            tracing::warn!(
+                deployment = event.deployment_id,
+                extension = extension.slug(),
+                code = error.code,
+                "hook for a deployed Instance failed"
+            );
+        }
+    }
+}
+
 /// Tells enabled extensions that the Conn Servers of `environments` may answer again
 /// ([`orbit_extension::Extension::conn_servers_returned`]).
 pub(crate) async fn tell_conn_servers_returned(environments: &[String]) {

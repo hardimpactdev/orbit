@@ -502,6 +502,12 @@ impl Extension for Tasks {
                 .map_err(database_error)?
                 .into();
             if host.extension_enabled(SLUG).await? {
+                if let Err(error) = maintenance::observe::deployed::returned(node).await {
+                    tracing::warn!(
+                        code = error.code,
+                        "Could not retry the dependency inventories of a node"
+                    );
+                }
                 if host
                     .node(node)
                     .await?
@@ -527,6 +533,13 @@ impl Extension for Tasks {
                 .into();
             merged::deployment_settled(&*host, event).await
         })
+    }
+
+    fn instance_deployed<'a>(
+        &'a self,
+        event: &'a orbit_extension::InstanceDeployed,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(maintenance::observe::deployed::deployed(event))
     }
 
     /// A destroyed task Instance frees its host's VM slot and wakes the Mac FIFO (`task/slot-release`). This covers a
@@ -710,7 +723,8 @@ impl Extension for Tasks {
 }
 
 /// What the scheduler looks at every minute: gates that waited long enough to park, inactive agent turns, events for an owner
-/// thread that may be sent again, and advisory feeds that are due. A failure of one holds up no other.
+/// thread that may be sent again, advisory feeds that are due, and deployed Instances whose dependencies could not be read yet.
+/// A failure of one holds up no other.
 async fn minute_tick() -> HostResult<()> {
     let now = Utc::now();
     let parked = park::idle_gates().await;
@@ -730,6 +744,12 @@ async fn minute_tick() -> HostResult<()> {
         tracing::warn!(
             code = error.code,
             "Could not have the advisory feeds checked"
+        );
+    }
+    if let Err(error) = maintenance::observe::deployed::tick().await {
+        tracing::warn!(
+            code = error.code,
+            "Could not look at the dependency inventories of deployed Instances"
         );
     }
     parked.and(told).and(sent).and(retried)

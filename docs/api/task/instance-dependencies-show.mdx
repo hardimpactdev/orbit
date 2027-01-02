@@ -5,7 +5,7 @@ openapi: "/openapi.json GET /api/v1/instances/{instance}/dependencies"
 description: "Show an Instance's locked dependencies."
 ---
 
-Inspect locked dependencies observed on a specific Instance.
+Inspect the locked dependencies that Orbit recorded of a specific Instance.
 
 ```bash
 curl -s "$HUB/api/v1/instances/12/dependencies"
@@ -15,7 +15,9 @@ curl -s "$HUB/api/v1/instances/12/dependencies"
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the [`tasks`](/concepts/tasks) extension to be enabled (`409 extension.disabled` when off).
-- **Source**: The lockfiles in the Instance's workspace, or in the live release of a production Instance.
+- **Recorded at deployment**: After a successful deploy or rollback of a production Instance or a Project's `default`, Orbit reads the lockfiles in that Instance's live release or workspace. A read answers from that. It asks no node that has an Instance, wakes nothing and starts no Operation.
+- **No other Instance**: A feature or task Instance has no inventory, and neither has one that was not deployed yet. The Project's lockfiles are never given for it.
+- **Stale is not clean**: When the inventory of the last deployment could not be read, the one of the deployment before stays while Orbit retries. Its advisories still count, and a package without one has `null`. The same holds when the node's agent is too old to tell which commit it read.
 - **Advisories**: The node that runs [Metrics](/concepts/metrics#public-advisories) matches the packages in public feeds that it downloads whole. No package name or version leaves the fleet.
 - **Unknown is not clean**: `advisory_ids` is `[]` only when a current feed has no advisory for the version. It is `null` when the version cannot be compared, such as `dev-main`, when the lockfile does not prove that the package comes from the [public registry](/concepts/metrics#public-advisories), when the feed is missing, or when a stale feed names none. `advisory_feeds` gives the state, revision and licences of each feed.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `instance-dependencies-show` when `tasks` is enabled.
@@ -27,6 +29,6 @@ curl -s "$HUB/api/v1/instances/12/dependencies"
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | Instance not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
+| `409` | `instance.workspace_unavailable` | No inventory of the Instance is recorded. |
 | `422` | `validation.failed` | Invalid identifier. |
-| `502` | `dependencies.agent_unavailable`, `dependencies.lockfile_unreadable` | The node of the Instance could not read the lockfiles. |
 | `502` | `dependencies.advisories_unavailable` | Metrics is off or on no node, or its node did not answer. |

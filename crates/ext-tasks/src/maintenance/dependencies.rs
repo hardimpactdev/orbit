@@ -1,3 +1,8 @@
+//! Reads of a Project's and an Instance's dependencies, and how an observation finds those of a Project.
+//!
+//! A read answers from what is recorded ([`observe`]), and has only the Metrics node match it. It asks no source and no node that has
+//! an Instance, and starts no Operation.
+
 use axum::{Json, extract::Path};
 use futures::future::join_all;
 use laravel::container::Inject;
@@ -10,7 +15,7 @@ use serde::Serialize;
 
 use super::{
     advisories::{self, Matches},
-    observe::Snapshot,
+    observe::{self, Snapshot, deployed},
 };
 use crate::github::{Error, RepositoryClient};
 
@@ -18,12 +23,9 @@ use crate::github::{Error, RepositoryClient};
 const DEFAULT_INSTANCE: &str = "default";
 const CHECKOUT_REQUIRED: &str = "dependencies.checkout_required";
 const CHECKOUT_UNUSABLE: &str = "dependencies.checkout_unusable";
+const WORKSPACE_UNAVAILABLE: &str = "instance.workspace_unavailable";
 /// Why there is no checkout to read. None of it depends on what a lockfile has.
-const UNUSABLE: [&str; 3] = [
-    CHECKOUT_REQUIRED,
-    CHECKOUT_UNUSABLE,
-    "instance.workspace_unavailable",
-];
+const UNUSABLE: [&str; 3] = [CHECKOUT_REQUIRED, CHECKOUT_UNUSABLE, WORKSPACE_UNAVAILABLE];
 
 #[derive(Serialize)]
 pub(super) struct Response {
@@ -54,6 +56,14 @@ enum Source {
     },
 }
 
+/// Whether an inventory is proven to be of what it is given for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Standing {
+    Confirmed,
+    /// It is stale, or nothing tells which commit it is of.
+    Unproven,
+}
+
 pub(super) struct ProjectSource {
     pub(super) branch: String,
     pub(super) commit: String,
@@ -65,8 +75,8 @@ pub(super) struct ProjectSource {
 struct PackageReport {
     #[serde(flatten)]
     package: Package,
-    // null means unknown: the package is not proven to be of the public registry, its version cannot be compared, or its feed is
-    // missing or too old to rule an advisory out.
+    // null means unknown: the inventory is stale, the package is not proven to be of the public registry, its version cannot be
+    // compared, or its feed is missing or too old to rule an advisory out.
     advisory_ids: Option<std::collections::BTreeSet<String>>,
 }
 
@@ -78,15 +88,28 @@ pub(super) async fn project(
         .project(&slug)
         .await?
         .ok_or_else(|| Refusal::new(404, "project.not_found", "The Project does not exist."))?;
-    let (source, inventory) = default_branch(&*host, &project, None).await?;
+    let Some(Snapshot { source, inventory }) = observe::recorded(&project).await? else {
+        let checkout = host.instance_named(project.id, DEFAULT_INSTANCE).await?;
+        return Err(match checkout {
+            Some(_) => Refusal::conflict(
+                CHECKOUT_UNUSABLE,
+                "No dependency inventory of the Project is recorded yet. Orbit records one when it can read the default branch.",
+            ),
+            None => Refusal::conflict(
+                CHECKOUT_REQUIRED,
+                "No dependency inventory of the Project is recorded yet. Create its default Instance, so that Orbit can read the lockfiles in the fleet.",
+            ),
+        });
+    };
     let source = Source::Project {
         project_id: project.id,
         branch: source.branch,
         commit: source.commit,
     };
-    report(&*host, source, inventory).await
+    report(&*host, source, inventory, Standing::Confirmed).await
 }
 
+/// What is recorded of the Instance itself. The inventory of its Project is never given for it: that proves nothing of what runs.
 pub(super) async fn instance(
     host: Inject<dyn Host>,
     Path(id): Path<i64>,
@@ -95,13 +118,18 @@ pub(super) async fn instance(
         .instance(id)
         .await?
         .ok_or_else(|| Refusal::new(404, "instance.not_found", "The Instance does not exist."))?;
-    let inventory = host.instance_dependencies(&instance).await?;
+    let (inventory, standing) = deployed::recorded(&*host, id).await?.ok_or_else(|| {
+        Refusal::conflict(
+            WORKSPACE_UNAVAILABLE,
+            "No dependency inventory of the Instance is recorded. Orbit records one after a successful deployment of a production Instance or a Project's default.",
+        )
+    })?;
     let source = Source::Instance {
         project_id: instance.project_id,
         instance_id: instance.id,
         branch: instance.branch,
     };
-    report(&*host, source, inventory).await
+    report(&*host, source, inventory, standing).await
 }
 
 /// The lockfiles that are committed on the default branch of `project`, and the commit.
@@ -244,10 +272,12 @@ fn github_error(error: Error) -> Refusal {
     }
 }
 
+/// Of an inventory that is not confirmed, a package without an advisory is unknown, and not clean.
 async fn report(
     host: &dyn Host,
     source: Source,
     inventory: Inventory,
+    standing: Standing,
 ) -> HostResult<Json<Response>> {
     let matches = advisory_matches(host, &inventory).await?;
     let packages = inventory
@@ -260,7 +290,9 @@ async fn report(
                 unverified: false,
                 ..package
             },
-            advisory_ids: known.advisory_ids,
+            advisory_ids: known
+                .advisory_ids
+                .filter(|ids| standing == Standing::Confirmed || !ids.is_empty()),
         })
         .collect();
     Ok(Json(Response {

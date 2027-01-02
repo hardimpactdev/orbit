@@ -5,6 +5,7 @@
 //! match while the last read confirmed the commit and no push left it behind ([`source`]). Otherwise it is `NULL`: then the findings
 //! are only what was known last, and no maintenance starts from them.
 
+pub(crate) mod deployed;
 mod source;
 
 use std::{
@@ -45,9 +46,11 @@ pub(super) struct Advisory {
     pub(super) id: String,
 }
 
-/// The reads that a changed source asked for.
+/// The reads that a changed source or a deployment asked for.
 pub(crate) struct Refreshes {
     slots: Semaphore,
+    /// For the reads of [`deployed`] Instances, so that no source holds up one of them.
+    deployed: Semaphore,
     /// The Projects whose read has not begun. It sees every change until then.
     waiting: Mutex<BTreeSet<i64>>,
     running: watch::Sender<usize>,
@@ -57,6 +60,7 @@ impl Default for Refreshes {
     fn default() -> Self {
         Self {
             slots: Semaphore::new(CONCURRENCY),
+            deployed: Semaphore::new(CONCURRENCY),
             waiting: Mutex::default(),
             running: watch::Sender::new(0),
         }
@@ -72,6 +76,13 @@ impl Refreshes {
 /// A read that [`settled`] waits for until this is dropped.
 struct Running(Arc<Refreshes>);
 
+impl Running {
+    fn start(refreshes: &Arc<Refreshes>) -> Self {
+        refreshes.running.send_modify(|running| *running += 1);
+        Self(Arc::clone(refreshes))
+    }
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
         self.0.running.send_modify(|running| *running -= 1);
@@ -85,7 +96,7 @@ async fn refreshes() -> HostResult<Arc<Refreshes>> {
         .into())
 }
 
-/// Returns once every read that a changed source asked for has ended.
+/// Returns once every read that a changed source or a deployment asked for has ended.
 pub(crate) async fn settled() {
     if let Ok(refreshes) = refreshes().await {
         let mut running = refreshes.running.subscribe();
@@ -114,8 +125,7 @@ pub(crate) async fn source_changed(project: i64) -> HostResult<()> {
     if !refreshes.waiting().insert(project) {
         return Ok(());
     }
-    refreshes.running.send_modify(|running| *running += 1);
-    let running = Running(refreshes);
+    let running = Running::start(&refreshes);
     laravel::task::spawn(async move {
         let refreshes = &running.0;
         let read = async {
@@ -215,6 +225,19 @@ impl Saved {
             evidence: evidence.as_deref().map(decode).transpose()?,
         }))
     }
+}
+
+/// The snapshot that is recorded of the source that `project` is configured for now.
+pub(super) async fn recorded(project: &ProjectFacts) -> HostResult<Option<Snapshot>> {
+    let Some(repository) = source::repository(project).await? else {
+        return Ok(None);
+    };
+    let saved = Saved::of(project.id).await?.filter(|saved| {
+        let branch = project.default_branch.as_ref();
+        saved.repository.eq_ignore_ascii_case(&repository)
+            && branch.is_none_or(|branch| *branch == saved.snapshot.source.branch)
+    });
+    Ok(saved.map(|saved| saved.snapshot))
 }
 
 /// Why a Project is looked at.
