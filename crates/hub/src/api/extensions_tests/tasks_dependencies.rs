@@ -2997,7 +2997,7 @@ async fn tasks_instance_dependencies_follow_successful_deployments_and_nothing_e
         d.finds(d.default, Ok(running(b, &[("ryu", "1.0.20")])));
         let mut live = running(a, &[("itoa", "1.0.15")]);
         live["observed"]["release"] = json!("instance-7-fixture");
-        live["observed"]["installed"] = json!([{"ecosystem":"cargo","missing":[],"extra":[]}]);
+        live["observed"]["installed"] = json!([{"manifest":"node_modules/.package-lock.json","ecosystem":"npm","missing":[],"extra":[]}]);
         d.finds(d.production, Ok(live.clone()));
         let mut calls = agent_calls(&app).await;
         end(&app, d.default, "deploy", b, true).await;
@@ -3176,6 +3176,228 @@ async fn tasks_instance_dependencies_are_stale_and_not_clean_until_a_retry_succe
         );
     })
     .await;
+}
+
+/// The Hub cannot write down what a deployment asks for while this is there.
+const FULL: [&str; 2] = [
+    "CREATE TRIGGER full_insert BEFORE INSERT ON task_instance_observations BEGIN SELECT RAISE(ABORT, 'synthetic: full'); END",
+    "CREATE TRIGGER full_update BEFORE UPDATE ON task_instance_observations BEGIN SELECT RAISE(ABORT, 'synthetic: full'); END",
+];
+const FREE: [&str; 2] = ["DROP TRIGGER full_insert", "DROP TRIGGER full_update"];
+
+async fn run(statements: [&'static str; 2]) {
+    for statement in statements {
+        db::sql(statement).unwrap().statement().await.unwrap();
+    }
+}
+
+/// A deployment counts from its own record on, whatever became of the work that it starts.
+#[tokio::test]
+async fn tasks_instance_dependencies_recover_a_deployment_that_could_not_be_written_down() {
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub("http://127.0.0.1:9"));
+    app.scope(async || {
+        let d = Deployed::start(&app, &feeds).await;
+        let clean = ("ryu".to_owned(), json!([]));
+        let stale = ("ryu".to_owned(), Value::Null);
+        let ryu = [("ryu", "1.0.20")];
+        for instance in [d.default, d.production] {
+            d.finds(instance, Ok(running(COMMIT, &ryu)));
+            end(&app, instance, "deploy", COMMIT, true).await;
+        }
+        let of = async |instance: i64| packages(&read_instance(&app, instance).await.1);
+        assert_eq!(of(d.production).await, std::slice::from_ref(&clean));
+
+        // The evidence of before is stale at once, although nothing of the deployment was written down for it.
+        let before = evidence(d.production).await;
+        let calls = agent_calls(&app).await;
+        run(FULL).await;
+        end(&app, d.production, "deploy", NEXT_COMMIT, true).await;
+        assert_eq!(evidence(d.production).await, before);
+        assert_eq!(of(d.production).await, std::slice::from_ref(&stale));
+        assert_eq!(of(d.default).await, std::slice::from_ref(&clean));
+        minute().await;
+        assert_eq!(scanned_since(&app, calls).await, Vec::<i64>::new());
+
+        // With room again the next minute has that Instance read, and retries it as any other.
+        run(FREE).await;
+        d.finds(d.production, Err("rpc.failed: synthetic"));
+        minute().await;
+        assert_eq!(scanned_since(&app, calls).await, [d.production]);
+        minute().await;
+        assert_eq!(scanned_since(&app, calls).await, [d.production]);
+        assert_eq!(of(d.production).await, std::slice::from_ref(&stale));
+        d.finds(d.production, Ok(running(NEXT_COMMIT, &ryu)));
+        pass(1).await;
+        minute().await;
+        minute().await;
+        assert_eq!(
+            scanned_since(&app, calls).await,
+            [d.production, d.production]
+        );
+        assert_eq!(of(d.production).await, std::slice::from_ref(&clean));
+
+        // One that is made up for late does not take the place of a rollback that came after it.
+        let calls = agent_calls(&app).await;
+        run(FULL).await;
+        end(&app, d.production, "deploy", NEXT_COMMIT, true).await;
+        run(FREE).await;
+        d.finds(d.production, Ok(running(COMMIT, &ryu)));
+        end(&app, d.production, "rollback", COMMIT, true).await;
+        let back = evidence(d.production).await;
+        minute().await;
+        assert_eq!(scanned_since(&app, calls).await, [d.production]);
+        assert_eq!(evidence(d.production).await, back);
+        assert_eq!(back.unwrap()["observed"]["commit"], COMMIT);
+        assert_eq!(of(d.production).await, std::slice::from_ref(&clean));
+    })
+    .await;
+}
+
+/// A node that only serves production tells of its return as well.
+#[tokio::test]
+async fn tasks_instance_dependencies_recover_once_a_production_only_node_is_back() {
+    const PRODUCTION: &str = "dependencies-prod";
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub("http://127.0.0.1:9"));
+    app.scope(async || {
+        let d = Deployed::start(&app, &feeds).await;
+        let s = crate::api::tests::state(&app).await;
+        let agent = Arc::clone(s.bus.agent().unwrap());
+        let now = Utc::now();
+        db::insert_node(PRODUCTION, "10.44.0.43", &["app-prod".to_owned()], now).await.unwrap();
+        db::set_role(PRODUCTION, "app-prod", "active", now).await.unwrap();
+        // The Hub takes in the report of a node that it gave a key only.
+        db::sql("UPDATE nodes SET nats_key = 'synthetic-key' WHERE name = ?1")
+            .unwrap().bind(PRODUCTION).statement().await.unwrap();
+        db::record_seal_key(PRODUCTION, &agent.seal_key(PRODUCTION)).await.unwrap();
+        db::sql("UPDATE instances SET power = 'asleep', node = (SELECT id FROM nodes WHERE name = ?2) WHERE id = ?1")
+            .unwrap().bind(d.production).bind(PRODUCTION).statement().await.unwrap();
+        let found = Arc::clone(&d.finds);
+        let production = d.production;
+        agent.answers_for(PRODUCTION, move |kind, _| {
+            (kind == <rpc::DependencyScan as rpc::Call>::KIND)
+                .then(|| found.lock().unwrap()[&production].clone().map_err(|error| error.to_owned().into()))
+        });
+        let started = |at| {
+            let mut report: orbit_proto::state::NodeState = serde_json::from_value(json!({
+                "node":PRODUCTION, "observed_at":Utc::now().to_rfc3339(), "roles":{}, "tools":{}, "settings":"",
+            })).unwrap();
+            let mut process = crate::presence::test_agent_state(agent.seal_key(PRODUCTION));
+            process.started_at = at;
+            report.agent = Some(process);
+            report
+        };
+        assert!(crate::presence::test_come_online(&s, PRODUCTION, now).await.unwrap());
+        let reports = async |at| {
+            let accepted = crate::presence::test_node_state_put(&s, started(at), Utc::now(), false).await;
+            assert!(accepted);
+        };
+
+        // The agent comes back with a new connection, and then as a new process on the one that it has.
+        for (commit, reconnects) in [(COMMIT, true), (NEXT_COMMIT, false)] {
+            reports(now).await;
+            d.finds(production, Err("rpc.failed: synthetic"));
+            let mut calls = agent_calls(&app).await;
+            end(&app, production, "deploy", commit, true).await;
+            for _ in 0..5 {
+                pass(1).await;
+                minute().await;
+            }
+            assert_eq!(scanned_since(&app, calls).await, [production; 6]);
+            pass(24).await;
+            minute().await;
+            assert_eq!(scanned_since(&app, calls).await, [production; 6], "no attempt is left");
+            assert_eq!(evidence(production).await.unwrap()["waits"], 0);
+
+            d.finds(production, Ok(running(commit, &[("ryu", "1.0.20")])));
+            let back = async |process: i64| {
+                if reconnects {
+                    crate::presence::test_go_offline(&s, PRODUCTION, Utc::now()).await;
+                    assert!(crate::presence::test_come_online(&s, PRODUCTION, Utc::now()).await.unwrap());
+                } else {
+                    reports(now + TimeDelta::seconds(process)).await;
+                    // What the report tells goes on in the background, before it is a signal to wait for.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                ended(&app).await;
+            };
+            calls = agent_calls(&app).await;
+            back(1).await;
+            assert_eq!(scanned_since(&app, calls).await, [production], "reconnects: {reconnects}");
+            assert_eq!(packages(&read_instance(&app, production).await.1), [("ryu".to_owned(), json!([]))]);
+            back(2).await;
+            minute().await;
+            assert_eq!(scanned_since(&app, calls).await, [production], "reconnects: {reconnects}");
+        }
+        let asleep = db::sql("SELECT count(*) FROM instances WHERE power = 'asleep'").unwrap();
+        assert_eq!(asleep.scalar::<i64>().await.unwrap(), Some(1));
+        let wakes = db::sql("SELECT count(*) FROM operations WHERE kind LIKE '%wake%'").unwrap();
+        assert_eq!(wakes.scalar::<i64>().await.unwrap(), Some(0));
+    })
+    .await;
+}
+
+/// The public feeds have a clock of their own. What they bring counts for what is recorded, and nobody is asked for that again.
+#[tokio::test]
+async fn tasks_dependencies_are_matched_again_in_a_feed_that_is_checked_every_six_hours() {
+    let fixtures = Arc::<Sources>::default();
+    let (api, server) = mock_sources(Arc::clone(&fixtures)).await;
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub(&api));
+    app.scope(async || {
+        let d = Deployed::start(&app, &feeds).await;
+        d.finds(d.default, Ok(running(COMMIT, &[("ryu", "1.0.20")])));
+        d.finds(d.production, Ok(running(NEXT_COMMIT, &[("collides", "1.0.0")])));
+        end(&app, d.default, "deploy", COMMIT, true).await;
+        end(&app, d.production, "deploy", NEXT_COMMIT, true).await;
+        reconcile().await;
+        let checked = Utc::now();
+        let source = async || {
+            let source = db::sql("SELECT json_array(s.attempted_at, s.read_commit, o.commit_sha, o.inventory) FROM task_project_sources s JOIN task_project_observations o USING (project_id)");
+            source.unwrap().scalar::<String>().await.unwrap().unwrap()
+        };
+        let advisories = async || {
+            let bodies = [
+                read_project(&app).await.1,
+                read_instance(&app, d.default).await.1,
+                read_instance(&app, d.production).await.1,
+            ];
+            for body in &bodies {
+                credit(body, &feeds, "cargo", "current");
+            }
+            bodies.map(|body| packages(&body))
+        };
+        let of = |itoa: Value, ryu: Value, collides: Value| {
+            [("itoa", itoa), ("ryu", ryu), ("collides", collides)].map(|(name, ids)| vec![(name.to_owned(), ids)])
+        };
+        assert_eq!(advisories().await, of(json!(["RUSTSEC-2000-0001"]), json!([]), json!(["RUSTSEC-2000-0002"])));
+        let before = (source().await, evidence(d.default).await, evidence(d.production).await, operation_count().await);
+        let calls = agent_scans(&app).await;
+        feeds.requests();
+        fixtures.asked();
+
+        // Nothing but the time passes, and no source is looked at.
+        let ryu = advisory("RUSTSEC-2000-0009", Ecosystem::Cargo, "ryu", &json!([{"introduced":"0"}]));
+        feeds.publish(Ecosystem::Cargo, &[ryu]);
+        d.metrics.refresh(checked + TimeDelta::minutes(5 * 60 + 58)).await;
+        assert!(feeds.requests().is_empty(), "it is not due yet");
+        d.metrics.refresh(checked + TimeDelta::hours(6)).await;
+        let asked: Vec<_> = feeds.requests().into_iter().map(|request| (request.uri, request.body)).collect();
+        let whole = ["/Packagist/all.zip", "/npm/all.zip", "/crates.io/all.zip"];
+        assert_eq!(asked, whole.map(|uri| (uri.to_owned(), Vec::new())));
+        assert_eq!(advisories().await, of(json!([]), json!(["RUSTSEC-2000-0009"]), json!([])));
+
+        assert_eq!(agent_scans(&app).await, calls);
+        assert!(fixtures.asked().is_empty() && feeds.requests().is_empty());
+        let after = (source().await, evidence(d.default).await, evidence(d.production).await, operation_count().await);
+        assert_eq!(after, before);
+    })
+    .await;
+    server.abort();
 }
 
 /// A grant to the node of an Instance opens the read of that one and of its Project, and of no Instance or Project elsewhere.
@@ -3413,7 +3635,7 @@ async fn live_nats_tasks_instance_dependencies_round_trip_through_the_agent_rpc(
         assert_eq!(released["inventory"]["lockfiles"], json!(["composer.lock"]));
         assert_eq!(released["observed"], json!({
             "commit":COMMIT, "release":format!("instance-{production}-fixture"),
-            "installed":[{"ecosystem":"composer","missing":[{"ecosystem":"composer","name":"psr/container","version":"2.0.2"}],"extra":[]}],
+            "installed":[{"manifest":"vendor/composer/installed.json","ecosystem":"composer","missing":[{"ecosystem":"composer","name":"psr/container","version":"2.0.2"}],"extra":[]}],
         }));
 
         minute().await;
@@ -3511,8 +3733,23 @@ async fn live_nats_tasks_instance_dependencies_round_trip_through_the_agent_rpc(
         pass(1).await;
         minute().await;
         assert_eq!(agent.scans(), [id(production)]);
-        assert_eq!(evidence(production).await.unwrap()["observed"]["installed"], json!([{"ecosystem":"composer","missing":[],"extra":[]}]));
+        assert_eq!(evidence(production).await.unwrap()["observed"]["installed"], json!([{"manifest":"vendor/composer/installed.json","ecosystem":"composer","missing":[],"extra":[]}]));
         assert_eq!(advisories(production).await, clean);
+
+        // A release without its lockfile still has what Composer installed. None of that is locked, so no read shows it.
+        agent.deploy(production, COMMIT, Some(whole));
+        std::fs::remove_file(agent.root.join(format!("{production}/composer.lock"))).unwrap();
+        end(&app, production, "deploy", COMMIT, true).await;
+        let unlocked = evidence(production).await.unwrap();
+        assert_eq!((&unlocked["inventory"]["lockfiles"], &unlocked["inventory"]["packages"]), (&json!([]), &json!([])));
+        let installed = &unlocked["observed"]["installed"][0];
+        assert_eq!((&installed["manifest"], &installed["missing"]), (&json!("vendor/composer/installed.json"), &json!([])));
+        let extra: Vec<_> = installed["extra"].as_array().unwrap().iter().map(|package| &package["name"]).collect();
+        assert_eq!(extra, ["psr/container", "psr/log"]);
+        let (status, body) = of(production).await;
+        assert_eq!((status, &body["data"]["lockfiles"], &body["data"]["packages"]), (StatusCode::OK, &json!([]), &json!([])));
+        agent.deploy(production, NEXT_COMMIT, Some(whole));
+        end(&app, production, "deploy", NEXT_COMMIT, true).await;
 
         // An agent from before tells nothing of the release, so nothing is proven to be clean.
         agent.older.store(true, Ordering::Relaxed);

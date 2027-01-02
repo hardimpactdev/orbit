@@ -955,6 +955,17 @@ impl<S: Resources> Host for HubHost<S> {
         })
     }
 
+    fn deployed_instance(
+        &self,
+        id: i64,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::InstanceDeployed>>> {
+        Box::pin(async move {
+            db::deployments::deployed_instance(id)
+                .await
+                .map_err(db_error)
+        })
+    }
+
     fn deployed_instances(
         &self,
     ) -> BoxFuture<'_, HostResult<Vec<orbit_extension::InstanceDeployed>>> {

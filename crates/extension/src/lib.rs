@@ -430,7 +430,7 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
-    /// The typed signal that a task node's agent is back: the node came online, or a new agent process
+    /// The typed signal that the agent of a node with Instances is back, also of one that only serves production: the node came online, or a new agent process
     /// took over while the node stayed online (an update, a crash or a manual restart). Sent once per such change, never on a timer. An order the agent refused
     /// or missed while it was offline, old or restarting may now succeed. The Hub waits for the hook in a background
     /// task, so it may wait for the extension's own locks.
@@ -451,8 +451,8 @@ pub trait Extension: Send + Sync + 'static {
 
     /// The typed signal that a deploy or rollback of a production Instance or of a Project's default succeeded. Unlike
     /// [`Self::deployment_settled`] it also tells of the default of a Project that has a production Instance, and never of
-    /// a failure. Sent after the record commits; a Hub restart may lose it, so an extension that needs the last one of each
-    /// Instance also reads them at boot ([`Host::deployed_instances`]). The Hub waits for the hook in a background task.
+    /// a failure. Sent after the record commits; a failure or a Hub restart may lose it, so an extension that needs the last
+    /// one of each Instance also compares them with its own records ([`Host::deployed_instances`]). The Hub waits for the hook in a background task.
     fn instance_deployed<'a>(
         &'a self,
         _event: &'a InstanceDeployed,

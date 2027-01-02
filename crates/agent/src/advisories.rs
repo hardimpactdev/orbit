@@ -36,8 +36,8 @@ use catalog::Header;
 /// The public export of OSV, with one archive of every advisory for each ecosystem.
 pub const ORIGIN: &str = "https://osv-vulnerabilities.storage.googleapis.com";
 
-/// A copy is checked once a day.
-const PERIOD: TimeDelta = TimeDelta::hours(24);
+/// A copy is checked every six hours. That is a clock of its own: no read of a Project or an Instance moves it.
+const PERIOD: TimeDelta = TimeDelta::hours(6);
 /// After a failure the next try waits this long.
 const RETRY: TimeDelta = TimeDelta::hours(1);
 /// A copy that nobody confirmed for this long is stale, although no check failed.

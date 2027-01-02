@@ -860,6 +860,16 @@ impl Host for Fake {
         Box::pin(async move { Ok(settled) })
     }
 
+    fn deployed_instance(
+        &self,
+        id: i64,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::InstanceDeployed>>> {
+        let deployed = self.deployed_instances.lock().unwrap();
+        let of = deployed.iter().filter(|event| event.instance_id == id);
+        let last = of.max_by_key(|event| event.deployment_id).cloned();
+        Box::pin(async move { Ok(last) })
+    }
+
     fn deployed_instances(
         &self,
     ) -> BoxFuture<'_, HostResult<Vec<orbit_extension::InstanceDeployed>>> {

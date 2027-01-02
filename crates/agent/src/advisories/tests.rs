@@ -370,6 +370,34 @@ async fn a_check_sends_the_same_whatever_is_asked_and_keeps_no_question() {
 }
 
 #[tokio::test]
+async fn a_good_copy_is_checked_again_after_six_hours() {
+    let feeds = Feeds::start().await;
+    let folder = tempfile::tempdir().unwrap();
+    let store = feeds.store(folder.path());
+    let events = json!([{"introduced": "0"}]);
+    for ecosystem in Ecosystem::ALL {
+        feeds.publish(
+            ecosystem,
+            &[advisory("GHSA-1", ecosystem, "example", &events)],
+        );
+    }
+    let mut now = Utc::now();
+    store.refresh(now).await;
+    for _ in 0..2 {
+        assert_eq!(states(&store, now), [FeedState::Current; 3]);
+        feeds.requests();
+        let early = now + TimeDelta::minutes(6 * 60 - 1);
+        assert!(!store.due(early));
+        store.refresh(early).await;
+        assert!(feeds.requests().is_empty());
+        now += TimeDelta::hours(6);
+        assert!(store.due(now));
+        store.refresh(now).await;
+        assert_eq!(feeds.requests().len(), 3);
+    }
+}
+
+#[tokio::test]
 async fn a_withdrawn_advisory_goes_with_the_next_copy() {
     let feeds = Feeds::start().await;
     let events = json!([{"introduced": "0"}]);

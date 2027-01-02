@@ -118,7 +118,7 @@ pub(super) async fn instance(
         .instance(id)
         .await?
         .ok_or_else(|| Refusal::new(404, "instance.not_found", "The Instance does not exist."))?;
-    let (inventory, standing) = deployed::recorded(id).await?.ok_or_else(|| {
+    let (inventory, standing) = deployed::recorded(&*host, id).await?.ok_or_else(|| {
         Refusal::conflict(
             WORKSPACE_UNAVAILABLE,
             "No dependency inventory of the Instance is recorded. Orbit records one after a successful deployment of a production Instance or a Project's default.",

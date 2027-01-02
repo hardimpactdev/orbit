@@ -84,7 +84,9 @@ fn scans(fake: &Fake) -> Vec<i64> {
 
 /// The version that is recorded of the package of `instance`, and whether that is confirmed.
 async fn version(instance: i64) -> Option<(String, Standing)> {
-    let (inventory, standing) = recorded(instance).await.unwrap()?;
+    let (inventory, standing) = recorded(&*laravel::resolve::<Fake>().await.unwrap(), instance)
+        .await
+        .unwrap()?;
     Some((inventory.packages[0].version.clone(), standing))
 }
 
@@ -114,7 +116,7 @@ async fn retry_now() {
         .statement()
         .await
         .unwrap();
-    retry().await.unwrap();
+    tick().await.unwrap();
     settled().await;
 }
 
@@ -209,6 +211,13 @@ async fn a_failed_read_keeps_the_last_evidence_as_stale_and_is_retried_a_few_tim
     retry_now().await;
     assert_eq!(scans(&fake), Vec::<i64>::new());
 
+    // A Hub that starts cannot tell whether the agent returned meanwhile.
+    reconcile().await.unwrap();
+    settled().await;
+    assert_eq!(scans(&fake), [1]);
+    retry_now().await;
+    assert_eq!(scans(&fake), Vec::<i64>::new());
+
     // Another node's agent changes nothing. Its own gives it one more attempt, and only while something is owed.
     has(&fake, 1, Ok(workspace('b')));
     returned("other").await.unwrap();
@@ -283,4 +292,40 @@ async fn only_evidence_of_the_deployed_commit_is_confirmed(app: Application) {
     settled().await;
     assert_eq!(owed(1).await, (1, None, Some(code.into())));
     assert_eq!(version(1).await, Some(('a'.into(), Unproven)));
+}
+
+#[laravel::test(app = app)]
+async fn a_refused_lockfile_is_not_read_again_when_the_agent_is_back(app: Application) {
+    let fake = instances(&app, 2).await;
+    for (code, deployment) in [
+        ("dependencies.lockfile_invalid", 1),
+        ("dependencies.inventory_too_large", 11),
+    ] {
+        has(&fake, 1, Err(Refusal::new(422, code, "It is refused.")));
+        has(&fake, 2, away());
+        deployed(&event(1, deployment, 'a')).await.unwrap();
+        deployed(&event(2, deployment + 1, 'a')).await.unwrap();
+        settled().await;
+        scans(&fake);
+
+        // Another Instance of that node is still owed, and only that one is read.
+        for digit in ['a', 'a'] {
+            returned("dev").await.unwrap();
+            settled().await;
+            assert_eq!(scans(&fake), [2], "{code}");
+            has(&fake, 2, Ok(workspace(digit)));
+        }
+        returned("dev").await.unwrap();
+        reconcile().await.unwrap();
+        retry_now().await;
+        assert_eq!(scans(&fake), Vec::<i64>::new(), "{code}");
+        assert_eq!(owed(1).await, (1, None, Some(code.into())));
+
+        // The next deployment can have another lockfile.
+        has(&fake, 1, Ok(workspace('b')));
+        deployed(&event(1, deployment + 2, 'b')).await.unwrap();
+        settled().await;
+        assert_eq!(scans(&fake), [1]);
+        assert_eq!(version(1).await, Some(('b'.into(), Confirmed)));
+    }
 }

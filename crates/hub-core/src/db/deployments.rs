@@ -550,6 +550,20 @@ pub async fn deployed(kind: &str, operation: &str) -> Result<Option<InstanceDepl
         .transpose()
 }
 
+/// The last one that succeeded of Instance `id`.
+pub async fn deployed_instance(id: i64) -> Result<Option<InstanceDeployed>> {
+    sql(concat!(
+        deployed!(),
+        " AND d.instance_id = ?1 ORDER BY d.id DESC LIMIT 1"
+    ))?
+    .bind(id)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(instance_deployed)
+    .transpose()
+}
+
 /// The last one that succeeded of each Instance.
 pub async fn deployed_instances() -> Result<Vec<InstanceDeployed>> {
     sql(concat!(
@@ -951,7 +965,14 @@ mod tests {
             (production, Some(&a))
         );
         assert!(back.deployment_id > second.deployment_id);
-        // After a restart only the last one of each counts, whatever failed since.
+        // Only the last one of each counts, whatever failed since.
+        for (instance, last) in [
+            (default, Some(&development)),
+            (production, Some(&back)),
+            (feature, None),
+        ] {
+            assert_eq!(deployed_instance(instance).await.unwrap().as_ref(), last);
+        }
         assert_eq!(deployed_instances().await.unwrap(), [development, back]);
     }
 

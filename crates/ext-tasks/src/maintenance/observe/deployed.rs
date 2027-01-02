@@ -1,12 +1,14 @@
 //! Keeps the dependency inventory of each production Instance and each Project's default, as its last successful deployment left it
 //! (`task_instance_observations`).
 //!
+//! The deployment history decides what is owed: a signal only makes it quick, and one that is lost is made up for.
+//!
 //! Only a deployment or rollback that succeeded has an Instance read, and only that one. Nothing reads it again as time passes or a
 //! feed changes. A read that fails is tried again for that deployment, a few times. Until one succeeds the inventory of the
 //! deployment before stays and is stale. The ID of a deployment orders them, so a late answer for an earlier one is dropped, also when
 //! the later one is a rollback to an older release. No Instance is woken: its node reads the files of one that sleeps too.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use orbit_extension::{Host, HostResult, InstanceDeployed, Refusal};
 use orbit_proto::dependencies::Inventory;
@@ -14,7 +16,7 @@ use orbit_proto::dependencies::Inventory;
 use super::{Refreshes, Running, database_error, decode, encode, host, refreshes, sql};
 use crate::{SLUG, maintenance::dependencies::Standing};
 
-/// The minutes before each retry. After the last one only the return of the node's agent has it tried again.
+/// The minutes before each retry. After the last one only the return of the node's agent or a Hub start has it tried once more.
 const RETRIES: [i64; 5] = [1, 3, 10, 30, 60];
 /// How long one read may take. It ends before the first retry is due.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -47,19 +49,41 @@ pub(crate) async fn deployed(event: &InstanceDeployed) -> HostResult<()> {
     Ok(())
 }
 
-/// At Hub start: the signal of a deployment can have been lost to the restart.
-pub(crate) async fn reconcile() -> HostResult<()> {
-    let host = host().await?;
-    if host.extension_enabled(SLUG).await? {
-        for event in host.deployed_instances().await? {
+/// Takes in the last deployment of each Instance that is not recorded yet: its signal can have been lost to a Hub restart, or the
+/// record to a failure. That compares what the Hub has and asks no node.
+async fn make_up(host: &dyn Host) -> HostResult<()> {
+    let known = sql("SELECT instance_id, deployment_id FROM task_instance_observations")?;
+    let known = known.select().await.map_err(database_error)?;
+    let known: BTreeMap<i64, i64> = known
+        .iter()
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+        .collect::<laravel::Result<_>>()
+        .map_err(database_error)?;
+    for event in host.deployed_instances().await? {
+        if known.get(&event.instance_id) < Some(&event.deployment_id) {
             deployed(&event).await?;
         }
     }
     Ok(())
 }
 
-/// Starts the retries that are due.
-pub(crate) async fn retry() -> HostResult<()> {
+/// At Hub start: what came in before is made up for. An agent can have returned meanwhile, so what is owed is due.
+pub(crate) async fn reconcile() -> HostResult<()> {
+    let host = host().await?;
+    if !host.extension_enabled(SLUG).await? {
+        return Ok(());
+    }
+    let owed = resume(None).await;
+    owed.and(make_up(&*host).await)
+}
+
+/// Every minute: starts the retries that are due, and makes up for what was lost.
+pub(crate) async fn tick() -> HostResult<()> {
+    let retried = retry().await;
+    retried.and(make_up(&*host().await?).await)
+}
+
+async fn retry() -> HostResult<()> {
     let due = sql(
         "SELECT instance_id, deployment_id FROM task_instance_observations
          WHERE julianday(next_at) <= julianday('now') ORDER BY next_at",
@@ -77,14 +101,24 @@ pub(crate) async fn retry() -> HostResult<()> {
     Ok(())
 }
 
-/// The agent of `node` is back: what it still owes is due now. Where no attempt was left there is one more.
+/// The agent of `node` is back.
 pub(crate) async fn returned(node: &str) -> HostResult<()> {
+    resume(Some(node)).await
+}
+
+/// What is still owed on `node`, or on any, is due now. Where no attempt was left there is one more. What was refused for its
+/// lockfile is settled, and stays so until the next deployment.
+async fn resume(node: Option<&str>) -> HostResult<()> {
+    let [invalid, too_large] = FINAL;
     let owes = sql("UPDATE task_instance_observations
          SET next_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), attempts = MIN(attempts, ?2)
-         WHERE observed_deployment_id IS NOT deployment_id AND instance_id IN (
-             SELECT i.id FROM instances i JOIN nodes n ON n.id = i.node WHERE n.name = ?1)")?
+         WHERE observed_deployment_id IS NOT deployment_id AND coalesce(last_error, '') NOT IN (?3, ?4)
+           AND (?1 IS NULL OR instance_id IN (
+             SELECT i.id FROM instances i JOIN nodes n ON n.id = i.node WHERE n.name = ?1))")?
     .bind(node)
     .bind(i64::try_from(RETRIES.len()).map_err(database_error)?)
+    .bind(invalid)
+    .bind(too_large)
     .update()
     .await
     .map_err(database_error)?
@@ -234,25 +268,33 @@ async fn fail(instance: i64, deployment: i64, code: &str) -> HostResult<()> {
 }
 
 /// The inventory that is recorded of `instance`, and whether that is proven to be of its last deployment. `None` when there is none.
-pub(in super::super) async fn recorded(instance: i64) -> HostResult<Option<(Inventory, Standing)>> {
+///
+/// The deployment history tells which one is the last, so a deployment counts also when it could not be recorded here.
+pub(in super::super) async fn recorded(
+    host: &dyn Host,
+    instance: i64,
+) -> HostResult<Option<(Inventory, Standing)>> {
     let row = sql(
-        "SELECT inventory, observed_deployment_id IS deployment_id AND json_extract(observed, '$.commit') IS NOT NULL
+        "SELECT inventory, observed_deployment_id,
+                observed_deployment_id IS deployment_id AND json_extract(observed, '$.commit') IS NOT NULL
          FROM task_instance_observations WHERE instance_id = ?1 AND inventory IS NOT NULL",
     )?
     .bind(instance)
     .select_one()
     .await
     .map_err(database_error)?;
-    row.map(|row| {
-        let inventory: String = row.try_get(0).map_err(database_error)?;
-        let standing = if row.try_get(1).map_err(database_error)? {
-            Standing::Confirmed
-        } else {
-            Standing::Unproven
-        };
-        Ok((decode(&inventory)?, standing))
-    })
-    .transpose()
+    let Some(row) = row else { return Ok(None) };
+    let inventory: String = row.try_get(0).map_err(database_error)?;
+    let of: Option<i64> = row.try_get(1).map_err(database_error)?;
+    let proven: bool = row.try_get(2).map_err(database_error)?;
+    let last = host.deployed_instance(instance).await?;
+    let is_last = last.is_none_or(|last| Some(last.deployment_id) <= of);
+    let standing = if proven && is_last {
+        Standing::Confirmed
+    } else {
+        Standing::Unproven
+    };
+    Ok(Some((decode(&inventory)?, standing)))
 }
 
 #[cfg(test)]

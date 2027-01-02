@@ -746,10 +746,10 @@ async fn minute_tick() -> HostResult<()> {
             "Could not have the advisory feeds checked"
         );
     }
-    if let Err(error) = maintenance::observe::deployed::retry().await {
+    if let Err(error) = maintenance::observe::deployed::tick().await {
         tracing::warn!(
             code = error.code,
-            "Could not retry the dependency inventories of deployed Instances"
+            "Could not look at the dependency inventories of deployed Instances"
         );
     }
     parked.and(told).and(sent).and(retried)

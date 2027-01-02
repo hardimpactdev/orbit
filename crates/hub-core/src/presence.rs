@@ -1352,7 +1352,7 @@ async fn went_offline(node: &str, at: DateTime<Utc>) {
         tracing::warn!(%node, %err, "persist offline_since");
     }
     node_updated(node).await;
-    if task_node(node).await == Some(TaskNode::Linux) {
+    if instance_node(node).await == Some(InstanceNode::Linux) {
         crate::extensions::spawn_linux_task_capacity_signal().await;
     }
 }
@@ -1487,7 +1487,7 @@ async fn on_came_online(state: &AppState, node: &str) {
     if let Some(wake) = state.hooks.wake_fleet_rollout {
         wake().await;
     }
-    task_node_came_online(node).await;
+    instance_node_came_online(node).await;
     retry_replicas(state, node);
     sync_cluster_lan(state, node);
     reconcile_mac(state, node);
@@ -1893,7 +1893,7 @@ async fn apply_agent_state(
     if restarted && queue_events {
         let node = node_record.name.clone();
         laravel::task::spawn(async move {
-            if task_node(&node).await.is_some() {
+            if instance_node(&node).await.is_some() {
                 crate::extensions::spawn_node_agent_returned(node).await;
             }
         });
@@ -2064,42 +2064,46 @@ async fn ingress_came_online(state: &AppState, node: &str) {
     }
 }
 
-/// A task node's agent is back: a Linux one frees task capacity, and either kind tells extensions,
-/// so a macOS task start that failed while its runner node was offline retries.
-async fn task_node_came_online(node: &str) {
-    match task_node(node).await {
-        Some(TaskNode::Linux) => {
+/// The agent of a node with Instances is back: a Linux task node frees task capacity, and every kind tells extensions, so what
+/// failed on it while it was offline retries, such as a macOS task start or the read of a production release.
+async fn instance_node_came_online(node: &str) {
+    match instance_node(node).await {
+        Some(InstanceNode::Linux) => {
             crate::extensions::spawn_linux_task_capacity_signal().await;
             crate::extensions::spawn_node_agent_returned(node.to_owned()).await;
         }
-        Some(TaskNode::Mac) => {
+        Some(InstanceNode::Mac | InstanceNode::Production) => {
             crate::extensions::spawn_node_agent_returned(node.to_owned()).await;
         }
         None => {}
     }
 }
 
-/// Where task instances run.
+/// Where Instances run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TaskNode {
-    /// A Linux node with an agent and an active `app-dev` role.
+enum InstanceNode {
+    /// A Linux node with an agent and an active `app-dev` role, which runs task Instances.
     Linux,
+    /// A Linux node with an agent and an active `app-prod` role alone. No task Instance runs there.
+    Production,
     /// A macOS node, a task runner's host.
     Mac,
 }
 
-/// Whether `node` runs task instances, and which kind of node it is.
-async fn task_node(node: &str) -> Option<TaskNode> {
+/// Whether `node` runs Instances, and which kind of node it is.
+async fn instance_node(node: &str) -> Option<InstanceNode> {
     match db::get_node(node).await {
-        Ok(Some(n)) if n.platform == "macos" => Some(TaskNode::Mac),
-        Ok(Some(n))
-            if n.agent
-                && n.platform == "linux"
-                && n.roles
-                    .iter()
-                    .any(|r| r.role == "app-dev" && r.status == "active") =>
-        {
-            Some(TaskNode::Linux)
+        Ok(Some(n)) if n.platform == "macos" => Some(InstanceNode::Mac),
+        Ok(Some(n)) if n.agent && n.platform == "linux" => {
+            let serves = |role: &str| {
+                let mut roles = n.roles.iter();
+                roles.any(|r| r.role == role && r.status == "active")
+            };
+            if serves("app-dev") {
+                Some(InstanceNode::Linux)
+            } else {
+                serves("app-prod").then_some(InstanceNode::Production)
+            }
         }
         Ok(_) => None,
         Err(err) => {

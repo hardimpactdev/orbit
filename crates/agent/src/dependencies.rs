@@ -116,14 +116,12 @@ pub fn observe(
 ) -> Result<Inventory, String> {
     let commit = revision(&read);
     let mut inventory = scan()?;
-    let manifests = inventory
-        .lockfiles
-        .iter()
-        .filter_map(|name| Manifest::of(name));
-    let installed = manifests
+    // Also of one without its lockfile: a deployment can remove that and keep what was installed.
+    let installed = Manifest::ALL
+        .into_iter()
         .filter_map(|manifest| {
             let packages = manifest.parse(&read(manifest.path())?)?;
-            Some(Installed::of(manifest.ecosystem(), &inventory, packages))
+            Some(Installed::of(manifest, &inventory, packages))
         })
         .collect();
     if revision(&read) != commit {
@@ -405,5 +403,46 @@ mod tests {
             moved.starts_with("dependencies.checkout_unusable: "),
             "{moved}"
         );
+    }
+
+    /// A release can lose its lockfile and keep what was installed from it.
+    #[test]
+    fn what_is_installed_is_told_also_without_its_lockfile() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let read = |path: &str| std::fs::read(root.join(path)).ok();
+        let observe = || observe(None, read, || scan(|file| Ok(read(file.name())))).unwrap();
+        write("Cargo.lock", &cargo("locked"));
+        write(
+            "vendor/composer/installed.json",
+            r#"{"packages":[{"name":"acme/installed","version":"1.0.0"}]}"#,
+        );
+        write("node_modules/.package-lock.json", &npm("installed"));
+        write("node_modules/.pnpm/lock.yaml", "synthetic: [");
+        let inventory = observe();
+        // The lockfiles alone decide what is locked.
+        assert_eq!(inventory.lockfiles, ["Cargo.lock"]);
+        assert_eq!(inventory.packages.len(), 1);
+        let installed = inventory.observed.unwrap().installed;
+        let told: Vec<_> = installed
+            .iter()
+            .map(|of| (of.extra[0].name.as_str(), of.missing.len()))
+            .collect();
+        assert_eq!(told, [("acme/installed", 0), ("installed", 0)]);
+
+        // A record that is gone tells nothing, and neither does that of another package manager.
+        std::fs::remove_dir_all(root.join("vendor")).unwrap();
+        write(
+            "composer.lock",
+            r#"{"packages":[{"name":"acme/locked","version":"1.0.0"}]}"#,
+        );
+        let inventory = observe();
+        assert_eq!(inventory.lockfiles, ["Cargo.lock", "composer.lock"]);
+        assert_eq!(inventory.observed.unwrap().installed.len(), 1);
     }
 }

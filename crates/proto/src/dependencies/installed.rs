@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::{ComposerPackage, Ecosystem, Inventory, Lockfile, Package, distinct, javascript};
+use super::{ComposerPackage, Ecosystem, Inventory, Package, distinct, javascript};
 
 /// The release that a scan read, and what the package managers recorded as installed in it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,15 +15,17 @@ pub struct Observed {
     /// The container of the live release. `None` for a development Instance, which has no releases.
     #[serde(default)]
     pub release: Option<String>,
-    /// One for each ecosystem whose package manager left a record. Of any other nothing is known: its lockfile does not prove that
-    /// a package is installed.
+    /// One for each package manager that left a record, also when its lockfile is gone. Of any other nothing is known: a lockfile
+    /// does not prove that a package is installed.
     #[serde(default)]
     pub installed: Vec<Installed>,
 }
 
-/// What is installed of an ecosystem, as it differs from the lockfile next to it.
+/// What a package manager recorded as installed, as it differs from the lockfiles of its ecosystem. Without one that is everything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Installed {
+    /// The path of the record ([`Manifest::path`]).
+    pub manifest: String,
     pub ecosystem: Ecosystem,
     /// Locked and not installed, such as the development packages of a production release.
     pub missing: Vec<Package>,
@@ -32,8 +34,9 @@ pub struct Installed {
 }
 
 impl Installed {
-    /// Compares what the package manager recorded as `installed` with the packages that `inventory` has of that ecosystem.
-    pub fn of(ecosystem: Ecosystem, inventory: &Inventory, installed: Vec<Package>) -> Self {
+    /// Compares what `manifest` has as `installed` with the packages that `inventory` has of that ecosystem.
+    pub fn of(manifest: Manifest, inventory: &Inventory, installed: Vec<Package>) -> Self {
+        let ecosystem = manifest.ecosystem();
         fn identity(package: &Package) -> (&str, &str) {
             (&package.name, &package.version)
         }
@@ -51,6 +54,7 @@ impl Installed {
             .cloned()
             .collect();
         Self {
+            manifest: manifest.path().to_owned(),
             ecosystem,
             missing,
             extra,
@@ -58,7 +62,7 @@ impl Installed {
     }
 }
 
-/// The record that a package manager keeps of what it installed.
+/// The record that a package manager keeps of what it installed. Bun and Cargo keep none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Manifest {
     Composer,
@@ -67,18 +71,7 @@ pub enum Manifest {
 }
 
 impl Manifest {
-    /// The record that belongs to `lockfile`. Bun and Cargo keep none.
-    pub fn of(lockfile: &str) -> Option<Self> {
-        let lockfile = Lockfile::ALL
-            .into_iter()
-            .find(|file| file.name() == lockfile)?;
-        match lockfile {
-            Lockfile::Composer => Some(Self::Composer),
-            Lockfile::NpmShrinkwrap | Lockfile::Npm => Some(Self::Npm),
-            Lockfile::Pnpm => Some(Self::Pnpm),
-            Lockfile::Bun | Lockfile::BunBinary | Lockfile::Cargo => None,
-        }
-    }
+    pub const ALL: [Self; 3] = [Self::Composer, Self::Npm, Self::Pnpm];
 
     pub fn path(self) -> &'static str {
         match self {

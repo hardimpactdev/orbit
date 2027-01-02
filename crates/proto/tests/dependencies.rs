@@ -239,22 +239,19 @@ fn what_is_installed_is_told_apart_from_what_is_locked() {
         {"name":"psr/log","version":"3.0.2","notification-url":"https://packagist.org/downloads/"},
         {"name":"acme/local","version":"1.0.0"}
     ],"dev":false,"dev-package-names":[]}"#;
-    let manifest = Manifest::of("composer.lock").unwrap();
-    let installed = Installed::of(
-        manifest.ecosystem(),
-        &inventory,
-        manifest.parse(record).unwrap(),
-    );
+    let manifest = Manifest::Composer;
+    let installed = Installed::of(manifest, &inventory, manifest.parse(record).unwrap());
+    assert_eq!(installed.manifest, "vendor/composer/installed.json");
     assert_eq!(identities(&installed.missing), [("psr/container", "2.0.2")]);
     assert_eq!(identities(&installed.extra), [("acme/local", "1.0.0")]);
     // npm and pnpm keep a lockfile of what they installed.
-    for (lockfile, bytes) in [("package-lock.json", NPM), ("pnpm-lock.yaml", PNPM)] {
-        let manifest = Manifest::of(lockfile).unwrap();
-        assert_eq!(manifest.parse(bytes).unwrap().len(), 4, "{lockfile}");
+    for (manifest, bytes) in [(Manifest::Npm, NPM), (Manifest::Pnpm, PNPM)] {
+        let packages = manifest.parse(bytes).unwrap();
+        assert_eq!(packages.len(), 4, "{manifest:?}");
+        // Without a lockfile all of it is extra.
+        let installed = Installed::of(manifest, &Inventory::from_lockfiles([]), packages.clone());
+        assert_eq!((installed.missing, installed.extra), (vec![], packages));
         assert_eq!(manifest.parse(b"secret-fixture"), None);
-    }
-    for unknown in ["Cargo.lock", "bun.lock", "bun.lockb", "other.lock"] {
-        assert_eq!(Manifest::of(unknown), None);
     }
 }
 
@@ -288,7 +285,7 @@ fn what_is_installed_goes_before_the_lockfiles_do_when_a_reply_is_full() {
     inventory.observed = Some(Observed {
         commit: Some("a".repeat(40)),
         release: None,
-        installed: vec![Installed::of(Ecosystem::Npm, &inventory, Vec::new())],
+        installed: vec![Installed::of(Manifest::Npm, &inventory, Vec::new())],
     });
     assert!(!inventory.fits_reply());
     let bounded = inventory.clone().bounded();
