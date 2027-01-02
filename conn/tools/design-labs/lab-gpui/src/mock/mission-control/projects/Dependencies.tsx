@@ -21,7 +21,7 @@ import {
   type DependencyFinding,
   type DependencyPackage,
   type DependencyResults,
-} from "./dependencies";
+} from "./dependenciesFixture";
 import "./projects.css";
 
 const PAGE = 40;

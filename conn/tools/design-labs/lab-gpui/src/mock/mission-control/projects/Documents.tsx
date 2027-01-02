@@ -4,7 +4,7 @@ import { EmptyState, Loading, PanelBar, PanelBarButton, PanelBarGroup, useConfir
 import { Document } from "./Document";
 import { DocumentDialog, type DocumentAction } from "./DocumentDialogs";
 import { DocumentTree, TREE_STATES } from "./DocumentTree";
-import { find, trailOf, useDocuments } from "./documents";
+import { find, trailOf, useDocuments } from "./documentStore";
 import type { ProjectRecord } from "./fixture";
 import { useFixture } from "./useFixture";
 import "./documents.css";

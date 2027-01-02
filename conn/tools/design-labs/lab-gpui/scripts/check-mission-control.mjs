@@ -10,7 +10,7 @@
 // The parts are described in README.md, "Mission Control parts". Needs Chrome: `CHROME_PATH`, or
 // `AGENT_BROWSER_EXECUTABLE_PATH`, or the usual places.
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1473,6 +1473,11 @@ for (const view of tabbed) {
   if (said !== undefined && count(label) !== (said === "0" ? "" : (said ?? ""))) complain("tabs", `counter "${count(label)}", the tab says "${summary}"`, label, view);
 }
 problems.push(...stuck);
+// A Mac takes `./Documents` for `./documents` too, and of two such files the .ts: each module of the labs has its own name.
+const labs = fileURLToPath(new URL("../..", import.meta.url));
+const modules = ["lab-gpui/src", "lab-ios/src", "lab-shared"].flatMap((folder) => readdirSync(join(labs, folder), { recursive: true }).map((path) => `${folder}/${path}`)).filter((path) => /\.m?[jt]sx?$/.test(path));
+for (const same of Map.groupBy(modules, (path) => path.replace(/\.\w+$/, "").toLowerCase()).values())
+  if (same.length > 1) problems.push({ rule: "file names", what: `${same.join(" and ")} are one on a Mac`, where: "", view: "the files of the labs" });
 for (const crash of new Set(crashes)) problems.push({ rule: "crash", what: crash.split("\n")[0], where: "", view: "" });
 
 const total = (key) => results.reduce((sum, view) => sum + view.counts[key], 0);

@@ -17,7 +17,7 @@ import {
 } from "../shared";
 import { MoreRows } from "./Dependencies";
 import type { DocumentAction } from "./DocumentDialogs";
-import { isArchived, pathOf, type DocumentEntry } from "./documents";
+import { isArchived, pathOf, type DocumentEntry } from "./documentStore";
 
 export const TREE_STATES = ["ready", "loading", "error", "empty", "more failed"] as const;
 export type TreeState = (typeof TREE_STATES)[number];

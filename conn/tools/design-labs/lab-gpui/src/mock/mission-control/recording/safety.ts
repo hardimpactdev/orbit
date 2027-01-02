@@ -3,7 +3,7 @@
 // a project's findings, a machine's tools and the restart it waits for.
 import { NODE_RECORDS } from "../nodes/fixture";
 import { TOOL_SETS } from "../nodes/tools";
-import { dependencyResults } from "../projects/dependencies";
+import { dependencyResults } from "../projects/dependenciesFixture";
 import { INSTANCES, NODES, PROJECTS, type Place } from "../shared";
 import { hash, HOURS } from "./clock";
 

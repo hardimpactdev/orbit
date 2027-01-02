@@ -1,7 +1,7 @@
 // What asks before it is done to a document: making, naming, moving, archiving, restoring and removing one.
 import { useRef, useState } from "react";
 import { Button, Checkbox, Dialog, Field, Select, TextBox, TextLine, useConfirm } from "../shared";
-import { attempt, bodyOf, find, isArchived, pathOf, type Body, type Documents } from "./documents";
+import { attempt, bodyOf, find, isArchived, pathOf, type Body, type Documents } from "./documentStore";
 
 export type DocumentAction =
   | { readonly kind: "create-folder" | "create-text" | "upload" }
