@@ -930,7 +930,13 @@ const runners = async () => {
   const all = (selector) => [...document.querySelectorAll(`.mc-page ${selector}`)];
   const text = (part) => part?.textContent.replace(/\s+/g, " ").trim() ?? "";
   const number = (words) => Number(/[\d,]+/.exec(words)?.[0].replaceAll(",", "") ?? NaN);
+  // The lab's clock runs from when the page was loaded. Each view starts there again, or on a slow machine what waits would
+  // have begun before one comes to it.
+  const since = performance.now.bind(performance);
+  let start = since();
+  performance.now = () => since() - start;
   const show = async (address, state = "ready", period = "7d") => {
+    start = since();
     // Without a connection the clock stands still, and what is compared is one moment
     await go(`panel=mission-control&view=runners&state.mission-control.connection=reconnecting&state.mission-control.dashboardState=${encodeURIComponent(state)}&state.mission-control.dashboardPeriod=${period}${address}`);
     for (let i = 0; i < 100 && !all(":is(.mcx-recording-chart, h2, .lab-empty)").length; i++) await settle();
@@ -970,7 +976,10 @@ const runners = async () => {
     await show(address, state);
     const where = address ? "all idle" : state;
     const found = all(".mcx-runners-group");
-    if (found.length !== groups) fail("two groups", `${found.length} groups, not ${groups}`, where);
+    if (found.length !== groups) {
+      fail("two groups", `${found.length} groups, not ${groups}`, where);
+      continue;
+    }
     if (!groups) continue;
     const [first, second] = found.map((group) => group.getBoundingClientRect());
     if (Math.abs(second.top - first.bottom - 12) > 0.5) fail("two groups", `${second.top - first.bottom}px between them, not 12`, where);
