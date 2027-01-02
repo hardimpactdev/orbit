@@ -280,7 +280,7 @@ export const catalog: Record<Topology, Proof[]> = {
       test: "metrics/lifecycle",
       chart: "metrics/enable",
       // Most of it waits for scrapes, a minute apart.
-      covers: ["metrics/exporter-enable", "metrics/discovery", "analytics/manage", "instance/analytics-enable"],
+      covers: ["metrics/exporter-enable", "metrics/discovery", "metrics/bus", "analytics/manage", "instance/analytics-enable"],
       seconds: 730,
     },
     {

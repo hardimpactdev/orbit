@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    COUNTERS_PATH, SLUG, TASK_INSIGHTS_PATH, counters as event_counters,
+    BUS_JOB, BUS_PATH, COUNTERS_PATH, SLUG, TASK_INSIGHTS_PATH, bus as message_bus,
+    counters as event_counters,
     exporters::{self, Exporter, Runtime},
     grafana::{self, Grafana},
     scrape::READS_INSTANCES,
@@ -32,6 +33,13 @@ use crate::{
 };
 
 const LOCK: &str = "stack";
+
+/// How long a scrape waits for the message bus to tell its state.
+#[cfg(not(any(test, feature = "test-fixtures")))]
+const BUS_INSPECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Tests cut the Hub off the bus. This ends well before the 2 seconds after which their link notices that and disconnects.
+#[cfg(any(test, feature = "test-fixtures"))]
+const BUS_INSPECT_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -313,6 +321,7 @@ pub(super) async fn discovery(
         if let Some(hub) = hub {
             groups.push(TargetGroup::hub("task-insights", hub, TASK_INSIGHTS_PATH));
             groups.push(TargetGroup::hub(EVENT_COUNTERS_JOB, hub, COUNTERS_PATH));
+            groups.push(TargetGroup::hub(BUS_JOB, hub, BUS_PATH));
         }
         for selected in store::exporters(&db)
             .await?
@@ -430,6 +439,16 @@ pub(super) async fn counters(
 ) -> HostResult<PrometheusText> {
     require_reader(&*host, &caller).await?;
     Ok(prometheus_text(event_counters::scrape(&*host).await?))
+}
+
+/// A bus that is away or silent does not fail the scrape: the Hub's own counts tell of it.
+pub(super) async fn bus(
+    host: Inject<dyn Host>,
+    Extension(caller): Extension<Caller>,
+) -> HostResult<PrometheusText> {
+    require_reader(&*host, &caller).await?;
+    let metrics = host.bus_metrics(BUS_INSPECT_TIMEOUT).await;
+    Ok(prometheus_text(message_bus::exposition(&metrics)))
 }
 
 pub(super) async fn task_insights(

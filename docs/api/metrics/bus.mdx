@@ -1,0 +1,39 @@
+---
+title: "metrics:bus"
+sidebarTitle: "metrics:bus"
+openapi: "/openapi.json GET /api/v1/metrics/bus"
+description: "Scrape the message bus and the Hub's connection to it in Prometheus format."
+---
+
+Scrape the Hub's connection to the fleet's message bus, its calls over it and the current state of the bus in Prometheus exposition format. [Message bus metrics](/concepts/metrics#message-bus-metrics) lists the metrics and their labels.
+
+<div className="flow-at" data-chart="metrics/bus"></div>
+
+```bash
+curl -s "$HUB/api/v1/metrics/bus"
+```
+
+```text
+orbit_bus_hub_connected 1
+orbit_bus_hub_calls_total{outcome="ok"} 1284
+orbit_bus_hub_call_duration_seconds_bucket{le="0.005"} 1190
+orbit_bus_inspect_up 1
+orbit_bus_connections{role="node"} 6
+orbit_bus_nodes_online 6
+orbit_bus_messages_delivered_total 90211
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity. Peers with Hub access and the node that runs Metrics can read it (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the [`metrics`](/concepts/metrics) extension (`409 extension.disabled` when off). The Hub counts its calls in both cases.
+- **Bus away or silent**: The answer is `200` also when the Hub is not on the bus, or the bus does not report within 2 seconds. Then `orbit_bus_inspect_up` is `0` and every series of the bus itself is left out. `orbit_bus_hub_connected` tells the two cases apart.
+- **Reads only**: A scrape changes nothing, and does not count as one of the Hub's calls.
+- **MCP**: Not available. The managed Prometheus reads it over HTTP.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `metrics.scraper_required` | Unknown WireGuard peer, forbidden cross-origin browser request, or a peer that neither has Hub access nor runs Metrics. |
+| `409` | `extension.disabled` | The `metrics` extension switch is off. |

@@ -50,6 +50,7 @@ const METRICS: &str = "/api/v1/metrics";
 const DISCOVERY: &str = "/api/v1/metrics/discovery";
 const TASK_INSIGHTS: &str = "/api/v1/metrics/task-insights";
 const COUNTERS: &str = "/api/v1/metrics/counters";
+const BUS: &str = "/api/v1/metrics/bus";
 const CREDENTIALS: &str = "/api/v1/metrics/credentials";
 const RESET: &str = "/api/v1/metrics/credentials/reset";
 const AUTHORIZE: &str = "/api/v1/metrics/grafana/authorize";
@@ -1498,6 +1499,142 @@ async fn a_dashboard_answer_keeps_its_change_over_the_message_bus(app: Applicati
     agent.close().await;
 }
 
+/// A scrape of the message bus by the peer at `ip`, which is always one that succeeds.
+async fn scrape_bus(app: &Application, ip: Ipv4Addr) -> String {
+    let scraped = app.get(BUS).with_ip(ip).await;
+    scraped
+        .assert_ok()
+        .assert_header("cache-control", "no-store")
+        .assert_header("content-type", "text/plain; version=0.0.4; charset=utf-8");
+    scraped.text()
+}
+
+/// The value of the sample `name`, which has to be there once.
+fn sample(text: &str, name: &str) -> f64 {
+    let of = |line: &str| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok();
+    let found: Vec<f64> = text.lines().filter_map(of).collect();
+    assert_eq!(found.len(), 1, "{name} in {text}");
+    found[0]
+}
+
+/// The bus told nothing for the scrape `text`: all that is there is what the Hub counted itself.
+fn assert_bus_is_silent(text: &str, connected: bool) {
+    assert_eq!(
+        sample(text, "orbit_bus_hub_connected"),
+        f64::from(u8::from(connected))
+    );
+    assert_eq!(sample(text, "orbit_bus_inspect_up"), 0.0);
+    for line in text.lines().filter(|line| !line.starts_with('#')) {
+        assert!(
+            line.starts_with("orbit_bus_hub_") || line.starts_with("orbit_bus_inspect_up "),
+            "{line}"
+        );
+    }
+}
+
+/// What the Hub counted of its calls and connections, without whether it is connected.
+fn hub_counts(text: &str) -> Vec<&str> {
+    let counts = text.lines().filter(|line| {
+        line.starts_with("orbit_bus_hub_") && !line.starts_with("orbit_bus_hub_connected ")
+    });
+    counts.collect()
+}
+
+/// A scrape shows the bus as it is now. While that is silent or gone it still succeeds, with the Hub's own counts and no older
+/// value of the bus.
+#[laravel::test(app = testing)]
+async fn a_bus_scrape_tells_the_state_of_now_or_that_there_is_none(app: Application) {
+    use orbit_bus_proto::fleet;
+
+    const OK: &str = r#"orbit_bus_hub_calls_total{outcome="ok"}"#;
+    const COUNT: &str = "orbit_bus_hub_call_duration_seconds_count";
+
+    seed_metrics_node(&app).await;
+    let state = (*state(&app).await).clone();
+    let mut bus = crate::live_bus::LiveBus::serving(&state).await;
+    let agent = bus.join(&state, NODE).await;
+    let node = crate::live_bus::identity(NODE).await;
+    let subject = fleet::to_node(&node, fleet::RPC);
+    let serving = agent.serve_calls(&subject, |request| async move {
+        let request: rpc::Request = serde_json::from_slice(&request.payload).unwrap();
+        let asked: dashboard::Query = serde_json::from_value(request.params.clone()).unwrap();
+        let reply = dashboard::Reply::gap(&asked, dashboard::Reason::Unavailable);
+        Ok(serde_json::to_vec(&rpc::Answer::Ok(reply)).unwrap().into())
+    });
+    let _serving = serving.await.unwrap();
+
+    // The Hub itself reads it here. It has access without running Metrics.
+    let scrape = async || scrape_bus(&app, SERVING_IP).await;
+    let before = scrape().await;
+    let query = dashboard::Query {
+        scope: dashboard::Scope::Project { id: 1 },
+        epoch: uuid::Uuid::from_u128(1),
+        reach: dashboard::Reach {
+            projects: vec![1],
+            ..dashboard::Reach::default()
+        },
+        end: "2026-12-30T10:42:05Z".parse().unwrap(),
+        period: dashboard::Period::Day,
+    };
+    let host = app.resolve::<dyn Host>().await;
+    host.metrics_dashboard(&node, &query).await.unwrap();
+
+    let live = scrape().await;
+    for one in ["orbit_bus_hub_connected", "orbit_bus_inspect_up"] {
+        assert_eq!(sample(&live, one), 1.0);
+    }
+    for count in [OK, COUNT] {
+        assert_eq!(sample(&live, count), sample(&before, count) + 1.0);
+    }
+    for (role, count) in [("hub", 1.0), ("node", 1.0), ("bus", 0.0), ("user", 0.0)] {
+        let series = format!("orbit_bus_connections{{role=\"{role}\"}}");
+        assert_eq!(sample(&live, &series), count, "{role}");
+    }
+    assert_eq!(sample(&live, "orbit_bus_nodes_online"), 1.0);
+    assert_eq!(sample(&live, "orbit_bus_directory_loaded"), 1.0);
+    assert!(sample(&live, "orbit_bus_directory_principals") >= 2.0);
+    assert!(sample(&live, "orbit_bus_services") >= 1.0);
+    for counter in [
+        "messages_delivered",
+        "messages_missed",
+        "quota_refused",
+        "forbidden",
+        "connections_refused",
+        "connections_revoked",
+    ] {
+        assert!(sample(&live, &format!("orbit_bus_{counter}_total")) >= 0.0);
+    }
+    // The bus told who is on it and from where. A scrape has neither, and no label that could hold it.
+    for private in [node.as_str(), "127.0.0.1"] {
+        assert!(!live.contains(private), "{private} in {live}");
+    }
+    let samples = live.lines().filter(|line| !line.starts_with('#'));
+    let labels: BTreeSet<_> = samples
+        .filter_map(|line| line.split_once('{')?.1.split_once('='))
+        .map(|(label, _)| label)
+        .collect();
+    assert_eq!(labels, BTreeSet::from(["le", "outcome", "role"]));
+
+    // The network to the bus is cut. The Hub does not know that yet, and the scrape gives up before it does.
+    bus.reachable(false);
+    let silent = scrape().await;
+    assert_bus_is_silent(&silent, true);
+    assert_eq!(
+        hub_counts(&silent),
+        hub_counts(&live),
+        "a scrape is no call"
+    );
+
+    bus.reachable(true);
+    bus.stop().await;
+    crate::live_bus::eventually(async || sample(&scrape().await, "orbit_bus_hub_connected") == 0.0)
+        .await;
+    let away = scrape().await;
+    assert_bus_is_silent(&away, false);
+    assert!(sample(&away, OK) >= sample(&live, OK));
+    agent.close().await;
+}
+
 /// The Hub is updated before the agents. The answer of one that does not know the list of Projects yet, as it sent it, keeps all
 /// that is in it, and the list alone could not be read. A list that is there is checked all the same.
 #[laravel::test(app = testing)]
@@ -1783,6 +1920,7 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         (Method::DELETE, METRICS),
         (Method::GET, DISCOVERY),
         (Method::GET, COUNTERS),
+        (Method::GET, BUS),
         (Method::GET, CREDENTIALS),
         (Method::POST, RESET),
         (Method::GET, AUTHORIZE),
@@ -1889,7 +2027,8 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
             {"targets": ["127.0.0.1:19090"], "labels": {"job": "prometheus", "node": NODE}},
             {"targets": ["127.0.0.1:13000"], "labels": {"job": "grafana", "node": NODE}},
             {"targets": ["10.44.0.7:8080"], "labels": {"job": "task-insights", "__metrics_path__": TASK_INSIGHTS}},
-            {"targets": ["10.44.0.7:8080"], "labels": {"job": "event-counters", "__metrics_path__": COUNTERS}}
+            {"targets": ["10.44.0.7:8080"], "labels": {"job": "event-counters", "__metrics_path__": COUNTERS}},
+            {"targets": ["10.44.0.7:8080"], "labels": {"job": "bus", "__metrics_path__": BUS}}
         ]));
 
     // The node Metrics runs on reads the discovered counters, and no other node without Hub access does.
@@ -1907,6 +2046,29 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         .assert_json_path("error.code", "metrics.scraper_required");
     let rolling = app.get(TASK_INSIGHTS).with_ip(NODE_IP).await;
     assert_eq!(rolling.assert_ok().text(), "");
+    // And for the message bus. This Hub is on none, which a scrape tells and does not refuse.
+    app.get(BUS)
+        .with_ip(EXPORTER_IP)
+        .await
+        .assert_forbidden()
+        .assert_json_path("error.code", "metrics.scraper_required");
+    assert_bus_is_silent(&scrape_bus(&app, NODE_IP).await, false);
+    // Prometheus alone reads these, so they are no tools. One that an agent may call shows that the list is whole.
+    let listed = app
+        .post("/mcp")
+        .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+        .await
+        .json();
+    let tools: BTreeSet<_> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(tools.contains("metrics-status"));
+    for name in ["metrics-bus", "metrics-counters", "metrics-discovery"] {
+        assert!(!tools.contains(name), "{name}");
+    }
     let scraped = app.get(COUNTERS).with_ip(NODE_IP).await;
     scraped
         .assert_ok()
@@ -1934,7 +2096,8 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         .assert_exact_json(json!([
             {"targets": ["127.0.0.1:19090"], "labels": {"job": "prometheus", "node": NODE}},
             {"targets": ["10.44.0.7:8080"], "labels": {"job": "task-insights", "__metrics_path__": TASK_INSIGHTS}},
-            {"targets": ["10.44.0.7:8080"], "labels": {"job": "event-counters", "__metrics_path__": COUNTERS}}
+            {"targets": ["10.44.0.7:8080"], "labels": {"job": "event-counters", "__metrics_path__": COUNTERS}},
+            {"targets": ["10.44.0.7:8080"], "labels": {"job": "bus", "__metrics_path__": BUS}}
         ]));
 
     let started = tool(&app, "metrics-disable", json!({})).await;
@@ -2063,7 +2226,7 @@ async fn metrics_exporters_reconcile_discovery_and_report_live_docker_state(app:
         .unwrap().bind(EXPORTER).bind(db::ts(Utc::now())).statement().await.unwrap();
     let discover = || app.get(DISCOVERY).with_ip(NODE_IP);
     let before = discover().await.json();
-    assert_eq!(before.as_array().unwrap().len(), 4);
+    assert_eq!(before.as_array().unwrap().len(), 5);
     app.get(TASK_INSIGHTS)
         .with_ip(EXPORTER_IP)
         .await

@@ -191,7 +191,7 @@ test(
         const asks = (as: Guest, headers: string[] = []) => request(w, "/metrics/grafana/authorize", "GET", undefined, { as, headers }).status;
         expect([asks("gateway"), asks("denied"), asks("gateway", ["X-Orbit-Forwarded-Peer: " + otherIp])]).toEqual([204, 403, 403]);
         refuse([[403, "metrics.scraper_required", "GET", "/metrics/discovery"]]);
-        for (const path of ["/metrics/counters", "/metrics/task-insights"])
+        for (const path of ["/metrics/counters", "/metrics/task-insights", "/metrics/bus"])
           expect(["denied" as Guest, node].map((as) => request(w, path, "GET", undefined, { as }).status)).toEqual([403, 200]);
       });
 
@@ -217,7 +217,7 @@ test(
 
         // Prometheus reads the list and every address on it, over the Nodes' own firewalls.
         const up = () => (ask(w, node, prometheus + "/api/v1/targets?state=active").data.activeTargets as any[]).map((t) => ({ job: t.labels.job, node: t.labels.node ?? "", health: t.health, url: t.scrapeUrl }));
-        const live = ["prometheus", "grafana", "task-insights", "event-counters", "node_exporter", "cadvisor", "caddy", "frankenphp"];
+        const live = ["prometheus", "grafana", "task-insights", "event-counters", "bus", "node_exporter", "cadvisor", "caddy", "frankenphp"];
         await until("every target of this Node to be scraped", 100, () => live.every((job) => up().some((t) => t.job === job && (t.node === node || t.node === "") && t.health === "up")), true);
         facts.push({ targets: up() });
         // The Metrics node computes the rolling task metrics, and still only one target has them.

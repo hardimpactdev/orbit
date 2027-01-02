@@ -242,6 +242,47 @@ When the Metrics node has no current answer, the scrape fails and the series hav
 
 <div className="flow-at" data-chart="metrics/task-insights"></div>
 
+## Message bus metrics
+
+Prometheus reads the state of the fleet's message bus from [`metrics:bus`](/api/metrics/bus) as the job `bus`. The Hub answers each scrape with what it counted on its own connection, and with what the bus reports at that moment. The node that runs the bus needs no exporter for it.
+
+These series come from the Hub and are in every scrape:
+
+| Metric | Labels | What it shows |
+| --- | --- | --- |
+| `orbit_bus_hub_connected` | | `1` while the Hub has a connection to the bus, otherwise `0`. |
+| `orbit_bus_hub_connections_total` | | Connections that the Hub got to the bus. An increase without a Hub restart is a reconnect. |
+| `orbit_bus_hub_in_flight_calls` | | Calls of the Hub that are open. |
+| `orbit_bus_hub_calls_total` | `outcome` | Calls of the Hub that ended: `ok`, `timeout`, `refused`, `lost`, `frame` or `cancelled`. |
+| `orbit_bus_hub_call_duration_seconds` | | A histogram of how long completed calls took, with buckets from 1 millisecond to 30 seconds. |
+| `orbit_bus_inspect_up` | | `1` when the bus reported its state for this scrape, otherwise `0`. |
+
+A call is `lost` when the Hub was not on the bus or lost its connection meanwhile, and `frame` when a message could not be read or written. A call is `cancelled` when the Hub gave it up before it ended. It is not in the histogram, which has the calls of every other outcome.
+
+These series come from the bus, and are there only while `orbit_bus_inspect_up` is `1`:
+
+| Metric | Labels | What it shows |
+| --- | --- | --- |
+| `orbit_bus_connections` | `role` | Connections by who is connected: `hub`, `node`, `bus` or `user`. Anything else counts as `other`, which is there only when there is one. |
+| `orbit_bus_nodes_online` | | Nodes that are connected. |
+| `orbit_bus_streams` | | Open streams that last. A call or a log counts at both of its ends. |
+| `orbit_bus_subscriptions`, `orbit_bus_services` | | Open subscriptions, and subjects that are served. |
+| `orbit_bus_directory_loaded` | | `1` when the bus has the directory of who may use it. |
+| `orbit_bus_directory_version`, `orbit_bus_directory_principals` | | The version of that directory and how many it names. Absent without a directory. |
+| `orbit_bus_messages_delivered_total`, `orbit_bus_messages_missed_total` | | Messages that reached a subscriber's queue, and those a subscriber was too slow for. |
+| `orbit_bus_quota_refused_total`, `orbit_bus_forbidden_total` | | Requests refused by a limit, and requests and messages refused by the rights in the directory. |
+| `orbit_bus_connections_refused_total`, `orbit_bus_connections_revoked_total` | | Connections not let in, and connections ended by a revocation. |
+
+When the Hub is not on the bus, or the bus does not report within 2 seconds, the scrape still succeeds. It leaves out every series of the bus, so its graphs have a gap and never an old value or a false zero. `up{job="bus"}` only tells that the Hub answered. Watch the bus with this query, which finds a bus that is away or silent:
+
+```promql
+orbit_bus_inspect_up == 0
+```
+
+The counters of the Hub start at zero when the Hub restarts, and those of the bus when the bus restarts. `rate` and `increase` handle both. No label names a node, person, subject, address or connection.
+
+<div className="flow-at" data-chart="metrics/bus"></div>
+
 ## Website efficiency
 
 Open **Orbit Website Efficiency** in Grafana and select a website. The dashboard ships with the Metrics stack. Enable host exporters on the Linux ingress node and the node that serves the production Instance. Each node needs the managed Caddy listener. Orbit reads the local Varnish stream on ingress and the release and sleep state on the production node. Every 15 seconds it publishes changed aggregates to the existing node exporter. Disabling the listener withdraws them.
@@ -279,3 +320,4 @@ Prometheus receives a path digest. It receives no raw paths, queries, cookies or
 | [`metrics:grafana:authorize`](/api/metrics/grafana-authorize) | `metrics-grafana-authorize` | Check a WireGuard peer's Grafana access. |
 | [`metrics:discovery`](/api/metrics/discovery) | | Discover Prometheus scrape targets. |
 | [`metrics:counters`](/api/metrics/counters) | | Scrape the event counters. |
+| [`metrics:bus`](/api/metrics/bus) | | Scrape the message bus. |

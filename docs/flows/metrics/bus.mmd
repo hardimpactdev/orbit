@@ -1,0 +1,31 @@
+sequenceDiagram
+  %% command: metrics:bus
+  %% kind: metrics.bus
+  autonumber
+  participant P as Prometheus
+  participant H as Hub · metrics:bus
+  participant B as Orbit Bus
+  Note over H: Count each connection to the bus, and each call over it by how it ended and how long it took
+  %%> - a call ends as `ok`, `timeout`, `refused`, `lost` or `frame`, and its time counts in the histogram. One that the Hub gave up counts as `cancelled` and has no time there
+  %%> - the counts are in memory and start at zero with the Hub's process, whether or not Metrics is enabled
+  P->>H: GET /api/v1/metrics/bus over WireGuard
+  alt Metrics is disabled
+    H-->>P: 409 extension.disabled
+  else The peer has no Hub access and does not run Metrics
+    H-->>P: 403 metrics.scraper_required
+  else The Hub is not on the bus
+    H-->>P: 200 · the Hub's counts, orbit_bus_hub_connected 0 and orbit_bus_inspect_up 0
+    %%> There is no series of the bus itself: no older value and no zero, which would look like a restart of its counters
+  else Admitted
+    H->>B: Inspect
+    %%> It is not one of the calls that the Hub counts, so a scrape changes none of the counts
+    alt No report in 2 seconds, or the bus refuses
+      H-->>P: 200 · the Hub's counts, orbit_bus_hub_connected 1 and orbit_bus_inspect_up 0
+      %%> Again without any series of the bus. When the connection ended meanwhile, orbit_bus_hub_connected is 0
+    else The bus answers
+      B-->>H: Its connections, nodes, streams, subscriptions, services, directory and counters of now
+      Note over H: Count the connections by role, hub, node, bus or user, and other for anything else
+      %%> No principal, node, subject, address, connection or session is a label
+      H-->>P: 200 · the Hub's counts, orbit_bus_inspect_up 1 and the state of the bus
+    end
+  end
