@@ -1580,6 +1580,37 @@ async fn a_refused_dispatch_logs_the_conn_tool_and_code_and_no_free_text(_app: A
     }
 }
 
+async fn reset_task_with_instance() -> i64 {
+    tasks_store::sql("DELETE FROM tasks")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let id = tasks_store::insert(
+        &tasks_store::New {
+            parent: None,
+            objectives: Some(&[crate::objective::review("test", "Check checkout")]),
+            project_id: 1,
+            title: "Work",
+            brief: "Fix checkout",
+            status: "running",
+            issue: None,
+            runner: None,
+            mode: None,
+            owner: None,
+            ready_at: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tasks_store::reserve_instance(id, NAME).await.unwrap();
+    tasks_store::provisioned(id, INSTANCE, Utc::now())
+        .await
+        .unwrap();
+    id
+}
+
 #[laravel::test(app = app)]
 async fn pre_conn_refusal_retries_without_flagging_and_reports_accurate_message_on_exhaustion(
     _app: Application,
@@ -1618,7 +1649,7 @@ async fn pre_conn_refusal_retries_without_flagging_and_reports_accurate_message_
     // 2. Exhausting all 3 retries flags `turn_failed` right on the final failed retry with the
     //    honest pre-Conn diagnostic (never claiming Conn failed to acknowledge an unsent prompt)
     //    and records a single `stopped` failure row without leaking free text.
-    let failing = task_with_instance().await.id;
+    let failing = reset_task_with_instance().await;
     *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(
         502,
         "conn.prompt_failed",
@@ -1704,7 +1735,7 @@ async fn pre_conn_refusal_retries_without_flagging_and_reports_accurate_message_
             "node_unavailable",
         ),
     ] {
-        let task = task_with_instance().await.id;
+        let task = reset_task_with_instance().await;
         *fake.turn_refusal.lock().unwrap() = Some(refusal);
         start_claimed(&host, task).await.unwrap();
         assert!(tasks::find(task).await.unwrap().attention.is_none());
