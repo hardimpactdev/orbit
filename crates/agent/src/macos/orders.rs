@@ -1,5 +1,4 @@
-//! The Hub's orders on a Mac, whatever brings them: JetStream ([`super::nats`]) or the message bus
-//! ([`orbit_agent::bus_orders`]). Both ways share one [`InFlight`] and one journal, so an order that comes over both runs once.
+//! The Hub's orders on a Mac, whatever brings them: JetStream or the message bus ([`super::ways`]). Both ways share one [`InFlight`] and one journal, so an order that comes over both runs once.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

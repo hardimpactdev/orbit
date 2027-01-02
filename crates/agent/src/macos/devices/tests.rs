@@ -1,5 +1,5 @@
 //! A fixture Mac behind the real supervisor, user job, definitions and loopback probes.
-mod relay;
+pub(in crate::macos) mod relay;
 
 use super::super::{context, orders};
 use super::*;

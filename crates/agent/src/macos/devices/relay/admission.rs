@@ -8,7 +8,7 @@ use std::{
 
 use orbit_proto::{
     device_relay::DeviceScope,
-    remote_control::{CLOCK_SKEW_SECS, verify_device},
+    remote_control::{CLOCK_SKEW_SECS, DeviceClaims, verify_device},
 };
 use tokio::{sync::watch, time::Instant};
 
@@ -64,11 +64,6 @@ fn unix(time: SystemTime) -> i64 {
 impl Relay {
     /// Admits one request or stream of `peer`. Every check and the token's single use are one step, so of two uses at the
     /// same time only one gets through. A token a check refuses stays unspent.
-    ///
-    /// A token that may be older than the current grant is refused, whether Simulators or agents went off and on again or
-    /// this Agent restarted and forgot which tokens it had accepted. The Hub's clock may run [`CLOCK_SKEW_SECS`] ahead and
-    /// counts whole seconds, so only a token issued later than that is certainly newer. A client that is refused in those
-    /// first seconds asks for another token.
     pub(in crate::macos::devices) fn admit(
         &self,
         token: Option<&str>,
@@ -76,6 +71,40 @@ impl Relay {
         need: Need,
     ) -> Result<Permit, Refused> {
         let mut spent = self.spent.lock().unwrap_or_else(PoisonError::into_inner);
+        let (permit, claims) = self.check(&spent, token, peer, need)?;
+        let now = unix(SystemTime::now());
+        spent.retain(|_, exp| now <= exp.saturating_add(CLOCK_SKEW_SECS));
+        spent.insert(claims.jti, claims.exp);
+        Ok(permit)
+    }
+
+    /// Whether [`Self::admit`] would admit it now. The token stays unspent.
+    ///
+    /// # Errors
+    /// As there.
+    pub(super) fn would_admit(
+        &self,
+        token: Option<&str>,
+        peer: Ipv4Addr,
+        need: Need,
+    ) -> Result<(), Refused> {
+        let spent = self.spent.lock().unwrap_or_else(PoisonError::into_inner);
+        self.check(&spent, token, peer, need).map(drop)
+    }
+
+    /// Every check of an admission, given the tokens used before.
+    ///
+    /// A token that may be older than the current grant is refused, whether Simulators or agents went off and on again or
+    /// this Agent restarted and forgot which tokens it had accepted. The Hub's clock may run [`CLOCK_SKEW_SECS`] ahead and
+    /// counts whole seconds, so only a token issued later than that is certainly newer. A client that is refused in those
+    /// first seconds asks for another token.
+    fn check(
+        &self,
+        spent: &Spent,
+        token: Option<&str>,
+        peer: Ipv4Addr,
+        need: Need,
+    ) -> Result<(Permit, DeviceClaims), Refused> {
         let refuse = |why: &dyn std::fmt::Display| {
             tracing::info!(%peer, %why, "device token refused");
             TOKEN
@@ -113,12 +142,11 @@ impl Relay {
         if !need.met_by(claims.scope) {
             return Err(SCOPE);
         }
-        spent.retain(|_, exp| now <= exp.saturating_add(CLOCK_SKEW_SECS));
-        if spent.insert(claims.jti, claims.exp).is_some() {
+        if spent.contains_key(&claims.jti) {
             return Err(refuse(&"it was used before"));
         }
         let services = endpoints.borrow().clone().ok_or(UNAVAILABLE)?;
-        Ok(Permit {
+        let permit = Permit {
             peer,
             granted,
             grant: Grant {
@@ -128,7 +156,8 @@ impl Relay {
             access,
             endpoints,
             refusals,
-        })
+        };
+        Ok((permit, claims))
     }
 }
 

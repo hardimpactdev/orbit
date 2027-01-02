@@ -79,6 +79,8 @@ pub(crate) use route::Routes;
 pub(crate) use system::SystemHost;
 #[cfg(target_os = "macos")]
 pub(crate) use tunnel::tunnel_admit;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use {route::Admitter, tunnel::TunnelAdmitter, tunnel::tests as tunnel_tests};
 
 /// The host side of VMPal's `shared` NAT network: the address clones reach the host on.
 pub(crate) const BRIDGE: Ipv4Addr = Ipv4Addr::new(192, 168, 64, 1);
@@ -2092,7 +2094,7 @@ mod tests {
         let host = FakeHost::with_template("mac-base");
         let routes = Routes::with_admitter(Box::new(TunnelAdmitter::with_probe(
             || None,
-            format!("nats://{control}:4222"),
+            super::tunnel::tests::nats(control),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         )));
 
@@ -2186,7 +2188,7 @@ mod tests {
         let host = FakeHost::with_template("mac-base");
         let routes = Arc::new(Routes::with_admitter(Box::new(TunnelAdmitter::with_probe(
             || None,
-            format!("nats://{control}:4222"),
+            super::tunnel::tests::nats(control),
             Arc::clone(&probe) as Arc<dyn HostProbe>,
         ))));
 

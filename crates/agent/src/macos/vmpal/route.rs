@@ -3057,7 +3057,7 @@ mod tests {
     fn the_production_check_admits_only_a_private_address_on_the_orbit_tunnel() {
         use super::super::tunnel::tunnel_admit;
 
-        let control = "nats://10.200.0.2:4222".to_owned();
+        let control = || vec!["nats://10.200.0.2:4222".to_owned()];
         for unsafe_address in [
             Ipv4Addr::UNSPECIFIED,
             Ipv4Addr::LOCALHOST,
@@ -3067,7 +3067,7 @@ mod tests {
             Ipv4Addr::new(8, 8, 8, 8),
             Ipv4Addr::new(100, 64, 0, 1),
         ] {
-            let error = tunnel_admit(|| Some("utun9".into()), control.clone())
+            let error = tunnel_admit(|| Some("utun9".into()), control)
                 .check(unsafe_address)
                 .unwrap_err();
             assert!(
@@ -3075,12 +3075,12 @@ mod tests {
                 "{unsafe_address}: {error}"
             );
         }
-        let error = tunnel_admit(|| None, control.clone())
+        let error = tunnel_admit(|| None, control)
             .check(Ipv4Addr::new(10, 255, 254, 253))
             .unwrap_err();
         assert!(error.starts_with("conn.listen_unavailable"), "{error}");
         // TEST-NET style private address no interface holds.
-        let error = tunnel_admit(|| Some("utun9".into()), control.clone())
+        let error = tunnel_admit(|| Some("utun9".into()), control)
             .check(Ipv4Addr::new(10, 255, 254, 253))
             .unwrap_err();
         assert!(error.starts_with("conn.listen_unavailable"), "{error}");
@@ -3089,12 +3089,12 @@ mod tests {
             return;
         };
         // A LAN address is refused when it is not on the tunnel, and admitted only on the managed tunnel's interface.
-        let error = tunnel_admit(|| Some("utun9".into()), control.clone())
+        let error = tunnel_admit(|| Some("utun9".into()), control)
             .check(listen)
             .unwrap_err();
         assert!(error.starts_with("conn.listen_unsafe"), "{error}");
         assert_eq!(
-            tunnel_admit(move || Some(interface.clone()), control.clone()).check(listen),
+            tunnel_admit(move || Some(interface.clone()), control).check(listen),
             Ok(())
         );
 

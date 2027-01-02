@@ -7,7 +7,7 @@
 //!
 //! Both may be secret. Nothing here logs one or puts one into a refusal.
 //!
-//! The Linux agent serves this once it is on the bus. NATS brings a Mac's calls.
+//! The agent serves this once it is on the bus, before anything else of it goes there.
 
 use std::future::Future;
 use std::sync::Arc;
