@@ -17,7 +17,6 @@ Each fallback stays until its precondition is shown to hold on the live fleet. N
 | The diagram icon `gateway`, drawn as `hub` | `tools/sequence-diagram/src/icons.ts` (`FORMER_ICONS`) | `docs/flows/hub/hub-rename.mmd` is gone and no saved chart selects `icon=gateway`. |
 | Built-in targets a release pipelines file names as before | `crates/hub-core/src/release_pipelines.rs` (`parse_managed_file`) | No start of any Hub logs that its `ORBIT_RELEASE_PIPELINES_CONFIG` file names a built-in target by a former name. The API refuses those names already. |
 | The refusal of an `app-install.toml` or `apple-signing.toml` entry under a former built-in ID | `crates/agent/src/macos/policy_config.rs` (`refuse_former_id`) | No Mac's file has one. Until its operator renames the entry, that Mac installs or signs nothing: an ignored entry would lift the restrictions it sets. |
-| The former path of a Conn Server's environment document and the former name of its protocol header | `crates/agent/src/conn_guest.rs` (`FORMER_ENVIRONMENT_PATH`, `ORCHESTRATION_PROTOCOL`) | No Instance or host runs a Conn Server from before the rename, sleeping Instances included. Such a server answers only to these, so without them it never proves idle and never restarts onto the node's release. |
 
 Stays for good: the reserved DNS label `gateway`, the iPhone app's bundle ID `com.nckrtl.conn.ios` (a new one would install a second app and leave the first one's state behind), the notice in `conn/LICENSE` and the recorded sessions.
 

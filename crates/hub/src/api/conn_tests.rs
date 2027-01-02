@@ -1666,7 +1666,7 @@ async fn start_fake_host_conn(
     if let Some(prior) = prior_hub_id {
         initial
             .other_sessions
-            .push(HostSession::cli(prior, "Orbit Gateway"));
+            .push(HostSession::cli(prior, "Orbit Hub"));
     }
     let state = Arc::new(std::sync::Mutex::new(initial));
     hosts
@@ -1717,7 +1717,7 @@ async fn start_fake_host_conn(
                     let rows = guard
                         .admin_tokens
                         .iter()
-                        .map(|(t, id)| HostSession::cli(id, "Orbit Gateway").row(t == token))
+                        .map(|(t, id)| HostSession::cli(id, "Orbit Hub").row(t == token))
                         .chain(guard.other_sessions.iter().map(|other| other.row(false)))
                         .chain(guard.held_sessions.iter().map(|held| held.row(false)))
                         .collect();
@@ -2148,7 +2148,7 @@ async fn hold_on(s: &TestState, ip: IpAddr, environment: &str) -> String {
     body["data"]["access_token"].as_str().unwrap().to_owned()
 }
 
-/// Sets `ORBIT_HUB_LABEL` for this test process. The built-in labels count beside it, so no other test notices.
+/// Sets `ORBIT_HUB_LABEL` for this test process. The built-in label counts beside it, so no other test notices.
 fn ensure_custom_registration_label() -> &'static str {
     const LABEL: &str = "Fleet Hub";
     static INIT: std::sync::Once = std::sync::Once::new();
@@ -2177,12 +2177,13 @@ fn a_renewed_registration_revokes_the_superseded_admin_sessions_only() {
                 .insert("admin-2".to_owned(), "admin-renewed".to_owned());
             let paired = HostSession {
                 subject: "one-time-token".to_owned(),
-                ..HostSession::cli("paired", "Orbit Gateway")
+                ..HostSession::cli("paired", "Orbit Hub")
             };
             fake.other_sessions = vec![
                 HostSession::cli("prior-hub", "Orbit Hub"),
                 HostSession::cli("prior-custom", custom),
                 HostSession::cli("phone", "Phone"),
+                HostSession::cli("other", "Orbit Other"),
                 paired,
             ];
         }
@@ -2200,7 +2201,7 @@ fn a_renewed_registration_revokes_the_superseded_admin_sessions_only() {
             "only the renewed bearer still works"
         );
         let kept: Vec<_> = fake.other_sessions.iter().map(|other| &*other.id).collect();
-        assert_eq!(kept, ["phone", "paired"]);
+        assert_eq!(kept, ["phone", "other", "paired"]);
     });
 }
 

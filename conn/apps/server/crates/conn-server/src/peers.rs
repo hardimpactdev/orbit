@@ -2633,34 +2633,31 @@ mod tests {
                 .await
                 .is_some()
         );
-        for (name, label) in [
-            ("on-later", crate::auth::FORMER_HUB_REGISTRATION_LABEL),
-            ("on-hub", crate::auth::ORBIT_HUB_REGISTRATION_LABEL),
-        ] {
-            let later = links_with_orbit(
-                name,
-                Some(OrbitAccess {
-                    hub: Hub::new(unused()),
-                    configured: false,
-                }),
-            );
-            let issue = |label: &str| {
-                later
-                    .environment
-                    .auth
-                    .issue_session(crate::auth::SessionRequest {
-                        scopes: vec!["orchestration:read".into()],
-                        label: Some(label.into()),
-                        subject: None,
-                        ttl_ms: 60_000,
-                    })
-                    .unwrap()
-            };
-            issue("Phone");
-            assert!(later.orbit_hub().await.is_none());
+        let later = links_with_orbit(
+            "on-later",
+            Some(OrbitAccess {
+                hub: Hub::new(unused()),
+                configured: false,
+            }),
+        );
+        let issue = |label: &str| {
+            later
+                .environment
+                .auth
+                .issue_session(crate::auth::SessionRequest {
+                    scopes: vec!["orchestration:read".into()],
+                    label: Some(label.into()),
+                    subject: None,
+                    ttl_ms: 60_000,
+                })
+                .unwrap()
+        };
+        for label in ["Phone", "Orbit Other"] {
             issue(label);
-            assert!(later.orbit_hub().await.is_some(), "{label}");
+            assert!(later.orbit_hub().await.is_none(), "{label}");
         }
+        issue(crate::auth::ORBIT_HUB_REGISTRATION_LABEL);
+        assert!(later.orbit_hub().await.is_some());
     }
 
     /// A transport that answers each path with `answer(path, n)`, `n` counting the reads of

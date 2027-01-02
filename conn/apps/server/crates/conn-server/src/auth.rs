@@ -91,26 +91,16 @@ pub const TICKET_TTL_MS: u64 = 5 * MINUTE_MS;
 /// The longest life a session or pairing link can get: ten years.
 pub const MAX_TTL_MS: u64 = 10 * 366 * 24 * 60 * MINUTE_MS;
 /// The label of the admin session Orbit's Orbit Agent issues for the Orbit Hub when it registers this server.
-pub const FORMER_HUB_REGISTRATION_LABEL: &str = "Orbit Gateway";
-/// The label a newer Orbit Agent gives that session instead.
 pub const ORBIT_HUB_REGISTRATION_LABEL: &str = "Orbit Hub";
-/// The settings that name a deployment's own registration label. The first one set wins.
-pub const REGISTRATION_LABEL_VARS: [&str; 2] = [
-    "ORBIT_HUB_REGISTRATION_LABEL",
-    "ORBIT_GATEWAY_REGISTRATION_LABEL",
-];
+/// The setting that names a deployment's own registration label.
+pub const REGISTRATION_LABEL_VAR: &str = "ORBIT_HUB_REGISTRATION_LABEL";
 
-/// The labels that mark Orbit's registration session: the configured one, then the built-in ones.
+/// The labels that mark Orbit's registration session: the configured one, then the built-in one.
 fn registration_labels(read: impl Fn(&str) -> Option<String>) -> Vec<String> {
-    REGISTRATION_LABEL_VARS
-        .iter()
-        .find_map(|name| read(name))
+    read(REGISTRATION_LABEL_VAR)
         .filter(|label| !label.is_empty())
         .into_iter()
-        .chain([
-            ORBIT_HUB_REGISTRATION_LABEL.to_owned(),
-            FORMER_HUB_REGISTRATION_LABEL.to_owned(),
-        ])
+        .chain([ORBIT_HUB_REGISTRATION_LABEL.to_owned()])
         .collect()
 }
 
@@ -1340,7 +1330,7 @@ impl AuthStore {
     }
 
     /// Whether Orbit has registered this server: a live session carries one of the registration
-    /// labels, the configured one ([`REGISTRATION_LABEL_VARS`]), "Orbit Hub" or "Orbit Hub".
+    /// labels, the configured one ([`REGISTRATION_LABEL_VAR`]) or "Orbit Hub".
     /// Fails closed with [`AuthError`] when the backing store cannot be refreshed.
     pub fn orbit_registered(&self) -> Result<bool, AuthError> {
         self.registered_as(&registration_labels(|name| std::env::var(name).ok()))
@@ -3161,9 +3151,9 @@ mod tests {
     }
 
     #[test]
-    fn a_configured_registration_label_counts_beside_the_built_in_ones() {
+    fn a_configured_registration_label_counts_beside_the_built_in_one() {
         const HUB: (&str, &str) = ("ORBIT_HUB_REGISTRATION_LABEL", "Fleet Hub");
-        const FORMER: (&str, &str) = ("ORBIT_GATEWAY_REGISTRATION_LABEL", "Fleet Gateway");
+        const OTHER: (&str, &str) = ("ORBIT_OTHER_REGISTRATION_LABEL", "Fleet Other");
         let labels = |set: &[(&str, &str)]| {
             registration_labels(|name| {
                 set.iter()
@@ -3174,9 +3164,9 @@ mod tests {
         let dir = temp_dir("auth-registration-label");
         for (index, (label, counts)) in [
             ("Phone", [false, false, false]),
-            ("Orbit Gateway", [true, true, true]),
+            ("Orbit Other", [false, false, false]),
             ("Orbit Hub", [true, true, true]),
-            ("Fleet Gateway", [false, true, false]),
+            ("Fleet Other", [false, false, false]),
             ("Fleet Hub", [false, false, true]),
         ]
         .into_iter()
@@ -3191,7 +3181,7 @@ mod tests {
                     ttl_ms: SESSION_TTL_MS,
                 })
                 .unwrap();
-            for (set, counts) in [&[][..], &[FORMER], &[FORMER, HUB]].into_iter().zip(counts) {
+            for (set, counts) in [&[][..], &[OTHER], &[OTHER, HUB]].into_iter().zip(counts) {
                 assert_eq!(
                     store.registered_as(&labels(set)).unwrap(),
                     counts,
@@ -3199,7 +3189,10 @@ mod tests {
                 );
             }
         }
-        assert_eq!(labels(&[("ORBIT_HUB_REGISTRATION_LABEL", "")]).len(), 2);
+        assert_eq!(
+            labels(&[("ORBIT_HUB_REGISTRATION_LABEL", "")]),
+            ["Orbit Hub"]
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3214,7 +3207,7 @@ mod tests {
         let issued = cli
             .issue_session(SessionRequest {
                 scopes: vec!["access:read".into(), "access:write".into()],
-                label: Some("Orbit Gateway".into()),
+                label: Some("Orbit Hub".into()),
                 subject: None,
                 ttl_ms: SESSION_TTL_MS,
             })
@@ -3226,7 +3219,7 @@ mod tests {
             AccessChange::ClientUpserted(principal.session_id.clone())
         );
         let listed = server.client_session(&principal.session_id, None).unwrap();
-        assert_eq!(listed.client.label.as_deref(), Some("Orbit Gateway"));
+        assert_eq!(listed.client.label.as_deref(), Some("Orbit Hub"));
         // The server's own write keeps the CLI's session.
         server
             .issue_pairing_code(None, PAIRING_CODE_TTL_MS)

@@ -8,9 +8,8 @@
 //!
 //! Hub names the caller from its WireGuard peer, so the request leaves from the Node's WireGuard address and trusts
 //! the Fleet Root CA. Only a definitive refusal (4xx) revokes the new session again: after a timeout or a 5xx Hub may
-//! already hold it, and a revoked session there would cut the Node off. Hub revokes its earlier sessions,
-//! also those under its former label, on every successful registration, so a kept one does not outlive the next
-//! success.
+//! already hold it, and a revoked session there would cut the Node off. Hub revokes its earlier sessions on every
+//! successful registration, so a kept one does not outlive the next success.
 //!
 //! Only host service descriptors are read, so an Instance's Conn Server is never registered here. Hub keeps the
 //! primary-agent choice as it stands, because the request never names it. A small state file records the last
