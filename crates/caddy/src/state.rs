@@ -214,7 +214,16 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+    use crate::{Base, Caddy};
+
+    /// The saved state of one private site behind `authorization`.
+    fn protected(authorization: serde_json::Value) -> serde_json::Value {
+        json!({"sites": {"3": {"id": 3, "domain": "grafana.orbit", "publication": "private",
+            "upstream": "http://127.0.0.1:3000", "authorization": authorization}}})
+    }
 
     #[test]
     fn the_state_round_trips_through_its_root_only_file() {
@@ -234,13 +243,10 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
-        // A site stored before the rename loads, and is written back under the current name.
-        let site = |member: &str| {
-            serde_json::json!({"sites": {"3": {"id": 3, "domain": "grafana.orbit", "publication": "private",
-                "upstream": "http://127.0.0.1:3000",
-                "authorization": {member: "10.44.0.7:8080", "path": "/api/v1/example/authorize"}}}})
-        };
-        std::fs::write(&path, site("gateway").to_string()).unwrap();
+        // A protected site is written back with the same Hub.
+        let saved =
+            protected(json!({"hub": "10.44.0.7:8080", "path": "/api/v1/example/authorize"}));
+        std::fs::write(&path, saved.to_string()).unwrap();
         let loaded = State::read(&path).unwrap();
         assert_eq!(
             loaded.sites[&3].authorization.as_ref().unwrap().hub,
@@ -249,10 +255,7 @@ mod tests {
         loaded.write(&path).unwrap();
         let written: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(
-            written["sites"]["3"]["authorization"],
-            site("hub")["sites"]["3"]["authorization"]
-        );
+        assert_eq!(written["sites"], saved["sites"]);
 
         std::fs::write(&path, b"{not json").unwrap();
         assert!(
@@ -260,5 +263,72 @@ mod tests {
                 .unwrap_err()
                 .starts_with("caddy.state_invalid")
         );
+    }
+
+    /// An agent that starts on a state it cannot read changes neither Caddy nor the file, whatever it is asked to do.
+    #[tokio::test]
+    async fn a_saved_site_without_a_valid_hub_is_refused_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, path) = (dir.path().join("admin.sock"), dir.path().join("caddy.json"));
+        let admin = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        admin.set_nonblocking(true).unwrap();
+        // A new agent: nothing of the state is in memory yet.
+        let start = || {
+            let base = Base {
+                admin_socket: socket.display().to_string(),
+                storage: dir.path().join("storage").display().to_string(),
+                http_port: 80,
+                https_port: 443,
+                varnish_port: orbit_proto::role_settings::DEFAULT_VARNISH_PORT,
+                varnish_origin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ORIGIN_PORT,
+                authority: None,
+                root_sha256: None,
+            };
+            Caddy::new(&socket, base, &path)
+        };
+        let authorize = "/api/v1/example/authorize";
+        for (authorization, reason) in [
+            (json!({"path": authorize}), "missing field `hub`"),
+            (json!({"hub": null, "path": authorize}), "invalid type"),
+            (json!({"hub": 8080, "path": authorize}), "invalid type"),
+            (
+                json!({"hub": "10.44.0.7", "path": authorize}),
+                "invalid socket address",
+            ),
+            (json!({"hub": "10.44.0.7:8080"}), "missing field `path`"),
+        ] {
+            let saved = protected(authorization).to_string();
+            std::fs::write(&path, &saved).unwrap();
+            let caddy = start();
+            for refused in [
+                caddy.bootstrap(false).await,
+                caddy.reconcile(Vec::new(), &[]).await,
+                caddy.change_sites(Vec::new(), &[3], None).await,
+                caddy.switch_proxy(3, "http://127.0.0.1:3001".into()).await,
+            ] {
+                let error = refused.unwrap_err();
+                assert!(error.starts_with("caddy.state_invalid"), "{error}");
+                assert!(error.contains(reason), "{error}");
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+            let request = admin.accept().unwrap_err();
+            assert_eq!(request.kind(), std::io::ErrorKind::WouldBlock);
+        }
+        let mut files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        files.sort();
+        assert_eq!(files, ["admin.sock", "caddy.json"]);
+
+        // The current format does reach Caddy on that socket after a restart.
+        let saved = protected(json!({"hub": "10.44.0.7:8080", "path": authorize}));
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let caddy = start();
+        let admin = tokio::net::UnixListener::from_std(admin).unwrap();
+        tokio::select! {
+            answer = caddy.bootstrap(false) => panic!("nothing answers the load: {answer:?}"),
+            request = admin.accept() => { request.unwrap(); }
+        }
     }
 }
