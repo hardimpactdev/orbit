@@ -37,6 +37,7 @@ sequenceDiagram
       G->>H: Look up both uploads for this SHA on builds-main
       %%> Requirements:
       %%> - the binary and its checksum share one name: `orbit-hub-<sha>-linux-x86_64.tar.gz`, else `orbit-hub-<sha>-linux-x86_64`
+      %%> - a pair missing from a listing of several pages counts as missing only when its full pages read the same again. Otherwise publication cannot be checked
       alt Binary or checksum missing
         %% outcome: not-ready | G | 409 | hub.release_not_ready | A published artifact is missing.
         G--xC: 409 hub.release_not_ready
@@ -155,8 +156,11 @@ sequenceDiagram
     %%> - a staged pair or a retained version is used as it is; anything else is downloaded. A finished release stays in the history whatever became of its files, also one from another folder
     %%> - a backup holds the database as `hub.db` under the names the Hub's records have now (`hub_*`, `task_*`, the kind `hub.release`). The live release history, automation settings and fleet rollout are copied into a restored one, and its event counters start another epoch at zero (`metrics/counters`)
     %%> - a release or a backup from before the last migration that renamed what the Hub reads is never used, with or without `restore_database`: a rollback answers `hub.release_not_prepared`. Preparation reads from the target's binary whether it knows that migration and from the backup whether it ran there, and fails before switching when either does not
-    %%> - one download attempt, from the token to the last byte, may take 10 minutes; each request is dropped after 30 s without data. After a connection error, a timeout, a rate limit, 408, 429 or 5xx it starts over after 2, 5 and 10 s
-    %%> - any other 4xx, a malformed answer or an invalid redirect fails preparation at once
+    %%> - one download attempt, from the token to the last byte, may take 10 minutes; each request is dropped after 30 s without data. After a connection error, a timeout, a rate limit, 408, 429 or 5xx it starts over after 2, 5 and 10 s. The file storage GitHub redirects to counts the same way, and its 403 with `Retry-After` or no requests left is a rate limit
+    %%> - `builds-main` changes while it is read, so each attempt reads every listing page fresh. A name that shows up on two pages, or a missing pair whose full pages differ when read again, starts the download over as well
+    %%> - a 401 or 403 that is no rate limit drops the installation token. When that token came from the cache, the attempt runs once more with a fresh one. A download does this at most once, and never for a token it minted itself
+    %%> - any other 4xx, a malformed answer, a listing past its page limit or an invalid redirect fails preparation at once
+    %%> - the Hub logs the stage that failed with its HTTP status or reason, never a token, a storage URL or a body
     %%> - a `.tar.gz` is verified against its checksum, then unpacked to the end of its gzip stream; it holds `orbit-hub` alone
     alt Download broken off four times
       %% outcome: download-unavailable | G | failed | hub.release_download_unavailable | GitHub or the network did not deliver the binary; nothing was switched.

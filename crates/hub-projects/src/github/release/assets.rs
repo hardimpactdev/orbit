@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::io::{Read as _, Write as _};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use orbit_github_api::{CachePolicy, GitHubApi, Priority, RequestSpec};
@@ -10,9 +12,9 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
 use zeroize::Zeroizing;
 
-use super::super::read_cache::{self, Permission};
+use super::super::read_cache::{self, Permission, TokenOrigin};
 use super::super::{PAGE_SIZE, PAGES, Repository, TokenError, transient_error, transient_status};
-use super::{BUILDS_TAG, GitHubError, Result, Settings, valid_sha};
+use super::{BUILDS_TAG, GitHubError, Result, Settings, token_rejected, valid_sha};
 
 const MAX_ASSET: u64 = 256 * 1024 * 1024;
 const MAX_CHECKSUM: u64 = 512;
@@ -37,6 +39,133 @@ const CHECKSUM_MISMATCH: GitHubError = GitHubError::Invalid("release asset check
 const INVALID_ARCHIVE: GitHubError = GitHubError::Invalid("release asset archive");
 /// The Hub's own disk failed. Another download would meet the same disk, so this is never retried.
 const STORAGE_FAILED: GitHubError = GitHubError::Invalid("release asset storage");
+
+/// The step of a download that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Token,
+    Release,
+    Listing,
+    Asset,
+    /// The file storage GitHub redirects to, which never sees the installation token.
+    Storage,
+}
+
+/// What a failed step got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    Status {
+        status: StatusCode,
+        rate_limited: bool,
+    },
+    /// No whole answer: a connection error, a timeout, or a request the shared client held back or cut off.
+    NoAnswer,
+    Malformed,
+    /// No token: GitHub turned the App down, or its answer was malformed.
+    Refused,
+    InvalidRedirect,
+    /// The listing changed while it was read.
+    Drift,
+    /// More assets than one page may hold, or than the pages the Hub reads.
+    TooManyAssets,
+}
+
+/// Why an attempt ended. Its text names the stage and the cause alone: no token, URL or body ever gets here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Failure {
+    error: GitHubError,
+    /// Nothing for an error that already says what was wrong, such as [`CHECKSUM_MISMATCH`].
+    step: Option<(Stage, Cause)>,
+}
+
+impl Failure {
+    fn new(error: GitHubError, stage: Stage, cause: Cause) -> Self {
+        Self {
+            error,
+            step: Some((stage, cause)),
+        }
+    }
+
+    fn unavailable(stage: Stage, cause: Cause) -> Self {
+        Self::new(GitHubError::Unavailable, stage, cause)
+    }
+
+    fn refused(stage: Stage, cause: Cause) -> Self {
+        Self::new(DOWNLOAD_REFUSED, stage, cause)
+    }
+
+    /// An answer without what was asked for.
+    fn status(stage: Stage, status: StatusCode, rate_limited: bool) -> Self {
+        let cause = Cause::Status {
+            status,
+            rate_limited,
+        };
+        Self::new(answer_error(status, rate_limited), stage, cause)
+    }
+
+    /// Whether GitHub turned the installation token down. The storage never gets it, so its 403 says nothing about it.
+    fn rejects_token(&self) -> bool {
+        matches!(
+            self.step,
+            Some((
+                Stage::Release | Stage::Listing | Stage::Asset,
+                Cause::Status { status, rate_limited },
+            )) if token_rejected(status, rate_limited)
+        )
+    }
+
+    /// Logs what failed and leaves the error that callers match on.
+    fn report(self) -> GitHubError {
+        tracing::warn!(failure = %self, "a release read failed");
+        self.error
+    }
+
+    /// [`Self::report`] for a lookup.
+    pub(super) fn lookup(self) -> GitHubError {
+        lookup_error(self.report())
+    }
+}
+
+impl From<GitHubError> for Failure {
+    fn from(error: GitHubError) -> Self {
+        Self { error, step: None }
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some((stage, cause)) = self.step else {
+            return self.error.fmt(f);
+        };
+        f.write_str(match stage {
+            Stage::Token => "installation token: ",
+            Stage::Release => "release lookup: ",
+            Stage::Listing => "asset listing: ",
+            Stage::Asset => "asset download: ",
+            Stage::Storage => "asset storage: ",
+        })?;
+        match cause {
+            Cause::Status {
+                status,
+                rate_limited,
+            } => {
+                write!(f, "HTTP {}", status.as_u16())?;
+                if rate_limited {
+                    f.write_str(", rate limited")?;
+                }
+                Ok(())
+            }
+            Cause::NoAnswer => f.write_str("no complete answer"),
+            Cause::Malformed => f.write_str("malformed answer"),
+            Cause::Refused => f.write_str("refused"),
+            Cause::InvalidRedirect => f.write_str("invalid redirect"),
+            Cause::Drift => f.write_str("changed while it was read"),
+            Cause::TooManyAssets => f.write_str("too many assets"),
+        }
+    }
+}
+
+type Attempt<T> = std::result::Result<T, Failure>;
 
 pub use orbit_hub_core::release_assets::Platform;
 
@@ -97,10 +226,12 @@ pub(super) struct Builds {
     token: Zeroizing<String>,
     client: Client,
     assets: HashMap<String, Asset>,
+    /// The path and asset IDs of every page that another one followed.
+    full_pages: Vec<(String, Vec<u64>)>,
 }
 
 impl Builds {
-    pub(super) async fn open(settings: &Settings, api: &str, token: String) -> Result<Self> {
+    pub(super) async fn open(settings: &Settings, api: &str, token: String) -> Attempt<Self> {
         let mut builds = Self {
             api: api.trim_end_matches('/').into(),
             repository: settings.repository.clone(),
@@ -111,27 +242,45 @@ impl Builds {
                 .build()
                 .map_err(|_| GitHubError::Unavailable)?,
             assets: HashMap::new(),
+            full_pages: Vec::new(),
         };
         let response = builds
-            .get_json(&format!("/releases/tags/{BUILDS_TAG}"))
+            .get_json(
+                Stage::Release,
+                &format!("/releases/tags/{BUILDS_TAG}"),
+                CachePolicy::Conditional,
+            )
             .await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(builds);
         }
-        let release: Release = json(&response)?;
+        let release: Release = json(Stage::Release, &response)?;
         for page in 1..=PAGES {
             let path = format!(
                 "/releases/{}/assets?per_page={PAGE_SIZE}&page={page}",
                 release.id
             );
-            let assets: Vec<Asset> = json(&builds.get_json(&path).await?)?;
-            if assets.len() > PAGE_SIZE {
-                return Err(DOWNLOAD_REFUSED);
-            }
+            let assets = builds.page(&path).await?;
             let more = assets.len() == PAGE_SIZE;
-            for asset in assets.into_iter().filter(|asset| asset.state == "uploaded") {
+            if more {
+                let ids = assets.iter().map(|asset| asset.id).collect();
+                builds.full_pages.push((path, ids));
+            }
+            let uploaded: Vec<Asset> = assets
+                .into_iter()
+                .filter(|asset| asset.state == "uploaded")
+                .collect();
+            // An upload in between moved an asset on to this page, or replaced it.
+            if uploaded
+                .iter()
+                .any(|asset| builds.assets.contains_key(&asset.name))
+            {
+                return Err(Failure::unavailable(Stage::Listing, Cause::Drift));
+            }
+            for asset in uploaded {
+                // GitHub never has one name twice, so within one answer that is nonsense.
                 if builds.assets.insert(asset.name.clone(), asset).is_some() {
-                    return Err(DOWNLOAD_REFUSED);
+                    return Err(Failure::refused(Stage::Listing, Cause::Malformed));
                 }
             }
             if !more {
@@ -139,7 +288,31 @@ impl Builds {
             }
         }
         // A truncated listing cannot prove absence.
-        Err(DOWNLOAD_REFUSED)
+        Err(Failure::refused(Stage::Listing, Cause::TooManyAssets))
+    }
+
+    /// One page of the listing as it is now. Builds come and go between two pages, so none is ever taken from the cache.
+    async fn page(&self, path: &str) -> Attempt<Vec<Asset>> {
+        let response = self
+            .get_json(Stage::Listing, path, CachePolicy::Bypass)
+            .await?;
+        let assets: Vec<Asset> = json(Stage::Listing, &response)?;
+        if assets.len() > PAGE_SIZE {
+            return Err(Failure::refused(Stage::Listing, Cause::TooManyAssets));
+        }
+        Ok(assets)
+    }
+
+    /// Proves that what the listing lacks was not there. An asset deleted from a page already read moves every later one
+    /// forward, the first of the next page out of sight, and leaves that earlier page different. GitHub never gives an
+    /// ID again, so full pages that still hold the same ones show that nothing moved before the last page was read.
+    async fn confirm_absence(&self) -> Attempt<()> {
+        for (path, ids) in &self.full_pages {
+            if !self.page(path).await?.iter().map(|asset| &asset.id).eq(ids) {
+                return Err(Failure::unavailable(Stage::Listing, Cause::Drift));
+            }
+        }
+        Ok(())
     }
 
     fn url(&self, path: &str) -> String {
@@ -151,18 +324,23 @@ impl Builds {
         )
     }
 
-    async fn get_json(&self, path: &str) -> Result<orbit_github_api::Response> {
+    async fn get_json(
+        &self,
+        stage: Stage,
+        path: &str,
+        cache: CachePolicy,
+    ) -> Attempt<orbit_github_api::Response> {
         let api = GitHubApi::resolve_current().await;
         let response = api
             .send(
                 RequestSpec::new("release.assets", Method::GET, self.url(path))
                     .bearer_token(self.token.as_str())
                     .priority(Priority::Background)
-                    .cache(CachePolicy::Conditional)
+                    .cache(cache)
                     .body_limit(super::super::BODY_LIMIT),
             )
             .await
-            .map_err(|error| request_error(&error))?;
+            .map_err(|error| request_failure(stage, &error))?;
         super::evict_if_rejected(
             &self.repository,
             response.status(),
@@ -207,12 +385,12 @@ impl Builds {
         self.pair(binary, sha).is_some()
     }
 
-    async fn download_asset(&self, asset: &Asset, max_inline: usize) -> Result<AssetDownload> {
+    async fn download_asset(&self, asset: &Asset, max_inline: usize) -> Attempt<AssetDownload> {
         let api = GitHubApi::resolve_current().await;
         let response = api
             .send(self.asset_request(asset, max_inline))
             .await
-            .map_err(|error| request_error(&error))?;
+            .map_err(|error| request_failure(Stage::Asset, &error))?;
         super::evict_if_rejected(
             &self.repository,
             response.status(),
@@ -237,19 +415,21 @@ impl Builds {
         .idle_timeout(IDLE_TIMEOUT)
     }
 
-    async fn checksum(&self, asset: &Asset, checksum: &Asset) -> Result<String> {
+    async fn checksum(&self, asset: &Asset, checksum: &Asset) -> Attempt<String> {
         let bytes = match self.download_asset(checksum, MAX_CHECKSUM as usize).await? {
             AssetDownload::Inline(bytes) => bytes,
             AssetDownload::Stream(response) => {
                 orbit_http::read_bounded_bytes(response, MAX_CHECKSUM as usize)
                     .await
                     .map_err(|error| match error {
-                        orbit_http::BodyError::Transport(_) => GitHubError::Unavailable,
-                        _ => DOWNLOAD_REFUSED,
+                        orbit_http::BodyError::Transport(_) => {
+                            Failure::unavailable(Stage::Storage, Cause::NoAnswer)
+                        }
+                        _ => Failure::refused(Stage::Storage, Cause::Malformed),
                     })?
             }
         };
-        parse_checksum(&bytes, &asset.name)
+        Ok(parse_checksum(&bytes, &asset.name)?)
     }
 }
 
@@ -264,6 +444,14 @@ fn request_error(error: &orbit_github_api::ApiError) -> GitHubError {
     } else {
         DOWNLOAD_REFUSED
     }
+}
+
+fn request_failure(stage: Stage, error: &orbit_github_api::ApiError) -> Failure {
+    let cause = match error {
+        orbit_github_api::ApiError::BodyTooLarge { .. } => Cause::Malformed,
+        _ => Cause::NoAnswer,
+    };
+    Failure::new(request_error(error), stage, cause)
 }
 
 /// What an answer without the asset means for the next attempt.
@@ -285,53 +473,82 @@ pub(super) fn lookup_error(error: GitHubError) -> GitHubError {
 }
 
 /// A token that reads the release, telling a refusal from an outage.
-async fn download_token(settings: &Settings, api: &str) -> Result<String> {
+async fn download_token(settings: &Settings, api: &str) -> Attempt<(String, TokenOrigin)> {
     read_cache::resolve()
         .await?
-        .token_with_installation(api, &settings.repository, Permission::Contents)
+        .token_with_origin(api, &settings.repository, Permission::Contents)
         .await
-        .map(|(token, _)| token)
         .map_err(|error| match error {
-            TokenError::Refused => DOWNLOAD_REFUSED,
-            error => error.into(),
+            TokenError::Refused => Failure::refused(Stage::Token, Cause::Refused),
+            error => match error.into() {
+                GitHubError::Unavailable => Failure::unavailable(Stage::Token, Cause::NoAnswer),
+                error => error.into(),
+            },
         })
 }
 
-fn json<T: serde::de::DeserializeOwned>(response: &orbit_github_api::Response) -> Result<T> {
+fn json<T: serde::de::DeserializeOwned>(
+    stage: Stage,
+    response: &orbit_github_api::Response,
+) -> Attempt<T> {
     if response.status() != StatusCode::OK {
-        return Err(answer_error(
+        return Err(Failure::status(
+            stage,
             response.status(),
             response.rate_limit().is_some(),
         ));
     }
-    response.json().map_err(|_| DOWNLOAD_REFUSED)
+    response
+        .json()
+        .map_err(|_| Failure::refused(stage, Cause::Malformed))
 }
 
 async fn follow_download(
     client: &Client,
     response: orbit_github_api::Response,
-) -> Result<AssetDownload> {
+) -> Attempt<AssetDownload> {
     if matches!(
         response.status(),
         StatusCode::FOUND | StatusCode::TEMPORARY_REDIRECT
     ) {
+        // The request's own error would name the signed URL, so it goes no further.
         let storage = storage_request(client, response.headers())
-            .ok_or(DOWNLOAD_REFUSED)?
+            .ok_or(Failure::refused(Stage::Asset, Cause::InvalidRedirect))?
             .send()
             .await
-            .map_err(|_| GitHubError::Unavailable)?;
-        if storage.status() != StatusCode::OK {
-            return Err(answer_error(storage.status(), false));
-        }
-        return Ok(AssetDownload::Stream(storage));
+            .map_err(|_| Failure::unavailable(Stage::Storage, Cause::NoAnswer))?;
+        return storage_download(storage);
     }
     if response.status() != StatusCode::OK {
-        return Err(answer_error(
+        return Err(Failure::status(
+            Stage::Asset,
             response.status(),
             response.rate_limit().is_some(),
         ));
     }
     Ok(AssetDownload::Inline(response.into_body()))
+}
+
+fn storage_download(storage: Response) -> Attempt<AssetDownload> {
+    if storage.status() != StatusCode::OK {
+        return Err(Failure::status(
+            Stage::Storage,
+            storage.status(),
+            storage_rate_limited(storage.status(), storage.headers()),
+        ));
+    }
+    Ok(AssetDownload::Stream(storage))
+}
+
+/// The storage's answers pass by the shared GitHub client, which reads the same headers on GitHub's own.
+fn storage_rate_limited(status: StatusCode, headers: &header::HeaderMap) -> bool {
+    matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+    ) && (headers.contains_key(header::RETRY_AFTER)
+        || headers
+            .get("x-ratelimit-remaining")
+            .is_some_and(|remaining| remaining.as_bytes() == b"0"))
 }
 
 fn storage_request(
@@ -373,36 +590,43 @@ pub struct Download {
 }
 
 impl Settings {
-    async fn builds(&self, api: &str) -> Result<Builds> {
-        Builds::open(self, api, download_token(self, api).await?).await
+    async fn builds(&self, api: &str) -> Attempt<Builds> {
+        let (token, _) = download_token(self, api).await?;
+        Builds::open(self, api, token).await
     }
 
     /// Only publication is a precondition. Size, digest and contents are checked by the release job.
     pub async fn hub_published(&self, api: &str, sha: &str) -> Result<bool> {
-        Ok(self
-            .builds(api)
-            .await
-            .map_err(lookup_error)?
-            .uploaded_pair(Binary::Hub, sha)
-            .is_some())
+        let published = async {
+            let builds = self.builds(api).await?;
+            let published = builds.uploaded_pair(Binary::Hub, sha).is_some();
+            if !published {
+                builds.confirm_absence().await?;
+            }
+            Ok(published)
+        };
+        published.await.map_err(Failure::lookup)
     }
 
     pub async fn checksum(&self, api: &str, binary: Binary, sha: &str) -> Result<Option<String>> {
-        let builds = self.builds(api).await.map_err(lookup_error)?;
-        let Some((asset, checksum)) = builds.pair(binary, sha) else {
-            return Ok(None);
+        let checksum = async {
+            let builds = self.builds(api).await?;
+            let Some((asset, checksum)) = builds.pair(binary, sha) else {
+                builds.confirm_absence().await?;
+                return Ok(None);
+            };
+            builds.checksum(asset, checksum).await.map(Some)
         };
-        builds
-            .checksum(asset, checksum)
-            .await
-            .map(Some)
-            .map_err(lookup_error)
+        checksum.await.map_err(Failure::lookup)
     }
 
     /// Download into a private temporary file and verify before making the file available. A download that GitHub or
-    /// the network broke off, or that takes longer than [`DOWNLOAD_TIMEOUT`], starts over up to three times and ends as
-    /// [`GitHubError::Unavailable`]. Anything else, such as a refusal ([`DOWNLOAD_REFUSED`]) or a wrong checksum, fails
-    /// at once.
+    /// the network broke off, whose listing changed while it was read, or that takes longer than [`DOWNLOAD_TIMEOUT`],
+    /// starts over up to three times and ends as [`GitHubError::Unavailable`]. Anything else, such as a refusal
+    /// ([`DOWNLOAD_REFUSED`]) or a wrong checksum, fails at once.
+    ///
+    /// GitHub may have revoked a cached token. When it rejects one, the attempt runs again with another, at most once in
+    /// the whole download and never once the download minted a token itself.
     ///
     /// The Hub's compressed archive is verified against its published checksum, then unpacked: the file and the digest
     /// returned are always those of the bare Hub binary.
@@ -413,18 +637,38 @@ impl Settings {
         sha: &str,
         directory: &Path,
     ) -> Result<Option<Download>> {
-        retry_unavailable(|| within_deadline(self.download_once(api, binary, sha, directory))).await
+        let replaceable = AtomicBool::new(true);
+        let attempt = async || {
+            let (token, origin) = download_token(self, api).await?;
+            if origin == TokenOrigin::Minted {
+                replaceable.store(false, Ordering::Relaxed);
+            }
+            match self.download_with(api, token, binary, sha, directory).await {
+                Err(failure)
+                    if failure.rejects_token() && replaceable.swap(false, Ordering::Relaxed) =>
+                {
+                    tracing::warn!(%failure, "GitHub rejected a cached token; trying a fresh one");
+                    let (token, _) = download_token(self, api).await?;
+                    self.download_with(api, token, binary, sha, directory).await
+                }
+                result => result,
+            }
+        };
+        retry_unavailable(|| within_deadline(async { attempt().await.map_err(Failure::report) }))
+            .await
     }
 
-    async fn download_once(
+    async fn download_with(
         &self,
         api: &str,
+        token: String,
         binary: Binary,
         sha: &str,
         directory: &Path,
-    ) -> Result<Option<Download>> {
-        let builds = self.builds(api).await?;
+    ) -> Attempt<Option<Download>> {
+        let builds = Builds::open(self, api, token).await?;
         let Some((asset, checksum)) = builds.pair(binary, sha) else {
+            builds.confirm_absence().await?;
             return Ok(None);
         };
         let sha256 = builds.checksum(asset, checksum).await?;
@@ -443,11 +687,11 @@ impl Settings {
                 while let Some(chunk) = response
                     .chunk()
                     .await
-                    .map_err(|_| GitHubError::Unavailable)?
+                    .map_err(|_| Failure::unavailable(Stage::Storage, Cause::NoAnswer))?
                 {
                     size += chunk.len() as u64;
                     if size > asset.size {
-                        return Err(CHECKSUM_MISMATCH);
+                        return Err(CHECKSUM_MISMATCH.into());
                     }
                     digest.update(&chunk);
                     out.write_all(&chunk).await.map_err(|_| STORAGE_FAILED)?;
@@ -456,7 +700,7 @@ impl Settings {
         }
         out.flush().await.map_err(|_| STORAGE_FAILED)?;
         if size != asset.size || format!("{:x}", digest.finalize()) != sha256 {
-            return Err(CHECKSUM_MISMATCH);
+            return Err(CHECKSUM_MISMATCH.into());
         }
         let download = Download { file, sha256 };
         if binary != Binary::Hub || !asset.name.ends_with(".tar.gz") {
@@ -467,6 +711,7 @@ impl Settings {
             .await
             .map_err(|_| STORAGE_FAILED)?
             .map(Some)
+            .map_err(Failure::from)
     }
 }
 
@@ -672,6 +917,24 @@ mod tests {
                 .build()
                 .unwrap(),
             assets: HashMap::new(),
+            full_pages: Vec::new(),
+        }
+    }
+
+    impl Settings {
+        /// One attempt with the token at hand, which never replaces it.
+        async fn download_once(
+            &self,
+            api: &str,
+            binary: Binary,
+            sha: &str,
+            directory: &Path,
+        ) -> Result<Option<Download>> {
+            let attempt = async {
+                let (token, _) = download_token(self, api).await?;
+                self.download_with(api, token, binary, sha, directory).await
+            };
+            attempt.await.map_err(Failure::report)
         }
     }
 
@@ -859,10 +1122,25 @@ mod tests {
                 .prevent_stray_requests();
             let builds = unopened("https://api.github.com");
             let download = builds.download_asset(&uploaded(1, "orbit-hub"), 9).await;
-            assert_eq!(download.err(), Some(error), "asset {status}");
+            let failure = download.err().unwrap();
+            assert_eq!(failure.error, error, "asset {status}");
+            // A cached token is replaced for these two alone.
+            assert_eq!(failure.rejects_token(), matches!(status, 401 | 403));
             if status != 302 {
-                let listing = builds.get_json("/releases/tags/builds-main").await.unwrap();
-                assert_eq!(json::<Release>(&listing).err(), Some(error), "{status}");
+                let listing = builds
+                    .get_json(
+                        Stage::Release,
+                        "/releases/tags/builds-main",
+                        CachePolicy::Conditional,
+                    )
+                    .await
+                    .unwrap();
+                let failure = json::<Release>(Stage::Release, &listing).err().unwrap();
+                assert_eq!(failure.error, error, "{status}");
+                assert_eq!(
+                    failure.to_string(),
+                    format!("release lookup: HTTP {status}")
+                );
             }
         }
         // An answer that is no JSON, and one that is not GitHub's.
@@ -871,10 +1149,17 @@ mod tests {
                 .with("*/releases/*", client::response().body(body))
                 .prevent_stray_requests();
             let listing = unopened("https://api.github.com")
-                .get_json("/releases/tags/builds-main")
+                .get_json(
+                    Stage::Release,
+                    "/releases/tags/builds-main",
+                    CachePolicy::Conditional,
+                )
                 .await
                 .unwrap();
-            assert_eq!(json::<Release>(&listing).err(), Some(DOWNLOAD_REFUSED));
+            assert_eq!(
+                json::<Release>(Stage::Release, &listing).err(),
+                Some(Failure::refused(Stage::Release, Cause::Malformed))
+            );
         }
         // GitHub also says "too many requests" with 403.
         assert!(transient_status(StatusCode::FORBIDDEN, true));
@@ -1263,5 +1548,428 @@ mod tests {
         );
         // 4 calls in failed attempt + 1 installation + 1 fresh mint + 4 calls in recovered attempt.
         http.assert_sent_count(10);
+    }
+
+    use laravel::http::client;
+    use serde_json::{Value, json};
+
+    const API: &str = "https://api.github.com";
+    const DNS: Binary = Binary::Server(Server::Dns);
+
+    fn sha() -> String {
+        "a".repeat(40)
+    }
+
+    async fn shop() -> Settings {
+        use orbit_hub_test_support::github::{TEST_KEY, store_app};
+        store_app(TEST_KEY).await;
+        Settings::new("a/shop", "Required checks".into()).unwrap()
+    }
+
+    fn row(id: u64, name: &str) -> Value {
+        json!({"id": id, "name": name, "size": 3, "state": "uploaded"})
+    }
+
+    /// Other builds' assets with these IDs.
+    fn others(ids: std::ops::RangeInclusive<u64>) -> Vec<Value> {
+        ids.map(|id| row(id, &format!("other-{id}"))).collect()
+    }
+
+    /// The binary and its checksum as the assets 901 and 902, which [`github`] serves.
+    fn wanted() -> [Value; 2] {
+        let name = DNS.asset(&sha());
+        [row(901, &name), row(902, &format!("{name}.sha256"))]
+    }
+
+    fn minted(token: &str) -> Value {
+        json!({
+            "token": token, "permissions": {"contents": "read"},
+            "expires_at": (chrono::Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339(),
+        })
+    }
+
+    /// GitHub with a listing that answers page N with the Nth entry, one answer after the other. Every page has an
+    /// `ETag`, so a conditional read would show.
+    fn github(pages: Vec<Vec<Vec<Value>>>) -> client::HttpFake {
+        let name = DNS.asset(&sha());
+        let tagged = |body: Value| client::response().header("etag", "\"v1\"").json(body);
+        let mut http = client::fake()
+            .with("*/installation", json!({"id": 5}))
+            .with("*/access_tokens", minted("fixture"))
+            .with("*/releases/tags/*", tagged(json!({"id": 1})))
+            .with("*/releases/assets/901", "abc")
+            .with(
+                "*/releases/assets/902",
+                format!("{:x}  {name}\n", Sha256::digest(b"abc")),
+            );
+        for (index, answers) in pages.into_iter().enumerate() {
+            let mut page = client::sequence();
+            for answer in answers {
+                page = page.push(tagged(json!(answer)));
+            }
+            http = http.with(&format!("*/releases/1/assets?*&page={}", index + 1), page);
+        }
+        http.prevent_stray_requests()
+    }
+
+    fn page_reads(http: &client::HttpFake) -> Vec<String> {
+        http.recorded()
+            .iter()
+            .filter_map(|(request, _)| Some(request.url().split_once("&page=")?.1.to_owned()))
+            .collect()
+    }
+
+    /// One attempt: whether it found the binary.
+    async fn attempt(settings: &Settings) -> Result<bool> {
+        let directory = tempfile::tempdir().unwrap();
+        settings
+            .download_once(API, DNS, &sha(), directory.path())
+            .await
+            .map(|found| found.is_some())
+    }
+
+    /// The whole download, with its retries and its replaced token.
+    async fn whole(settings: &Settings) -> Result<bool> {
+        let directory = tempfile::tempdir().unwrap();
+        settings
+            .download(API, DNS, &sha(), directory.path())
+            .await
+            .map(|found| found.is_some())
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_name_on_two_listing_pages_is_read_again_and_never_from_the_cache(
+        _app: laravel::Application,
+    ) {
+        let settings = shop().await;
+        // The same asset moved on by an upload, and one that was replaced between the pages.
+        for repeated in [row(100, "other-100"), row(700, "other-100")] {
+            read_cache::resolve().await.unwrap().clear();
+            let http = github(vec![
+                vec![others(1..=100), others(1..=100)],
+                vec![[vec![repeated], wanted().into()].concat(), wanted().into()],
+            ]);
+            assert_eq!(attempt(&settings).await, Err(GitHubError::Unavailable));
+            assert_eq!(attempt(&settings).await, Ok(true));
+            // A build that is found costs no further listing request.
+            assert_eq!(page_reads(&http), ["1", "2", "1", "2"]);
+            http.assert_not_sent(|request| {
+                request.url().contains("/assets?") && request.header("if-none-match").is_some()
+            });
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_build_that_slipped_past_a_page_boundary_is_not_taken_for_absent(
+        _app: laravel::Application,
+    ) {
+        let settings = shop().await;
+        let [binary, checksum] = wanted();
+        // Either of the two is the first of page two until `other-1` goes, and then the last of page one.
+        for (skipped, left) in [(binary.clone(), checksum.clone()), (checksum, binary)] {
+            read_cache::resolve().await.unwrap().clear();
+            let after = [others(2..=100), vec![skipped]].concat();
+            let pages = || {
+                vec![
+                    vec![others(1..=100), after.clone(), after.clone()],
+                    vec![vec![left.clone()], vec![left.clone()]],
+                ]
+            };
+            let http = github(pages());
+            assert_eq!(attempt(&settings).await, Err(GitHubError::Unavailable));
+            assert_eq!(attempt(&settings).await, Ok(true));
+            assert_eq!(page_reads(&http), ["1", "2", "1", "1", "2"]);
+            drop(http);
+
+            // The lookups tell it from absence as well.
+            let _http = github(pages());
+            assert_eq!(
+                settings.checksum(API, DNS, &sha()).await,
+                Err(GitHubError::Unavailable)
+            );
+            assert!(settings.checksum(API, DNS, &sha()).await.unwrap().is_some());
+        }
+        // Between the first two of three pages, where the second one reads the same twice.
+        let second = || others(102..=201);
+        let http = github(vec![
+            vec![
+                others(1..=100),
+                [others(2..=100), vec![row(101, "x")]].concat(),
+            ],
+            vec![second(), second()],
+            vec![others(202..=203)],
+        ]);
+        assert_eq!(attempt(&settings).await, Err(GitHubError::Unavailable));
+        assert_eq!(page_reads(&http), ["1", "2", "3", "1"]);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_build_missing_from_a_steady_listing_is_absent(_app: laravel::Application) {
+        let settings = shop().await;
+        let twice = |page: Vec<Value>| vec![page.clone(), page];
+        for (pages, reads) in [
+            // One page is one answer: there is nothing to compare.
+            (vec![vec![others(1..=3)]], &["1"][..]),
+            (vec![twice(others(1..=100)), vec![vec![]]], &["1", "2", "1"]),
+            (
+                vec![
+                    twice(others(1..=100)),
+                    twice(others(101..=200)),
+                    vec![others(201..=221)],
+                ],
+                &["1", "2", "3", "1", "2"],
+            ),
+        ] {
+            let http = github(pages.clone());
+            assert_eq!(attempt(&settings).await, Ok(false));
+            assert_eq!(page_reads(&http), reads);
+            drop(http);
+            let _http = github(pages);
+            assert_eq!(settings.hub_published(API, &sha()).await, Ok(false));
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_truncated_or_impossible_listing_is_refused_at_once(_app: laravel::Application) {
+        let settings = shop().await;
+        let ten_full = (0..10)
+            .map(|page| vec![others(page * 100 + 1..=page * 100 + 100)])
+            .collect();
+        for (pages, reads) in [
+            (ten_full, 10),
+            (vec![vec![others(1..=101)]], 1),
+            // One answer that names an asset twice is no shift between two.
+            (vec![vec![[others(1..=2), others(2..=2)].concat()]], 1),
+        ] {
+            let http = github(pages);
+            assert_eq!(whole(&settings).await, Err(DOWNLOAD_REFUSED));
+            assert_eq!(page_reads(&http).len(), reads);
+        }
+    }
+
+    /// The bearer tokens sent to the release's routes, without repeats in a row.
+    fn tokens_used(http: &client::HttpFake) -> Vec<String> {
+        let mut tokens: Vec<_> = http
+            .recorded()
+            .iter()
+            .filter(|(request, _)| request.url().contains("/releases/"))
+            .map(|(request, _)| request.header("authorization").unwrap().to_owned())
+            .collect();
+        tokens.dedup();
+        tokens
+    }
+
+    fn mints(http: &client::HttpFake) -> usize {
+        http.recorded()
+            .iter()
+            .filter(|(request, _)| request.url().ends_with("/access_tokens"))
+            .count()
+    }
+
+    /// Puts `cached` into the read cache, then answers with one page and, first of all, with `faults`.
+    async fn with_cached_token(
+        faults: Vec<(&str, client::Sequence)>,
+        mint: client::Sequence,
+    ) -> client::HttpFake {
+        let cache = read_cache::resolve().await.unwrap();
+        cache.clear();
+        {
+            let _http = client::fake()
+                .with("*/installation", json!({"id": 5}))
+                .with("*/access_tokens", minted("cached"))
+                .prevent_stray_requests();
+            let repository = Repository::parse("a/shop").unwrap();
+            cache
+                .token(API, &repository, Permission::Contents)
+                .await
+                .unwrap();
+        }
+        let name = DNS.asset(&sha());
+        let mut http = client::fake();
+        for (url, answers) in faults {
+            http = http.with(url, answers);
+        }
+        http.with("*/installation", json!({"id": 5}))
+            .with("*/access_tokens", mint)
+            .with("*/releases/tags/*", json!({"id": 1}))
+            .with("*/releases/1/assets?*", json!(wanted()))
+            .with("*/releases/assets/901", "abc")
+            .with(
+                "*/releases/assets/902",
+                format!("{:x}  {name}\n", Sha256::digest(b"abc")),
+            )
+            .prevent_stray_requests()
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_rejected_cached_token_is_replaced_once_and_a_fresh_one_never(
+        _app: laravel::Application,
+    ) {
+        let settings = shop().await;
+        let rejected = |status: u16| client::response().status(status).body("{}");
+        let fresh = || client::sequence().push(minted("fresh"));
+        for (url, answer) in [
+            ("*/releases/tags/*", json!({"id": 1}).to_string()),
+            ("*/releases/1/assets?*", json!(wanted()).to_string()),
+            (
+                "*/releases/assets/902",
+                format!("{:x}  {}\n", Sha256::digest(b"abc"), DNS.asset(&sha())),
+            ),
+            ("*/releases/assets/901", "abc".to_owned()),
+        ] {
+            for status in [401, 403] {
+                let once = client::sequence()
+                    .push(rejected(status))
+                    .push(client::response().body(answer.clone()));
+                let http = with_cached_token(vec![(url, once)], fresh()).await;
+                assert_eq!(whole(&settings).await, Ok(true), "{url} {status}");
+                assert_eq!(tokens_used(&http), ["Bearer cached", "Bearer fresh"]);
+                assert_eq!(mints(&http), 1);
+                drop(http);
+
+                // The fresh token is rejected as well, so it was not the token.
+                let twice = client::sequence()
+                    .push(rejected(status))
+                    .push(rejected(status));
+                let http = with_cached_token(vec![(url, twice)], fresh()).await;
+                assert_eq!(
+                    whole(&settings).await,
+                    Err(DOWNLOAD_REFUSED),
+                    "{url} {status}"
+                );
+                assert_eq!(tokens_used(&http), ["Bearer cached", "Bearer fresh"]);
+                assert_eq!(mints(&http), 1);
+            }
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn an_outage_while_a_cached_token_is_replaced_is_retried(_app: laravel::Application) {
+        let settings = shop().await;
+        let http = with_cached_token(
+            vec![(
+                "*/releases/tags/*",
+                client::sequence().push(401).push(json!({"id": 1})),
+            )],
+            client::sequence().push(503).push(minted("fresh")),
+        )
+        .await;
+        assert_eq!(whole(&settings).await, Ok(true));
+        assert_eq!(tokens_used(&http), ["Bearer cached", "Bearer fresh"]);
+        assert_eq!(mints(&http), 2);
+    }
+
+    /// The second attempt finds the token of the first in the cache. It is this download's own, so it is not replaced.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_download_never_replaces_the_token_it_minted(_app: laravel::Application) {
+        let settings = shop().await;
+        let http = client::fake()
+            .with("*/installation", json!({"id": 5}))
+            .with("*/access_tokens", minted("fresh"))
+            .with("*/releases/tags/*", client::sequence().push(503).push(401))
+            .prevent_stray_requests();
+        assert_eq!(whole(&settings).await, Err(DOWNLOAD_REFUSED));
+        assert_eq!(mints(&http), 1);
+    }
+
+    #[test]
+    fn a_busy_storage_is_an_outage_and_its_refusal_is_none() {
+        let answer = |status: u16, header: Option<(&str, &str)>| {
+            let mut answer = axum::http::Response::builder().status(status);
+            if let Some((name, value)) = header {
+                answer = answer.header(name, value);
+            }
+            let answer = answer.body("raw storage body").unwrap();
+            storage_download(Response::from(answer)).err()
+        };
+        let retry_after = Some(("retry-after", "30"));
+        let spent = Some(("x-ratelimit-remaining", "0"));
+        for (status, header, error, text) in [
+            (408, None, GitHubError::Unavailable, "HTTP 408"),
+            (429, None, GitHubError::Unavailable, "HTTP 429"),
+            (500, None, GitHubError::Unavailable, "HTTP 500"),
+            (503, retry_after, GitHubError::Unavailable, "HTTP 503"),
+            (
+                429,
+                retry_after,
+                GitHubError::Unavailable,
+                "HTTP 429, rate limited",
+            ),
+            (
+                403,
+                retry_after,
+                GitHubError::Unavailable,
+                "HTTP 403, rate limited",
+            ),
+            (
+                403,
+                spent,
+                GitHubError::Unavailable,
+                "HTTP 403, rate limited",
+            ),
+            (403, None, DOWNLOAD_REFUSED, "HTTP 403"),
+            (
+                403,
+                Some(("x-ratelimit-remaining", "10")),
+                DOWNLOAD_REFUSED,
+                "HTTP 403",
+            ),
+            (404, None, DOWNLOAD_REFUSED, "HTTP 404"),
+        ] {
+            let failure = answer(status, header).unwrap();
+            assert_eq!(failure.error, error, "{status} {header:?}");
+            assert_eq!(failure.to_string(), format!("asset storage: {text}"));
+            // The storage never saw the token, so its 403 says nothing about it.
+            assert!(!failure.rejects_token());
+        }
+        assert!(answer(200, None).is_none());
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_failure_names_its_stage_and_nothing_that_was_sent(_app: laravel::Application) {
+        let builds = unopened(API);
+        for (status, location, error, text) in [
+            (
+                302,
+                "https://127.0.0.1:1/asset?sig=synthetic-signature",
+                GitHubError::Unavailable,
+                "asset storage: no complete answer",
+            ),
+            (
+                302,
+                "http://127.0.0.1:1/asset?sig=synthetic-signature",
+                DOWNLOAD_REFUSED,
+                "asset download: invalid redirect",
+            ),
+            (404, "", DOWNLOAD_REFUSED, "asset download: HTTP 404"),
+        ] {
+            let _http = client::fake()
+                .with(
+                    "*/releases/assets/1",
+                    client::response()
+                        .status(status)
+                        .header("location", location)
+                        .body("raw github body"),
+                )
+                .prevent_stray_requests();
+            let failure = builds.download_asset(&uploaded(1, "orbit-hub"), 99).await;
+            let failure = failure.err().unwrap();
+            assert_eq!(failure.error, error);
+            assert_eq!(failure.to_string(), text);
+            for secret in ["synthetic-signature", "raw github body", "fixture"] {
+                assert!(!format!("{failure:?}").contains(secret));
+            }
+        }
+        // An error that already names its cause stays as it is.
+        assert_eq!(
+            Failure::from(CHECKSUM_MISMATCH).to_string(),
+            CHECKSUM_MISMATCH.to_string()
+        );
+        for (cause, text) in [
+            (Cause::Drift, "asset listing: changed while it was read"),
+            (Cause::TooManyAssets, "asset listing: too many assets"),
+        ] {
+            assert_eq!(Failure::refused(Stage::Listing, cause).to_string(), text);
+        }
     }
 }
