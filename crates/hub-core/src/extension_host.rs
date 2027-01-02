@@ -9,13 +9,13 @@ use laravel::{
 };
 use orbit_extension::task_insights::{Cursor, FactsCall, Unavailable};
 use orbit_extension::{
-    CaddyMetricsListener, CaddyMetricsTargets, ConnEnvironmentAccess, DatabaseConnection,
-    DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget, DockerProcess,
-    ExporterConverge, ExporterConverged, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner,
-    Host, HostLock, HostResult, InstanceFacts, LinuxTaskNode, NodeFacts, OperationFacts,
-    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal,
-    RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, TaskPageAsk, TaskPageFacts,
-    TaskSlots, TaskTurnStatus, Transactions,
+    BusMetrics, CaddyMetricsListener, CaddyMetricsTargets, ConnEnvironmentAccess,
+    DatabaseConnection, DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget,
+    DockerProcess, ExporterConverge, ExporterConverged, GitHubContentsAccess, GitHubQueueAccess,
+    GitHubRunner, Host, HostLock, HostResult, InstanceFacts, LinuxTaskNode, NodeFacts,
+    OperationFacts, OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts,
+    Refusal, RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, TaskPageAsk,
+    TaskPageFacts, TaskSlots, TaskTurnStatus, Transactions,
     counters::{EndedTask, EventCounters, ModelLabel, ReviewVerdict},
     live::PendingEvent,
     task_groups::TaskEnd,
@@ -2465,6 +2465,10 @@ impl<S: Resources> Host for HubHost<S> {
 
     fn event_counters(&self) -> BoxFuture<'_, HostResult<EventCounters>> {
         Box::pin(async move { db::counters::read().await.map_err(db_error) })
+    }
+
+    fn bus_metrics(&self, inspect_timeout: Duration) -> BoxFuture<'_, BusMetrics> {
+        Box::pin(self.state.bus_link.metrics(inspect_timeout))
     }
 }
 

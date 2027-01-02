@@ -2279,6 +2279,13 @@ impl Host for Fake {
     ) -> BoxFuture<'_, HostResult<orbit_extension::counters::EventCounters>> {
         unreachable!("event_counters")
     }
+
+    fn bus_metrics(
+        &self,
+        _inspect_timeout: Duration,
+    ) -> BoxFuture<'_, orbit_extension::BusMetrics> {
+        unreachable!("bus_metrics")
+    }
 }
 
 /// The merge queue as Tasks runs it for a published task.

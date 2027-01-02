@@ -31,7 +31,9 @@ use orbit_bus_client::link::{CONNECTION_WINDOW, Tuning};
 use orbit_bus_client::{Client, Config, Credentials, Error};
 use orbit_bus_proto::fleet;
 pub use orbit_bus_proto::fleet::Notice;
+use orbit_bus_proto::inspect::Report;
 use orbit_bus_proto::{Endpoint, Id, PORT, Principal, code, principal::generation_name};
+use orbit_extension::BusMetrics;
 use orbit_proto::node_key::{Certified, Certify};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -41,6 +43,8 @@ use crate::bus_access::SyncError;
 use crate::bus_orders::{self, Calls};
 use crate::node_id::NodeId;
 use crate::{AppState, bus_role, db, pki, presence};
+
+mod telemetry;
 
 /// How long the Hub's certificate lasts. Each client gets a new one, and makes way for the next after half of that.
 const HUB_CERTIFICATE: TimeDelta = TimeDelta::days(365);
@@ -148,6 +152,8 @@ pub struct Link {
     shut: tokio::sync::watch::Sender<u64>,
     /// How often the records got the receipt of an order.
     receipts: tokio::sync::watch::Sender<u64>,
+    /// What happened on this link since the Hub started.
+    telemetry: telemetry::Telemetry,
     /// Tests: how long one call for an order may stay open.
     #[cfg(any(test, feature = "test-fixtures"))]
     calls: std::sync::Mutex<Option<Calls>>,
@@ -249,8 +255,36 @@ impl Link {
         payload: Bytes,
         limit: Duration,
     ) -> Result<Bytes, Error> {
-        self.now(async |client| client.call(subject, payload, limit).await)
-            .await
+        let open = self.telemetry.call();
+        let result = self
+            .now(async |client| client.call(subject, payload, limit).await)
+            .await;
+        open.completed(&result);
+        result
+    }
+
+    /// What the bus says of itself now. None while the Hub is not on it, or when no answer comes within `limit`. It is no
+    /// [`Self::call`], so whoever watches the bus does not change what the Hub counts.
+    pub(crate) async fn inspect(&self, limit: Duration) -> Option<Report> {
+        let asked = self.now(async |client| client.inspect().await);
+        let why = match tokio::time::timeout(limit, asked).await {
+            Ok(Ok(report)) => return Some(report),
+            Ok(Err(error)) => bus_orders::reason(&error).to_owned(),
+            Err(_) => code::TIMEOUT.to_owned(),
+        };
+        tracing::debug!(%why, "the message bus does not tell its state");
+        None
+    }
+
+    /// What the Hub counted on this link, and what the bus says of itself within `inspect_timeout`.
+    pub(crate) async fn metrics(&self, inspect_timeout: Duration) -> BusMetrics {
+        let broker = self.inspect(inspect_timeout).await;
+        // Read only now: the link may have ended while the bus was asked.
+        let hub = self.telemetry.read(self.connected());
+        BusMetrics {
+            broker: broker.filter(|_| hub.connected),
+            hub,
+        }
     }
 
     /// Opens the live log `subject` over the connection there is now. The log ends with that connection.
@@ -600,6 +634,7 @@ async fn give_lists(state: &AppState, dialed: &Dialed) {
     let Dialed { client, at, .. } = dialed;
     let mut status = client.status();
     let mut given = None;
+    let mut counted = None;
     // When the bus gets the changes that the Hub heard of. Kept here, as whatever ends the wait below would lose it.
     let mut due = None;
     loop {
@@ -611,6 +646,10 @@ async fn give_lists(state: &AppState, dialed: &Dialed) {
             now.connected.as_ref().map(|c| c.connection_id)
         };
         if let Some(new) = connected.filter(|_| connected != given) {
+            // A list that the bus did not take is given again over the same connection.
+            if counted.replace(new) != Some(new) {
+                state.bus_link.telemetry.connected();
+            }
             unbar(state).await;
             let took =
                 tokio::time::timeout(CONFIRM, state.bus_access.connected(client, at, new)).await;
