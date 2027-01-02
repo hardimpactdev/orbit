@@ -1550,6 +1550,9 @@ async fn scan_and_manager_list_answer_what_the_agent_reports(app: Application) {
         shown["data"].as_object_mut().unwrap().remove("processes"),
         Some(json!([]))
     );
+    // No extension is part of this Hub, so nobody keeps findings. The Tool is shown all the same.
+    let findings = shown["data"].as_object_mut().unwrap();
+    assert_eq!(findings.remove("advisory_findings"), Some(Value::Null));
     assert_eq!(shown["data"], *jq);
 
     // Without `observed` only Tools are listed. The scan changed nothing of the pinned one but what was seen.
