@@ -186,7 +186,7 @@ pub(super) async fn pin(
     }
     let _lock = host.try_lock(SLUG, LOCK_KEY)?;
     let pin = Pin::parse(&body)?;
-    Ok(Json(collector.publisher(&*host)?.pin(&pin).await?.into()))
+    Ok(Json(collector.publisher().pin(&*host, &pin).await?.into()))
 }
 
 pub(super) async fn release(
@@ -199,8 +199,8 @@ pub(super) async fn release(
     }
     let _lock = host.try_lock(SLUG, LOCK_KEY)?;
     let release = Release::parse(&body)?;
-    let publisher = collector.publisher(&*host)?;
-    Ok(Json(publisher.release(&release).await?.into()))
+    let released = collector.publisher().release(&*host, &release).await?;
+    Ok(Json(released.into()))
 }
 
 /// The approved versions the families do not run yet ([`orbit_extension::Extension::unreleased_models`]). A provider the
@@ -255,7 +255,7 @@ pub(super) async fn release_approved(model: &ApprovedModel) -> HostResult<bool> 
         family: model.family.clone(),
         model: model.model.clone(),
     };
-    match collector.publisher(&*host)?.release(&release).await {
+    match collector.publisher().release(&*host, &release).await {
         Ok(_) => Ok(true),
         // The router stopped offering it since the caller looked.
         Err(refusal) if refusal.status == 422 => {
@@ -306,7 +306,7 @@ async fn switch_account(
         .map_err(upstream_error)?;
     collector.request_refresh();
 
-    // The response confirms the switch. Quota stays at the last collected values until KV updates.
+    // The response confirms the switch. Quota stays at the last collected values until the next collection.
     account.disabled = switch.disabled();
     account.status = switch.status();
     Ok(Data::json(account.into()))

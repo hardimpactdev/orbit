@@ -167,7 +167,6 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
     agent.flush().await.unwrap();
     let seal = orbit_proto::seal::SealKey::generate();
     let nats = server.hub.clone();
-    let js = async_nats::jetstream::new(nats.clone());
     let app = crate::app::testing_mcp_with(move |state| {
         state.nats = nats.clone();
         state.bus = Arc::new(crate::bus::Bus::new(nats.clone(), "alt"));
@@ -227,16 +226,11 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
         let patch = async |request: Value| call(&s, Method::PATCH, PATH, Some(request)).await;
         let release = async |request: Value| call(&s, Method::POST, RELEASE, Some(request)).await;
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
+        ai_router_taken_over().await;
         setup().await;
-        let bucket = js.get_key_value(AI_ROUTER_BUCKET).await.unwrap();
-        let mut events = bucket.watch_with_history("catalog").await.unwrap();
-        let mut next = async |revision: u64| {
-            let entry = timeout(LIMIT, events.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            let catalog: Value = serde_json::from_slice(&entry.value).unwrap();
+        let next = async |revision: u64| {
+            let newer = |_, held: &Value| held["catalog"]["revision"].as_u64() >= Some(revision);
+            let catalog = snapshot_when(newer).await.1["catalog"].clone();
             assert!(!catalog.to_string().contains("private"));
             assert_eq!(catalog["revision"], revision);
             let (status, body) = call(&s, Method::GET, PATH, None).await;
@@ -272,7 +266,7 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
             cases["release"]["answer"]["released"]
         );
         receipt(4).await;
-        // A repeat publishes nothing: the next event below is the pin's.
+        // A repeat publishes nothing: the next revision below is the pin's.
         assert_eq!(release(cases["release"]["request"].clone()).await, released);
         let pin = cases["pin"]["request"].clone();
         let pinned = patch(pin.clone()).await;
@@ -302,22 +296,14 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
             }
         }
         assert_eq!(call(&s, Method::GET, PATH, None).await, pinned);
-        // Change just the account label on restart. The next public event must
+        // Change just the account label on restart. The next public revision must
         // still be the missing member, with no intermediate refresh or repeat pin.
         assert_eq!(switch(&s, "ai-router", "disable").await.0, StatusCode::OK);
         phase.store(2, Ordering::SeqCst);
-        let snapshot_key = "snapshot";
-        let mut snapshots = bucket.watch(snapshot_key).await.unwrap();
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
-        // Starting the collector replays the pin even with no new public event.
+        // Starting the collector replays the pin even with no new revision.
         receipt(5).await;
-        let refreshed = timeout(LIMIT, snapshots.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let stored: Value = serde_json::from_slice(&refreshed.value).unwrap();
-        assert_eq!(stored["accounts"][0]["label"], "codex");
+        let (_, stored) = snapshot_when(|_, held| held["accounts"][0]["label"] == "codex").await;
         assert_eq!(stored["catalog"], pinned.1["catalog"]);
         assert_eq!(call(&s, Method::GET, PATH, None).await, pinned);
         phase.store(3, Ordering::SeqCst);
@@ -332,11 +318,8 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
         setup().await;
         timeout(LIMIT, failed.notified()).await.unwrap();
         assert_eq!(switch(&s, "ai-router", "disable").await.0, StatusCode::OK);
-        let retained = bucket.get("catalog").await.unwrap().unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&retained).unwrap(),
-            missing["catalog"]
-        );
+        let (_, _, retained) = stored_snapshot().await.unwrap();
+        assert_eq!(retained.unwrap()["catalog"], missing["catalog"]);
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
         assert_eq!(call(&s, Method::GET, PATH, None).await.1, missing);
         receipt(6).await;
@@ -348,16 +331,7 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
             cleared.1["catalog"]["families"],
             cases["clear"]["answer"]["catalog"]["families"]
         );
-        let mut replay = bucket.watch_with_history("catalog").await.unwrap();
-        let last = timeout(LIMIT, replay.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&last.value).unwrap(),
-            cleared.1["catalog"]
-        );
+        assert_eq!(stored_snapshot().await.unwrap().1, 7);
         // A pre-catalog snapshot must be safe to read and pin even while the
         // management endpoint is down and cannot refresh its unfiltered rows.
         let old = json!({
@@ -370,10 +344,7 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
             ],
             "offered":{"codex":["gpt-6.3-astra","gpt-6.10-astra","private@example.test"]}
         });
-        bucket
-            .put(snapshot_key, old.to_string().into())
-            .await
-            .unwrap();
+        replace_snapshot(&old).await;
         let (status, before) = call(&s, Method::GET, PATH, None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(!before.to_string().contains("private"));
@@ -384,16 +355,23 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
             upgraded["catalog"]["families"][0]["effective"],
             "gpt-6.3-astra"
         );
-        assert_eq!(next(1).await, upgraded);
-        let retained = bucket.get("catalog").await.unwrap().unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&retained).unwrap(),
-            upgraded["catalog"]
-        );
+        // Conn has revision 7, so the next catalog is above it although this snapshot had no revision.
+        assert_eq!(next(8).await, upgraded);
+        receipt(8).await;
         assert_eq!(
             call(&s, Method::DELETE, AI_ROUTER_PATH, None).await.0,
             StatusCode::OK
         );
+        let (_, floor, left) = stored_snapshot().await.unwrap();
+        assert_eq!((floor, left), (8, None));
+        // The same holds for the first catalog of the next setup, which has no pin and no released version.
+        phase.store(1, Ordering::SeqCst);
+        setup().await;
+        let fresh = next(9).await;
+        receipt(9).await;
+        let family = &fresh["catalog"]["families"][0];
+        assert!(family["pin"].is_null() && family["effective"].is_null());
+        assert_eq!(fresh["released"], json!({}));
     })
     .await;
     upstream.abort();

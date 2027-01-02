@@ -16,6 +16,10 @@ mod quota;
 mod router_keys;
 mod runtime;
 mod snapshot;
+#[cfg(test)]
+mod snapshot_tests;
+mod store;
+mod takeover;
 pub use catalog::{resolve_model_family, task_model_family};
 pub use credentials::InstanceCredentials;
 #[cfg(feature = "test-fixtures")]
@@ -210,6 +214,9 @@ impl Extension for AiRouter {
             let collector = laravel::resolve::<runtime::Collector>()
                 .await
                 .map_err(lifecycle::database_error)?;
+            if takeover::start(&host, &collector).await.is_err() {
+                tracing::warn!("the takeover of the AI Router snapshot could not start");
+            }
             let responder = laravel::resolve::<forwarding::ForwardingResponder>()
                 .await
                 .map_err(lifecycle::database_error)?;

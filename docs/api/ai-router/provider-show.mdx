@@ -5,7 +5,7 @@ openapi: "/openapi.json GET /api/v1/ai-router/providers/{provider}"
 description: "Show one AI Router provider pool, its accounts, and its quota state."
 ---
 
-Show one provider pool from the latest `orbit_ai_router_snapshot` entry.
+Show one provider pool from the latest snapshot.
 
 ```bash
 curl -s "$HUB/api/v1/ai-router/providers/openai"
@@ -15,7 +15,7 @@ curl -s "$HUB/api/v1/ai-router/providers/openai"
 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `ai-router` extension to be enabled (`409 extension.disabled` when off).
-- **Read-only**: Reads the typed snapshot from NATS KV without contacting CLIProxyAPI. Account tokens are never included.
+- **Read-only**: Reads the stored snapshot without contacting CLIProxyAPI. Account tokens are never included.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ai-router-provider-show` when `ai-router` is enabled.
 
 ## Error codes
@@ -25,4 +25,4 @@ curl -s "$HUB/api/v1/ai-router/providers/openai"
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `404` | `not_found` | No provider pool matches `{provider}`. |
 | `409` | `extension.disabled` | The `ai-router` extension switch is off. |
-| `503` | `service_unavailable` | NATS or the snapshot is unavailable. |
+| `503` | `ai_router.snapshot_unavailable` | The snapshot could not be read, or the Hub has not [taken it over from NATS](/concepts/ai-router#in-process-collector-and-stored-snapshot) yet. |

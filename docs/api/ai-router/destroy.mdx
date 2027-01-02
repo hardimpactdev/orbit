@@ -2,10 +2,10 @@
 title: "ai-router:destroy"
 sidebarTitle: "ai-router:destroy"
 openapi: "/openapi.json DELETE /api/v1/ai-router"
-description: "Remove the AI Router setup and its NATS KV snapshot bucket."
+description: "Remove the AI Router setup and its stored snapshot."
 ---
 
-Tear down AI Router by stopping the in-process collector, deleting the `ai_router_setups` record, and removing the `orbit_ai_router_snapshot` NATS KV bucket.
+Tear down AI Router by stopping the in-process collector, deleting the `ai_router_setups` record and the stored snapshot.
 
 ```bash
 curl -s -X DELETE "$HUB/api/v1/ai-router"
@@ -15,7 +15,7 @@ curl -s -X DELETE "$HUB/api/v1/ai-router"
 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `ai-router` extension to be enabled (`409 extension.disabled` when off).
-- **Teardown**: Unlike [`extension:disable`](/api/extension/disable) (which preserves stored setup and credentials), `ai-router:destroy` removes the setup record, deletes the nodes' client keys in CLIProxyAPI, and deletes the `orbit_ai_router_snapshot` bucket. If CLIProxyAPI does not answer, the teardown still succeeds and the Hub deletes the keys when it is back. If the Hub cannot decrypt the stored setup, remove its `orbit-node-` keys yourself.
+- **Teardown**: Unlike [`extension:disable`](/api/extension/disable) (which preserves stored setup and credentials), `ai-router:destroy` removes the setup record, deletes the nodes' client keys in CLIProxyAPI, and forgets the stored snapshot with its pins and released versions. The setup and the snapshot go together or not at all. The catalog revision goes on from where it was at the next setup. If CLIProxyAPI does not answer, the teardown still succeeds and the Hub deletes the keys when it is back. If the Hub cannot decrypt the stored setup, remove its `orbit-node-` keys yourself.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ai-router-destroy` when `ai-router` is enabled.
 
 ## Error codes
@@ -24,4 +24,4 @@ curl -s -X DELETE "$HUB/api/v1/ai-router"
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
 | `409` | `extension.disabled` | The `ai-router` extension switch is off. |
-| `503` | `service_unavailable` | NATS is unreachable. |
+| `503` | `ai_router.snapshot_unavailable` | The snapshot could not be read, or the Hub has not [taken it over from NATS](/concepts/ai-router#in-process-collector-and-stored-snapshot) yet. |

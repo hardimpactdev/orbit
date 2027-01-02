@@ -86,6 +86,65 @@ const AI_ROUTER_PATH: &str = "/api/v1/ai-router";
 const AI_ROUTER_BUCKET: &str = "orbit_ai_router_snapshot";
 const COLLECTOR_PATH: &str = "/api/v1/usage";
 
+/// The stored AI Router snapshot: its storage version, the highest catalog revision so far and the snapshot. None before
+/// the takeover from NATS has ended.
+async fn stored_snapshot() -> Option<(i64, i64, Option<Value>)> {
+    let row = crate::db::sql(
+        "SELECT version, last_catalog_revision, payload FROM ai_router_snapshots WHERE id = 1",
+    )
+    .unwrap()
+    .select_one()
+    .await
+    .unwrap()?;
+    let payload: Option<String> = row.try_get(2).unwrap();
+    Some((
+        row.try_get(0).unwrap(),
+        row.try_get(1).unwrap(),
+        payload.map(|raw| serde_json::from_str(&raw).unwrap()),
+    ))
+}
+
+/// The stored snapshot, once `found` holds for its storage version and its content.
+async fn snapshot_when(found: impl Fn(i64, &Value) -> bool) -> (i64, Value) {
+    let wait = async {
+        loop {
+            if let Some((version, _, Some(snapshot))) = stored_snapshot().await
+                && found(version, &snapshot)
+            {
+                return (version, snapshot);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), wait)
+        .await
+        .expect("the snapshot is stored")
+}
+
+/// Replaces the stored snapshot behind the Hub's back. The highest revision stays.
+async fn replace_snapshot(snapshot: &Value) {
+    let rows = crate::db::sql(
+        "UPDATE ai_router_snapshots SET payload = ?1, version = version + 1 WHERE id = 1",
+    )
+    .unwrap()
+    .bind(snapshot.to_string())
+    .update()
+    .await
+    .unwrap();
+    assert_eq!(rows, 1, "the takeover has ended");
+}
+
+async fn ai_router_taken_over() {
+    let wait = async {
+        while stored_snapshot().await.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), wait)
+        .await
+        .expect("the takeover from NATS ends");
+}
+
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn documents_storage_routes_and_tools_share_the_switch_and_redaction(app: Application) {
     const PATH: &str = "/api/v1/project-document-storage";
@@ -789,11 +848,8 @@ async fn ai_router_routes_and_tools_refuse_while_disabled(app: Application) {
 
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_ai_router_http_and_mcp_share_kv_and_refresh_after_account_switches() {
-    use std::{
-        sync::atomic::{AtomicBool, Ordering},
-        time::Duration,
-    };
+async fn live_nats_ai_router_http_and_mcp_share_the_snapshot_and_refresh_after_account_switches() {
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use axum::{
         Json, Router,
@@ -801,10 +857,6 @@ async fn live_nats_ai_router_http_and_mcp_share_kv_and_refresh_after_account_swi
         http::HeaderMap,
         routing::{get, patch, post},
     };
-    use futures::StreamExt as _;
-    use tokio::time::timeout;
-
-    const LIMIT: Duration = Duration::from_secs(5);
     const TOKEN: &str = "fixture-account-token";
     const KEY: &str = "fixture-management-key";
     const CLIENT: &str = "fixture-client-key";
@@ -873,10 +925,15 @@ async fn live_nats_ai_router_http_and_mcp_share_kv_and_refresh_after_account_swi
     let url = format!("http://{}", listener.local_addr().unwrap());
     let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let nats = server.hub.clone();
-    let js = async_nats::jetstream::new(nats.clone());
     let app = crate::app::testing_mcp_with(move |state| state.nats = nats.clone());
     app.scope(async || {
         let s = state(&app).await;
+        // Taken over already, so each collection below is one this test asked for.
+        crate::db::sql("INSERT INTO ai_router_snapshots (id, taken_over_at) VALUES (1, '')")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
         let (status, body) = call(
             &s,
@@ -888,24 +945,17 @@ async fn live_nats_ai_router_http_and_mcp_share_kv_and_refresh_after_account_swi
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let bucket = js.get_key_value(AI_ROUTER_BUCKET).await.unwrap();
-        let mut updates = bucket.watch_with_history("snapshot").await.unwrap();
+        let mut seen = 1;
         let mut next = async || {
-            let entry = timeout(LIMIT, updates.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            serde_json::from_slice::<Value>(&entry.value).unwrap()
+            let (version, snapshot) = snapshot_when(|version, _| version > seen).await;
+            seen = version;
+            snapshot
         };
         let mut seed = next().await;
         seed["models"][0]["id"] = json!("gpt-seeded");
         seed["accounts"][0]["access_token"] = json!(TOKEN);
         seed["providers"][0]["accounts"][0]["access_token"] = json!(TOKEN);
-        bucket
-            .put("snapshot", serde_json::to_vec(&seed).unwrap().into())
-            .await
-            .unwrap();
+        replace_snapshot(&seed).await;
         assert_eq!(next().await, seed);
 
         for (path, name, arguments, expected) in [
@@ -1043,16 +1093,32 @@ async fn live_nats_ai_router_http_and_mcp_share_kv_and_refresh_after_account_swi
 
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_ai_router_setup_and_destroy_manage_the_nats_kv_bucket() {
+async fn live_nats_ai_router_setup_and_destroy_keep_the_snapshot_in_sqlite_after_one_takeover() {
     use crate::db::{self, Encrypted};
 
     let server = crate::nats_auth::tests::Live::boot().await;
     let js = async_nats::jetstream::new(server.hub.clone());
     let nats = server.hub.clone();
     let app = crate::app::testing_mcp_with(move |state| state.nats = nats.clone());
+    let bucket = js
+        .create_key_value(async_nats::jetstream::kv::Config {
+            bucket: AI_ROUTER_BUCKET.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // What a Hub stored before its catalog had revisions.
+    let held = json!({
+        "collected_at":"2026-12-22T00:00:00Z", "accounts":[], "providers":[],
+        "models":[{"provider":"codex","id":"gpt-6.3-astra"}], "offered":{"codex":["gpt-6.3-astra"]}
+    })
+    .to_string();
+    bucket.put("snapshot", held.clone().into()).await.unwrap();
     app.scope(async || {
         let s = state(&app).await;
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
+        // Without a setup.
+        ai_router_taken_over().await;
         let (status, body) = call(
             &s,
             Method::POST,
@@ -1073,8 +1139,15 @@ async fn live_nats_ai_router_setup_and_destroy_manage_the_nats_kv_bucket() {
                 "collected_at": null
             })
         );
-        let bucket = js.get_key_value(AI_ROUTER_BUCKET).await.unwrap();
-        bucket.put("snapshot", "fixture".into()).await.unwrap();
+        let taken = stored_snapshot().await;
+        let (_, revision, snapshot) = taken.clone().unwrap();
+        assert_eq!(revision, 1);
+        let snapshot = snapshot.unwrap();
+        assert_eq!(snapshot["catalog"]["revision"], 1);
+        assert_eq!(
+            snapshot["released"],
+            json!({"codex": {"astra": "gpt-6.3-astra"}})
+        );
 
         let (repeated, is_error) = tool(
             &s,
@@ -1087,10 +1160,7 @@ async fn live_nats_ai_router_setup_and_destroy_manage_the_nats_kv_bucket() {
         .await;
         assert!(!is_error, "{repeated}");
         assert_eq!(repeated, body);
-        assert_eq!(
-            bucket.get("snapshot").await.unwrap().unwrap().as_ref(),
-            b"fixture"
-        );
+        assert_eq!(stored_snapshot().await, taken);
 
         let row = db::sql(
             "SELECT router_url, management_key, client_key FROM ai_router_setups WHERE id = 1",
@@ -1129,15 +1199,18 @@ async fn live_nats_ai_router_setup_and_destroy_manage_the_nats_kv_bucket() {
         assert!(attempts.iter().all(|row| row.properties["input"].is_null()));
 
         assert_eq!(switch(&s, "ai-router", "disable").await.0, StatusCode::OK);
-        assert_eq!(
-            bucket.get("snapshot").await.unwrap().unwrap().as_ref(),
-            b"fixture"
-        );
+        assert_eq!(stored_snapshot().await, taken);
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
         let (destroyed, is_error) = tool(&s, "ai-router-destroy", json!({})).await;
         assert!(!is_error, "{destroyed}");
         assert_eq!(destroyed["data"]["enabled"], false);
-        assert!(js.get_key_value(AI_ROUTER_BUCKET).await.is_err());
+        let (_, revision, snapshot) = stored_snapshot().await.expect("the marker stays");
+        assert_eq!((revision, snapshot), (1, None));
+        assert_eq!(
+            bucket.get("snapshot").await.unwrap().unwrap(),
+            held.as_bytes(),
+            "the bucket stays for an earlier release"
+        );
         let remaining: Option<i64> = db::sql("SELECT id FROM ai_router_setups")
             .unwrap()
             .scalar()
@@ -1148,6 +1221,24 @@ async fn live_nats_ai_router_setup_and_destroy_manage_the_nats_kv_bucket() {
         let (status, repeated) = call(&s, Method::DELETE, AI_ROUTER_PATH, None).await;
         assert_eq!(status, StatusCode::OK, "{repeated}");
         assert_eq!(repeated, destroyed);
+
+        // Another setup needs no bucket and does not bring back what NATS still holds.
+        js.delete_key_value(AI_ROUTER_BUCKET).await.unwrap();
+        let (status, again) = call(
+            &s,
+            Method::POST,
+            AI_ROUTER_PATH,
+            Some(json!({
+                "cliproxy_url": "https://cliproxy.example.test/",
+                "cliproxy_management_key": "initial-management-secret"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        let (status, models) = call(&s, Method::GET, "/api/v1/ai-router/models", None).await;
+        assert_eq!(status, StatusCode::OK, "{models}");
+        assert_eq!(models["released"], json!({}));
+        assert!(js.get_key_value(AI_ROUTER_BUCKET).await.is_err());
     })
     .await;
 }
@@ -1171,7 +1262,7 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
         response::{IntoResponse, Response},
         routing::{get, post},
     };
-    use futures::{StreamExt as _, stream};
+    use futures::stream;
     use tokio::{
         sync::{mpsc, oneshot},
         time::timeout,
@@ -1270,7 +1361,6 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
     });
     let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-    let js = async_nats::jetstream::new(server.hub.clone());
     let nats = server.hub.clone();
     let app = crate::app::testing_mcp_with(move |state| state.nats = nats.clone());
     app.scope(async || {
@@ -1280,22 +1370,20 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
             assert_eq!(status, StatusCode::OK, "{body}");
         };
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
+        ai_router_taken_over().await;
         setup().await;
-        let bucket = js.get_key_value(AI_ROUTER_BUCKET).await.unwrap();
-        let mut updates = bucket.watch_with_history("snapshot").await.unwrap();
-        let mut snapshot = async || {
-            let entry = timeout(LIMIT, updates.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            let raw = std::str::from_utf8(&entry.value).unwrap();
+        let snapshot = async |used: f64| {
+            let (_, stored) = snapshot_when(|_, snapshot| {
+                snapshot["accounts"][0]["windows"][0]["used_percent"] == used
+            })
+            .await;
+            let raw = stored.to_string();
             for secret in [KEY, CLIENT, TOKEN, "codex-upstream"] {
                 assert!(!raw.contains(secret));
             }
-            serde_json::from_slice::<Value>(&entry.value).unwrap()
+            stored
         };
-        let first = snapshot().await;
+        let first = snapshot(25.).await;
         assert_eq!(first["accounts"][0]["id"], "codex-1");
         assert_eq!(first["accounts"][0]["windows"][0]["used_percent"], 25.);
         assert_eq!(first["providers"][0]["provider"], "codex");
@@ -1308,7 +1396,7 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
 
         mock.used.store(60, Ordering::SeqCst);
         setup().await; // Same config, so this must wake the existing worker between ticks.
-        let second = snapshot().await;
+        let second = snapshot(60.).await;
         assert_eq!(second["accounts"][0]["windows"][0]["used_percent"], 60.);
 
         mock.block.store(true, Ordering::SeqCst);
@@ -1331,8 +1419,8 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
             timeout(LIMIT, disabled).await.unwrap().is_err(),
             "disable cancels the HTTP response"
         );
-        let retained = bucket.get("snapshot").await.unwrap().unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&retained).unwrap(), second);
+        let (_, revision, retained) = stored_snapshot().await.unwrap();
+        assert_eq!(retained.unwrap()["accounts"], second["accounts"]);
 
         // Enabling with persisted setup starts a fresh worker without another setup call.
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
@@ -1345,7 +1433,8 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
             timeout(LIMIT, destroyed).await.unwrap().is_err(),
             "destroy cancels the HTTP response"
         );
-        assert!(js.get_key_value(AI_ROUTER_BUCKET).await.is_err());
+        let (_, kept, left) = stored_snapshot().await.expect("the marker stays");
+        assert_eq!((kept, left), (revision, None));
     })
     .await;
     upstream.abort();

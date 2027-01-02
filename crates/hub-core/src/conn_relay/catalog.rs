@@ -1,16 +1,15 @@
-//! Replay the collector's public KV entry when a Conn Server becomes reachable.
+//! Replay the AI Router's public model catalog when a Conn Server becomes reachable.
 
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
 
-use async_nats::jetstream::{self, kv};
-use futures::{Stream, StreamExt as _};
+use futures::StreamExt as _;
 use orbit_proto::rpc::{ModelCatalog, ModelCatalogDeliver};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
-use crate::{AppState, bus::Callee, db, presence};
+use crate::{AppState, bus::Callee, db};
 
 #[derive(Clone)]
 enum Scope {
@@ -20,11 +19,11 @@ enum Scope {
     Instance(i64, Option<String>),
 }
 
-/// Readiness is an edge. With no collector, the next watch replays to everyone.
+/// Readiness is an edge. With no collector, the next one replays to everyone.
 #[derive(Clone)]
 pub struct Readiness {
     events: broadcast::Sender<Scope>,
-    // Retry an unacknowledged host delivery on its next healthy KV report.
+    // Retry an unacknowledged host delivery on its next healthy report.
     hosts: Arc<Mutex<HashMap<String, HostDelivery>>>,
 }
 
@@ -174,61 +173,46 @@ impl Readiness {
     }
 }
 
-/// Runs for the lifetime of the configured AI Router collector. Each new watch includes
-/// the retained value, so even a Hub disconnect during a change loses no revision.
-pub async fn follow(bucket: &str, key: &str) {
+/// Runs for the lifetime of the configured AI Router collector, which pushes each stored catalog into `catalogs`. It
+/// starts with the one that is there, and replays when the Hub is back at NATS, where deliveries of a change can have
+/// failed.
+pub async fn follow(catalogs: watch::Receiver<Option<ModelCatalog>>) {
     let Ok(state) = laravel::resolve::<AppState>().await else {
         tracing::warn!("model catalog relay has no Hub state");
         return;
     };
-    let js = jetstream::new(state.nats.clone());
-    let mut connection = state.nats_connection.subscribe();
-    let mut attempt = 0;
-    loop {
-        connection.borrow_and_update();
-        let watch = async {
-            let store = js.get_key_value(bucket).await.ok()?;
-            let entries = store.watch_with_history(key).await.ok()?;
-            attempt = 0;
-            serve(&state, entries).await;
-            Some(())
-        };
-        tokio::select! {
-            _ = watch => {
-                tracing::warn!("model catalog watch interrupted");
-                if !presence::wait_retry(presence::retry_delay(attempt), &mut connection).await {
-                    return;
-                }
-                attempt = attempt.saturating_add(1);
-            }
-            result = connection.changed() => {
-                if result.is_err() {
-                    return;
-                }
-            }
-        }
-    }
+    serve(&state, catalogs).await;
 }
 
-async fn serve<E>(state: &AppState, mut entries: impl Stream<Item = Result<kv::Entry, E>> + Unpin) {
+async fn serve(state: &AppState, mut catalogs: watch::Receiver<Option<ModelCatalog>>) {
     let mut ready = state.catalog_ready.events.subscribe();
+    let mut connection = state.nats_connection.subscribe();
     let mut current: Option<Arc<ModelCatalog>> = None;
+    catalogs.mark_changed();
     loop {
         let scope = tokio::select! {
-            entry = entries.next() => {
-                let Some(Ok(entry)) = entry else { return };
-                if entry.operation != kv::Operation::Put {
-                    current = None;
-                    continue;
+            changed = catalogs.changed() => {
+                if changed.is_err() {
+                    return;
                 }
-                let Ok(catalog) = serde_json::from_slice::<ModelCatalog>(&entry.value) else {
-                    tracing::warn!("invalid public model catalog");
+                let Some(catalog) = catalogs.borrow_and_update().clone() else {
+                    current = None;
                     continue;
                 };
                 if current.as_ref().is_some_and(|last| catalog.revision <= last.revision) {
                     continue;
                 }
                 current = Some(Arc::new(catalog));
+                Scope::All
+            }
+            changed = connection.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let (_, connected) = *connection.borrow_and_update();
+                if !connected {
+                    continue;
+                }
                 Scope::All
             }
             event = ready.recv() => match event {
@@ -357,7 +341,7 @@ mod tests {
     use super::*;
     use crate::{
         bus::{Bus, fake::Agent},
-        testing,
+        presence, testing,
     };
     use chrono::Utc;
     use orbit_proto::rpc::kind;
@@ -528,19 +512,6 @@ mod tests {
             presence::DISCONNECT_GRACE,
         )
         .await;
-    }
-
-    fn entry(value: &Value) -> kv::Entry {
-        kv::Entry {
-            bucket: "orbit_ai_router_snapshot".into(),
-            key: "catalog".into(),
-            value: serde_json::to_vec(value).unwrap().into(),
-            revision: 1,
-            delta: 0,
-            created: time::OffsetDateTime::UNIX_EPOCH,
-            operation: kv::Operation::Put,
-            seen_current: true,
-        }
     }
 
     #[test]
@@ -936,8 +907,9 @@ mod tests {
             node(&state, "n1", "192.0.2.1").await;
             host("n1", "first").await;
             advisory(&state, CONNECT_ADVISORY, 1).await;
-            let (feed, entries) = futures::channel::mpsc::unbounded();
-            let entries = entries.map(Ok::<_, ()>);
+            let catalog = |case: &str| serde_json::from_value::<ModelCatalog>(fixture(case));
+            // The catalog is there before anyone follows it.
+            let (feed, catalogs) = watch::channel(Some(catalog("list").unwrap()));
             let exercise = async {
                 let mut expect = async |env: &str, revision: u64| {
                     let got = tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
@@ -945,7 +917,6 @@ mod tests {
                         .unwrap();
                     assert_eq!(got, Some((json!(env), json!(revision))));
                 };
-                feed.unbounded_send(entry(&fixture("list"))).unwrap();
                 expect("first", 7).await;
                 advisory(&state, DISCONNECT_ADVISORY, 1).await;
                 advisory(&state, CONNECT_ADVISORY, 2).await;
@@ -963,13 +934,13 @@ mod tests {
                 db::instances::set_power(id, "asleep", Utc::now())
                     .await
                     .unwrap();
-                feed.unbounded_send(entry(&fixture("pin"))).unwrap();
+                feed.send(Some(catalog("pin").unwrap())).unwrap();
                 expect("replacement", 12).await;
-                feed.unbounded_send(entry(&fixture("pin"))).unwrap();
-                feed.unbounded_send(entry(&fixture("list"))).unwrap();
-                let mut private = fixture("unavailable");
-                private["accounts"] = json!(["synthetic-private"]);
-                feed.unbounded_send(entry(&private)).unwrap();
+                // Neither the same catalog nor an older one is sent. The guest below gets the next delivery.
+                for case in ["pin", "list"] {
+                    feed.send(Some(catalog(case).unwrap())).unwrap();
+                    tokio::task::yield_now().await;
+                }
 
                 let instance = db::instances::get(id).await.unwrap().unwrap();
                 db::transaction(async |_| {
@@ -995,10 +966,73 @@ mod tests {
                 expect("guest", 12).await;
                 state.catalog_ready.host("n1");
                 expect("replacement", 12).await;
+
+                // A change can have failed while the Hub was away from NATS. Only its return replays.
+                state.nats_connection.send_replace((1, false));
+                tokio::task::yield_now().await;
+                state.nats_connection.send_replace((2, true));
+                let mut replayed = Vec::new();
+                while replayed.len() < 2 {
+                    let call =
+                        tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv());
+                    let (env, revision) = call.await.unwrap().unwrap();
+                    assert_eq!(revision, 12);
+                    replayed.push(env.as_str().unwrap().to_owned());
+                }
+                replayed.sort();
+                assert_eq!(replayed, ["guest", "replacement"]);
                 drop(feed);
             };
-            tokio::join!(serve(&state, entries), exercise);
+            tokio::join!(serve(&state, catalogs), exercise);
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn model_family_relay_sends_nothing_after_a_destroy_until_the_next_catalog() {
+        let (send, mut calls) = mpsc::unbounded_channel();
+        let app = hub(Agent::new(move |_, params| {
+            let revision = params["catalog"]["revision"].clone();
+            send.send(revision.clone()).unwrap();
+            Ok(json!({"revision": revision, "applied": true}))
+        }));
+        app.scope(async || {
+            let state = app.resolve::<AppState>().await;
+            node(&state, "n1", "192.0.2.1").await;
+            host("n1", "first").await;
+            state
+                .presence
+                .test_put(presence::test_beat("n1"), Utc::now());
+            let mut catalog: ModelCatalog = serde_json::from_value(fixture("list")).unwrap();
+            let (feed, catalogs) = watch::channel(Some(catalog.clone()));
+            let exercise = async {
+                let mut next = async || {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
+                        .await
+                        .unwrap()
+                };
+                assert_eq!(next().await, Some(json!(7)));
+                // A destroy takes the catalog away. A Conn Server that becomes ready then gets none.
+                feed.send(None).unwrap();
+                tokio::task::yield_now().await;
+                state.catalog_ready.host("n1");
+                tokio::task::yield_now().await;
+                // The next setup's catalog is newer, so the Conn Server that kept revision 7 takes it.
+                catalog.revision = 8;
+                feed.send(Some(catalog)).unwrap();
+                assert_eq!(next().await, Some(json!(8)));
+                drop(feed);
+            };
+            tokio::join!(serve(&state, catalogs), exercise);
+        })
+        .await;
+        assert!(calls.try_recv().is_err(), "nothing was sent in between");
+    }
+
+    #[test]
+    fn model_family_relay_takes_only_the_public_projection() {
+        let mut private = fixture("unavailable");
+        private["accounts"] = json!(["synthetic-private"]);
+        assert!(serde_json::from_value::<ModelCatalog>(private).is_err());
     }
 }

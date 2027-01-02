@@ -22726,7 +22726,7 @@
         },
         "responses": {
           "200": {
-            "description": "The setup is saved and its JetStream KV bucket exists."
+            "description": "The setup is saved."
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
@@ -22738,19 +22738,19 @@
             "description": "The setup input is invalid."
           },
           "503": {
-            "description": "The snapshot bucket could not be created, or CLIProxyAPI did not answer while the Hub checked or listed a new `cliproxy_client_key` (`ai_router.node_keys_unavailable`). The setup did not change."
+            "description": "CLIProxyAPI did not answer while the Hub checked or listed a new `cliproxy_client_key` (`ai_router.node_keys_unavailable`). The setup did not change."
           }
         }
       },
       "delete": {
         "operationId": "ai-router-destroy",
-        "summary": "Remove the AI Router setup and its snapshot bucket",
+        "summary": "Remove the AI Router setup and its stored snapshot",
         "tags": [
           "Extensions"
         ],
         "responses": {
           "200": {
-            "description": "The setup, stored credentials, and snapshot bucket are gone."
+            "description": "The setup, stored credentials, and stored snapshot are gone."
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
@@ -22759,7 +22759,7 @@
             "description": "The extension is disabled, an enabled extension needs it, or another request holds the setup lock."
           },
           "503": {
-            "description": "The snapshot bucket could not be deleted."
+            "description": "The snapshot an earlier release kept in NATS is not taken over yet (`ai_router.snapshot_unavailable`), or the stored one could not be removed. Nothing changed."
           }
         }
       }

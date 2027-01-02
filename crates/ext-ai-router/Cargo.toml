@@ -33,5 +33,11 @@ tracing.workspace = true
 url = "2"
 uuid.workspace = true
 
+[dev-dependencies]
+# A Hub's own database, Host and live NATS server for the tests of the stored snapshot.
+orbit-hub-core = { path = "../hub-core", features = ["test-fixtures"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+
 [lints]
 workspace = true

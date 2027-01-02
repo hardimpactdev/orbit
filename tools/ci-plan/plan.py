@@ -37,7 +37,7 @@ RELEASE_PACKAGES = {
 BINARIES = tuple(RELEASE_PACKAGES)
 # The standalone DNS server and message bus read no NATS and stay out of the agent shard.
 NATS_PACKAGES = {
-    "orbit-agent", "orbit-hub", "orbit-hub-core", "orbit-hub-projects",
+    "orbit-agent", "orbit-ext-ai-router", "orbit-hub", "orbit-hub-core", "orbit-hub-projects",
     "orbit-hub-schedules", "orbit-hub-websockets", "orbit-proto",
 }
 NO_NATS = {RELEASE_PACKAGES["orbit-dns"], RELEASE_PACKAGES["orbit-bus"]}
